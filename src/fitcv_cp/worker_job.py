@@ -909,10 +909,27 @@ def execute_cv_regenerate_once(
                 error_message="Stage 6 to Stage 7 handoff contract validation failed.",
             )
             return
-        with tempfile.TemporaryDirectory(prefix="fitcv-cv-artifact-") as artifact_dir:
-            generation = dict(generate_from_analysis(analysis, profile, config, artifact_dir=artifact_dir))
-            pdf_path = Path(artifact_dir) / "cv.pdf"
-            pdf_content = pdf_path.read_bytes() if pdf_path.is_file() else None
+        run_job_id = str(job.get("run_job_id") or target_record.get("run_job_id") or "").strip()
+        if not run_job_id:
+            run_job_id = hashlib.sha256(str(job.get("job_url") or job_url).encode("utf-8")).hexdigest()[:16]
+        artifact_dir = Path("artifacts") / f"live_run_{run_id}" / "cv" / run_job_id
+        artifact_dir.mkdir(parents=True, exist_ok=True)
+        generation = dict(
+            generate_from_analysis(
+                analysis,
+                profile,
+                config,
+                artifact_dir=artifact_dir,
+                artifact_context={
+                    "run_id": run_id,
+                    "run_job_id": run_job_id,
+                    "job_url": job.get("job_url") or job_url,
+                },
+            )
+        )
+        render_acceptance = dict(generation.get("render_acceptance") or {})
+        pdf_path = Path(str(render_acceptance.get("artifact_pdf_path") or artifact_dir / "cv.pdf"))
+        pdf_content = pdf_path.read_bytes() if pdf_path.is_file() else None
         fit_classification = str(
             analysis.get("fit_classification") or generation.get("fit_classification") or ""
         ).strip().lower()

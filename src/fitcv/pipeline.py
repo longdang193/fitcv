@@ -53,6 +53,7 @@ import tempfile
 import time
 import uuid
 import datetime
+from pathlib import Path
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from collections.abc import Mapping
 from copy import deepcopy
@@ -5580,20 +5581,30 @@ def run_pipeline(
             generation_started_at_iso: str,
             reusable_record: dict[str, Any] | None,
         ) -> dict[str, Any]:
-            with tempfile.TemporaryDirectory(prefix="fitcv-cv-artifact-") as artifact_dir:
-                generation_result = run_agentic_cv_generation(
-                    analysis_record=analysis_record,
-                    profile=profile,
-                    config=config,
-                    reusable_record=reusable_record,
-                    artifact_dir=artifact_dir,
-                )
-                pdf_path = os.path.join(artifact_dir, "cv.pdf")
-                if os.path.isfile(pdf_path):
-                    with open(pdf_path, "rb") as pdf_file:
-                        pdf_content = pdf_file.read()
-                else:
-                    pdf_content = None
+            run_job_id = str(job.get("run_job_id") or analysis_record.get("run_job_id") or "").strip()
+            if not run_job_id:
+                run_job_id = hashlib.sha256(str(job.get("job_url") or "").encode("utf-8")).hexdigest()[:16]
+            artifact_dir = Path("artifacts") / f"live_run_{run_id}" / "cv" / run_job_id
+            artifact_dir.mkdir(parents=True, exist_ok=True)
+            generation_result = run_agentic_cv_generation(
+                analysis_record=analysis_record,
+                profile=profile,
+                config=config,
+                reusable_record=reusable_record,
+                artifact_dir=artifact_dir,
+                artifact_context={
+                    "run_id": run_id,
+                    "run_job_id": run_job_id,
+                    "job_url": job.get("job_url"),
+                },
+            )
+            render_acceptance = dict(generation_result.get("render_acceptance") or {})
+            pdf_path = str(render_acceptance.get("artifact_pdf_path") or artifact_dir / "cv.pdf")
+            if os.path.isfile(pdf_path):
+                with open(pdf_path, "rb") as pdf_file:
+                    pdf_content = pdf_file.read()
+            else:
+                pdf_content = None
             _emit_cv_generation_invoked_event(
                 state=generation_state,
                 cv_generation_model_value=_resolved_cv_generation_model(

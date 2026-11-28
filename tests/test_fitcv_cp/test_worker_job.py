@@ -471,7 +471,8 @@ def test_execute_cv_regenerate_once_invokes_canonical_generator_and_persists_str
     assert analyze_job.call_args.kwargs["ranking_cv_handoff"] == ranking_handoff
     generate_cv.assert_called_once()
     assert generate_cv.call_args.args == (analysis, {"name": "Candidate"}, {})
-    assert Path(generate_cv.call_args.kwargs["artifact_dir"]).name.startswith("fitcv-cv-artifact-")
+    artifact_dir = Path(generate_cv.call_args.kwargs["artifact_dir"])
+    assert artifact_dir.parts[-3:] == ("live_run_run-regen-1", "cv", "run-job-1")
     assert update_version.call_args_list[-1].kwargs["generation_status"] == "review_required"
     assert update_version.call_args_list[-1].kwargs["content"] == b"# Fresh generated CV"
     persisted_evidence = update_version.call_args_list[-1].kwargs["metadata"]["quality_warnings_json"]

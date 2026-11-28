@@ -228,6 +228,46 @@ def test_native_render_acceptance_reports_one_page(tmp_path: Path, monkeypatch: 
     assert timeouts == [120, 30, 30]
 
 
+def test_native_render_preserves_pdf_when_page_proof_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("fitcv.cv_generator.shutil.which", lambda tool: f"/fake/{tool}")
+
+    def fake_run(command, **kwargs):
+        if command[0] == "pandoc":
+            Path(command[command.index("-o") + 1]).write_bytes(b"invalid-proof-pdf")
+        elif command[0] == "pdfinfo":
+            return types.SimpleNamespace(stdout="Pages: 2\n")
+        return types.SimpleNamespace(stdout="Candidate\n")
+
+    monkeypatch.setattr("fitcv.cv_generator.subprocess.run", fake_run)
+    result = render_cv_native_acceptance("# Candidate\n", {"cv": {"composition": {}}}, output_dir=tmp_path)
+
+    pdf_path = Path(result["artifact_pdf_path"])
+    assert result["page_fit_status"] == "fail"
+    assert result["render_status"] == "pass"
+    assert pdf_path.is_file()
+    assert pdf_path.read_bytes() == b"invalid-proof-pdf"
+
+
+def test_native_render_records_failure_without_fabricating_pdf(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("fitcv.cv_generator.shutil.which", lambda tool: f"/fake/{tool}")
+
+    def fake_run(command, **kwargs):
+        if command[0] == "pandoc":
+            raise __import__("subprocess").CalledProcessError(1, command)
+        return types.SimpleNamespace(stdout="")
+
+    monkeypatch.setattr("fitcv.cv_generator.subprocess.run", fake_run)
+    result = render_cv_native_acceptance("# Candidate\n", {"cv": {"composition": {}}}, output_dir=tmp_path)
+
+    assert result["render_status"] == "render_failed"
+    assert result.get("artifact_pdf_path") is None
+    assert (tmp_path / "cv.md").read_text(encoding="utf-8") == "# Candidate\n"
+
+
 def test_external_mycvs_renderer_writes_markdown_before_pdf(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

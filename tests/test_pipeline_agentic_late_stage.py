@@ -47,6 +47,7 @@ from fitcv.agentic_cv_generation import (
     trim_structured_cv_for_page_fit,
     transition_cv_generation_persistence_failed,
 )
+from fitcv_cp import sqlite_store
 
 
 def _valid_pdf_render_proof(markdown: str) -> tuple[bytes, dict[str, str | int]]:
@@ -72,6 +73,50 @@ def _write_review_pdf(generation_result: dict[str, Any]):
         return generation_result
 
     return _generate
+
+
+def test_cv_artifact_capture_keeps_invalid_markdown_history_and_lineage(tmp_path: Path) -> None:
+    database_path = tmp_path / "fitcv.sqlite3"
+    artifact_dir = tmp_path / "cv" / "run-job-1"
+    capture = generation_module._build_cv_artifact_capture(
+        artifact_dir,
+        {
+            "run_id": "run-1",
+            "run_job_id": "run-job-1",
+            "job_url": "https://example.test/job-1",
+            "database_path": database_path,
+        },
+    )
+    assert capture is not None
+
+    initial = capture(
+        {
+            "attempt_id": "attempt-1",
+            "attempt_kind": "initial",
+            "markdown": "# First\n",
+            "validation": {"valid": False},
+            "artifact_status": "invalid",
+        }
+    )
+    repair = capture(
+        {
+            "attempt_id": "attempt-2",
+            "attempt_kind": "repair",
+            "markdown": "# Second\n",
+            "validation": {"valid": True},
+            "parent_artifact_id": initial["artifact_id"],
+        }
+    )
+
+    records = sqlite_store.list_cv_generation_artifacts(
+        run_id="run-1", run_job_id="run-job-1", database_path=database_path
+    )
+    assert [record["attempt_kind"] for record in records] == ["initial", "repair"]
+    assert records[0]["artifact_status"] == "invalid"
+    assert records[1]["parent_artifact_id"] == records[0]["artifact_id"]
+    assert Path(records[0]["artifact_path"]).read_text(encoding="utf-8") == "# First\n"
+    assert Path(records[1]["artifact_path"]).read_text(encoding="utf-8") == "# Second\n"
+    assert records[0]["content_checksum"] != records[1]["content_checksum"]
 
 
 def test_render_item_provenance_protects_ambiguous_support_but_allows_unmatched_optional_trim() -> None:

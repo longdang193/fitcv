@@ -3469,6 +3469,18 @@ def render_cv_native_acceptance(
                     "converter_input_checksum": result["content_sha256"],
                 }
             )
+        destination: Path | None = None
+        if output_dir is not None:
+            destination = Path(output_dir)
+            destination.mkdir(parents=True, exist_ok=True)
+            markdown_destination = destination / f"{artifact_name}.md"
+            if markdown_destination.exists():
+                markdown_destination = destination / f"{artifact_name}-{uuid.uuid4().hex}.md"
+            markdown_destination.write_text(markdown, encoding="utf-8", newline="\n")
+            result["artifact_markdown_path"] = str(markdown_destination)
+            if artifact_name == "cv" and not (destination / "cv.md").exists():
+                markdown_destination.replace(destination / "cv.md")
+                result["artifact_markdown_path"] = str(destination / "cv.md")
         if missing_tools:
             return result
         if reference_path is not None and not reference_path.is_file():
@@ -3564,17 +3576,22 @@ def render_cv_native_acceptance(
                     result["render_status"] = "fail"
                     result["page_fit_status"] = "fail"
                     result["diagnostic_code"] = "reference_layout_failed"
-            if output_dir is not None:
-                destination = Path(output_dir)
-                destination.mkdir(parents=True, exist_ok=True)
-                (destination / f"{artifact_name}.md").write_text(markdown_path.read_text(encoding="utf-8"), encoding="utf-8")
-                (destination / f"{artifact_name}.pdf").write_bytes(pdf_path.read_bytes())
             return result
         except (OSError, subprocess.SubprocessError, ValueError):
             result["diagnostic_code"] = "renderer_execution_failed"
             result["error_code"] = "renderer_execution_failed"
             result["error_message"] = "Configured renderer failed before verified PDF proof was produced."
             return result
+        finally:
+            if destination is not None and pdf_path.is_file():
+                pdf_destination = destination / f"{artifact_name}.pdf"
+                if pdf_destination.exists():
+                    pdf_destination = destination / f"{artifact_name}-{uuid.uuid4().hex}.pdf"
+                pdf_destination.write_bytes(pdf_path.read_bytes())
+                result["artifact_pdf_path"] = str(pdf_destination)
+                if artifact_name == "cv" and not (destination / "cv.pdf").exists():
+                    pdf_destination.replace(destination / "cv.pdf")
+                    result["artifact_pdf_path"] = str(destination / "cv.pdf")
 
 
 def render_proof_matches(

@@ -8111,3 +8111,82 @@ def test_query_runs_filters_before_pagination_and_all_preserves_rows() -> None:
     assert filtered["total"] == 1
     assert [item["run_id"] for item in filtered["items"]] == [recent.run_id]
     assert complete["total"] == 2
+
+
+def _cv_generation_artifact_row(tmp_path: Path, **overrides: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "artifact_id": "artifact-1",
+        "run_id": "run-cv",
+        "run_job_id": "job-cv",
+        "job_url": "https://example.test/job",
+        "attempt_id": "attempt-1",
+        "attempt_number": 1,
+        "attempt_kind": "initial",
+        "artifact_type": "markdown",
+        "artifact_status": "produced",
+        "artifact_path": str(tmp_path / "attempt-001.md"),
+        "byte_length": 12,
+        "content_checksum": hashlib.sha256(b"hello world!").hexdigest(),
+        "validation": {"valid": False},
+        "render": None,
+        "diagnostics": ["validation_failed"],
+        "idempotency_key": "run-cv:job-cv:attempt-1:markdown",
+    }
+    row.update(overrides)
+    return row
+
+
+def test_cv_generation_artifact_schema_and_metadata_only_storage(tmp_path: Path) -> None:
+    database_path = tmp_path / "artifacts.sqlite3"
+    with sqlite3.connect(database_path) as conn:
+        sqlite_store._configure_sqlite_connection(conn)
+        sqlite_store._ensure_control_plane_schema(conn)
+
+    saved = sqlite_store.insert_cv_generation_artifact(
+        _cv_generation_artifact_row(tmp_path), database_path=database_path
+    )
+
+    assert saved["artifact_id"] == "artifact-1"
+    assert saved["validation"] == {"valid": False}
+    assert sqlite_store.get_cv_generation_artifact("artifact-1", database_path=database_path) == saved
+    with sqlite3.connect(database_path) as conn:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(cv_generation_artifacts)")}
+        assert "markdown_text" not in columns
+        assert conn.execute("SELECT COUNT(*) FROM cv_generation_artifacts").fetchone()[0] == 1
+
+
+def test_cv_generation_artifact_idempotent_replay_and_conflict(tmp_path: Path) -> None:
+    database_path = tmp_path / "artifacts-idempotency.sqlite3"
+    row = _cv_generation_artifact_row(tmp_path)
+    first = sqlite_store.insert_cv_generation_artifact(row, database_path=database_path)
+    replay = sqlite_store.insert_cv_generation_artifact(
+        {**row, "artifact_id": "different-artifact"}, database_path=database_path
+    )
+    assert replay == first
+
+    with pytest.raises(ValueError, match="cv_generation_artifact_conflict"):
+        sqlite_store.insert_cv_generation_artifact(
+            {**row, "artifact_path": str(tmp_path / "other.md")}, database_path=database_path
+        )
+
+
+def test_cv_generation_artifact_list_filters_by_run_and_job(tmp_path: Path) -> None:
+    database_path = tmp_path / "artifacts-list.sqlite3"
+    sqlite_store.insert_cv_generation_artifact(
+        _cv_generation_artifact_row(tmp_path), database_path=database_path
+    )
+    sqlite_store.insert_cv_generation_artifact(
+        _cv_generation_artifact_row(
+            tmp_path,
+            artifact_id="artifact-2",
+            attempt_id="attempt-2",
+            attempt_number=2,
+            attempt_kind="repair",
+            artifact_path=str(tmp_path / "attempt-002.md"),
+            idempotency_key="run-cv:job-cv:attempt-2:markdown",
+        ),
+        database_path=database_path,
+    )
+
+    rows = sqlite_store.list_cv_generation_artifacts("run-cv", "job-cv", database_path=database_path)
+    assert [row["attempt_number"] for row in rows] == [1, 2]

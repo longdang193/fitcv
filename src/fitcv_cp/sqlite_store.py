@@ -1078,6 +1078,33 @@ def _ensure_control_plane_schema(
     CREATE INDEX IF NOT EXISTS ix_cv_validation_quarantine_run ON cv_validation_quarantine(run_id, created_at);
     CREATE INDEX IF NOT EXISTS ix_cv_validation_quarantine_job ON cv_validation_quarantine(job_url, created_at);
 
+    CREATE TABLE IF NOT EXISTS cv_generation_artifacts (
+        artifact_id TEXT PRIMARY KEY,
+        run_id TEXT,
+        run_job_id TEXT,
+        job_url TEXT,
+        attempt_id TEXT NOT NULL,
+        attempt_number INTEGER NOT NULL CHECK (attempt_number > 0),
+        attempt_kind TEXT NOT NULL CHECK (attempt_kind IN ('initial', 'repair', 'merge', 'regeneration', 'trim')),
+        parent_artifact_id TEXT,
+        artifact_type TEXT NOT NULL CHECK (artifact_type IN ('markdown', 'pdf')),
+        artifact_status TEXT NOT NULL CHECK (artifact_status IN ('produced', 'invalid', 'failed', 'unavailable')),
+        artifact_path TEXT,
+        byte_length INTEGER CHECK (byte_length IS NULL OR byte_length >= 0),
+        content_checksum TEXT,
+        validation_json TEXT CHECK (validation_json IS NULL OR json_valid(validation_json)),
+        render_json TEXT CHECK (render_json IS NULL OR json_valid(render_json)),
+        diagnostics_json TEXT NOT NULL CHECK (json_valid(diagnostics_json)),
+        idempotency_key TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL,
+        immutable INTEGER NOT NULL DEFAULT 1 CHECK (immutable = 1),
+        CHECK (artifact_status IN ('failed', 'unavailable') OR artifact_path IS NOT NULL)
+    );
+    CREATE INDEX IF NOT EXISTS ix_cv_generation_artifacts_run
+        ON cv_generation_artifacts(run_id, created_at);
+    CREATE INDEX IF NOT EXISTS ix_cv_generation_artifacts_job
+        ON cv_generation_artifacts(run_job_id, created_at);
+
     CREATE TABLE IF NOT EXISTS cv_evaluations (
         cv_evaluation_id TEXT PRIMARY KEY,
         cv_version_id TEXT NOT NULL REFERENCES cv_versions(version_id) ON DELETE CASCADE,
@@ -1419,7 +1446,8 @@ def _ensure_control_plane_schema(
                     "UPDATE cv_versions SET quality_warnings_json=warning_envelope_json "
                     "WHERE quality_warnings_json IS NULL"
                 )
-        _ensure_cv_validation_quarantine_table(conn)
+            _ensure_cv_validation_quarantine_table(conn)
+        _ensure_cv_generation_artifacts_table(conn)
         _ensure_cv_lifecycle_columns(conn)
         _ensure_run_inputs_snapshot_columns(conn)
         _ensure_scan_execution_columns(conn)
@@ -8942,6 +8970,35 @@ def list_decision_rating_events_for_run(run_id: str) -> list[DecisionRatingEvent
         )
         for row in rows
     ]
+def _ensure_cv_generation_artifacts_table(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS cv_generation_artifacts (
+            artifact_id TEXT PRIMARY KEY,
+            run_id TEXT, run_job_id TEXT, job_url TEXT,
+            attempt_id TEXT NOT NULL, attempt_number INTEGER NOT NULL CHECK (attempt_number > 0),
+            attempt_kind TEXT NOT NULL CHECK (attempt_kind IN ('initial', 'repair', 'merge', 'regeneration', 'trim')),
+            parent_artifact_id TEXT,
+            artifact_type TEXT NOT NULL CHECK (artifact_type IN ('markdown', 'pdf')),
+            artifact_status TEXT NOT NULL CHECK (artifact_status IN ('produced', 'invalid', 'failed', 'unavailable')),
+            artifact_path TEXT, byte_length INTEGER CHECK (byte_length IS NULL OR byte_length >= 0),
+            content_checksum TEXT,
+            validation_json TEXT CHECK (validation_json IS NULL OR json_valid(validation_json)),
+            render_json TEXT CHECK (render_json IS NULL OR json_valid(render_json)),
+            diagnostics_json TEXT NOT NULL CHECK (json_valid(diagnostics_json)),
+            idempotency_key TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL,
+            immutable INTEGER NOT NULL DEFAULT 1 CHECK (immutable = 1),
+            CHECK (artifact_status IN ('failed', 'unavailable') OR artifact_path IS NOT NULL)
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_cv_generation_artifacts_run ON cv_generation_artifacts(run_id, created_at)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_cv_generation_artifacts_job ON cv_generation_artifacts(run_job_id, created_at)"
+    )
+
 def _ensure_cv_validation_quarantine_table(conn: sqlite3.Connection) -> None:
     conn.execute(
         """
@@ -9022,6 +9079,7 @@ def _ensure_local_cv_versions_table(conn: sqlite3.Connection) -> None:
             "ALTER TABLE cv_versions ADD COLUMN submission_clearance TEXT NOT NULL DEFAULT 'blocked'"
         )
     _ensure_cv_validation_quarantine_table(conn)
+    _ensure_cv_generation_artifacts_table(conn)
 
 def _ensure_local_rule_filter_results_table(conn: sqlite3.Connection) -> None:
     conn.execute(
@@ -14979,6 +15037,77 @@ def _batch_cv_projections(
 def _quarantine_json(value: Any) -> str:
     return json.dumps(value if value is not None else {}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
+
+def insert_cv_generation_artifact(row: dict[str, Any], *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+    artifact_id = str(row.get("artifact_id") or uuid.uuid4()).strip()
+    attempt_id = str(row.get("attempt_id") or "").strip()
+    if not attempt_id: raise ValueError("attempt_id is required")
+    artifact_type = str(row.get("artifact_type") or "").strip().lower()
+    if artifact_type not in {"markdown", "pdf"}: raise ValueError("artifact_type is invalid")
+    attempt_kind = str(row.get("attempt_kind") or "").strip().lower()
+    if attempt_kind not in {"initial", "repair", "merge", "regeneration", "trim"}: raise ValueError("attempt_kind is invalid")
+    status = str(row.get("artifact_status") or "produced").strip().lower()
+    if status not in {"produced", "invalid", "failed", "unavailable"}: raise ValueError("artifact_status is invalid")
+    attempt_number = int(row.get("attempt_number") or 1)
+    if attempt_number < 1: raise ValueError("attempt_number is invalid")
+    path_value = str(row.get("artifact_path") or "").strip() or None
+    if status in {"produced", "invalid"} and not path_value: raise ValueError("artifact_path is required for produced artifacts")
+    idempotency_key = str(row.get("idempotency_key") or "").strip()
+    if not idempotency_key: raise ValueError("idempotency_key is required")
+    diagnostics = row.get("diagnostics") if row.get("diagnostics") is not None else []
+    validation = row.get("validation")
+    render = row.get("render")
+    created_at = str(row.get("created_at") or datetime.datetime.now(datetime.timezone.utc).isoformat())
+    payload = {
+        "artifact_id": artifact_id, "run_id": str(row.get("run_id") or "").strip() or None,
+        "run_job_id": str(row.get("run_job_id") or "").strip() or None,
+        "job_url": str(row.get("job_url") or "").strip() or None, "attempt_id": attempt_id,
+        "attempt_number": attempt_number, "attempt_kind": attempt_kind,
+        "parent_artifact_id": str(row.get("parent_artifact_id") or "").strip() or None,
+        "artifact_type": artifact_type, "artifact_status": status, "artifact_path": path_value,
+        "byte_length": int(row["byte_length"]) if row.get("byte_length") is not None else None,
+        "content_checksum": str(row.get("content_checksum") or "").strip() or None,
+        "validation": validation, "render": render, "diagnostics": diagnostics,
+        "idempotency_key": idempotency_key, "created_at": created_at,
+    }
+    db_path = Path(_kwargs.get("database_path") or _local_sqlite_path())
+    with _sqlite_connection(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        _ensure_control_plane_schema(conn)
+        existing = conn.execute("SELECT * FROM cv_generation_artifacts WHERE idempotency_key = ?", (idempotency_key,)).fetchone()
+        if existing is not None:
+            existing_payload = _decode_cv_generation_artifact_row(existing)
+            comparable = ("run_id", "run_job_id", "attempt_id", "attempt_number", "attempt_kind", "parent_artifact_id", "artifact_type", "artifact_status", "artifact_path", "byte_length", "content_checksum")
+            if any(existing_payload.get(key) != payload.get(key) for key in comparable): raise ValueError("cv_generation_artifact_conflict")
+            return existing_payload
+        conn.execute("""INSERT INTO cv_generation_artifacts (artifact_id, run_id, run_job_id, job_url, attempt_id, attempt_number, attempt_kind, parent_artifact_id, artifact_type, artifact_status, artifact_path, byte_length, content_checksum, validation_json, render_json, diagnostics_json, idempotency_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", (payload["artifact_id"], payload["run_id"], payload["run_job_id"], payload["job_url"], payload["attempt_id"], payload["attempt_number"], payload["attempt_kind"], payload["parent_artifact_id"], payload["artifact_type"], payload["artifact_status"], payload["artifact_path"], payload["byte_length"], payload["content_checksum"], _quarantine_json(validation), _quarantine_json(render), _quarantine_json(diagnostics), payload["idempotency_key"], payload["created_at"]))
+        conn.commit()
+        stored = conn.execute("SELECT * FROM cv_generation_artifacts WHERE artifact_id = ?", (artifact_id,)).fetchone()
+    return _decode_cv_generation_artifact_row(stored)
+
+def _decode_cv_generation_artifact_row(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+    get = row.get if isinstance(row, dict) else row.__getitem__
+    return {"artifact_id": get("artifact_id"), "run_id": get("run_id"), "run_job_id": get("run_job_id"), "job_url": get("job_url"), "attempt_id": get("attempt_id"), "attempt_number": int(get("attempt_number")), "attempt_kind": get("attempt_kind"), "parent_artifact_id": get("parent_artifact_id"), "artifact_type": get("artifact_type"), "artifact_status": get("artifact_status"), "artifact_path": get("artifact_path"), "byte_length": get("byte_length"), "content_checksum": get("content_checksum"), "validation": _decode_json_or_none(get("validation_json")), "render": _decode_json_or_none(get("render_json")), "diagnostics": _decode_json_or_none(get("diagnostics_json")) or [], "idempotency_key": get("idempotency_key"), "created_at": get("created_at")}
+
+def get_cv_generation_artifact(artifact_id: str, *_args: Any, **_kwargs: Any) -> dict[str, Any] | None:
+    db_path = Path(_kwargs.get("database_path") or _local_sqlite_path())
+    with _sqlite_connection(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        _ensure_control_plane_schema(conn)
+        row = conn.execute("SELECT * FROM cv_generation_artifacts WHERE artifact_id = ?", (str(artifact_id),)).fetchone()
+    return _decode_cv_generation_artifact_row(row) if row is not None else None
+
+def list_cv_generation_artifacts(run_id: str | None = None, run_job_id: str | None = None, *_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
+    db_path = Path(_kwargs.get("database_path") or _local_sqlite_path())
+    with _sqlite_connection(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        _ensure_control_plane_schema(conn)
+        clauses, params = [], []
+        if run_id: clauses.append("run_id = ?"); params.append(str(run_id))
+        if run_job_id: clauses.append("run_job_id = ?"); params.append(str(run_job_id))
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        rows = conn.execute("SELECT * FROM cv_generation_artifacts" + where + " ORDER BY created_at, artifact_id", params).fetchall()
+    return [_decode_cv_generation_artifact_row(row) for row in rows]
 
 def insert_cv_validation_quarantine(row: dict[str, Any], *_args: Any, **_kwargs: Any) -> dict[str, Any]:
     if not isinstance(row, dict):
