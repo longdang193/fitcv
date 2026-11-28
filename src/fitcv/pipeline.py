@@ -2062,16 +2062,21 @@ def _is_persistable_cv_generation_result(
         )
         if not native_final_artifact_enabled:
             return True
+        markdown = str(generation_result.get("markdown_final") or "")
         return final_artifact_acceptance_passes(
             content_acceptance=True,
             page_fit_status=generation_result.get("page_fit_status"),
             render_acceptance=generation_result.get("render_acceptance"),
+            content_checksum=hashlib.sha256(markdown.encode("utf-8")).hexdigest() if markdown else None,
+            artifact_bytes=pdf_content,
         )
     if status not in {CV_GENERATION_REVIEW_REQUIRED_STATUS, CV_GENERATION_PDF_FAILED_STATUS}:
         return False
     if not isinstance(generation_result.get("structured_cv_final"), dict):
         return False
     if not str(generation_result.get("markdown_final") or "").strip():
+        return False
+    if not bool((generation_result.get("validation") or {}).get("valid")):
         return False
     if status == CV_GENERATION_PDF_FAILED_STATUS:
         # Preserve grounded Markdown even when PDF conversion fails; the technical failure stays distinct.
@@ -2080,9 +2085,10 @@ def _is_persistable_cv_generation_result(
         return False
     render_acceptance = generation_result.get("render_acceptance")
     content_checksum = hashlib.sha256(str(generation_result["markdown_final"]).encode("utf-8")).hexdigest()
-    return render_proof_is_verified(render_acceptance, content_checksum=content_checksum) and (
-        hashlib.sha256(bytes(pdf_content)).hexdigest()
-        == str((render_acceptance or {}).get("artifact_checksum") or "")
+    return render_proof_is_verified(
+        render_acceptance,
+        content_checksum=content_checksum,
+        artifact_bytes=pdf_content,
     )
 
 def _cv_generation_enabled_sections(config: dict[str, Any]) -> list[str]:

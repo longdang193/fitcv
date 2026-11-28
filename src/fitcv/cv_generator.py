@@ -77,6 +77,7 @@ from fitcv.llm_runtime import (
 )
 from fitcv.runtime_routing import resolve_llm_routing
 from fitcv.rule_filter import canonicalize_skill
+from fitcv_cp.run_artifact_contracts import render_proof_is_verified
 
 # ── template variant map ─────────────────────────────────────────────────────
 # Maps job_family values (populated by enrichment) to styling hints.
@@ -3455,6 +3456,8 @@ def render_cv_native_acceptance(
             "external_renderer_requested": external_requested,
             "external_release_status": "pass" if external_enabled else ("fail" if external_requested else "not_requested"),
             "external_release_errors": release_errors,
+            "renderer_path": "mycvs_external_v1" if external_enabled else "native_pandoc_xelatex",
+            "diagnostic_code": "renderer_capability_missing" if missing_tools else None,
         }
         if external_requested:
             result.update(
@@ -3475,6 +3478,7 @@ def render_cv_native_acceptance(
                     "page_fit_status": "fail",
                     "reference_layout_status": "fail",
                     "reference_layout_errors": ["configured reference PDF does not exist"],
+                    "diagnostic_code": "reference_pdf_missing",
                 }
             )
             return result
@@ -3507,6 +3511,7 @@ def render_cv_native_acceptance(
             ).stdout
             page_match = re.search(r"^Pages:\s+(\d+)$", page_info, re.MULTILINE)
             if page_match is None:
+                result["diagnostic_code"] = "renderer_output_invalid"
                 return result
             page_count = int(page_match.group(1))
             extracted_text = subprocess.run(
@@ -3538,6 +3543,7 @@ def render_cv_native_acceptance(
             if visibility["status"] == "fail":
                 result["render_status"] = "fail"
                 result["page_fit_status"] = "fail"
+                result["diagnostic_code"] = "renderer_visibility_failed"
             if reference_path is not None:
                 reference_validation = _validate_pdf_against_reference(
                     pdf_path,
@@ -3557,6 +3563,7 @@ def render_cv_native_acceptance(
                 if reference_validation["status"] != "pass":
                     result["render_status"] = "fail"
                     result["page_fit_status"] = "fail"
+                    result["diagnostic_code"] = "reference_layout_failed"
             if output_dir is not None:
                 destination = Path(output_dir)
                 destination.mkdir(parents=True, exist_ok=True)
@@ -3564,6 +3571,9 @@ def render_cv_native_acceptance(
                 (destination / f"{artifact_name}.pdf").write_bytes(pdf_path.read_bytes())
             return result
         except (OSError, subprocess.SubprocessError, ValueError):
+            result["diagnostic_code"] = "renderer_execution_failed"
+            result["error_code"] = "renderer_execution_failed"
+            result["error_message"] = "Configured renderer failed before verified PDF proof was produced."
             return result
 
 
@@ -3603,15 +3613,18 @@ def final_artifact_acceptance_passes(
     render_acceptance: dict[str, Any] | None = None,
     content_acceptance: bool | None = None,
     page_fit_status: str | None = None,
+    content_checksum: str | None = None,
+    artifact_bytes: bytes | None = None,
 ) -> bool:
     if not (content_valid if content_valid is not None else content_acceptance) or not isinstance(render_acceptance, dict):
         return False
-    render_status = str(render_acceptance.get("render_status") or render_acceptance.get("renderer_status") or "").strip().lower()
     return (
-        render_status in {"pass", "rendered"}
-        and int(render_acceptance.get("page_count") or 0) == 1
+        render_proof_is_verified(
+            render_acceptance,
+            content_checksum=content_checksum,
+            artifact_bytes=artifact_bytes,
+        )
         and str(page_fit_status or render_acceptance.get("page_fit_status") or "").strip().lower() == "pass"
-        and bool(re.fullmatch(r"[0-9a-f]{64}", str(render_acceptance.get("artifact_checksum") or "")))
     )
 
 

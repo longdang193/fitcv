@@ -2548,8 +2548,18 @@ def _apply_final_artifact_contract(
                 "error_code": "pdf_render_failed",
                 "error_message": str(exc),
             }
-    final_ok = final_artifact_acceptance_passes(content_valid=content_valid, render_acceptance=render_acceptance)
-    if not final_ok and content_valid and str(render_acceptance.get("page_fit_status") or "") == "fail":
+    content_checksum = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
+    final_ok = final_artifact_acceptance_passes(
+        content_valid=content_valid,
+        render_acceptance=render_acceptance,
+        content_checksum=content_checksum,
+    )
+    max_pages = int((((config.get("cv") or {}).get("validation") or {}).get("max_pages") or 1))
+    measured_overflow = (
+        str((render_acceptance or {}).get("render_status") or "").strip().lower() in {"pass", "rendered"}
+        and int((render_acceptance or {}).get("page_count") or 0) > max_pages
+    )
+    if not final_ok and content_valid and measured_overflow:
         before_support = render_item_requirement_support(structured_cv, provenance)
         trim_plan = content_plan
         trimmed_result = trim_structured_cv_for_page_fit(
@@ -2590,7 +2600,11 @@ def _apply_final_artifact_contract(
                     "error_message": str(exc),
                 }
             finalized["trim_attempt_count"] = 1
-            if final_artifact_acceptance_passes(content_valid=True, render_acceptance=trimmed_render):
+            if final_artifact_acceptance_passes(
+                content_valid=True,
+                render_acceptance=trimmed_render,
+                content_checksum=hashlib.sha256(trimmed_markdown.encode("utf-8")).hexdigest(),
+            ):
                 structured_cv = trimmed
                 markdown = trimmed_markdown
                 finalized["structured_cv_final"] = structured_cv
@@ -2648,7 +2662,7 @@ def _apply_final_artifact_contract(
         generation_status=str(finalized.get("status") or ""),
         review_status=("pending" if str(finalized.get("status") or "") == REVIEW_REQUIRED_STATUS else "none"),
         pdf_status=(
-            "persisted"
+            "verified"
             if final_ok
             else "failed"
             if _native_final_artifact_enabled(config)
@@ -2664,6 +2678,7 @@ def _apply_final_artifact_contract(
         markdown_final=finalized.get("markdown_final"),
         quarantined_structured_cv=finalized.get("quarantined_structured_cv"),
         quarantined_markdown=finalized.get("quarantined_markdown"),
+        technical_failure=render_failed,
     )
     return finalized
 
@@ -2746,6 +2761,7 @@ def _reusable_result_or_none(
         content_acceptance=bool(validation.get("valid")),
         page_fit_status=str(page_fit_status or "").strip() or None,
         render_acceptance=render_acceptance,
+        content_checksum=hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
     ):
         return _build_result(
             analysis_record=analysis_record,

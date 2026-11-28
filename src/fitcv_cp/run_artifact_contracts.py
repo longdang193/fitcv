@@ -93,6 +93,8 @@ def accepted_cv_artifact_event_v1(
     attempt_id: str | None = None,
     page_fit_status: str | None = None,
     render_acceptance: dict[str, Any] | None = None,
+    content_checksum: str | None = None,
+    artifact_bytes: bytes | None = None,
     final_artifact_contract_version: str | None = None,
 ) -> dict[str, Any]:
     normalized_artifact_id = str(artifact_id or "").strip()
@@ -122,9 +124,10 @@ def accepted_cv_artifact_event_v1(
     ).strip().lower()
     if normalized_render_acceptance.get("page_count") != 1 or render_page_fit_status != "pass":
         raise ValueError("accepted_cv_artifact final artifact acceptance failed")
-    if (
-        renderer_contract_version == MYCVS_EXTERNAL_RENDER_CONTRACT_VERSION
-        and not _render_acceptance_is_verified(normalized_render_acceptance)
+    if not render_proof_is_verified(
+        normalized_render_acceptance,
+        content_checksum=content_checksum,
+        artifact_bytes=artifact_bytes,
     ):
         raise ValueError("accepted_cv_artifact final artifact render proof incomplete")
     return {
@@ -194,12 +197,19 @@ def render_proof_is_verified(
     value: dict[str, Any] | None,
     *,
     content_checksum: str | None = None,
+    artifact_bytes: bytes | None = None,
 ) -> bool:
     if not _render_acceptance_is_verified(value):
         return False
     if content_checksum is None:
+        content_matches = True
+    else:
+        content_matches = str(value.get("content_sha256") or "").strip().lower() == str(content_checksum).strip().lower()
+    if not content_matches:
+        return False
+    if artifact_bytes is None:
         return True
-    return str(value.get("content_sha256") or "").strip().lower() == str(content_checksum).strip().lower()
+    return hashlib.sha256(bytes(artifact_bytes)).hexdigest() == str(value.get("artifact_checksum") or "").strip().lower()
 
 
 def build_final_cv_evidence_envelope(

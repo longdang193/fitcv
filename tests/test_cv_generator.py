@@ -162,6 +162,10 @@ def test_final_artifact_acceptance_requires_native_one_page_proof() -> None:
             "page_count": 1,
             "page_fit_status": "pass",
             "artifact_checksum": "a" * 64,
+            "content_sha256": "c" * 64,
+            "template_sha256": "t" * 64,
+            "render_config_fingerprint": "r" * 64,
+            "renderer_contract_version": "fitcv_native_render_v1",
         },
     )
 

@@ -2374,7 +2374,7 @@ def test_render_unavailable_is_technical_pdf_failure_and_preserves_markdown(
     assert result["markdown_final"] == markdown
 
 
-def test_review_required_with_valid_pdf_is_persistable_even_with_validation_violations() -> None:
+def test_review_required_with_invalid_content_is_not_persistable_even_with_valid_pdf() -> None:
     result = {
         "status": "review_required",
         "structured_cv_final": _minimal_structured_cv(),
@@ -2392,7 +2392,7 @@ def test_review_required_with_valid_pdf_is_persistable_even_with_validation_viol
     pdf_content, render_acceptance = _valid_pdf_render_proof(result["markdown_final"])
     result["render_acceptance"] = render_acceptance
 
-    assert _is_persistable_cv_generation_result(result, pdf_content=pdf_content) is True
+    assert _is_persistable_cv_generation_result(result, pdf_content=pdf_content) is False
     assert _is_persistable_cv_generation_result(result, pdf_content=b"not-a-pdf") is False
     result["render_acceptance"]["artifact_checksum"] = "c" * 64
     assert _is_persistable_cv_generation_result(result, pdf_content=pdf_content) is False
@@ -2421,7 +2421,7 @@ def test_pdf_failed_with_retained_valid_content_is_persistable() -> None:
     assert _is_persistable_cv_generation_result(result) is False
 
 
-def test_pdf_failed_review_required_content_is_persistable_without_pdf() -> None:
+def test_pdf_failed_review_required_invalid_content_is_not_persistable_without_pdf() -> None:
     result = {
         "status": "pdf_failed",
         "structured_cv_final": {**_minimal_structured_cv(), "artifact_review": {"required": True}},
@@ -2433,7 +2433,7 @@ def test_pdf_failed_review_required_content_is_persistable_without_pdf() -> None
         },
     }
 
-    assert _is_persistable_cv_generation_result(result) is True
+    assert _is_persistable_cv_generation_result(result) is False
 
 
 @patch("fitcv.agentic_cv_generation.run_all_validations")
@@ -2722,8 +2722,28 @@ def test_trimmed_content_is_revalidated_before_acceptance(
     invalid = {**valid, "valid": False, "grounding_violations": ["removed_unique_claim"]}
     mock_run_all_validations.side_effect = [valid, invalid]
     mock_render.side_effect = [
-        {"renderer_status": "rendered", "page_count": 2, "page_fit_status": "fail", "artifact_checksum": "a" * 64},
-        {"renderer_status": "rendered", "page_count": 1, "page_fit_status": "pass", "artifact_checksum": "b" * 64},
+        {
+            "render_status": "pass",
+            "renderer_status": "rendered",
+            "page_count": 3,
+            "page_fit_status": "fail",
+            "artifact_checksum": "a" * 64,
+            "content_sha256": hashlib.sha256(mock_generate_cv.return_value["markdown"].encode("utf-8")).hexdigest(),
+            "template_sha256": generation_module._template_sha256(config),
+            "render_config_fingerprint": generation_module._render_config_fingerprint(config),
+            "renderer_contract_version": "fitcv_native_render_v1",
+        },
+        {
+            "render_status": "pass",
+            "renderer_status": "rendered",
+            "page_count": 1,
+            "page_fit_status": "pass",
+            "artifact_checksum": "b" * 64,
+            "content_sha256": "c" * 64,
+            "template_sha256": generation_module._template_sha256(config),
+            "render_config_fingerprint": generation_module._render_config_fingerprint(config),
+            "renderer_contract_version": "fitcv_native_render_v1",
+        },
     ]
     trimmed = deepcopy(structured)
     trimmed["sections"]["summary"]["text"] = "Trimmed grounded summary"

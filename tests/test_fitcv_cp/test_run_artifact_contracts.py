@@ -36,7 +36,7 @@ from fitcv_cp.run_artifact_contracts import (
 
 def accepted_cv_artifact_event_v1(**kwargs):
     kwargs.setdefault("page_fit_status", "pass")
-    kwargs.setdefault("render_acceptance", {"page_count": 1, "page_fit_status": "pass"})
+    kwargs.setdefault("render_acceptance", dict(_native_render_proof()))
     return _accepted_cv_artifact_event_v1(**kwargs)
 
 
@@ -439,21 +439,18 @@ def test_accepted_cv_artifact_event_preserves_trace_id() -> None:
     assert event["event_id"]
 
 
-def test_accepted_cv_artifact_event_preserves_render_acceptance() -> None:
-    event = accepted_cv_artifact_event_v1(
-        artifact_id="cv-rendered",
-        job_url="job-rendered",
-        run_id="run-rendered",
-        acceptance_mode="automatic",
-        accepted_at="2026-10-02T00:01:00Z",
-        finalized_at="2026-10-02T00:01:00Z",
-        page_fit_status="pass",
-        render_acceptance={"page_count": 1, "page_fit_status": "pass"},
-    )
-
-    assert event["page_fit_status"] == "pass"
-    assert event["render_acceptance"] == {"page_count": 1, "page_fit_status": "pass"}
-    assert event["render_proof_status"] == "incomplete"
+def test_accepted_cv_artifact_event_rejects_incomplete_render_acceptance() -> None:
+    with pytest.raises(ValueError, match="render proof incomplete"):
+        accepted_cv_artifact_event_v1(
+            artifact_id="cv-rendered",
+            job_url="job-rendered",
+            run_id="run-rendered",
+            acceptance_mode="automatic",
+            accepted_at="2026-10-02T00:01:00Z",
+            finalized_at="2026-10-02T00:01:00Z",
+            page_fit_status="pass",
+            render_acceptance={"page_count": 1, "page_fit_status": "pass"},
+        )
 
 
 def test_accepted_cv_effort_projection_does_not_use_content_plan_page_fit() -> None:
@@ -465,15 +462,14 @@ def test_accepted_cv_effort_projection_does_not_use_content_plan_page_fit() -> N
             "efficiency_summary": {"provider_call_count": 1},
         },
     }
-    artifact = accepted_cv_artifact_event_v1(
-        artifact_id="cv-unverified-page-fit",
-        job_url="job-unverified-page-fit",
-        run_id="run-unverified-page-fit",
-        acceptance_mode="automatic",
-        accepted_at="2026-10-02T00:01:00Z",
-        finalized_at="2026-10-02T00:01:00Z",
-        render_acceptance={"page_count": 1, "page_fit_status": "pass"},
-    )
+    artifact = {
+        "artifact_id": "cv-unverified-page-fit",
+        "job_url": "job-unverified-page-fit",
+        "run_id": "run-unverified-page-fit",
+        "page_fit_status": "pass",
+        "render_acceptance": {"page_count": 1, "page_fit_status": "pass"},
+        "render_proof_status": "incomplete",
+    }
 
     result = build_accepted_cv_effort_projection([record], [], [artifact])
 
