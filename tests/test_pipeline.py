@@ -876,6 +876,10 @@ def test_analyze_ranked_job_marks_fallback_retrieval_in_evidence_selection_summa
     profile = _minimal_profile()
     config = _minimal_config()
     config.setdefault("cv", {})["agentic_late_stage"] = {"enabled": True}
+    config.setdefault("runtime_inputs", {})["system_settings_snapshot"] = {
+        "maximum_attempts": 2,
+        "initial_backoff_seconds": 0,
+    }
 
     mock_retrieve_bundle.return_value = {
         "selected_evidence": [],
@@ -4242,6 +4246,7 @@ def test_run_pipeline_emits_cv_generation_item_observation_for_generation_failed
                 "request_id": "trace-http",
                 "raw_body": '{"api_key":"sk-do-not-leak","secret":"provider-secret"}',
             },
+            scope="stage",
         ),
         provenance=LlmRuntimeProvenance(
             routing_part="cv_generation_structured_write",
@@ -4426,6 +4431,10 @@ def test_run_pipeline_emits_cv_generation_item_retry_metadata_for_agentic_genera
     profile = {**_minimal_profile(), "revision": "profile-v1"}
     config = _minimal_config()
     config.setdefault("cv", {})["agentic_late_stage"] = {"enabled": True}
+    config.setdefault("runtime_inputs", {})["system_settings_snapshot"] = {
+        "maximum_attempts": 2,
+        "initial_backoff_seconds": 0,
+    }
     failed_result = {
         "status": "generation_failed",
         "fit_classification": "strong",
@@ -4439,6 +4448,17 @@ def test_run_pipeline_emits_cv_generation_item_retry_metadata_for_agentic_genera
         "structured_cv_final": None,
         "markdown_final": None,
         "runtime_provenance": {"provider": "gemini", "model": "gemini-test"},
+        "llm_runtime_observations": [{
+            "evidence": {
+                "failure": {
+                    "retryable": True,
+                    "scope": "item",
+                    "stage": "parse",
+                    "code": "malformed_json",
+                    "message": "malformed JSON",
+                }
+            }
+        }],
         "cv_generation_trace": {"attempts": [{"attempt_index": 1}, {"attempt_index": 2}]},
         "error": {"stage": "generation", "message": "model timeout"},
     }
@@ -4483,7 +4503,7 @@ def test_run_pipeline_emits_cv_generation_item_retry_metadata_for_agentic_genera
             )
         )
         stack.enter_context(patch("fitcv.pipeline.store_final_ranking"))
-        stack.enter_context(
+        mock_generation = stack.enter_context(
             patch(
                 "fitcv.pipeline.run_agentic_cv_generation",
                 return_value=dict(failed_result),
@@ -4501,7 +4521,9 @@ def test_run_pipeline_emits_cv_generation_item_retry_metadata_for_agentic_genera
     assert metadata["status"] == "generation_failed"
     assert metadata["attempt_count"] == 2
     assert metadata["output_structured"]["failure_summary"] == "model timeout"
+    assert metadata["output_structured"]["pipeline_retry_count"] == 1
     assert metadata["output_structured"]["persistence_outcome"] == "generation_failed"
+    assert mock_generation.call_count == 2
     assert "## Failure Summary" in item_attributes["langfuse.observation.output"]
 
 
@@ -5294,6 +5316,10 @@ def test_run_pipeline_cv_generation_parallel_completion_preserves_deterministic_
     cv_generation_runtime["batch_size"] = 2
     cv_generation_runtime["concurrency"] = 4
     cv_generation_runtime["sleep_secs"] = 0.25
+    config.setdefault("runtime_inputs", {})["system_settings_snapshot"] = {
+        "maximum_attempts": 2,
+        "initial_backoff_seconds": 0,
+    }
 
     class _Reporter:
         def __init__(self) -> None:
@@ -5344,12 +5370,33 @@ def test_run_pipeline_cv_generation_parallel_completion_preserves_deterministic_
         return {"version_id": f"v-{suffix}", "generated_at": "2026-03-31T12:00:00+00:00"}
 
     mock_create_version.side_effect = _create_version
+    generation_calls: dict[str, int] = {}
 
     def _agentic_generation_side_effect(*, analysis_record: dict[str, Any], **_: Any) -> dict[str, Any]:
         job = dict(analysis_record.get("job_snapshot") or {})
         job_url = str(job.get("job_url") or "")
+        generation_calls[job_url] = generation_calls.get(job_url, 0) + 1
         if job_url.endswith("job-a"):
             threading.Event().wait(0.08)
+            if generation_calls[job_url] == 1:
+                failed = _agentic_generation_result(
+                    status="generation_failed",
+                    error={"stage": "parse", "code": "malformed_json", "message": "malformed JSON"},
+                    job_url=job_url,
+                    job_title=str(job.get("title") or job.get("job_title") or ""),
+                )
+                failed["llm_runtime_observations"][0]["evidence"] = {
+                    **failed["llm_runtime_observations"][0]["evidence"],
+                    "status": "failed",
+                    "failure": {
+                        "stage": "parse",
+                        "code": "malformed_json",
+                        "message": "malformed JSON",
+                        "retryable": True,
+                        "scope": "item",
+                    },
+                }
+                return failed
         return _agentic_generation_result(
             markdown="# CV",
             job_url=job_url,
@@ -5389,6 +5436,9 @@ def test_run_pipeline_cv_generation_parallel_completion_preserves_deterministic_
     debug_urls = [str(r.get("job_url") or "") for r in result["cv_generation_debug_records"]]
     assert debug_urls == [job_a["job_url"], job_b["job_url"]]
     assert settled_urls == [job_b["job_url"], job_a["job_url"]]
+    assert generation_calls == {job_a["job_url"]: 2, job_b["job_url"]: 1}
+    complete_event = next(event for event in reporter.events if event[0] == "pipeline_compute_complete")
+    assert complete_event[3]["output_snapshot"]["quality_summary"]["retry_counts"]["total_retry_count"] == 1
     assert result["export_results"][0]["cv"]["provider"] == "openai_compatible"
 
 

@@ -261,6 +261,7 @@ def build_cv_generation_item_observation_attributes(
         },
         "persistence_outcome": "stored" if status == "accepted" else status,
         "failure_summary": failure_summary,
+        "pipeline_retry_count": int(debug_record.get("pipeline_retry_count") or 0),
     }
     metadata = {
         "run_id": run_id,
