@@ -928,8 +928,8 @@ def execute_cv_regenerate_once(
             )
         )
         render_acceptance = dict(generation.get("render_acceptance") or {})
-        pdf_path = Path(str(render_acceptance.get("artifact_pdf_path") or artifact_dir / "cv.pdf"))
-        pdf_content = pdf_path.read_bytes() if pdf_path.is_file() else None
+        pdf_path_value = str(render_acceptance.get("artifact_pdf_path") or "").strip()
+        pdf_content = Path(pdf_path_value).read_bytes() if pdf_path_value and Path(pdf_path_value).is_file() else None
         fit_classification = str(
             analysis.get("fit_classification") or generation.get("fit_classification") or ""
         ).strip().lower()

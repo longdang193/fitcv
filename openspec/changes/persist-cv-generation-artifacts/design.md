@@ -22,13 +22,19 @@ See `proposal.md` for motivation. Existing generation results and validation qua
 
 1. **Use a dedicated append-only artifact record linked to protected artifact storage.** Store bytes in the existing protected run-artifact boundary and store metadata, checksums, lineage, and paths in the control-plane store. Reuse existing storage adapters where available; do not duplicate private CV content in operational logs. A dedicated record avoids treating invalid attempts as accepted versions or overloading validation quarantine semantics.
 
-2. **Capture at production boundaries.** Write Markdown immediately after materialization and before validation or replacement. Copy produced PDF bytes to a unique path before proof or acceptance checks. Record attempt kind (`initial`, `repair`, `regeneration`, `trim`) and parent artifact ID when applicable.
+2. **Capture at the earliest production boundary.** Write composed Markdown immediately after materialization and before structural or content validation. If validation raises after bytes exist, finalize the same immutable record with bounded validation status. Do not persist raw provider responses when no Markdown exists; persist metadata-only failure evidence instead. Copy produced PDF bytes to a unique path before proof or acceptance checks. Record attempt kind (`initial`, `repair`, `merge`, `regeneration`, `trim`) and parent artifact ID when applicable.
 
-3. **Separate artifact status from acceptance.** Use bounded statuses for `produced`, `invalid`, `failed`, and `unavailable`, plus validation and render diagnostics. A produced PDF that fails proof remains stored as `invalid`; a renderer failure with no bytes remains metadata-only as `failed` or `unavailable`. No fabricated bytes.
+3. **Allocate identity once and publish immutably.** Allocate stable attempt and artifact identities before capture, then reuse them for filenames, metadata, parent links, and replay detection. Do not derive attempt numbers by scanning files. Publish with no-overwrite semantics and use transactional insert-or-read behavior for the idempotency key. A file/metadata mismatch remains recoverable and visible; it never silently creates a second identity.
 
-4. **Use idempotent insertion without global coordination.** Derive an idempotency key from run/job lineage, attempt identity, artifact kind, and content checksum. Replaying the same capture returns the existing record; conflicting bytes for one key raise a bounded diagnostic. Unique artifact paths prevent cross-job overwrite.
+4. **Separate artifact status from acceptance.** Use bounded statuses for `produced`, `invalid`, `failed`, and `unavailable`, plus validation and render diagnostics. A produced PDF that fails proof remains stored as `invalid`; a renderer failure with no bytes remains metadata-only as `failed` or `unavailable`. No fabricated bytes. Status derives from complete proof evidence, not only render/page-fit fields.
 
-5. **Keep continuation local to each CV item.** Validation and render failures finalize that item's artifact records and let the existing per-item loop continue. Persistence errors remain visible and must not be converted into acceptance. No stage-wide abort is added for ordinary per-item validation or render failures.
+5. **Bind every PDF to its source Markdown.** Store the exact source Markdown artifact identity and checksum on each PDF record, including merge, regeneration, and trim outputs. Remove fallback reads of reusable `cv.pdf`; absent explicit renderer output means no PDF bytes were produced.
+
+6. **Use bounded safe metadata.** Apply one shared allowlist and size bound to validation, render, and terminal diagnostics. Keep status codes, rule IDs, bounded counters, checksums, approved provider/model IDs, and diagnostic references; exclude prompts, credentials, provider payloads, CV bodies, full Markdown, raw paths where not required, and raw exception text.
+
+7. **Keep continuation local to each CV item.** Validation and render failures finalize that item's artifact records and let the existing per-item loop continue. The artifact sink must support metadata-only terminal records when computation fails before a canonical result exists. Persistence errors remain visible and separate from acceptance, reporting, and follow-up event failures. Scheduling and immediate future settlement remain owned by the existing coordinator and issue #150; this change must not add a second worker pool or global lock.
+
+8. **Use existing run lifecycle for cleanup.** Link artifact records and protected files to run/job deletion and bounded retention. Cleanup removes private intermediate bytes and registry rows together where possible; any orphan is surfaced for bounded recovery rather than silently ignored.
 
 ## Risks / Trade-offs
 
@@ -36,13 +42,16 @@ See `proposal.md` for motivation. Existing generation results and validation qua
 - **Partial capture around process termination** -> persist at the earliest production boundary and mark incomplete records when metadata can be written without bytes.
 - **Schema or adapter mismatch** -> add migration and focused integration tests before changing generation call sites.
 - **Status confusion** -> keep artifact status separate from `generation_status`, current version, and submission clearance; document the mapping in the storage contract.
+- **Metadata leakage** -> apply the shared allowlist before control-plane writes and logs; test oversized and private fields.
+- **File/metadata crash gap** -> use immutable publication, idempotent insert-or-read, and recovery checks; do not add distributed coordination.
 
 ## Migration Plan
 
-1. Add storage schema/adapter and idempotency tests.
-2. Add Markdown capture, then PDF capture, behind existing generation paths.
-3. Backfill nothing; historical runs remain unchanged.
-4. Roll back call-site capture while retaining additive records and cleanup support if deployment fails.
+1. Add or extend storage schema/adapter, safe projection, retention linkage, and idempotency tests.
+2. Move Markdown capture to composition, then add explicit PDF capture/source binding behind existing generation paths.
+3. Add terminal metadata-only capture and coordinator integration without replacing the existing scheduler.
+4. Backfill nothing; historical runs remain unchanged.
+5. Roll back call-site capture while retaining additive records and cleanup support if deployment fails.
 
 ## Open Questions
 

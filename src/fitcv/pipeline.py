@@ -5256,7 +5256,14 @@ def run_pipeline(
             job_cv_generation_trace = cast(dict[str, Any] | None, state["job_cv_generation_trace"])
             generation_attempt_count = int(state.get("generation_attempt_count") or 1)
 
-            logger.error("[run_id=%s] Failed for %s: %s", run_id, job.get("job_url"), exc)
+            diagnostic_ref = hashlib.sha256(type(exc).__name__.encode("utf-8")).hexdigest()[:16]
+            logger.error(
+                "[run_id=%s] CV generation failed for %s (exception_type=%s, diagnostic_ref=%s)",
+                run_id,
+                job.get("job_url"),
+                type(exc).__name__,
+                diagnostic_ref,
+            )
             canonical_result = cast(dict[str, Any] | None, state.get("canonical_result"))
             persistence_result = (
                 transition_cv_generation_persistence_failed(canonical_result, message=str(exc))
@@ -5266,9 +5273,29 @@ def run_pipeline(
                 else None
             )
             failure_status = str((persistence_result or {}).get("status") or "generation_failed")
-            failure_result = persistence_result or canonical_result
-            if not isinstance(failure_result, dict):
-                return
+            failure_result = persistence_result or canonical_result or {
+                "status": "generation_failed",
+                "job_url": str(job.get("job_url") or ""),
+                "job_title": str(job.get("title") or job.get("job_title") or ""),
+                "fit_classification": fit,
+                "ranking_fit_label": _authoritative_ranking_fit_label(job, fit),
+                "structured_cv_initial": structured_cv_initial,
+                "validation_initial": validation_initial,
+                "structured_cv_final": structured_cv_final,
+                "markdown_final": markdown_final,
+                "validation": validation_initial or {"valid": False, "missing_sections": []},
+                "error": {
+                    "stage": "generation",
+                    "code": "generation_failed",
+                    "diagnostic_code": "generation_failed",
+                    "facts": {
+                        "diagnostic_ref": diagnostic_ref,
+                        "exception_type": type(exc).__name__,
+                    },
+                },
+                "llm_runtime_observations": job_llm_runtime_observations,
+                "cv_generation_trace": job_cv_generation_trace,
+            }
             failure_diagnostic = _build_cv_generation_failure_diagnostic(
                 generation_result=failure_result,
                 cv_generation_trace=job_cv_generation_trace,
@@ -5308,7 +5335,7 @@ def run_pipeline(
                 reporter.emit(
                     "layer4_cv_error",
                     "error",
-                    f"CV generation failed for {job.get('job_url')}: {exc}",
+                    f"CV generation failed for {job.get('job_url')} ({failure_diagnostic.get('code')})",
                     _bounded_event_payload(
                         event_name="cv_generation_decision",
                         event_family="decision",
@@ -5599,8 +5626,8 @@ def run_pipeline(
                 },
             )
             render_acceptance = dict(generation_result.get("render_acceptance") or {})
-            pdf_path = str(render_acceptance.get("artifact_pdf_path") or artifact_dir / "cv.pdf")
-            if os.path.isfile(pdf_path):
+            pdf_path = str(render_acceptance.get("artifact_pdf_path") or "").strip()
+            if pdf_path and os.path.isfile(pdf_path):
                 with open(pdf_path, "rb") as pdf_file:
                     pdf_content = pdf_file.read()
             else:
@@ -5779,57 +5806,14 @@ def run_pipeline(
                 reusable_record=reusable_record,
             )
 
-        compute_outcomes_by_index: dict[int, dict[str, Any]] = {}
-        if generation_runtime_by_index:
-            with ThreadPoolExecutor(max_workers=cv_generation_effective_concurrency) as executor:
-                generation_indexes = sorted(generation_runtime_by_index)
-                future_to_generation_index: dict[Future[dict[str, Any]], int] = {
-                    executor.submit(_compute_for_index, generation_index): generation_index
-                    for generation_index in generation_indexes
-                }
-                pending_futures = set(future_to_generation_index)
-                heartbeat_count = 0
-                heartbeat_started_monotonic = time.monotonic()
-                while pending_futures:
-                    completed_futures, pending_futures = wait(
-                        pending_futures,
-                        timeout=15.0,
-                        return_when=FIRST_COMPLETED,
-                    )
-                    if not completed_futures:
-                        heartbeat_count += 1
-                        if reporter is not None:
-                            reporter.emit(
-                                "cv_generation_heartbeat",
-                                "info",
-                                "CV generation in progress",
-                                {
-                                    "phase": "item_progress",
-                                    "generation_total": generation_total,
-                                    "completed_items": len(compute_outcomes_by_index),
-                                    "pending_items": len(pending_futures),
-                                    "heartbeat_count": heartbeat_count,
-                                    "elapsed_secs": int(
-                                        time.monotonic() - heartbeat_started_monotonic
-                                    ),
-                                    "heartbeat_interval_secs": 15,
-                                    "configured_concurrency": int(
-                                        configured_cv_generation_concurrency
-                                    ),
-                                    "cv_generation_concurrency_effective": int(
-                                        cv_generation_effective_concurrency
-                                    ),
-                                },
-                            )
-                        continue
-                    for future in completed_futures:
-                        generation_index = future_to_generation_index[future]
-                        try:
-                            compute_outcomes_by_index[generation_index] = future.result()
-                        except Exception as exc:
-                            compute_outcomes_by_index[generation_index] = {"_compute_exception": exc}
+        settled_results_by_index: dict[int, list[dict[str, Any]]] = {}
+        settled_debug_by_index: dict[int, list[dict[str, Any]]] = {}
 
-        for generation_index in sorted(generation_work_items_by_index):
+        def _settle_cv_generation_item(
+            generation_index: int,
+            compute_outcome_input: dict[str, Any],
+        ) -> None:
+            debug_count_before = len(cv_generation_debug_records)
             runtime = generation_runtime_by_index[generation_index]
             analysis_record = cast(dict[str, Any], runtime["analysis_record"])
             generation_state = cast(dict[str, Any], runtime["generation_state"])
@@ -5853,7 +5837,7 @@ def run_pipeline(
             generation_attempt_count = int(runtime["generation_attempt_count"])
             reuse_fingerprint = str(cv_generation_fingerprint_by_index.get(generation_index) or "").strip()
             try:
-                compute_outcome = compute_outcomes_by_index[generation_index]
+                compute_outcome = compute_outcome_input
                 compute_exception = cast(Exception | None, compute_outcome.get("_compute_exception"))
                 if compute_exception is not None:
                     raise compute_exception
@@ -5935,7 +5919,9 @@ def run_pipeline(
                                 analysis_record=analysis_record,
                                 debug_record=deferred_debug_record,
                             )
-                    continue
+                    settled_debug_by_index[generation_index] = cv_generation_debug_records[debug_count_before:]
+                    del cv_generation_debug_records[debug_count_before:]
+                    return
                 fit = str(canonical_outcome["fit"] or fit)
                 analysis_input_summary = cast(dict[str, Any], canonical_outcome["analysis_input_summary"])
                 evidence_used = cast(list[dict[str, Any]], canonical_outcome["evidence_used"])
@@ -5970,6 +5956,7 @@ def run_pipeline(
                 generation_state["job_cv_generation_trace"] = job_cv_generation_trace
                 generation_state["generation_attempt_count"] = generation_attempt_count
 
+                result_count_before = len(results)
                 should_continue, structured_cv_final, markdown_final = _execute_cv_generation_item(
                     generation_state=generation_state,
                     analysis_record=analysis_record,
@@ -5996,8 +5983,12 @@ def run_pipeline(
                     cv_generation_input_fingerprint=reuse_fingerprint or None,
                     pdf_content=cast(bytes | None, generation_state.get("pdf_content")),
                 )
+                settled_results_by_index[generation_index] = results[result_count_before:]
+                del results[result_count_before:]
+                settled_debug_by_index[generation_index] = cv_generation_debug_records[debug_count_before:]
+                del cv_generation_debug_records[debug_count_before:]
                 if should_continue:
-                    continue
+                    return
 
             except Exception as exc:  # per-job failure — log and skip, don't crash the run
                 _handle_cv_generation_failure(
@@ -6013,7 +6004,65 @@ def run_pipeline(
                     exc=exc,
                     cv_generation_input_fingerprint=reuse_fingerprint or None,
                 )
-                continue
+                settled_debug_by_index[generation_index] = cv_generation_debug_records[debug_count_before:]
+                del cv_generation_debug_records[debug_count_before:]
+                return
+
+        compute_outcomes_by_index: dict[int, dict[str, Any]] = {}
+        if generation_runtime_by_index:
+            with ThreadPoolExecutor(max_workers=cv_generation_effective_concurrency) as executor:
+                generation_indexes = sorted(generation_runtime_by_index)
+                future_to_generation_index: dict[Future[dict[str, Any]], int] = {
+                    executor.submit(_compute_for_index, generation_index): generation_index
+                    for generation_index in generation_indexes
+                }
+                pending_futures = set(future_to_generation_index)
+                heartbeat_count = 0
+                heartbeat_started_monotonic = time.monotonic()
+                while pending_futures:
+                    completed_futures, pending_futures = wait(
+                        pending_futures,
+                        timeout=15.0,
+                        return_when=FIRST_COMPLETED,
+                    )
+                    if not completed_futures:
+                        heartbeat_count += 1
+                        if reporter is not None:
+                            reporter.emit(
+                                "cv_generation_heartbeat",
+                                "info",
+                                "CV generation in progress",
+                                {
+                                    "phase": "item_progress",
+                                    "generation_total": generation_total,
+                                    "completed_items": len(compute_outcomes_by_index),
+                                    "pending_items": len(pending_futures),
+                                    "heartbeat_count": heartbeat_count,
+                                    "elapsed_secs": int(
+                                        time.monotonic() - heartbeat_started_monotonic
+                                    ),
+                                    "heartbeat_interval_secs": 15,
+                                    "configured_concurrency": int(
+                                        configured_cv_generation_concurrency
+                                    ),
+                                    "cv_generation_concurrency_effective": int(
+                                        cv_generation_effective_concurrency
+                                    ),
+                                },
+                            )
+                        continue
+                    for future in completed_futures:
+                        generation_index = future_to_generation_index[future]
+                        try:
+                            compute_outcome = future.result()
+                        except Exception as exc:
+                            compute_outcome = {"_compute_exception": exc}
+                        compute_outcomes_by_index[generation_index] = compute_outcome
+                        _settle_cv_generation_item(generation_index, compute_outcome)
+
+        for generation_index in sorted(generation_work_items_by_index):
+            results.extend(settled_results_by_index.get(generation_index, []))
+            cv_generation_debug_records.extend(settled_debug_by_index.get(generation_index, []))
 
         set_span_attributes(
             {

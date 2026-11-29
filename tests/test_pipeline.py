@@ -1627,7 +1627,7 @@ def test_stage_transition_artifacts_include_ranking_and_cv_generation_prompt_pro
     ranking_summary = artifacts["stages"]["ranking"]["decision_summary"]
     assert ranking_summary["ranking_prompt_id"] == "ranking.ai_score.v1"
     assert ranking_summary["ranking_prompt_template_path"] == "ranking_ai_score_v1.md"
-    assert ranking_summary["ai_score_model"] == "cx/gpt-5.6-luna"
+    assert ranking_summary["ai_score_model"] == "cx/gpt-6-luna"
     assert ranking_summary["ranking_prompt_customized"] is True
     assert ranking_summary["ranking_prompt_replacement_sha256"] == expected_hash
     assert ranking_summary["ranking_prompt_replacement_char_count"] == len(prompt_replacement)
@@ -5335,7 +5335,11 @@ def test_run_pipeline_cv_generation_parallel_completion_preserves_deterministic_
     mock_build_feat.return_value = [job_a, job_b]
     mock_rank.return_value = [job_a, job_b]
 
+    settled_urls: list[str] = []
+    import threading
+
     def _create_version(*, job_url: str, **_: Any) -> dict[str, Any]:
+        settled_urls.append(job_url)
         suffix = "a" if job_url.endswith("job-a") else "b"
         return {"version_id": f"v-{suffix}", "generated_at": "2026-03-31T12:00:00+00:00"}
 
@@ -5345,8 +5349,7 @@ def test_run_pipeline_cv_generation_parallel_completion_preserves_deterministic_
         job = dict(analysis_record.get("job_snapshot") or {})
         job_url = str(job.get("job_url") or "")
         if job_url.endswith("job-a"):
-            import time as _time
-            _time.sleep(0.08)
+            threading.Event().wait(0.08)
         return _agentic_generation_result(
             markdown="# CV",
             job_url=job_url,
@@ -5385,6 +5388,7 @@ def test_run_pipeline_cv_generation_parallel_completion_preserves_deterministic_
     assert all(item.args != (0.25,) for item in mock_generation_sleep.call_args_list)
     debug_urls = [str(r.get("job_url") or "") for r in result["cv_generation_debug_records"]]
     assert debug_urls == [job_a["job_url"], job_b["job_url"]]
+    assert settled_urls == [job_b["job_url"], job_a["job_url"]]
     assert result["export_results"][0]["cv"]["provider"] == "openai_compatible"
 
 
@@ -6570,7 +6574,7 @@ def test_build_stage_transition_artifacts_enrich_decision_summary_includes_promp
     enrich_summary = artifacts["stages"]["enrich"]["decision_summary"]
     assert enrich_summary["enrich_prompt_id"] == "enrich.extraction.v1"
     assert enrich_summary["enrich_prompt_version"] == "v1"
-    assert enrich_summary["enrich_prompt_model"] == "cx/gpt-5.6-luna"
+    assert enrich_summary["enrich_prompt_model"] == "cx/gpt-6-luna"
 
 
 def test_build_stage_transition_artifacts_rule_filter_includes_marks_and_selected_filters() -> None:

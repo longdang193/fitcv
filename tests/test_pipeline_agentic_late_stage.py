@@ -69,7 +69,9 @@ def _write_review_pdf(generation_result: dict[str, Any]):
     generation_result["render_acceptance"] = render_acceptance
 
     def _generate(*, artifact_dir: str, **_: Any) -> dict[str, Any]:
-        Path(artifact_dir, "cv.pdf").write_bytes(pdf_content)
+        artifact_path = Path(artifact_dir, "attempt-001.pdf")
+        artifact_path.write_bytes(pdf_content)
+        generation_result["render_acceptance"]["artifact_pdf_path"] = str(artifact_path)
         return generation_result
 
     return _generate
@@ -1800,7 +1802,9 @@ def test_run_pipeline_routes_through_agentic_late_stage_when_enabled(
         side_effect=_wait_with_initial_timeout,
     ):
         def _generate_with_pdf(*, artifact_dir: str, **_: Any) -> dict[str, Any]:
-            Path(artifact_dir, "cv.pdf").write_bytes(pdf_content)
+            artifact_path = Path(artifact_dir, "attempt-001.pdf")
+            artifact_path.write_bytes(pdf_content)
+            agentic_generation_result["render_acceptance"]["artifact_pdf_path"] = str(artifact_path)
             return agentic_generation_result
 
         mock_agentic_generation.side_effect = _generate_with_pdf

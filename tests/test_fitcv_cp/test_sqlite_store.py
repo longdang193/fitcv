@@ -3541,12 +3541,24 @@ def test_delete_archived_runs_reports_bookmark_loss_and_cleans_zero_source_sugge
     sqlite_store.ingest_synonym_suggestions([
         {"synonym_type": "skills", "alias": "js", "canonical": "javascript", "run_id": run.run_id, "evidence": {}}
     ])
+    sqlite_store.insert_cv_generation_artifact(
+        _cv_generation_artifact_row(
+            Path("."),
+            run_id=run.run_id,
+            artifact_id="artifact-delete",
+            idempotency_key=f"{run.run_id}:job-cv:attempt-1:markdown",
+        )
+    )
+
+    assert [row["run_id"] for row in sqlite_store.list_cv_generation_artifacts()] == [run.run_id]
 
     summary = sqlite_store.delete_archived_runs("all", run_ids=[run.run_id])
 
     assert summary["deleted_count"] == 1
     assert summary["deleted_bookmark_count"] == 1
     assert summary["deleted_synonym_suggestion_count"] == 1
+    assert summary["deleted_cv_generation_artifact_count"] == 1
+    assert sqlite_store.list_cv_generation_artifacts(run_id=run.run_id) == []
 
 def test_preview_delete_archived_runs_reports_missing_active_and_bookmark_counts() -> None:
     archived = _make_run("run-delete-preview-archived")

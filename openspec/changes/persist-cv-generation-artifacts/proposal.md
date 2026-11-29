@@ -2,14 +2,17 @@
 
 ## Why
 
-CV generation currently keeps some Markdown and PDF candidates in mutable or temporary locations, then lets validation, repair, rendering, or acceptance decisions discard or overwrite them. This blocks diagnosis and prevents later inspection of failed attempts even when artifact bytes were produced.
+CV generation now captures some candidates, but capture occurs too late for validation exceptions and does not reliably preserve identity, status, lineage, or replay safety. Mutable paths, unbounded metadata, stale PDF fallbacks, and missing retention links can still hide produced bytes or expose private content.
 
 ## What Changes
 
 - Add append-only records for each produced Markdown and PDF candidate, with run/job lineage, attempt identity, checksum, and status.
-- Persist each Markdown candidate before validation, repair replacement, regeneration replacement, or final acceptance.
-- Persist every produced PDF under a unique artifact identity, including invalid or proof-failed output; record failed or unavailable rendering when no PDF bytes exist.
-- Keep per-job generation moving after validation or render failures, while preserving existing bounded retry behavior.
+- Allocate one stable attempt identity per logical generation operation and reuse it for filenames, metadata, replay detection, and parent lineage.
+- Persist each composed Markdown candidate before structural or content validation, repair replacement, regeneration replacement, or final acceptance.
+- Persist every produced PDF under a unique artifact identity explicitly bound to the Markdown consumed by that render; record failed or unavailable rendering when no PDF bytes exist.
+- Project validation, render, and diagnostic metadata through one bounded allowlist; keep CV bytes only in protected artifact storage.
+- Link intermediate artifacts to existing run retention and deletion; recover or surface file/metadata publication gaps without a global lock or new service.
+- Keep per-job generation moving after validation or render failures, while preserving existing bounded retry behavior and independent item settlement.
 - Keep current acceptance, current-version selection, submission clearance, and normal download restrictions unchanged.
 
 ## Capabilities
@@ -24,4 +27,4 @@ CV generation currently keeps some Markdown and PDF candidates in mutable or tem
 
 ## Impact
 
-Affected areas: `src/fitcv/agentic_cv_generation.py`, `src/fitcv/cv_generator.py`, `src/fitcv/pipeline.py`, `src/fitcv_cp/sqlite_store.py`, protected run-artifact storage, and focused generation/persistence tests. No provider change, acceptance-gate weakening, unbounded retry, global render lock, credential change, or new dependency is included.
+Affected areas: `src/fitcv/agentic_cv_generation.py`, `src/fitcv/cv_generator.py`, `src/fitcv/pipeline.py`, `src/fitcv/worker_job.py`, `src/fitcv_cp/sqlite_store.py`, protected run-artifact storage, retention/deletion hooks, and focused generation/persistence tests. Item scheduling remains owned by the existing pipeline coordinator and issue #150; this change supplies durable idempotent capture and terminal metadata. No provider change, acceptance-gate weakening, unbounded retry, global render lock, credential change, or new dependency is included.

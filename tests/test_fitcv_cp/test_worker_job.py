@@ -437,7 +437,9 @@ def test_execute_cv_regenerate_once_invokes_canonical_generator_and_persists_str
         },
     }
     def generate_with_pdf(*_args, **kwargs):
-        Path(kwargs["artifact_dir"], "cv.pdf").write_bytes(pdf_bytes)
+        artifact_path = Path(kwargs["artifact_dir"], "attempt-001.pdf")
+        artifact_path.write_bytes(pdf_bytes)
+        generation["render_acceptance"]["artifact_pdf_path"] = str(artifact_path)
         return generation
 
     with patch("fitcv_cp.worker_job.get_run", return_value=run), \

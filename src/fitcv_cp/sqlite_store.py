@@ -8986,6 +8986,7 @@ def _ensure_cv_generation_artifacts_table(conn: sqlite3.Connection) -> None:
             validation_json TEXT CHECK (validation_json IS NULL OR json_valid(validation_json)),
             render_json TEXT CHECK (render_json IS NULL OR json_valid(render_json)),
             diagnostics_json TEXT NOT NULL CHECK (json_valid(diagnostics_json)),
+            provider_id TEXT, model TEXT, input_fingerprint TEXT,
             idempotency_key TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL,
             immutable INTEGER NOT NULL DEFAULT 1 CHECK (immutable = 1),
             CHECK (artifact_status IN ('failed', 'unavailable') OR artifact_path IS NOT NULL)
@@ -8998,6 +8999,10 @@ def _ensure_cv_generation_artifacts_table(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS ix_cv_generation_artifacts_job ON cv_generation_artifacts(run_job_id, created_at)"
     )
+    columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(cv_generation_artifacts)")}
+    for name in ("provider_id", "model", "input_fingerprint"):
+        if name not in columns:
+            conn.execute(f"ALTER TABLE cv_generation_artifacts ADD COLUMN {name} TEXT")
 
 def _ensure_cv_validation_quarantine_table(conn: sqlite3.Connection) -> None:
     conn.execute(
@@ -13263,6 +13268,15 @@ def delete_archived_runs(
             bookmark_count = int(conn.execute(
                 f"SELECT COUNT(*) FROM bookmarks WHERE run_id IN ({placeholders})", eligible
             ).fetchone()[0])
+        deleted_cv_generation_artifacts = 0
+        if eligible:
+            placeholders = ",".join("?" for _ in eligible)
+            deleted_cv_generation_artifacts = int(
+                conn.execute(
+                    f"DELETE FROM cv_generation_artifacts WHERE run_id IN ({placeholders})",
+                    eligible,
+                ).rowcount
+            )
         conn.executemany("DELETE FROM pipeline_runs WHERE run_id=?", [(value,) for value in eligible])
         deleted_suggestions = conn.execute(
             """DELETE FROM synonym_suggestions
@@ -13287,6 +13301,7 @@ def delete_archived_runs(
         "blocked_run_ids": [],
         "deleted_bookmark_count": bookmark_count,
         "deleted_synonym_suggestion_count": deleted_suggestions,
+        "deleted_cv_generation_artifact_count": deleted_cv_generation_artifacts,
         "filesystem_cleanup_failed_run_ids": cleanup_failed_run_ids,
         "filesystem_cleanup_error_code": (
             "run_files_cleanup_failed" if cleanup_failed_run_ids else None
@@ -15038,6 +15053,48 @@ def _quarantine_json(value: Any) -> str:
     return json.dumps(value if value is not None else {}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+_ARTIFACT_METADATA_LIMIT = 4096
+_ARTIFACT_VALIDATION_KEYS = {
+    "valid", "missing_sections", "failed_rule_ids", "first_failing_section_key",
+    "status", "quality_flags", "markdown_quality_review_flags", "diagnostic_code",
+}
+_ARTIFACT_RENDER_KEYS = {
+    "render_status", "renderer_status", "page_count", "page_fit_status", "artifact_checksum",
+    "content_sha256", "template_sha256", "render_config_fingerprint", "renderer_contract_version",
+    "diagnostic_code", "error_code", "reference_layout_status", "expected_text_status",
+}
+
+
+def _bounded_artifact_metadata(value: Any, *, allowed_keys: set[str] | None = None) -> Any:
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        output: dict[str, Any] = {}
+        for key, item in value.items():
+            name = str(key)
+            if allowed_keys is not None and name not in allowed_keys:
+                continue
+            if name.lower() in {"prompt", "messages", "api_key", "authorization", "content", "markdown", "structured_cv", "payload", "exception", "error_message"}:
+                continue
+            clean = _bounded_artifact_metadata(item)
+            if clean is not None:
+                output[name] = clean
+        return output
+    if isinstance(value, (list, tuple)):
+        return [_bounded_artifact_metadata(item) for item in list(value)[:32]]
+    if isinstance(value, (str, int, float, bool)):
+        return value if not isinstance(value, str) else value[:256]
+    return str(type(value).__name__)
+
+
+def _artifact_metadata_json(value: Any, *, allowed_keys: set[str] | None = None) -> str:
+    clean = _bounded_artifact_metadata(value, allowed_keys=allowed_keys)
+    encoded = _quarantine_json(clean)
+    if len(encoded) <= _ARTIFACT_METADATA_LIMIT:
+        return encoded
+    return _quarantine_json({"truncated": True})
+
+
 def insert_cv_generation_artifact(row: dict[str, Any], *_args: Any, **_kwargs: Any) -> dict[str, Any]:
     artifact_id = str(row.get("artifact_id") or uuid.uuid4()).strip()
     attempt_id = str(row.get("attempt_id") or "").strip()
@@ -15068,6 +15125,9 @@ def insert_cv_generation_artifact(row: dict[str, Any], *_args: Any, **_kwargs: A
         "byte_length": int(row["byte_length"]) if row.get("byte_length") is not None else None,
         "content_checksum": str(row.get("content_checksum") or "").strip() or None,
         "validation": validation, "render": render, "diagnostics": diagnostics,
+        "provider_id": str(row.get("provider_id") or "").strip() or None,
+        "model": str(row.get("model") or "").strip() or None,
+        "input_fingerprint": str(row.get("input_fingerprint") or "").strip() or None,
         "idempotency_key": idempotency_key, "created_at": created_at,
     }
     db_path = Path(_kwargs.get("database_path") or _local_sqlite_path())
@@ -15078,16 +15138,26 @@ def insert_cv_generation_artifact(row: dict[str, Any], *_args: Any, **_kwargs: A
         if existing is not None:
             existing_payload = _decode_cv_generation_artifact_row(existing)
             comparable = ("run_id", "run_job_id", "attempt_id", "attempt_number", "attempt_kind", "parent_artifact_id", "artifact_type", "artifact_status", "artifact_path", "byte_length", "content_checksum")
-            if any(existing_payload.get(key) != payload.get(key) for key in comparable): raise ValueError("cv_generation_artifact_conflict")
-            return existing_payload
-        conn.execute("""INSERT INTO cv_generation_artifacts (artifact_id, run_id, run_job_id, job_url, attempt_id, attempt_number, attempt_kind, parent_artifact_id, artifact_type, artifact_status, artifact_path, byte_length, content_checksum, validation_json, render_json, diagnostics_json, idempotency_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", (payload["artifact_id"], payload["run_id"], payload["run_job_id"], payload["job_url"], payload["attempt_id"], payload["attempt_number"], payload["attempt_kind"], payload["parent_artifact_id"], payload["artifact_type"], payload["artifact_status"], payload["artifact_path"], payload["byte_length"], payload["content_checksum"], _quarantine_json(validation), _quarantine_json(render), _quarantine_json(diagnostics), payload["idempotency_key"], payload["created_at"]))
+            if any(existing_payload.get(key) != payload.get(key) for key in comparable):
+                raise ValueError("cv_generation_artifact_conflict")
+            if (validation is not None or render is not None or diagnostics) and (
+                existing_payload.get("validation") in (None, {}) and existing_payload.get("render") in (None, {})
+            ):
+                conn.execute(
+                    "UPDATE cv_generation_artifacts SET validation_json = ?, render_json = ?, diagnostics_json = ?, artifact_status = ? WHERE idempotency_key = ?",
+                    (_artifact_metadata_json(validation, allowed_keys=_ARTIFACT_VALIDATION_KEYS), _artifact_metadata_json(render, allowed_keys=_ARTIFACT_RENDER_KEYS), _artifact_metadata_json(diagnostics), payload["artifact_status"], idempotency_key),
+                )
+                conn.commit()
+                existing = conn.execute("SELECT * FROM cv_generation_artifacts WHERE idempotency_key = ?", (idempotency_key,)).fetchone()
+            return _decode_cv_generation_artifact_row(existing)
+        conn.execute("""INSERT OR IGNORE INTO cv_generation_artifacts (artifact_id, run_id, run_job_id, job_url, attempt_id, attempt_number, attempt_kind, parent_artifact_id, artifact_type, artifact_status, artifact_path, byte_length, content_checksum, validation_json, render_json, diagnostics_json, provider_id, model, input_fingerprint, idempotency_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", (payload["artifact_id"], payload["run_id"], payload["run_job_id"], payload["job_url"], payload["attempt_id"], payload["attempt_number"], payload["attempt_kind"], payload["parent_artifact_id"], payload["artifact_type"], payload["artifact_status"], payload["artifact_path"], payload["byte_length"], payload["content_checksum"], _artifact_metadata_json(validation, allowed_keys=_ARTIFACT_VALIDATION_KEYS), _artifact_metadata_json(render, allowed_keys=_ARTIFACT_RENDER_KEYS), _artifact_metadata_json(diagnostics), payload["provider_id"], payload["model"], payload["input_fingerprint"], payload["idempotency_key"], payload["created_at"]))
         conn.commit()
-        stored = conn.execute("SELECT * FROM cv_generation_artifacts WHERE artifact_id = ?", (artifact_id,)).fetchone()
+        stored = conn.execute("SELECT * FROM cv_generation_artifacts WHERE idempotency_key = ?", (idempotency_key,)).fetchone()
     return _decode_cv_generation_artifact_row(stored)
 
 def _decode_cv_generation_artifact_row(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
     get = row.get if isinstance(row, dict) else row.__getitem__
-    return {"artifact_id": get("artifact_id"), "run_id": get("run_id"), "run_job_id": get("run_job_id"), "job_url": get("job_url"), "attempt_id": get("attempt_id"), "attempt_number": int(get("attempt_number")), "attempt_kind": get("attempt_kind"), "parent_artifact_id": get("parent_artifact_id"), "artifact_type": get("artifact_type"), "artifact_status": get("artifact_status"), "artifact_path": get("artifact_path"), "byte_length": get("byte_length"), "content_checksum": get("content_checksum"), "validation": _decode_json_or_none(get("validation_json")), "render": _decode_json_or_none(get("render_json")), "diagnostics": _decode_json_or_none(get("diagnostics_json")) or [], "idempotency_key": get("idempotency_key"), "created_at": get("created_at")}
+    return {"artifact_id": get("artifact_id"), "run_id": get("run_id"), "run_job_id": get("run_job_id"), "job_url": get("job_url"), "attempt_id": get("attempt_id"), "attempt_number": int(get("attempt_number")), "attempt_kind": get("attempt_kind"), "parent_artifact_id": get("parent_artifact_id"), "artifact_type": get("artifact_type"), "artifact_status": get("artifact_status"), "artifact_path": get("artifact_path"), "byte_length": get("byte_length"), "content_checksum": get("content_checksum"), "validation": _decode_json_or_none(get("validation_json")), "render": _decode_json_or_none(get("render_json")), "diagnostics": _decode_json_or_none(get("diagnostics_json")) or [], "provider_id": get("provider_id") if "provider_id" in row.keys() else None, "model": get("model") if "model" in row.keys() else None, "input_fingerprint": get("input_fingerprint") if "input_fingerprint" in row.keys() else None, "idempotency_key": get("idempotency_key"), "created_at": get("created_at")}
 
 def get_cv_generation_artifact(artifact_id: str, *_args: Any, **_kwargs: Any) -> dict[str, Any] | None:
     db_path = Path(_kwargs.get("database_path") or _local_sqlite_path())

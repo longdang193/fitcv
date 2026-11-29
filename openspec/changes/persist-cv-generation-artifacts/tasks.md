@@ -24,6 +24,17 @@
 
 - [x] 5.1 Run focused artifact-persistence, pipeline, renderer, and storage tests, then run the relevant full test subset; verify fresh output covers Markdown history, PDF history, idempotency, failure isolation, and strict acceptance.
 
+## 6. Review Corrections
+
+- [x] 6.1 Move Markdown capture to the first composed-output boundary before structural/content validation; verify validation exceptions retain exact bytes and no-provider-payload cases remain metadata-only.
+- [x] 6.2 Allocate stable attempt/artifact identity once per logical operation; publish without overwrite and make insert-or-read idempotent under replay and concurrent capture; verify conflict and crash-gap recovery tests.
+- [x] 6.3 Wire actual artifact status, attempt kind, parent identity, provider/model, input fingerprint, and explicit PDF-to-Markdown binding through initial, repair, merge, regeneration, and trim paths; verify stale `cv.pdf` fallback is not used.
+- [x] 6.4 Apply one bounded allowlist to artifact and terminal diagnostics; verify prompts, credentials, provider payloads, CV bodies, raw exception text, and oversized fields do not reach control-plane metadata or logs.
+- [x] 6.5 Bind intermediate files and registry rows to existing run retention/deletion; verify cleanup and orphan reporting without a new cleanup service.
+- [x] 6.6 Integrate artifact capture with independent per-item settlement; verify computation failure before canonical result creates a minimal terminal record and mixed batches settle completed items without waiting for slow items.
+- [x] 6.7 Re-run focused artifact, renderer, pipeline, worker, storage, privacy, idempotency, and cleanup tests; run strict OpenSpec validation and GitNexus change analysis, recording exact output.
+
 ## Workflow follow-up
 
+- Implement and verify review-correction tasks before archive.
 - Archive this change after implementation and review requirements are satisfied.

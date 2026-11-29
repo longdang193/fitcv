@@ -3589,9 +3589,6 @@ def render_cv_native_acceptance(
                     pdf_destination = destination / f"{artifact_name}-{uuid.uuid4().hex}.pdf"
                 pdf_destination.write_bytes(pdf_path.read_bytes())
                 result["artifact_pdf_path"] = str(pdf_destination)
-                if artifact_name == "cv" and not (destination / "cv.pdf").exists():
-                    pdf_destination.replace(destination / "cv.pdf")
-                    result["artifact_pdf_path"] = str(destination / "cv.pdf")
 
 
 def render_proof_matches(
