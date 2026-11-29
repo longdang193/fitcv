@@ -3571,9 +3571,19 @@ def _generate_fresh_from_analysis(
             latest_attempt = trace_payload["attempts"][-1]
             latest_attempt.setdefault("provider_status", "error")
             latest_attempt.setdefault("accepted_output_present", False)
+            runtime_failure = (
+                runtime_failure_evidence.get("failure")
+                if isinstance(runtime_failure_evidence, dict)
+                else None
+            )
+            runtime_code = (
+                runtime_failure.get("code")
+                if isinstance(runtime_failure, dict)
+                else None
+            )
             failure_error = _safe_failure_error(
                 stage=failure_stage,
-                code="generation_failed",
+                code=str(runtime_code or "generation_failed"),
                 detail=exc,
                 exc_type=type(exc).__name__,
             )

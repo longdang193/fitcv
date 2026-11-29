@@ -1019,7 +1019,7 @@ def test_generation_failure_preserves_repair_history_when_provider_retry_raises(
         "provenance": {"model": "cx/test-model", "response_id": None},
         "failure": {
             "stage": "adapter",
-            "code": "adapter_http_error",
+            "code": "routing_invalid",
             "provider_diagnostics": {
                 "status": 400,
                 "error_body": '{"code":"invalid_input"}',
@@ -1058,6 +1058,7 @@ def test_generation_failure_preserves_repair_history_when_provider_retry_raises(
     assert repair_summary["provider_retry_succeeded"] is False
     failed_attempt = result["cv_generation_trace"]["attempts"][-1]
     assert failed_attempt["provider_status"] == "error"
+    assert failed_attempt["error_code"] == "routing_invalid"
     assert failed_attempt["provider_diagnostics"]["request_id"] == "trace-http"
     assert failed_attempt["provider_diagnostics"]["payload_fingerprint"] == "a" * 64
     savings = result["cv_generation_trace"]["efficiency_summary"]["savings"]

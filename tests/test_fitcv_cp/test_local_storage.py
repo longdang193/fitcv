@@ -538,6 +538,47 @@ def test_integration_migration_rejects_empty_backoff_without_mutation(
     assert not paths.integration_migration_error_path.exists()
 
 
+def test_integration_migration_materializes_canonical_route_and_env_credential(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = _integration_migration_paths(tmp_path, monkeypatch)
+    paths.controller_overlay_path.write_text("version: 1\n", encoding="utf-8")
+    credentials: dict[str, str] = {}
+    monkeypatch.setenv("FITCV_LLM_API_KEY", "env-key-canary")
+    monkeypatch.setattr(
+        "fitcv_cp.local_credentials.get_credential",
+        lambda provider_id: credentials.get(provider_id, ""),
+    )
+    monkeypatch.setattr(
+        "fitcv_cp.local_credentials.set_credential",
+        lambda provider_id, value: credentials.__setitem__(provider_id, value),
+    )
+    monkeypatch.setattr(
+        "fitcv_cp.local_credentials.delete_credential",
+        lambda provider_id: credentials.pop(provider_id, None),
+    )
+
+    result = migrate_packaged_local_integration_state(paths)
+    target_provider_id = "custom-legacy-" + hashlib.sha256(
+        b"openai_compatible"
+    ).hexdigest()[:12]
+    store = ControlPlaneStore()
+    connection = store.get_api_provider_connection(target_provider_id)
+    models = store.list_api_provider_models(target_provider_id)
+    llm = load_llm_configuration()
+
+    assert result["status"] == "applied"
+    assert connection is not None
+    assert connection["base_url"] == "http://127.0.0.1:20128/v1"
+    assert connection["api_type"] == "responses"
+    assert len(models) == 1
+    assert models[0]["model_id"] == "cx/gpt-6-luna"
+    assert llm["default_model_ref"] == models[0]["model_record_id"]
+    assert llm["tasks"]["cv_generation_structured_write"]["model_ref"] == models[0]["model_record_id"]
+    assert credentials == {target_provider_id: "env-key-canary"}
+
+
 @pytest.mark.parametrize("failure_point", ["after_system_patch", "after_source_cleanup", "before_marker"])
 def test_integration_migration_rolls_back_revisioned_settings_and_sources(
     tmp_path: Path,

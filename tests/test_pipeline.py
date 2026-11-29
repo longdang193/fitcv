@@ -4230,7 +4230,7 @@ def test_run_pipeline_emits_cv_generation_item_observation_for_generation_failed
         validation=None,
         failure=LlmRuntimeFailure(
             stage="adapter",
-            code="adapter_http_error",
+            code="routing_invalid",
             message="http error",
             http_status=400,
             provider_diagnostics={
@@ -4348,7 +4348,7 @@ def test_run_pipeline_emits_cv_generation_item_observation_for_generation_failed
     assert result_events
     failure_diagnostic = result_events[-1][3]["output_snapshot"]["failure_diagnostic"]
     assert failure_diagnostic["stage"] == "generation"
-    assert failure_diagnostic["code"] == "generation_failed"
+    assert failure_diagnostic["code"] == "routing_invalid"
     assert len(failure_diagnostic["diagnostic_ref"]) == 16
     assert failure_diagnostic["provider"]["status"] == 400
     assert failure_diagnostic["provider"]["request_id"] == "trace-http"
@@ -4371,7 +4371,7 @@ def test_run_pipeline_emits_cv_generation_item_observation_for_generation_failed
     cv_generation_stage = pipeline_result["stage_transition_artifacts"]["stages"]["cv_generation"]
     assert cv_generation_stage["status"] == "failed"
     assert cv_generation_stage["stage_result"]["status"] == "failed"
-    assert cv_generation_stage["error_code"] == "generation_failed"
+    assert cv_generation_stage["error_code"] == "routing_invalid"
     assert len(cv_generation_stage["error_message"]) <= 128
     assert cv_generation_stage["evidence_ref"]["diagnostic_ref"] == failure_diagnostic["diagnostic_ref"]
 
@@ -4389,7 +4389,7 @@ def test_run_pipeline_emits_cv_generation_item_observation_for_generation_failed
 
     stage_summary = pipeline_result["stage_transition_artifacts"]["stages"]["cv_generation"]["llm_runtime_summary"]
     assert stage_summary["failed_total"] == 1
-    assert stage_summary["failure_counts_by_code"] == {"adapter_http_error": 1}
+    assert stage_summary["failure_counts_by_code"] == {"routing_invalid": 1}
     cv_generation_stage = pipeline_result["stage_transition_artifacts"]["stages"]["cv_generation"]
     assert cv_generation_stage["status"] == "failed"
     assert cv_generation_stage["stage_result"]["status"] == "failed"

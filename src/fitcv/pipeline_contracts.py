@@ -131,6 +131,8 @@ _DIAGNOSTIC_DEFINITIONS: tuple[DiagnosticDefinition, ...] = (
     _diagnostic_definition("pdf_render_failed", DiagnosticCategory.RENDERER, producer="renderer", precedence=60),
     _diagnostic_definition("provider_timeout", DiagnosticCategory.PROVIDER, producer="provider", precedence=70, retryable=True, terminal=False),
     _diagnostic_definition("provider_error", DiagnosticCategory.PROVIDER, producer="provider", precedence=71, retryable=True, terminal=False),
+    _diagnostic_definition("routing_invalid", DiagnosticCategory.PROVIDER, producer="routing", precedence=72),
+    _diagnostic_definition("credentials_missing", DiagnosticCategory.PROVIDER, producer="routing", precedence=73),
     _diagnostic_definition("timeout", DiagnosticCategory.PROVIDER, producer="provider", precedence=72, retryable=True, terminal=False),
     _diagnostic_definition("empty_output", DiagnosticCategory.GENERATION, producer="generator", precedence=80),
     _diagnostic_definition("generation_failed", DiagnosticCategory.GENERATION, producer="generator", precedence=81),
