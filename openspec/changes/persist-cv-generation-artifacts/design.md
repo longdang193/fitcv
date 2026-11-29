@@ -36,6 +36,20 @@ See `proposal.md` for motivation. Existing generation results and validation qua
 
 8. **Use existing run lifecycle for cleanup.** Link artifact records and protected files to run/job deletion and bounded retention. Cleanup removes private intermediate bytes and registry rows together where possible; any orphan is surfaced for bounded recovery rather than silently ignored.
 
+## Review Corrections
+
+The following rules close review findings without changing acceptance or adding a second orchestration layer:
+
+9. **Advance attempt sequence at the logical-operation boundary.** Allocate the next attempt number from run/job-owned state before local repair, merge, handoff, reuse, runtime-validation, or trim work. Never infer it by scanning filenames or reuse a parent number for a new candidate. The attempt identity, kind, parent identity, and path are fixed at allocation; only bounded terminal metadata may be enriched later.
+
+10. **Capture before every validator boundary.** Every path that can materialize Markdown must publish bytes before structural, content, grounding, runtime, or repair validation can raise. Validation then enriches the same record from `produced` to `invalid` or `failed`; an earlier `produced` state must not suppress later validation metadata. Trim and regeneration always create a new child record with explicit parent ID and source checksum.
+
+11. **Normalize persistence outcomes.** Use the storage contract's canonical artifact status values at every layer. A produced PDF with failed proof is `invalid`; no-byte renderer failure is `failed` or `unavailable`; metadata/file publication failure is a separate bounded persistence diagnostic and never silently changes bytes or triggers generation retry.
+
+12. **Settle each item independently.** Preparation, validation, rendering, and persistence exceptions become typed, bounded per-item terminal outcomes. They must not bypass the existing item-settlement path or abort unrelated items. Continue only within existing bounded retry limits; do not add unbounded retries, global locks, or stricter acceptance gates.
+
+13. **Require real bytes for final PDF eligibility.** A PDF can enter generated or submission-eligible state only when current PDF bytes exist, match the bound Markdown checksum, and satisfy canonical proof. Proof metadata without current bytes remains inspectable but ineligible.
+
 ## Risks / Trade-offs
 
 - **Protected artifact growth** -> retain metadata and checksums in the control plane, use existing retention/cleanup policy for bytes, and avoid SQLite blob duplication.

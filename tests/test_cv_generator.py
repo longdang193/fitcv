@@ -155,18 +155,20 @@ def test_final_artifact_acceptance_requires_native_one_page_proof() -> None:
         content_valid=True,
         render_acceptance={"render_status": "pass", "page_count": 2, "page_fit_status": "fail"},
     )
+    pdf_bytes = b"%PDF-1.7\nfixture\n"
     assert final_artifact_acceptance_passes(
         content_valid=True,
         render_acceptance={
             "render_status": "pass",
             "page_count": 1,
             "page_fit_status": "pass",
-            "artifact_checksum": "a" * 64,
+            "artifact_checksum": hashlib.sha256(pdf_bytes).hexdigest(),
             "content_sha256": "c" * 64,
             "template_sha256": "t" * 64,
             "render_config_fingerprint": "r" * 64,
             "renderer_contract_version": "fitcv_native_render_v1",
         },
+        artifact_bytes=pdf_bytes,
     )
 
 

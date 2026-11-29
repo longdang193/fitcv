@@ -1644,6 +1644,11 @@ def _build_cv_generation_debug_payload(
             trace_id=record.get("trace_id"),
             page_fit_status=record.get("page_fit_status"),
             render_acceptance=record.get("render_acceptance"),
+            artifact_bytes=(
+                Path(str((record.get("render_acceptance") or {}).get("artifact_pdf_path"))).read_bytes()
+                if Path(str((record.get("render_acceptance") or {}).get("artifact_pdf_path") or "")).is_file()
+                else None
+            ),
         )
         for record in debug_records
         if str(record.get("status") or "").strip() == "accepted"
@@ -1652,6 +1657,11 @@ def _build_cv_generation_debug_payload(
             content_acceptance=True,
             page_fit_status=record.get("page_fit_status"),
             render_acceptance=record.get("render_acceptance"),
+            artifact_bytes=(
+                Path(str((record.get("render_acceptance") or {}).get("artifact_pdf_path"))).read_bytes()
+                if Path(str((record.get("render_acceptance") or {}).get("artifact_pdf_path") or "")).is_file()
+                else None
+            ),
         )
         and render_proof_is_verified(record.get("render_acceptance"), content_checksum=record.get("content_checksum"))
     ]

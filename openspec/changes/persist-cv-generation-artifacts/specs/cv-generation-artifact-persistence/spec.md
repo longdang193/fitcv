@@ -43,6 +43,10 @@ The system SHALL persist every produced PDF under a unique artifact identity bef
 ### Requirement: Attempt identity is stable and publication is immutable
 The system SHALL allocate one stable identity per logical attempt and use it for artifact paths, metadata, lineage, and replay detection.
 
+#### Scenario: Local repair creates another candidate
+- **WHEN** a local repair, merge, handoff, runtime-validation, reuse, regeneration, or trim path materializes a new Markdown candidate
+- **THEN** it receives the next run/job-owned attempt number and a new artifact identity; the parent attempt number is never reused and filenames are not scanned to allocate identity
+
 #### Scenario: Same capture is replayed
 - **WHEN** the same logical capture is replayed after partial completion
 - **THEN** persistence reuses the same attempt/artifact identity without overwriting bytes or creating a duplicate record
@@ -73,6 +77,14 @@ The system SHALL prevent duplicate insertion of the same capture and SHALL preve
 - **WHEN** a capture reuses an idempotency identity with different bytes
 - **THEN** persistence rejects the conflict with a bounded diagnostic and preserves the original artifact
 
+#### Scenario: Validation enriches an existing record
+- **WHEN** a previously persisted candidate later fails structural, content, grounding, runtime, or repair validation
+- **THEN** persistence enriches that candidate with bounded validation metadata and transitions its artifact status from `produced` to `invalid` or `failed` without replacing bytes or suppressing the diagnostic
+
+#### Scenario: Persistence cannot complete
+- **WHEN** bytes or metadata publication fails after a candidate exists
+- **THEN** the item records a bounded persistence diagnostic, retains any successfully published bytes, and does not retry generation solely because persistence failed
+
 ### Requirement: Artifact failures do not stop unrelated CV items
 The system SHALL finalize per-item artifact status after validation or rendering failure and continue existing per-item processing without weakening bounded retry behavior.
 
@@ -88,12 +100,27 @@ The system SHALL finalize per-item artifact status after validation or rendering
 - **WHEN** an item fails before a canonical CV result exists
 - **THEN** the system writes a minimal terminal metadata record with run/job identity, attempt identity, typed failure, and diagnostic reference, then settles unrelated items independently
 
+#### Scenario: Preparation fails before item execution
+- **WHEN** item preparation or provider setup raises before generation starts
+- **THEN** the existing per-item settlement path records a typed bounded terminal failure and continues unrelated items without converting the whole stage into one generic failure
+
 ### Requirement: Retention does not grant acceptance
 The system SHALL keep persisted artifact status separate from accepted-version and submission-clearance decisions.
 
 #### Scenario: Invalid candidate is inspected
 - **WHEN** a persisted candidate has validation or render status `invalid`, `failed`, or `unavailable`
 - **THEN** it remains inspectable through protected diagnostic access but is not promoted to current accepted version or normal submission/download paths
+
+### Requirement: Final PDF eligibility requires current bytes and matching proof
+The system SHALL require actual current PDF bytes, source Markdown identity/checksum, and canonical proof before generated or submission-eligible status is assigned.
+
+#### Scenario: Proof exists without current PDF bytes
+- **WHEN** proof metadata exists but the current render produced no retrievable PDF bytes
+- **THEN** the artifact remains inspectable with `failed` or `unavailable` render status and cannot become generated, accepted, or submission-eligible
+
+#### Scenario: PDF proof fails after bytes are copied
+- **WHEN** current PDF bytes are present but page-fit, visibility, checksum, or other proof fails
+- **THEN** bytes remain retrievable with status `invalid`, while acceptance and submission remain blocked
 
 ### Requirement: Intermediate artifacts follow run retention
 The system SHALL bind intermediate artifact bytes and metadata to existing run/job retention and deletion lifecycle.

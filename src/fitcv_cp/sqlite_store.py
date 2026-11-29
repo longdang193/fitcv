@@ -15057,11 +15057,13 @@ _ARTIFACT_METADATA_LIMIT = 4096
 _ARTIFACT_VALIDATION_KEYS = {
     "valid", "missing_sections", "failed_rule_ids", "first_failing_section_key",
     "status", "quality_flags", "markdown_quality_review_flags", "diagnostic_code",
+    "validation_execution_failed",
 }
 _ARTIFACT_RENDER_KEYS = {
     "render_status", "renderer_status", "page_count", "page_fit_status", "artifact_checksum",
     "content_sha256", "template_sha256", "render_config_fingerprint", "renderer_contract_version",
     "diagnostic_code", "error_code", "reference_layout_status", "expected_text_status",
+    "source_markdown_artifact_id", "source_markdown_checksum",
 }
 
 
@@ -15137,15 +15139,26 @@ def insert_cv_generation_artifact(row: dict[str, Any], *_args: Any, **_kwargs: A
         existing = conn.execute("SELECT * FROM cv_generation_artifacts WHERE idempotency_key = ?", (idempotency_key,)).fetchone()
         if existing is not None:
             existing_payload = _decode_cv_generation_artifact_row(existing)
-            comparable = ("run_id", "run_job_id", "attempt_id", "attempt_number", "attempt_kind", "parent_artifact_id", "artifact_type", "artifact_status", "artifact_path", "byte_length", "content_checksum")
+            comparable = ("run_id", "run_job_id", "attempt_id", "attempt_number", "attempt_kind", "parent_artifact_id", "artifact_type", "artifact_path", "byte_length", "content_checksum")
             if any(existing_payload.get(key) != payload.get(key) for key in comparable):
                 raise ValueError("cv_generation_artifact_conflict")
-            if (validation is not None or render is not None or diagnostics) and (
-                existing_payload.get("validation") in (None, {}) and existing_payload.get("render") in (None, {})
-            ):
+            status_rank = {"produced": 0, "unavailable": 1, "invalid": 2, "failed": 3}
+            existing_status = str(existing_payload.get("artifact_status") or "produced")
+            merged_status = max((existing_status, payload["artifact_status"]), key=lambda item: status_rank.get(item, 0))
+            merged_validation = existing_payload.get("validation")
+            if validation is not None:
+                merged_validation = {**(merged_validation or {}), **dict(validation)} if isinstance(validation, dict) else validation
+            merged_render = existing_payload.get("render")
+            if render is not None:
+                merged_render = {**(merged_render or {}), **dict(render)} if isinstance(render, dict) else render
+            merged_diagnostics = []
+            for item in [*(existing_payload.get("diagnostics") or []), *(diagnostics or [])]:
+                if item not in merged_diagnostics:
+                    merged_diagnostics.append(item)
+            if validation is not None or render is not None or diagnostics or merged_status != existing_status:
                 conn.execute(
                     "UPDATE cv_generation_artifacts SET validation_json = ?, render_json = ?, diagnostics_json = ?, artifact_status = ? WHERE idempotency_key = ?",
-                    (_artifact_metadata_json(validation, allowed_keys=_ARTIFACT_VALIDATION_KEYS), _artifact_metadata_json(render, allowed_keys=_ARTIFACT_RENDER_KEYS), _artifact_metadata_json(diagnostics), payload["artifact_status"], idempotency_key),
+                    (_artifact_metadata_json(merged_validation, allowed_keys=_ARTIFACT_VALIDATION_KEYS), _artifact_metadata_json(merged_render, allowed_keys=_ARTIFACT_RENDER_KEYS), _artifact_metadata_json(merged_diagnostics), merged_status, idempotency_key),
                 )
                 conn.commit()
                 existing = conn.execute("SELECT * FROM cv_generation_artifacts WHERE idempotency_key = ?", (idempotency_key,)).fetchone()

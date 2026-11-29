@@ -4135,10 +4135,14 @@ def test_build_cv_generation_debug_payload_preserves_effort_and_page_fit_telemet
     assert trace["efficiency_summary"]["human_action_count"] == 1
 
 
-def test_build_cv_generation_debug_payload_persists_render_acceptance_on_artifact() -> None:
+def test_build_cv_generation_debug_payload_persists_render_acceptance_on_artifact(tmp_path: Path) -> None:
     from types import SimpleNamespace
 
     from fitcv_cp.worker_job import _build_cv_generation_debug_payload
+
+    pdf_bytes = b"%PDF-1.7\nfixture\n"
+    pdf_path = tmp_path / "accepted.pdf"
+    pdf_path.write_bytes(pdf_bytes)
 
     payload = json.loads(
         _build_cv_generation_debug_payload(
@@ -4157,11 +4161,12 @@ def test_build_cv_generation_debug_payload_persists_render_acceptance_on_artifac
                             "renderer_status": "rendered",
                             "page_count": 1,
                             "page_fit_status": "pass",
-                            "artifact_checksum": "a" * 64,
+                            "artifact_checksum": hashlib.sha256(pdf_bytes).hexdigest(),
                             "content_sha256": "b" * 64,
                             "template_sha256": "c" * 64,
                             "render_config_fingerprint": "d" * 64,
                             "renderer_contract_version": "fitcv_native_render_v1",
+                            "artifact_pdf_path": str(pdf_path),
                         },
                     }
                 ],

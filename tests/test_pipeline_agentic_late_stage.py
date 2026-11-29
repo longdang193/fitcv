@@ -2500,12 +2500,16 @@ def test_generate_from_analysis_reuses_exact_canonical_result(
     mock_render_cv_native_acceptance: MagicMock,
     mock_generate_cv: MagicMock,
     mock_run_all_validations: MagicMock,
+    tmp_path: Path,
 ) -> None:
     analysis_record = _minimal_analysis_record()
     analysis_record["analysis_input_fingerprint"] = "analysis::reuse"
     config = _minimal_config()
     config["cv"]["final_artifact_acceptance"] = {"enabled": True}
     markdown = "# Test Candidate\n## Experience\nBuilt grounded reporting workflows.\n## Skills\nSQL"
+    pdf_bytes = b"%PDF-1.7\nfixture\n"
+    pdf_path = tmp_path / "fresh.pdf"
+    pdf_path.write_bytes(pdf_bytes)
     validation = {
         "valid": True,
         "missing_sections": [],
@@ -2528,7 +2532,8 @@ def test_generate_from_analysis_reuses_exact_canonical_result(
         "renderer_status": "rendered",
         "page_count": 1,
         "page_fit_status": "pass",
-        "artifact_checksum": "a" * 64,
+        "artifact_checksum": hashlib.sha256(pdf_bytes).hexdigest(),
+        "artifact_pdf_path": str(pdf_path),
         "content_sha256": hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
         "template_sha256": generation_module._template_sha256(config),
         "render_config_fingerprint": generation_module._render_config_fingerprint(config),
@@ -2675,6 +2680,7 @@ def test_reuse_with_failed_rerender_is_generation_failed_without_provider_call(
     mock_render_cv_native_acceptance: MagicMock,
     mock_generate_cv: MagicMock,
     mock_run_all_validations: MagicMock,
+    tmp_path: Path,
 ) -> None:
     analysis_record = _minimal_analysis_record()
     config = _minimal_config()
@@ -2696,12 +2702,16 @@ def test_reuse_with_failed_rerender_is_generation_failed_without_provider_call(
         "markdown": "# Test Candidate\n## Experience\nBuilt grounded reporting workflows.\n## Skills\nSQL",
     }
     markdown = mock_generate_cv.return_value["markdown"]
+    pdf_bytes = b"%PDF-1.7\nfixture\n"
+    pdf_path = tmp_path / "fresh.pdf"
+    pdf_path.write_bytes(pdf_bytes)
     mock_render_cv_native_acceptance.return_value = {
         "render_status": "pass",
         "renderer_status": "rendered",
         "page_count": 1,
         "page_fit_status": "pass",
-        "artifact_checksum": "a" * 64,
+        "artifact_checksum": hashlib.sha256(pdf_bytes).hexdigest(),
+        "artifact_pdf_path": str(pdf_path),
         "content_sha256": hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
         "template_sha256": generation_module._template_sha256(config),
         "render_config_fingerprint": generation_module._render_config_fingerprint(config),

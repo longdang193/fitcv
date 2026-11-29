@@ -95,6 +95,15 @@ from fitcv.validator import (
 )
 DEFAULT_MAX_SUMMARY_LINES = 3
 CV_CONTENT_PLAN_VERSION = "cv_content_plan_v1"
+
+def _render_artifact_bytes(render_acceptance: dict[str, Any] | None) -> bytes | None:
+    path = str((render_acceptance or {}).get("artifact_pdf_path") or "").strip()
+    if not path:
+        return None
+    try:
+        return Path(path).read_bytes()
+    except OSError:
+        return None
 def _build_cv_artifact_capture(
     artifact_dir: str | Path | None,
     artifact_context: dict[str, Any] | None,
@@ -105,41 +114,49 @@ def _build_cv_artifact_capture(
     root.mkdir(parents=True, exist_ok=True)
     context = dict(artifact_context or {})
     last_markdown_artifact_id: str | None = None
-    next_number = max(
-        [
-            int(match.group(1))
-            for path in root.glob("attempt-*.md")
-            if (match := re.match(r"attempt-(\d+)\.md$", path.name))
-        ]
-        or [0]
-    ) + 1
+    last_markdown_checksum: str | None = None
+    known_attempts: dict[str, tuple[int, str | None]] = {}
+    try:
+        from fitcv_cp.sqlite_store import list_cv_generation_artifacts
+
+        existing = list_cv_generation_artifacts(
+            run_id=str(context.get("run_id") or "") or None,
+            run_job_id=str(context.get("run_job_id") or "") or None,
+            database_path=context.get("database_path"),
+        )
+        next_number = max((int(item.get("attempt_number") or 0) for item in existing), default=0) + 1
+    except Exception:
+        next_number = 1
 
     def capture(payload: dict[str, Any]) -> dict[str, Any] | None:
-        nonlocal last_markdown_artifact_id, next_number
+        nonlocal last_markdown_artifact_id, last_markdown_checksum, next_number
         artifact_type = str(payload.get("artifact_type") or "markdown").strip().lower()
-        attempt_number = int(payload.get("attempt_number") or (next_number if artifact_type == "markdown" else max(next_number - 1, 1)))
-        attempt_kind = str(payload.get("attempt_kind") or ("initial" if attempt_number == 1 else "repair"))
+        supplied_attempt_id = str(payload.get("attempt_id") or "").strip() or None
+        attempt_kind = str(payload.get("attempt_kind") or "repair").strip().lower()
         markdown = str(payload.get("markdown") or "")
-        attempt_id = str(payload.get("attempt_id") or "").strip() or str(
+        if supplied_attempt_id and supplied_attempt_id in known_attempts:
+            attempt_number, remembered_parent = known_attempts[supplied_attempt_id]
+        else:
+            requested_number = int(payload.get("attempt_number") or 0)
+            attempt_number = requested_number if requested_number >= next_number else next_number
+            if artifact_type != "markdown" and not requested_number:
+                attempt_number = max(next_number - 1, 1)
+            next_number = max(next_number, attempt_number + (1 if artifact_type == "markdown" else 0))
+            remembered_parent = last_markdown_artifact_id
+        attempt_id = supplied_attempt_id or str(
             uuid.uuid5(
                 uuid.NAMESPACE_URL,
                 f"fitcv:{context.get('run_id','')}:{context.get('run_job_id','')}:{attempt_number}:{attempt_kind}",
             )
         )
+        known_attempts.setdefault(attempt_id, (attempt_number, remembered_parent))
         artifact_path = str(payload.get("artifact_path") or "").strip() or None
         checksum = payload.get("content_checksum")
         if artifact_type == "markdown" and markdown:
             checksum = checksum or hashlib.sha256(markdown.encode("utf-8")).hexdigest()
-            while True:
-                candidate = root / f"attempt-{attempt_number:03d}.md"
-                if not candidate.exists():
-                    break
-                if hashlib.sha256(candidate.read_bytes()).hexdigest() == checksum:
-                    break
-                candidate = root / f"attempt-{attempt_number:03d}-{checksum[:12]}.md"
-                if not candidate.exists() or hashlib.sha256(candidate.read_bytes()).hexdigest() == checksum:
-                    break
-                attempt_number += 1
+            candidate = root / f"attempt-{attempt_number:03d}.md"
+            if candidate.exists() and hashlib.sha256(candidate.read_bytes()).hexdigest() != checksum:
+                candidate = root / f"attempt-{attempt_number:03d}-{attempt_id[:12]}.md"
             if not candidate.exists():
                 candidate.write_text(markdown, encoding="utf-8", newline="\n")
             artifact_path = str(candidate)
@@ -148,13 +165,22 @@ def _build_cv_artifact_capture(
             if path_obj.is_file():
                 checksum = checksum or hashlib.sha256(path_obj.read_bytes()).hexdigest()
         parent_artifact_id = payload.get("parent_artifact_id")
+        if not parent_artifact_id and artifact_type == "markdown":
+            parent_artifact_id = remembered_parent
         if artifact_type == "pdf" and not parent_artifact_id:
             parent_artifact_id = last_markdown_artifact_id
+        render = payload.get("render")
+        if artifact_type == "pdf":
+            render = dict(render) if isinstance(render, dict) else {}
+            render.setdefault("source_markdown_artifact_id", last_markdown_artifact_id)
+            render.setdefault("source_markdown_checksum", last_markdown_checksum)
         path_obj = Path(artifact_path) if artifact_path else None
         if not checksum and path_obj is not None and path_obj.is_file():
             checksum = hashlib.sha256(path_obj.read_bytes()).hexdigest()
+        validation_payload = payload.get("validation")
         default_status = "unavailable" if artifact_type == "markdown" and not markdown and not artifact_path else (
-            "invalid" if isinstance(payload.get("validation"), dict) and not payload["validation"].get("valid") else "produced"
+            "failed" if isinstance(validation_payload, dict) and validation_payload.get("validation_execution_failed") else
+            "invalid" if isinstance(validation_payload, dict) and not validation_payload.get("valid") else "produced"
         )
         status = str(payload.get("artifact_status") or default_status).strip().lower()
         idempotency_key = str(payload.get("idempotency_key") or f"{context.get('run_id','')}:{context.get('run_job_id','')}:{attempt_id}:{artifact_type}")
@@ -180,7 +206,7 @@ def _build_cv_artifact_capture(
             "byte_length": path_obj.stat().st_size if path_obj is not None and path_obj.is_file() else None,
             "content_checksum": checksum,
             "validation": payload.get("validation"),
-            "render": payload.get("render"),
+            "render": render,
             "diagnostics": list(payload.get("diagnostics") or []),
             "idempotency_key": idempotency_key,
         }
@@ -196,6 +222,7 @@ def _build_cv_artifact_capture(
             record["diagnostics"] = [*record["diagnostics"], {"code": "artifact_metadata_persist_failed"}]
         if artifact_type == "markdown":
             last_markdown_artifact_id = str(record.get("artifact_id") or "") or last_markdown_artifact_id
+            last_markdown_checksum = str(record.get("content_checksum") or "") or last_markdown_checksum
         return record
 
     return capture
@@ -1450,15 +1477,22 @@ def _run_generation_validations(
     structured_cv: dict[str, Any] | None,
     analysis_grounding: AnalysisGroundingPayload,
 ) -> dict[str, Any]:
-    return dict(
-        run_all_validations(
-            markdown,
-            profile=profile,
-            config=config,
-            structured_cv=structured_cv,
-            analysis_grounding=analysis_grounding,
+    try:
+        return dict(
+            run_all_validations(
+                markdown,
+                profile=profile,
+                config=config,
+                structured_cv=structured_cv,
+                analysis_grounding=analysis_grounding,
+            )
         )
-    )
+    except Exception:
+        return {
+            "valid": False,
+            "validation_execution_failed": True,
+            "diagnostic_code": "validation_execution_failed",
+        }
 
 def _determine_repair_targets(validation: dict[str, Any], structured_cv: dict[str, Any] | None) -> list[str]:
     repair_targets: list[str] = []
@@ -2043,8 +2077,9 @@ def _execute_generation_attempt(
 ) -> tuple[dict[str, Any] | None, str, dict[str, Any], dict[str, Any] | None]:
     generated_cv = generator(repair_missing_sections)
     structured_cv, markdown, runtime_provenance = _unwrap_generated_cv(generated_cv)
+    captured_artifact = None
     if artifact_capture is not None:
-        artifact_capture(
+        captured_artifact = artifact_capture(
             {
                 "attempt_id": attempt_id,
                 "attempt_number": attempt_number,
@@ -2054,13 +2089,30 @@ def _execute_generation_attempt(
                 "artifact_status": "unavailable" if not markdown else None,
             }
         )
-    validation = _run_generation_validations(
-        markdown,
-        profile=profile,
-        config=config,
-        structured_cv=structured_cv,
-        analysis_grounding=analysis_grounding,
-    )
+    try:
+        validation = _run_generation_validations(
+            markdown,
+            profile=profile,
+            config=config,
+            structured_cv=structured_cv,
+            analysis_grounding=analysis_grounding,
+        )
+    except Exception:
+        if artifact_capture is not None and captured_artifact is not None:
+            artifact_capture(
+                {
+                    "attempt_id": captured_artifact.get("attempt_id"),
+                    "attempt_number": captured_artifact.get("attempt_number"),
+                    "attempt_kind": captured_artifact.get("attempt_kind"),
+                    "artifact_path": captured_artifact.get("artifact_path"),
+                    "content_checksum": captured_artifact.get("content_checksum"),
+                    "markdown": markdown,
+                    "artifact_status": "failed",
+                    "diagnostics": [{"code": "validation_execution_failed"}],
+                    "validation": {"valid": False, "status": "failed"},
+                }
+            )
+        raise
     return structured_cv, markdown, validation, runtime_provenance
 
 def _build_fallback_provider_generator(
@@ -2711,6 +2763,7 @@ def _apply_final_artifact_contract(
         content_valid=content_valid,
         render_acceptance=render_acceptance,
         content_checksum=content_checksum,
+        artifact_bytes=_render_artifact_bytes(render_acceptance),
     )
     max_pages = int((((config.get("cv") or {}).get("validation") or {}).get("max_pages") or 1))
     measured_overflow = (
@@ -2727,19 +2780,45 @@ def _apply_final_artifact_contract(
         )
         trimmed = trimmed_result[0] if isinstance(trimmed_result, tuple) else trimmed_result
         trimmed_markdown = render_cv_markdown(trimmed, config)
+        trimmed_artifact = None
+        if artifact_capture is not None:
+            trimmed_artifact = artifact_capture(
+                {
+                    "attempt_kind": "trim",
+                    "markdown": trimmed_markdown,
+                    "structured_cv": trimmed,
+                }
+            )
         grounding = _build_validation_grounding_payload(
             analysis_record,
             dict(analysis_record.get("job_snapshot") or {}),
             evidence_payload,
             list(analysis_record.get("evidence_used") or []),
         )
-        trimmed_validation = run_all_validations(
-            trimmed_markdown,
-            profile,
-            config,
-            structured_cv=trimmed,
-            analysis_grounding=grounding,
-        )
+        try:
+            trimmed_validation = run_all_validations(
+                trimmed_markdown,
+                profile,
+                config,
+                structured_cv=trimmed,
+                analysis_grounding=grounding,
+            )
+        except Exception:
+            if artifact_capture is not None and trimmed_artifact is not None:
+                artifact_capture(
+                    {
+                        "attempt_id": trimmed_artifact.get("attempt_id"),
+                        "attempt_number": trimmed_artifact.get("attempt_number"),
+                        "attempt_kind": "trim",
+                        "artifact_path": trimmed_artifact.get("artifact_path"),
+                        "content_checksum": trimmed_artifact.get("content_checksum"),
+                        "markdown": trimmed_markdown,
+                        "artifact_status": "failed",
+                        "diagnostics": [{"code": "validation_execution_failed"}],
+                        "validation": {"valid": False, "status": "failed"},
+                    }
+                )
+            raise
         after_support = render_item_requirement_support(trimmed, provenance)
         if trimmed_validation.get("valid") and before_support == after_support and trimmed != structured_cv:
             try:
@@ -2763,6 +2842,7 @@ def _apply_final_artifact_contract(
                 content_valid=True,
                 render_acceptance=trimmed_render,
                 content_checksum=hashlib.sha256(trimmed_markdown.encode("utf-8")).hexdigest(),
+                artifact_bytes=_render_artifact_bytes(trimmed_render),
             ):
                 structured_cv = trimmed
                 markdown = trimmed_markdown
@@ -2921,6 +3001,7 @@ def _reusable_result_or_none(
         page_fit_status=str(page_fit_status or "").strip() or None,
         render_acceptance=render_acceptance,
         content_checksum=hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
+        artifact_bytes=_render_artifact_bytes(render_acceptance),
     ):
         return _build_result(
             analysis_record=analysis_record,

@@ -38,3 +38,12 @@
 
 - Implement and verify review-correction tasks before archive.
 - Archive this change after implementation and review requirements are satisfied.
+
+## 7. Review Corrections
+
+- [x] 7.1 Allocate monotonic attempt numbers from run/job-owned state before every new candidate path; verify local repair, merge, handoff, reuse, runtime-validation, regeneration, and trim candidates never reuse parent numbers or scan filenames.
+- [x] 7.2 Capture Markdown before every validator boundary and enrich the same record with later validation status; verify `produced` cannot suppress `invalid` or `failed` diagnostics and no produced Markdown is lost on validator exceptions.
+- [x] 7.3 Persist trim/regeneration lineage and source checksums explicitly; verify every child artifact has correct `attempt_kind`, parent ID, and Markdown-to-PDF binding.
+- [x] 7.4 Normalize artifact status values across application and SQLite contracts; verify PDF proof failures, no-byte renderer failures, and metadata/file publication failures remain distinguishable without fabricated bytes or generation retries.
+- [x] 7.5 Route preparation, validation, rendering, and persistence exceptions through independent per-item settlement with typed bounded diagnostics; verify one failed item does not bypass or abort unrelated items.
+- [x] 7.6 Require current PDF bytes plus matching Markdown checksum and canonical proof for generated/submission-eligible state; verify proof-only or stale fallback outputs remain inspectable but blocked.

@@ -3632,6 +3632,8 @@ def final_artifact_acceptance_passes(
 ) -> bool:
     if not (content_valid if content_valid is not None else content_acceptance) or not isinstance(render_acceptance, dict):
         return False
+    if artifact_bytes is None:
+        return False
     return (
         render_proof_is_verified(
             render_acceptance,

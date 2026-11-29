@@ -2072,6 +2072,13 @@ def _finalize_review_draft_as_cv_artifact(
     if not final_artifact_acceptance_passes(
         content_valid=content_valid,
         render_acceptance=render_acceptance,
+        artifact_bytes=(
+            Path(str(render_acceptance.get("artifact_pdf_path"))).read_bytes()
+            if isinstance(render_acceptance, dict)
+            and str(render_acceptance.get("artifact_pdf_path") or "").strip()
+            and Path(str(render_acceptance.get("artifact_pdf_path"))).is_file()
+            else None
+        ),
     ):
         return (False, "final_artifact_unverified", None)
     record["render_acceptance"] = render_acceptance
@@ -2139,6 +2146,12 @@ def _append_accepted_artifact_event(
         content_acceptance=True,
         page_fit_status=(record or {}).get("page_fit_status"),
         render_acceptance=(record or {}).get("render_acceptance"),
+        artifact_bytes=(
+            Path(str((record or {}).get("render_acceptance", {}).get("artifact_pdf_path"))).read_bytes()
+            if isinstance((record or {}).get("render_acceptance"), dict)
+            and Path(str((record or {}).get("render_acceptance", {}).get("artifact_pdf_path") or "")).is_file()
+            else None
+        ),
     ):
         return
     events = [item for item in list(payload.get("accepted_artifact_events") or []) if isinstance(item, dict)]
