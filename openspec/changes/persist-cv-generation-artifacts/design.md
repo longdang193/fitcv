@@ -70,3 +70,17 @@ The following rules close review findings without changing acceptance or adding 
 ## Open Questions
 
 None.
+
+## Follow-up Review Corrections
+
+The pinned artifact-persistence review found residual gaps in failure isolation and lineage. These corrections stay within the existing capture boundary and do not change acceptance.
+
+14. **Keep capture failures non-blocking.** Wrap filesystem publication, checksum/stat reads, directory creation, and metadata insertion in bounded best-effort handling. Preserve any bytes already published, emit a typed persistence diagnostic, and continue validation, repair, and rendering for the current item. Advance parent IDs only after successful metadata insertion.
+
+15. **Use one safe validation path.** Reuse `_run_generation_validations()` for reuse and trim candidates so validator exceptions become bounded invalid results, preserve the current artifact record, and allow the existing fresh-generation fallback where applicable. Do not add retries or accept invalid candidates.
+
+16. **Bind PDF capture explicitly.** Pass source Markdown artifact ID, checksum, attempt kind, and parent identity into every PDF capture. Do not infer lineage from the latest captured record or mutable trim counters. Preserve invalid/failed PDF metadata independently from acceptance.
+
+17. **Separate execution identity from replay identity.** Repeated executions of the same run/job must receive a distinct execution-scoped attempt identity; only retries within the same logical operation may reuse its identity. Keep immutable conflict detection enabled.
+
+18. **Preserve bounded diagnostics.** Project validation and render failures through existing allowlists, including failed rule IDs and safe section keys where available. Never persist prompts, credentials, provider payloads, CV bodies, or unrestricted exception text.

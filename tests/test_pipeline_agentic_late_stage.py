@@ -2817,3 +2817,124 @@ def test_trimmed_content_is_revalidated_before_acceptance(
     assert result["markdown_final"] == "# Test Candidate\n## Experience\nGrounded work."
     assert result["late_stage_state"]["pdf_status"] == "failed"
     assert result["late_stage_state"]["submission_permitted"] is False
+
+
+
+def test_artifact_capture_failure_is_best_effort_and_typed(tmp_path: Path) -> None:
+    blocked_dir = tmp_path / "not-a-directory"
+    blocked_dir.write_text("blocked", encoding="utf-8")
+    database_path = tmp_path / "fitcv.sqlite3"
+    capture = generation_module._build_cv_artifact_capture(
+        blocked_dir,
+        {"run_id": "run-1", "run_job_id": "job-1", "database_path": database_path},
+    )
+
+    record = capture({"attempt_kind": "initial", "markdown": "# Candidate\n"})
+
+    assert record is not None
+    assert record["artifact_status"] == "unavailable"
+    assert any(item["code"] == "persistence_failed" for item in record["diagnostics"])
+    assert record["parent_artifact_id"] is None
+    assert sqlite_store.list_cv_generation_artifacts(
+        run_id="run-1", run_job_id="job-1", database_path=database_path
+    )[0]["artifact_path"] is None
+
+
+@patch("fitcv_cp.sqlite_store.insert_cv_generation_artifact", side_effect=RuntimeError("database unavailable"))
+def test_metadata_failure_does_not_publish_dangling_pdf_parent(
+    mock_insert: MagicMock,
+    tmp_path: Path,
+) -> None:
+    capture = generation_module._build_cv_artifact_capture(
+        tmp_path / "artifacts",
+        {"run_id": "run-1", "run_job_id": "job-1", "database_path": tmp_path / "fitcv.sqlite3"},
+    )
+    markdown = capture({"attempt_kind": "initial", "markdown": "# Candidate\n"})
+    pdf_path = tmp_path / "render.pdf"
+    pdf_path.write_bytes(b"%PDF-1.7\n")
+    pdf = capture({"artifact_type": "pdf", "artifact_path": str(pdf_path), "render": {"render_status": "fail"}})
+
+    assert mock_insert.called
+    assert markdown["artifact_path"] is not None
+    assert markdown["artifact_id"] not in {pdf["parent_artifact_id"], (pdf["render"] or {}).get("source_markdown_artifact_id")}
+
+
+def test_pdf_capture_uses_explicit_markdown_lineage(tmp_path: Path) -> None:
+    database_path = tmp_path / "fitcv.sqlite3"
+    artifact_dir = tmp_path / "artifacts"
+    capture = generation_module._build_cv_artifact_capture(
+        artifact_dir,
+        {"run_id": "run-1", "run_job_id": "job-1", "database_path": database_path},
+    )
+    markdown = capture({"attempt_id": "attempt-1", "attempt_kind": "initial", "markdown": "# Candidate\n", "validation": {"valid": True}})
+    pdf_path = artifact_dir / "render.pdf"
+    pdf_path.write_bytes(b"%PDF-1.7\n")
+
+    capture({
+        "artifact_type": "pdf",
+        "attempt_id": markdown["attempt_id"],
+        "attempt_number": markdown["attempt_number"],
+        "attempt_kind": "initial",
+        "parent_artifact_id": markdown["artifact_id"],
+        "source_markdown_artifact_id": markdown["artifact_id"],
+        "source_markdown_checksum": markdown["content_checksum"],
+        "artifact_path": str(pdf_path),
+        "render": {
+            "render_status": "fail",
+            "source_markdown_artifact_id": markdown["artifact_id"],
+            "source_markdown_checksum": markdown["content_checksum"],
+        },
+    })
+
+    records = sqlite_store.list_cv_generation_artifacts(
+        run_id="run-1", run_job_id="job-1", database_path=database_path
+    )
+    pdf = next(item for item in records if item["artifact_type"] == "pdf")
+    assert pdf["attempt_kind"] == "initial"
+    assert pdf["parent_artifact_id"] == markdown["artifact_id"]
+    assert pdf["render"]["source_markdown_artifact_id"] == markdown["artifact_id"]
+    assert pdf["render"]["source_markdown_checksum"] == markdown["content_checksum"]
+
+
+def test_repeated_execution_scopes_attempt_identity(tmp_path: Path) -> None:
+    database_path = tmp_path / "fitcv.sqlite3"
+    artifact_dir = tmp_path / "artifacts"
+    first = generation_module._build_cv_artifact_capture(
+        artifact_dir,
+        {"execution_id": "exec-1", "run_id": "run-1", "run_job_id": "job-1", "database_path": database_path},
+    )
+    second = generation_module._build_cv_artifact_capture(
+        artifact_dir,
+        {"execution_id": "exec-2", "run_id": "run-1", "run_job_id": "job-1", "database_path": database_path},
+    )
+    first_record = first({"attempt_number": 1, "attempt_kind": "initial", "markdown": "# One\n"})
+    second_record = second({"attempt_number": 1, "attempt_kind": "initial", "markdown": "# Two\n"})
+
+    assert first_record["attempt_id"] != second_record["attempt_id"]
+    assert first_record["artifact_id"] != second_record["artifact_id"]
+    assert Path(first_record["artifact_path"]).read_text(encoding="utf-8") == "# One\n"
+    assert Path(second_record["artifact_path"]).read_text(encoding="utf-8") == "# Two\n"
+
+
+@patch("fitcv.agentic_cv_generation.run_all_validations", side_effect=RuntimeError("validator unavailable"))
+def test_reuse_validation_exception_falls_back_to_fresh_generation(
+    mock_run_all_validations: MagicMock,
+) -> None:
+    config = _minimal_config()
+    reusable = {
+        "status": "accepted",
+        "cv_generation_input_fingerprint": generation_module.build_cv_generation_input_fingerprint(
+            _minimal_analysis_record(), config
+        )["fingerprint"],
+        "structured_cv_final": _minimal_structured_cv(),
+        "markdown_final": "# Reused\n",
+    }
+    with patch("fitcv.agentic_cv_generation.generate_cv", return_value={
+        "structured_cv": _minimal_structured_cv(),
+        "markdown": "# Fresh\n",
+    }) as mock_generate:
+        result = generate_from_analysis(_minimal_analysis_record(), _minimal_profile(), config, reusable_record=reusable)
+
+    assert mock_run_all_validations.called
+    assert mock_generate.called
+    assert result["cv_generation_reuse_status"] == "fresh_compute"

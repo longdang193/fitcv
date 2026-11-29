@@ -47,3 +47,11 @@
 - [x] 7.4 Normalize artifact status values across application and SQLite contracts; verify PDF proof failures, no-byte renderer failures, and metadata/file publication failures remain distinguishable without fabricated bytes or generation retries.
 - [x] 7.5 Route preparation, validation, rendering, and persistence exceptions through independent per-item settlement with typed bounded diagnostics; verify one failed item does not bypass or abort unrelated items.
 - [x] 7.6 Require current PDF bytes plus matching Markdown checksum and canonical proof for generated/submission-eligible state; verify proof-only or stale fallback outputs remain inspectable but blocked.
+
+## 8. Follow-up Review Corrections
+
+- [x] 8.1 Make filesystem, checksum, stat, directory, and SQLite artifact-capture failures best-effort and typed; preserve published bytes, avoid dangling parent IDs, and continue the current item's existing validation/render flow.
+- [x] 8.2 Route reuse and trim validation through `_run_generation_validations()`; preserve invalid/failed artifact records, keep fresh-generation fallback behavior, and settle the item without widening retries.
+- [x] 8.3 Pass explicit Markdown artifact identity, checksum, attempt kind, and parent identity into every PDF capture; fix trim labeling and verify invalid/failed PDFs retain correct lineage.
+- [x] 8.4 Add execution-scoped attempt identity for repeated run/job executions while preserving same-operation idempotency and immutable conflict detection.
+- [x] 8.5 Project bounded validation diagnostics and add focused regression tests for persistence failures, reuse/trim validator exceptions, repeated execution, PDF lineage, and unchanged acceptance outcomes.

@@ -128,3 +128,36 @@ The system SHALL bind intermediate artifact bytes and metadata to existing run/j
 #### Scenario: Run is deleted or expires
 - **WHEN** existing run cleanup deletes a run or reaches its retention boundary
 - **THEN** associated private intermediate files and registry metadata are removed together where possible, and any orphan is reported for bounded recovery
+
+### Requirement: Artifact capture failures do not abort viable generation
+The system SHALL treat artifact publication as best-effort after a candidate exists, without weakening acceptance or retry bounds.
+
+#### Scenario: Filesystem publication fails
+- **WHEN** artifact directory creation, checksum/stat access, or byte publication raises an operating-system error
+- **THEN** the item records one bounded typed persistence diagnostic, retains any bytes already published, and continues validation, repair, and rendering without retrying solely for persistence
+
+#### Scenario: Metadata insertion fails
+- **WHEN** SQLite metadata insertion fails after Markdown or PDF bytes are published
+- **THEN** the item keeps the published bytes and diagnostic, does not promote the failed record ID as a parent, and continues the existing generation path
+
+### Requirement: Reuse and trim paths share safe capture and validation behavior
+The system SHALL apply the same bounded validation and artifact-finalization rules to reused and trimmed candidates as to fresh candidates.
+
+#### Scenario: Reused Markdown validation raises or fails
+- **WHEN** a reused Markdown candidate is validated and validation raises or returns invalid
+- **THEN** the reused candidate is captured or enriched with bounded diagnostics, reuse is not accepted, and the existing fresh-generation fallback remains available
+
+#### Scenario: Trim validation raises or fails
+- **WHEN** a trimmed Markdown candidate is validated and validation raises or returns invalid
+- **THEN** the trim artifact is finalized as invalid or failed, its diagnostics remain retrievable, and final acceptance remains blocked without bypassing item settlement
+
+### Requirement: PDF lineage is explicit and execution-scoped
+The system SHALL bind every PDF capture to the exact Markdown artifact and logical execution that produced it.
+
+#### Scenario: PDF is captured from a trim or fallback candidate
+- **WHEN** a PDF is rendered for trim, reuse, fallback, or regeneration output
+- **THEN** capture uses explicitly supplied Markdown artifact ID, checksum, attempt kind, and parent identity rather than latest-artifact or mutable-counter inference
+
+#### Scenario: Same run/job executes again
+- **WHEN** a later execution repeats the same run/job
+- **THEN** it receives a distinct execution-scoped attempt identity while retries within one logical operation remain idempotent
