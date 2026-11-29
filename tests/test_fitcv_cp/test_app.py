@@ -2096,6 +2096,9 @@ def test_managed_run_keeps_profile_metadata_outside_analysis_snapshot(monkeypatc
     assert validate_candidate_profile_v2(snapshot) == []
     assert "candidate_profile_id" not in snapshot
     assert "revision" not in snapshot
+    assert snapshot["_runtime_compatibility"]["managed_candidate_profile_provenance"] is True
+    assert snapshot["_runtime_compatibility"]["candidate_profile_id"] == profile_id
+    assert snapshot["_runtime_compatibility"]["candidate_profile_revision"] == 1
     runtime_snapshot = json.loads(json.loads(run.effective_settings_json)["runtime_inputs"]["candidate_profile_json"])
     assert runtime_snapshot == snapshot
 

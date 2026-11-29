@@ -59,7 +59,11 @@ from fitcv_cp.backend_runtime import get_backend_runtime
 from fitcv_cp.candidate_profile_seeds import build_candidate_profile_seeds
 from fitcv_cp.company_catalog import BUNDLED_CATALOG_REVISION, BUNDLED_COMPANY_CATALOG, validate_catalog
 from fitcv.job_sources import JobSourceError, build_trusted_provider_config, validate_trusted_provider_config
-from fitcv.candidate import canonical_candidate_checksum, validate_candidate_profile_v2
+from fitcv.candidate import (
+    attach_managed_candidate_profile_provenance,
+    canonical_candidate_checksum,
+    validate_candidate_profile_v2,
+)
 from fitcv_cp.models import (
     JobStageStatus,
     PipelineRun,
@@ -11398,6 +11402,23 @@ def create_run_bundle(
                     "candidate_profile_checksum": str(profile_row[5]),
                     "candidate_profile_schema_version": str(profile_row[6]),
                 }
+                managed_profile = attach_managed_candidate_profile_provenance(
+                    json.loads(str(profile_row[4])),
+                    candidate_profile_id=profile_row[0],
+                    revision=profile_row[2],
+                    checksum=profile_row[5],
+                )
+                input_resource["candidate_profile_json"] = json.dumps(
+                    managed_profile,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+                run.candidate_profile_json = input_resource["candidate_profile_json"]
+                run_config = _json_dict(run.effective_settings_json)
+                runtime_inputs = dict(run_config.get("runtime_inputs") or {})
+                runtime_inputs["candidate_profile_json"] = run.candidate_profile_json
+                run_config["runtime_inputs"] = runtime_inputs
+                run.effective_settings_json = json.dumps(run_config, ensure_ascii=False)
 
                 from fitcv_cp.settings_schema import merge_and_validate_settings
                 from fitcv_cp.settings_store import settings_revision

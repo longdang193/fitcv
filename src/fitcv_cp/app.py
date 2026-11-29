@@ -10179,7 +10179,12 @@ def create_app(
                     artifact = canonicalize_jobs(merged_jobs)
                 except ValueError as exc:
                     raise ApiError(422, "validation_failed", str(exc)) from exc
-                profile_snapshot = dict(profile.get("profile") or {})
+                profile_snapshot = attach_managed_candidate_profile_provenance(
+                    dict(profile.get("profile") or {}),
+                    candidate_profile_id=profile_id,
+                    revision=profile.get("revision"),
+                    checksum=profile.get("checksum"),
+                )
                 profile_snapshot.setdefault("name", profile.get("name"))
                 source_kind = "combined" if upload_name else "scan"
                 result = _execute_trigger_with_inputs(
