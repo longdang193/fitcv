@@ -1244,6 +1244,7 @@ def _execute_ranking_runtime(
         adapter=adapter,
         resolved_route=record["route"],
         transport_pool=transport_pool,
+        retry_policy=dict((config.get("runtime_inputs") or {}).get("system_settings_snapshot") or {}),
     )
 
 

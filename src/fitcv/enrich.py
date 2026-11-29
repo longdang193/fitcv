@@ -2262,6 +2262,7 @@ def _execute_enrich_runtime(
         validator=_validator,
         adapter=adapter,
         resolved_route=request_record["route"],
+        retry_policy={"maximum_attempts": 1, "initial_backoff_seconds": 0},
     )
 
 

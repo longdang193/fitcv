@@ -3909,6 +3909,7 @@ def _execute_cv_generation_runtime(
         resolved_route=resolve_llm_routing(
             "cv_generation_structured_write", runtime_config=config
         ),
+        retry_policy=dict((config.get("runtime_inputs") or {}).get("system_settings_snapshot") or {}),
     )
 
 

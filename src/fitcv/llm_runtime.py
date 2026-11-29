@@ -29,6 +29,7 @@ import time
 from typing import Any, Callable, Literal, TypeAlias
 
 from fitcv.config import SUPPORTED_PROVIDER_IDS
+from fitcv_cp.retry_policy import normalize_retry_policy
 from fitcv.openai_compat import (
     decode_openai_compat_response_body,
     extract_openai_chat_completions_text,
@@ -444,6 +445,7 @@ def _provenance(
     latency_ms: int,
     adapter: str = "",
     runtime_path: str = "",
+    attempt_count: int | None = None,
 ) -> LlmRuntimeProvenance:
     return LlmRuntimeProvenance(
         routing_part=request.routing_part,
@@ -452,7 +454,11 @@ def _provenance(
         provider=(route.provider if route else ""),
         model=(route.model if route else ""),
         wire_api=(route.wire_api if route else ""),
-        attempt_count=(response.attempt_count if response else 0),
+        attempt_count=(
+            attempt_count
+            if attempt_count is not None
+            else (response.attempt_count if response else 0)
+        ),
         response_id=(response.response_id if response else None),
         trace_id=(response.trace_id if response else None),
         latency_ms=latency_ms,
@@ -473,6 +479,7 @@ def _failed(
     validation: LlmValidationResult | None = None,
     adapter: str = "",
     runtime_path: str = "",
+    attempt_count: int | None = None,
 ) -> LlmRuntimeResult:
     return LlmRuntimeResult(
         status="failed",
@@ -486,6 +493,7 @@ def _failed(
             latency_ms=int((time.monotonic() - started) * 1000),
             adapter=adapter,
             runtime_path=runtime_path,
+            attempt_count=attempt_count,
         ),
         adapter_response=response,
     )
@@ -499,9 +507,13 @@ def execute_llm_task(
     adapter: LlmAdapter | None = None,
     resolved_route: LlmRouting | None = None,
     transport_pool: LlmTransportPool | None = None,
+    retry_policy: dict[str, Any] | None = None,
 ) -> LlmRuntimeResult:
     _validate_request(request)
     started = time.monotonic()
+    normalized_retry = normalize_retry_policy(retry_policy, include_defaults=True)
+    maximum_attempts = normalized_retry["maximum_attempts"]
+    backoff_seconds = normalized_retry["initial_backoff_seconds"]
     route = resolved_route
     try:
         if route is None:
@@ -537,124 +549,148 @@ def execute_llm_task(
         if default_adapter and route.wire_api == "messages"
         else "fitcv_llm_openai_compatible" if default_adapter else "fitcv_llm_custom"
     )
-    try:
-        _wait_for_provider_request_start(route)
-        if default_adapter and route.wire_api != "messages":
-            response = selected_adapter(request, route, api_key, transport_pool=transport_pool)
-        else:
-            response = selected_adapter(request, route, api_key)
-    except LlmAdapterError as exc:
-        return _failed(
-            request,
-            route=route,
-            response=None,
-            failure=LlmRuntimeFailure(
+
+    for attempt_number in range(1, maximum_attempts + 1):
+        try:
+            _wait_for_provider_request_start(route)
+            if default_adapter and route.wire_api != "messages":
+                response = selected_adapter(request, route, api_key, transport_pool=transport_pool)
+            else:
+                response = selected_adapter(request, route, api_key)
+        except LlmAdapterError as exc:
+            failure = LlmRuntimeFailure(
                 stage="adapter",
                 code=exc.code,
                 message=str(exc),
                 retryable=exc.retryable,
                 http_status=exc.http_status,
                 provider_diagnostics=exc.provider_diagnostics,
-            ),
-            started=started,
-            adapter=exc.adapter or adapter_name,
-            runtime_path=exc.runtime_path or runtime_path,
-        )
-    except Exception as exc:
-        return _failed(
-            request,
-            route=route,
-            response=None,
-            failure=LlmRuntimeFailure(
-                stage="adapter",
-                code="adapter_contract_error",
-                message=str(exc),
-            ),
-            started=started,
-            adapter=adapter_name,
-            runtime_path=runtime_path,
-        )
-    if not isinstance(response, LlmAdapterResponse):
-        return _failed(
-            request,
-            route=route,
-            response=(response if isinstance(response, LlmAdapterResponse) else None),
-            failure=LlmRuntimeFailure(
-                stage="adapter",
-                code="adapter_contract_error",
-                message="Adapter must return LlmAdapterResponse.",
-            ),
-            started=started,
-            adapter=adapter_name,
-            runtime_path=runtime_path,
-        )
+            )
+            if exc.retryable and attempt_number < maximum_attempts:
+                if backoff_seconds > 0:
+                    time.sleep(backoff_seconds)
+                continue
+            return _failed(
+                request,
+                route=route,
+                response=None,
+                failure=failure,
+                started=started,
+                adapter=exc.adapter or adapter_name,
+                runtime_path=exc.runtime_path or runtime_path,
+                attempt_count=attempt_number,
+            )
+        except Exception as exc:
+            return _failed(
+                request,
+                route=route,
+                response=None,
+                failure=LlmRuntimeFailure(
+                    stage="adapter",
+                    code="adapter_contract_error",
+                    message=str(exc),
+                ),
+                started=started,
+                adapter=adapter_name,
+                runtime_path=runtime_path,
+                attempt_count=attempt_number,
+            )
+        if not isinstance(response, LlmAdapterResponse):
+            return _failed(
+                request,
+                route=route,
+                response=None,
+                failure=LlmRuntimeFailure(
+                    stage="adapter",
+                    code="adapter_contract_error",
+                    message="Adapter must return LlmAdapterResponse.",
+                ),
+                started=started,
+                adapter=adapter_name,
+                runtime_path=runtime_path,
+                attempt_count=attempt_number,
+            )
 
-    try:
-        parsed_value = parser(response)
-    except Exception as exc:
-        return _failed(
-            request,
-            route=route,
-            response=response,
-            failure=LlmRuntimeFailure(stage="parse", code="parse_error", message=str(exc)),
-            started=started,
-        )
-    try:
-        validation = validator(parsed_value)
-    except Exception as exc:
-        return _failed(
-            request,
-            route=route,
-            response=response,
-            failure=LlmRuntimeFailure(
-                stage="validate",
-                code="validation_error",
-                message=str(exc),
-            ),
-            started=started,
-            parsed_value=parsed_value,
-        )
-    if not isinstance(validation, LlmValidationResult):
-        return _failed(
-            request,
-            route=route,
-            response=response,
-            failure=LlmRuntimeFailure(
-                stage="validate",
-                code="validation_error",
-                message="Validator must return LlmValidationResult.",
-            ),
-            started=started,
-            parsed_value=parsed_value,
-        )
-    if not validation.valid:
-        return _failed(
-            request,
-            route=route,
-            response=response,
-            failure=LlmRuntimeFailure(
-                stage="validate",
-                code="validation_error",
-                message="; ".join(validation.errors) or "Validation failed.",
-            ),
-            started=started,
+        try:
+            parsed_value = parser(response)
+        except Exception as exc:
+            if attempt_number < maximum_attempts:
+                if backoff_seconds > 0:
+                    time.sleep(backoff_seconds)
+                continue
+            return _failed(
+                request,
+                route=route,
+                response=response,
+                failure=LlmRuntimeFailure(stage="parse", code="parse_error", message=str(exc)),
+                started=started,
+                attempt_count=attempt_number,
+            )
+        try:
+            validation = validator(parsed_value)
+        except Exception as exc:
+            return _failed(
+                request,
+                route=route,
+                response=response,
+                failure=LlmRuntimeFailure(
+                    stage="validate",
+                    code="validation_error",
+                    message=str(exc),
+                ),
+                started=started,
+                parsed_value=parsed_value,
+                attempt_count=attempt_number,
+            )
+        if not isinstance(validation, LlmValidationResult):
+            return _failed(
+                request,
+                route=route,
+                response=response,
+                failure=LlmRuntimeFailure(
+                    stage="validate",
+                    code="validation_error",
+                    message="Validator must return LlmValidationResult.",
+                ),
+                started=started,
+                parsed_value=parsed_value,
+                attempt_count=attempt_number,
+            )
+        if not validation.valid:
+            if attempt_number < maximum_attempts:
+                if backoff_seconds > 0:
+                    time.sleep(backoff_seconds)
+                continue
+            return _failed(
+                request,
+                route=route,
+                response=response,
+                failure=LlmRuntimeFailure(
+                    stage="validate",
+                    code="validation_error",
+                    message="; ".join(validation.errors) or "Validation failed.",
+                ),
+                started=started,
+                parsed_value=parsed_value,
+                validation=validation,
+                attempt_count=attempt_number,
+            )
+        return LlmRuntimeResult(
+            status="succeeded",
             parsed_value=parsed_value,
             validation=validation,
+            failure=None,
+            provenance=_provenance(
+                request,
+                route=route,
+                response=response,
+                latency_ms=int((time.monotonic() - started) * 1000),
+                attempt_count=attempt_number,
+            ),
+            adapter_response=response,
         )
-    return LlmRuntimeResult(
-        status="succeeded",
-        parsed_value=parsed_value,
-        validation=validation,
-        failure=None,
-        provenance=_provenance(
-            request,
-            route=route,
-            response=response,
-            latency_ms=int((time.monotonic() - started) * 1000),
-        ),
-        adapter_response=response,
-    )
 
+    raise AssertionError("LLM retry loop completed without result")
 
 def _response_format(request: LlmTaskRequest, *, responses_api: bool) -> dict[str, Any] | None:
     if request.response_mode == "text":
