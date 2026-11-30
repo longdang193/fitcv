@@ -1,0 +1,57 @@
+# Design
+
+## Context
+
+The pipeline already accepts bounded execution and checkpoint payloads, restores `PipelineState`, and persists run artifacts. The missing path is selecting a completed run as predecessor for a new run. The first target is `cv_generation`, where repeated upstream enrichment, ranking, and analysis work makes prompt and renderer verification slow.
+
+## Goals / Non-Goals
+
+**Goals:**
+
+- Bootstrap a new run from the state boundary immediately before `start_stage`.
+- Reuse existing checkpoint and artifact persistence rather than adding a cache subsystem.
+- Execute the selected stage with current code and configuration.
+- Preserve source-run immutability and record lineage.
+- Keep existing retry, diagnostics, and item-failure isolation behavior.
+
+**Non-Goals:**
+
+- No separate replay engine, cache database, or global request lock.
+- No automatic full-run fallback when predecessor state is missing.
+- No source commit, prompt hash, renderer version, or unrelated configuration gate.
+- No generalized replay support for every stage in the first implementation.
+
+## Decisions
+
+### 1. Fork terminology and identity
+Use `source_run_id` (or the equivalent `reuse_run` CLI input) for cross-run bootstrap. Keep same-run continuation separate from cross-run reuse. Always allocate a new run ID so source and replay lifecycle remain independently inspectable.
+
+### 2. Pre-stage checkpoint boundary
+Build the bootstrap payload from the source state immediately before the requested stage. For `cv_generation`, retain inputs through `cv_analysis`, then clear or omit `cv_results`, generation debug records, and later outputs. This prevents stale selected-stage output from satisfying the replay request.
+
+### 3. Existing executor remains authoritative
+Pass the sanitized checkpoint payload into the existing `run_pipeline()` path with `start_stage` and optional `stop_after_stage`. Do not add a second execution loop. Existing stage sequencing, persistence, retry, and settlement code remains the source of truth.
+
+### 4. Artifact reuse
+Reuse immutable predecessor artifacts by reference or existing artifact-store mechanisms. Copy only artifacts required by the new stage or retention rules. Record source run, checkpoint checksum, reused stages, and executed stages in replay metadata. Never mutate source paths in place.
+
+### 5. Minimal boundary validation
+Validate source existence, stage validity, required predecessor fields, checkpoint readability, and artifact availability. Report the missing boundary directly. Do not add broad compatibility checks that reject valid verification after prompt, serializer, renderer, or implementation changes.
+
+### 6. Failure handling
+Apply the canonical retry policy only to newly executed work. Persist item-level failures after retry exhaustion and continue independent items. Permit stage/run termination only for existing shared or global failure classes.
+
+## Risks / Trade-offs
+
+- [Old runs may lack a usable predecessor checkpoint] -> return an actionable boundary diagnostic and add persistence only at existing stage boundaries when required.
+- [Referenced source artifacts may be deleted by retention] -> record references plus checksums and copy only artifacts needed for replay retention.
+- [Replay may execute with materially changed upstream assumptions] -> keep existing factual-integrity and stage-boundary checks; avoid unrelated version gates.
+- [New run metadata may be incomplete] -> make lineage persistence part of the replay acceptance tests.
+
+## Migration Plan
+
+1. Verify completed runs retain the predecessor state needed for `cv_generation`.
+2. Add the source-run bootstrap path and lineage metadata.
+3. Run focused replay tests, then one isolated CV-generation probe.
+4. If bootstrap is unavailable or invalid, leave existing full-run and same-run continuation paths unchanged.
+5. Roll back by disabling the new source-run input; no existing run data requires migration.
