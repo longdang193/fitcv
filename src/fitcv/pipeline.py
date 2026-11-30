@@ -5014,6 +5014,27 @@ def run_pipeline(
                 "generation_worker_slot": generation_index % cv_generation_effective_concurrency,
             }
 
+        def _fallback_cv_generation_work_item(
+            *,
+            generation_index: int,
+            analysis_record: dict[str, Any],
+            preparation_exception: Exception,
+        ) -> dict[str, Any]:
+            """Keep preparation failures inside item settlement."""
+            job = dict(analysis_record.get("job_snapshot") or {})
+            return {
+                "job": job,
+                "evidence": list(analysis_record.get("evidence_payload") or []),
+                "evidence_used": list(analysis_record.get("evidence_used") or []),
+                "evidence_selection_summary": dict(analysis_record.get("evidence_selection_summary") or {}),
+                "analysis_input_summary": dict(analysis_record.get("analysis_input_summary") or {}),
+                "analysis_grounding": {},
+                "gap": analysis_record.get("gap_summary"),
+                "fit": str(analysis_record.get("fit_classification") or "skip"),
+                "generation_worker_slot": generation_index % cv_generation_effective_concurrency,
+                "preparation_exception": preparation_exception,
+            }
+
         def _initialize_cv_generation_runtime_state(work_item: dict[str, Any]) -> dict[str, Any]:
             job = dict(work_item["job"])
             job_llm_runtime_observations: list[dict[str, Any]] = []
@@ -5041,6 +5062,7 @@ def run_pipeline(
                 "generation_started_at_iso": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                 "generation_finished_at_iso": None,
                 "generation_worker_slot": int(work_item["generation_worker_slot"]),
+                "preparation_exception": work_item.get("preparation_exception"),
             }
 
         def _emit_cv_generation_started_event(
@@ -5260,7 +5282,7 @@ def run_pipeline(
             run_id: str,
             exc: Exception,
             cv_generation_input_fingerprint: str | None,
-        ) -> None:
+        ) -> dict[str, Any]:
             job = cast(dict[str, Any], state["job"])
             fit = str(state["fit"] or "skip")
             evidence_used = cast(list[dict[str, Any]], state["evidence_used"])
@@ -5307,14 +5329,18 @@ def run_pipeline(
                     "stage": "generation",
                     "code": "generation_failed",
                     "diagnostic_code": "generation_failed",
+                    "scope": "item",
+                    "retryable": False,
                     "facts": {
                         "diagnostic_ref": diagnostic_ref,
                         "exception_type": type(exc).__name__,
+                        "attempt_count": generation_attempt_count,
                     },
                 },
                 "llm_runtime_observations": job_llm_runtime_observations,
                 "cv_generation_trace": job_cv_generation_trace,
             }
+            state["canonical_result"] = failure_result
             failure_diagnostic = _build_cv_generation_failure_diagnostic(
                 generation_result=failure_result,
                 cv_generation_trace=job_cv_generation_trace,
@@ -5378,6 +5404,7 @@ def run_pipeline(
                         artifact_refs={"stage_id": "cv_generation"},
                     ),
                 )  # type: ignore[union-attr]
+            return failure_result
 
         generation_work_items_by_index: dict[int, tuple[dict[str, Any], dict[str, Any]]] = {}
         if cv_generation_effective_concurrency > 1:
@@ -5385,10 +5412,17 @@ def run_pipeline(
                 generation_index: int,
                 analysis_record: dict[str, Any],
             ) -> tuple[int, dict[str, Any], dict[str, Any]]:
-                prepared = _prepare_cv_generation_work_item(
-                    generation_index=generation_index,
-                    analysis_record=analysis_record,
-                )
+                try:
+                    prepared = _prepare_cv_generation_work_item(
+                        generation_index=generation_index,
+                        analysis_record=analysis_record,
+                    )
+                except Exception as exc:
+                    prepared = _fallback_cv_generation_work_item(
+                        generation_index=generation_index,
+                        analysis_record=analysis_record,
+                        preparation_exception=exc,
+                    )
                 return generation_index, analysis_record, prepared
 
             with ThreadPoolExecutor(max_workers=cv_generation_effective_concurrency) as executor:
@@ -5401,13 +5435,18 @@ def run_pipeline(
                     generation_work_items_by_index[completed_index] = (completed_record, completed_prepared)
         else:
             for generation_index, analysis_record in indexed_generation_ready_records:
-                generation_work_items_by_index[generation_index] = (
-                    analysis_record,
-                    _prepare_cv_generation_work_item(
+                try:
+                    prepared = _prepare_cv_generation_work_item(
                         generation_index=generation_index,
                         analysis_record=analysis_record,
-                    ),
-                )
+                    )
+                except Exception as exc:
+                    prepared = _fallback_cv_generation_work_item(
+                        generation_index=generation_index,
+                        analysis_record=analysis_record,
+                        preparation_exception=exc,
+                    )
+                generation_work_items_by_index[generation_index] = (analysis_record, prepared)
 
         def _begin_cv_generation_item(
             generation_index: int,
@@ -5811,6 +5850,9 @@ def run_pipeline(
 
         def _compute_for_index(generation_index: int) -> dict[str, Any]:
             runtime = generation_runtime_by_index[generation_index]
+            preparation_exception = runtime["generation_state"].get("preparation_exception")
+            if isinstance(preparation_exception, Exception):
+                return {"_compute_exception": preparation_exception, "pipeline_retry_count": 0}
             reuse_fingerprint = str(cv_generation_fingerprint_by_index.get(generation_index) or "").strip()
             reusable_record = (
                 cv_generation_reuse_index.get(reuse_fingerprint)
@@ -5956,7 +5998,7 @@ def run_pipeline(
                             else None,
                             validation_initial=cast(dict[str, Any] | None, generation_state.get("validation_initial")),
                         ) or "CV generation result was not persistable."
-                        _handle_cv_generation_failure(
+                        generation_state["canonical_result"] = _handle_cv_generation_failure(
                             state=generation_state,
                             analysis_record=analysis_record,
                             structured_cv_final=cast(dict[str, Any] | None, canonical_outcome.get("structured_cv_final")),
@@ -6049,7 +6091,7 @@ def run_pipeline(
                     return
 
             except Exception as exc:  # per-job failure — log and skip, don't crash the run
-                _handle_cv_generation_failure(
+                generation_state["canonical_result"] = _handle_cv_generation_failure(
                     state=generation_state,
                     analysis_record=analysis_record,
                     structured_cv_final=structured_cv_final,

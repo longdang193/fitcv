@@ -1277,7 +1277,7 @@ def _ranking_result_to_row(job: dict[str, Any], result: LlmRuntimeResult) -> dic
                 "key_risks": list(value.get("key_risks") or []),
                 "legacy_model_fit_label": None,
                 "parser_status": str(value.get("parser_status") or failure.code),
-                "retry_eligible": score_status == SCORE_STATUS_UNSCORED,
+                "retry_eligible": bool(failure.retryable),
             }
         )
     else:
@@ -1387,18 +1387,21 @@ def run_ai_scoring(
                 return score_row
             result = _execute_ranking_runtime(job, scoring_candidate_summary, top_evidence, config, ranking_request=request_record, transport_pool=transport_pool)
             identity_keys = job_identity_keys(job)
-            runtime_observation_callback(
-                {
-                    "contract_version": "llm_runtime_observation_v1",
-                    "scope_key": str(
-                        job.get("raw_job_fingerprint")
-                        or (identity_keys[0] if identity_keys else "")
-                    ),
-                    "input_index": input_index,
-                    "invocation_index": 1,
-                    "evidence": project_llm_runtime_evidence(result),
-                }
-            )
+            try:
+                runtime_observation_callback(
+                    {
+                        "contract_version": "llm_runtime_observation_v1",
+                        "scope_key": str(
+                            job.get("raw_job_fingerprint")
+                            or (identity_keys[0] if identity_keys else "")
+                        ),
+                        "input_index": input_index,
+                        "invocation_index": 1,
+                        "evidence": project_llm_runtime_evidence(result),
+                    }
+                )
+            except Exception:  # noqa: BLE001
+                logger.warning("ranking runtime observation callback failed", exc_info=True)
             score_row = _ranking_result_to_row(job, result)
             score_row["ranking_input_diagnostics"] = build_ranking_input_diagnostics(
                 ranking_input,
@@ -1440,7 +1443,7 @@ def run_ai_scoring(
                 "ai_score": None, "legacy_model_fit_label": None,
                 "score_status": SCORE_STATUS_UNSCORED,
                 "failure_code": "provider_failure",
-                "retry_eligible": True,
+                "retry_eligible": False,
                 "score_reasoning": f"Scoring error: {exc}",
                 "matched_strengths": [], "key_risks": [],
                 "parser_status": "runtime_exception",

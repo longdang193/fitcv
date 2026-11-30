@@ -26,6 +26,7 @@ from unittest.mock import ANY, MagicMock, patch
 import pytest
 
 from fitcv.agentic_cv_analysis import (
+    build_analysis_input_summary,
     build_cv_analysis_record as build_agentic_cv_analysis_record,
     build_decision_chain,
 )
@@ -5372,6 +5373,11 @@ def test_run_pipeline_cv_generation_parallel_completion_preserves_deterministic_
     mock_create_version.side_effect = _create_version
     generation_calls: dict[str, int] = {}
 
+    def _build_analysis_input_summary(job: dict[str, Any]) -> dict[str, Any]:
+        if str(job.get("job_url") or "").endswith("job-b"):
+            raise RuntimeError("item preparation failed")
+        return build_analysis_input_summary(job)
+
     def _agentic_generation_side_effect(*, analysis_record: dict[str, Any], **_: Any) -> dict[str, Any]:
         job = dict(analysis_record.get("job_snapshot") or {})
         job_url = str(job.get("job_url") or "")
@@ -5415,6 +5421,10 @@ def test_run_pipeline_cv_generation_parallel_completion_preserves_deterministic_
             "fitcv.pipeline.run_agentic_cv_generation",
             side_effect=_agentic_generation_side_effect,
         ),
+        patch(
+            "fitcv.pipeline.build_analysis_input_summary",
+            side_effect=_build_analysis_input_summary,
+        ),
         patch("fitcv.pipeline._hitl_review_reason_for_agentic_case", return_value=None),
         patch("fitcv.pipeline.wait", side_effect=_wait_with_initial_timeout, create=True),
         patch("fitcv.pipeline.time.sleep") as mock_generation_sleep,
@@ -5435,8 +5445,17 @@ def test_run_pipeline_cv_generation_parallel_completion_preserves_deterministic_
     assert all(item.args != (0.25,) for item in mock_generation_sleep.call_args_list)
     debug_urls = [str(r.get("job_url") or "") for r in result["cv_generation_debug_records"]]
     assert debug_urls == [job_a["job_url"], job_b["job_url"]]
-    assert settled_urls == [job_b["job_url"], job_a["job_url"]]
-    assert generation_calls == {job_a["job_url"]: 2, job_b["job_url"]: 1}
+    assert result["cvs_generated"] == 1
+    failed_record = result["cv_generation_debug_records"][1]
+    assert failed_record["status"] == "generation_failed"
+    assert failed_record["pipeline_retry_count"] == 0
+    assert failed_record["failure_diagnostic"]["code"] == "generation_failed"
+    assert len(failed_record["failure_diagnostic"]["diagnostic_ref"]) == 16
+    assert failed_record["error"]["scope"] == "item"
+    assert failed_record["error"]["retryable"] is False
+    assert failed_record["error"]["facts"]["attempt_count"] == 1
+    assert settled_urls == [job_a["job_url"]]
+    assert generation_calls == {job_a["job_url"]: 2}
     complete_event = next(event for event in reporter.events if event[0] == "pipeline_compute_complete")
     assert complete_event[3]["output_snapshot"]["quality_summary"]["retry_counts"]["total_retry_count"] == 1
     assert result["export_results"][0]["cv"]["provider"] == "openai_compatible"

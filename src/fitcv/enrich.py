@@ -2201,9 +2201,10 @@ class EnrichRuntimeError(RuntimeError):
 
 
 def _is_item_scoped_recoverable_failure(failure: LlmRuntimeFailure) -> bool:
-    if failure.stage in {"parse", "validate"}:
-        return True
-    return failure.stage == "adapter" and failure.retryable
+    return failure.scope == "item" and (
+        failure.stage in {"parse", "validate"}
+        or (failure.stage == "adapter" and failure.retryable)
+    )
 
 
 def _execute_enrich_runtime(
@@ -2358,6 +2359,8 @@ def _build_enrichment_fallback_row(
                 "stage": failure.stage,
                 "code": failure.code,
                 "message": failure.message,
+                "retryable": failure.retryable,
+                "scope": failure.scope,
                 "attempts": attempts,
             },
         }

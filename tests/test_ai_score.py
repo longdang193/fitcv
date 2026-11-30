@@ -1434,6 +1434,54 @@ def test_run_ai_scoring_emits_stable_runtime_observation(monkeypatch: pytest.Mon
     ]
 
 
+def test_run_ai_scoring_ignores_runtime_observation_callback_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fitcv.ai_score import run_ai_scoring
+    from fitcv.llm_runtime import LlmRuntimeProvenance, LlmRuntimeResult, LlmValidationResult
+
+    runtime_result = LlmRuntimeResult(
+        status="succeeded",
+        parsed_value={
+            "ai_score": 0.9,
+            "legacy_model_fit_label": "strong",
+            "score_reasoning": "match",
+            "matched_strengths": [],
+            "key_risks": [],
+            "parser_status": "ok",
+        },
+        validation=LlmValidationResult(valid=True, errors=[], details={}),
+        failure=None,
+        provenance=LlmRuntimeProvenance(
+            routing_part="ranking_ai_score",
+            runtime_path="test",
+            adapter="fake",
+            provider="test",
+            model="test",
+            wire_api="responses",
+            attempt_count=1,
+            response_id=None,
+            trace_id=None,
+            latency_ms=1,
+        ),
+        adapter_response=None,
+    )
+    monkeypatch.setattr("fitcv.ai_score._execute_ranking_runtime", lambda *args, **kwargs: runtime_result)
+
+    def fail_observation(_: dict[str, Any]) -> None:
+        raise RuntimeError("observation sink unavailable")
+
+    rows = run_ai_scoring(
+        [{"job_url": "https://example.com/jobs/1"}],
+        "candidate",
+        {"stage_runtime": {"ranking": {"sleep_secs": 0}}},
+        runtime_observation_callback=fail_observation,
+    )
+
+    assert rows[0]["ai_score"] == 0.9
+    assert rows[0]["job_url"] == "https://example.com/jobs/1"
+
+
 def test_build_scoring_prompt_uses_full_replacement() -> None:
     from fitcv.prompts.loader import load_prompt_template
     from fitcv.prompts.registry import get_prompt_definition

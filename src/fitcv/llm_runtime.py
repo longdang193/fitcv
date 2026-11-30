@@ -18,7 +18,7 @@ lifecycle:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from collections import OrderedDict
 from contextlib import nullcontext
 import json
@@ -45,6 +45,7 @@ from fitcv.runtime_routing import (
 ResponseMode: TypeAlias = Literal["text", "json_object", "json_schema"]
 RuntimeStatus: TypeAlias = Literal["succeeded", "failed"]
 FailureStage: TypeAlias = Literal["routing", "adapter", "parse", "validate"]
+FailureScope: TypeAlias = Literal["item", "stage"]
 
 _REQUEST_START_LOCK = threading.Lock()
 _NEXT_REQUEST_START_BY_PROVIDER: dict[str, float] = {}
@@ -73,6 +74,7 @@ _PROVIDER_SENSITIVE_VALUE_MARKERS = (
     "token=",
     "token:",
 )
+_FAILURE_MESSAGE_MAX_LENGTH = 500
 _RANKING_TRANSPORT_POOL: LlmTransportPool | None = None
 _RANKING_TRANSPORT_POOL_LOCK = threading.Lock()
 
@@ -158,6 +160,7 @@ class LlmTaskRequest:
     schema: dict[str, Any] | None = None
     schema_strict: bool = True
     max_output_tokens: int | None = None
+    compatibility_endpoint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -170,6 +173,8 @@ class LlmAdapterResponse:
     trace_id: str | None = None
     attempt_count: int = 1
     telemetry: dict[str, Any] = field(default_factory=dict)
+    endpoint: str | None = None
+    http_request_count: int | None = None
 
 
 @dataclass(frozen=True)
@@ -177,6 +182,7 @@ class LlmValidationResult:
     valid: bool
     errors: list[str]
     details: dict[str, Any]
+    retryable: bool = True
 
 
 @dataclass(frozen=True)
@@ -185,6 +191,7 @@ class LlmRuntimeFailure:
     code: str
     message: str
     retryable: bool = False
+    scope: FailureScope = "item"
     http_status: int | None = None
     provider_diagnostics: dict[str, Any] | None = None
 
@@ -214,6 +221,7 @@ class LlmRuntimeResult:
     failure: LlmRuntimeFailure | None
     provenance: LlmRuntimeProvenance
     adapter_response: LlmAdapterResponse | None
+    attempt_summaries: tuple[dict[str, Any], ...] = ()
 
 
 def parse_llm_json_object(response: LlmAdapterResponse) -> dict[str, Any]:
@@ -248,7 +256,7 @@ def project_llm_runtime_evidence(result: LlmRuntimeResult) -> dict[str, Any]:
             {
                 "stage": failure.stage,
                 "code": failure.code,
-                "message": failure.message,
+                "message": _bounded_failure_message(failure.message),
                 "retryable": failure.retryable,
                 "http_status": failure.http_status,
             }
@@ -260,7 +268,13 @@ def project_llm_runtime_evidence(result: LlmRuntimeResult) -> dict[str, Any]:
         safe_diagnostics = _sanitize_provider_diagnostics(failure.provider_diagnostics)
         if safe_diagnostics and isinstance(evidence["failure"], dict):
             evidence["failure"]["provider_diagnostics"] = safe_diagnostics
+    if failure is not None and isinstance(evidence["failure"], dict):
+        evidence["failure"]["scope"] = failure.scope
+    if result.attempt_summaries:
+        evidence["attempts"] = [dict(item) for item in result.attempt_summaries]
     adapter_response = result.adapter_response
+    if adapter_response is not None and adapter_response.http_request_count is not None:
+        evidence["provenance"]["http_request_count"] = adapter_response.http_request_count
     if adapter_response is not None:
         provider_payload = adapter_response.provider_payload or {}
         telemetry = {
@@ -289,6 +303,7 @@ class LlmAdapterError(RuntimeError):
         adapter: str | None = None,
         runtime_path: str | None = None,
         provider_diagnostics: dict[str, Any] | None = None,
+        scope: FailureScope = "item",
     ) -> None:
         super().__init__(message)
         self.code = code
@@ -297,6 +312,7 @@ class LlmAdapterError(RuntimeError):
         self.adapter = adapter
         self.runtime_path = runtime_path
         self.provider_diagnostics = provider_diagnostics
+        self.scope = scope
 
 
 def _sanitize_provider_diagnostics(
@@ -326,6 +342,13 @@ def _sanitize_provider_diagnostics(
             text = text[:_PROVIDER_DIAGNOSTIC_MAX_STRING_LENGTH] + "...[truncated]"
         sanitized[key] = text
     return sanitized
+
+
+def _bounded_failure_message(value: Any) -> str:
+    text = str(value or "").strip()
+    if len(text) > _FAILURE_MESSAGE_MAX_LENGTH:
+        return text[:_FAILURE_MESSAGE_MAX_LENGTH] + "...[truncated]"
+    return text
 
 
 def _provider_http_diagnostics(
@@ -480,6 +503,7 @@ def _failed(
     adapter: str = "",
     runtime_path: str = "",
     attempt_count: int | None = None,
+    attempt_summaries: tuple[dict[str, Any], ...] = (),
 ) -> LlmRuntimeResult:
     return LlmRuntimeResult(
         status="failed",
@@ -496,7 +520,28 @@ def _failed(
             attempt_count=attempt_count,
         ),
         adapter_response=response,
+        attempt_summaries=attempt_summaries,
     )
+
+
+def _attempt_summary(
+    attempt_number: int,
+    *,
+    status: str,
+    failure: LlmRuntimeFailure | None = None,
+) -> dict[str, Any]:
+    summary: dict[str, Any] = {"attempt": attempt_number, "status": status}
+    if failure is not None:
+        summary.update(
+            {
+                "stage": failure.stage,
+                "code": failure.code,
+                "retryable": failure.retryable,
+                "scope": failure.scope,
+                "http_status": failure.http_status,
+            }
+        )
+    return summary
 
 
 def execute_llm_task(
@@ -528,7 +573,7 @@ def execute_llm_task(
             request,
             route=route,
             response=None,
-            failure=LlmRuntimeFailure(stage="routing", code=code, message=str(exc)),
+            failure=LlmRuntimeFailure(stage="routing", code=code, message=str(exc), scope="stage"),
             started=started,
         )
 
@@ -549,23 +594,27 @@ def execute_llm_task(
         if default_adapter and route.wire_api == "messages"
         else "fitcv_llm_openai_compatible" if default_adapter else "fitcv_llm_custom"
     )
+    attempt_summaries: list[dict[str, Any]] = []
+    logical_request = request
 
     for attempt_number in range(1, maximum_attempts + 1):
         try:
             _wait_for_provider_request_start(route)
             if default_adapter and route.wire_api != "messages":
-                response = selected_adapter(request, route, api_key, transport_pool=transport_pool)
+                response = selected_adapter(logical_request, route, api_key, transport_pool=transport_pool)
             else:
-                response = selected_adapter(request, route, api_key)
+                response = selected_adapter(logical_request, route, api_key)
         except LlmAdapterError as exc:
             failure = LlmRuntimeFailure(
                 stage="adapter",
                 code=exc.code,
                 message=str(exc),
                 retryable=exc.retryable,
+                scope=exc.scope,
                 http_status=exc.http_status,
                 provider_diagnostics=exc.provider_diagnostics,
             )
+            attempt_summaries.append(_attempt_summary(attempt_number, status="failed", failure=failure))
             if exc.retryable and attempt_number < maximum_attempts:
                 if backoff_seconds > 0:
                     time.sleep(backoff_seconds)
@@ -579,41 +628,59 @@ def execute_llm_task(
                 adapter=exc.adapter or adapter_name,
                 runtime_path=exc.runtime_path or runtime_path,
                 attempt_count=attempt_number,
+                attempt_summaries=tuple(attempt_summaries),
             )
         except Exception as exc:
+            failure = LlmRuntimeFailure(
+                stage="adapter",
+                code="adapter_contract_error",
+                message=str(exc),
+                scope="stage",
+            )
+            attempt_summaries.append(_attempt_summary(attempt_number, status="failed", failure=failure))
             return _failed(
                 request,
                 route=route,
                 response=None,
-                failure=LlmRuntimeFailure(
-                    stage="adapter",
-                    code="adapter_contract_error",
-                    message=str(exc),
-                ),
+                failure=failure,
                 started=started,
                 adapter=adapter_name,
                 runtime_path=runtime_path,
                 attempt_count=attempt_number,
+                attempt_summaries=tuple(attempt_summaries),
             )
         if not isinstance(response, LlmAdapterResponse):
+            failure = LlmRuntimeFailure(
+                stage="adapter",
+                code="adapter_contract_error",
+                message="Adapter must return LlmAdapterResponse.",
+                scope="stage",
+            )
+            attempt_summaries.append(_attempt_summary(attempt_number, status="failed", failure=failure))
             return _failed(
                 request,
                 route=route,
                 response=None,
-                failure=LlmRuntimeFailure(
-                    stage="adapter",
-                    code="adapter_contract_error",
-                    message="Adapter must return LlmAdapterResponse.",
-                ),
+                failure=failure,
                 started=started,
                 adapter=adapter_name,
                 runtime_path=runtime_path,
                 attempt_count=attempt_number,
+                attempt_summaries=tuple(attempt_summaries),
             )
 
+        if response.endpoint and response.endpoint != logical_request.compatibility_endpoint:
+            logical_request = replace(logical_request, compatibility_endpoint=response.endpoint)
         try:
             parsed_value = parser(response)
         except Exception as exc:
+            failure = LlmRuntimeFailure(
+                stage="parse",
+                code="parse_error",
+                message=str(exc),
+                retryable=True,
+            )
+            attempt_summaries.append(_attempt_summary(attempt_number, status="failed", failure=failure))
             if attempt_number < maximum_attempts:
                 if backoff_seconds > 0:
                     time.sleep(backoff_seconds)
@@ -622,41 +689,70 @@ def execute_llm_task(
                 request,
                 route=route,
                 response=response,
-                failure=LlmRuntimeFailure(stage="parse", code="parse_error", message=str(exc)),
+                failure=failure,
                 started=started,
                 attempt_count=attempt_number,
+                attempt_summaries=tuple(attempt_summaries),
             )
         try:
             validation = validator(parsed_value)
         except Exception as exc:
+            failure = LlmRuntimeFailure(
+                stage="validate",
+                code="validation_error",
+                message=str(exc),
+                retryable=False,
+                scope="stage",
+            )
+            attempt_summaries.append(_attempt_summary(attempt_number, status="failed", failure=failure))
             return _failed(
                 request,
                 route=route,
                 response=response,
-                failure=LlmRuntimeFailure(
-                    stage="validate",
-                    code="validation_error",
-                    message=str(exc),
-                ),
+                failure=failure,
                 started=started,
                 parsed_value=parsed_value,
                 attempt_count=attempt_number,
+                attempt_summaries=tuple(attempt_summaries),
             )
         if not isinstance(validation, LlmValidationResult):
+            failure = LlmRuntimeFailure(
+                stage="validate",
+                code="validation_error",
+                message="Validator must return LlmValidationResult.",
+                scope="stage",
+            )
+            attempt_summaries.append(_attempt_summary(attempt_number, status="failed", failure=failure))
             return _failed(
                 request,
                 route=route,
                 response=response,
-                failure=LlmRuntimeFailure(
-                    stage="validate",
-                    code="validation_error",
-                    message="Validator must return LlmValidationResult.",
-                ),
+                failure=failure,
                 started=started,
                 parsed_value=parsed_value,
                 attempt_count=attempt_number,
+                attempt_summaries=tuple(attempt_summaries),
             )
         if not validation.valid:
+            failure = LlmRuntimeFailure(
+                stage="validate",
+                code="validation_error",
+                message="; ".join(validation.errors) or "Validation failed.",
+                retryable=validation.retryable,
+            )
+            attempt_summaries.append(_attempt_summary(attempt_number, status="failed", failure=failure))
+            if not validation.retryable:
+                return _failed(
+                    request,
+                    route=route,
+                    response=response,
+                    failure=failure,
+                    started=started,
+                    parsed_value=parsed_value,
+                    validation=validation,
+                    attempt_count=attempt_number,
+                    attempt_summaries=tuple(attempt_summaries),
+                )
             if attempt_number < maximum_attempts:
                 if backoff_seconds > 0:
                     time.sleep(backoff_seconds)
@@ -665,16 +761,14 @@ def execute_llm_task(
                 request,
                 route=route,
                 response=response,
-                failure=LlmRuntimeFailure(
-                    stage="validate",
-                    code="validation_error",
-                    message="; ".join(validation.errors) or "Validation failed.",
-                ),
+                failure=failure,
                 started=started,
                 parsed_value=parsed_value,
                 validation=validation,
                 attempt_count=attempt_number,
+                attempt_summaries=tuple(attempt_summaries),
             )
+        attempt_summaries.append(_attempt_summary(attempt_number, status="succeeded"))
         return LlmRuntimeResult(
             status="succeeded",
             parsed_value=parsed_value,
@@ -688,6 +782,7 @@ def execute_llm_task(
                 attempt_count=attempt_number,
             ),
             adapter_response=response,
+            attempt_summaries=tuple(attempt_summaries),
         )
 
     raise AssertionError("LLM retry loop completed without result")
@@ -730,7 +825,7 @@ def _openai_compatible_adapter(
     try:
         client = transport_pool.get(route, api_key) if transport_pool is not None else httpx.Client(timeout=route.timeout_seconds)
         with nullcontext(client) if transport_pool is not None else client:
-            if route.wire_api == "responses":
+            if route.wire_api == "responses" and request.compatibility_endpoint != "chat_completions":
                 attempts += 1
                 payload: dict[str, Any] = {"model": route.model, "input": request.prompt}
                 if request.max_output_tokens is not None:
@@ -763,9 +858,11 @@ def _openai_compatible_adapter(
                     response.raise_for_status()
                     body = decode_openai_compat_response_body(response)
                     raw_text = extract_openai_chat_completions_text(body)
+                    selected_endpoint = "chat_completions"
                 else:
                     body = decode_openai_compat_response_body(response)
                     raw_text = extract_openai_responses_text(body)
+                    selected_endpoint = "responses"
             else:
                 attempts += 1
                 request_endpoint = f"{route.base_url.rstrip('/')}/chat/completions"
@@ -778,6 +875,7 @@ def _openai_compatible_adapter(
                 response.raise_for_status()
                 body = decode_openai_compat_response_body(response)
                 raw_text = extract_openai_chat_completions_text(body)
+                selected_endpoint = "chat_completions"
     except httpx.TimeoutException as exc:
         if transport_pool is not None:
             transport_pool.discard(route, api_key, client)
@@ -793,7 +891,7 @@ def _openai_compatible_adapter(
         raise LlmAdapterError(
             "adapter_http_error",
             str(exc),
-            status in {408, 409, 425, 429, 500, 502, 503, 504},
+            status in {408, 409, 425, 429, 500, 502, 503, 504, 529},
             status,
             adapter="openai_compatible",
             runtime_path="fitcv_llm_openai_compatible",
@@ -833,6 +931,8 @@ def _openai_compatible_adapter(
         trace_id=str((getattr(response, "headers", {}) or {}).get("x-request-id") or "").strip() or None,
         attempt_count=attempts,
         telemetry=telemetry,
+        endpoint=selected_endpoint,
+        http_request_count=attempts,
     )
 
 
@@ -894,7 +994,7 @@ def _anthropic_messages_adapter(
         raise LlmAdapterError("adapter_timeout", str(exc), True, adapter="anthropic_messages", runtime_path="fitcv_llm_anthropic_messages") from exc
     except httpx.HTTPStatusError as exc:
         status = exc.response.status_code
-        raise LlmAdapterError("adapter_http_error", str(exc), status in {408, 409, 425, 429, 500, 502, 503, 504}, status, adapter="anthropic_messages", runtime_path="fitcv_llm_anthropic_messages") from exc
+        raise LlmAdapterError("adapter_http_error", str(exc), status in {408, 409, 425, 429, 500, 502, 503, 504, 529}, status, adapter="anthropic_messages", runtime_path="fitcv_llm_anthropic_messages") from exc
     except httpx.TransportError as exc:
         raise LlmAdapterError("adapter_transport_error", str(exc), True, adapter="anthropic_messages", runtime_path="fitcv_llm_anthropic_messages") from exc
     return LlmAdapterResponse(
@@ -904,4 +1004,6 @@ def _anthropic_messages_adapter(
         provider_payload=body,
         response_id=str(body.get("id") or "").strip() or None,
         trace_id=str((getattr(response, "headers", {}) or {}).get("request-id") or "").strip() or None,
+        endpoint="messages",
+        http_request_count=1,
     )
