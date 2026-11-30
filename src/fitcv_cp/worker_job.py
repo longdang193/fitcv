@@ -700,13 +700,18 @@ def _resolve_run_replay_context(
     runtime_inputs = dict(cfg.get("runtime_inputs") or {})
     replay = dict(runtime_inputs.get("replay_context") or {})
     replay_mode = str(replay.get("replay_mode") or "strict").strip().lower() or "strict"
-    if replay_mode not in {"strict", "policy_replay"}:
+    if replay_mode not in {"strict", "policy_replay", "stage_replay"}:
         replay_mode = "strict"
     return {
         "replay_mode": replay_mode,
         "replay_source_run_id": str(replay.get("replay_source_run_id") or run_id),
         "policy_registry_version": str(replay.get("policy_registry_version") or _policy_registry_version(cfg)),
         "policy_envelope_signature": str(replay.get("policy_envelope_signature") or _policy_envelope_signature(cfg)),
+        "start_stage": str(replay.get("start_stage") or "").strip() or None,
+        "stop_after_stage": str(replay.get("stop_after_stage") or "").strip() or None,
+        "reused_stages": list(replay.get("reused_stages") or []),
+        "executed_stages": list(replay.get("executed_stages") or []),
+        "checkpoint_sha256": str(replay.get("checkpoint_sha256") or "").strip() or None,
     }
 
 
@@ -2834,13 +2839,23 @@ def execute_pipeline_run(
             _verify_jobs_input_projection(run_record, jobs_path, config_path=config_path)
             run_job_ids = list_run_job_ids_for_run(run_id)
 
+            pipeline_start_stage = (
+                replay_context.get("start_stage")
+                if run_mode == "stage_replay"
+                else next_stage if run_mode == "manual_staged" else None
+            )
+            pipeline_stop_after_stage = (
+                replay_context.get("stop_after_stage")
+                if run_mode == "stage_replay"
+                else next_stage if run_mode == "manual_staged" else None
+            )
             with observe_span(
                 "run.execute_pipeline",
                 attributes={
                     "run_id": run_id,
                     "run_mode": run_mode,
-                    "start_stage": next_stage if run_mode == "manual_staged" else None,
-                    "stop_after_stage": next_stage if run_mode == "manual_staged" else None,
+                    "start_stage": pipeline_start_stage,
+                    "stop_after_stage": pipeline_stop_after_stage,
                 },
             ):
                 summary = run_pipeline(
@@ -2851,8 +2866,8 @@ def execute_pipeline_run(
                     run_id=run_id,
                     run_job_ids=run_job_ids or None,
                     cancellation_check=_cancellation_check,
-                    start_stage=next_stage if run_mode == "manual_staged" else None,
-                    stop_after_stage=next_stage if run_mode == "manual_staged" else None,
+                    start_stage=pipeline_start_stage,
+                    stop_after_stage=pipeline_stop_after_stage,
                     checkpoint_payload=checkpoint_payload,
                     reuse_snapshots=late_stage_reuse_snapshots,
                     stage_progress_callback=_stage_progress_callback if run_mode == "run_all" else None,
@@ -3263,6 +3278,16 @@ def execute_pipeline_run(
                         ),
                         client=client,
                     )
+                final_checkpoint_payload = summary.get("checkpoint_payload")
+                if isinstance(final_checkpoint_payload, dict):
+                    checkpoint_payload_json = json.dumps(
+                        {
+                            "checkpoint_payload": final_checkpoint_payload,
+                            "replay_context": replay_context,
+                        },
+                        ensure_ascii=False,
+                        sort_keys=True,
+                    )
                 if technical_failure is not None:
                     update_run_checkpoint(
                         run_id,
@@ -3281,7 +3306,7 @@ def execute_pipeline_run(
                         next_stage=None,
                         last_completed_stage="cv_generation",
                         completed_stages=completed_stages,
-                        checkpoint_payload_json=None,
+                        checkpoint_payload_json=checkpoint_payload_json,
                     )
                 elif run_mode == "manual_staged":
                     update_run_checkpoint(
@@ -3291,31 +3316,43 @@ def execute_pipeline_run(
                         next_stage=None,
                         last_completed_stage="cv_generation",
                         completed_stages=completed_stages,
-                        checkpoint_payload_json=None,
+                        checkpoint_payload_json=checkpoint_payload_json,
                     )
                 else:
-                    update_run_progress(
-                        run_id,
-                        client=client,
-                        last_completed_stage="cv_generation",
-                        completed_stages=completed_stages,
-                    )
+                    if checkpoint_payload_json is None:
+                        # Keep legacy/mock summaries non-resumable; real runs carry durable payloads.
+                        update_run_progress(
+                            run_id,
+                            client=client,
+                            last_completed_stage="cv_generation",
+                            completed_stages=completed_stages,
+                        )
+                    else:
+                        update_run_checkpoint(
+                            run_id,
+                            client=client,
+                            checkpoint_status="completed",
+                            next_stage=None,
+                            last_completed_stage="cv_generation",
+                            completed_stages=completed_stages,
+                            checkpoint_payload_json=checkpoint_payload_json,
+                        )
                 export_results = list(summary.get("export_results") or [])
                 artifact_snapshot_at = finished_at or datetime.datetime.now(datetime.timezone.utc)
                 try:
-                        update_run_results_export(
-                            run_id,
-                            _build_results_export_payload(
-                                run_id=run_id,
-                                run_record=run_record,
-                                effective_config=effective_config,
-                                summary=summary,
-                                export_results=export_results,
-                                finished_at=artifact_snapshot_at,
-                                replay_context=replay_context,
-                                terminal_status=terminal_status,
-                            ),
-                            client=client,
+                    update_run_results_export(
+                        run_id,
+                        _build_results_export_payload(
+                            run_id=run_id,
+                            run_record=run_record,
+                            effective_config=effective_config,
+                            summary=summary,
+                            export_results=export_results,
+                            finished_at=artifact_snapshot_at,
+                            replay_context=replay_context,
+                            terminal_status=terminal_status,
+                        ),
+                        client=client,
                     )
                 except Exception as exc:
                     logger.warning("[run_id=%s] Failed to persist results export snapshot: %s", run_id, exc)

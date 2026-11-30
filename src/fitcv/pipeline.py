@@ -5851,8 +5851,6 @@ def run_pipeline(
         def _compute_for_index(generation_index: int) -> dict[str, Any]:
             runtime = generation_runtime_by_index[generation_index]
             preparation_exception = runtime["generation_state"].get("preparation_exception")
-            if isinstance(preparation_exception, Exception):
-                return {"_compute_exception": preparation_exception, "pipeline_retry_count": 0}
             reuse_fingerprint = str(cv_generation_fingerprint_by_index.get(generation_index) or "").strip()
             reusable_record = (
                 cv_generation_reuse_index.get(reuse_fingerprint)
@@ -5877,6 +5875,8 @@ def run_pipeline(
 
             for attempt_number in range(1, maximum_attempts + 1):
                 try:
+                    if isinstance(preparation_exception, Exception):
+                        raise preparation_exception
                     outcome = _compute_cv_generation_outcome(
                         analysis_record=cast(dict[str, Any], runtime["analysis_record"]),
                         job=cast(dict[str, Any], runtime["job"]),
@@ -5891,7 +5891,10 @@ def run_pipeline(
                         and str(getattr(exc, "scope", "stage")) == "item"
                         and attempt_number < maximum_attempts
                     ):
-                        raise
+                        return {
+                            "_compute_exception": exc,
+                            "pipeline_retry_count": pipeline_retry_count,
+                        }
                     pipeline_retry_count += 1
                     if backoff_seconds > 0:
                         time.sleep(backoff_seconds)
@@ -5903,7 +5906,10 @@ def run_pipeline(
                 if backoff_seconds > 0:
                     time.sleep(backoff_seconds)
 
-            raise RuntimeError("CV generation retry loop exhausted without an outcome")
+            return {
+                "_compute_exception": RuntimeError("CV generation retry loop exhausted without an outcome"),
+                "pipeline_retry_count": pipeline_retry_count,
+            }
 
         settled_results_by_index: dict[int, list[dict[str, Any]]] = {}
         settled_debug_by_index: dict[int, list[dict[str, Any]]] = {}
@@ -6371,6 +6377,7 @@ def run_pipeline(
                         output_snapshot=reuse_anomaly,
                     ),
                 )  # type: ignore[union-attr]
+    summary["checkpoint_payload"] = _checkpoint_payload_from_state(state)
     return summary
 
 

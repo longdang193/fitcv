@@ -84,3 +84,11 @@ The pinned artifact-persistence review found residual gaps in failure isolation 
 17. **Separate execution identity from replay identity.** Repeated executions of the same run/job must receive a distinct execution-scoped attempt identity; only retries within the same logical operation may reuse its identity. Keep immutable conflict detection enabled.
 
 18. **Preserve bounded diagnostics.** Project validation and render failures through existing allowlists, including failed rule IDs and safe section keys where available. Never persist prompts, credentials, provider payloads, CV bodies, or unrestricted exception text.
+
+19. **Retry item-scoped generation failures before settlement.** Provider request, response, malformed-response, parsing, and composition failures that belong to one item use the canonical existing retry policy, including failures before Markdown exists. Retry exhaustion creates one bounded terminal item failure and continues independent items. Artifact-capture failures do not trigger generation retries; they remain separate persistence diagnostics.
+
+20. **Keep logical identity truthful when registry publication fails.** A published Markdown or PDF keeps its allocated identity and checksum even if control-plane insertion fails. Record an unresolved registry reference through the existing protected artifact recovery boundary, do not invent a parent ID, and never promote the bytes as accepted solely because publication failed.
+
+21. **Separate full proof from operational projection.** Keep complete render-proof evidence with the protected artifact record needed for inspection and recovery. Store only the shared bounded projection in control-plane metadata and logs; both refer to the same artifact identity and checksum.
+
+22. **Represent infeasible page fit without dropping bytes.** When a current candidate cannot satisfy one-page or other canonical render constraints, retain produced bytes and mark the artifact `invalid` with a bounded `page_fit_infeasible` or equivalent rule diagnostic. Do not add a new retry loop or suppress the candidate.

@@ -253,10 +253,15 @@ def _build_cv_artifact_capture(
             persisted = True
         except Exception as exc:
             record["diagnostics"] = _capture_diagnostics(payload, [*persistence_errors, normalize_diagnostic(code="persistence_failed", source="cv_artifact_capture", facts={"operation": "metadata_insert", "exception_type": type(exc).__name__})])
-        if artifact_type == "markdown" and persisted:
-            last_markdown_artifact_id = str(record.get("artifact_id") or "") or last_markdown_artifact_id
-            last_markdown_checksum = str(record.get("content_checksum") or "") or last_markdown_checksum
-            capture.last_markdown_artifact = dict(record)
+        if artifact_type == "markdown" and artifact_path and checksum:
+            # Do not link later artifacts to an ID that was never published.
+            if persisted:
+                last_markdown_artifact_id = str(record.get("artifact_id") or "") or last_markdown_artifact_id
+            last_markdown_checksum = str(checksum or "") or last_markdown_checksum
+            capture.last_markdown_artifact = dict(record) if persisted else {
+                **record,
+                "artifact_id": None,
+            }
         return record
 
     capture.last_markdown_artifact = None

@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, patch
 from typing import Any
 import csv
 import io
+import hashlib
 import json
 import zipfile
 import datetime
@@ -30,7 +31,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 from fitcv.pipeline_contracts import PIPELINE_BUNDLE_ARTIFACT_FILENAMES, PIPELINE_STAGE_SEQUENCE, timeline_stage_download_for_event, timeline_stage_label
-from fitcv_cp.app import _build_hitl_review_queue, _build_synonym_proposal_decision_ledger, _collapse_timeline_noise, _control_plane_bundle_artifact_specs, _control_plane_stage_specs, _finalize_review_draft_as_cv_artifact, _timeline_semantic_outcome, _timeline_stage_summary_message, _load_run_cv_generation_debug_payload, _is_hitl_resolution_pending, _normalize_hitl_resolution_status, create_app
+from fitcv_cp.app import _build_hitl_review_queue, _build_synonym_proposal_decision_ledger, _collapse_timeline_noise, _control_plane_bundle_artifact_specs, _control_plane_stage_specs, _finalize_review_draft_as_cv_artifact, _prepare_stage_replay_bootstrap, _timeline_semantic_outcome, _timeline_stage_summary_message, _load_run_cv_generation_debug_payload, _is_hitl_resolution_pending, _normalize_hitl_resolution_status, create_app
 from fitcv_cp.models import (
     CandidateProfileReviewOperation,
     CandidateProfileReviewPatchRequest,
@@ -60,12 +61,16 @@ def _valid_fitcv_job(**overrides: str) -> dict[str, str]:
 
 
 def _native_one_page_render_acceptance() -> dict[str, object]:
+    pdf_bytes = b"%PDF-1.4\nfitcv-test\n%%EOF\n"
+    pdf_path = Path(_TEST_DATABASE_ROOT.name) / f"render-{uuid.uuid4()}.pdf"
+    pdf_path.write_bytes(pdf_bytes)
     return {
         "renderer_contract_version": "fitcv_native_render_v1",
         "render_status": "pass",
         "page_count": 1,
         "page_fit_status": "pass",
-        "artifact_checksum": "a" * 64,
+        "artifact_pdf_path": str(pdf_path),
+        "artifact_checksum": hashlib.sha256(pdf_bytes).hexdigest(),
         "content_sha256": "b" * 64,
         "template_sha256": "c" * 64,
         "render_config_fingerprint": "d" * 64,
@@ -103,6 +108,90 @@ def _app():
         Path(_TEST_DATABASE_ROOT.name) / "missing-candidate-profile.yaml",
     )
     return create_app(redis_url="redis://localhost:6379/0")
+
+
+def test_stage_replay_bootstrap_reuses_cv_analysis_and_excludes_target_outputs() -> None:
+    from types import SimpleNamespace
+
+    checkpoint = {
+        "completed_stage": "cv_analysis",
+        "raw_jobs": [{"job_url": "job-1"}],
+        "normalized": [{"job_url": "job-1"}],
+        "ranking_inputs": [{"job_url": "job-1"}],
+        "ranked": [{"job_url": "job-1"}],
+        "cv_analysis_results": [{"job_url": "job-1"}],
+        "cv_results": [{"job_url": "stale-cv-output"}],
+        "cv_generation_debug_records": [{"job_url": "stale-debug"}],
+    }
+    source = SimpleNamespace(
+        run_id="source-run",
+        checkpoint_payload_json=json.dumps({"checkpoint_payload": checkpoint}),
+        last_completed_stage="cv_analysis",
+        jobs_input_json="[{\"title\":\"Data Engineer\"}]",
+        jobs_input_manifest_json='{"canonical_sha256":"jobs-sha"}',
+        candidate_profile_json='{"candidate_profile_id":"candidate-1"}',
+        candidate_profile_source="upload",
+        jobs_path="jobs.json",
+    )
+
+    with patch("fitcv_cp.app.get_run", return_value=source):
+        bootstrap = _prepare_stage_replay_bootstrap(
+            source_run_id="source-run",
+            start_stage="cv_generation",
+            stop_after_stage="cv_generation",
+        )
+
+    assert bootstrap["source"] is source
+    payload = bootstrap["checkpoint_payload"]
+    assert payload["completed_stage"] == "cv_analysis"
+    assert payload["cv_results"] == []
+    assert payload["cv_generation_debug_records"] == []
+    assert bootstrap["replay_context"]["replay_source_run_id"] == "source-run"
+    assert bootstrap["replay_context"]["reused_stages"][-1] == "cv_analysis"
+    assert bootstrap["replay_context"]["executed_stages"] == ["cv_generation"]
+    assert bootstrap["replay_context"]["checkpoint_sha256"]
+    assert checkpoint["cv_results"] == [{"job_url": "stale-cv-output"}]
+
+
+def test_stage_replay_bootstrap_rejects_missing_source_without_full_run_fallback() -> None:
+    from fitcv_cp.app import ApiError
+
+    with patch("fitcv_cp.app.get_run", return_value=None):
+        with pytest.raises(ApiError) as raised:
+            _prepare_stage_replay_bootstrap(
+                source_run_id="missing-run",
+                start_stage="cv_generation",
+                stop_after_stage=None,
+            )
+
+    assert raised.value.status_code == 404
+    assert raised.value.payload["error"]["code"] == "stage_replay_source_not_found"
+
+
+def test_stage_replay_bootstrap_rejects_incomplete_predecessor_checkpoint() -> None:
+    from types import SimpleNamespace
+    from fitcv_cp.app import ApiError
+
+    source = SimpleNamespace(
+        run_id="source-run",
+        checkpoint_payload_json=json.dumps(
+            {"checkpoint_payload": {"completed_stage": "ranking", "raw_jobs": []}}
+        ),
+        last_completed_stage="ranking",
+        jobs_input_json="[]",
+        candidate_profile_json="{}",
+    )
+
+    with patch("fitcv_cp.app.get_run", return_value=source):
+        with pytest.raises(ApiError) as raised:
+            _prepare_stage_replay_bootstrap(
+                source_run_id="source-run",
+                start_stage="cv_generation",
+                stop_after_stage=None,
+            )
+
+    assert raised.value.status_code == 409
+    assert raised.value.payload["error"]["code"] == "stage_replay_predecessor_missing"
 
 
 def test_candidate_profile_lifecycle_reports_idempotency_in_progress() -> None:
@@ -8469,16 +8558,7 @@ def test_hitl_artifact_event_preserves_render_acceptance() -> None:
             "trace_id": "trace-rendered-1",
             "run_job_id": "run-review-render-job-1",
             "page_fit_status": "pass",
-            "render_acceptance": {
-                "render_status": "pass",
-                "page_count": 1,
-                "page_fit_status": "pass",
-                "artifact_checksum": "a" * 64,
-                "content_sha256": "b" * 64,
-                "template_sha256": "c" * 64,
-                "render_config_fingerprint": "d" * 64,
-                "renderer_contract_version": "fitcv_native_render_v1",
-            },
+            "render_acceptance": _native_one_page_render_acceptance(),
         },
         finalized_at="2026-10-02T00:01:00Z",
     )

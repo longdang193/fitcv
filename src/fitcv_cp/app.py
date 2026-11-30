@@ -839,7 +839,8 @@ DECISION_CHAIN_LABELS: dict[str, str] = {
     "not_run": "not run",
     "failed": "failed",
 }
-REPLAY_MODES = {"strict", "policy_replay"}
+REPLAY_MODES = {"strict", "policy_replay", "stage_replay"}
+STAGE_REPLAY_START_STAGES = {"cv_generation"}
 
 def _policy_registry_version_from_config(config_payload: dict[str, Any] | None) -> str:
     cfg = dict(config_payload or {})
@@ -883,6 +884,136 @@ def _checkpoint_replay_context(run: PipelineRun) -> dict[str, Any]:
     if isinstance(replay, dict):
         return dict(replay)
     return {}
+
+
+def _prepare_stage_replay_bootstrap(
+    *,
+    source_run_id: str,
+    start_stage: str | None,
+    stop_after_stage: str | None,
+) -> dict[str, Any]:
+    """Build a new-run bootstrap without copying selected-stage outputs."""
+    normalized_start = str(start_stage or "cv_generation").strip().lower()
+    normalized_stop = str(stop_after_stage or "").strip().lower() or None
+    if normalized_start not in STAGE_REPLAY_START_STAGES:
+        raise ApiError(
+            422,
+            "stage_replay_unsupported_stage",
+            "Stage replay currently supports start_stage='cv_generation' only.",
+            data={"start_stage": normalized_start},
+            action="Use cv_generation or run a normal full pipeline.",
+        )
+    if normalized_stop is not None and normalized_stop != normalized_start:
+        raise ApiError(
+            422,
+            "stage_replay_unsupported_stop_stage",
+            "Stage replay currently supports stop_after_stage='cv_generation' only.",
+            data={"stop_after_stage": normalized_stop},
+            action="Omit stop_after_stage or set it to cv_generation.",
+        )
+
+    source = get_run(str(source_run_id or "").strip())
+    if source is None:
+        raise ApiError(
+            404,
+            "stage_replay_source_not_found",
+            "Source run for stage replay was not found.",
+            data={"source_run_id": str(source_run_id or "").strip()},
+            action="Provide a retained source run with a durable checkpoint.",
+        )
+    raw_checkpoint = str(source.checkpoint_payload_json or "").strip()
+    if not raw_checkpoint:
+        raise ApiError(
+            409,
+            "stage_replay_checkpoint_unavailable",
+            "Source run has no durable replay checkpoint.",
+            data={"source_run_id": source.run_id},
+            action="Use a run completed after checkpoint retention was enabled.",
+        )
+    try:
+        checkpoint_container = _json.loads(raw_checkpoint)
+    except _json.JSONDecodeError as exc:
+        raise ApiError(
+            409,
+            "stage_replay_checkpoint_unreadable",
+            "Source run replay checkpoint is unreadable.",
+            data={"source_run_id": source.run_id},
+            action="Use another retained run or repair its checkpoint before replay.",
+        ) from exc
+    source_checkpoint = checkpoint_container.get("checkpoint_payload")
+    if not isinstance(source_checkpoint, dict):
+        source_checkpoint = checkpoint_container if isinstance(checkpoint_container, dict) else None
+    if not isinstance(source_checkpoint, dict):
+        raise ApiError(
+            409,
+            "stage_replay_checkpoint_invalid",
+            "Source run replay checkpoint has invalid structure.",
+            data={"source_run_id": source.run_id},
+            action="Use another retained run with cv_analysis predecessor state.",
+        )
+    completed_stage = str(
+        source_checkpoint.get("completed_stage") or source.last_completed_stage or ""
+    ).strip().lower()
+    try:
+        completed_index = STAGE_SEQUENCE.index(completed_stage)
+        required_index = STAGE_SEQUENCE.index("cv_analysis")
+    except ValueError as exc:
+        raise ApiError(
+            409,
+            "stage_replay_predecessor_missing",
+            "Source run checkpoint does not identify cv_analysis predecessor state.",
+            data={"source_run_id": source.run_id, "completed_stage": completed_stage},
+            action="Replay from a source run completed through cv_analysis.",
+        ) from exc
+    if completed_index < required_index:
+        raise ApiError(
+            409,
+            "stage_replay_predecessor_missing",
+            "Source run is not complete through cv_analysis.",
+            data={"source_run_id": source.run_id, "completed_stage": completed_stage},
+            action="Replay from a source run completed through cv_analysis.",
+        )
+    required_keys = ("raw_jobs", "normalized", "ranking_inputs", "ranked", "cv_analysis_results")
+    missing = [key for key in required_keys if not isinstance(source_checkpoint.get(key), list)]
+    if missing:
+        raise ApiError(
+            409,
+            "stage_replay_predecessor_missing",
+            "Source run checkpoint lacks required cv_generation predecessor inputs.",
+            data={"source_run_id": source.run_id, "missing": missing},
+            action="Use a source run with a complete cv_analysis checkpoint.",
+        )
+    if not str(source.jobs_input_json or "").strip() or not str(source.candidate_profile_json or "").strip():
+        raise ApiError(
+            409,
+            "stage_replay_inputs_unavailable",
+            "Source run input snapshots are unavailable for replay.",
+            data={"source_run_id": source.run_id},
+            action="Use a source run retaining jobs and candidate-profile snapshots.",
+        )
+
+    bootstrap = _json.loads(_json.dumps(source_checkpoint, ensure_ascii=False))
+    bootstrap["cv_results"] = []
+    bootstrap["cv_generation_debug_records"] = []
+    bootstrap["completed_stage"] = "cv_analysis"
+    replay_context = {
+        "replay_mode": "stage_replay",
+        "replay_source_run_id": source.run_id,
+        "start_stage": normalized_start,
+        "stop_after_stage": normalized_stop,
+        "reused_stages": list(STAGE_SEQUENCE[: required_index + 1]),
+        "executed_stages": [normalized_start],
+        "checkpoint_sha256": _stable_sha256_json(bootstrap),
+    }
+    return {
+        "source": source,
+        "checkpoint_payload": bootstrap,
+        "replay_context": replay_context,
+        "jobs_input_json": str(source.jobs_input_json),
+        "jobs_input_manifest_json": str(source.jobs_input_manifest_json or "{}"),
+        "candidate_profile_json": str(source.candidate_profile_json),
+        "candidate_profile_source": str(source.candidate_profile_source or "default_config"),
+    }
 
 def _resolve_replay_mode(request: Request) -> str:
     candidate = str(request.query_params.get("replay_mode") or "").strip().lower()
@@ -6256,6 +6387,10 @@ class TriggerRequest(BaseModel):
     triggered_by: str = "admin"
     config_overrides: dict[str, Any] = {}
     run_mode: str = "run_all"
+    source_run_id: str | None = None
+    reuse_run: bool = False
+    start_stage: str | None = None
+    stop_after_stage: str | None = None
 
     @field_validator("jobs_path")
     @classmethod
@@ -6268,8 +6403,8 @@ class TriggerRequest(BaseModel):
     @classmethod
     def run_mode_supported(cls, v: str) -> str:
         normalized = str(v or "").strip()
-        if normalized not in {"run_all", "manual_staged"}:
-            raise ValueError("run_mode must be 'run_all' or 'manual_staged'")
+        if normalized not in {"run_all", "manual_staged", "stage_replay"}:
+            raise ValueError("run_mode must be 'run_all', 'manual_staged', or 'stage_replay'")
         return normalized
 
 class SettingUpdate(BaseModel):
@@ -9379,6 +9514,8 @@ def create_app(
         run_synonym_overlay_raw_yaml: str | None = None,
         run_synonym_overlay_source: str = "trigger_upload",
         run_mode: str = "run_all",
+        checkpoint_payload: dict[str, Any] | None = None,
+        replay_context: dict[str, Any] | None = None,
     ) -> dict:
         """Like _execute_trigger but records run-scoped input metadata."""
         # Build effective config: YAML → BQ settings → per-run overrides
@@ -9496,6 +9633,8 @@ def create_app(
             candidate_profile_json=candidate_profile_json,
             run_mode=run_mode,
         )
+        if replay_context:
+            effective_config.setdefault("runtime_inputs", {})["replay_context"] = dict(replay_context)
 
         if run_synonym_overlay:
             effective_config = apply_runtime_synonym_overlay(
@@ -9523,9 +9662,40 @@ def create_app(
             candidate_profile_source=candidate_profile_source,
             candidate_profile_json=candidate_profile_json,
             run_mode=run_mode,
-            checkpoint_status="pending_first_stage" if run_mode == "manual_staged" else None,
-            next_stage="normalize" if run_mode == "manual_staged" else None,
-            completed_stages=[],
+            checkpoint_status=(
+                "pending_first_stage"
+                if run_mode == "manual_staged"
+                else "stage_replay_bootstrap"
+                if run_mode == "stage_replay"
+                else None
+            ),
+            next_stage=(
+                "normalize"
+                if run_mode == "manual_staged"
+                else str((replay_context or {}).get("start_stage") or "cv_generation")
+                if run_mode == "stage_replay"
+                else None
+            ),
+            last_completed_stage=(
+                "cv_analysis" if run_mode == "stage_replay" else None
+            ),
+            completed_stages=(
+                list((replay_context or {}).get("reused_stages") or [])
+                if run_mode == "stage_replay"
+                else []
+            ),
+            checkpoint_payload_json=(
+                _json.dumps(
+                    {
+                        "checkpoint_payload": checkpoint_payload,
+                        "replay_context": replay_context or {},
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+                if checkpoint_payload is not None
+                else None
+            ),
         )
         run_store = app.state.run_store
         if (
@@ -10012,6 +10182,52 @@ def create_app(
                     ],
                     action="Fix highlighted fields and retry.",
                 ) from exc
+            replay_requested = bool(
+                req.source_run_id or req.reuse_run or req.start_stage or req.stop_after_stage
+            )
+            if replay_requested:
+                if req.source_mode != "path":
+                    raise ApiError(
+                        422,
+                        "stage_replay_invalid_source_mode",
+                        "Stage replay requires source_mode='path'.",
+                        action="Provide source_run_id with source_mode='path'.",
+                    )
+                if not req.source_run_id:
+                    raise ApiError(
+                        422,
+                        "stage_replay_source_required",
+                        "source_run_id is required for stage replay.",
+                        action="Provide a retained source run ID or omit replay fields.",
+                    )
+                if req.run_mode not in {"run_all", "stage_replay"}:
+                    raise ApiError(
+                        422,
+                        "stage_replay_invalid_run_mode",
+                        "Stage replay requests must use run_mode='stage_replay'.",
+                        action="Set run_mode to stage_replay.",
+                    )
+                bootstrap = _prepare_stage_replay_bootstrap(
+                    source_run_id=req.source_run_id,
+                    start_stage=req.start_stage,
+                    stop_after_stage=req.stop_after_stage,
+                )
+                source = bootstrap["source"]
+                return _execute_trigger_with_inputs(
+                    jobs_path=str(getattr(source, "jobs_path", "") or "stage-replay"),
+                    config_path=req.config_path,
+                    triggered_by=req.triggered_by,
+                    config_overrides=req.config_overrides,
+                    jobs_input_source="stage_replay",
+                    jobs_input_json=bootstrap["jobs_input_json"],
+                    jobs_input_manifest_json=bootstrap["jobs_input_manifest_json"],
+                    candidate_profile_source=bootstrap["candidate_profile_source"],
+                    candidate_profile_json=bootstrap["candidate_profile_json"],
+                    run_mode="stage_replay",
+                    checkpoint_payload=bootstrap["checkpoint_payload"],
+                    replay_context=bootstrap["replay_context"],
+                    run_name=f"stage-replay-{source.run_id}",
+                )
             if req.source_mode == "scanner":
                 try:
                     scanner_request = build_scanner_request(

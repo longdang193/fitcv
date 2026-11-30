@@ -323,6 +323,32 @@ The historical JSON body (`jobs_path`, `config_path`, `triggered_by`,
 `config_overrides`, `run_mode`) remains a compatibility delegate for older
 automation. It does not define the prototype contract.
 
+For bounded stage replay, the JSON body also accepts:
+
+- `source_run_id`: retained source Run whose durable checkpoint supplies
+  predecessor inputs
+- `run_mode`: `stage_replay`
+- `start_stage`: currently `cv_generation`
+- `stop_after_stage`: optional; currently must be `cv_generation`
+
+Stage replay creates a new Run identity. It reuses only the retained
+`cv_analysis` predecessor state, excludes source CV-generation outputs and
+target-stage cache, and records source lineage plus checkpoint checksum. Missing
+or invalid predecessor state returns an actionable `4xx`; it never falls back to
+a full run. Example:
+
+```json
+{
+  "source_mode": "path",
+  "source_run_id": "run_123",
+  "run_mode": "stage_replay",
+  "start_stage": "cv_generation",
+  "stop_after_stage": "cv_generation",
+  "config_path": ".env.yaml",
+  "triggered_by": "admin"
+}
+```
+
 ## Runs And Pipeline Results
 
 ### `GET /runs`

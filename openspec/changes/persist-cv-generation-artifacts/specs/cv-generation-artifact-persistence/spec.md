@@ -17,9 +17,13 @@ The system SHALL persist exact composed Markdown bytes immediately after each ca
 - **WHEN** structural or content validation raises after composed Markdown exists
 - **THEN** the Markdown remains stored under its immutable attempt identity and the validation failure is attached as bounded metadata
 
+#### Scenario: Markdown violates maintained format
+- **WHEN** composed Markdown fails the current `mycvs_v1` structure or serializer contract
+- **THEN** exact Markdown bytes remain retrievable with status `invalid`, bounded rule diagnostics, checksum, and format-contract identity; the mismatch does not abort unrelated items
+
 #### Scenario: No Markdown exists
 - **WHEN** provider parsing or composition fails before Markdown exists
-- **THEN** the system records bounded metadata-only failure evidence and does not persist raw provider payloads as an artifact
+- **THEN** the item first follows the canonical retry policy; after exhaustion, the system records bounded metadata-only failure evidence and does not persist raw provider payloads as an artifact
 
 #### Scenario: Repair or regeneration replaces a candidate
 - **WHEN** repair, regeneration, merge, or trim produces a new Markdown candidate
@@ -85,6 +89,10 @@ The system SHALL prevent duplicate insertion of the same capture and SHALL preve
 - **WHEN** bytes or metadata publication fails after a candidate exists
 - **THEN** the item records a bounded persistence diagnostic, retains any successfully published bytes, and does not retry generation solely because persistence failed
 
+#### Scenario: Registry insertion is unavailable
+- **WHEN** protected Markdown or PDF bytes are published but control-plane registry insertion is unavailable
+- **THEN** the bytes retain their allocated identity and checksum, an unresolved registry reference is recoverable from the existing protected artifact boundary, and no fabricated parent or accepted record is created
+
 ### Requirement: Artifact failures do not stop unrelated CV items
 The system SHALL finalize per-item artifact status after validation or rendering failure and continue existing per-item processing without weakening bounded retry behavior.
 
@@ -102,7 +110,11 @@ The system SHALL finalize per-item artifact status after validation or rendering
 
 #### Scenario: Preparation fails before item execution
 - **WHEN** item preparation or provider setup raises before generation starts
-- **THEN** the existing per-item settlement path records a typed bounded terminal failure and continues unrelated items without converting the whole stage into one generic failure
+- **THEN** the item uses the canonical retry policy; after exhaustion, the existing per-item settlement path records a typed bounded terminal failure and continues unrelated items without converting the whole stage into one generic failure
+
+#### Scenario: Item-scoped request or response failure
+- **WHEN** one provider request, response, malformed response, parsing, or composition attempt fails for one item
+- **THEN** that item retries under the canonical policy, persists explicit bounded failure after exhaustion, and independent items continue; only shared/global failures may stop the stage or run
 
 ### Requirement: Retention does not grant acceptance
 The system SHALL keep persisted artifact status separate from accepted-version and submission-clearance decisions.
@@ -121,6 +133,10 @@ The system SHALL require actual current PDF bytes, source Markdown identity/chec
 #### Scenario: PDF proof fails after bytes are copied
 - **WHEN** current PDF bytes are present but page-fit, visibility, checksum, or other proof fails
 - **THEN** bytes remain retrievable with status `invalid`, while acceptance and submission remain blocked
+
+#### Scenario: Page-fit is infeasible
+- **WHEN** current PDF bytes exist but canonical one-page or page-fit constraints cannot be satisfied
+- **THEN** bytes remain retrievable with status `invalid` and a bounded `page_fit_infeasible` or equivalent diagnostic; no candidate is omitted and no extra retry loop is introduced
 
 ### Requirement: Intermediate artifacts follow run retention
 The system SHALL bind intermediate artifact bytes and metadata to existing run/job retention and deletion lifecycle.
@@ -157,6 +173,10 @@ The system SHALL bind every PDF capture to the exact Markdown artifact and logic
 #### Scenario: PDF is captured from a trim or fallback candidate
 - **WHEN** a PDF is rendered for trim, reuse, fallback, or regeneration output
 - **THEN** capture uses explicitly supplied Markdown artifact ID, checksum, attempt kind, and parent identity rather than latest-artifact or mutable-counter inference
+
+#### Scenario: Complete proof is private
+- **WHEN** render proof contains detailed private or oversized evidence
+- **THEN** complete proof remains in protected artifact storage while control-plane metadata receives only the bounded allowlisted projection tied to the same artifact identity and checksum
 
 #### Scenario: Same run/job executes again
 - **WHEN** a later execution repeats the same run/job

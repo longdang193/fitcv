@@ -55,3 +55,12 @@
 - [x] 8.3 Pass explicit Markdown artifact identity, checksum, attempt kind, and parent identity into every PDF capture; fix trim labeling and verify invalid/failed PDFs retain correct lineage.
 - [x] 8.4 Add execution-scoped attempt identity for repeated run/job executions while preserving same-operation idempotency and immutable conflict detection.
 - [x] 8.5 Project bounded validation diagnostics and add focused regression tests for persistence failures, reuse/trim validator exceptions, repeated execution, PDF lineage, and unchanged acceptance outcomes.
+
+## 9. Review Corrections
+
+- [x] 9.1 Route item-scoped provider request, response, malformed-response, parsing, composition, and preparation failures through the canonical retry policy before terminal settlement; verify retry exhaustion persists bounded item failure and successful siblings continue.
+- [x] 9.2 Preserve logical artifact identity and checksum when registry publication fails; verify unresolved registry references are recoverable without fabricated parent IDs, accepted records, or generation retries.
+- [x] 9.3 Record maintained-format mismatch as an inspectable invalid Markdown artifact with bounded contract/rule diagnostics; verify exact bytes and sibling-item isolation.
+- [x] 9.4 Keep complete render-proof evidence in protected artifact storage while projecting bounded metadata to the control plane; verify private and oversized proof fields do not leak.
+- [x] 9.5 Record one-page/page-fit infeasibility as invalid retained output with bounded diagnostics; verify no extra retry loop and no omitted candidate.
+- [x] 9.6 Run focused regression tests covering retry-before-settlement, registry publication failure, Markdown mismatch, proof projection, page-fit infeasibility, and unchanged acceptance behavior.
