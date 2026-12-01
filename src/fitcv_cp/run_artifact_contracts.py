@@ -988,13 +988,31 @@ def pretty_json_string_or_fallback(raw_json: str | None) -> str:
         return str(raw_json)
 
 
-def replay_context_payload(*, replay_context: dict[str, Any], run_id: str) -> dict[str, str]:
-    return {
+def replay_context_payload(*, replay_context: dict[str, Any], run_id: str) -> dict[str, Any]:
+    payload: dict[str, Any] = {
         "replay_mode": str(replay_context.get("replay_mode") or "strict"),
         "replay_source_run_id": str(replay_context.get("replay_source_run_id") or run_id),
         "policy_registry_version": str(replay_context.get("policy_registry_version") or "policy_registry.v1"),
         "policy_envelope_signature": str(replay_context.get("policy_envelope_signature") or ""),
     }
+    for key in (
+        "start_stage",
+        "stop_after_stage",
+        "reused_stages",
+        "executed_stages",
+        "checkpoint_sha256",
+        "execution_kind",
+        "execution_identity",
+        "continuation_identity",
+        "continuation_of_run_id",
+        "artifact_lineage",
+        "item_outcomes",
+        "all_items_ineligible",
+        "ranking_cv_handoffs_by_identity",
+    ):
+        if key in replay_context:
+            payload[key] = replay_context[key]
+    return payload
 
 
 def _bounded_error_details(

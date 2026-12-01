@@ -725,17 +725,19 @@ def _bounded_markdown_preview(markdown_text: str) -> str:
     return preview
 
 
-def _load_ranking_cv_handoff_for_job(run: Any, job: dict[str, Any]) -> dict[str, Any] | None:
+def _load_ranking_cv_handoff_for_job(
+    run: Any,
+    job: dict[str, Any],
+    replay_context: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
     raw_payload = str(getattr(run, "stage_transition_artifacts_json", "") or "").strip()
-    if not raw_payload:
-        return None
     payload = decode_json_object_or_none(raw_payload) or {}
     artifacts = payload.get("artifacts") if isinstance(payload.get("artifacts"), dict) else payload
     stages = artifacts.get("stages") if isinstance(artifacts, dict) else None
     ranking = stages.get("ranking") if isinstance(stages, dict) else None
     handoff_block = ranking.get("ranking_cv_handoff") if isinstance(ranking, dict) else None
     if not isinstance(handoff_block, dict):
-        return None
+        handoff_block = None
     identity_values = {
         str(job.get(key) or "").strip()
         for key in ("canonical_job_identity", "job_identity", "raw_job_fingerprint", "job_url", "url")
@@ -745,7 +747,11 @@ def _load_ranking_cv_handoff_for_job(run: Any, job: dict[str, Any]) -> dict[str,
         job_url = str(job.get("job_url") or job.get("jobUrl") or job.get("url") or "").strip()
         if job_url:
             identity_values.add(build_raw_job_fingerprint(job)["fingerprint"])
-    for item in list(handoff_block.get("items") or []):
+    candidate_items = list(handoff_block.get("items") or []) if handoff_block else []
+    if not candidate_items:
+        replay_map = dict((replay_context or {}).get("ranking_cv_handoffs_by_identity") or {})
+        candidate_items = list(replay_map.values())
+    for item in candidate_items:
         if not isinstance(item, dict):
             continue
         if str(item.get("canonical_job_identity") or "").strip() not in identity_values:
@@ -843,7 +849,14 @@ def execute_cv_regenerate_once(
         resolutions = _load_requirement_resolutions(run, profile)
         if resolutions:
             config["_requirement_resolutions"] = resolutions
-        ranking_cv_handoff = _load_ranking_cv_handoff_for_job(run, job)
+        ranking_cv_handoff = _load_ranking_cv_handoff_for_job(
+            run,
+            job,
+            replay_context=_resolve_run_replay_context(
+                effective_config=config,
+                run_id=run_id,
+            ),
+        )
         input_snapshot = {"job": job, "profile": profile, "settings": config}
         normalized_key = str(idempotency_key or "").strip() or f"legacy:{run_id}:{normalized_job_url}"
         normalized_action_id = str(action_id or "").strip() or str(uuid.uuid4())

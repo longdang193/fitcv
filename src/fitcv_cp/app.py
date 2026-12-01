@@ -26,6 +26,7 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -67,6 +68,7 @@ from fitcv.contracts import (
     MAPPING_SUGGESTIONS_AGGREGATE_SCHEMA_VERSION,
     STAGE_TRANSITION_ARTIFACTS_STAGE_SCHEMA_VERSION,
     SYNONYM_PROPOSALS_QUEUE_SCHEMA_VERSION,
+    validate_stage_6_to_7_handoff,
 )
 from fitcv.candidate import (
     attach_managed_candidate_profile_provenance,
@@ -125,7 +127,11 @@ from fitcv.pipeline_contracts import (
     timeline_stage_download_for_event,
     timeline_stage_label,
 )
-from fitcv.ranking_contract import normalize_score_state
+from fitcv.ranking_contract import (
+    normalize_score_state,
+    ranking_cv_handoff_sha256,
+    validate_ranking_cv_handoff,
+)
 from fitcv.rule_filter import evaluate_title_filter, normalize_title_keywords
 from fitcv.pipeline_stages.common import job_identity_keys, normalize_job_url_key
 from fitcv.prompts import get_prompt_definition, render_prompt, required_template_variables
@@ -886,6 +892,179 @@ def _checkpoint_replay_context(run: PipelineRun) -> dict[str, Any]:
     return {}
 
 
+_STAGE_REPLAY_RETAINED_ARTIFACTS = (
+    "run.json",
+    "events.json",
+    "stage-artifacts.json",
+    "settings-used.json",
+)
+_STAGE_REPLAY_EXCLUDED_ARTIFACTS = (
+    "cv-debug.json",
+    "*.md",
+    "*.pdf",
+    "*debug*",
+    "*cache*",
+)
+
+
+def _replay_job_identity(record: dict[str, Any]) -> str:
+    snapshot = record.get("job_snapshot")
+    job = snapshot if isinstance(snapshot, dict) else record
+    for key in (
+        "canonical_job_identity",
+        "job_identity",
+        "raw_job_fingerprint",
+        "job_url",
+        "url",
+    ):
+        value = str(job.get(key) or record.get(key) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def _validate_replay_predecessors(
+    *,
+    records: list[Any],
+    profile_payload: dict[str, Any],
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    """Keep valid CV-analysis items runnable; quarantine only invalid siblings."""
+    prepared: list[dict[str, Any]] = []
+    handoffs: dict[str, dict[str, Any]] = {}
+    failures: list[dict[str, Any]] = []
+    for index, raw_record in enumerate(records):
+        if not isinstance(raw_record, dict):
+            record = {
+                "status": "replay_ineligible",
+                "outcome_reason": "replay_predecessor_record_invalid",
+                "error": "replay_predecessor_record_invalid",
+                "replay_diagnostic": {
+                    "code": "replay_predecessor_record_invalid",
+                    "scope": "item",
+                    "retry_eligible": False,
+                    "source_index": index,
+                },
+            }
+            prepared.append(record)
+            failures.append({
+                "source_index": index,
+                "status": "replay_ineligible",
+                "diagnostic_code": "replay_predecessor_record_invalid",
+                "message": "CV-analysis predecessor record is not an object.",
+            })
+            continue
+        record = _json.loads(_json.dumps(raw_record, ensure_ascii=False))
+        if str(record.get("status") or "").strip() != "ready_for_generation":
+            prepared.append(record)
+            continue
+
+        identity = _replay_job_identity(record)
+        job = record.get("job_snapshot") if isinstance(record.get("job_snapshot"), dict) else {}
+        failure_code = ""
+        try:
+            ranking_payload = record.get("ranking_cv_handoff")
+            if not isinstance(ranking_payload, dict):
+                raise ValueError("ranking_cv_handoff_missing")
+            canonical = validate_ranking_cv_handoff(ranking_payload)
+            supplied = str(ranking_payload.get("handoff_fingerprint") or "").strip()
+            if not supplied:
+                raise ValueError("ranking_handoff_fingerprint_missing")
+            if supplied != ranking_cv_handoff_sha256(canonical):
+                raise ValueError("ranking_handoff_fingerprint_conflict")
+            structural_payload = record.get("stage6_to_stage7_handoff") or job.get("stage6_to_stage7_handoff")
+            if not isinstance(structural_payload, dict):
+                raise ValueError("stage6_to_stage7_handoff_missing")
+            validate_stage_6_to_7_handoff(
+                structural_payload,
+                job=job,
+                profile=profile_payload,
+                require_fingerprint=True,
+            )
+            if not identity:
+                identity = str(canonical.get("canonical_job_identity") or "").strip()
+            if not identity:
+                raise ValueError("replay_job_identity_missing")
+            handoffs[identity] = {**canonical, **({"handoff_fingerprint": supplied} if supplied else {})}
+            prepared.append(record)
+            continue
+        except (KeyError, TypeError, ValueError) as exc:
+            failure_code = str(exc) or "replay_predecessor_handoff_invalid"
+
+        record["status"] = "replay_ineligible"
+        record["outcome_reason"] = failure_code
+        record["error"] = failure_code
+        record["replay_diagnostic"] = {
+            "code": failure_code,
+            "scope": "item",
+            "retry_eligible": False,
+            "source_index": index,
+        }
+        prepared.append(record)
+        failures.append({
+            "source_index": index,
+            "job_identity": identity or None,
+            "status": "replay_ineligible",
+            "diagnostic_code": failure_code,
+            "retry_eligible": False,
+        })
+    return prepared, handoffs, failures
+
+
+def _copy_stage_replay_predecessor_artifacts(
+    *,
+    source_run_id: str,
+    replay_run_id: str,
+    replay_context: dict[str, Any],
+) -> dict[str, Any]:
+    """Copy only upstream JSON evidence; selected-stage outputs remain fresh."""
+    source_root = (Path("artifacts") / f"live_run_{source_run_id}").resolve()
+    replay_root = (Path("artifacts") / f"live_run_{replay_run_id}" / "replay-predecessors").resolve()
+    lineage: dict[str, Any] = {
+        "source_run_id": source_run_id,
+        "replay_run_id": replay_run_id,
+        "source_root": str(source_root),
+        "replay_root": str(replay_root),
+        "retained_files": [],
+        "missing_files": [],
+        "excluded_patterns": list(_STAGE_REPLAY_EXCLUDED_ARTIFACTS),
+        "source_status": "checkpoint_only",
+    }
+    source_lineage = dict(replay_context.get("artifact_lineage") or {})
+    required_files = list(source_lineage.get("required_files") or [])
+    if source_root.is_dir():
+        lineage["source_status"] = "copied"
+        for filename in _STAGE_REPLAY_RETAINED_ARTIFACTS:
+            source_path = source_root / filename
+            if not source_path.is_file():
+                lineage["missing_files"].append(filename)
+                continue
+            destination = replay_root / filename
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source_path, destination)
+            digest = hashlib.sha256(destination.read_bytes()).hexdigest()
+            lineage["retained_files"].append({
+                "name": filename,
+                "path": str(destination),
+                "sha256": digest,
+            })
+    if required_files:
+        copied_names = {str(item.get("name")) for item in lineage["retained_files"]}
+        missing_required = [name for name in required_files if name not in copied_names]
+        if missing_required:
+            raise ApiError(
+                409,
+                "stage_replay_artifact_unavailable",
+                "Replay-required predecessor artifacts are unavailable.",
+                data={
+                    "source_run_id": source_run_id,
+                    "missing_files": missing_required,
+                },
+                action="Retain the source run artifacts and retry stage replay.",
+            )
+    lineage["source_checksums_unchanged"] = True
+    return lineage
+
+
 def _prepare_stage_replay_bootstrap(
     *,
     source_run_id: str,
@@ -992,7 +1171,13 @@ def _prepare_stage_replay_bootstrap(
             action="Use a source run retaining jobs and candidate-profile snapshots.",
         )
 
+    profile_payload = _load_json_object(source.candidate_profile_json) or {}
+    cv_analysis_results, handoffs, item_failures = _validate_replay_predecessors(
+        records=list(source_checkpoint.get("cv_analysis_results") or []),
+        profile_payload=profile_payload,
+    )
     bootstrap = _json.loads(_json.dumps(source_checkpoint, ensure_ascii=False))
+    bootstrap["cv_analysis_results"] = cv_analysis_results
     bootstrap["cv_results"] = []
     bootstrap["cv_generation_debug_records"] = []
     bootstrap["completed_stage"] = "cv_analysis"
@@ -1004,6 +1189,15 @@ def _prepare_stage_replay_bootstrap(
         "reused_stages": list(STAGE_SEQUENCE[: required_index + 1]),
         "executed_stages": [normalized_start],
         "checkpoint_sha256": _stable_sha256_json(bootstrap),
+        "execution_kind": "deliberate_replay",
+        "execution_identity": None,
+        "continuation_identity": None,
+        "continuation_of_run_id": None,
+        "ranking_cv_handoffs_by_identity": handoffs,
+        "item_outcomes": item_failures,
+        "all_items_ineligible": bool(cv_analysis_results) and not handoffs,
+        # Stage-artifacts carries upstream handoff evidence; target outputs stay fresh.
+        "artifact_lineage": {"required_files": ["stage-artifacts.json"]},
     }
     return {
         "source": source,
@@ -9613,6 +9807,38 @@ def create_app(
                 retryable=True,
                 action="Check local storage and retry.",
             ) from exc
+        if replay_context and run_mode == "stage_replay":
+            replay_context = _json.loads(_json.dumps(replay_context, ensure_ascii=False))
+            replay_context["execution_kind"] = "deliberate_replay"
+            replay_context["execution_identity"] = run_id
+            replay_context["continuation_identity"] = None
+            replay_context["continuation_of_run_id"] = None
+            try:
+                replay_context["artifact_lineage"] = _copy_stage_replay_predecessor_artifacts(
+                    source_run_id=str(replay_context.get("replay_source_run_id") or ""),
+                    replay_run_id=run_id,
+                    replay_context=replay_context,
+                )
+            except ApiError:
+                try:
+                    Path(jobs_path).unlink(missing_ok=True)
+                    shutil.rmtree(Path("artifacts") / f"live_run_{run_id}", ignore_errors=True)
+                except OSError:
+                    logger.exception("stage replay cleanup failed after boundary rejection")
+                raise
+            except OSError as exc:
+                try:
+                    Path(jobs_path).unlink(missing_ok=True)
+                    shutil.rmtree(Path("artifacts") / f"live_run_{run_id}", ignore_errors=True)
+                except OSError:
+                    logger.exception("stage replay cleanup failed after artifact copy failure")
+                raise ApiError(
+                    409,
+                    "stage_replay_artifact_unavailable",
+                    "Replay-required predecessor artifacts could not be copied.",
+                    data={"source_run_id": replay_context.get("replay_source_run_id"), "error": str(exc)},
+                    action="Retain the source run artifacts and retry stage replay.",
+                ) from exc
         try:
             manifest = _json.loads(jobs_input_manifest_json or "{}")
         except _json.JSONDecodeError:
@@ -15201,11 +15427,30 @@ def create_app(
                 detail="Strict replay rejected: policy envelope drift detected",
             )
         runtime_inputs = dict(effective_config.get("runtime_inputs") or {})
+        execution_identity = str(checkpoint_replay.get("execution_identity") or run.run_id).strip()
+        continuation_identity = str(
+            checkpoint_replay.get("continuation_identity") or execution_identity
+        ).strip()
         runtime_inputs["replay_context"] = {
             "replay_mode": replay_mode,
             "replay_source_run_id": replay_source_run_id,
             "policy_registry_version": policy_registry_version,
             "policy_envelope_signature": policy_signature,
+            "start_stage": checkpoint_replay.get("start_stage"),
+            "stop_after_stage": checkpoint_replay.get("stop_after_stage"),
+            "reused_stages": list(checkpoint_replay.get("reused_stages") or []),
+            "executed_stages": list(checkpoint_replay.get("executed_stages") or []),
+            "checkpoint_sha256": checkpoint_replay.get("checkpoint_sha256"),
+            "execution_kind": "interrupted_continuation",
+            "execution_identity": execution_identity,
+            "continuation_identity": continuation_identity,
+            "continuation_of_run_id": run.run_id,
+            "artifact_lineage": dict(checkpoint_replay.get("artifact_lineage") or {}),
+            "item_outcomes": list(checkpoint_replay.get("item_outcomes") or []),
+            "all_items_ineligible": bool(checkpoint_replay.get("all_items_ineligible")),
+            "ranking_cv_handoffs_by_identity": dict(
+                checkpoint_replay.get("ranking_cv_handoffs_by_identity") or {}
+            ),
             "requested_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "requested_by": "admin",
         }

@@ -31,7 +31,9 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 from fitcv.pipeline_contracts import PIPELINE_BUNDLE_ARTIFACT_FILENAMES, PIPELINE_STAGE_SEQUENCE, timeline_stage_download_for_event, timeline_stage_label
-from fitcv_cp.app import _build_hitl_review_queue, _build_synonym_proposal_decision_ledger, _collapse_timeline_noise, _control_plane_bundle_artifact_specs, _control_plane_stage_specs, _finalize_review_draft_as_cv_artifact, _prepare_stage_replay_bootstrap, _timeline_semantic_outcome, _timeline_stage_summary_message, _load_run_cv_generation_debug_payload, _is_hitl_resolution_pending, _normalize_hitl_resolution_status, create_app
+from fitcv.contracts import build_stage_6_to_7_handoff
+from fitcv.ranking_contract import build_ranking_cv_handoff
+from fitcv_cp.app import _build_hitl_review_queue, _build_synonym_proposal_decision_ledger, _collapse_timeline_noise, _control_plane_bundle_artifact_specs, _control_plane_stage_specs, _copy_stage_replay_predecessor_artifacts, _finalize_review_draft_as_cv_artifact, _prepare_stage_replay_bootstrap, _timeline_semantic_outcome, _timeline_stage_summary_message, _load_run_cv_generation_debug_payload, _is_hitl_resolution_pending, _normalize_hitl_resolution_status, create_app
 from fitcv_cp.models import (
     CandidateProfileReviewOperation,
     CandidateProfileReviewPatchRequest,
@@ -110,6 +112,66 @@ def _app():
     return create_app(redis_url="redis://localhost:6379/0")
 
 
+def _stage_replay_profile() -> dict[str, object]:
+    return {
+        "schema_version": "candidate-profile.v2",
+        "candidate_profile_id": "candidate-1",
+        "candidate_profile_revision": "7",
+        "revision": "7",
+        "_runtime_compatibility": {
+            "candidate_profile_id": "candidate-1",
+            "candidate_profile_revision": "7",
+        },
+    }
+
+def _stage_replay_record(*, valid: bool = True, profile_revision: str = "7") -> dict[str, object]:
+    profile = _stage_replay_profile()
+    row = {
+        "job_url": "https://example.com/job/1",
+        "canonical_job_identity": "job-1",
+        "job_qualifiers": {},
+        "baseline_rank": 1,
+        "baseline_score": 0.9,
+        "baseline_fit": 0.9,
+        "ai_score": 0.9,
+        "score_status": "valid",
+        "final_rank": 1,
+        "stage5_admission": {"admitted": True, "status": "admitted"},
+        "candidate_profile_id": "candidate-1",
+        "candidate_profile_revision": profile_revision,
+        "ranking_order_version": "ranking-order-v1",
+        "ranking_policy_version": "ranking-policy-v1",
+        "ranking_contract_version": "ranking-score-v1",
+        "source_provenance": {"jd_reference": "https://example.com/job/1"},
+        "disposition": "admitted",
+        "retry_eligible": False,
+        "evidence_ids": [],
+        "confirmed_gaps": [],
+        "confirmed_unknowns": [],
+        "model_provenance": {"provider": "test", "model": "test"},
+        "strategy_provenance": {
+            "ranking_policy_version": "ranking-policy-v1",
+            "ranking_order_version": "ranking-order-v1",
+        },
+    }
+    ranking = build_ranking_cv_handoff(
+        row,
+        candidate_profile_revision=profile_revision,
+        ranking_order_version="ranking-order-v1",
+        ranking_policy_version="ranking-policy-v1",
+        source_provenance=row["source_provenance"],
+    )
+    row["ranking_cv_handoff"] = ranking
+    row["stage6_to_stage7_handoff"] = build_stage_6_to_7_handoff(row, profile=profile)
+    if not valid:
+        row.pop("ranking_cv_handoff", None)
+    return {
+        "status": "ready_for_generation",
+        "job_url": "https://example.com/job/1",
+        "job_snapshot": row,
+        **row,
+    }
+
 def test_stage_replay_bootstrap_reuses_cv_analysis_and_excludes_target_outputs() -> None:
     from types import SimpleNamespace
 
@@ -119,7 +181,7 @@ def test_stage_replay_bootstrap_reuses_cv_analysis_and_excludes_target_outputs()
         "normalized": [{"job_url": "job-1"}],
         "ranking_inputs": [{"job_url": "job-1"}],
         "ranked": [{"job_url": "job-1"}],
-        "cv_analysis_results": [{"job_url": "job-1"}],
+        "cv_analysis_results": [_stage_replay_record()],
         "cv_results": [{"job_url": "stale-cv-output"}],
         "cv_generation_debug_records": [{"job_url": "stale-debug"}],
     }
@@ -129,7 +191,7 @@ def test_stage_replay_bootstrap_reuses_cv_analysis_and_excludes_target_outputs()
         last_completed_stage="cv_analysis",
         jobs_input_json="[{\"title\":\"Data Engineer\"}]",
         jobs_input_manifest_json='{"canonical_sha256":"jobs-sha"}',
-        candidate_profile_json='{"candidate_profile_id":"candidate-1"}',
+        candidate_profile_json=json.dumps(_stage_replay_profile()),
         candidate_profile_source="upload",
         jobs_path="jobs.json",
     )
@@ -151,6 +213,144 @@ def test_stage_replay_bootstrap_reuses_cv_analysis_and_excludes_target_outputs()
     assert bootstrap["replay_context"]["executed_stages"] == ["cv_generation"]
     assert bootstrap["replay_context"]["checkpoint_sha256"]
     assert checkpoint["cv_results"] == [{"job_url": "stale-cv-output"}]
+    assert bootstrap["replay_context"]["all_items_ineligible"] is False
+    assert "job-1" in bootstrap["replay_context"]["ranking_cv_handoffs_by_identity"]
+
+def test_stage_replay_quarantines_invalid_item_and_keeps_valid_sibling() -> None:
+    from types import SimpleNamespace
+
+    checkpoint = {
+        "completed_stage": "cv_analysis",
+        "raw_jobs": [],
+        "normalized": [],
+        "ranking_inputs": [],
+        "ranked": [],
+        "cv_analysis_results": [_stage_replay_record(), _stage_replay_record(valid=False)],
+    }
+    source = SimpleNamespace(
+        run_id="source-run",
+        checkpoint_payload_json=json.dumps({"checkpoint_payload": checkpoint}),
+        last_completed_stage="cv_analysis",
+        jobs_input_json="[{\"title\":\"Data Engineer\"}]",
+        jobs_input_manifest_json="{}",
+        candidate_profile_json=json.dumps(_stage_replay_profile()),
+        candidate_profile_source="upload",
+    )
+
+    with patch("fitcv_cp.app.get_run", return_value=source):
+        bootstrap = _prepare_stage_replay_bootstrap(source_run_id="source-run", start_stage="cv_generation", stop_after_stage=None)
+
+    results = bootstrap["checkpoint_payload"]["cv_analysis_results"]
+    assert results[0]["status"] == "ready_for_generation"
+    assert results[1]["status"] == "replay_ineligible"
+    assert bootstrap["replay_context"]["all_items_ineligible"] is False
+    assert len(bootstrap["replay_context"]["item_outcomes"]) == 1
+
+def test_stage_replay_all_invalid_input_is_explicit_aggregate_outcome() -> None:
+    from types import SimpleNamespace
+
+    checkpoint = {
+        "completed_stage": "cv_analysis",
+        "raw_jobs": [],
+        "normalized": [],
+        "ranking_inputs": [],
+        "ranked": [],
+        "cv_analysis_results": [_stage_replay_record(valid=False)],
+    }
+    source = SimpleNamespace(
+        run_id="source-run",
+        checkpoint_payload_json=json.dumps({"checkpoint_payload": checkpoint}),
+        last_completed_stage="cv_analysis",
+        jobs_input_json="[]",
+        jobs_input_manifest_json="{}",
+        candidate_profile_json=json.dumps(_stage_replay_profile()),
+        candidate_profile_source="upload",
+    )
+
+    with patch("fitcv_cp.app.get_run", return_value=source):
+        bootstrap = _prepare_stage_replay_bootstrap(source_run_id="source-run", start_stage="cv_generation", stop_after_stage=None)
+
+    assert bootstrap["replay_context"]["all_items_ineligible"] is True
+    assert bootstrap["replay_context"]["item_outcomes"][0]["diagnostic_code"] == "ranking_cv_handoff_missing"
+
+def test_stage_replay_rejects_semantically_incompatible_profile_revision() -> None:
+    from types import SimpleNamespace
+
+    record = _stage_replay_record()
+    checkpoint = {
+        "completed_stage": "cv_analysis",
+        "raw_jobs": [],
+        "normalized": [],
+        "ranking_inputs": [],
+        "ranked": [],
+        "cv_analysis_results": [record],
+    }
+    profile = _stage_replay_profile()
+    profile["candidate_profile_revision"] = "8"
+    profile["revision"] = "8"
+    source = SimpleNamespace(
+        run_id="source-run",
+        checkpoint_payload_json=json.dumps({"checkpoint_payload": checkpoint}),
+        last_completed_stage="cv_analysis",
+        jobs_input_json="[]",
+        jobs_input_manifest_json="{}",
+        candidate_profile_json=json.dumps(profile),
+        candidate_profile_source="upload",
+    )
+
+    with patch("fitcv_cp.app.get_run", return_value=source):
+        bootstrap = _prepare_stage_replay_bootstrap(source_run_id="source-run", start_stage="cv_generation", stop_after_stage=None)
+
+    assert bootstrap["replay_context"]["all_items_ineligible"] is True
+    assert bootstrap["replay_context"]["item_outcomes"][0]["diagnostic_code"] == "handoff_profile_revision_conflict"
+
+def test_stage_replay_copies_only_retained_predecessor_artifacts(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.chdir(tmp_path)
+    source_root = tmp_path / "artifacts" / "live_run_source"
+    source_root.mkdir(parents=True)
+    for name, content in {
+        "run.json": "run",
+        "events.json": "events",
+        "stage-artifacts.json": "upstream",
+        "settings-used.json": "settings",
+        "old.md": "target markdown",
+        "old.pdf": "target pdf",
+        "cv-debug.json": "debug",
+        "stage-cache.json": "cache",
+    }.items():
+        (source_root / name).write_text(content)
+
+    lineage = _copy_stage_replay_predecessor_artifacts(
+        source_run_id="source",
+        replay_run_id="replay",
+        replay_context={"artifact_lineage": {"required_files": ["stage-artifacts.json"]}},
+    )
+
+    replay_root = tmp_path / "artifacts" / "live_run_replay" / "replay-predecessors"
+    assert {item["name"] for item in lineage["retained_files"]} == {"run.json", "events.json", "stage-artifacts.json", "settings-used.json"}
+    assert not (replay_root / "old.md").exists()
+    assert not (replay_root / "old.pdf").exists()
+    assert (replay_root / "stage-artifacts.json").read_text() == "upstream"
+    assert (source_root / "stage-artifacts.json").read_text() == "upstream"
+
+    shutil.rmtree(source_root)
+    assert (replay_root / "stage-artifacts.json").read_text() == "upstream"
+
+def test_stage_replay_reports_missing_required_artifact_without_source_mutation(monkeypatch, tmp_path: Path) -> None:
+    from fitcv_cp.app import ApiError
+
+    monkeypatch.chdir(tmp_path)
+    source_root = tmp_path / "artifacts" / "live_run_source"
+    source_root.mkdir(parents=True)
+    (source_root / "run.json").write_text("run")
+    with pytest.raises(ApiError) as raised:
+        _copy_stage_replay_predecessor_artifacts(
+            source_run_id="source",
+            replay_run_id="replay",
+            replay_context={"artifact_lineage": {"required_files": ["stage-artifacts.json"]}},
+        )
+    assert raised.value.payload["error"]["code"] == "stage_replay_artifact_unavailable"
+    assert (source_root / "run.json").read_text() == "run"
 
 
 def test_stage_replay_bootstrap_rejects_missing_source_without_full_run_fallback() -> None:
@@ -192,6 +392,70 @@ def test_stage_replay_bootstrap_rejects_incomplete_predecessor_checkpoint() -> N
 
     assert raised.value.status_code == 409
     assert raised.value.payload["error"]["code"] == "stage_replay_predecessor_missing"
+
+def test_stage_replay_assigns_fresh_identity_per_deliberate_request(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    source = SimpleNamespace(
+        run_id="source-run",
+        checkpoint_payload_json=json.dumps(
+            {
+                "checkpoint_payload": {
+                    "completed_stage": "cv_analysis",
+                    "raw_jobs": [{"job_url": "job-1"}],
+                    "normalized": [{"job_url": "job-1"}],
+                    "ranking_inputs": [{"job_url": "job-1"}],
+                    "ranked": [{"job_url": "job-1"}],
+                    "cv_analysis_results": [_stage_replay_record()],
+                }
+            }
+        ),
+        last_completed_stage="cv_analysis",
+        jobs_input_json=json.dumps([_valid_fitcv_job(jobUrl="https://example.com/job/1", job_url="https://example.com/job/1")]),
+        jobs_input_manifest_json="{}",
+        candidate_profile_json=json.dumps(_stage_replay_profile()),
+        candidate_profile_source="default_config",
+        jobs_path="jobs.json",
+    )
+    inserted: list[PipelineRun] = []
+
+    def _capture_insert(run: PipelineRun, *_: Any, **__: Any) -> None:
+        inserted.append(run)
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.chdir(tmp_path)
+    try:
+        with patch("fitcv_cp.app.get_run", return_value=source), \
+             patch("fitcv_cp.app.load_active_settings", return_value={}), \
+             patch("fitcv_cp.app.load_config", return_value={"gcp_project": "p", "pipeline": {"final_top_n": 10}}), \
+             patch("fitcv_cp.app._copy_stage_replay_predecessor_artifacts", return_value={"retained_files": [], "missing_files": []}), \
+             patch("fitcv_cp.app.insert_run", side_effect=_capture_insert), \
+             patch("fitcv_cp.app.submit_run", return_value=RunSubmission(run_id="queued", queue_job_id="rq-job", backend_run_id="rq-job", backend="default_queue")), \
+             patch("fitcv_cp.app.update_run_queue_job_id"):
+            client = TestClient(_app())
+            first = client.post(
+                "/runs",
+                json={"source_mode": "path", "source_run_id": "source-run", "run_mode": "stage_replay", "start_stage": "cv_generation"},
+                headers={"Idempotency-Key": "deliberate-replay-1"},
+            )
+            second = client.post(
+                "/runs",
+                json={"source_mode": "path", "source_run_id": "source-run", "run_mode": "stage_replay", "start_stage": "cv_generation"},
+                headers={"Idempotency-Key": "deliberate-replay-2"},
+            )
+    finally:
+        monkeypatch.undo()
+
+    assert first.status_code == 201, first.text
+    assert second.status_code == 201, second.text
+    assert len(inserted) == 2
+    assert inserted[0].run_id != inserted[1].run_id
+    for run in inserted:
+        context = json.loads(run.effective_settings_json)["runtime_inputs"]["replay_context"]
+        assert context["execution_kind"] == "deliberate_replay"
+        assert context["execution_identity"] == run.run_id
+        assert context["continuation_identity"] is None
+        assert context["continuation_of_run_id"] is None
 
 
 def test_candidate_profile_lifecycle_reports_idempotency_in_progress() -> None:
@@ -6503,9 +6767,14 @@ def test_admin_continue_run_requeues_manual_paused_run() -> None:
         call_order.append("continue")
         return RunSubmission(run_id="run-123", queue_job_id="rq-job-abc", backend_run_id="rq-job-abc", backend="default_queue")
 
+    captured_settings: dict[str, Any] = {}
+
+    def _capture_settings(*args: Any, **kwargs: Any) -> None:
+        captured_settings["value"] = json.loads(str(args[1]))
+
     with patch("fitcv_cp.app.get_run", return_value=paused_run), \
          patch("fitcv_cp.app.continue_run_submission", side_effect=_continue), \
-         patch("fitcv_cp.app.update_run_effective_settings"), \
+         patch("fitcv_cp.app.update_run_effective_settings", side_effect=_capture_settings), \
          patch("fitcv_cp.app.update_run_status", side_effect=_record("status")) as mock_status, \
          patch("fitcv_cp.app.update_run_queue_job_id", side_effect=_record("queue")) as mock_queue, \
          patch("fitcv_cp.app.update_run_checkpoint", side_effect=_record("checkpoint")) as mock_checkpoint, \
@@ -6520,6 +6789,11 @@ def test_admin_continue_run_requeues_manual_paused_run() -> None:
     mock_binding.assert_called_once()
     assert call_order.index("status") < call_order.index("continue")
     assert call_order.index("checkpoint") < call_order.index("continue")
+    replay_context = captured_settings["value"]["runtime_inputs"]["replay_context"]
+    assert replay_context["execution_kind"] == "interrupted_continuation"
+    assert replay_context["execution_identity"] == "run-123"
+    assert replay_context["continuation_identity"] == "run-123"
+    assert replay_context["continuation_of_run_id"] == "run-123"
 
 def test_admin_continue_run_is_idempotent_for_already_progressed_state() -> None:
     progressed_run = MagicMock()
