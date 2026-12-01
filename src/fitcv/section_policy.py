@@ -58,7 +58,7 @@ MYCVS_V1_SECTION_BUDGET = {
     "projects": {
         "min_bullets": 1,
         "max_bullets": 4,
-        "max_records": 2,
+        "max_records": 3,
         "max_bullets_per_record": 3,
         "zero_claim_backfill": True,
     },
@@ -69,8 +69,8 @@ MYCVS_V1_SECTION_BUDGET = {
     },
     "skills": {
         "min_tokens": 0,
-        "max_tokens": 20,
-        "max_items": 20,
+        "max_tokens": 12,
+        "max_items": 12,
         "display_mode": "grouped",
     },
     "languages": {"min_records": 0, "max_records": 5},

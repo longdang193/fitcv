@@ -108,7 +108,7 @@ def test_mycvs_composition_normalization_uses_selected_render_records() -> None:
     )
 
     assert [item["role"] for item in normalized["sections"]["experience"]] == ["Keep"]
-    assert normalized["sections"]["skills"] == {"groups": [{"label": "Skills", "items": ["SQL"]}]}
+    assert normalized["sections"]["skills"] == {"groups": [{"label": "Programming", "items": ["SQL"]}]}
 
 
 def test_production_normalization_drops_unsupported_provenance_fields() -> None:
@@ -3212,7 +3212,7 @@ def test_prose_projection_and_merge_enforce_bullet_budget_and_omit_unauthorized_
 
     proj = normalized["sections"]["projects"][0]
     assert proj.get("overview") is None
-    assert proj["context"] == "Python, SQL"
+    assert proj["context"] == "Python · SQL"
     assert proj["start"] == "2025-01"
     assert proj["end"] == "2025-04"
     assert proj["bullets"] == ["Built deterministic renderer."]
@@ -3220,18 +3220,20 @@ def test_prose_projection_and_merge_enforce_bullet_budget_and_omit_unauthorized_
     edu = normalized["sections"]["education"][0]
     assert "GPA:" not in (edu.get("details") or "")
     assert "Thesis:" not in (edu.get("details") or "")
-    assert "Coursework: Machine Learning, Databases" == edu.get("details")
+    assert "Relevant subjects: Machine Learning, Databases" == edu.get("details")
 
     rendered = render_cv_markdown(normalized, config)
-    assert "**M.Sc. - Data Science**" in rendered
-    assert "**Oct 2024 - Present**" in rendered
-    assert "**Data Analyst (Analytics Engineering)**" in rendered
-    assert "**Jan 2025 - Apr 2025**" in rendered
-    assert "## Certificates" not in rendered
-    assert "**Certifications:** AWS Certified Cloud Practitioner (AWS, Feb 2025)" in rendered
-    assert "**Programming & Engineering:** SQL" in rendered
-    assert "**Analytics & BI:** Power BI" in rendered
-    assert "## Languages\nEnglish (Fluent), German (B2)" in rendered
+    assert "**M. Sc. Data Science**" in rendered
+    assert "**Oct 2024 – Present**" in rendered
+    assert "**Data Analyst — Analytics Engineering**" in rendered
+    assert "**Jan 2025 – Apr 2025**" in rendered
+    assert "## Certificates" in rendered
+    assert "**AWS Certified Cloud Practitioner**" in rendered
+    assert "**Certifications:**" not in rendered
+    assert "**Programming:** SQL" in rendered
+    assert "**Tools & Frameworks:** Power BI" in rendered
+    assert "**Languages:** English (Fluent), German (B2)" in rendered
+    assert "## Languages" not in rendered
     assert validate_mycvs_v1_markdown(rendered, content_plan=plan)["valid"] is True
 
 
@@ -3273,3 +3275,256 @@ def test_trim_structured_cv_trims_excess_bullets_without_dropping_canonical_reco
     assert changes == ["trimmed_bullet_experience:exp-1"]
     assert len(trimmed["sections"]["experience"][0]["bullets"]) == 2
     assert len(trimmed["sections"]["projects"][0]["bullets"]) == 2
+
+
+def _visible_markdown_only(markdown: str) -> str:
+    return "\n".join(
+        line for line in markdown.replace("\r\n", "\n").splitlines()
+        if not line.startswith("<!-- mycvs_v1")
+    ).strip()
+
+
+def test_mycvs_required_output_contract_matches_expected_fixture() -> None:
+    profile = {
+        "name": "ALEX EXAMPLE",
+        "location": "Germany",
+        "contact": {
+            "email": "alex@example.test",
+            "phone": "+49 123 4567",
+            "linkedin": "https://www.linkedin.com/in/alex-example/",
+            "github": "https://github.com/alex-example",
+        },
+        "education": [
+            {
+                "id": "edu-msc",
+                "degree": "Master of Science",
+                "field": "Operations Research and Business Analytics",
+                "institution": "Example University",
+                "location": "Berlin, Germany",
+                "start": "2024-10",
+                "end": "Present",
+                "relevant_subjects": ["Business Decision Making", "Data Mining", "Machine Learning"],
+                "gpa": "1.8",
+                "gpa_scale": "German scale; 1.0 = best",
+            },
+            {
+                "id": "edu-bsc",
+                "degree": "Bachelor's Degree",
+                "field": "International Business",
+                "institution": "Example College",
+                "location": "Hanoi, Vietnam",
+                "start": "2015-09",
+                "end": "2019-09",
+                "thesis": "Analyzed point-of-sale marketing impact using surveys and SPSS.",
+                "relevant_subjects": ["International Marketing", "Strategic Management"],
+            },
+        ],
+        "experiences": [
+            {
+                "id": "exp-1",
+                "role": "R&D Staff",
+                "company": "Example Trading Co",
+                "location": "Vietnam",
+                "start": "2021-09",
+                "end": "2023-09",
+                "bullets": [
+                    "Conducted pricing analysis using Gabor-Granger and Van Westendorp methods to support launch decisions.",
+                    "Evaluated 50+ product concepts across focus groups and in-depth interviews.",
+                ],
+            }
+        ],
+        "projects": [
+            {
+                "id": "proj-1",
+                "name": "Evidence Workflow",
+                "url": "https://github.com/alex-example/evidence-workflow",
+                "context": "AI Tools · Data Validation · Reporting Automation",
+                "start": "2026-10",
+                "end": "Present",
+                "overview": "Teams need traceable analytical workflows connecting source evidence to recommendations.",
+                "bullets": [
+                    "Built a Python workflow connecting source data, calculations, and review steps.",
+                    "Implemented independent CSV validation to verify assumptions and consistency.",
+                ],
+            },
+            {
+                "id": "proj-2",
+                "name": "Ecommerce Analytics",
+                "url": "https://github.com/alex-example/ecommerce-analytics",
+                "context": "Data Consolidation · SQL · Data Quality",
+                "start": "2026-01",
+                "end": "2026-04",
+                "overview": "Teams need consistent commercial metrics from fragmented interaction data.",
+                "bullets": [
+                    "Transformed event streams into reusable sales and order models in BigQuery.",
+                    "Automated pipeline execution and quality checks with GitHub Actions.",
+                ],
+            },
+        ],
+        "certifications": [
+            {
+                "id": "cert-1",
+                "name": "Data Analyst in Power BI",
+                "issuer": "DataCamp",
+                "year": "2026-06",
+                "url": "https://www.datacamp.com/completed/statement-of-accomplishment/track/example-1",
+                "details": "Focus: Power BI, Power Query, DAX, KPI reporting",
+            }
+        ],
+        "skills": [
+            {"name": "Market Intelligence", "category": "Business / Domain Knowledge"},
+            {"name": "Pricing Analysis", "category": "Business / Domain Knowledge"},
+            {"name": "Data Quality", "category": "Business / Domain Knowledge"},
+            {"name": "Python", "category": "Programming"},
+            {"name": "SQL", "category": "Programming"},
+            {"name": "Microsoft Excel", "category": "Tools & Frameworks"},
+            {"name": "Power BI", "category": "Tools & Frameworks"},
+            {"name": "BigQuery", "category": "Tools & Frameworks"},
+            {"name": "SPSS", "category": "Tools & Frameworks"},
+            {"name": "GitHub Actions", "category": "Tools & Frameworks"},
+        ],
+        "languages": [
+            {"id": "lang-en", "name": "English", "proficiency": "Fluent"},
+            {"id": "lang-de", "name": "German", "proficiency": "Intermediate"},
+            {"id": "lang-vi", "name": "Vietnamese", "native": True},
+        ],
+    }
+    config = {
+        "cv": {
+            "preset": "mycvs",
+            "renderer": {"strategy": "mycvs_v1"},
+            "composition": {
+                "education": {"include_grade": True, "thesis": {"mode": "inline"}},
+                "certifications": {"display_mode": "standalone"},
+                "skills": {"display_mode": "grouped", "max_items": 12},
+            },
+        }
+    }
+    plan = {
+        "schema_version": "cv_content_plan_v1",
+        "section_policy": {},
+        "section_budget": {
+            "certifications": {"display_mode": "standalone"},
+            "skills": {"display_mode": "grouped", "max_items": 12},
+        },
+        "records_selected_for_render": {
+            "experience": profile["experiences"],
+            "projects": profile["projects"],
+            "education": profile["education"],
+            "skills": profile["skills"],
+            "certifications": profile["certifications"],
+            "languages": profile["languages"],
+        },
+    }
+    raw = {
+        "sections": {
+            "summary": {
+                "text": "Operations research student and data analyst building reliable reporting, pricing analysis, and traceable analytical workflows."
+            },
+            "experience": [
+                {
+                    "record_id": "exp-1",
+                    "functional_clarifier": "Market Intelligence & Pricing Analysis",
+                    "overview": "R&D Staff | Example Trading Co | Vietnam | 2021-09–2023-09",
+                    "bullets": profile["experiences"][0]["bullets"],
+                }
+            ],
+            "projects": [
+                {
+                    "record_id": "proj-1",
+                    "bullets": profile["projects"][0]["bullets"],
+                },
+                {
+                    "record_id": "proj-2",
+                    "bullets": profile["projects"][1]["bullets"],
+                },
+            ],
+        }
+    }
+    normalized = _normalize_structured_cv(
+        raw,
+        jd={"title": "Business Analyst"},
+        evidence=[],
+        profile=profile,
+        config=config,
+        fit_classification="strong",
+        ranking_cv_handoff={"handoff_fingerprint": "handoff-fixture"},
+        content_plan=plan,
+    )
+    normalized.update({"job_id": "job-fixture", "profile_revision": "rev-fixture", "score_status": "valid"})
+    rendered = render_cv_markdown(normalized, config)
+    expected = Path("tests/fixtures/mycvs_v1_expected.md").read_text(encoding="utf-8")
+    assert _visible_markdown_only(rendered) == _visible_markdown_only(expected)
+    assert validate_mycvs_v1_markdown(rendered, content_plan=plan)["valid"] is True
+
+
+def test_mycvs_skill_cap_four_groups_languages_and_linked_certs() -> None:
+    profile = {
+        "name": "Test Candidate",
+        "experiences": [{"id": "exp-1", "role": "Analyst", "company": "Co", "bullets": ["Built KPI reports."]}],
+        "projects": [{"id": "proj-1", "name": "Single Project", "url": "https://github.com/example/p1", "bullets": ["Ran SQL."]}],
+        "certifications": [
+            {"id": "c-1", "name": "Linked Cert", "issuer": "Org", "year": "2026-01", "url": "https://example.test/c1"},
+            {"id": "c-2", "name": "Unlinked Cert", "issuer": "Org", "year": "2026-02"},
+        ],
+        "skills": [
+            {"name": f"Domain Skill {i}", "category": "analytics"} for i in range(6)
+        ] + [
+            {"name": "Python", "category": "programming"},
+            {"name": "SQL", "category": "programming languages"},
+            {"name": "Power BI", "category": "business intelligence tools"},
+            {"name": "BigQuery", "category": "cloud"},
+            {"name": "Git", "category": "tools"},
+            {"name": "Docker", "category": "devops"},
+            {"name": "Extra Tool", "category": "tools"},
+            {"name": "Extra Domain", "category": "market research"},
+        ],
+        "languages": [
+            {"id": "l1", "name": "German", "native": True},
+            {"id": "l2", "name": "French"},
+        ],
+    }
+    config = {"cv": {"preset": "mycvs", "renderer": {"strategy": "mycvs_v1"}, "composition": {}}}
+    plan = {
+        "schema_version": "cv_content_plan_v1",
+        "section_policy": {},
+        "section_budget": {},
+        "records_selected_for_render": {
+            "experience": profile["experiences"],
+            "projects": profile["projects"],
+            "skills": profile["skills"],
+            "certifications": profile["certifications"],
+            "languages": profile["languages"],
+        },
+    }
+    normalized = _normalize_structured_cv(
+        {"sections": {"summary": {"text": "Grounded analyst."}}},
+        jd={"title": "Analyst"},
+        evidence=[],
+        profile=profile,
+        config=config,
+        fit_classification="strong",
+        ranking_cv_handoff={"handoff_fingerprint": "h1"},
+        content_plan=plan,
+    )
+    normalized.update({"job_id": "j1", "profile_revision": "r1", "score_status": "valid"})
+    rendered = render_cv_markdown(normalized, config)
+    assert "Programming & Engineering" not in rendered
+    assert "Analytics & BI" not in rendered
+    assert "**Certifications:**" not in rendered
+    assert "## Languages" not in rendered
+    assert "**[Linked Cert](https://example.test/c1)**" in rendered
+    assert "**Unlinked Cert**" in rendered
+    assert "**Languages:** German (Native), French" in rendered
+    groups = normalized["sections"]["skills"]["groups"]
+    assert [g["label"] for g in groups] == [
+        "Business / Domain Knowledge",
+        "Programming",
+        "Tools & Frameworks",
+    ]
+    assert "**Business / Domain Knowledge:**" in rendered
+    assert "**Programming:**" in rendered
+    assert "**Tools & Frameworks:**" in rendered
+    assert "**Languages:**" in rendered
+    non_lang_count = sum(len(g["items"]) for g in groups if g["label"] != "Languages")
+    assert non_lang_count == 12

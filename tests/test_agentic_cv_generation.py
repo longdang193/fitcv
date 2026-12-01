@@ -998,9 +998,9 @@ def test_build_cv_content_plan_enforces_budgets_on_zero_claims_and_distinguishes
 
     selected = plan["records_selected_for_render"]
     assert len(selected["experience"]) == 2
-    assert len(selected["projects"]) == 2
+    assert len(selected["projects"]) == 3
     assert len(selected["certifications"]) == 3
-    assert len(selected["skills"]) == 20
+    assert len(selected["skills"]) == 12
     assert len(selected["languages"]) == 1
     assert sum(rec["_bullet_budget"] for rec in selected["experience"]) <= 5
     assert sum(rec["_bullet_budget"] for rec in selected["projects"]) <= 4
@@ -1008,3 +1008,39 @@ def test_build_cv_content_plan_enforces_budgets_on_zero_claims_and_distinguishes
     assert audit["selected_evidence_ids"] == ["raw-ev-1", "raw-ev-2"]
     assert audit["approved_evidence_ids"] == []
     assert "experience" in audit["selected_record_ids"]
+
+
+def test_diagnose_and_stale_content_plan_rebuilds_under_current_policy() -> None:
+    from fitcv.agentic_cv_generation import diagnose_cv_generation_path
+
+    profile = {
+        "name": "Alex Example",
+        "experiences": [{"id": "exp-1", "role": "Analyst", "company": "Co", "bullets": ["Built reports."]}],
+        "projects": [
+            {"id": f"proj-{i}", "name": f"Project {i}", "bullets": [f"Built {i}."]}
+            for i in range(6)
+        ],
+        "skills": [{"name": f"Skill {i}"} for i in range(25)],
+        "languages": [{"id": "l1", "name": "English", "proficiency": "Fluent"}],
+    }
+    stale_plan = {
+        "schema_version": "cv_content_plan_v1",
+        "records_selected_for_render": {
+            "experience": profile["experiences"],
+            "projects": profile["projects"],
+            "skills": profile["skills"],
+            "languages": profile["languages"],
+        },
+    }
+    analysis_record = {
+        "job_id": "job-1",
+        "job_snapshot": {"title": "Analyst", "description": "Python SQL"},
+        "content_plan": stale_plan,
+        "approved_claims": [],
+    }
+    config = {"cv": {"preset": "mycvs", "renderer": {"strategy": "mycvs_v1"}}}
+    diag = diagnose_cv_generation_path(analysis_record, profile, config)
+    assert diag["content_plan_source"] == "rebuilt"
+    assert diag["content_plan_counts"]["projects"] == 3
+    assert diag["content_plan_counts"]["skills"] == 12
+    assert diag["content_plan_counts"]["languages"] == 1

@@ -1953,6 +1953,139 @@ def _profile_for_content_plan(
     return projected
 
 
+
+MYCVS_ALLOWED_SKILL_CATEGORIES = (
+    "Business / Domain Knowledge",
+    "Programming",
+    "Tools & Frameworks",
+    "Languages",
+)
+
+_MYCVS_SKILL_CATEGORY_ALIASES = {
+    "business / domain knowledge": "Business / Domain Knowledge",
+    "business": "Business / Domain Knowledge",
+    "domain": "Business / Domain Knowledge",
+    "domain knowledge": "Business / Domain Knowledge",
+    "business & domain": "Business / Domain Knowledge",
+    "market intelligence": "Business / Domain Knowledge",
+    "market research": "Business / Domain Knowledge",
+    "pricing": "Business / Domain Knowledge",
+    "analytics": "Business / Domain Knowledge",
+    "business analysis": "Business / Domain Knowledge",
+    "programming": "Programming",
+    "programming languages": "Programming",
+    "programming & engineering": "Programming",
+    "tools & frameworks": "Tools & Frameworks",
+    "tools": "Tools & Frameworks",
+    "frameworks": "Tools & Frameworks",
+    "business intelligence tools": "Tools & Frameworks",
+    "analytics tools": "Tools & Frameworks",
+    "analytics & bi": "Tools & Frameworks",
+    "bi": "Tools & Frameworks",
+    "cloud": "Tools & Frameworks",
+    "devops": "Tools & Frameworks",
+    "databases": "Tools & Frameworks",
+}
+
+_MYCVS_PROGRAMMING_SKILLS = {
+    "python", "sql", "r", "java", "javascript", "typescript", "c++", "c#", "go", "scala", "bash", "vba",
+}
+
+_MYCVS_TOOL_SKILLS = {
+    "microsoft excel", "excel", "power query", "microsoft power bi", "power bi", "dax", "powerpoint",
+    "microsoft powerpoint", "bigquery", "google bigquery", "spss", "tableau", "git", "github",
+    "github actions", "docker", "fastapi", "bruin", "microsoft agent framework", "mlflow", "pytest",
+    "sqlite", "azure machine learning", "pandas", "numpy", "scikit-learn",
+}
+
+_MYCVS_SKILL_DISPLAY_NAMES = {
+    "sql": "SQL",
+    "microsoft power bi": "Power BI",
+    "power bi": "Power BI",
+    "spss": "SPSS",
+    "dax": "DAX",
+    "api": "API",
+    "ml": "ML",
+    "ai": "AI",
+    "vba": "VBA",
+    "kpi": "KPI",
+    "kpi reporting": "KPI Reporting",
+    "github actions": "GitHub Actions",
+    "github": "GitHub",
+    "bigquery": "BigQuery",
+    "google bigquery": "BigQuery",
+    "power query": "Power Query",
+    "powerpoint": "PowerPoint",
+    "microsoft powerpoint": "Microsoft PowerPoint",
+    "microsoft excel": "Microsoft Excel",
+    "microsoft agent framework": "Microsoft Agent Framework",
+    "fastapi": "FastAPI",
+    "mlflow": "MLflow",
+    "llm": "LLM",
+}
+
+
+def _resolve_mycvs_language_level(item: dict[str, Any]) -> str | None:
+    level = str(item.get("level") or item.get("proficiency") or "").strip()
+    if level:
+        return level
+    if item.get("native"):
+        return "Native"
+    rws = [str(item.get(k) or "").strip() for k in ("read", "write", "speak") if str(item.get(k) or "").strip()]
+    if rws and len(set(rws)) == 1:
+        return rws[0]
+    return None
+
+
+def _resolve_mycvs_skill_category(value: str, raw_category: str, presentation_map: dict[str, Any]) -> str:
+    val_key = value.casefold()
+    pres = presentation_map.get(val_key) if isinstance(presentation_map, dict) else None
+    if isinstance(pres, dict):
+        mapped = str(pres.get("category") or "").strip()
+        if mapped in MYCVS_ALLOWED_SKILL_CATEGORIES[:3]:
+            return mapped
+    cat_key = raw_category.strip().casefold()
+    if cat_key in _MYCVS_SKILL_CATEGORY_ALIASES:
+        return _MYCVS_SKILL_CATEGORY_ALIASES[cat_key]
+    if val_key in _MYCVS_PROGRAMMING_SKILLS:
+        return "Programming"
+    if val_key in _MYCVS_TOOL_SKILLS:
+        return "Tools & Frameworks"
+    return "Business / Domain Knowledge"
+
+
+def _mycvs_markdown_link(label: str, url: str) -> str:
+    if any(ch in url for ch in (" ", "(", ")", "<", ">")):
+        return f"[{label}](<{url}>)"
+    return f"[{label}]({url})"
+
+
+def _mycvs_compact_contact_label(value: str) -> str:
+    text = _mycvs_line(value)
+    text = re.sub(r"^https?://", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"^www\.", "", text, flags=re.IGNORECASE)
+    return text.rstrip("/")
+
+
+def _is_identity_only_overview(overview: str, item: dict[str, Any]) -> bool:
+    cleaned = _mycvs_line(overview)
+    if not cleaned:
+        return False
+    if "|" in cleaned:
+        identity_tokens = [
+            _mycvs_line(item.get(k)).casefold()
+            for k in ("role", "company", "location", "name", "url")
+            if _mycvs_line(item.get(k))
+        ]
+        if identity_tokens and sum(1 for tok in identity_tokens if tok in cleaned.casefold()) >= min(2, len(identity_tokens)):
+            return True
+    url = _mycvs_line(item.get("url"))
+    name = _mycvs_line(item.get("name"))
+    if url and name and cleaned.casefold() in {f"{name} | {url}".casefold(), f"{name} ({url})".casefold()}:
+        return True
+    return False
+
+
 def _canonical_profile_sections(profile: dict[str, Any] | None, *, config: dict[str, Any]) -> dict[str, Any]:
     """Project canonical profile records into the structured CV shape."""
     profile = profile if isinstance(profile, dict) else {}
@@ -1982,11 +2115,11 @@ def _canonical_profile_sections(profile: dict[str, Any] | None, *, config: dict[
         prose = _project_section_record_prose(item, section_key="projects")
         tech_stack = [str(value).strip() for value in list(item.get("tech_stack") or []) if str(value).strip()]
         duration = str(item.get("duration") or "").strip()
-        duration_parts = [part.strip() for part in re.split(r"\s+(?:-|\u2013|to)\s+", duration) if part.strip()]
+        duration_parts = [part.strip() for part in re.split(r"\s+(?:-|\u2013|\u2014|to)\s+", duration) if part.strip()]
         record = {
             "canonical_record_id": item.get("id") or item.get("record_id") or item.get("evidence_id"),
             "name": str(item.get("name") or item.get("title") or "").strip(),
-            "context": str(item.get("context") or item.get("technologies") or "").strip() or (", ".join(tech_stack) or None),
+            "context": str(item.get("context") or item.get("technologies") or "").strip() or (" · ".join(tech_stack) or None),
             "overview": prose["overview"],
             "start": str(item.get("start") or item.get("start_date") or (duration_parts[0] if duration_parts else "")).strip() or None,
             "end": str(item.get("end") or item.get("end_date") or (duration_parts[1] if len(duration_parts) > 1 else "")).strip() or None,
@@ -1999,26 +2132,43 @@ def _canonical_profile_sections(profile: dict[str, Any] | None, *, config: dict[
     education = []
     education_config = (((config.get("cv") or {}).get("composition") or {}).get("education") or {})
     for item in rows("education"):
-        detail_parts = [str(item.get("details") or item.get("description") or "").strip()]
-        courses = [str(value).strip() for value in list(item.get("courses") or []) if str(value).strip()]
-        if courses:
-            detail_parts.append(f"Coursework: {", ".join(courses)}")
-        if education_config.get("include_grade", True) and str(item.get("gpa") or "").strip():
-            detail_parts.append(f"GPA: {str(item.get("gpa")).strip()}")
+        base_detail = str(item.get("details") or item.get("description") or "").strip()
+        courses = [
+            str(value).strip()
+            for value in list(item.get("relevant_subjects") or item.get("courses") or [])
+            if str(value).strip()
+        ]
+        gpa_val = str(item.get("gpa") or "").strip() if education_config.get("include_grade", True) else ""
+        gpa_scale = str(item.get("gpa_scale") or item.get("grade_scale") or "").strip()
+        if gpa_val and gpa_scale and gpa_scale not in gpa_val:
+            gpa_display = f"{gpa_val} ({gpa_scale})"
+        else:
+            gpa_display = gpa_val
         thesis = item.get("thesis")
         thesis_mode = str((education_config.get("thesis") or {}).get("mode") or "inline").strip().lower()
+        thesis_display = ""
         if thesis and thesis_mode != "off":
             thesis_title = thesis.get("title") if isinstance(thesis, dict) else thesis
             if str(thesis_title or "").strip():
-                detail_parts.append(f"Thesis: {str(thesis_title).strip()}")
+                thesis_display = str(thesis_title).strip()
+        detail_lines = [part for part in (
+            f"Thesis: {thesis_display}" if thesis_display else "",
+            f"Relevant subjects: {', '.join(courses)}" if courses else "",
+            f"GPA: {gpa_display}" if gpa_display else "",
+            base_detail,
+        ) if part]
         education.append({
             "canonical_record_id": item.get("id") or item.get("record_id") or item.get("evidence_id"),
             "degree": str(item.get("degree") or item.get("qualification") or "").strip(),
             "institution": str(item.get("institution") or item.get("school") or "").strip(),
+            "location": str(item.get("location") or "").strip() or None,
             "field": str(item.get("field") or item.get("major") or "").strip() or None,
             "start": str(item.get("start") or item.get("start_date") or "").strip() or None,
             "end": str(item.get("end") or item.get("end_date") or "").strip() or None,
-            "details": " ".join(part for part in detail_parts if part) or None,
+            "relevant_subjects": courses or None,
+            "gpa": gpa_display or None,
+            "thesis": thesis_display or None,
+            "details": "\n".join(detail_lines) or None,
         })
     certifications = []
     for item in rows("certifications"):
@@ -2044,25 +2194,18 @@ def _canonical_profile_sections(profile: dict[str, Any] | None, *, config: dict[
         languages.append({
             "canonical_record_id": item.get("id") or item.get("record_id") or item.get("evidence_id"),
             "name": str(item.get("name") or item.get("language") or "").strip(),
-            "level": str(item.get("level") or item.get("proficiency") or "").strip() or None,
+            "level": _resolve_mycvs_language_level(item),
         })
     skill_config = (((config.get("cv") or {}).get("composition") or {}).get("skills") or {})
+    presentation_map = skill_config.get("skill_presentation") if isinstance(skill_config.get("skill_presentation"), dict) else {}
     skill_rows = list(profile.get("skills") or []) if isinstance(profile.get("skills"), list) else []
-    display_names = {"sql": "SQL", "microsoft power bi": "Power BI", "power bi": "Power BI"}
-    category_labels = {
-        "programming": "Programming & Engineering",
-        "programming languages": "Programming & Engineering",
-        "business intelligence tools": "Analytics & BI",
-        "analytics": "Analytics & BI",
-        "analytics tools": "Analytics & BI",
-    }
-    grouped_skills: dict[str, list[str]] = {}
+    grouped_skills: dict[str, list[str]] = {label: [] for label in MYCVS_ALLOWED_SKILL_CATEGORIES[:3]}
     flat_skills: list[str] = []
     seen: set[str] = set()
     for raw_skill in skill_rows:
         if isinstance(raw_skill, dict):
             value = str(raw_skill.get("name") or "").strip()
-            category = str(raw_skill.get("category") or "").strip().casefold()
+            category = str(raw_skill.get("category") or "").strip()
         else:
             value = str(raw_skill).strip()
             category = ""
@@ -2072,22 +2215,30 @@ def _canonical_profile_sections(profile: dict[str, Any] | None, *, config: dict[
         if canonical in seen:
             continue
         seen.add(canonical)
-        shown = display_names.get(value.casefold(), value.title())
-        label = category_labels.get(category, category.title() if category else "Skills")
+        pres = presentation_map.get(value.casefold()) if isinstance(presentation_map, dict) else None
+        if isinstance(pres, dict) and str(pres.get("label") or "").strip():
+            shown = str(pres["label"]).strip()
+        else:
+            if value.casefold() in _MYCVS_SKILL_DISPLAY_NAMES:
+                shown = _MYCVS_SKILL_DISPLAY_NAMES[value.casefold()]
+            else:
+                acronyms = {"ai": "AI", "llm": "LLM", "kpi": "KPI", "bi": "BI", "sql": "SQL", "api": "API", "ml": "ML", "cv": "CV"}
+                shown = " ".join(acronyms.get(w.casefold(), w.title()) for w in value.split())
+        label = _resolve_mycvs_skill_category(value, category, presentation_map)
         grouped_skills.setdefault(label, []).append(shown)
         flat_skills.append(shown)
-    max_items = skill_config.get("max_items")
+    max_items = skill_config.get("max_items", 12)
     try:
         if max_items is not None:
             flat_skills = flat_skills[: max(0, int(max_items))]
     except (TypeError, ValueError):
         pass
-    if flat_skills and str(skill_config.get("display_mode") or "grouped").strip().lower() == "grouped":
-        allowed = set(flat_skills)
-        skill_groups = [{"label": label, "items": [item for item in items if item in allowed]} for label, items in grouped_skills.items()]
-        skill_groups = [group for group in skill_groups if group["items"]]
-    else:
-        skill_groups = [{"label": "Skills", "items": flat_skills}] if flat_skills else []
+    allowed = set(flat_skills)
+    skill_groups = [
+        {"label": label, "items": [item for item in grouped_skills.get(label, []) if item in allowed]}
+        for label in MYCVS_ALLOWED_SKILL_CATEGORIES[:3]
+    ]
+    skill_groups = [group for group in skill_groups if group["items"]]
     return {
         "experience": _sanitize_section_entries("experience", experiences, config=config, ignore_enabled=True),
         "projects": _sanitize_section_entries("projects", projects, config=config, ignore_enabled=True),
@@ -2745,7 +2896,7 @@ def _format_mycvs_date(value: Any) -> str:
 def _format_mycvs_degree(value: Any) -> str:
     text = _mycvs_line(value)
     return {
-        "master of science": "M.Sc.",
+        "master of science": "M. Sc.",
         "master of arts": "M.A.",
         "bachelor of science": "B.Sc.",
         "bachelor of arts": "B.A.",
@@ -2777,7 +2928,7 @@ def _serialize_mycvs_v1_composed(structured_cv: dict[str, Any]) -> str:
             if not _mycvs_url_is_valid(target):
                 raise ValueError(f"mycvs_v1 {key} URL is not validated")
             icon = "tabler:brand-linkedin" if key == "linkedin" else "tabler:brand-github"
-            rendered = _mycvs_contact_link(icon, value, target)
+            rendered = _mycvs_contact_link(icon, _mycvs_compact_contact_label(value), target)
         if key == "github":
             github_contact = rendered
         else:
@@ -2815,24 +2966,32 @@ def _serialize_mycvs_v1_composed(structured_cv: dict[str, Any]) -> str:
     ]
     if education:
         add_heading("Education")
-        for item in education:
+        for index, item in enumerate(education):
+            if index and lines and lines[-1] != "":
+                lines.append("")
             degree = _format_mycvs_degree(item.get("degree"))
             institution = _mycvs_line(item.get("institution"))
+            edu_location = _mycvs_line(item.get("location"))
             field = _mycvs_line(item.get("field"))
-            title = " - ".join(value for value in (degree, field) if value and not _is_placeholder_token(value))
-            if not title:
-                title = institution
+            if degree and field and not _is_placeholder_token(degree) and not _is_placeholder_token(field):
+                sep = " in " if "bachelor" in degree.casefold() else " "
+                title = f"{degree}{sep}{field}"
+            else:
+                title = next((v for v in (degree, field, institution) if v and not _is_placeholder_token(v)), "")
             if not title:
                 continue
             lines.append(f"**{title}**")
-            if institution and not _is_placeholder_token(institution):
-                lines.append(f"  : **{institution}**")
-            period = " - ".join(value for value in (_format_mycvs_date(item.get("start")), _format_mycvs_date(item.get("end"))) if value)
+            inst_display = ", ".join(v for v in (institution, edu_location) if v and not _is_placeholder_token(v))
+            if inst_display:
+                lines.append(f"  : **{inst_display}**")
+            period = " – ".join(value for value in (_format_mycvs_date(item.get("start")), _format_mycvs_date(item.get("end"))) if value)
             if period:
                 lines.append(f"  : **{period}**")
-            details = _mycvs_line(item.get("details"))
-            if details and not _is_placeholder_token(details):
-                lines.extend(["", details])
+            raw_details = str(item.get("details") or "").strip()
+            detail_lines = [line.strip() for line in raw_details.splitlines() if line.strip() and not _is_placeholder_token(line.strip())]
+            if detail_lines:
+                lines.append("")
+                lines.extend(detail_lines)
 
     experience = [
         item for item in sections.get("experience", [])
@@ -2847,13 +3006,13 @@ def _serialize_mycvs_v1_composed(structured_cv: dict[str, Any]) -> str:
             company = _mycvs_line(item.get("company"))
             clarifier = _mycvs_line(item.get("functional_clarifier"))
             if clarifier and not _is_placeholder_token(clarifier):
-                role = f"{role} ({clarifier})" if role else clarifier
+                role = f"{role} — {clarifier}" if role else clarifier
             title = role if role and not _is_placeholder_token(role) else company
             if not title:
                 continue
             lines.append(f"**{title}**")
             location = _mycvs_line(item.get("location"))
-            period = " - ".join(value for value in (_format_mycvs_date(item.get("start")), _format_mycvs_date(item.get("end"))) if value)
+            period = " – ".join(value for value in (_format_mycvs_date(item.get("start")), _format_mycvs_date(item.get("end"))) if value)
             employer_location = ", ".join(
                 value for value in (company, location)
                 if value and not _is_placeholder_token(value)
@@ -2863,7 +3022,7 @@ def _serialize_mycvs_v1_composed(structured_cv: dict[str, Any]) -> str:
             if period:
                 lines.append(f"  : **{period}**")
             overview = _mycvs_line(item.get("overview"))
-            if overview and not _is_placeholder_token(overview):
+            if overview and not _is_placeholder_token(overview) and not _is_identity_only_overview(overview, item):
                 lines.extend(["", overview])
             _append_mycvs_bullets(lines, item.get("bullets"))
 
@@ -2883,16 +3042,16 @@ def _serialize_mycvs_v1_composed(structured_cv: dict[str, Any]) -> str:
             if url:
                 if not _mycvs_url_is_valid(url):
                     raise ValueError(f"mycvs_v1 project URL is not validated: {url!r}")
-                name = f'<span class="iconify" data-icon="tabler:brand-github"></span>: [{name}]({url})'
+                name = f'<span class="iconify" data-icon="tabler:brand-github"></span>: {_mycvs_markdown_link(name, url)}'
             lines.append(f"**{name}**")
             context_text = _mycvs_line(item.get("context"))
             if context_text:
                 lines.append(f"  : **{context_text}**")
-            period = " - ".join(value for value in (_format_mycvs_date(item.get("start")), _format_mycvs_date(item.get("end"))) if value)
+            period = " – ".join(value for value in (_format_mycvs_date(item.get("start")), _format_mycvs_date(item.get("end"))) if value)
             if period:
                 lines.append(f"  : **{period}**")
             overview = _mycvs_line(item.get("overview"))
-            if overview and not _is_placeholder_token(overview):
+            if overview and not _is_placeholder_token(overview) and not _is_identity_only_overview(overview, item):
                 lines.extend(["", overview])
             _append_mycvs_bullets(lines, item.get("bullets"))
 
@@ -2900,9 +3059,11 @@ def _serialize_mycvs_v1_composed(structured_cv: dict[str, Any]) -> str:
         item for item in sections.get("certifications", [])
         if isinstance(item, dict) and any(not _is_placeholder_token(item.get(key)) for key in ("name", "issuer", "year", "url", "details"))
     ]
-    if certificates and certification_display_mode != "combined_with_skills":
+    if certificates:
         add_heading("Certificates")
-        for item in certificates:
+        for index, item in enumerate(certificates):
+            if index and lines and lines[-1] != "":
+                lines.append("")
             name = _mycvs_line(item.get("name"))
             if not name or _is_placeholder_token(name):
                 continue
@@ -2910,7 +3071,7 @@ def _serialize_mycvs_v1_composed(structured_cv: dict[str, Any]) -> str:
             if url:
                 if not _mycvs_url_is_valid(url):
                     raise ValueError(f"mycvs_v1 certificate URL is not validated: {url!r}")
-                name = f"[{name}](<{url}>)"
+                name = _mycvs_markdown_link(name, url)
             lines.append(f"**{name}**")
             issuer = _mycvs_line(item.get("issuer"))
             year = _format_mycvs_date(item.get("year"))
@@ -2924,35 +3085,22 @@ def _serialize_mycvs_v1_composed(structured_cv: dict[str, Any]) -> str:
 
     skill_groups = [group for group in list((sections.get("skills") or {}).get("groups") or []) if isinstance(group, dict)]
     skill_groups = [group for group in skill_groups if _mycvs_list(group.get("items"))]
-    if skill_groups or (certificates and certification_display_mode == "combined_with_skills"):
+    languages = [item for item in sections.get("languages", []) if isinstance(item, dict) and _mycvs_line(item.get("name"))]
+    if languages and not any(_mycvs_line(group.get("label")) == "Languages" for group in skill_groups):
+        rendered_languages = []
+        for item in languages:
+            name = _mycvs_line(item.get("name"))
+            level = _mycvs_line(item.get("level"))
+            rendered_languages.append(f"{name} ({level})" if level else name)
+        if rendered_languages:
+            skill_groups.append({"label": "Languages", "items": rendered_languages})
+    if skill_groups:
         add_heading("Skills")
         for group in skill_groups:
             label = _mycvs_line(group.get("label"))
             items = _mycvs_list(group.get("items"))
             if label and items:
                 lines.append("**{}:** {}".format(label, ", ".join(items)))
-        if certificates and certification_display_mode == "combined_with_skills":
-            rendered_certifications = []
-            for item in certificates:
-                name = _mycvs_line(item.get("name"))
-                if not name:
-                    continue
-                issuer = _mycvs_line(item.get("issuer"))
-                year = _format_mycvs_date(item.get("year"))
-                suffix = ", ".join(value for value in (issuer, year) if value)
-                rendered_certifications.append(f"{name} ({suffix})" if suffix else name)
-            if rendered_certifications:
-                lines.append("**Certifications:** {}".format(", ".join(rendered_certifications)))
-
-    languages = [item for item in sections.get("languages", []) if isinstance(item, dict) and _mycvs_line(item.get("name"))]
-    if languages:
-        add_heading("Languages")
-        rendered_languages = []
-        for item in languages:
-            name = _mycvs_line(item.get("name"))
-            level = _mycvs_line(item.get("level"))
-            rendered_languages.append(f"{name} ({level})" if level else name)
-        lines.append(", ".join(rendered_languages))
     sources = _mycvs_sources(structured_cv, experience)
     audit_payload = structured_cv.get("composition_plan", {}).get("audit_metadata") if isinstance(structured_cv.get("composition_plan"), dict) else None
     if not isinstance(audit_payload, dict):
@@ -3728,7 +3876,11 @@ def _render_visibility_expectations(
         records = value if isinstance(value, list) else []
         if records and isinstance(records[0], dict):
             representative = next(
-                (str(records[0].get(field)).strip() for field in identity_fields.get(key, ()) if str(records[0].get(field) or "").strip()),
+                (
+                    (_format_mycvs_degree(records[0].get(field)) if key == "education" and field == "degree" else str(records[0].get(field)).strip())
+                    for field in identity_fields.get(key, ())
+                    if str(records[0].get(field) or "").strip()
+                ),
                 "",
             )
             if representative:

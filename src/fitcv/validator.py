@@ -617,8 +617,8 @@ def _extract_skill_section_tokens(
         ]
     normalized_lines = []
     for line in section_lines:
-        # Combined certification rows are not skill claims.
-        if re.match(r"^\s*\*\*certifications:\*\*", line, re.IGNORECASE):
+        # Combined certification and folded language rows are not skill claims.
+        if re.match(r"^\s*\*\*(?:certifications|languages):\*\*", line, re.IGNORECASE):
             continue
         # The canonical grouped renderer prefixes each row with a Markdown label.
         grouped = re.match(r"^\s*\*\*[^*]+:\*\*\s*(.*)$", line)

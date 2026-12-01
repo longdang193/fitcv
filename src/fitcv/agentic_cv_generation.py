@@ -377,6 +377,7 @@ def _select_records_for_claims(
     *,
     max_records: int | None = None,
     allow_zero_claim_backfill: bool = True,
+    min_backfill_records: int = 0,
     jd_tokens: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Map verified claims to bounded canonical records; use policy-bounded fallback on zero claims."""
@@ -404,7 +405,21 @@ def _select_records_for_claims(
             best_score = max(_evidence_score_for_sort(c.get("score")) for c in supporting_claims)
             matched.append(((-len(unique_claim_ids), -best_score, idx), deepcopy(record)))
         matched.sort(key=lambda pair: pair[0])
-        return [record for _, record in matched[:limit]]
+        selected = [record for _, record in matched[:limit]]
+        target_min = min(limit, max(0, int(min_backfill_records or 0)))
+        if allow_zero_claim_backfill and len(selected) < target_min:
+            selected_indices = {pair[0][2] for pair in matched[:limit]}
+            tokens = jd_tokens or set()
+            remaining: list[tuple[tuple[int, float, int], dict[str, Any]]] = []
+            for idx, record in enumerate(clean_records):
+                if idx in selected_indices:
+                    continue
+                overlap = len(_record_text_tokens(record) & tokens) if tokens else 0
+                rec_score = _evidence_score_for_sort(record.get("priority") if record.get("priority") is not None else record.get("score"))
+                remaining.append(((-overlap, -rec_score, idx), deepcopy(record)))
+            remaining.sort(key=lambda pair: pair[0])
+            selected.extend(record for _, record in remaining[: target_min - len(selected)])
+        return selected
 
     if not allow_zero_claim_backfill:
         return []
@@ -890,6 +905,7 @@ def build_cv_content_plan(
             claims_by_section.get("projects", []),
             max_records=proj_budget.get("max_records"),
             allow_zero_claim_backfill=bool(proj_budget.get("zero_claim_backfill", True)),
+            min_backfill_records=2,
             jd_tokens=jd_tokens,
         ),
         claims_by_section.get("projects", []),
@@ -3784,7 +3800,16 @@ def _generate_fresh_from_analysis(
     gap_summary = _augmented_gap_summary_from_analysis(analysis_record)
     fit = str(fit_classification or "skip")
     evidence_selection_summary = dict(analysis_record.get("evidence_selection_summary") or {})
-    content_plan = dict(analysis_record.get("content_plan") or build_cv_content_plan(analysis_record, job, config, profile))
+    preserve_historical_plan = bool(
+        analysis_record.get("historical_replay")
+        or analysis_record.get("preserve_content_plan")
+        or ((config.get("cv") or {}).get("historical_replay"))
+    )
+    content_plan = (
+        dict(analysis_record["content_plan"])
+        if preserve_historical_plan and isinstance(analysis_record.get("content_plan"), dict)
+        else build_cv_content_plan(analysis_record, job, config, profile)
+    )
     if not isinstance(content_plan.get("generation_preflight"), dict):
         content_plan["generation_preflight"] = build_generation_preflight(analysis_record, content_plan)
     analysis_record["content_plan"] = content_plan
@@ -4154,10 +4179,13 @@ def generate_from_analysis(
     analysis_record = dict(analysis_record)
     trace_id = str(uuid.uuid4())
     job = dict(analysis_record.get("job_snapshot") or {})
-    analysis_record.setdefault(
-        "content_plan",
-        build_cv_content_plan(analysis_record, job, config, profile),
+    preserve_historical_plan = bool(
+        analysis_record.get("historical_replay")
+        or analysis_record.get("preserve_content_plan")
+        or ((config.get("cv") or {}).get("historical_replay"))
     )
+    if not preserve_historical_plan or not isinstance(analysis_record.get("content_plan"), dict):
+        analysis_record["content_plan"] = build_cv_content_plan(analysis_record, job, config, profile)
     fingerprint_result = build_cv_generation_input_fingerprint(analysis_record, config)
     capture_context = dict(artifact_context or {})
     route_contract = dict(fingerprint_result.get("payload", {}).get("route_contract") or {})
@@ -4203,3 +4231,41 @@ def generate_from_analysis(
         artifact_dir=artifact_dir,
         artifact_capture=artifact_capture,
     )
+
+
+def diagnose_cv_generation_path(
+    analysis_record: dict[str, Any],
+    profile: dict[str, Any],
+    config: dict[str, Any],
+    *,
+    reusable_record: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Zero-LLM diagnostic summary of the active CV generation policy and content plan."""
+    working = dict(analysis_record or {})
+    job = dict(working.get("job_snapshot") or {})
+    preserve_historical_plan = bool(
+        working.get("historical_replay")
+        or working.get("preserve_content_plan")
+        or ((config.get("cv") or {}).get("historical_replay"))
+    )
+    if preserve_historical_plan and isinstance(working.get("content_plan"), dict):
+        plan_source = "historical_preserved"
+        content_plan = dict(working["content_plan"])
+    else:
+        plan_source = "rebuilt"
+        content_plan = build_cv_content_plan(working, job, config, profile)
+    working["content_plan"] = content_plan
+    fingerprint_result = build_cv_generation_input_fingerprint(working, config)
+    selected = dict(content_plan.get("records_selected_for_render") or {})
+    reusable_fp = str((reusable_record or {}).get("input_fingerprint") or "").strip()
+    return {
+        "renderer_strategy": str(content_plan.get("renderer_strategy") or get_cv_renderer_strategy(config)),
+        "effective_budgets": dict(content_plan.get("section_budget") or {}),
+        "content_plan_source": plan_source,
+        "content_plan_counts": {
+            key: len(list(selected.get(key) or []))
+            for key in ("experience", "projects", "education", "certifications", "skills", "languages")
+        },
+        "input_fingerprint": fingerprint_result.get("fingerprint"),
+        "reuse_eligible": bool(reusable_fp and reusable_fp == fingerprint_result.get("fingerprint")),
+    }
