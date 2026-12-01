@@ -49,7 +49,9 @@ from fitcv.contracts import FINAL_ARTIFACT_CONTRACT_VERSION, TRACE_CONTRACT_VERS
 from fitcv.section_policy import resolve_mycvs_v1_policy
 from fitcv.runtime_routing import resolve_cv_generation_routing_snapshot
 from fitcv.cv_generator import (
+    _clean_prose_text,
     _execute_cv_generation_runtime,
+    _project_section_record_prose,
     _get_enabled_section_names,
     _resolve_template_path,
     _canonical_render_item_key,
@@ -306,6 +308,34 @@ def _evidence_score_for_sort(value: Any) -> float:
     except (TypeError, ValueError):
         return 0.0
     return score if math.isfinite(score) else 0.0
+
+
+def _record_aliases(record: dict[str, Any]) -> set[str]:
+    return {
+        str(record.get(key) or "").strip()
+        for key in ("id", "record_id", "canonical_record_id", "evidence_id", "parent_id")
+        if str(record.get(key) or "").strip()
+    }
+
+
+def _select_records_for_claims(
+    records: list[dict[str, Any]],
+    claims: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Map selected verified claims to canonical parent records without reranking."""
+    if not claims:
+        return deepcopy(records)
+    selected_aliases = {
+        str(claim.get(key) or "").strip()
+        for claim in claims
+        for key in ("canonical_source_id", "source_ref", "evidence_id", "claim_id")
+        if str(claim.get(key) or "").strip()
+    }
+    return [
+        deepcopy(record)
+        for record in records
+        if _record_aliases(record) & selected_aliases
+    ]
 
 
 def build_generation_preflight(
@@ -567,8 +597,7 @@ def build_cv_content_plan(
 
     baseline_records = {
         key: deepcopy(profile.get(key) or [])
-        for key in ("education", "experiences", "projects", "certifications", "skills", "languages")
-        if profile.get(key)
+        for key in ("education", "experiences", "projects", "certifications", "skills", "languages", "publications")
     }
     unsupported = [
         {
@@ -596,13 +625,22 @@ def build_cv_content_plan(
         handoff.get("handoff_fingerprint") or handoff.get("fingerprint") or handoff.get("identity")
         if isinstance(handoff, dict) else handoff
     )
+    claims_by_section: dict[str, list[dict[str, Any]]] = {}
+    for claim in approved_claims:
+        claims_by_section.setdefault(str(claim.get("target_section") or "summary"), []).append(claim)
     section_records = {
-        "education": baseline_records.get("education", []),
-        "experience": baseline_records.get("experiences", []),
-        "projects": baseline_records.get("projects", []),
-        "certifications": baseline_records.get("certifications", []),
-        "skills": baseline_records.get("skills", []),
-        "languages": baseline_records.get("languages", []),
+        # Education, certifications, skills, and languages remain source-driven.
+        "education": baseline_records["education"],
+        "certifications": baseline_records["certifications"],
+        "skills": baseline_records["skills"],
+        "languages": baseline_records["languages"],
+        "publications": baseline_records["publications"],
+        "experience": _select_records_for_claims(
+            baseline_records["experiences"], claims_by_section.get("experience", [])
+        ),
+        "projects": _select_records_for_claims(
+            baseline_records["projects"], claims_by_section.get("projects", [])
+        ),
     }
     plan = {
         "schema_version": CV_CONTENT_PLAN_VERSION,
@@ -620,6 +658,10 @@ def build_cv_content_plan(
         "section_budget": policy["section_budget"],
         "records_selected_for_render": section_records,
         "render_records": deepcopy(section_records),
+        "selection_authority": {
+            section: "explicit_nonempty_selection" if claims_by_section.get(section) else "source_driven"
+            for section in section_records
+        },
         "claims_selected_for_render": deepcopy(approved_claims),
         "audit_metadata": {
             "job_id": str(
@@ -1421,10 +1463,61 @@ def _shallow_section_repair_targets(structured_cv: dict[str, Any] | None) -> lis
     sections = structured_cv.get("sections")
     if not isinstance(sections, dict):
         return []
-    targets: list[str] = []
+    composition_plan = structured_cv.get("composition_plan")
+    if isinstance(composition_plan, dict):
+        selected_records = composition_plan.get("records_selected_for_render")
+        if not isinstance(selected_records, dict):
+            selected_records = {}
+
+        def _canonical_has_prose(section_key: str, item: dict[str, Any]) -> bool:
+            source_keys = ("experience", "experiences") if section_key == "experience" else ("projects",)
+            canonical_rows = next(
+                (
+                    list(selected_records.get(k) or [])
+                    for k in source_keys
+                    if isinstance(selected_records.get(k), list)
+                ),
+                None,
+            )
+            if not canonical_rows:
+                return False
+            item_id = str(
+                item.get("canonical_record_id") or item.get("record_id") or item.get("id") or ""
+            ).strip().casefold()
+            matched_rows = [
+                row
+                for row in canonical_rows
+                if isinstance(row, dict)
+                and item_id
+                and str(row.get("canonical_record_id") or row.get("record_id") or row.get("id") or "").strip().casefold() == item_id
+            ]
+            candidates = matched_rows if matched_rows else [row for row in canonical_rows if isinstance(row, dict)]
+            return any(
+                (prose := _project_section_record_prose(row, section_key=section_key))["overview"] is not None
+                or bool(prose["bullets"])
+                for row in candidates
+            )
+
+        targets: list[str] = []
+        for section_key in ("experience", "projects"):
+            rows = list(sections.get(section_key) or [])
+            if not rows:
+                continue
+            for item in rows:
+                if not isinstance(item, dict):
+                    continue
+                has_bullets = bool([str(b).strip() for b in list(item.get("bullets") or []) if str(b).strip()])
+                has_overview = _clean_prose_text(item.get("overview")) is not None
+                if not has_bullets and not has_overview and _canonical_has_prose(section_key, item):
+                    targets.append(section_key)
+                    break
+        return targets
+
+    targets = []
     experience_rows = list(sections.get("experience") or [])
     if experience_rows and any(
         isinstance(item, dict)
+        and _clean_prose_text(item.get("overview")) is None
         and not [str(b).strip() for b in list(item.get("bullets") or []) if str(b).strip()]
         for item in experience_rows
     ):
@@ -1433,6 +1526,7 @@ def _shallow_section_repair_targets(structured_cv: dict[str, Any] | None) -> lis
     if project_rows and any(
         isinstance(item, dict)
         and str(item.get("context") or "").strip()
+        and _clean_prose_text(item.get("overview")) is None
         and not [str(b).strip() for b in list(item.get("bullets") or []) if str(b).strip()]
         for item in project_rows
     ):
@@ -1684,7 +1778,16 @@ def _backfill_required_sections_from_profile(
             sections["skills"] = {"groups": [{"label": "Core Skills", "items": unique_skills}]}
             repaired_keys.append("skills")
 
-    if "experience" in repair_keys:
+    composition_plan = structured_cv.get("composition_plan")
+    selected_render_records = (
+        composition_plan.get("records_selected_for_render")
+        if isinstance(composition_plan, dict) and isinstance(composition_plan.get("records_selected_for_render"), dict)
+        else {}
+    )
+
+    if "experience" in repair_keys and not (
+        "experience" in selected_render_records and not selected_render_records.get("experience")
+    ):
         existing_experience = list(sections.get("experience") or [])
         if not existing_experience:
             fallback_experience: list[dict[str, Any]] = []
@@ -1737,7 +1840,9 @@ def _backfill_required_sections_from_profile(
                 sections["experience"] = fallback_experience
                 repaired_keys.append("experience")
 
-    if "projects" in repair_keys:
+    if "projects" in repair_keys and not (
+        "projects" in selected_render_records and not selected_render_records.get("projects")
+    ):
         existing_projects = list(sections.get("projects") or [])
         if not existing_projects:
             fallback_projects: list[dict[str, Any]] = []
@@ -2115,7 +2220,22 @@ def _execute_generation_attempt(
     attempt_number: int | None = None,
     attempt_kind: str | None = None,
 ) -> tuple[dict[str, Any] | None, str, dict[str, Any], dict[str, Any] | None]:
-    generated_cv = generator(repair_missing_sections)
+    try:
+        generated_cv = generator(repair_missing_sections)
+    except Exception as exc:
+        provider_output = getattr(exc, "provider_output", None)
+        if artifact_capture is not None and isinstance(provider_output, dict):
+            artifact_capture(
+                {
+                    "attempt_id": attempt_id,
+                    "attempt_number": attempt_number,
+                    "attempt_kind": attempt_kind,
+                    "provider_output": provider_output,
+                    "artifact_status": "provider_output_preserved",
+                    "diagnostics": [{"code": "local_composition_failed"}],
+                }
+            )
+        raise
     structured_cv, markdown, runtime_provenance = _unwrap_generated_cv(generated_cv)
     captured_artifact = None
     if artifact_capture is not None:

@@ -1010,14 +1010,14 @@ def _canonical_profile_support_phrases(profile: dict[str, Any] | None) -> list[s
 
     add_rows(
         "experiences",
-        ("role", "title", "company", "overview", "summary", "description", "bullets", "achievements", "highlights"),
+        ("role", "title", "company", "overview", "summary", "description", "bullets", "achievements", "highlights", "evidence"),
     )
     add_rows(
         "projects",
-        ("name", "title", "context", "technologies", "overview", "summary", "description", "bullets", "achievements", "highlights"),
+        ("name", "title", "context", "technologies", "overview", "summary", "description", "bullets", "achievements", "highlights", "evidence"),
     )
-    add_rows("education", ("degree", "qualification", "institution", "school", "field", "major", "details", "description"))
-    add_rows("certifications", ("name", "title", "issuer", "organization", "details", "description"))
+    add_rows("education", ("degree", "qualification", "institution", "school", "field", "major", "details", "description", "evidence"))
+    add_rows("certifications", ("name", "title", "issuer", "organization", "details", "description", "evidence"))
     return list(dict.fromkeys(phrases))
 
 def _check_selected_employer_grounding(

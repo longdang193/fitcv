@@ -24,6 +24,7 @@ import subprocess
 import sys
 import textwrap
 import tempfile
+import unicodedata
 import xml.etree.ElementTree as ET
 from copy import deepcopy
 from pathlib import Path
@@ -1008,6 +1009,29 @@ def _build_generation_prompt_context(
     constraints = "\n".join(constraint_lines) or "(no specific constraints)"
     filtered_template = _filter_template_by_enabled_sections(template, enabled_section_names)
     section_evidence_lines: list[str] = []
+    if composition_mode:
+        selected_records = content_plan.get("records_selected_for_render") if isinstance(content_plan, dict) else None
+        compact_experience, compact_projects = _build_compact_writer_section_records(prompt_profile)
+        if "Experience" in enabled_section_names or not enabled_section_names:
+            if compact_experience:
+                section_evidence_lines.append(
+                    "Use these resolved canonical Experience records (preserve record_id; write tailored overview/bullets only):\n"
+                    + json.dumps(compact_experience, ensure_ascii=False)
+                )
+            elif isinstance(selected_records, dict) and "experience" in selected_records:
+                section_evidence_lines.append(
+                    "Experience selection is explicitly empty ([]): return \"experience\": []."
+                )
+        if "Projects" in enabled_section_names or not enabled_section_names:
+            if compact_projects:
+                section_evidence_lines.append(
+                    "Use these resolved canonical Project records (preserve record_id; write tailored overview/bullets only):\n"
+                    + json.dumps(compact_projects, ensure_ascii=False)
+                )
+            elif isinstance(selected_records, dict) and "projects" in selected_records:
+                section_evidence_lines.append(
+                    "Projects selection is explicitly empty ([]): return \"projects\": []."
+                )
     if "Certifications" in enabled_section_names:
         cert_policy = certification_policy_decisions(
             config=config,
@@ -1121,7 +1145,11 @@ def build_empty_structured_cv(
     }
 
 
-def build_live_structured_cv_response_schema(config: dict[str, Any] | None = None) -> dict[str, Any]:
+def build_live_structured_cv_response_schema(
+    config: dict[str, Any] | None = None,
+    *,
+    writer_only: bool = False,
+) -> dict[str, Any]:
     nullable_string_schema = {
         "anyOf": [
             {"type": "string"},
@@ -1191,13 +1219,14 @@ def build_live_structured_cv_response_schema(config: dict[str, Any] | None = Non
                         "items": {
                             "type": "object",
                             "additionalProperties": False,
-                            "required": ["role", "company", "start", "end", "location", "bullets"],
+                            "required": ["role", "company", "start", "end", "location", "overview", "bullets"],
                             "properties": {
                                 "role": {"type": "string"},
                                 "company": {"type": "string"},
                                 "start": nullable_string_schema,
                                 "end": nullable_string_schema,
                                 "location": nullable_string_schema,
+                                "overview": nullable_string_schema,
                                 "bullets": {"type": "array", "items": bullet_schema},
                             },
                         },
@@ -1207,11 +1236,12 @@ def build_live_structured_cv_response_schema(config: dict[str, Any] | None = Non
                         "items": {
                             "type": "object",
                             "additionalProperties": False,
-                            "required": ["name", "context", "url", "bullets"],
+                            "required": ["name", "context", "url", "overview", "bullets"],
                             "properties": {
                                 "name": {"type": "string"},
                                 "context": nullable_string_schema,
                                 "url": nullable_string_schema,
+                                "overview": nullable_string_schema,
                                 "bullets": {"type": "array", "items": bullet_schema},
                             },
                         },
@@ -1293,6 +1323,31 @@ def build_live_structured_cv_response_schema(config: dict[str, Any] | None = Non
             },
         },
     }
+    if writer_only:
+        sections_schema = schema["properties"]["sections"]
+        sections_schema["required"] = ["summary"]
+        sections_schema["additionalProperties"] = False
+        section_properties = sections_schema["properties"]
+        section_properties["header"]["additionalProperties"] = False
+        section_properties["header"]["required"] = []
+        section_properties["header"]["properties"] = {}
+        writer_shapes = {
+            "experience": {"record_id": {"type": "string"}, "overview": nullable_string_schema, "functional_clarifier": nullable_string_schema, "bullets": {"type": "array", "items": bullet_schema}},
+            "projects": {"record_id": {"type": "string"}, "overview": nullable_string_schema, "functional_clarifier": nullable_string_schema, "bullets": {"type": "array", "items": bullet_schema}},
+            "education": {"record_id": {"type": "string"}, "details": nullable_string_schema},
+            "certifications": {"record_id": {"type": "string"}, "details": nullable_string_schema},
+            "publications": {"record_id": {"type": "string"}, "details": nullable_string_schema},
+            "languages": {"record_id": {"type": "string"}},
+        }
+        for section_name, properties in writer_shapes.items():
+            section = section_properties[section_name]
+            section["additionalProperties"] = False
+            section["items"]["additionalProperties"] = False
+            section["items"]["properties"] = properties
+            section["items"]["required"] = []
+        section_properties["skills"]["additionalProperties"] = False
+        section_properties["skills"]["required"] = []
+        section_properties["skills"]["properties"] = {}
     return schema
 
 def validate_structured_cv(
@@ -1385,13 +1440,225 @@ def _normalize_contact(raw_header: dict[str, Any], default_header: dict[str, Any
     }
 
 
-def _normalize_bullets(values: Any) -> list[str]:
+_PROSE_PLACEHOLDER_TOKENS = frozenset({
+    "",
+    "none",
+    "null",
+    "n/a",
+    "na",
+    "not specified",
+    "not provided",
+    "none provided",
+    "unknown",
+    "tbd",
+    "to be determined",
+    "placeholder",
+    "sample",
+    "example",
+    "not applicable",
+    "no data",
+    "no details",
+    "no information",
+})
+
+_MAX_CANONICAL_PROJECTED_BULLETS = 8
+_EXPERIENCE_EVIDENCE_KINDS = frozenset({
+    "work_achievement",
+    "work_responsibility",
+    "achievement",
+    "volunteer_contribution",
+    "overview",
+})
+_PROJECT_EVIDENCE_KINDS = frozenset({
+    "project_highlight",
+    "academic_project",
+    "achievement",
+    "work_achievement",
+    "overview",
+})
+
+
+def _is_prose_placeholder(value: Any) -> bool:
+    if _is_placeholder_token(value):
+        return True
+    normalized = _normalize_placeholder_token(value).rstrip(".:;")
+    return normalized in _PROSE_PLACEHOLDER_TOKENS
+
+
+def _clean_prose_text(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned or _is_prose_placeholder(cleaned):
+        return None
+    return cleaned
+
+
+def _normalize_prose_bullets(values: Any) -> list[str]:
     if not isinstance(values, list):
         return []
-    return _coerce_string_list([
-        value.get("text") if isinstance(value, dict) else value
-        for value in values
-    ])
+    result: list[str] = []
+    seen: set[str] = set()
+    for raw in values:
+        text = raw.get("text") if isinstance(raw, dict) else raw
+        cleaned = _clean_prose_text(text)
+        if not cleaned:
+            continue
+        key = cleaned.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(cleaned)
+    return result
+
+
+def _project_section_record_prose(
+    item: dict[str, Any],
+    *,
+    section_key: str,
+    max_evidence_bullets: int = _MAX_CANONICAL_PROJECTED_BULLETS,
+) -> dict[str, Any]:
+    """Shared bounded prose projection for Experience and Projects records."""
+    overview = next(
+        (
+            cleaned
+            for key in ("overview", "summary", "description")
+            if (cleaned := _clean_prose_text(item.get(key))) is not None
+        ),
+        None,
+    )
+    functional_clarifier = _clean_prose_text(item.get("functional_clarifier"))
+    bullets: list[str] = []
+    seen: set[str] = set()
+
+    def add_bullet(raw: Any) -> bool:
+        cleaned = _clean_prose_text(raw.get("text") if isinstance(raw, dict) else raw)
+        if not cleaned:
+            return False
+        key = cleaned.casefold()
+        if key in seen:
+            return False
+        seen.add(key)
+        bullets.append(cleaned)
+        return True
+
+    for field in ("bullets", "achievements", "highlights"):
+        raw_list = item.get(field)
+        if isinstance(raw_list, list):
+            for entry in raw_list:
+                add_bullet(entry)
+
+    if section_key == "projects":
+        business_value = _clean_prose_text(item.get("business_value"))
+        if business_value and (not overview or business_value.casefold() != overview.casefold()):
+            add_bullet(business_value)
+
+    project_name = str(item.get("name") or item.get("title") or "").strip().casefold()
+    supported_kinds = _EXPERIENCE_EVIDENCE_KINDS if section_key == "experience" else _PROJECT_EVIDENCE_KINDS
+    raw_evidence = item.get("evidence")
+    if isinstance(raw_evidence, list):
+        for entry in raw_evidence:
+            if not isinstance(entry, dict):
+                continue
+            kind = str(entry.get("kind") or "").strip().lower()
+            title = str(entry.get("title") or "").strip().casefold()
+            text = _clean_prose_text(entry.get("text"))
+            if not text:
+                continue
+            if kind and kind not in supported_kinds:
+                continue
+            is_explicit_overview = kind == "overview" or entry.get("is_overview") is True
+            if is_explicit_overview:
+                if overview is None:
+                    overview = text
+                continue
+            if section_key == "projects":
+                if title == "technology stack":
+                    continue
+                if title == "project context" and project_name and text.casefold() == project_name:
+                    continue
+            if overview and text.casefold() == overview.casefold():
+                continue
+            if len(bullets) >= max_evidence_bullets:
+                break
+            add_bullet(text)
+
+    return {
+        "overview": overview,
+        "functional_clarifier": functional_clarifier,
+        "bullets": bullets,
+    }
+
+
+def _build_compact_writer_section_records(
+    profile: dict[str, Any] | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    if not isinstance(profile, dict):
+        return [], []
+    experiences: list[dict[str, Any]] = []
+    for item in list(profile.get("experiences") or []):
+        if not isinstance(item, dict):
+            continue
+        prose = _project_section_record_prose(item, section_key="experience")
+        record_id = str(
+            item.get("canonical_record_id") or item.get("record_id") or item.get("id") or item.get("evidence_id") or ""
+        ).strip()
+        compact: dict[str, Any] = {}
+        if record_id:
+            compact["record_id"] = record_id
+        for out_key, in_keys in (
+            ("role", ("role", "title")),
+            ("company", ("company", "employer")),
+            ("start", ("start", "start_date")),
+            ("end", ("end", "end_date")),
+            ("location", ("location",)),
+        ):
+            value = next((str(item.get(k) or "").strip() for k in in_keys if str(item.get(k) or "").strip()), "")
+            if value:
+                compact[out_key] = value
+        if prose["overview"]:
+            compact["overview"] = prose["overview"]
+        if prose["functional_clarifier"]:
+            compact["functional_clarifier"] = prose["functional_clarifier"]
+        if prose["bullets"]:
+            compact["bullets"] = prose["bullets"]
+        if compact:
+            experiences.append(compact)
+
+    projects: list[dict[str, Any]] = []
+    for item in list(profile.get("projects") or []):
+        if not isinstance(item, dict):
+            continue
+        prose = _project_section_record_prose(item, section_key="projects")
+        record_id = str(
+            item.get("canonical_record_id") or item.get("record_id") or item.get("id") or item.get("evidence_id") or ""
+        ).strip()
+        compact = {}
+        if record_id:
+            compact["record_id"] = record_id
+        for out_key, in_keys in (
+            ("name", ("name", "title")),
+            ("context", ("context", "technologies")),
+            ("url", ("url", "link")),
+            ("start", ("start", "start_date")),
+            ("end", ("end", "end_date")),
+        ):
+            value = next((str(item.get(k) or "").strip() for k in in_keys if str(item.get(k) or "").strip()), "")
+            if value:
+                compact[out_key] = value
+        if prose["overview"]:
+            compact["overview"] = prose["overview"]
+        if prose["functional_clarifier"]:
+            compact["functional_clarifier"] = prose["functional_clarifier"]
+        if prose["bullets"]:
+            compact["bullets"] = prose["bullets"]
+        if compact:
+            projects.append(compact)
+    return experiences, projects
+
+
+def _normalize_bullets(values: Any) -> list[str]:
+    return _normalize_prose_bullets(values)
 
 
 def _coerce_object_list(values: Any) -> list[dict[str, Any]]:
@@ -1404,6 +1671,15 @@ def _coerce_object_list(values: Any) -> list[dict[str, Any]]:
     return result
 
 
+def _with_canonical_record_id(entry: dict[str, Any], source: dict[str, Any]) -> dict[str, Any]:
+    record_id = str(
+        source.get("canonical_record_id") or source.get("record_id") or source.get("id") or ""
+    ).strip()
+    if record_id:
+        entry["canonical_record_id"] = record_id
+    return entry
+
+
 def _normalize_placeholder_token(value: Any) -> str:
     return _shared_normalize_placeholder_token(value)
 
@@ -1412,7 +1688,16 @@ def _is_placeholder_token(value: Any) -> bool:
     return _shared_is_placeholder_token(value)
 
 
+def _has_canonical_record_id(entry: dict[str, Any]) -> bool:
+    return any(
+        _clean_prose_text(entry.get(key)) is not None
+        for key in ("canonical_record_id", "record_id", "id")
+    )
+
+
 def _is_synthetic_education_entry(entry: dict[str, Any]) -> bool:
+    if _has_canonical_record_id(entry) or _clean_prose_text(entry.get("details")) is not None:
+        return False
     degree = entry.get("degree")
     institution = entry.get("institution")
     field = entry.get("field")
@@ -1438,8 +1723,14 @@ def _section_enabled(config: dict[str, Any], section_key: str) -> bool:
     return bool(section_cfg.get("enabled", True))
 
 def _is_synthetic_experience_entry(entry: dict[str, Any]) -> bool:
+    if _has_canonical_record_id(entry):
+        return False
+    if _clean_prose_text(entry.get("overview")) is not None:
+        return False
+    if _clean_prose_text(entry.get("functional_clarifier")) is not None:
+        return False
     bullets = [bullet for bullet in (entry.get("bullets") or []) if isinstance(bullet, str)]
-    if any(not _is_placeholder_token(bullet) for bullet in bullets):
+    if any(not _is_prose_placeholder(bullet) for bullet in bullets):
         return False
     return all(
         _is_placeholder_token(value)
@@ -1453,24 +1744,38 @@ def _is_synthetic_experience_entry(entry: dict[str, Any]) -> bool:
     )
 
 def _is_synthetic_projects_entry(entry: dict[str, Any]) -> bool:
+    if _has_canonical_record_id(entry):
+        return False
+    if _clean_prose_text(entry.get("overview")) is not None:
+        return False
+    if _clean_prose_text(entry.get("functional_clarifier")) is not None:
+        return False
+    if _clean_prose_text(entry.get("url")) is not None:
+        return False
     bullets = [bullet for bullet in (entry.get("bullets") or []) if isinstance(bullet, str)]
-    if any(not _is_placeholder_token(bullet) for bullet in bullets):
+    if any(not _is_prose_placeholder(bullet) for bullet in bullets):
         return False
     return _is_placeholder_token(entry.get("name")) and _is_placeholder_token(entry.get("context"))
 
 def _is_synthetic_certifications_entry(entry: dict[str, Any]) -> bool:
+    if _has_canonical_record_id(entry) or _clean_prose_text(entry.get("details")) is not None:
+        return False
     return all(
         _is_placeholder_token(value)
         for value in (entry.get("name"), entry.get("issuer"), entry.get("year"))
     )
 
 def _is_synthetic_publications_entry(entry: dict[str, Any]) -> bool:
+    if _has_canonical_record_id(entry) or _clean_prose_text(entry.get("details")) is not None:
+        return False
     return all(
         _is_placeholder_token(value)
         for value in (entry.get("title"), entry.get("publisher"), entry.get("year"))
     )
 
 def _is_synthetic_languages_entry(entry: dict[str, Any]) -> bool:
+    if _has_canonical_record_id(entry):
+        return False
     return all(
         _is_placeholder_token(value)
         for value in (entry.get("name"), entry.get("level"))
@@ -1538,33 +1843,37 @@ def _normalize_summary_section(raw_sections: dict[str, Any]) -> dict[str, str]:
 def _normalize_experience_section(raw_sections: dict[str, Any], *, config: dict[str, Any]) -> list[dict[str, Any]]:
     experience_entries: list[dict[str, Any]] = []
     for item in _coerce_object_list(raw_sections.get("experience")):
-        entry = {
+        entry = _with_canonical_record_id({
             "role": str(item.get("role") or "").strip(),
             "company": str(item.get("company") or "").strip(),
             "start": str(item.get("start") or "").strip() or None,
             "end": str(item.get("end") or "").strip() or None,
             "location": str(item.get("location") or "").strip() or None,
-            "bullets": _normalize_bullets(item.get("bullets")),
-        }
-        if str(item.get("overview") or "").strip():
-            entry["overview"] = str(item.get("overview")).strip()
+            "bullets": _normalize_prose_bullets(item.get("bullets")),
+        }, item)
+        if (overview := _clean_prose_text(item.get("overview"))) is not None:
+            entry["overview"] = overview
+        if (clarifier := _clean_prose_text(item.get("functional_clarifier"))) is not None:
+            entry["functional_clarifier"] = clarifier
         experience_entries.append(entry)
     return _sanitize_section_entries("experience", experience_entries, config=config)
 
 def _normalize_projects_section(raw_sections: dict[str, Any], *, config: dict[str, Any]) -> list[dict[str, Any]]:
     project_entries: list[dict[str, Any]] = []
     for item in _coerce_object_list(raw_sections.get("projects")):
-        entry = {
+        entry = _with_canonical_record_id({
             "name": str(item.get("name") or "").strip(),
             "context": str(item.get("context") or "").strip() or None,
             "url": str(item.get("url") or item.get("link") or "").strip() or None,
-            "bullets": _normalize_bullets(item.get("bullets")),
-        }
+            "bullets": _normalize_prose_bullets(item.get("bullets")),
+        }, item)
         for date_key in ("start", "end"):
             if str(item.get(date_key) or "").strip():
                 entry[date_key] = str(item.get(date_key)).strip()
-        if str(item.get("overview") or "").strip():
-            entry["overview"] = str(item.get("overview")).strip()
+        if (overview := _clean_prose_text(item.get("overview"))) is not None:
+            entry["overview"] = overview
+        if (clarifier := _clean_prose_text(item.get("functional_clarifier"))) is not None:
+            entry["functional_clarifier"] = clarifier
         project_entries.append(entry)
     return _sanitize_section_entries("projects", project_entries, config=config)
 
@@ -1572,13 +1881,13 @@ def _normalize_education_section(raw_sections: dict[str, Any], *, config: dict[s
     education_entries: list[dict[str, Any]] = []
     for item in _coerce_object_list(raw_sections.get("education")):
         education_entries.append(
-            {
+            _with_canonical_record_id({
                 "degree": str(item.get("degree") or "").strip(),
                 "institution": str(item.get("institution") or "").strip(),
                 "field": str(item.get("field") or "").strip() or None,
                 "start": str(item.get("start") or "").strip() or None,
                 "end": str(item.get("end") or "").strip() or None,
-            }
+            }, item)
         )
     return _sanitize_education_entries(education_entries, config=config)
 
@@ -1631,6 +1940,7 @@ def _profile_for_content_plan(
         "certifications": "certifications",
         "skills": "skills",
         "languages": "languages",
+        "publications": "publications",
     }.items():
         if plan_key in selected:
             projected[profile_key] = deepcopy(selected.get(plan_key) or [])
@@ -1647,28 +1957,36 @@ def _canonical_profile_sections(profile: dict[str, Any] | None, *, config: dict[
 
     experiences = []
     for item in rows("experiences"):
-        experiences.append({
+        prose = _project_section_record_prose(item, section_key="experience")
+        record = {
             "canonical_record_id": item.get("id") or item.get("record_id") or item.get("evidence_id"),
             "role": str(item.get("role") or item.get("title") or "").strip(),
             "company": str(item.get("company") or item.get("employer") or "").strip(),
             "start": str(item.get("start") or item.get("start_date") or "").strip() or None,
             "end": str(item.get("end") or item.get("end_date") or "").strip() or None,
             "location": str(item.get("location") or "").strip() or None,
-            "overview": str(item.get("overview") or item.get("summary") or item.get("description") or "").strip() or None,
-            "bullets": _normalize_bullets(item.get("bullets") or item.get("achievements")),
-        })
+            "overview": prose["overview"],
+            "bullets": prose["bullets"],
+        }
+        if prose["functional_clarifier"]:
+            record["functional_clarifier"] = prose["functional_clarifier"]
+        experiences.append(record)
     projects = []
     for item in rows("projects"):
-        projects.append({
+        prose = _project_section_record_prose(item, section_key="projects")
+        record = {
             "canonical_record_id": item.get("id") or item.get("record_id") or item.get("evidence_id"),
             "name": str(item.get("name") or item.get("title") or "").strip(),
             "context": str(item.get("context") or item.get("technologies") or "").strip() or None,
-            "overview": str(item.get("overview") or item.get("summary") or item.get("description") or "").strip() or None,
+            "overview": prose["overview"],
             "start": str(item.get("start") or item.get("start_date") or "").strip() or None,
             "end": str(item.get("end") or item.get("end_date") or "").strip() or None,
             "url": str(item.get("url") or item.get("link") or "").strip() or None,
-            "bullets": _normalize_bullets(item.get("bullets") or item.get("achievements") or item.get("highlights")),
-        })
+            "bullets": prose["bullets"],
+        }
+        if prose["functional_clarifier"]:
+            record["functional_clarifier"] = prose["functional_clarifier"]
+        projects.append(record)
     education = []
     for item in rows("education"):
         education.append({
@@ -1690,6 +2008,22 @@ def _canonical_profile_sections(profile: dict[str, Any] | None, *, config: dict[
             "url": str(item.get("url") or item.get("link") or "").strip() or None,
             "details": str(item.get("details") or item.get("description") or "").strip() or None,
         })
+    publications = []
+    for item in rows("publications"):
+        publications.append({
+            "canonical_record_id": item.get("id") or item.get("record_id") or item.get("evidence_id"),
+            "title": str(item.get("title") or item.get("name") or "").strip(),
+            "publisher": str(item.get("publisher") or "").strip() or None,
+            "year": str(item.get("year") or item.get("date") or "").strip() or None,
+            "details": str(item.get("details") or item.get("description") or "").strip() or None,
+        })
+    languages = []
+    for item in rows("languages"):
+        languages.append({
+            "canonical_record_id": item.get("id") or item.get("record_id") or item.get("evidence_id"),
+            "name": str(item.get("name") or item.get("language") or "").strip(),
+            "level": str(item.get("level") or item.get("proficiency") or "").strip() or None,
+        })
     skill_names = flatten_skills(profile)
     skill_items: list[str] = []
     seen: set[str] = set()
@@ -1706,43 +2040,150 @@ def _canonical_profile_sections(profile: dict[str, Any] | None, *, config: dict[
         "education": _sanitize_education_entries(education, config=config, ignore_enabled=True),
         "certifications": _sanitize_section_entries("certifications", certifications, config=config, ignore_enabled=True),
         "skills": {"groups": [{"label": "Skills", "items": skill_items}] if skill_items else []},
+        "publications": publications,
+        "languages": languages,
     }
 
 
 def _merge_canonical_section_records(
     generated: Any,
-    canonical: list[dict[str, Any]],
+    canonical: list[dict[str, Any]] | None,
 ) -> list[dict[str, Any]]:
     generated_rows = [item for item in generated if isinstance(item, dict)] if isinstance(generated, list) else []
-    if not canonical:
+    if canonical is None:
         return generated_rows
-    by_key: dict[str, dict[str, Any]] = {}
+    if not canonical:
+        return []
+
+    def norm_str(value: Any) -> str:
+        cleaned = _clean_prose_text(value) if isinstance(value, str) else None
+        if cleaned is not None:
+            return cleaned.casefold()
+        raw = str(value or "").strip()
+        return "" if _is_prose_placeholder(raw) else raw.casefold()
+
+    def explicit_ids(item: dict[str, Any]) -> list[str]:
+        return [
+            val
+            for key in ("canonical_record_id", "record_id", "id")
+            if (val := norm_str(item.get(key)))
+        ]
+
+    def evidence_ids(item: dict[str, Any]) -> list[str]:
+        ids: list[str] = []
+        if (val := norm_str(item.get("evidence_id"))):
+            ids.append(val)
+        for ev in list(item.get("evidence") or []):
+            if isinstance(ev, dict) and (val := norm_str(ev.get("id") or ev.get("evidence_id"))):
+                ids.append(val)
+        return ids
+
+    def legacy_key_tiers(item: dict[str, Any]) -> list[list[tuple[str, ...]]]:
+        role = norm_str(item.get("role"))
+        company = norm_str(item.get("company"))
+        start = norm_str(item.get("start"))
+        end = norm_str(item.get("end"))
+        name = norm_str(item.get("name"))
+        url = norm_str(item.get("url") or item.get("link"))
+        context = norm_str(item.get("context"))
+        degree = norm_str(item.get("degree"))
+        institution = norm_str(item.get("institution"))
+        field = norm_str(item.get("field"))
+        issuer = norm_str(item.get("issuer"))
+        year = norm_str(item.get("year"))
+        title = norm_str(item.get("title"))
+        publisher = norm_str(item.get("publisher"))
+
+        tier1: list[tuple[str, ...]] = []
+        tier2: list[tuple[str, ...]] = []
+        if role and company:
+            if start or end:
+                tier1.append(("exp_dates", role, company, start, end))
+            tier2.append(("exp", role, company))
+        if degree and institution:
+            if field or start or end:
+                tier1.append(("edu_full", degree, institution, field, start, end))
+            tier2.append(("edu", degree, institution))
+        if name:
+            if url:
+                tier1.append(("name_url", name, url))
+            if context or start or end:
+                tier1.append(("name_ctx", name, context, start, end))
+            if issuer or year:
+                tier1.append(("cert", name, issuer, year))
+            tier2.append(("name", name))
+        if title:
+            if publisher or year:
+                tier1.append(("pub", title, publisher, year))
+            tier2.append(("title", title))
+        return [tier1, tier2]
+
+    canonical_by_id: dict[str, list[int]] = {}
+    canonical_by_ev: dict[str, list[int]] = {}
+    canonical_by_tier: list[dict[tuple[str, ...], list[int]]] = [{}, {}]
+    for index, item in enumerate(canonical):
+        for val in explicit_ids(item):
+            canonical_by_id.setdefault(val, []).append(index)
+        for val in evidence_ids(item):
+            canonical_by_ev.setdefault(val, []).append(index)
+        tiers = legacy_key_tiers(item)
+        for tier_idx, keys in enumerate(tiers):
+            for key in keys:
+                canonical_by_tier[tier_idx].setdefault(key, []).append(index)
+
+    matched_rows_by_index: dict[int, list[dict[str, Any]]] = {}
     for item in generated_rows:
-        for value in (
-            item.get("canonical_record_id"),
-            item.get("id"),
-            item.get("name"),
-            item.get("company"),
-            item.get("role"),
-        ):
-            key = str(value or "").strip().casefold()
-            if key:
-                by_key[key] = item
+        item_ids = explicit_ids(item)
+        if item_ids:
+            matches = {
+                index
+                for val in item_ids
+                for index in canonical_by_id.get(val, [])
+            }
+            if len(matches) == 1:
+                matched_rows_by_index.setdefault(next(iter(matches)), []).append(item)
+            continue
+
+        item_ev_ids = evidence_ids(item)
+        if item_ev_ids:
+            matches = {
+                index
+                for val in item_ev_ids
+                for index in canonical_by_ev.get(val, [])
+            }
+            if len(matches) == 1:
+                matched_rows_by_index.setdefault(next(iter(matches)), []).append(item)
+            continue
+
+        tiers = legacy_key_tiers(item)
+        for tier_idx, keys in enumerate(tiers):
+            if not keys:
+                continue
+            matches = {
+                index
+                for key in keys
+                for index in canonical_by_tier[tier_idx].get(key, [])
+            }
+            if len(matches) == 1:
+                matched_rows_by_index.setdefault(next(iter(matches)), []).append(item)
+                break
+            if len(matches) > 1:
+                break
+
     merged: list[dict[str, Any]] = []
-    for item in canonical:
+    for index, item in enumerate(canonical):
         candidate = deepcopy(item)
-        generated_item = next(
-            (by_key.get(str(value or "").strip().casefold()) for value in (
-                item.get("canonical_record_id"),
-                item.get("id"),
-                item.get("name"),
-                item.get("company"),
-                item.get("role"),
-            ) if str(value or "").strip().casefold() in by_key),
-            None,
-        )
-        if generated_item is not None:
-            candidate.update({k: v for k, v in generated_item.items() if v not in (None, "", [])})
+        matched_rows = matched_rows_by_index.get(index) or []
+        if len(matched_rows) == 1:
+            generated_item = matched_rows[0]
+            for prose_key in ("overview", "functional_clarifier", "details"):
+                cleaned = _clean_prose_text(generated_item.get(prose_key))
+                if cleaned is not None:
+                    candidate[prose_key] = cleaned
+            if "bullets" in generated_item:
+                cleaned_bullets = _normalize_prose_bullets(generated_item.get("bullets"))
+                if cleaned_bullets:
+                    candidate["bullets"] = cleaned_bullets
         merged.append(candidate)
     return merged
 
@@ -1752,6 +2193,7 @@ def _normalize_certifications_section(raw_sections: dict[str, Any], *, config: d
     for item in _coerce_object_list(raw_sections.get("certifications")):
         certification_entries.append(
             {
+                "canonical_record_id": item.get("canonical_record_id") or item.get("record_id") or item.get("id"),
                 "name": str(item.get("name") or "").strip(),
                 "issuer": str(item.get("issuer") or "").strip() or None,
                 "year": str(item.get("year") or "").strip() or None,
@@ -1765,9 +2207,11 @@ def _normalize_publications_section(raw_sections: dict[str, Any], *, config: dic
     for item in _coerce_object_list(raw_sections.get("publications")):
         publication_entries.append(
             {
+                "canonical_record_id": item.get("canonical_record_id") or item.get("record_id") or item.get("id"),
                 "title": str(item.get("title") or "").strip(),
                 "publisher": str(item.get("publisher") or "").strip() or None,
                 "year": str(item.get("year") or "").strip() or None,
+                "details": str(item.get("details") or item.get("description") or "").strip() or None,
             }
         )
     return _sanitize_section_entries("publications", publication_entries, config=config)
@@ -1777,6 +2221,7 @@ def _normalize_languages_section(raw_sections: dict[str, Any], *, config: dict[s
     for item in _coerce_object_list(raw_sections.get("languages")):
         language_entries.append(
             {
+                "canonical_record_id": item.get("canonical_record_id") or item.get("record_id") or item.get("id"),
                 "name": str(item.get("name") or "").strip(),
                 "level": str(item.get("level") or "").strip() or None,
             }
@@ -1826,6 +2271,7 @@ def _normalize_structured_cv(
 
     projected_profile = _profile_for_content_plan(profile, content_plan) if composition_mode else profile
     canonical_sections = _canonical_profile_sections(projected_profile, config=config) if composition_mode else {}
+    selected_records = content_plan.get("records_selected_for_render") if composition_mode else None
     normalized["sections"]["experience"] = _normalize_experience_section(raw_sections, config=config)
     normalized["sections"]["projects"] = _normalize_projects_section(raw_sections, config=config)
     normalized["sections"]["education"] = _normalize_education_section(raw_sections, config=config)
@@ -1836,9 +2282,13 @@ def _normalize_structured_cv(
     )
 
     if composition_mode:
-        for key in ("experience", "projects", "education", "certifications"):
+        for key in ("experience", "projects", "education", "publications"):
             generated = normalized["sections"].get(key)
-            canonical = canonical_sections.get(key) or []
+            canonical = (
+                canonical_sections.get(key)
+                if not isinstance(selected_records, dict) or key in selected_records
+                else None
+            )
             normalized["sections"][key] = _merge_canonical_section_records(generated, canonical)
         canonical_skills = canonical_sections.get("skills") or {"groups": []}
         # Generated skills cannot expand or replace the canonical grounded skill set.
@@ -1847,10 +2297,15 @@ def _normalize_structured_cv(
     normalized["sections"]["certifications"] = _normalize_certifications_section(raw_sections, config=config)
     if composition_mode:
         normalized["sections"]["certifications"] = _merge_canonical_section_records(
-            normalized["sections"]["certifications"], canonical_sections.get("certifications") or []
+            normalized["sections"]["certifications"],
+            canonical_sections.get("certifications")
+            if not isinstance(selected_records, dict) or "certifications" in selected_records
+            else None,
         )
     normalized["sections"]["publications"] = _normalize_publications_section(raw_sections, config=config)
     normalized["sections"]["languages"] = _normalize_languages_section(raw_sections, config=config)
+    if composition_mode:
+        normalized["sections"]["languages"] = canonical_sections.get("languages") or []
     if isinstance(ranking_cv_handoff, dict):
         normalized["ranking_cv_handoff"] = deepcopy(ranking_cv_handoff)
     if composition_mode:
@@ -1873,28 +2328,46 @@ def build_structured_generation_prompt(
     content_plan: dict[str, Any] | None = None,
     target_sections: list[str] | None = None,
 ) -> str:
-    structured_schema = textwrap.dedent(
-        """\
-        {
-          "sections": {
-            "header": {
-              "name": "...",
-              "title": "...",
-              "location": null,
-              "contact": {"email": null, "phone": null, "linkedin": null}
-            },
-            "summary": {"text": "..."},
-            "experience": [{"role": "...", "company": "...", "start": null, "end": null, "location": null, "bullets": ["..."]}],
-            "projects": [{"name": "...", "context": null, "bullets": ["..."]}],
-            "education": [{"degree": "...", "institution": "...", "field": null, "start": null, "end": null}],
-            "skills": {"groups": [{"label": "...", "items": ["..."]}]},
-            "certifications": [{"name": "...", "issuer": null, "year": null}],
-            "publications": [{"title": "...", "publisher": null, "year": null}],
-            "languages": [{"name": "...", "level": null}]
-          }
-        }
-        """
-    )
+    composition_mode = _is_mycvs_v1_composition_plan(content_plan, config)
+    if composition_mode:
+        structured_schema = textwrap.dedent(
+            """\
+            {
+              "sections": {
+                "summary": {"text": "..."},
+                "experience": [{"record_id": "...", "overview": null, "functional_clarifier": null, "bullets": ["..."]}],
+                "projects": [{"record_id": "...", "overview": null, "functional_clarifier": null, "bullets": ["..."]}],
+                "education": [{"record_id": "...", "details": null}],
+                "certifications": [{"record_id": "...", "details": null}],
+                "publications": [{"record_id": "...", "details": null}],
+                "languages": [{"record_id": "..."}]
+              }
+            }
+            """
+        )
+    else:
+        structured_schema = textwrap.dedent(
+            """\
+            {
+              "sections": {
+                "header": {
+                  "name": "...",
+                  "title": "...",
+                  "location": null,
+                  "contact": {"email": null, "phone": null, "linkedin": null, "github": null}
+                },
+                "summary": {"text": "..."},
+                "experience": [{"role": "...", "company": "...", "start": null, "end": null, "location": null, "overview": null, "bullets": ["..."]}],
+                "projects": [{"name": "...", "context": null, "url": null, "overview": null, "bullets": ["..."]}],
+                "education": [{"degree": "...", "institution": "...", "field": null, "start": null, "end": null}],
+                "skills": {"groups": [{"label": "...", "items": ["..."]}]},
+                "certifications": [{"name": "...", "issuer": null, "year": null, "url": null}],
+                "publications": [{"title": "...", "publisher": null, "year": null}],
+                "languages": [{"name": "...", "level": null}]
+              }
+            }
+            """
+        )
     prompt_context = _build_generation_prompt_context(
         jd=jd,
         evidence=evidence,
@@ -2806,6 +3279,57 @@ def validate_mycvs_v1_markdown(
                 )
                 if identity and identity.casefold() not in visible_payload.casefold():
                     errors.append(f"canonical {section_key} record is missing: {identity}")
+
+        def _section_has_substantive_prose(heading: str) -> bool:
+            lines_in_section: list[str] = []
+            capturing = False
+            for line in visible_payload.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("## "):
+                    if capturing:
+                        break
+                    if stripped[3:].strip().casefold() == heading.casefold():
+                        capturing = True
+                    continue
+                if capturing:
+                    lines_in_section.append(stripped)
+            for line in lines_in_section:
+                if not line:
+                    continue
+                if line.startswith(": **") or (line.startswith("**") and line.endswith("**")):
+                    continue
+                if line.startswith("- "):
+                    if not _is_prose_placeholder(line[2:].strip()):
+                        return True
+                    continue
+                if not _is_prose_placeholder(line):
+                    return True
+            return False
+
+        for source_keys, section_key, heading in (
+            (("experiences", "experience"), "experience", "Experience"),
+            (("projects",), "projects", "Projects"),
+        ):
+            records = next(
+                (
+                    baseline.get(k)
+                    for k in source_keys
+                    if isinstance(baseline, dict) and isinstance(baseline.get(k), list)
+                ),
+                None,
+            )
+            if not records:
+                continue
+            has_canonical_prose = any(
+                isinstance(rec, dict)
+                and (
+                    (prose := _project_section_record_prose(rec, section_key=section_key))["overview"] is not None
+                    or bool(prose["bullets"])
+                )
+                for rec in records
+            )
+            if has_canonical_prose and not _section_has_substantive_prose(heading):
+                errors.append(f"canonical {section_key} prose is missing from rendered markdown")
     if errors:
         raise ValueError("mycvs_v1 validation failed: " + "; ".join(dict.fromkeys(errors)))
     return {"valid": True, "content_sha256": metadata_match.group(1), "handoff": handoff}
@@ -2882,10 +3406,13 @@ def render_cv_markdown(structured_cv: dict[str, Any], config: dict[str, Any]) ->
     selected_projects: list[dict[str, Any]] = []
     for project in sections["projects"]:
         context = str(project.get("context") or "").strip()
+        overview = str(project.get("overview") or "").strip()
         bullets = [str(bullet).strip() for bullet in (project.get("bullets") or []) if str(bullet).strip()]
         description_lines: list[str] = []
         if context:
             description_lines.append(context)
+        if overview and overview.casefold() != context.casefold():
+            description_lines.append(overview)
         if bullets:
             description_lines.extend(f"- {bullet}" for bullet in bullets)
         selected_projects.append(
@@ -3101,19 +3628,47 @@ def _render_visibility_expectations(
     return expected_text, representative_records
 
 
+def _render_prose_expectations(structured_cv: dict[str, Any]) -> list[tuple[str, str]]:
+    sections = structured_cv.get("sections") if isinstance(structured_cv, dict) else {}
+    if not isinstance(sections, dict):
+        return []
+    expectations: list[tuple[str, str]] = []
+    for section_key in ("experience", "projects"):
+        records = sections.get(section_key)
+        if not isinstance(records, list):
+            continue
+        for record in records:
+            if not isinstance(record, dict):
+                continue
+            overview = _clean_prose_text(record.get("overview"))
+            bullets = _normalize_prose_bullets(record.get("bullets"))
+            if overview is not None:
+                expectations.append((section_key, overview))
+            if bullets:
+                expectations.append((section_key, bullets[0]))
+    return expectations
+
+
 def _validate_rendered_pdf_content(
     extracted_text: str,
     structured_cv: dict[str, Any] | None,
     *,
     certifications_heading: str = "Certificates",
+    require_section_prose: bool | None = None,
 ) -> dict[str, Any]:
     if not isinstance(structured_cv, dict):
-        return {"status": "not_applicable", "expected_text_errors": [], "record_visibility_errors": []}
+        return {
+            "status": "not_applicable",
+            "expected_text_errors": [],
+            "record_visibility_errors": [],
+            "prose_visibility_errors": [],
+        }
     visible = str(extracted_text or "").casefold()
     expected_text, representative_records = _render_visibility_expectations(
         structured_cv,
         certifications_heading=certifications_heading,
     )
+    prose_expectations = _render_prose_expectations(structured_cv)
     visible_for_match = _normalize_rendered_text_for_match(visible)
     def is_visible(item: str) -> bool:
         normalized = _normalize_rendered_text_for_match(item)
@@ -3129,18 +3684,41 @@ def _validate_rendered_pdf_content(
         for item in representative_records
         if not is_visible(item)
     ]
+    prose_errors = [
+        f"representative {section_key} prose is not visible: {item}"
+        for section_key, item in prose_expectations
+        if not is_visible(item)
+    ]
+    enforce_prose = (
+        isinstance(structured_cv.get("composition_plan"), dict)
+        if require_section_prose is None
+        else bool(require_section_prose)
+    )
+    overall_ok = (
+        not expected_errors
+        and not record_errors
+        and (not enforce_prose or not prose_errors)
+    )
     return {
-        "status": "pass" if not expected_errors and not record_errors else "fail",
+        "status": "pass" if overall_ok else "fail",
         "expected_text_status": "pass" if not expected_errors else "fail",
         "expected_text_errors": expected_errors,
         "record_visibility_status": "pass" if not record_errors else "fail",
         "record_visibility_errors": record_errors,
+        "prose_visibility_status": "pass" if not prose_errors else "fail",
+        "prose_visibility_errors": prose_errors,
     }
 
 
 def _normalize_rendered_text_for_match(value: Any) -> str:
     """Normalize PDF extraction quirks without changing recruiter-facing text checks."""
-    text = " ".join(str(value or "").casefold().split())
+    raw = str(value or "").replace("\u00ad", "")
+    text = unicodedata.normalize("NFKC", raw)
+    text = "".join(
+        " " if char == "\ufffd" or unicodedata.category(char) == "Pd" else char
+        for char in text
+    )
+    text = " ".join(text.casefold().split())
     return re.sub(
         r"(?<![a-z0-9])(?:[a-z0-9]\s+){2,}[a-z0-9](?![a-z0-9])",
         lambda match: re.sub(r"\s+", "", match.group(0)),
@@ -3293,6 +3871,8 @@ def _validate_pdf_against_reference(
         check=True,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         cwd=work_dir,
         timeout=30,
     ).stdout
@@ -3301,6 +3881,8 @@ def _validate_pdf_against_reference(
         check=True,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         cwd=work_dir,
         timeout=30,
     ).stdout
@@ -3309,6 +3891,8 @@ def _validate_pdf_against_reference(
         check=True,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         cwd=work_dir,
         timeout=30,
     ).stdout
@@ -3317,6 +3901,8 @@ def _validate_pdf_against_reference(
         check=True,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         cwd=work_dir,
         timeout=30,
     ).stdout
@@ -3325,6 +3911,8 @@ def _validate_pdf_against_reference(
         check=True,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         cwd=work_dir,
         timeout=30,
     ).stdout
@@ -3560,6 +4148,8 @@ def render_cv_native_acceptance(
                 check=True,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 cwd=work_dir,
                 timeout=120,
             )
@@ -3568,6 +4158,8 @@ def render_cv_native_acceptance(
                 check=True,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 cwd=work_dir,
                 timeout=30,
             ).stdout
@@ -3581,6 +4173,8 @@ def render_cv_native_acceptance(
                 check=True,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 cwd=work_dir,
                 timeout=30,
             ).stdout
@@ -3591,6 +4185,7 @@ def render_cv_native_acceptance(
                 certifications_heading=(
                     "Certificates" if get_cv_renderer_strategy(config) == "mycvs_v1" else "Certifications"
                 ),
+                require_section_prose=True,
             )
             result.update(
                 {
@@ -3899,6 +4494,7 @@ def _execute_cv_generation_runtime(
         for key, value in generation_profile.items()
         if key not in {"candidate_profile_id", "revision"}
     }
+    composition_mode = _is_mycvs_v1_composition_plan(content_plan, config)
     template_path = _resolve_template_path(config)
     template_str = Path(template_path).read_text(encoding="utf-8")
     prompt = build_structured_generation_prompt(
@@ -3918,37 +4514,28 @@ def _execute_cv_generation_runtime(
         prompt=prompt,
         response_mode="json_schema",
         instructions=(
-            "Generate one FitCV structured CV document. Follow the prompt exactly, "
-            "obey the rendering reference template, and return only JSON matching the schema."
+            "Generate one FitCV structured CV document. Follow the prompt exactly and "
+            "return only JSON matching the schema."
         ),
         schema_name="fitcv_structured_cv_document",
-        schema=build_live_structured_cv_response_schema(config=config),
+        schema=build_live_structured_cv_response_schema(config=config, writer_only=composition_mode),
         schema_strict=False,
         max_output_tokens=max_output_tokens,
     )
 
     def _parser(response: LlmAdapterResponse) -> dict[str, Any]:
         response_payload = _extract_json_payload(response.raw_text)
-        structured_cv = _normalize_structured_cv(
-            response_payload,
-            jd=jd,
-            evidence=evidence,
-            profile=provider_profile,
-            config=config,
-            fit_classification=fit_classification,
-            ranking_cv_handoff=ranking_cv_handoff,
-            content_plan=content_plan,
-        )
         return {
-            "structured_cv": structured_cv,
-            "markdown": render_cv_markdown(structured_cv, config),
+            "provider_output": response_payload,
+            "structured_cv": response_payload,
         }
 
     def _structural_validator(value: dict[str, Any]) -> LlmValidationResult:
-        structured_cv = value.get("structured_cv")
-        if not isinstance(structured_cv, dict):
-            return LlmValidationResult(valid=False, errors=["structured_cv missing"], details={})
-        validate_structured_cv(structured_cv, config=config)
+        provider_output = value.get("provider_output")
+        if not isinstance(provider_output, dict):
+            return LlmValidationResult(valid=False, errors=["provider_output missing"], details={})
+        if not isinstance(provider_output.get("sections"), dict):
+            return LlmValidationResult(valid=False, errors=["provider sections missing"], details={})
         return LlmValidationResult(valid=True, errors=[], details={})
 
     return execute_llm_task(
@@ -3974,6 +4561,105 @@ def _runtime_value_or_raise(result: LlmRuntimeResult) -> dict[str, Any]:
     raise error
 
 
+def replay_cv_composition(
+    *,
+    jd: dict[str, Any],
+    profile: dict[str, Any],
+    config: dict[str, Any],
+    content_plan: dict[str, Any] | None,
+    provider_output: dict[str, Any] | None,
+    fit_classification: str = "unclassified",
+    evidence: list[dict[str, Any]] | None = None,
+    ranking_cv_handoff: dict[str, Any] | None = None,
+    lineage: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Replay deterministic composition/rendering without contacting a provider."""
+    required = (content_plan, provider_output, lineage)
+    if not all(isinstance(value, dict) for value in required):
+        return {
+            "status": "replay_unavailable",
+            "code": "replay_inputs_missing",
+            "provider_calls": 0,
+        }
+    if str(content_plan.get("schema_version") or "") != CV_CONTENT_PLAN_VERSION:
+        return {
+            "status": "replay_unavailable",
+            "code": "content_plan_schema_incompatible",
+            "provider_calls": 0,
+        }
+    if not str(content_plan.get("plan_fingerprint") or "").strip():
+        return {
+            "status": "replay_unavailable",
+            "code": "content_plan_fingerprint_missing",
+            "provider_calls": 0,
+        }
+    effective_lineage = ranking_cv_handoff if isinstance(ranking_cv_handoff, dict) else lineage
+    try:
+        structured_cv = _normalize_structured_cv(
+            provider_output,
+            jd=jd,
+            evidence=list(evidence or []),
+            profile=profile,
+            config=config,
+            fit_classification=fit_classification,
+            ranking_cv_handoff=effective_lineage,
+            content_plan=content_plan,
+        )
+        markdown = render_cv_markdown(structured_cv, config)
+    except Exception as exc:
+        return {
+            "status": "replay_unavailable",
+            "code": "local_composition_failed",
+            "provider_calls": 0,
+            "error_type": type(exc).__name__,
+        }
+    return {
+        "status": "replayed",
+        "provider_calls": 0,
+        "lineage": deepcopy(lineage),
+        "structured_cv": structured_cv,
+        "markdown": markdown,
+    }
+
+
+def _compose_runtime_value(
+    result: LlmRuntimeResult,
+    *,
+    jd: dict[str, Any],
+    evidence: list[dict[str, Any]],
+    gap: dict[str, Any],
+    profile: dict[str, Any],
+    config: dict[str, Any],
+    fit_classification: str,
+    ranking_cv_handoff: dict[str, Any] | None,
+    content_plan: dict[str, Any] | None,
+) -> dict[str, Any]:
+    value = _runtime_value_or_raise(result)
+    provider_output = value.get("provider_output") or value.get("structured_cv")
+    if not isinstance(provider_output, dict):
+        raise ValueError("provider_output missing after successful runtime")
+    try:
+        structured_cv = _normalize_structured_cv(
+            provider_output,
+            jd=jd,
+            evidence=evidence,
+            profile=profile,
+            config=config,
+            fit_classification=fit_classification,
+            ranking_cv_handoff=ranking_cv_handoff,
+            content_plan=content_plan,
+        )
+        markdown = render_cv_markdown(structured_cv, config)
+    except Exception as exc:
+        setattr(exc, "provider_output", deepcopy(provider_output))
+        setattr(exc, "llm_runtime_evidence", value.get("llm_runtime_evidence") or [])
+        raise
+    value["provider_output"] = deepcopy(provider_output)
+    value["structured_cv"] = structured_cv
+    value["markdown"] = markdown
+    return value
+
+
 def generate_structured_cv(
     jd: dict[str, Any],
     evidence: list[dict[str, Any]],
@@ -3991,7 +4677,7 @@ def generate_structured_cv(
     ranking_cv_handoff: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Call the LLM to generate a structured CV document."""
-    value = _runtime_value_or_raise(
+    value = _compose_runtime_value(
         _execute_cv_generation_runtime(
             jd,
             evidence,
@@ -4006,7 +4692,15 @@ def generate_structured_cv(
             authorized_profile=authorized_profile,
             max_output_tokens=max_output_tokens,
             ranking_cv_handoff=ranking_cv_handoff,
-        )
+        ),
+        jd=jd,
+        evidence=evidence,
+        gap=gap,
+        profile=profile,
+        config=config,
+        fit_classification=fit_classification,
+        ranking_cv_handoff=ranking_cv_handoff,
+        content_plan=content_plan,
     )
     return dict(value["structured_cv"])
 
@@ -4028,7 +4722,7 @@ def generate_cv(
     ranking_cv_handoff: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Generate structured CV content and render markdown from it."""
-    return _runtime_value_or_raise(
+    return _compose_runtime_value(
         _execute_cv_generation_runtime(
             jd,
             evidence,
@@ -4043,5 +4737,13 @@ def generate_cv(
             authorized_profile=authorized_profile,
             max_output_tokens=max_output_tokens,
             ranking_cv_handoff=ranking_cv_handoff,
-        )
+        ),
+        jd=jd,
+        evidence=evidence,
+        gap=gap,
+        profile=profile,
+        config=config,
+        fit_classification=fit_classification,
+        ranking_cv_handoff=ranking_cv_handoff,
+        content_plan=content_plan,
     )

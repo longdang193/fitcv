@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 import hashlib
 import re
 import shutil
@@ -315,6 +316,22 @@ def test_render_visibility_accepts_letter_spaced_pdf_extraction() -> None:
     result = _validate_rendered_pdf_content(
         "Te s t C a n d i d a t e\nSummary\nEducation\nExperience\nProjects\nCertificates\nSkills\n"
         "MSc\nData\nScience\nData\nAnalyst 0\nAnalytics\nPlatform\nCloud\nData\nEngineer\nSQL\n",
+        document,
+    )
+
+    assert result["status"] == "pass"
+    assert result["expected_text_errors"] == []
+    assert result["record_visibility_errors"] == []
+
+
+def test_render_visibility_accepts_replacement_character_for_unicode_dash() -> None:
+    document = _build_fixture(experience_count=1, bullets_per_experience=2, include_optional=True)
+    document["sections"]["projects"][0]["name"] = "FitCV — Evidence-Grounded Job Matching and Tailored CVs"
+
+    result = _validate_rendered_pdf_content(
+        "Test Candidate\nFitCV � Evidence-Grounded Job Matching and Tailored CVs\n"
+        "Summary\nEducation\nExperience\nProjects\nCertificates\nSkills\n"
+        "MSc Data Science\nData Analyst 0\nAnalytics Platform\nCloud Data Engineer\nSQL\n",
         document,
     )
 
@@ -687,3 +704,170 @@ def test_cross_boundary_mycvs_pipeline_persists_only_accepted_one_page_artifact(
         render_acceptance=render_acceptance,
     )
     assert persisted_event["render_proof_status"] == "verified"
+
+
+def test_issue_155_nested_evidence_metadata_only_provider_renders_prose_in_markdown_and_pdf(tmp_path: Path) -> None:
+    from fitcv.cv_generator import _normalize_structured_cv
+
+    config = {
+        "cv": {
+            "preset": "mycvs",
+            "renderer": {"strategy": "mycvs_v1"},
+            "final_artifact_acceptance": {"enabled": True},
+        }
+    }
+    profile = {
+        "name": "Test Candidate",
+        "headline": "Data Engineer",
+        "revision": "profile-v1",
+        "contact": {"email": "test@example.com"},
+        "experiences": [
+            {
+                "id": "exp-1",
+                "role": "Senior Data Engineer",
+                "company": "Acme Analytics",
+                "start": "2022-01",
+                "end": "Present",
+                "evidence": [
+                    {
+                        "id": "ev-exp-1",
+                        "kind": "work_achievement",
+                        "text": "Built automated warehouse pipelines processing financial metrics reliably.",
+                    }
+                ],
+            }
+        ],
+        "education": [
+            {"id": "edu-1", "degree": "MSc Data Science", "institution": "University of Berlin", "start": "2018", "end": "2020"}
+        ],
+        "projects": [
+            {
+                "id": "proj-1",
+                "name": "FitCV",
+                "url": "https://github.com/example/fitcv",
+                "context": "Evidence-grounded CV generator",
+                "evidence": [
+                    {
+                        "id": "ev-proj-1",
+                        "kind": "project_highlight",
+                        "text": "Designed deterministic CV composition boundaries with one-page PDF verification.",
+                    }
+                ],
+            }
+        ],
+        "certifications": [],
+        "skills": [{"name": "SQL"}, {"name": "Python"}],
+    }
+    analysis_record = {
+        "analysis_input_fingerprint": "a" * 64,
+        "profile_revision": "profile-v1",
+        "score_status": "valid",
+        "ranking_cv_handoff": {"handoff_fingerprint": "handoff-1"},
+        "evidence_payload": [
+            {
+                "evidence_id": "ev-exp-1",
+                "source_section": "experiences",
+                "parent_id": "exp-1",
+                "canonical_source_id": "exp-1",
+                        "text": "Built automated warehouse pipelines processing financial metrics reliably.",
+                "skills": ["SQL"],
+            },
+            {
+                "evidence_id": "ev-proj-1",
+                "source_section": "projects",
+                "parent_id": "proj-1",
+                "canonical_source_id": "proj-1",
+                        "text": "Designed deterministic CV composition boundaries with one-page PDF verification.",
+                "skills": ["Python"],
+            },
+        ],
+        "requirement_coverage": [
+            {"requirement": "SQL", "selected_support": "verified", "supporting_evidence_ids": ["ev-exp-1"]},
+            {"requirement": "Python", "selected_support": "verified", "supporting_evidence_ids": ["ev-proj-1"]},
+        ],
+    }
+    job = {"job_id": "job-1", "job_url": "https://example.com/jobs/1", "title": "Data Engineer"}
+    content_plan = build_cv_content_plan(analysis_record, job, config, profile)
+    content_plan["content_fingerprint"] = "b" * 64
+
+    provider_output = {
+        "sections": {
+            "summary": {"text": "Data engineer delivering grounded warehouse pipelines and deterministic CV tooling."},
+            "experience": [{"record_id": "exp-1", "overview": None, "bullets": []}],
+            "projects": [{"record_id": "proj-1", "overview": "Not provided", "bullets": []}],
+        }
+    }
+    document = _normalize_structured_cv(
+        provider_output,
+        jd=job,
+        evidence=analysis_record["evidence_payload"],
+        profile=profile,
+        config=config,
+        fit_classification="strong",
+        ranking_cv_handoff=analysis_record["ranking_cv_handoff"],
+        content_plan=content_plan,
+    )
+    document["job_id"] = "job-1"
+    document["profile_revision"] = "profile-v1"
+    document["score_status"] = "valid"
+
+    markdown = serialize_mycvs_v1(document)
+    validation = validate_mycvs_v1_markdown(markdown, content_plan=content_plan, expected_handoff="handoff-1")
+    assert validation["valid"] is True
+    assert "Built automated warehouse pipelines processing financial metrics reliably." in markdown
+    assert "Designed deterministic CV composition boundaries with one-page PDF verification." in markdown
+
+    render_acceptance = render_cv_native_acceptance(document, config, output_dir=tmp_path, artifact_name="issue-155")
+    assert render_acceptance["render_status"] == "pass"
+    assert render_acceptance["prose_visibility_status"] == "pass"
+    extracted_text = subprocess.run(
+        ["pdftotext", str(tmp_path / "issue-155.pdf"), "-"],
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    ).stdout
+    assert "Built automated warehouse pipelines" in extracted_text
+    assert "Designed deterministic CV composition boundaries" in extracted_text
+
+    # Unicode prose check (em-dash, en-dash, euro sign, smart quote) survives PDF extraction
+    unicode_doc = deepcopy(document)
+    unicode_doc["sections"]["experience"][0]["bullets"] = [
+        "Optimized ~\u20ac390K campaign across 2021\u20132023 \u2014 improving Buzzmetrics\u2019 ROI."
+    ]
+    unicode_doc["sections"]["projects"][0]["bullets"] = [
+        "FitCV \u2014 deterministic evidence pipeline with sufficient throughput."
+    ]
+    unicode_render = render_cv_native_acceptance(unicode_doc, config, output_dir=tmp_path, artifact_name="issue-155-unicode")
+    assert unicode_render["render_status"] == "pass", unicode_render
+    assert unicode_render["prose_visibility_status"] == "pass", unicode_render
+
+    # Negative visibility checks: identity-only PDF or wrapped/ligature PDF tolerance
+    missing_prose_pdf = _validate_rendered_pdf_content(
+        "Test Candidate\nSummary\nEducation\nExperience\nProjects\nSkills\n"
+        "MSc Data Science\nSenior Data Engineer\nFitCV\nPython\nSQL\n",
+        document,
+        require_section_prose=True,
+    )
+    assert missing_prose_pdf["status"] == "fail"
+    assert missing_prose_pdf["prose_visibility_status"] == "fail"
+
+    wrapped_ligature_pdf = _validate_rendered_pdf_content(
+        "Test Candidate\nSummary\nEducation\nExperience\nProjects\nSkills\n"
+        "MSc Data Science\nSenior Data Engineer\nFitCV\nPython\nSQL\n"
+        "Built automated warehouse pipelines pro\u00adcessing \ufb01nancial metrics\nreliably.\n"
+        "Designed deterministic CV composition boundaries with one-page\nPDF veri\ufb01cation.\n",
+        document,
+        require_section_prose=True,
+    )
+    assert wrapped_ligature_pdf["status"] == "pass", wrapped_ligature_pdf
+    assert wrapped_ligature_pdf["prose_visibility_status"] == "pass"
+
+    # Negative Markdown check: identity-only Experience/Projects fails validate_mycvs_v1_markdown
+    identity_only_doc = deepcopy(document)
+    identity_only_doc["sections"]["experience"][0]["bullets"] = []
+    identity_only_doc["sections"]["experience"][0]["overview"] = None
+    identity_only_md = serialize_mycvs_v1(identity_only_doc)
+    with pytest.raises(ValueError, match="canonical experience prose is missing"):
+        validate_mycvs_v1_markdown(identity_only_md, content_plan=content_plan, expected_handoff="handoff-1")

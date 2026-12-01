@@ -1526,9 +1526,12 @@ def flatten_skills(profile: dict[str, Any]) -> list[str]:
 
     # Experience bullets
     for exp in profile.get("experiences", []):
-        for bullet in exp.get("bullets", []):
-            for skill in bullet.get("skills", []):
-                _add(str(skill))
+        if not isinstance(exp, dict):
+            continue
+        for bullet in exp.get("bullets", []) or []:
+            if isinstance(bullet, dict):
+                for skill in bullet.get("skills", []) or []:
+                    _add(str(skill))
 
     # Projects
     for project in profile.get("projects", []):

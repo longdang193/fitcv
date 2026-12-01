@@ -24,6 +24,7 @@ from pathlib import Path
 
 import pytest
 
+from fitcv import cv_generator as cv_generator_module
 from fitcv.cv_generator import (
     _normalize_cv_markdown,
     build_empty_structured_cv,
@@ -48,6 +49,8 @@ from fitcv.cv_generator import (
     select_template_variant,
     validate_structured_cv,
     _canonical_profile_sections,
+    _merge_canonical_section_records,
+    replay_cv_composition,
 )
 from fitcv.ranking_contract import build_ranking_cv_handoff
 from fitcv.section_policy import resolve_mycvs_v1_policy
@@ -142,6 +145,138 @@ def test_production_normalization_drops_unsupported_provenance_fields() -> None:
             "bullets": ["Reduced reporting time."],
         }
     ]
+
+
+def test_writer_schema_excludes_canonical_fields() -> None:
+    schema = build_live_structured_cv_response_schema(
+        config={"cv": {"renderer": {"strategy": "mycvs_v1"}}},
+        writer_only=True,
+    )
+    sections = schema["properties"]["sections"]
+    assert sections["additionalProperties"] is False
+    assert sections["properties"]["header"]["properties"] == {}
+    assert sections["properties"]["skills"]["properties"] == {}
+    experience = sections["properties"]["experience"]
+    assert experience["additionalProperties"] is False
+    assert set(experience["items"]["properties"]) == {
+        "record_id", "overview", "functional_clarifier", "bullets"
+    }
+    assert "company" not in experience["items"]["properties"]
+    assert "start" not in experience["items"]["properties"]
+
+
+def test_canonical_merge_preserves_identity_and_quarantines_unknown_rows() -> None:
+    canonical = [{
+        "canonical_record_id": "exp-1",
+        "role": "Data Analyst",
+        "company": "Acme",
+        "start": "2020",
+        "end": "2022",
+    }]
+    merged = _merge_canonical_section_records(
+        [
+            {
+                "record_id": "exp-1",
+                "company": "Wrong Company",
+                "start": "2099",
+                "overview": "Built reliable reporting.",
+                "bullets": ["Automated reporting."],
+            },
+            {"record_id": "unknown", "overview": "Must not render."},
+        ],
+        canonical,
+    )
+    assert merged == [{
+        "canonical_record_id": "exp-1",
+        "role": "Data Analyst",
+        "company": "Acme",
+        "start": "2020",
+        "end": "2022",
+        "overview": "Built reliable reporting.",
+        "bullets": ["Automated reporting."],
+    }]
+
+
+def test_mycvs_explicit_empty_selection_stays_empty() -> None:
+    profile = {
+        "name": "Test Candidate",
+        "experiences": [{"id": "exp-1", "role": "Analyst", "company": "Acme"}],
+    }
+    normalized = _normalize_structured_cv(
+        {"sections": {"summary": {"text": "Grounded summary."}, "experience": [
+            {"record_id": "exp-1", "overview": "Generated work."}
+        ]}},
+        jd={"title": "Analyst"},
+        evidence=[],
+        profile=profile,
+        config={"cv": {"renderer": {"strategy": "mycvs_v1"}}},
+        fit_classification="strong",
+        content_plan={
+            "schema_version": "cv_content_plan_v1",
+            "section_policy": {},
+            "records_selected_for_render": {"experience": []},
+        },
+    )
+    assert normalized["sections"]["experience"] == []
+
+
+def test_local_composition_failure_does_not_reinvoke_runtime(monkeypatch) -> None:
+    runtime_calls = []
+    monkeypatch.setattr(
+        cv_generator_module,
+        "_execute_cv_generation_runtime",
+        lambda *args, **kwargs: runtime_calls.append((args, kwargs)) or object(),
+    )
+    monkeypatch.setattr(
+        cv_generator_module,
+        "_runtime_value_or_raise",
+        lambda _result: {
+            "provider_output": {"sections": {"summary": {"text": "Provider result"}}},
+            "llm_runtime_evidence": [],
+        },
+    )
+    monkeypatch.setattr(
+        cv_generator_module,
+        "_normalize_structured_cv",
+        lambda *args, **kwargs: (_ for _ in ()).throw(ValueError("local composition failed")),
+    )
+
+    with pytest.raises(ValueError, match="local composition failed"):
+        generate_cv(
+            {"title": "Analyst"},
+            [],
+            {},
+            {"name": "Jane Doe"},
+            {},
+        )
+    assert len(runtime_calls) == 1
+
+
+def test_replay_composes_without_provider_and_returns_typed_unavailable() -> None:
+    result = replay_cv_composition(
+        jd={"title": "Analyst"},
+        profile={"name": "Jane Doe"},
+        config={"cv": {"renderer": {"strategy": "mycvs_v1"}}},
+        content_plan={
+            "schema_version": "cv_content_plan_v1",
+            "section_policy": {},
+            "plan_fingerprint": "plan-1",
+        },
+        provider_output={"sections": {"summary": {"text": "Grounded summary."}}},
+        lineage={"attempt_id": "attempt-1"},
+    )
+    assert result["status"] == "replayed"
+    assert result["provider_calls"] == 0
+    assert "Grounded summary." in result["markdown"]
+
+    unavailable = replay_cv_composition(
+        jd={}, profile={}, config={}, content_plan=None, provider_output=None, lineage=None
+    )
+    assert unavailable == {
+        "status": "replay_unavailable",
+        "code": "replay_inputs_missing",
+        "provider_calls": 0,
+    }
 
 
 def test_trim_preserves_protected_requirement_item_and_removes_optional_item() -> None:
@@ -2648,3 +2783,303 @@ def test_mycvs_v1_policy_diagnoses_legacy_certification_controls_without_suppres
     assert len(policy["legacy_setting_diagnostics"]) == 3
     assert policy["section_policy"]["certifications"]["presence"] == "source_driven"
     assert policy["section_policy"]["certifications"]["validation"] == "canonical_records_not_suppressed_or_truncated"
+
+
+def test_canonical_profile_sections_projects_nested_evidence_bounded_and_clean() -> None:
+    many_evidence = [
+        {"id": f"ev-{idx}", "kind": "work_achievement", "text": f"Delivered pipeline milestone {idx}."}
+        for idx in range(12)
+    ]
+    profile = {
+        "experiences": [
+            {
+                "id": "exp-1",
+                "role": "Data Engineer",
+                "company": "Acme",
+                "overview": "Owned analytics engineering.",
+                "bullets": ["Explicit top bullet."],
+                "evidence": [
+                    "malformed-entry",
+                    {"id": "ev-ph", "kind": "work_achievement", "text": "Not provided"},
+                    {"id": "ev-dup", "kind": "work_achievement", "text": "explicit top bullet."},
+                    {"id": "ev-keep", "kind": "work_responsibility", "text": "Maintained ETL schedules."},
+                    *many_evidence,
+                ],
+            }
+        ],
+        "projects": [
+            {
+                "id": "proj-1",
+                "name": "FitCV",
+                "url": "https://github.com/example/fitcv",
+                "evidence": [
+                    {"id": "ev-ctx", "kind": "project_highlight", "title": "Project context", "text": "FitCV"},
+                    {"id": "ev-tech", "kind": "project_highlight", "title": "Technology stack", "text": "Python"},
+                    {"id": "ev-ov", "kind": "overview", "text": "Evidence-grounded CV generator."},
+                    {"id": "ev-hl", "kind": "project_highlight", "text": "Added deterministic one-page rendering."},
+                    {"id": "ev-ph2", "kind": "project_highlight", "text": "N/A"},
+                ],
+            }
+        ],
+        "skills": [{"name": "Python"}],
+    }
+
+    sections = _canonical_profile_sections(profile, config={"cv": {"composition": {}}})
+
+    exp = sections["experience"][0]
+    assert exp["overview"] == "Owned analytics engineering."
+    assert exp["bullets"][0] == "Explicit top bullet."
+    assert "Maintained ETL schedules." in exp["bullets"]
+    assert "Not provided" not in exp["bullets"]
+    assert len(exp["bullets"]) == 8
+
+    proj = sections["projects"][0]
+    assert proj["overview"] == "Evidence-grounded CV generator."
+    assert proj["bullets"] == ["Added deterministic one-page rendering."]
+    assert proj["url"] == "https://github.com/example/fitcv"
+
+
+def test_legacy_render_cv_markdown_includes_project_overview(tmp_path: Path) -> None:
+    template_path = tmp_path / "cv_template.md"
+    template_path.write_text(
+        "# {{ candidate.name }}\n"
+        "## Summary\n{{ summary }}\n"
+        "## Projects\n{% for p in selected_projects %}### {{ p.name }}\n{{ p.description }}\n{% endfor %}",
+        encoding="utf-8",
+    )
+    doc = build_empty_structured_cv(
+        jd={"title": "Analyst"},
+        profile={"name": "Jane Doe"},
+        config={"cv": {"preset": "europass"}},
+        fit_classification="strong",
+    )
+    doc["sections"]["summary"] = {"text": "Grounded summary."}
+    doc["sections"]["projects"] = [
+        {"name": "FitCV", "overview": "Tailored CV builder.", "bullets": ["Built matching."]}
+    ]
+    rendered = render_cv_markdown(doc, {"_template_path": str(template_path), "cv": {"composition": {}}})
+    assert "Tailored CV builder." in rendered
+    assert "- Built matching." in rendered
+
+
+def test_composition_writer_prompt_receives_compact_selected_experience_and_projects() -> None:
+    selected_exp = {
+        "id": "exp-selected",
+        "role": "Data Engineer",
+        "company": "Acme",
+        "start": "2022-01",
+        "end": "Present",
+        "source_refs": ["secret-source-ref"],
+        "evidence": [{"id": "ev-1", "kind": "work_achievement", "text": "Built SQL warehouse."}],
+    }
+    dropped_exp = {
+        "id": "exp-dropped",
+        "role": "Retail Clerk",
+        "company": "Excluded Co",
+        "evidence": [{"id": "ev-drop", "kind": "work_achievement", "text": "Excluded fact."}],
+    }
+    selected_proj = {
+        "id": "proj-selected",
+        "name": "FitCV",
+        "url": "https://github.com/example/fitcv",
+        "evidence": [{"id": "ev-p1", "kind": "project_highlight", "text": "Implemented deterministic CV render."}],
+    }
+    plan = {
+        "schema_version": "cv_content_plan_v1",
+        "renderer_strategy": "mycvs_v1",
+        "plan_fingerprint": "deadbeef" * 8,
+        "section_policy": {},
+        "baseline_profile_records": {"experiences": [selected_exp, dropped_exp]},
+        "records_selected_for_render": {
+            "experience": [selected_exp],
+            "projects": [selected_proj],
+            "education": [],
+            "certifications": [],
+            "skills": [{"name": "SQL"}],
+            "languages": [],
+            "publications": [],
+        },
+    }
+
+    prompt = build_structured_generation_prompt(
+        jd={"title": "Data Engineer", "required_skills": ["SQL"]},
+        evidence=[],
+        gap={"matched": ["SQL"]},
+        template="# Candidate\n## Summary",
+        profile={"name": "Jane Doe", "experiences": [selected_exp, dropped_exp], "projects": [selected_proj]},
+        config={"cv": {"renderer": {"strategy": "mycvs_v1"}}},
+        content_plan=plan,
+    )
+
+    assert "exp-selected" in prompt
+    assert "Built SQL warehouse." in prompt
+    assert "proj-selected" in prompt
+    assert "https://github.com/example/fitcv" in prompt
+    assert "Implemented deterministic CV render." in prompt
+    assert '"record_id": "..."' in prompt
+    assert "exp-dropped" not in prompt
+    assert "Excluded Co" not in prompt
+    assert "secret-source-ref" not in prompt
+    assert "baseline_profile_records" not in prompt
+    assert "plan_fingerprint" not in prompt
+
+
+def test_identity_safe_merge_precedence_quarantine_and_placeholder_fallback() -> None:
+    canonical = [
+        {
+            "canonical_record_id": "exp-1",
+            "role": "Data Analyst",
+            "company": "Acme",
+            "start": "2020-01",
+            "end": "2021-12",
+            "overview": "Grounded overview 1.",
+            "bullets": ["Grounded bullet 1."],
+        },
+        {
+            "canonical_record_id": "exp-2",
+            "role": "Data Analyst",
+            "company": "Acme",
+            "start": "2022-01",
+            "end": "2023-12",
+            "overview": "Grounded overview 2.",
+            "bullets": ["Grounded bullet 2."],
+        },
+        {
+            "canonical_record_id": "exp-3",
+            "role": "Analytics Engineer",
+            "company": "Beta",
+            "start": "2024-01",
+            "end": "Present",
+            "bullets": ["Grounded bullet 3."],
+        },
+    ]
+
+    merged = _merge_canonical_section_records(
+        [
+            {"record_id": "exp-1", "overview": "Not provided", "bullets": ["None", "N/A"]},
+            {"role": "Data Analyst", "company": "Acme", "bullets": ["Ambiguous must quarantine."]},
+            {"role": "Analytics Engineer", "bullets": ["Role-only must quarantine."]},
+            {"record_id": "exp-3", "company": "Wrong Corp", "bullets": ["Tailored bullet 3."]},
+        ],
+        canonical,
+    )
+
+    assert merged[0]["overview"] == "Grounded overview 1."
+    assert merged[0]["bullets"] == ["Grounded bullet 1."]
+    assert merged[1]["overview"] == "Grounded overview 2."
+    assert merged[1]["bullets"] == ["Grounded bullet 2."]
+    assert merged[2]["company"] == "Beta"
+    assert merged[2]["bullets"] == ["Tailored bullet 3."]
+
+
+def test_local_recovery_restores_nested_evidence_without_extra_llm_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fitcv.llm_runtime import LlmAdapterResponse, LlmRuntimeProvenance, LlmRuntimeResult
+
+    calls = 0
+
+    def fake_execute(request, *, parser, validator, **kwargs):
+        nonlocal calls
+        calls += 1
+        raw_text = json.dumps({
+            "sections": {
+                "summary": {"text": "Data engineer experienced in SQL pipelines and reliable analytics."},
+                "experience": [
+                    {"record_id": "exp-1", "overview": None, "functional_clarifier": "Analytics Team", "bullets": []},
+                    {"record_id": "exp-sparse", "overview": None, "bullets": ["Not provided"]},
+                ],
+                "projects": [
+                    {"record_id": "proj-1", "overview": "Not provided", "bullets": []},
+                ],
+            }
+        })
+        resp = LlmAdapterResponse(adapter="test", runtime_path="test", raw_text=raw_text)
+        parsed = parser(resp)
+        val = validator(parsed)
+        assert val.valid is True
+        prov = LlmRuntimeProvenance(
+            routing_part="cv_generation_structured_write",
+            runtime_path="test",
+            adapter="test",
+            provider="openai",
+            model="test-model",
+            wire_api="responses",
+            attempt_count=1,
+            response_id="resp-1",
+            trace_id="trace-1",
+            latency_ms=1,
+        )
+        return LlmRuntimeResult(
+            status="succeeded",
+            parsed_value=parsed,
+            validation=val,
+            failure=None,
+            provenance=prov,
+            adapter_response=resp,
+        )
+
+    monkeypatch.setattr("fitcv.cv_generator.execute_llm_task", fake_execute)
+    monkeypatch.setattr(
+        "fitcv.cv_generator.resolve_llm_routing",
+        lambda *args, **kwargs: {"provider": "openai", "model": "test-model"},
+    )
+    exp_with_evidence = {
+        "id": "exp-1",
+        "role": "Data Engineer",
+        "company": "Acme",
+        "start": "2022-01",
+        "end": "Present",
+        "evidence": [{"id": "ev-1", "kind": "work_achievement", "text": "Built reliable SQL pipelines."}],
+    }
+    exp_sparse = {
+        "id": "exp-sparse",
+        "role": "Intern",
+        "company": "Beta",
+        "start": "2021-01",
+        "end": "2021-06",
+    }
+    proj_with_evidence = {
+        "id": "proj-1",
+        "name": "FitCV",
+        "url": "https://github.com/example/fitcv",
+        "evidence": [{"id": "ev-p1", "kind": "project_highlight", "text": "Automated grounded CV rendering."}],
+    }
+    profile = {
+        "name": "Jane Doe",
+        "experiences": [exp_with_evidence, exp_sparse],
+        "projects": [proj_with_evidence],
+        "skills": [{"name": "SQL"}],
+    }
+    plan = {
+        "schema_version": "cv_content_plan_v1",
+        "renderer_strategy": "mycvs_v1",
+        "section_policy": {},
+        "records_selected_for_render": {
+            "experience": [exp_with_evidence, exp_sparse],
+            "projects": [proj_with_evidence],
+            "education": [],
+            "certifications": [],
+            "skills": [{"name": "SQL"}],
+            "languages": [],
+            "publications": [],
+        },
+    }
+
+    result = generate_cv(
+        jd={"title": "Data Engineer", "job_url": "https://example.com/jobs/1"},
+        evidence=[],
+        gap={},
+        profile=profile,
+        config={"cv": {"renderer": {"strategy": "mycvs_v1"}}},
+        fit_classification="strong",
+        ranking_cv_handoff={"handoff_fingerprint": "handoff-1"},
+        content_plan=plan,
+    )
+
+    assert calls == 1
+    assert result["structured_cv"]["sections"]["experience"][0]["bullets"] == ["Built reliable SQL pipelines."]
+    assert result["structured_cv"]["sections"]["experience"][0]["functional_clarifier"] == "Analytics Team"
+    assert result["structured_cv"]["sections"]["experience"][1]["bullets"] == []
+    assert result["structured_cv"]["sections"]["projects"][0]["bullets"] == ["Automated grounded CV rendering."]
+    assert result["structured_cv"]["sections"]["projects"][0]["url"] == "https://github.com/example/fitcv"
+    assert "Built reliable SQL pipelines." in result["markdown"]
+    assert "Automated grounded CV rendering." in result["markdown"]

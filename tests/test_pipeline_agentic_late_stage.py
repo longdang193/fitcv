@@ -15,6 +15,7 @@ tags:
 
 import hashlib
 import json
+import pytest
 from contextlib import nullcontext
 from copy import deepcopy
 from pathlib import Path
@@ -727,6 +728,84 @@ def test_content_plan_treats_malformed_evidence_scores_as_zero() -> None:
     plan = build_cv_content_plan(analysis, {}, {})
 
     assert plan["approved_evidence_ids"] == ["ev-valid", "ev-nan", "ev-none", "ev-text"]
+
+
+def test_content_plan_selects_tailorable_records_by_verified_parent_identity() -> None:
+    profile = {
+        "experiences": [
+            {"id": "exp-keep", "role": "Keep", "company": "Acme"},
+            {"id": "exp-drop", "role": "Drop", "company": "Other"},
+        ],
+        "projects": [
+            {"id": "project-keep", "name": "Keep Project"},
+            {"id": "project-drop", "name": "Drop Project"},
+        ],
+    }
+    analysis = {
+        **_minimal_analysis_record(),
+        "evidence_payload": [
+            {
+                "evidence_id": "claim-exp",
+                "parent_id": "exp-keep",
+                "source_section": "experiences",
+                "evidence_type": "experience_entry",
+                "text": "Kept work",
+            },
+            {
+                "evidence_id": "claim-project",
+                "parent_id": "project-keep",
+                "source_section": "projects",
+                "evidence_type": "project_entry",
+                "text": "Kept project",
+            },
+        ],
+        "requirement_coverage": [
+            {
+                "requirement_instance_id": "required_skill:sql",
+                "selected_support": "verified",
+                "supporting_evidence_ids": ["claim-exp"],
+            },
+            {
+                "requirement_instance_id": "required_project:platform",
+                "selected_support": "verified",
+                "supporting_evidence_ids": ["claim-project"],
+            }
+        ],
+    }
+    plan = build_cv_content_plan(analysis, analysis["job_snapshot"], {}, profile)
+    assert [row["id"] for row in plan["records_selected_for_render"]["experience"]] == ["exp-keep"]
+    assert [row["id"] for row in plan["records_selected_for_render"]["projects"]] == ["project-keep"]
+    assert plan["selection_authority"]["experience"] == "explicit_nonempty_selection"
+
+
+def test_local_composition_failure_preserves_provider_output_for_artifact_capture() -> None:
+    captured: list[dict[str, Any]] = []
+    error = RuntimeError("render failed")
+    error.provider_output = {"sections": {"summary": {"text": "Provider result"}}}
+
+    def generator(_repair_targets: list[str] | None) -> Any:
+        raise error
+
+    with pytest.raises(RuntimeError, match="render failed"):
+        generation_module._execute_generation_attempt(
+            generator,
+            profile={},
+            config={},
+            analysis_grounding={},
+            artifact_capture=lambda payload: captured.append(payload) or payload,
+            attempt_id="attempt-1",
+            attempt_number=1,
+            attempt_kind="initial",
+        )
+
+    assert captured == [{
+        "attempt_id": "attempt-1",
+        "attempt_number": 1,
+        "attempt_kind": "initial",
+        "provider_output": {"sections": {"summary": {"text": "Provider result"}}},
+        "artifact_status": "provider_output_preserved",
+        "diagnostics": [{"code": "local_composition_failed"}],
+    }]
 
 
 def test_zero_selected_evidence_keeps_canonical_records_and_complete_audit_contract() -> None:
@@ -2939,3 +3018,46 @@ def test_reuse_validation_exception_falls_back_to_fresh_generation(
     assert mock_run_all_validations.called
     assert mock_generate.called
     assert result["cv_generation_reuse_status"] == "fresh_compute"
+
+
+def test_shallow_section_repair_targets_skips_sparse_and_overview_records_in_composition_mode() -> None:
+    structured_cv = _minimal_structured_cv()
+    structured_cv["composition_plan"] = {
+        "schema_version": "cv_content_plan_v1",
+        "records_selected_for_render": {
+            "experience": [{"id": "exp-sparse", "role": "Intern", "company": "ACME"}],
+            "projects": [{"id": "proj-1", "name": "FitCV", "overview": "Built CV pipeline."}],
+        },
+    }
+    structured_cv["sections"]["experience"] = [
+        {"canonical_record_id": "exp-sparse", "role": "Intern", "company": "ACME", "bullets": []}
+    ]
+    structured_cv["sections"]["projects"] = [
+        {"canonical_record_id": "proj-1", "name": "FitCV", "context": "Pipeline", "overview": "Built CV pipeline.", "bullets": []}
+    ]
+
+    assert _shallow_section_repair_targets(structured_cv) == []
+
+
+def test_backfill_required_sections_respects_explicit_empty_selection_in_composition_plan() -> None:
+    profile = _minimal_profile()
+    profile["projects"] = [{"id": "proj-1", "name": "FitCV", "highlights": ["Built pipeline."]}]
+    structured = _minimal_structured_cv()
+    structured["composition_plan"] = {
+        "schema_version": "cv_content_plan_v1",
+        "records_selected_for_render": {"experience": [], "projects": []},
+    }
+    structured["sections"]["experience"] = []
+    structured["sections"]["projects"] = []
+
+    repaired, repaired_keys = _backfill_required_sections_from_profile(
+        structured_cv=structured,
+        profile=profile,
+        missing_sections=["Experience", "Projects"],
+    )
+
+    assert repaired is not None
+    assert "experience" not in repaired_keys
+    assert "projects" not in repaired_keys
+    assert repaired["sections"]["experience"] == []
+    assert repaired["sections"]["projects"] == []
