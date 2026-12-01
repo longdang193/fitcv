@@ -695,6 +695,7 @@ def _build_generation_prompt_context(
     candidate_name = resolved_candidate_profile_name(profile)
 
     composition_mode = _is_mycvs_v1_composition_plan(content_plan, config)
+    prompt_profile = _profile_for_content_plan(profile, content_plan) if composition_mode else profile
     enabled_section_names = _get_enabled_section_names(config)
 
     allowed_skill_set = _collect_allowed_skill_set(evidence, config=config)
@@ -853,14 +854,14 @@ def _build_generation_prompt_context(
         if composition_mode:
             constraint_lines.extend(
                 [
-                    "Use the canonical candidate profile as the factual baseline for Header, Education, Experience, Projects, Certifications, and Skills.",
-                    "Use selected job evidence only to tailor relevance and support job-specific claims; selected evidence must not erase canonical profile records.",
+                    "Use resolved render records from cv_content_plan_v1 as the factual baseline for Header, Education, Experience, Projects, Certifications, and Skills.",
+                    "Use selected job evidence only to tailor relevance and support job-specific claims; do not re-expand excluded profile records.",
                     "Treat unsupported or unknown requirements as gaps; never turn them into candidate claims.",
                     "Do not expose evidence IDs, requirement IDs, claim IDs, fingerprints, or provenance in recruiter-facing Markdown.",
                     "Summary is mandatory and must contain 2-4 grounded tailored sentences.",
                     "Preserve canonical Experience records with one overview and 3-5 achievement bullets where grounded; preserve canonical Projects and their validated links.",
-                    "Certifications come from the canonical profile independently of selected evidence and are omitted only when no meaningful canonical certifications exist.",
-                    "Skills start from canonical grounded skills, normalized and deduplicated, then prioritized against the JD; do not invent unsupported job-only skills.",
+                    "Certifications come from resolved render records and are omitted only when no meaningful selected certifications exist.",
+                    "Skills come from resolved render records, normalized and deduplicated deterministically; do not invent unsupported job-only skills.",
                 ]
             )
         elif has_approved_job_claims:
@@ -877,7 +878,7 @@ def _build_generation_prompt_context(
         max_summary_lines = space_budget.get("max_summary_lines")
         section_limits = dict(space_budget.get("section_claim_limits") or {})
         if max_summary_lines is not None:
-            constraint_lines.append(f"Target exactly one rendered page; keep Summary at most {int(max_summary_lines)} lines.")
+            constraint_lines.append(f"Keep Summary at most {int(max_summary_lines)} lines; page fit is verified by the host renderer.")
         if section_limits:
             constraint_lines.append(
                 "Keep each section within these claim budgets: "
@@ -887,7 +888,7 @@ def _build_generation_prompt_context(
         constraint_lines.append("Do not add unsupported filler or duplicate claims.")
         if composition_mode:
             constraint_lines.append(
-                "Omit optional sections only when their canonical source is genuinely empty; never omit canonical employment, projects, certifications, or grounded Skills to satisfy an evidence allowlist."
+                "Omit optional sections only when their resolved render source is genuinely empty; do not restore excluded employment, projects, certifications, or skills to satisfy an evidence allowlist."
             )
         else:
             constraint_lines.append(
@@ -978,7 +979,7 @@ def _build_generation_prompt_context(
     if evidence:
         if composition_mode:
             constraint_lines.append(
-                "Selected evidence controls job-specific relevance, emphasis, and claim support; canonical profile facts remain eligible even when not selected."
+                "Selected evidence controls job-specific relevance, emphasis, and claim support; only resolved render records remain eligible as factual content."
             )
             constraint_lines.append(
                 "Do not invent job-specific claims or present evidence IDs, provenance, or internal metadata in the recruiter-facing CV."
@@ -1010,7 +1011,7 @@ def _build_generation_prompt_context(
     if "Certifications" in enabled_section_names:
         cert_policy = certification_policy_decisions(
             config=config,
-            profile=profile,
+            profile=prompt_profile,
             evidence_selected_certifications=[],
         )
         certification_lines = certification_evidence_lines(cert_policy)
@@ -1020,14 +1021,14 @@ def _build_generation_prompt_context(
                 + "\n".join(f"- {line}" for line in certification_lines)
             )
     if "Languages" in enabled_section_names:
-        language_lines = _format_language_lines(profile)
+        language_lines = _format_language_lines(prompt_profile)
         if language_lines:
             section_evidence_lines.append(
                 "Use these candidate languages when filling the Languages section:\n"
                 + "\n".join(f"- {line}" for line in language_lines)
             )
     if "Education" in enabled_section_names:
-        education_lines = _format_education_lines(profile)
+        education_lines = _format_education_lines(prompt_profile)
         if education_lines:
             section_evidence_lines.append(
                 "Use these candidate education entries when filling the Education section:\n"
@@ -1612,6 +1613,30 @@ def _normalize_skills_section(
     return {"groups": normalized_groups}
 
 
+def _profile_for_content_plan(
+    profile: dict[str, Any] | None,
+    content_plan: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Project composition records without re-expanding excluded profile rows."""
+    if not isinstance(profile, dict) or not isinstance(content_plan, dict):
+        return profile if isinstance(profile, dict) else {}
+    selected = content_plan.get("records_selected_for_render")
+    if not isinstance(selected, dict):
+        return profile
+    projected = deepcopy(profile)
+    for plan_key, profile_key in {
+        "education": "education",
+        "experience": "experiences",
+        "projects": "projects",
+        "certifications": "certifications",
+        "skills": "skills",
+        "languages": "languages",
+    }.items():
+        if plan_key in selected:
+            projected[profile_key] = deepcopy(selected.get(plan_key) or [])
+    return projected
+
+
 def _canonical_profile_sections(profile: dict[str, Any] | None, *, config: dict[str, Any]) -> dict[str, Any]:
     """Project canonical profile records into the structured CV shape."""
     profile = profile if isinstance(profile, dict) else {}
@@ -1674,6 +1699,7 @@ def _canonical_profile_sections(profile: dict[str, Any] | None, *, config: dict[
         if value and canonical not in seen:
             seen.add(canonical)
             skill_items.append(value)
+    skill_items.sort(key=lambda value: (canonicalize_skill(value, config), value.casefold()))
     return {
         "experience": _sanitize_section_entries("experience", experiences, config=config, ignore_enabled=True),
         "projects": _sanitize_section_entries("projects", projects, config=config, ignore_enabled=True),
@@ -1798,7 +1824,8 @@ def _normalize_structured_cv(
         normalized["sections"]["header"] = _normalize_header_section(raw_sections, default_sections)
     normalized["sections"]["summary"] = _normalize_summary_section(raw_sections)
 
-    canonical_sections = _canonical_profile_sections(profile, config=config) if composition_mode else {}
+    projected_profile = _profile_for_content_plan(profile, content_plan) if composition_mode else profile
+    canonical_sections = _canonical_profile_sections(projected_profile, config=config) if composition_mode else {}
     normalized["sections"]["experience"] = _normalize_experience_section(raw_sections, config=config)
     normalized["sections"]["projects"] = _normalize_projects_section(raw_sections, config=config)
     normalized["sections"]["education"] = _normalize_education_section(raw_sections, config=config)
@@ -2184,26 +2211,38 @@ def _serialize_mycvs_v1_composed(structured_cv: dict[str, Any]) -> str:
     lines = ["---", "---", "", f"# {candidate_name}"]
 
     contact = header.get("contact") if isinstance(header.get("contact"), dict) else {}
-    contact_values = []
+    primary_contact_values: list[str] = []
+    github_contact = ""
     for key in ("email", "phone", "linkedin", "github"):
         value = _mycvs_line(contact.get(key))
         if not value or _is_placeholder_token(value):
             continue
         if key == "email":
-            contact_values.append(_mycvs_contact_link("tabler:mail", value, f"mailto:{value}"))
+            rendered = _mycvs_contact_link("tabler:mail", value, f"mailto:{value}")
         elif key == "phone":
-            contact_values.append(_mycvs_contact_link("tabler:phone", value, f"tel:{re.sub(r'[^+0-9]', '', value)}"))
+            rendered = _mycvs_contact_link("tabler:phone", value, f"tel:{re.sub(r'[^+0-9]', '', value)}")
         else:
             target = value if _mycvs_url_is_valid(value) else f"https://{value}"
             if not _mycvs_url_is_valid(target):
                 raise ValueError(f"mycvs_v1 {key} URL is not validated")
             icon = "tabler:brand-linkedin" if key == "linkedin" else "tabler:brand-github"
-            contact_values.append(_mycvs_contact_link(icon, value, target))
+            rendered = _mycvs_contact_link(icon, value, target)
+        if key == "github":
+            github_contact = rendered
+        else:
+            primary_contact_values.append(rendered)
     location = _mycvs_line(header.get("location"))
     if location and not _is_placeholder_token(location):
-        contact_values.append(f'<span class="iconify" data-icon="ic:outline-location-on"></span> {location}')
-    if contact_values:
-        lines.extend(["", "  : ".join(contact_values)])
+        location_contact = f'<span class="iconify" data-icon="ic:outline-location-on"></span> {location}'
+    else:
+        location_contact = ""
+    if primary_contact_values:
+        lines.extend(["", primary_contact_values[0]])
+        lines.extend(f"  : {value}" for value in primary_contact_values[1:])
+    secondary_contact_values = [value for value in (github_contact, location_contact) if value]
+    if secondary_contact_values:
+        lines.extend(["", secondary_contact_values[0]])
+        lines.extend(f"  : {value}" for value in secondary_contact_values[1:])
 
     summary = _mycvs_line((sections.get("summary") or {}).get("text"))
     if not summary or _is_placeholder_token(summary):
@@ -2251,14 +2290,18 @@ def _serialize_mycvs_v1_composed(structured_cv: dict[str, Any]) -> str:
                 lines.append("")
             role = _mycvs_line(item.get("role"))
             company = _mycvs_line(item.get("company"))
-            title = " - ".join(value for value in (role, company) if value and not _is_placeholder_token(value))
+            title = role if role and not _is_placeholder_token(role) else company
             if not title:
                 continue
             lines.append(f"**{title}**")
             location = _mycvs_line(item.get("location"))
             period = " - ".join(value for value in (_mycvs_line(item.get("start")), _mycvs_line(item.get("end"))) if value)
-            if location:
-                lines.append(f"  : **{location}**")
+            employer_location = ", ".join(
+                value for value in (company, location)
+                if value and not _is_placeholder_token(value)
+            )
+            if employer_location:
+                lines.append(f"  : **{employer_location}**")
             if period:
                 lines.append(f"  : **{period}**")
             overview = _mycvs_line(item.get("overview"))
@@ -2282,7 +2325,7 @@ def _serialize_mycvs_v1_composed(structured_cv: dict[str, Any]) -> str:
             if url:
                 if not _mycvs_url_is_valid(url):
                     raise ValueError(f"mycvs_v1 project URL is not validated: {url!r}")
-                name = f"[GitHub icon: {name}](<{url}>)"
+                name = f'<span class="iconify" data-icon="tabler:brand-github"></span>: [{name}]({url})'
             lines.append(f"**{name}**")
             context_text = _mycvs_line(item.get("context"))
             if context_text:
@@ -2458,7 +2501,7 @@ def serialize_mycvs_v1(structured_cv: dict[str, Any]) -> str:
                 lines.append("")
             role = _mycvs_line(item.get("role"))
             company = _mycvs_line(item.get("company"))
-            title = " - ".join(value for value in (role, company) if value and not _is_placeholder_token(value))
+            title = role if role and not _is_placeholder_token(role) else company
             if not title:
                 continue
             refs = _mycvs_source_ids(item)
@@ -2467,8 +2510,12 @@ def serialize_mycvs_v1(structured_cv: dict[str, Any]) -> str:
             lines.append(f"**{title}**")
             location = _mycvs_line(item.get("location"))
             period = " - ".join(part for part in (_mycvs_line(item.get("start")), _mycvs_line(item.get("end"))) if part)
-            if location:
-                lines.append(f"  : **{location}**")
+            employer_location = ", ".join(
+                value for value in (company, location)
+                if value and not _is_placeholder_token(value)
+            )
+            if employer_location:
+                lines.append(f"  : **{employer_location}**")
             if period:
                 lines.append(f"  : **{period}**")
             overview = _mycvs_line(item.get("overview"))
@@ -2493,7 +2540,7 @@ def serialize_mycvs_v1(structured_cv: dict[str, Any]) -> str:
             if url:
                 if not _mycvs_url_is_valid(url):
                     raise ValueError(f"mycvs_v1 project URL is not validated: {url!r}")
-                name = f"[GitHub icon: {name}](<{url}>)"
+                name = f'<span class="iconify" data-icon="tabler:brand-github"></span>: [{name}]({url})'
             lines.append(f"**{name}**")
             context_text = _mycvs_line(item.get("context"))
             if context_text and not _is_placeholder_token(context_text):
@@ -2636,7 +2683,10 @@ def validate_mycvs_v1_markdown(
             "provenance",
             "selected_support",
         )
-        if any(token in visible_lower for token in visible_tokens):
+        if any(
+            re.search(rf"(?<![a-z0-9]){re.escape(token)}(?![a-z0-9])", visible_lower)
+            for token in visible_tokens
+        ):
             errors.append("recruiter-facing CV contains a placeholder or provenance token")
         if not payload_lines or payload_lines[:2] != ["---", "---"]:
             errors.append("mycvs_v1 composition requires empty YAML front matter")

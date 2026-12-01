@@ -77,6 +77,37 @@ def test_canonical_experience_bullet_records_are_preserved_for_mycvs() -> None:
     ]
 
 
+def test_mycvs_composition_normalization_uses_selected_render_records() -> None:
+    profile = {
+        "name": "Test Candidate",
+        "experiences": [
+            {"id": "exp-keep", "role": "Keep", "company": "Acme", "bullets": [{"text": "Kept work."}]},
+            {"id": "exp-drop", "role": "Drop", "company": "Other", "bullets": [{"text": "Excluded work."}]},
+        ],
+        "skills": [{"name": "Python"}, {"name": "SQL"}],
+    }
+    raw = {"sections": {"summary": {"text": "Grounded summary."}}}
+    normalized = _normalize_structured_cv(
+        raw,
+        jd={"title": "Analyst"},
+        evidence=[],
+        profile=profile,
+        config={"cv": {"preset": "mycvs", "renderer": {"strategy": "mycvs_v1"}}},
+        fit_classification="strong",
+        content_plan={
+            "schema_version": "cv_content_plan_v1",
+            "section_policy": {},
+            "records_selected_for_render": {
+                "experience": [profile["experiences"][0]],
+                "skills": [{"name": "SQL"}],
+            },
+        },
+    )
+
+    assert [item["role"] for item in normalized["sections"]["experience"]] == ["Keep"]
+    assert normalized["sections"]["skills"] == {"groups": [{"label": "Skills", "items": ["SQL"]}]}
+
+
 def test_production_normalization_drops_unsupported_provenance_fields() -> None:
     document = build_empty_structured_cv(
         jd={"title": "Data Engineer"},
@@ -2038,7 +2069,9 @@ def test_build_structured_generation_prompt_uses_dedicated_structured_template()
     )
 
     assert "Generate a tailored CV as a structured JSON document." in prompt
-    assert "## Markdown Output Standard" in prompt
+    assert "## Markdown Output Standard" not in prompt
+    assert "Rendering Reference Template" not in prompt
+    assert "Page fit and Markdown layout are handled by the host serializer and renderer." in prompt
     assert "## Structured JSON Schema" in prompt
     assert "Write only valid JSON matching the schema below." in prompt
     assert "Write only the completed CV markdown." not in prompt
@@ -2151,7 +2184,8 @@ def test_build_structured_generation_prompt_states_deterministic_one_page_contra
         },
     )
 
-    assert "Target exactly one rendered page" in prompt
+    assert "Target exactly one rendered page" not in prompt
+    assert "page fit is verified by the host renderer" in prompt
     assert "Do not add unsupported filler" in prompt
     assert "Omit optional sections deterministically when space is constrained" in prompt
 
@@ -2239,14 +2273,105 @@ def test_mycvs_v1_serializer_is_deterministic_and_validates_checksum() -> None:
     assert rendered.endswith("\n")
     assert 'data-icon="tabler:mail"' in rendered
     assert 'data-icon="tabler:brand-github"' in rendered
+    assert '[Project](https://github.com/candidate/project)' in rendered
+    assert "[GitHub icon:" not in rendered
     assert 'data-icon="ic:outline-location-on"' in rendered
     assert rendered.index("# Test Candidate") < rendered.index("## Summary") < rendered.index("## Experience")
     assert rendered.index("## Experience") < rendered.index("## Projects") < rendered.index("## Certificates")
+    assert "**Data Analyst**" in rendered
+    assert "  : **Acme**" in rendered
+    assert "**Data Analyst - Acme**" not in rendered
     assert "## Education" not in rendered
     assert "## Skills" not in rendered
     assert "mycvs_v1_audit:" in rendered
     assert "content_sha256=" in rendered
     assert validate_mycvs_v1_markdown(rendered)["handoff"] == "handoff-1"
+
+
+def test_mycvs_v1_serializer_matches_sanitized_golden_structure() -> None:
+    document = build_empty_structured_cv(
+        jd={"title": "Operations Analyst"},
+        profile={"name": "Alex Example"},
+        config={"cv": {"preset": "mycvs", "renderer": {"strategy": "mycvs_v1"}}},
+        fit_classification="strong",
+    )
+    document.update(
+        {
+            "job_id": "job-fixture",
+            "profile_revision": "profile-fixture",
+            "score_status": "valid",
+            "handoff": {"handoff_fingerprint": "handoff-fixture"},
+            "sources": [
+                {"source_id": "ev-exp", "url": "https://example.test/exp"},
+                {"source_id": "ev-project", "url": "https://example.test/project"},
+            ],
+        }
+    )
+    document["sections"].update(
+        {
+            "header": {
+                "name": "Alex Example",
+                "contact": {
+                    "email": "alex@example.test",
+                    "phone": "+49 123",
+                    "linkedin": "linkedin.com/in/alex-example",
+                    "github": "https://github.com/example/alex",
+                    "location": "Germany",
+                },
+            },
+            "summary": {
+                "text": "Operations analyst improving decisions with grounded data and workflow design."
+            },
+            "education": [
+                {
+                    "degree": "M.Sc. Operations Research",
+                    "institution": "Example University",
+                    "start": "2024",
+                    "end": "Present",
+                    "details": "Decision support and analytics",
+                }
+            ],
+            "experience": [
+                {
+                    "role": "Operations Analyst",
+                    "company": "Example Co",
+                    "location": "Berlin, Germany",
+                    "start": "2022",
+                    "end": "2025",
+                    "overview": "Improved reporting workflows.",
+                    "bullets": ["Built reliable dashboards."],
+                    "evidence_ids": ["ev-exp"],
+                }
+            ],
+            "projects": [
+                {
+                    "name": "Evidence Workflow",
+                    "url": "https://github.com/example/workflow",
+                    "context": "Python / Analytics",
+                    "start": "2025",
+                    "end": "Present",
+                    "overview": "Built a traceable workflow.",
+                    "bullets": ["Connected evidence to decisions."],
+                    "evidence_ids": ["ev-project"],
+                }
+            ],
+            "certifications": [
+                {
+                    "name": "Data Analytics Certificate",
+                    "issuer": "Example Institute",
+                    "year": "2025",
+                    "url": "https://example.test/cert",
+                }
+            ],
+            "skills": {"groups": [{"label": "Tools", "items": ["Python", "SQL"]}]},
+        }
+    )
+
+    rendered = serialize_mycvs_v1(document)
+    fixture = Path("tests/fixtures/mycvs_v1_golden.md").read_text(encoding="utf-8")
+    stable_lines = [line for line in fixture.splitlines() if not line.startswith("<!-- mycvs_v1")]
+    assert all(line in rendered.splitlines() for line in stable_lines if line)
+    assert validate_mycvs_v1_markdown(rendered)["valid"] is True
 
 
 def test_mycvs_v1_composition_separates_bullet_lists_for_renderer_compatibility() -> None:
@@ -2277,7 +2402,8 @@ def test_mycvs_v1_composition_separates_bullet_lists_for_renderer_compatibility(
     rendered = serialize_mycvs_v1(document)
 
     assert "Owned reporting.\n\n- Built reports." in rendered
-    assert "- Built reports.\n\n**Senior Analyst - Beta**" in rendered
+    assert "- Built reports.\n\n**Senior Analyst**" in rendered
+    assert "  : **Beta**" in rendered
     assert "Built a platform.\n\n- Reduced manual work." in rendered
     assert validate_mycvs_v1_markdown(rendered)["valid"] is True
 
