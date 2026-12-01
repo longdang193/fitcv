@@ -2778,11 +2778,16 @@ def test_mycvs_v1_policy_diagnoses_legacy_certification_controls_without_suppres
         "projects": 4,
         "certifications": 5,
         "skills": 6,
+        "languages": 7,
     }
     assert policy["section_budget"]["summary"] == {"min_sentences": 2, "max_sentences": 4}
-    assert len(policy["legacy_setting_diagnostics"]) == 3
+    assert policy["section_budget"]["certifications"]["max_records"] == 1
+    assert policy["section_budget"]["certifications"]["display_mode"] == "combined_with_skills"
+    assert policy["legacy_setting_diagnostics"] == [
+        "mycvs_v1 ignores cv.composition.certifications.enabled; presence is source-driven"
+    ]
     assert policy["section_policy"]["certifications"]["presence"] == "source_driven"
-    assert policy["section_policy"]["certifications"]["validation"] == "canonical_records_not_suppressed_or_truncated"
+    assert policy["section_policy"]["certifications"]["validation"] == "canonical_records_bounded_by_budget_and_display_mode"
 
 
 def test_canonical_profile_sections_projects_nested_evidence_bounded_and_clean() -> None:
@@ -3083,3 +3088,188 @@ def test_local_recovery_restores_nested_evidence_without_extra_llm_call(monkeypa
     assert result["structured_cv"]["sections"]["projects"][0]["url"] == "https://github.com/example/fitcv"
     assert "Built reliable SQL pipelines." in result["markdown"]
     assert "Automated grounded CV rendering." in result["markdown"]
+
+
+
+def test_prose_projection_and_merge_enforce_bullet_budget_and_omit_unauthorized_overview() -> None:
+    profile = {
+        "name": "Test Candidate",
+        "experiences": [
+            {
+                "id": "exp-1",
+                "role": "Data Analyst",
+                "company": "Acme",
+                "_bullet_budget": 2,
+                "_prioritized_evidence_ids": ["b-2"],
+                "bullets": [
+                    {"id": "b-1", "text": "Maintained legacy spreadsheets."},
+                    {"id": "b-2", "text": "Automated SQL reporting pipelines."},
+                    {"id": "b-3", "text": "Supported ad-hoc requests."},
+                ],
+            }
+        ],
+        "projects": [
+            {
+                "id": "proj-1",
+                "name": "FitCV",
+                "duration": "2025-01 - 2025-04",
+                "tech_stack": ["Python", "SQL"],
+                "_bullet_budget": 1,
+                "highlights": ["Built deterministic renderer.", "Added extra feature."],
+                "business_value": "Reduced manual review.",
+            }
+        ],
+        "education": [
+            {
+                "id": "edu-1",
+                "degree": "Master of Science",
+                "field": "Data Science",
+                "institution": "TU Example",
+                "start": "2024-10",
+                "end": "Present",
+                "gpa": "1.3",
+                "courses": ["Machine Learning", "Databases"],
+                "thesis": {"title": "Grounded Retrieval"},
+            }
+        ],
+        "skills": [
+            {"name": "sql", "category": "programming"},
+            {"name": "microsoft power bi", "category": "business intelligence tools"},
+        ],
+        "certifications": [
+            {"id": "cert-1", "name": "AWS Certified Cloud Practitioner", "issuer": "AWS", "year": "2025-02"}
+        ],
+        "languages": [
+            {"id": "lang-1", "name": "English", "level": "Fluent"},
+            {"id": "lang-2", "name": "German", "level": "B2"},
+        ],
+    }
+    config = {
+        "cv": {
+            "preset": "mycvs",
+            "renderer": {"strategy": "mycvs_v1"},
+            "composition": {
+                "education": {"include_grade": False, "thesis": {"mode": "off"}},
+                "certifications": {"display_mode": "combined_with_skills"},
+                "skills": {"display_mode": "grouped", "max_items": 20},
+            },
+        }
+    }
+    plan = {
+        "schema_version": "cv_content_plan_v1",
+        "section_policy": {},
+        "section_budget": {
+            "certifications": {"display_mode": "combined_with_skills"},
+            "skills": {"display_mode": "grouped", "max_items": 20},
+        },
+        "records_selected_for_render": {
+            "experience": profile["experiences"],
+            "projects": profile["projects"],
+            "education": profile["education"],
+            "skills": profile["skills"],
+            "certifications": profile["certifications"],
+            "languages": profile["languages"],
+        },
+    }
+    raw = {
+        "sections": {
+            "summary": {"text": "Data analyst delivering grounded analytics."},
+            "experience": [
+                {
+                    "record_id": "exp-1",
+                    "overview": "Synthesized overview that must be omitted.",
+                    "functional_clarifier": "Analytics Engineering",
+                    "bullets": ["Automated SQL reporting pipelines.", "Maintained legacy spreadsheets.", "Extra bullet."],
+                }
+            ],
+            "projects": [
+                {
+                    "record_id": "proj-1",
+                    "overview": "Unauthorized project overview.",
+                    "bullets": ["Built deterministic renderer.", "Should be capped."],
+                }
+            ],
+        }
+    }
+    normalized = _normalize_structured_cv(
+        raw,
+        jd={"title": "Data Analyst"},
+        evidence=[],
+        profile=profile,
+        config=config,
+        fit_classification="strong",
+        ranking_cv_handoff={"handoff_fingerprint": "handoff-1"},
+        content_plan=plan,
+    )
+    normalized.update({"job_id": "job-1", "profile_revision": "rev-1", "score_status": "valid"})
+
+    exp = normalized["sections"]["experience"][0]
+    assert exp.get("overview") is None
+    assert exp["functional_clarifier"] == "Analytics Engineering"
+    assert exp["bullets"] == ["Automated SQL reporting pipelines.", "Maintained legacy spreadsheets."]
+    assert "_bullet_budget" not in exp
+    assert "overview_writable" not in exp
+
+    proj = normalized["sections"]["projects"][0]
+    assert proj.get("overview") is None
+    assert proj["context"] == "Python, SQL"
+    assert proj["start"] == "2025-01"
+    assert proj["end"] == "2025-04"
+    assert proj["bullets"] == ["Built deterministic renderer."]
+
+    edu = normalized["sections"]["education"][0]
+    assert "GPA:" not in (edu.get("details") or "")
+    assert "Thesis:" not in (edu.get("details") or "")
+    assert "Coursework: Machine Learning, Databases" == edu.get("details")
+
+    rendered = render_cv_markdown(normalized, config)
+    assert "**M.Sc. - Data Science**" in rendered
+    assert "**Oct 2024 - Present**" in rendered
+    assert "**Data Analyst (Analytics Engineering)**" in rendered
+    assert "**Jan 2025 - Apr 2025**" in rendered
+    assert "## Certificates" not in rendered
+    assert "**Certifications:** AWS Certified Cloud Practitioner (AWS, Feb 2025)" in rendered
+    assert "**Programming & Engineering:** SQL" in rendered
+    assert "**Analytics & BI:** Power BI" in rendered
+    assert "## Languages\nEnglish (Fluent), German (B2)" in rendered
+    assert validate_mycvs_v1_markdown(rendered, content_plan=plan)["valid"] is True
+
+
+def test_structured_generation_prompt_omits_rigid_3_to_5_bullet_rule() -> None:
+    prompt = build_structured_generation_prompt(
+        jd={"title": "Data Analyst"},
+        evidence=[],
+        gap={},
+        template="",
+        profile={"name": "Test Candidate", "experiences": []},
+        config={"cv": {"renderer": {"strategy": "mycvs_v1"}}},
+        content_plan={"schema_version": "cv_content_plan_v1", "approved_claims": [], "records_selected_for_render": {}},
+    )
+    assert "3-5 achievement bullets" not in prompt
+
+
+def test_trim_structured_cv_trims_excess_bullets_without_dropping_canonical_records() -> None:
+    plan = {
+        "schema_version": "cv_content_plan_v1",
+        "records_selected_for_render": {
+            "experiences": [{"id": "exp-1", "role": "Analyst", "company": "Acme"}],
+            "projects": [{"id": "proj-1", "name": "FitCV"}],
+            "certifications": [],
+        },
+    }
+    doc = build_empty_structured_cv(
+        jd={"title": "Analyst"},
+        profile={"name": "Test Candidate"},
+        config={"cv": {"renderer": {"strategy": "mycvs_v1"}}},
+        fit_classification="strong",
+    )
+    doc["sections"]["experience"] = [
+        {"canonical_record_id": "exp-1", "role": "Analyst", "company": "Acme", "bullets": ["B1", "B2", "B3"]}
+    ]
+    doc["sections"]["projects"] = [
+        {"canonical_record_id": "proj-1", "name": "FitCV", "bullets": ["P1", "P2"]}
+    ]
+    trimmed, changes = trim_structured_cv_for_page_fit(doc, content_plan=plan)
+    assert changes == ["trimmed_bullet_experience:exp-1"]
+    assert len(trimmed["sections"]["experience"][0]["bullets"]) == 2
+    assert len(trimmed["sections"]["projects"][0]["bullets"]) == 2

@@ -871,3 +871,33 @@ def test_issue_155_nested_evidence_metadata_only_provider_renders_prose_in_markd
     identity_only_md = serialize_mycvs_v1(identity_only_doc)
     with pytest.raises(ValueError, match="canonical experience prose is missing"):
         validate_mycvs_v1_markdown(identity_only_md, content_plan=content_plan, expected_handoff="handoff-1")
+
+
+
+def test_render_acceptance_decouples_page_fit_from_visibility_and_honors_max_pages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("fitcv.cv_generator.shutil.which", lambda tool: f"/fake/{tool}")
+
+    def fake_run(command, **kwargs):
+        if command[0] == "pandoc":
+            Path(command[command.index("-o") + 1]).write_bytes(b"fake-pdf")
+            return types.SimpleNamespace(stdout="")
+        if command[0] == "pdfinfo":
+            return types.SimpleNamespace(stdout="Pages: 2\n")
+        if command[0] == "pdftotext":
+            return types.SimpleNamespace(stdout="Summary\n")
+        return types.SimpleNamespace(stdout="")
+
+    monkeypatch.setattr("fitcv.cv_generator.subprocess.run", fake_run)
+    doc = _build_fixture(experience_count=1, bullets_per_experience=2, include_optional=False)
+    res = render_cv_native_acceptance(
+        doc,
+        {"cv": {"preset": "europass", "validation": {"max_pages": 2}}},
+        output_dir=tmp_path,
+    )
+    assert res["renderer_status"] == "rendered"
+    assert res["page_count"] == 2
+    assert res["page_fit_status"] == "pass"
+    assert res["render_status"] == "fail"
+    assert res["diagnostic_code"] == "renderer_visibility_failed"

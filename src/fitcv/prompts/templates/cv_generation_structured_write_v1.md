@@ -29,6 +29,12 @@ $constraints
 - Never expose evidence IDs, provenance, audit metadata, or implementation details in recruiter-facing content.
 - Omit genuinely empty optional sections instead of emitting placeholders. Page fit and Markdown layout are handled by the host serializer and renderer.
 
+## Editorial Writing Guidance
+- Write a concise, role-tailored CV rather than an exhaustive profile inventory; strictly respect the provided record and bullet budgets.
+- **Summary:** Write 2-4 concise sentences (~40-50 words total) establishing current academic or professional identity and role-relevant strengths from grounded facts only.
+- **Experience:** Write crisp action/scope/method/impact bullets; avoid repeating overview phrasing inside bullets and never invent metrics or numbers absent from the source record.
+- **Projects:** State problem, implementation, grounded evidence, and intended value within the allocated bullet budget; never fabricate ungrounded metrics or business outcomes.
+
 ## Section-Specific Evidence
 $section_evidence
 

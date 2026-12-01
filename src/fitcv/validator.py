@@ -388,13 +388,35 @@ def _mycvs_required_section_names(
     profile: dict[str, Any] | None,
     structured_cv: dict[str, Any] | None,
 ) -> list[str]:
-    """Resolve myCVs headings from meaningful source content, not legacy toggles."""
+    """Resolve myCVs headings from meaningful source content and active composition plan."""
     profile = profile or {}
     sections = (structured_cv or {}).get("sections")
     sections = sections if isinstance(sections, dict) else {}
+    composition_plan = (structured_cv or {}).get("composition_plan")
+    selected_records = (
+        composition_plan.get("records_selected_for_render")
+        if isinstance(composition_plan, dict) and isinstance(composition_plan.get("records_selected_for_render"), dict)
+        else None
+    )
+    cert_budget = (
+        ((composition_plan.get("section_budget") or {}).get("certifications") or {})
+        if isinstance(composition_plan, dict) and isinstance(composition_plan.get("section_budget"), dict)
+        else {}
+    )
+    cert_display_mode = str(cert_budget.get("display_mode") or "standalone").strip().lower()
     required = ["Summary"]
 
     def profile_has(section_key: str) -> bool:
+        if isinstance(selected_records, dict) and section_key in selected_records:
+            selected_value = selected_records.get(section_key)
+            if section_key == "certifications":
+                return isinstance(selected_value, list) and any(
+                    isinstance(item, dict) and is_meaningful_certification_row(item)
+                    for item in selected_value
+                )
+            if section_key == "skills":
+                return bool(selected_value)
+            return _structured_section_has_content(section_key, selected_value)
         if section_key == "skills":
             skills = flatten_skills(profile)
             return bool(skills or any(str(item or "").strip() for item in list(profile.get("skills") or [])))
@@ -420,10 +442,12 @@ def _mycvs_required_section_names(
         if profile_has(section_key) or _structured_section_has_content(section_key, sections.get(section_key)):
             required.append(display_name)
 
-    # Certifications are canonical profile facts and are never selected-evidence gated.
-    if profile_has("certifications"):
+    if cert_display_mode != "combined_with_skills" and profile_has("certifications"):
         required.append("Certificates")
-    if profile_has("skills") or _structured_section_has_content("skills", sections.get("skills")):
+    has_combined_certs = cert_display_mode == "combined_with_skills" and (
+        profile_has("certifications") or _structured_section_has_content("certifications", sections.get("certifications"))
+    )
+    if profile_has("skills") or has_combined_certs or _structured_section_has_content("skills", sections.get("skills")):
         required.append("Skills")
     return required
 
@@ -593,6 +617,9 @@ def _extract_skill_section_tokens(
         ]
     normalized_lines = []
     for line in section_lines:
+        # Combined certification rows are not skill claims.
+        if re.match(r"^\s*\*\*certifications:\*\*", line, re.IGNORECASE):
+            continue
         # The canonical grouped renderer prefixes each row with a Markdown label.
         grouped = re.match(r"^\s*\*\*[^*]+:\*\*\s*(.*)$", line)
         normalized_lines.append(grouped.group(1) if grouped else line)

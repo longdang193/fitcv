@@ -46,7 +46,8 @@ from fitcv.config import (
     get_cv_renderer_strategy,
 )
 from fitcv.contracts import FINAL_ARTIFACT_CONTRACT_VERSION, TRACE_CONTRACT_VERSION
-from fitcv.section_policy import resolve_mycvs_v1_policy
+from fitcv.rule_filter import canonicalize_skill
+from fitcv.section_policy import meaningful_certification_rows, resolve_mycvs_v1_policy
 from fitcv.runtime_routing import resolve_cv_generation_routing_snapshot
 from fitcv.cv_generator import (
     _clean_prose_text,
@@ -318,24 +319,259 @@ def _record_aliases(record: dict[str, Any]) -> set[str]:
     }
 
 
+def _jd_relevance_tokens(
+    job: dict[str, Any] | None,
+    analysis_record: dict[str, Any] | None = None,
+    config: dict[str, Any] | None = None,
+) -> tuple[set[str], set[str]]:
+    job = job if isinstance(job, dict) else {}
+    analysis_record = analysis_record if isinstance(analysis_record, dict) else {}
+    canonical_skills: set[str] = set()
+    raw_tokens: set[str] = set()
+    for field in ("required_skills", "preferred_skills", "nice_to_have", "tech_stack", "skills"):
+        for item in list(job.get(field) or []):
+            val = str(item or "").strip()
+            if val:
+                canonical_skills.add(canonicalize_skill(val, config or {}))
+                raw_tokens.update(tok for tok in re.findall(r"[a-z0-9+#.-]{2,}", val.casefold()) if tok)
+    for row in list(analysis_record.get("requirement_coverage") or []):
+        if isinstance(row, dict):
+            for key in ("requirement", "canonical_skill"):
+                val = str(row.get(key) or "").strip()
+                if val:
+                    canonical_skills.add(canonicalize_skill(val, config or {}))
+                    raw_tokens.update(tok for tok in re.findall(r"[a-z0-9+#.-]{2,}", val.casefold()) if tok)
+    for text_field in ("title", "job_title", "description", "summary"):
+        val = str(job.get(text_field) or "").strip()
+        if val:
+            raw_tokens.update(tok for tok in re.findall(r"[a-z0-9+#.-]{2,}", val.casefold()) if tok)
+    canonical_skills.discard("")
+    return canonical_skills, raw_tokens
+
+
+def _record_text_tokens(record: dict[str, Any]) -> set[str]:
+    parts: list[str] = []
+    for key in ("role", "title", "company", "name", "context", "overview", "description", "business_value", "issuer", "details"):
+        val = record.get(key)
+        if isinstance(val, str) and val.strip():
+            parts.append(val)
+    for list_key in ("skills", "tech_stack", "domain_tags", "responsibility_themes", "highlights", "bullets", "achievements"):
+        for entry in list(record.get(list_key) or []):
+            if isinstance(entry, dict):
+                parts.append(str(entry.get("text") or entry.get("name") or ""))
+                for sk in list(entry.get("skills") or []):
+                    parts.append(str(sk or ""))
+            elif isinstance(entry, str):
+                parts.append(entry)
+    for ev in list(record.get("evidence") or []):
+        if isinstance(ev, dict):
+            parts.append(str(ev.get("text") or ev.get("title") or ""))
+            for sk in list(ev.get("skills") or []):
+                parts.append(str(sk or ""))
+    return {tok for tok in re.findall(r"[a-z0-9+#.-]{2,}", " ".join(parts).casefold()) if tok}
+
+
 def _select_records_for_claims(
     records: list[dict[str, Any]],
     claims: list[dict[str, Any]],
+    *,
+    max_records: int | None = None,
+    allow_zero_claim_backfill: bool = True,
+    jd_tokens: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Map selected verified claims to canonical parent records without reranking."""
-    if not claims:
-        return deepcopy(records)
-    selected_aliases = {
+    """Map verified claims to bounded canonical records; use policy-bounded fallback on zero claims."""
+    clean_records = [record for record in records if isinstance(record, dict)]
+    if not clean_records:
+        return []
+    limit = len(clean_records) if max_records is None else max(0, int(max_records))
+    if limit == 0:
+        return []
+
+    if claims:
+        claim_by_alias: dict[str, list[dict[str, Any]]] = {}
+        for claim in claims:
+            for key in ("canonical_source_id", "source_ref", "evidence_id", "claim_id"):
+                alias = str(claim.get(key) or "").strip()
+                if alias:
+                    claim_by_alias.setdefault(alias, []).append(claim)
+        matched: list[tuple[tuple[int, float, int], dict[str, Any]]] = []
+        for idx, record in enumerate(clean_records):
+            aliases = _record_aliases(record)
+            supporting_claims = [c for alias in aliases for c in claim_by_alias.get(alias, [])]
+            if not supporting_claims:
+                continue
+            unique_claim_ids = {str(c.get("claim_id") or c.get("evidence_id") or id(c)) for c in supporting_claims}
+            best_score = max(_evidence_score_for_sort(c.get("score")) for c in supporting_claims)
+            matched.append(((-len(unique_claim_ids), -best_score, idx), deepcopy(record)))
+        matched.sort(key=lambda pair: pair[0])
+        return [record for _, record in matched[:limit]]
+
+    if not allow_zero_claim_backfill:
+        return []
+
+    tokens = jd_tokens or set()
+    scored: list[tuple[tuple[int, float, int], dict[str, Any]]] = []
+    for idx, record in enumerate(clean_records):
+        overlap = len(_record_text_tokens(record) & tokens) if tokens else 0
+        rec_score = _evidence_score_for_sort(record.get("priority") if record.get("priority") is not None else record.get("score"))
+        scored.append(((-overlap, -rec_score, idx), deepcopy(record)))
+    scored.sort(key=lambda pair: pair[0])
+    return [record for _, record in scored[:limit]]
+
+
+def _allocate_section_bullet_budgets(
+    records: list[dict[str, Any]],
+    claims: list[dict[str, Any]],
+    *,
+    section_budget: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Attach deterministic per-record bullet caps and prioritized evidence IDs."""
+    if not records:
+        return []
+    budget = section_budget if isinstance(section_budget, dict) else {}
+    total_cap = budget.get("max_bullets")
+    per_record_cap = budget.get("max_bullets_per_record")
+    if total_cap is None and per_record_cap is None:
+        return records
+
+    prioritized_ids = [
+        str(claim.get("evidence_id") or claim.get("claim_id") or "").strip()
+        for claim in claims
+        if str(claim.get("evidence_id") or claim.get("claim_id") or "").strip()
+    ]
+    claim_count_by_alias: dict[str, int] = {}
+    for claim in claims:
+        for key in ("canonical_source_id", "source_ref", "evidence_id", "claim_id"):
+            alias = str(claim.get(key) or "").strip()
+            if alias:
+                claim_count_by_alias[alias] = claim_count_by_alias.get(alias, 0) + 1
+
+    n = len(records)
+    effective_total = int(total_cap) if isinstance(total_cap, int) and total_cap >= 0 else n * int(per_record_cap or 4)
+    effective_per_record = int(per_record_cap) if isinstance(per_record_cap, int) and per_record_cap >= 0 else effective_total
+    allocations = [0] * n
+    remaining = effective_total
+    for idx in range(n):
+        if remaining <= 0 or effective_per_record <= 0:
+            break
+        allocations[idx] = 1
+        remaining -= 1
+
+    order = sorted(
+        range(n),
+        key=lambda idx: (
+            -sum(claim_count_by_alias.get(alias, 0) for alias in _record_aliases(records[idx])),
+            idx,
+        ),
+    )
+    while remaining > 0:
+        progressed = False
+        for idx in order:
+            if remaining <= 0:
+                break
+            if allocations[idx] < effective_per_record:
+                allocations[idx] += 1
+                remaining -= 1
+                progressed = True
+        if not progressed:
+            break
+
+    result: list[dict[str, Any]] = []
+    for idx, record in enumerate(records):
+        copy = deepcopy(record)
+        copy["_bullet_budget"] = allocations[idx]
+        if prioritized_ids:
+            copy["_prioritized_evidence_ids"] = list(prioritized_ids)
+        result.append(copy)
+    return result
+
+
+def _select_bounded_certifications(
+    records: list[dict[str, Any]],
+    claims: list[dict[str, Any]],
+    *,
+    max_records: int | None,
+    jd_tokens: set[str],
+) -> list[dict[str, Any]]:
+    meaningful = meaningful_certification_rows([r for r in records if isinstance(r, dict)])
+    if not meaningful:
+        return []
+    limit = len(meaningful) if max_records is None else max(0, int(max_records))
+    if limit == 0:
+        return []
+    claim_aliases = {
         str(claim.get(key) or "").strip()
         for claim in claims
         for key in ("canonical_source_id", "source_ref", "evidence_id", "claim_id")
         if str(claim.get(key) or "").strip()
     }
-    return [
-        deepcopy(record)
-        for record in records
-        if _record_aliases(record) & selected_aliases
-    ]
+    scored: list[tuple[tuple[int, int, int], dict[str, Any]]] = []
+    for idx, cert in enumerate(meaningful):
+        claimed = 1 if (_record_aliases(cert) & claim_aliases) else 0
+        overlap = len(_record_text_tokens(cert) & jd_tokens) if jd_tokens else 0
+        scored.append(((-claimed, -overlap, idx), deepcopy(cert)))
+    scored.sort(key=lambda pair: pair[0])
+    return [cert for _, cert in scored[:limit]]
+
+
+def _select_bounded_skills(
+    baseline_skills: list[Any],
+    *,
+    selected_records: list[dict[str, Any]],
+    approved_claims: list[dict[str, Any]],
+    jd_canonical_skills: set[str],
+    jd_tokens: set[str],
+    max_items: int | None,
+    config: dict[str, Any] | None,
+) -> list[Any]:
+    claim_skills: set[str] = set()
+    claim_evidence_ids: set[str] = set()
+    for claim in approved_claims:
+        ev_id = str(claim.get("evidence_id") or claim.get("claim_id") or "").strip()
+        if ev_id:
+            claim_evidence_ids.add(ev_id)
+    selected_evidence_ids = set(claim_evidence_ids)
+    for rec in selected_records:
+        for ev in list(rec.get("evidence") or []):
+            if isinstance(ev, dict) and str(ev.get("id") or "").strip():
+                selected_evidence_ids.add(str(ev.get("id")).strip())
+        for sk in list(rec.get("skills") or []) + list(rec.get("tech_stack") or []):
+            if str(sk or "").strip():
+                claim_skills.add(canonicalize_skill(str(sk), config or {}))
+
+    candidates = list(baseline_skills or [])
+    if not candidates:
+        seen_names: set[str] = set()
+        for rec in selected_records:
+            for sk in list(rec.get("skills") or []) + list(rec.get("tech_stack") or []):
+                name = str(sk or "").strip()
+                canon = canonicalize_skill(name, config or {})
+                if name and canon and canon not in seen_names:
+                    seen_names.add(canon)
+                    candidates.append({"name": name})
+
+    deduped: list[tuple[tuple[int, int, int, int], Any]] = []
+    seen_canon: set[str] = set()
+    for idx, item in enumerate(candidates):
+        if isinstance(item, dict):
+            name = str(item.get("name") or "").strip()
+            refs = {str(r).strip() for r in list(item.get("evidence_refs") or []) if str(r).strip()}
+        else:
+            name = str(item or "").strip()
+            refs = set()
+        if not name:
+            continue
+        canon = canonicalize_skill(name, config or {})
+        if not canon or canon in seen_canon:
+            continue
+        seen_canon.add(canon)
+        in_jd = 1 if (canon in jd_canonical_skills or name.casefold() in jd_tokens) else 0
+        in_claims = 1 if (canon in claim_skills or bool(refs & claim_evidence_ids)) else 0
+        in_selected = 1 if bool(refs & selected_evidence_ids) else 0
+        deduped.append(((-in_jd, -in_claims, -in_selected, idx), deepcopy(item)))
+    deduped.sort(key=lambda pair: pair[0])
+    limit = len(deduped) if max_items is None else max(0, int(max_items))
+    return [item for _, item in deduped[:limit]]
 
 
 def build_generation_preflight(
@@ -628,19 +864,104 @@ def build_cv_content_plan(
     claims_by_section: dict[str, list[dict[str, Any]]] = {}
     for claim in approved_claims:
         claims_by_section.setdefault(str(claim.get("target_section") or "summary"), []).append(claim)
+    jd_canonical_skills, jd_tokens = _jd_relevance_tokens(job, analysis_record, config)
+    section_budgets = policy.get("section_budget") or {}
+    exp_budget = section_budgets.get("experience") or {}
+    proj_budget = section_budgets.get("projects") or {}
+    edu_budget = section_budgets.get("education") or {}
+    cert_budget = section_budgets.get("certifications") or {}
+    skills_budget = section_budgets.get("skills") or {}
+    lang_budget = section_budgets.get("languages") or {}
+
+    selected_experiences = _allocate_section_bullet_budgets(
+        _select_records_for_claims(
+            baseline_records["experiences"],
+            claims_by_section.get("experience", []),
+            max_records=exp_budget.get("max_records"),
+            allow_zero_claim_backfill=bool(exp_budget.get("zero_claim_backfill", True)),
+            jd_tokens=jd_tokens,
+        ),
+        claims_by_section.get("experience", []),
+        section_budget=exp_budget,
+    )
+    selected_projects = _allocate_section_bullet_budgets(
+        _select_records_for_claims(
+            baseline_records["projects"],
+            claims_by_section.get("projects", []),
+            max_records=proj_budget.get("max_records"),
+            allow_zero_claim_backfill=bool(proj_budget.get("zero_claim_backfill", True)),
+            jd_tokens=jd_tokens,
+        ),
+        claims_by_section.get("projects", []),
+        section_budget=proj_budget,
+    )
+    edu_limit = edu_budget.get("max_records")
+    selected_education = deepcopy(
+        baseline_records["education"][:edu_limit]
+        if isinstance(edu_limit, int) and edu_limit >= 0
+        else baseline_records["education"]
+    )
+    selected_certifications = _select_bounded_certifications(
+        baseline_records["certifications"],
+        claims_by_section.get("certifications", []),
+        max_records=cert_budget.get("max_records"),
+        jd_tokens=jd_tokens,
+    )
+    selected_skills = _select_bounded_skills(
+        baseline_records["skills"],
+        selected_records=[*selected_experiences, *selected_projects],
+        approved_claims=approved_claims,
+        jd_canonical_skills=jd_canonical_skills,
+        jd_tokens=jd_tokens,
+        max_items=skills_budget.get("max_items"),
+        config=config,
+    )
+    lang_limit = lang_budget.get("max_records")
+    selected_languages = deepcopy(
+        baseline_records["languages"][:lang_limit]
+        if isinstance(lang_limit, int) and lang_limit >= 0
+        else baseline_records["languages"]
+    )
     section_records = {
-        # Education, certifications, skills, and languages remain source-driven.
-        "education": baseline_records["education"],
-        "certifications": baseline_records["certifications"],
-        "skills": baseline_records["skills"],
-        "languages": baseline_records["languages"],
+        "education": selected_education,
+        "certifications": selected_certifications,
+        "skills": selected_skills,
+        "languages": selected_languages,
         "publications": baseline_records["publications"],
-        "experience": _select_records_for_claims(
-            baseline_records["experiences"], claims_by_section.get("experience", [])
-        ),
-        "projects": _select_records_for_claims(
-            baseline_records["projects"], claims_by_section.get("projects", [])
-        ),
+        "experience": selected_experiences,
+        "projects": selected_projects,
+    }
+    selected_record_ids = {
+        section: [
+            str(
+                row.get("canonical_record_id")
+                or row.get("record_id")
+                or row.get("id")
+                or row.get("name")
+                or row.get("role")
+                or row.get("degree")
+                or row.get("title")
+                or ""
+            ).strip()
+            if isinstance(row, dict)
+            else str(row).strip()
+            for row in rows
+            if (isinstance(row, dict) or str(row).strip())
+        ]
+        for section, rows in section_records.items()
+        if rows
+    }
+    approved_evidence_ids = [str(item["evidence_id"]) for item in approved_claims]
+    record_bullet_budgets = {
+        section: [
+            {
+                "record_id": str(rec.get("id") or rec.get("record_id") or rec.get("canonical_record_id") or idx),
+                "max_bullets": rec.get("_bullet_budget"),
+            }
+            for idx, rec in enumerate(section_records[section])
+            if isinstance(rec, dict) and rec.get("_bullet_budget") is not None
+        ]
+        for section in ("experience", "projects")
     }
     plan = {
         "schema_version": CV_CONTENT_PLAN_VERSION,
@@ -659,7 +980,13 @@ def build_cv_content_plan(
         "records_selected_for_render": section_records,
         "render_records": deepcopy(section_records),
         "selection_authority": {
-            section: "explicit_nonempty_selection" if claims_by_section.get(section) else "source_driven"
+            section: (
+                "explicit_nonempty_selection"
+                if claims_by_section.get(section)
+                else "explicit_empty_selection"
+                if not section_records.get(section)
+                else "source_driven"
+            )
             for section in section_records
         },
         "claims_selected_for_render": deepcopy(approved_claims),
@@ -702,15 +1029,18 @@ def build_cv_content_plan(
             "sources": audit_sources,
             "analysis_input_fingerprint": str(analysis_record.get("analysis_input_fingerprint") or ""),
             "selected_evidence_ids": [str(item.get("evidence_id") or item.get("claim_id") or "") for item in evidence],
+            "approved_evidence_ids": list(approved_evidence_ids),
+            "selected_record_ids": selected_record_ids,
             "unsupported_requirement_refs": [item["requirement"] for item in unsupported if item["requirement"]],
         },
-        "approved_evidence_ids": [str(item["evidence_id"]) for item in approved_claims],
+        "approved_evidence_ids": approved_evidence_ids,
         "approved_claims": approved_claims,
         "supported_requirements": sorted({req for item in approved_claims for req in item["supports_requirements"]}),
         "target_section": "full_document",
         "space_budget": {
             "max_summary_lines": DEFAULT_MAX_SUMMARY_LINES,
             "section_claim_limits": dict(section_claim_limits),
+            "record_bullet_budgets": record_bullet_budgets,
             "page_count": 1,
             "page_fit_status": "unverified",
             "enabled_sections": sorted(_get_enabled_section_names(config or {})),
@@ -1760,15 +2090,29 @@ def _backfill_required_sections_from_profile(
     def is_selected_plain_language(value: Any) -> bool:
         return selection_state == "LEGACY_UNAVAILABLE"
 
-    if "skills" in repair_keys:
+    composition_plan = structured_cv.get("composition_plan")
+    selected_render_records = (
+        composition_plan.get("records_selected_for_render")
+        if isinstance(composition_plan, dict) and isinstance(composition_plan.get("records_selected_for_render"), dict)
+        else {}
+    )
+
+    if "skills" in repair_keys and not (
+        "skills" in selected_render_records and not selected_render_records.get("skills")
+    ):
+        source_skills = (
+            list(selected_render_records.get("skills") or [])
+            if "skills" in selected_render_records
+            else list(profile.get("skills") or [])
+        )
         profile_skills: list[str] = []
-        for item in list(profile.get("skills") or []):
+        for item in source_skills:
             if isinstance(item, dict):
-                if not is_selected_profile_entry(item):
+                if "skills" not in selected_render_records and not is_selected_profile_entry(item):
                     continue
                 value = str(item.get("name") or "").strip()
             else:
-                if not is_selected_plain_skill(item):
+                if "skills" not in selected_render_records and not is_selected_plain_skill(item):
                     continue
                 value = str(item).strip()
             if value:
@@ -1778,34 +2122,34 @@ def _backfill_required_sections_from_profile(
             sections["skills"] = {"groups": [{"label": "Core Skills", "items": unique_skills}]}
             repaired_keys.append("skills")
 
-    composition_plan = structured_cv.get("composition_plan")
-    selected_render_records = (
-        composition_plan.get("records_selected_for_render")
-        if isinstance(composition_plan, dict) and isinstance(composition_plan.get("records_selected_for_render"), dict)
-        else {}
-    )
-
     if "experience" in repair_keys and not (
         "experience" in selected_render_records and not selected_render_records.get("experience")
     ):
         existing_experience = list(sections.get("experience") or [])
         if not existing_experience:
             fallback_experience: list[dict[str, Any]] = []
-            eligible_experiences = [
-                exp
-                for exp in list(profile.get("experiences") or [])
-                if isinstance(exp, dict) and is_selected_profile_entry(exp)
-            ]
+            if "experience" in selected_render_records:
+                eligible_experiences = [
+                    exp for exp in list(selected_render_records.get("experience") or [])
+                    if isinstance(exp, dict)
+                ]
+            else:
+                eligible_experiences = [
+                    exp
+                    for exp in list(profile.get("experiences") or [])
+                    if isinstance(exp, dict) and is_selected_profile_entry(exp)
+                ]
             for exp in eligible_experiences[:3]:
                 if not isinstance(exp, dict):
                     continue
+                bullet_cap = int(exp.get("_bullet_budget")) if isinstance(exp.get("_bullet_budget"), int) and exp.get("_bullet_budget") >= 0 else 2
                 nested_evidence = selected_nested_evidence(exp)
                 if nested_evidence:
                     bullet_texts = [
                         str(item.get("text") or item.get("title") or "").strip()
                         for item in nested_evidence
                         if str(item.get("text") or item.get("title") or "").strip()
-                    ][:2]
+                    ][:bullet_cap]
                 else:
                     bullet_texts = [
                         (
@@ -1819,7 +2163,7 @@ def _backfill_required_sections_from_profile(
                             if isinstance(item, dict)
                             else str(item).strip()
                         )
-                    ][:2]
+                    ][:bullet_cap]
                 has_experience_metadata = any(
                     str(exp.get(key) or "").strip()
                     for key in ("role", "company", "start", "end", "location")
@@ -1846,27 +2190,35 @@ def _backfill_required_sections_from_profile(
         existing_projects = list(sections.get("projects") or [])
         if not existing_projects:
             fallback_projects: list[dict[str, Any]] = []
-            eligible_projects = [
-                project
-                for project in list(profile.get("projects") or [])
-                if isinstance(project, dict) and is_selected_profile_entry(project)
-            ]
+            if "projects" in selected_render_records:
+                eligible_projects = [
+                    project
+                    for project in list(selected_render_records.get("projects") or [])
+                    if isinstance(project, dict)
+                ]
+            else:
+                eligible_projects = [
+                    project
+                    for project in list(profile.get("projects") or [])
+                    if isinstance(project, dict) and is_selected_profile_entry(project)
+                ]
             for project in eligible_projects[:3]:
                 if not isinstance(project, dict):
                     continue
+                bullet_cap = int(project.get("_bullet_budget")) if isinstance(project.get("_bullet_budget"), int) and project.get("_bullet_budget") >= 0 else 2
                 nested_evidence = selected_nested_evidence(project)
                 if nested_evidence:
                     bullets = [
                         str(item.get("text") or item.get("title") or "").strip()
                         for item in nested_evidence
                         if str(item.get("text") or item.get("title") or "").strip()
-                    ][:2]
+                    ][:bullet_cap]
                 else:
                     bullets = [
                         str(item).strip()
                         for item in list(project.get("highlights") or project.get("bullets") or [])
                         if str(item).strip()
-                    ][:2]
+                    ][:bullet_cap]
                 if not bullets:
                     continue
                 fallback_projects.append(
@@ -2951,56 +3303,65 @@ def _apply_final_artifact_contract(
     )
     max_pages = int((((config.get("cv") or {}).get("validation") or {}).get("max_pages") or 1))
     measured_overflow = (
-        str((render_acceptance or {}).get("render_status") or "").strip().lower() in {"pass", "rendered"}
+        str((render_acceptance or {}).get("renderer_status") or (render_acceptance or {}).get("render_status") or "").strip().lower() in {"pass", "rendered"}
         and int((render_acceptance or {}).get("page_count") or 0) > max_pages
     )
     if not final_ok and content_valid and measured_overflow:
         before_support = render_item_requirement_support(structured_cv, provenance)
         trim_plan = content_plan
-        trimmed_result = trim_structured_cv_for_page_fit(
-            structured_cv,
-            provenance,
-            content_plan=trim_plan if isinstance(trim_plan, dict) and trim_plan.get("schema_version") == "cv_content_plan_v1" else None,
-        )
-        trimmed = trimmed_result[0] if isinstance(trimmed_result, tuple) else trimmed_result
-        trimmed_markdown = render_cv_markdown(trimmed, config)
-        trimmed_artifact = None
-        if artifact_capture is not None:
-            trimmed_artifact = artifact_capture(
-                {
-                    "attempt_kind": "trim",
-                    "markdown": trimmed_markdown,
-                    "structured_cv": trimmed,
-                }
+        current_cv = structured_cv
+        current_pages = int((render_acceptance or {}).get("page_count") or 0)
+        trim_count = 0
+        for _ in range(6):
+            trimmed_result = trim_structured_cv_for_page_fit(
+                current_cv,
+                provenance,
+                content_plan=trim_plan if isinstance(trim_plan, dict) and trim_plan.get("schema_version") == "cv_content_plan_v1" else None,
             )
-        grounding = _build_validation_grounding_payload(
-            analysis_record,
-            dict(analysis_record.get("job_snapshot") or {}),
-            evidence_payload,
-            list(analysis_record.get("evidence_used") or []),
-        )
-        trimmed_validation = _run_generation_validations(
-            trimmed_markdown,
-            profile=profile,
-            config=config,
-            structured_cv=trimmed,
-            analysis_grounding=grounding,
-        )
-        if artifact_capture is not None and trimmed_artifact is not None:
-            artifact_capture(
-                {
-                    "attempt_id": trimmed_artifact.get("attempt_id"),
-                    "attempt_number": trimmed_artifact.get("attempt_number"),
-                    "attempt_kind": "trim",
-                    "artifact_path": trimmed_artifact.get("artifact_path"),
-                    "content_checksum": trimmed_artifact.get("content_checksum"),
-                    "markdown": trimmed_markdown,
-                    "artifact_status": "failed" if trimmed_validation.get("validation_execution_failed") else None,
-                    "validation": trimmed_validation,
-                }
+            trimmed = trimmed_result[0] if isinstance(trimmed_result, tuple) else trimmed_result
+            if trimmed == current_cv:
+                break
+            trimmed_markdown = render_cv_markdown(trimmed, config)
+            trimmed_artifact = None
+            if artifact_capture is not None:
+                trimmed_artifact = artifact_capture(
+                    {
+                        "attempt_kind": "trim",
+                        "markdown": trimmed_markdown,
+                        "structured_cv": trimmed,
+                    }
+                )
+            grounding = _build_validation_grounding_payload(
+                analysis_record,
+                dict(analysis_record.get("job_snapshot") or {}),
+                evidence_payload,
+                list(analysis_record.get("evidence_used") or []),
             )
-        after_support = render_item_requirement_support(trimmed, provenance)
-        if trimmed_validation.get("valid") and before_support == after_support and trimmed != structured_cv:
+            trimmed_validation = _run_generation_validations(
+                trimmed_markdown,
+                profile=profile,
+                config=config,
+                structured_cv=trimmed,
+                analysis_grounding=grounding,
+            )
+            if artifact_capture is not None and trimmed_artifact is not None:
+                artifact_capture(
+                    {
+                        "attempt_id": trimmed_artifact.get("attempt_id"),
+                        "attempt_number": trimmed_artifact.get("attempt_number"),
+                        "attempt_kind": "trim",
+                        "artifact_path": trimmed_artifact.get("artifact_path"),
+                        "content_checksum": trimmed_artifact.get("content_checksum"),
+                        "markdown": trimmed_markdown,
+                        "artifact_status": "failed" if trimmed_validation.get("validation_execution_failed") else None,
+                        "validation": trimmed_validation,
+                    }
+                )
+            after_support = render_item_requirement_support(trimmed, provenance)
+            if not (trimmed_validation.get("valid") and before_support == after_support):
+                break
+            trim_count += 1
+            current_cv = trimmed
             try:
                 trimmed_render = render_cv_native_acceptance(
                     _render_payload_with_content_plan(trimmed, trim_plan),
@@ -3017,13 +3378,10 @@ def _apply_final_artifact_contract(
                     "error_message": str(exc),
                 }
             _capture_render_artifact(trimmed_render, trimmed_validation, markdown_artifact=trimmed_artifact, attempt_kind="trim")
-            finalized["trim_attempt_count"] = 1
-            if final_artifact_acceptance_passes(
-                content_valid=True,
-                render_acceptance=trimmed_render,
-                content_checksum=hashlib.sha256(trimmed_markdown.encode("utf-8")).hexdigest(),
-                artifact_bytes=_render_artifact_bytes(trimmed_render),
-            ):
+            finalized["trim_attempt_count"] = trim_count
+            trimmed_pages = int((trimmed_render or {}).get("page_count") or 0)
+            if trimmed_pages and (current_pages == 0 or trimmed_pages <= current_pages):
+                current_pages = trimmed_pages
                 structured_cv = trimmed
                 markdown = trimmed_markdown
                 finalized["structured_cv_final"] = structured_cv
@@ -3031,7 +3389,16 @@ def _apply_final_artifact_contract(
                 finalized["validation"] = trimmed_validation
                 content_valid = True
                 render_acceptance = trimmed_render
+            if final_artifact_acceptance_passes(
+                content_valid=True,
+                render_acceptance=trimmed_render,
+                content_checksum=hashlib.sha256(trimmed_markdown.encode("utf-8")).hexdigest(),
+                artifact_bytes=_render_artifact_bytes(trimmed_render),
+            ):
                 final_ok = True
+                break
+            if str((trimmed_render or {}).get("renderer_status") or "").strip().lower() != "rendered" or (trimmed_pages and trimmed_pages <= max_pages):
+                break
     finalized["render_acceptance"] = render_acceptance
     finalized["page_fit_status"] = render_acceptance.get("page_fit_status") if isinstance(render_acceptance, dict) else None
     finalized["artifact_checksum"] = render_acceptance.get("artifact_checksum") if isinstance(render_acceptance, dict) else None

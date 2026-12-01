@@ -958,3 +958,53 @@ def test_retry_fallback_preserves_selected_evidence_scope(monkeypatch) -> None:
     assert [
         item["company"] for item in repaired_cv["sections"]["experience"]
     ] == ["ACME"]
+
+
+
+def test_build_cv_content_plan_enforces_budgets_on_zero_claims_and_distinguishes_audit_ids() -> None:
+    from fitcv.agentic_cv_generation import build_cv_content_plan
+
+    profile = {
+        "name": "Test Candidate",
+        "experiences": [
+            {"id": f"exp-{i}", "role": f"Role {i}", "company": f"Co {i}", "bullets": [f"Did SQL work {i}.{j}" for j in range(6)]}
+            for i in range(4)
+        ],
+        "projects": [
+            {"id": f"proj-{i}", "name": f"Project {i}", "highlights": [f"Highlight {i}.{j}" for j in range(5)]}
+            for i in range(5)
+        ],
+        "certifications": [
+            {"id": f"cert-{i}", "name": f"Cert {i}", "issuer": "Org", "year": "2025"}
+            for i in range(5)
+        ],
+        "skills": [{"name": f"skill-{i}", "category": "programming"} for i in range(30)],
+        "languages": [{"id": "lang-1", "name": "English", "level": "Fluent"}],
+    }
+    plan = build_cv_content_plan(
+        job={"title": "Analytics Engineer", "required_skills": ["SQL"]},
+        analysis_record={
+            "evidence_payload": [
+                {"evidence_id": "raw-ev-1", "text": "Unverified evidence 1"},
+                {"evidence_id": "raw-ev-2", "text": "Unverified evidence 2"},
+            ],
+            "requirement_coverage": [],
+            "gap_summary": {"missing_skills": []},
+            "ranking_cv_handoff": {"handoff_fingerprint": "handoff-1"},
+        },
+        profile=profile,
+        config={"cv": {"preset": "mycvs", "renderer": {"strategy": "mycvs_v1"}}},
+    )
+
+    selected = plan["records_selected_for_render"]
+    assert len(selected["experience"]) == 2
+    assert len(selected["projects"]) == 2
+    assert len(selected["certifications"]) == 3
+    assert len(selected["skills"]) == 20
+    assert len(selected["languages"]) == 1
+    assert sum(rec["_bullet_budget"] for rec in selected["experience"]) <= 5
+    assert sum(rec["_bullet_budget"] for rec in selected["projects"]) <= 4
+    audit = plan["audit_metadata"]
+    assert audit["selected_evidence_ids"] == ["raw-ev-1", "raw-ev-2"]
+    assert audit["approved_evidence_ids"] == []
+    assert "experience" in audit["selected_record_ids"]

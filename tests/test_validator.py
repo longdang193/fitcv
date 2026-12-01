@@ -24,6 +24,7 @@ from fitcv.validator import (
     check_length_constraints,
     check_project_existence,
     check_skill_provenance,
+    _extract_skill_section_tokens,
     run_all_validations,
     validate_output,
 )
@@ -69,6 +70,11 @@ def test_validate_output_empty_required_sections() -> None:
     """No required sections → always valid."""
     result = validate_output("any text", [])
     assert result["valid"] is True
+
+
+def test_skill_projection_ignores_combined_certifications_row() -> None:
+    cv = "## Skills\n**Analytics:** Python, SQL\n**Certifications:** Azure AI Engineer (Microsoft, Mar 2026)"
+    assert _extract_skill_section_tokens(cv) == ["Python", "SQL"]
 
 
 def test_validate_output_returns_full_schema() -> None:
