@@ -23,7 +23,7 @@ import math
 from dataclasses import dataclass
 from typing import Any, Mapping
 
-from fitcv.candidate import runtime_profile_value
+from fitcv.candidate import canonical_candidate_checksum, runtime_profile_value
 
 
 RANKING_AI_SCORE_PROMPT_SCHEMA_VERSION = "ranking_ai_score_prompt_v2"
@@ -341,6 +341,14 @@ def build_stage_6_to_7_handoff(
     confirmed_gaps = row.get("confirmed_gaps") or gaps
     confirmed_unknowns = row.get("confirmed_unknowns") or row.get("unknowns") or []
     clause_coverage = row.get("clause_coverage") or row.get("coverage") or row.get("coverage_summary") or {}
+    profile_revision = row.get("candidate_profile_revision") or runtime_profile_value(
+        profile or {},
+        "candidate_profile_revision",
+        runtime_profile_value(profile or {}, "revision"),
+    )
+    if not str(profile_revision or "").strip() and profile:
+        profile_checksum = runtime_profile_value(profile or {}, "checksum") or canonical_candidate_checksum(dict(profile))
+        profile_revision = f"checksum:{profile_checksum}"
     handoff = Stage6To7Handoff(
         job_identity=str(row.get("job_identity") or row.get("canonical_job_identity") or row.get("job_url") or row.get("raw_job_fingerprint") or ""),
         job_url=str(row.get("job_url") or ""),
@@ -357,7 +365,7 @@ def build_stage_6_to_7_handoff(
         baseline_rank=int(row["baseline_rank"]) if row.get("baseline_rank") is not None else None,
         final_rank=int(row["final_rank"]) if row.get("final_rank") is not None else None,
         candidate_profile_id=str(row.get("candidate_profile_id") or runtime_profile_value(profile or {}, "candidate_profile_id") or ""),
-        candidate_profile_revision=str(row.get("candidate_profile_revision") or runtime_profile_value(profile or {}, "candidate_profile_revision", runtime_profile_value(profile or {}, "revision")) or ""),
+        candidate_profile_revision=str(profile_revision or ""),
         contract_versions={"ranking": str(row.get("ranking_contract_version") or row.get("ranking_policy_version") or "ranking_score_v1"), "shortlist": str(row.get("shortlist_contract_version") or row.get("admission_contract_version") or SHORTLIST_REQUIREMENT_CONTRACT_VERSION)},
         fingerprints={key: str(row.get(key) or "") for key in ("raw_job_fingerprint", "ranking_contract_fingerprint", "eligibility_policy_fingerprint") if str(row.get(key) or "")},
         model_provenance=dict(row.get("model_provenance") or {"provider": row.get("ai_provider"), "model": row.get("ai_model") or row.get("model"), "prompt_version": row.get("prompt_version")}),

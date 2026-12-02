@@ -1,5 +1,6 @@
 import pytest
 
+from fitcv.candidate import canonical_candidate_checksum
 from fitcv.contracts import (
     build_coverage_fingerprints,
     build_stage_6_to_7_failure,
@@ -26,6 +27,16 @@ def test_stage6_handoff_round_trips_and_validates():
     profile = {"candidate_profile_id": "candidate-1", "revision": "r1"}
     payload = build_stage_6_to_7_handoff(_job(), profile=profile)
     assert deserialize_stage_6_to_7_handoff(payload)["handoff_fingerprint"] == payload["handoff_fingerprint"]
+    assert validate_stage_6_to_7_handoff(payload, job=_job(), profile=profile)["final_rank"] == 1
+
+def test_stage6_handoff_uses_profile_checksum_when_revision_is_unmanaged():
+    profile = {"name": "Candidate", "experiences": []}
+
+    payload = build_stage_6_to_7_handoff(_job(), profile=profile)
+
+    assert payload["candidate_profile_revision"] == (
+        f"checksum:{canonical_candidate_checksum(profile)}"
+    )
     assert validate_stage_6_to_7_handoff(payload, job=_job(), profile=profile)["final_rank"] == 1
 
 def test_stage6_handoff_rejects_missing_and_conflicting_fields():
