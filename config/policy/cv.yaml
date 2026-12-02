@@ -48,10 +48,11 @@ cv:
     skills:
       enabled: true
       display_mode: grouped
+      max_items: 10
     certifications:
       enabled: true
-      display_mode: combined_with_skills
-      max_items: 5
+      display_mode: standalone
+      max_items: 3
     projects:
       enabled: true
     publications:

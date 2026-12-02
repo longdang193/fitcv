@@ -55,6 +55,7 @@ from fitcv.cv_generator import (
     _project_section_record_prose,
     _get_enabled_section_names,
     _resolve_template_path,
+    _resolve_mycvs_language_level,
     _canonical_render_item_key,
     _render_config_fingerprint,
     _template_sha256,
@@ -462,15 +463,14 @@ def _allocate_section_bullet_budgets(
                 claim_count_by_alias[alias] = claim_count_by_alias.get(alias, 0) + 1
 
     n = len(records)
-    effective_total = int(total_cap) if isinstance(total_cap, int) and total_cap >= 0 else n * int(per_record_cap or 4)
-    effective_per_record = int(per_record_cap) if isinstance(per_record_cap, int) and per_record_cap >= 0 else effective_total
-    allocations = [0] * n
-    remaining = effective_total
-    for idx in range(n):
-        if remaining <= 0 or effective_per_record <= 0:
-            break
-        allocations[idx] = 1
-        remaining -= 1
+    minimum_per_record = budget.get("min_bullets_per_record", 1)
+    minimum_per_record = max(0, int(minimum_per_record)) if isinstance(minimum_per_record, int) else 1
+    effective_per_record = int(per_record_cap) if isinstance(per_record_cap, int) and per_record_cap >= 0 else max(minimum_per_record, 4)
+    minimum_total = min(effective_per_record, minimum_per_record) * n
+    effective_total = int(total_cap) if isinstance(total_cap, int) and total_cap >= 0 else n * effective_per_record
+    effective_total = min(n * effective_per_record, max(minimum_total, effective_total))
+    allocations = [min(effective_per_record, minimum_per_record)] * n
+    remaining = max(0, effective_total - sum(allocations))
 
     order = sorted(
         range(n),
@@ -903,7 +903,7 @@ def build_cv_content_plan(
         _select_records_for_claims(
             baseline_records["projects"],
             claims_by_section.get("projects", []),
-            max_records=proj_budget.get("max_records"),
+            max_records=min(2, int(proj_budget.get("max_records", 3))) if not claims_by_section.get("projects") else proj_budget.get("max_records"),
             allow_zero_claim_backfill=bool(proj_budget.get("zero_claim_backfill", True)),
             min_backfill_records=2,
             jd_tokens=jd_tokens,
@@ -2288,7 +2288,7 @@ def _backfill_required_sections_from_profile(
             for lang in eligible_languages[:5]:
                 if isinstance(lang, dict):
                     name = str(lang.get("name") or "").strip()
-                    level = str(lang.get("level") or "").strip() or None
+                    level = _resolve_mycvs_language_level(lang)
                 else:
                     name = str(lang).strip()
                     level = None

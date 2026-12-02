@@ -660,7 +660,7 @@ def test_cross_boundary_mycvs_pipeline_persists_only_accepted_one_page_artifact(
                 }
             ],
             "certifications": [{"name": "Cloud Data Engineer", "issuer": "Example Institute", "year": "2024"}],
-            "skills": {"groups": [{"label": "Core", "items": ["SQL", "Python", "Power BI"]}]},
+            "skills": {"groups": [{"label": "Tools & Frameworks", "items": ["SQL", "Python", "Power BI"]}]},
         }
     )
 
@@ -670,6 +670,7 @@ def test_cross_boundary_mycvs_pipeline_persists_only_accepted_one_page_artifact(
     visible_markdown = re.sub(r"<!--.*?-->", "", markdown, flags=re.DOTALL)
     assert "ev-exp-1" not in visible_markdown
     assert "Not provided" not in visible_markdown
+    assert sum(line.startswith("**") and "Analytics Platform" in line for line in visible_markdown.splitlines()) == 1
 
     render_acceptance = render_cv_native_acceptance(document, config, output_dir=tmp_path, artifact_name="cross-boundary")
     assert render_acceptance["renderer_status"] == "rendered"

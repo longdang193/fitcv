@@ -39,6 +39,7 @@ from fitcv.cv_generator import (
     project_authorized_profile,
     render_cv_markdown,
     render_cv_native_acceptance,
+    render_item_requirement_support,
     render_proof_matches,
     serialize_mycvs_v1,
     validate_mycvs_v1_markdown,
@@ -2498,10 +2499,11 @@ def test_mycvs_v1_serializer_matches_sanitized_golden_structure() -> None:
                     "url": "https://example.test/cert",
                 }
             ],
-            "skills": {"groups": [{"label": "Tools", "items": ["Python", "SQL"]}]},
+            "skills": {"groups": [{"label": "Tools & Frameworks", "items": ["Python", "SQL"]}]},
         }
     )
 
+    document["composition_plan"] = {"schema_version": "cv_content_plan_v1", "section_budget": {}, "audit_metadata": {}}
     rendered = serialize_mycvs_v1(document)
     fixture = Path("tests/fixtures/mycvs_v1_golden.md").read_text(encoding="utf-8")
     stable_lines = [line for line in fixture.splitlines() if not line.startswith("<!-- mycvs_v1")]
@@ -2782,9 +2784,11 @@ def test_mycvs_v1_policy_diagnoses_legacy_certification_controls_without_suppres
     }
     assert policy["section_budget"]["summary"] == {"min_sentences": 2, "max_sentences": 4}
     assert policy["section_budget"]["certifications"]["max_records"] == 1
-    assert policy["section_budget"]["certifications"]["display_mode"] == "combined_with_skills"
+    assert policy["section_budget"]["certifications"]["display_mode"] == "standalone"
+    assert "mycvs_v1 forces standalone certificate display" in policy["legacy_setting_diagnostics"]
     assert policy["legacy_setting_diagnostics"] == [
-        "mycvs_v1 ignores cv.composition.certifications.enabled; presence is source-driven"
+        "mycvs_v1 ignores cv.composition.certifications.enabled; presence is source-driven",
+        "mycvs_v1 forces standalone certificate display",
     ]
     assert policy["section_policy"]["certifications"]["presence"] == "source_driven"
     assert policy["section_policy"]["certifications"]["validation"] == "canonical_records_bounded_by_budget_and_display_mode"
@@ -3235,6 +3239,14 @@ def test_prose_projection_and_merge_enforce_bullet_budget_and_omit_unauthorized_
     assert "**Languages:** English (Fluent), German (B2)" in rendered
     assert "## Languages" not in rendered
     assert validate_mycvs_v1_markdown(rendered, content_plan=plan)["valid"] is True
+    invalid_payload = rendered.replace("**Programming:**", "**Core:**", 1).rsplit("<!-- mycvs_v1:", 1)
+    payload = invalid_payload[0]
+    footer = "<!-- mycvs_v1:" + invalid_payload[1]
+    old_hash = cv_generator_module.re.search(r"content_sha256=([0-9a-f]{64})", footer).group(1)
+    new_hash = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    valid_checksum_invalid_content = payload + footer.replace(old_hash, new_hash, 1)
+    with pytest.raises(ValueError, match="Skills labels must use the canonical categories"):
+        validate_mycvs_v1_markdown(valid_checksum_invalid_content, content_plan=plan)
 
 
 def test_structured_generation_prompt_omits_rigid_3_to_5_bullet_rule() -> None:
@@ -3272,9 +3284,68 @@ def test_trim_structured_cv_trims_excess_bullets_without_dropping_canonical_reco
         {"canonical_record_id": "proj-1", "name": "FitCV", "bullets": ["P1", "P2"]}
     ]
     trimmed, changes = trim_structured_cv_for_page_fit(doc, content_plan=plan)
-    assert changes == ["trimmed_bullet_experience:exp-1"]
-    assert len(trimmed["sections"]["experience"][0]["bullets"]) == 2
+    assert changes == []
+    assert len(trimmed["sections"]["experience"][0]["bullets"]) == 3
     assert len(trimmed["sections"]["projects"][0]["bullets"]) == 2
+    overflow = deepcopy(doc)
+    overflow["sections"]["experience"][0]["bullets"] = [f"E{i}" for i in range(6)]
+    overflow["sections"]["projects"][0]["bullets"] = [f"P{i}" for i in range(4)]
+    overflow, first_change = trim_structured_cv_for_page_fit(overflow, content_plan=plan)
+    assert first_change == ["trimmed_bullet_experience:exp-1"]
+    assert len(overflow["sections"]["experience"][0]["bullets"]) == 5
+    overflow, second_change = trim_structured_cv_for_page_fit(overflow, content_plan=plan)
+    assert second_change == ["trimmed_bullet_projects:proj-1"]
+    assert len(overflow["sections"]["projects"][0]["bullets"]) == 3
+
+
+def test_page_fit_trim_reduces_at_cap_bullets_to_supported_floors() -> None:
+    plan = {
+        "schema_version": "cv_content_plan_v1",
+        "records_selected_for_render": {
+            "experiences": [{"id": "exp-1", "role": "Analyst", "company": "Acme"}],
+            "projects": [{"id": "proj-1", "name": "FitCV"}],
+            "certifications": [],
+        },
+    }
+    doc = build_empty_structured_cv(
+        jd={"title": "Analyst"},
+        profile={"name": "Test Candidate"},
+        config={"cv": {"renderer": {"strategy": "mycvs_v1"}}},
+        fit_classification="strong",
+    )
+    doc["sections"]["experience"] = [
+        {"canonical_record_id": "exp-1", "role": "Analyst", "company": "Acme", "bullets": [f"E{i}" for i in range(5)]}
+    ]
+    doc["sections"]["projects"] = [
+        {"canonical_record_id": "proj-1", "name": "FitCV", "bullets": [f"P{i}" for i in range(3)]}
+    ]
+
+    provenance = [
+        {
+            "canonical_item_key": cv_generator_module._canonical_render_item_key("experience", doc["sections"]["experience"][0]),
+            "supported_requirement_ids": ["req-exp"],
+        },
+        {
+            "canonical_item_key": cv_generator_module._canonical_render_item_key("projects", doc["sections"]["projects"][0]),
+            "supported_requirement_ids": ["req-project"],
+        },
+    ]
+    supported_before = render_item_requirement_support(doc, provenance)
+    trimmed, changes = trim_structured_cv_for_page_fit(doc, content_plan=plan)
+
+    assert render_item_requirement_support(trimmed, provenance) == supported_before
+    assert changes == ["trimmed_bullet_experience:exp-1"]
+    assert len(trimmed["sections"]["experience"][0]["bullets"]) == 4
+    assert len(trimmed["sections"]["projects"][0]["bullets"]) == 3
+    trimmed, _ = trim_structured_cv_for_page_fit(trimmed, content_plan=plan)
+    trimmed, changes = trim_structured_cv_for_page_fit(trimmed, content_plan=plan)
+    assert changes == ["trimmed_bullet_projects:proj-1"]
+    assert render_item_requirement_support(trimmed, provenance) == supported_before
+    assert len(trimmed["sections"]["experience"][0]["bullets"]) == 3
+    assert len(trimmed["sections"]["projects"][0]["bullets"]) == 2
+    unchanged, changes = trim_structured_cv_for_page_fit(trimmed, content_plan=plan)
+    assert changes == []
+    assert unchanged == trimmed
 
 
 def _visible_markdown_only(markdown: str) -> str:
@@ -3455,6 +3526,9 @@ def test_mycvs_required_output_contract_matches_expected_fixture() -> None:
     rendered = render_cv_markdown(normalized, config)
     expected = Path("tests/fixtures/mycvs_v1_expected.md").read_text(encoding="utf-8")
     assert _visible_markdown_only(rendered) == _visible_markdown_only(expected)
+    focus_line = next(line for line in rendered.splitlines() if line.startswith("Focus:"))
+    assert focus_line == "Focus: Power BI, Power Query, DAX, KPI reporting"
+    assert len(cv_generator_module._normalize_certificate_focus(focus_line)) == 4
     assert validate_mycvs_v1_markdown(rendered, content_plan=plan)["valid"] is True
 
 
@@ -3528,3 +3602,70 @@ def test_mycvs_skill_cap_four_groups_languages_and_linked_certs() -> None:
     assert "**Languages:**" in rendered
     non_lang_count = sum(len(g["items"]) for g in groups if g["label"] != "Languages")
     assert non_lang_count == 12
+
+
+def test_mycvs_policy_clamps_contract_bounds_and_project_projection() -> None:
+    policy = resolve_mycvs_v1_policy({"cv": {"composition": {
+        "projects": {"max_records": 9, "zero_claim_backfill": False},
+        "skills": {"max_items": 50},
+        "experience": {"max_bullets_per_record": 1},
+    }}})
+    assert policy["section_budget"]["projects"]["max_records"] == 3
+    assert policy["section_budget"]["projects"]["zero_claim_backfill"] is True
+    assert policy["section_budget"]["skills"]["max_items"] == 10
+    assert policy["section_budget"]["experience"]["max_bullets_per_record"] == 3
+    assert len(policy["legacy_setting_diagnostics"]) >= 3
+
+    sections = _canonical_profile_sections({
+        "projects": [{"id": "p1", "name": "Project", "overview": "Description.", "tech_stack": ["Python", "SQL", "Docker", "Azure"], "bullets": ["One.", "Two."]}],
+        "education": [{"courses": ["A", "B", "A", "C", "D", "E", "F"]}],
+        "languages": [{"name": "English", "proficiency": "Fluent"}],
+    }, config={"cv": {"composition": {}}})
+    assert sections["projects"][0]["context"] == "Python · SQL · Docker"
+    assert sections["education"][0]["relevant_subjects"] == ["A", "B", "C", "D", "E"]
+    assert sections["languages"][0]["level"] == "Fluent"
+
+
+def test_education_subject_projection_prioritizes_job_relevance_stably() -> None:
+    sections = _canonical_profile_sections(
+        {"education": [{"relevant_subjects": ["International Marketing", "SQL Databases", "Strategic Management", "Python Optimization", "Finance"]}]},
+        config={"cv": {"composition": {}}},
+        relevance_tokens={"sql", "python", "optimization"},
+    )
+    assert sections["education"][0]["relevant_subjects"] == [
+        "Python Optimization", "SQL Databases", "International Marketing", "Strategic Management", "Finance",
+    ]
+
+def test_mycvs_certificate_focus_projects_only_grounded_topics() -> None:
+    from fitcv.cv_generator import _normalize_certifications_section
+
+    rows = _normalize_certifications_section({"certifications": [
+        {"name": "Cert", "details": "Focus: SQL, Python, SQL, analytics"},
+        {"name": "Sparse", "details": "Focus: SQL, Python"},
+    ]}, config={"cv": {"composition": {}}})
+    assert rows[0]["focus_topics"] == ["SQL", "Python", "analytics"]
+    assert rows[1]["focus_topics"] == ["SQL", "Python"]
+
+
+def test_canonical_prose_prioritizes_measurable_claims_stably() -> None:
+    prose = cv_generator_module._project_section_record_prose(
+        {"bullets": ["Supported weekly reporting.", "Evaluated 50+ product concepts.", "Prepared market analysis."]},
+        section_key="experience",
+    )
+    assert prose["bullets"] == [
+        "Evaluated 50+ product concepts.",
+        "Supported weekly reporting.",
+        "Prepared market analysis.",
+    ]
+
+def test_canonical_merge_rejects_metric_invention_and_preserves_grounded_values() -> None:
+    canonical = [{"id": "exp-1", "role": "Analyst", "company": "Acme", "bullets": [
+        "Evaluated 50+ product concepts.", "Improved a €390K campaign by 12%.",
+    ]}]
+    generated = [{"record_id": "exp-1", "bullets": [
+        "Evaluated 80 product concepts.", "Optimized campaign performance.",
+    ]}]
+    merged = _merge_canonical_section_records(generated, canonical)
+    assert merged[0]["bullets"] == [
+        "Evaluated 50+ product concepts.", "Improved a €390K campaign by 12%.",
+    ]

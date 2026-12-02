@@ -42,4 +42,4 @@ Built a traceable workflow.
   : **2025**
 
 ## Skills
-**Tools:** Python, SQL
+**Tools & Frameworks:** Python, SQL

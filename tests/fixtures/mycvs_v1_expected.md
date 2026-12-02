@@ -33,8 +33,8 @@ Relevant subjects: International Marketing, Strategic Management
   : **Example Trading Co, Vietnam**
   : **Sep 2021 – Sep 2023**
 
-- Conducted pricing analysis using Gabor-Granger and Van Westendorp methods to support launch decisions.
 - Evaluated 50+ product concepts across focus groups and in-depth interviews.
+- Conducted pricing analysis using Gabor-Granger and Van Westendorp methods to support launch decisions.
 
 ## Projects
 **<span class="iconify" data-icon="tabler:brand-github"></span>: [Evidence Workflow](https://github.com/alex-example/evidence-workflow)**

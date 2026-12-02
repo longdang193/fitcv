@@ -49,16 +49,18 @@ MYCVS_V1_SECTION_BUDGET = {
     "summary": {"min_sentences": 2, "max_sentences": 4},
     "education": {"min_records": 0, "max_records": 2},
     "experience": {
-        "min_bullets": 1,
-        "max_bullets": 5,
+        "min_bullets": 3,
+        "max_bullets": 10,
         "max_records": 2,
-        "max_bullets_per_record": 4,
+        "min_bullets_per_record": 3,
+        "max_bullets_per_record": 5,
         "zero_claim_backfill": True,
     },
     "projects": {
-        "min_bullets": 1,
-        "max_bullets": 4,
+        "min_bullets": 2,
+        "max_bullets": 9,
         "max_records": 3,
+        "min_bullets_per_record": 2,
         "max_bullets_per_record": 3,
         "zero_claim_backfill": True,
     },
@@ -69,8 +71,8 @@ MYCVS_V1_SECTION_BUDGET = {
     },
     "skills": {
         "min_tokens": 0,
-        "max_tokens": 12,
-        "max_items": 12,
+        "max_tokens": 10,
+        "max_items": 10,
         "display_mode": "grouped",
     },
     "languages": {"min_records": 0, "max_records": 5},
@@ -175,12 +177,30 @@ def resolve_mycvs_v1_policy(config: dict[str, Any] | None = None) -> dict[str, A
                     budget["max_records"] = parsed
                 elif section_key == "education" and int_key == "max_items":
                     budget["max_records"] = parsed
+        bounds = {
+            "experience": {"max_records": (1, 2), "max_bullets": (6, 10), "max_bullets_per_record": (3, 5)},
+            "projects": {"max_records": (2, 3), "max_bullets": (4, 9), "max_bullets_per_record": (2, 3)},
+            "certifications": {"max_records": (0, 3)},
+            "skills": {"max_items": (0, 10), "max_tokens": (0, 10)},
+            "education": {"max_records": (0, 2)},
+            "languages": {"max_records": (0, 5)},
+        }.get(section_key, {})
+        for key, (minimum, maximum) in bounds.items():
+            value = budget.get(key)
+            if isinstance(value, int) and not minimum <= value <= maximum:
+                diagnostics.append(f"mycvs_v1 clamps cv.composition.{section_key}.{key} to contract bounds")
+                budget[key] = min(max(value, minimum), maximum)
         if "zero_claim_backfill" in section_cfg and isinstance(section_cfg.get("zero_claim_backfill"), bool):
-            budget["zero_claim_backfill"] = bool(section_cfg["zero_claim_backfill"])
+            if section_key in {"experience", "projects"} and not section_cfg["zero_claim_backfill"]:
+                diagnostics.append(f"mycvs_v1 requires cv.composition.{section_key}.zero_claim_backfill")
+            else:
+                budget["zero_claim_backfill"] = bool(section_cfg["zero_claim_backfill"])
         if "display_mode" in section_cfg:
             mode = str(section_cfg.get("display_mode") or "").strip().lower()
             if section_key == "certifications" and mode in {"combined_with_skills", "standalone", "separate"}:
-                budget["display_mode"] = "standalone" if mode == "separate" else mode
+                if mode != "standalone":
+                    diagnostics.append("mycvs_v1 forces standalone certificate display")
+                budget["display_mode"] = "standalone"
             elif section_key == "skills" and mode in {"grouped", "flat"}:
                 budget["display_mode"] = mode
 
