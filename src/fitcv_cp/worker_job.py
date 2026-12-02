@@ -588,6 +588,41 @@ def _stage_technical_failure(summary: dict[str, Any]) -> dict[str, str] | None:
         status = str(block.get("status") or "").strip()
         decision_summary = dict(block.get("decision_summary") or {})
         output_counts = dict(block.get("output_counts") or {})
+        if stage_id == "cv_generation":
+            shared_failure = next(
+                (
+                    record
+                    for record in generation_records
+                    if str(
+                        (
+                            (record.get("error") or {}).get("scope")
+                            if isinstance(record.get("error"), dict)
+                            else None
+                        )
+                        or record.get("failure_scope")
+                        or ""
+                    ).strip().lower() in {"global", "shared"}
+                ),
+                None,
+            )
+            if shared_failure is not None:
+                error = dict(shared_failure.get("error") or {})
+                code = str(error.get("code") or shared_failure.get("failure_code") or shared_failure.get("status") or "cv_generation_failed")
+                return {"failure_code": code, "stage": stage_id}
+            if status in {"failed", "partial"}:
+                has_item_failure = any(
+                    str(record.get("status") or "").strip().lower() in failure_statuses
+                    for record in generation_records
+                )
+                if not has_item_failure:
+                    failure_code = str(
+                        decision_summary.get("shared_failure_code")
+                        or decision_summary.get("failure_code")
+                        or decision_summary.get("reason_code")
+                        or "cv_generation_failed"
+                    ).strip()
+                    return {"failure_code": failure_code, "stage": stage_id}
+            continue
         explicit_failure_code = next(
             (
                 code

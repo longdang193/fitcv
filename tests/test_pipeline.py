@@ -4375,11 +4375,10 @@ def test_run_pipeline_emits_cv_generation_item_observation_for_generation_failed
     assert debug_record["status"] == "generation_failed"
     assert debug_record["error"]["stage"] == "generation"
     cv_generation_stage = pipeline_result["stage_transition_artifacts"]["stages"]["cv_generation"]
-    assert cv_generation_stage["status"] == "failed"
-    assert cv_generation_stage["stage_result"]["status"] == "failed"
-    assert cv_generation_stage["error_code"] == "routing_invalid"
-    assert len(cv_generation_stage["error_message"]) <= 128
-    assert cv_generation_stage["evidence_ref"]["diagnostic_ref"] == failure_diagnostic["diagnostic_ref"]
+    assert cv_generation_stage["status"] == "completed"
+    assert cv_generation_stage["stage_result"]["status"] == "completed"
+    assert "error_code" not in cv_generation_stage
+    assert cv_generation_stage["output_counts"]["generation_failed"] == 1
 
     record = pipeline_result["cv_generation_debug_records"][0]
     observation = record["llm_runtime_observations"][0]
@@ -4397,15 +4396,15 @@ def test_run_pipeline_emits_cv_generation_item_observation_for_generation_failed
     assert stage_summary["failed_total"] == 1
     assert stage_summary["failure_counts_by_code"] == {"routing_invalid": 1}
     cv_generation_stage = pipeline_result["stage_transition_artifacts"]["stages"]["cv_generation"]
-    assert cv_generation_stage["status"] == "failed"
-    assert cv_generation_stage["stage_result"]["status"] == "failed"
+    assert cv_generation_stage["status"] == "completed"
+    assert cv_generation_stage["stage_result"]["status"] == "completed"
     serialized = json.dumps(pipeline_result, sort_keys=True)
     assert "sk-do-not-leak" not in serialized
     assert "provider-secret" not in serialized
 
 
 
-def test_run_pipeline_emits_cv_generation_item_retry_metadata_for_agentic_generation_failure() -> None:
+def test_run_pipeline_does_not_restart_exhausted_cv_runtime_failure() -> None:
     from contextlib import ExitStack
 
     from fitcv.pipeline import run_pipeline
@@ -4522,9 +4521,9 @@ def test_run_pipeline_emits_cv_generation_item_retry_metadata_for_agentic_genera
     assert metadata["status"] == "generation_failed"
     assert metadata["attempt_count"] == 2
     assert metadata["output_structured"]["failure_summary"] == "model timeout"
-    assert metadata["output_structured"]["pipeline_retry_count"] == 1
+    assert metadata["output_structured"]["pipeline_retry_count"] == 0
     assert metadata["output_structured"]["persistence_outcome"] == "generation_failed"
-    assert mock_generation.call_count == 2
+    assert mock_generation.call_count == 1
     assert "## Failure Summary" in item_attributes["langfuse.observation.output"]
 
 
@@ -5374,8 +5373,6 @@ def test_run_pipeline_cv_generation_parallel_completion_preserves_deterministic_
     generation_calls: dict[str, int] = {}
 
     def _build_analysis_input_summary(job: dict[str, Any]) -> dict[str, Any]:
-        if str(job.get("job_url") or "").endswith("job-b"):
-            raise RuntimeError("item preparation failed")
         return build_analysis_input_summary(job)
 
     def _agentic_generation_side_effect(*, analysis_record: dict[str, Any], **_: Any) -> dict[str, Any]:
@@ -5446,18 +5443,19 @@ def test_run_pipeline_cv_generation_parallel_completion_preserves_deterministic_
     debug_urls = [str(r.get("job_url") or "") for r in result["cv_generation_debug_records"]]
     assert debug_urls == [job_a["job_url"], job_b["job_url"]]
     assert result["cvs_generated"] == 1
-    failed_record = result["cv_generation_debug_records"][1]
+    failed_record = result["cv_generation_debug_records"][0]
+    assert failed_record["job_url"] == job_a["job_url"]
     assert failed_record["status"] == "generation_failed"
     assert failed_record["pipeline_retry_count"] == 0
-    assert failed_record["failure_diagnostic"]["code"] == "generation_failed"
+    assert failed_record["failure_diagnostic"]["code"] == "malformed_json"
     assert len(failed_record["failure_diagnostic"]["diagnostic_ref"]) == 16
     assert failed_record["error"]["scope"] == "item"
     assert failed_record["error"]["retryable"] is False
     assert failed_record["error"]["facts"]["attempt_count"] == 1
-    assert settled_urls == [job_a["job_url"]]
-    assert generation_calls == {job_a["job_url"]: 2}
+    assert settled_urls == [job_b["job_url"]]
+    assert generation_calls == {job_a["job_url"]: 1, job_b["job_url"]: 1}
     complete_event = next(event for event in reporter.events if event[0] == "pipeline_compute_complete")
-    assert complete_event[3]["output_snapshot"]["quality_summary"]["retry_counts"]["total_retry_count"] == 1
+    assert complete_event[3]["output_snapshot"]["quality_summary"]["retry_counts"]["total_retry_count"] == 0
     assert result["export_results"][0]["cv"]["provider"] == "openai_compatible"
 
 

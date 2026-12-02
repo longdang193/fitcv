@@ -783,7 +783,7 @@ def test_content_plan_selects_tailorable_records_by_verified_parent_identity() -
     assert plan["selection_authority"]["experience"] == "explicit_nonempty_selection"
 
 
-def test_local_composition_failure_preserves_provider_output_for_artifact_capture() -> None:
+def test_unvalidated_exception_provider_output_is_not_persisted() -> None:
     captured: list[dict[str, Any]] = []
     error = RuntimeError("render failed")
     error.provider_output = {"sections": {"summary": {"text": "Provider result"}}}
@@ -803,15 +803,117 @@ def test_local_composition_failure_preserves_provider_output_for_artifact_captur
             attempt_kind="initial",
         )
 
-    assert captured == [{
+    assert captured == []
+
+def test_provider_output_artifact_capture_persists_attempt_record(tmp_path: Path) -> None:
+    database_path = tmp_path / "control.sqlite3"
+    capture = generation_module._build_cv_artifact_capture(
+        tmp_path / "artifacts",
+        {
+            "run_id": "run-1",
+            "run_job_id": "job-1",
+            "database_path": database_path,
+            "content_plan_fingerprint": "plan-1",
+            "semantic_fingerprint": "semantic-1",
+        },
+    )
+    assert capture is not None
+    output = {"sections": {"summary": {"text": "Grounded"}}}
+    capture({
+        "artifact_type": "provider_output",
         "attempt_id": "attempt-1",
         "attempt_number": 1,
         "attempt_kind": "initial",
-        "provider_output": {"sections": {"summary": {"text": "Provider result"}}},
-        "artifact_status": "provider_output_preserved",
-        "diagnostics": [{"code": "local_composition_failed"}],
-    }]
+        "provider_output": output,
+    })
 
+    from fitcv_cp.sqlite_store import get_cv_generation_provider_output
+
+    saved = get_cv_generation_provider_output("attempt-1", database_path=database_path)
+    assert saved is not None
+    assert saved["provider_output"] == output
+    assert saved["semantic_fingerprint"] == "semantic-1"
+
+
+def test_provider_output_replay_identity_tracks_evidence_profile_handoff_and_claims() -> None:
+    base_plan = {
+        "schema_version": "cv_content_plan_v1",
+        "content_fingerprint": "plan-fingerprint",
+        "approved_claims": [{"claim_id": "claim-1", "claim": "Claim A", "supports_requirements": ["r1"]}],
+        "records_selected_for_render": {"experience": [], "projects": []},
+    }
+    base_analysis = {
+        **_minimal_analysis_record(),
+        "historical_replay": True,
+        "preserve_content_plan": True,
+        "analysis_input_fingerprint": "analysis-1",
+        "raw_job_fingerprint": "job-1",
+        "content_plan": base_plan,
+    }
+
+    def lookup_fingerprint(analysis: dict[str, Any], profile: dict[str, Any]) -> str:
+        captured: list[str] = []
+        with patch(
+            "fitcv_cp.sqlite_store.find_cv_generation_provider_output",
+            side_effect=lambda fingerprint: captured.append(fingerprint) or None,
+        ), patch.object(
+            generation_module, "_finalize_generation_result", side_effect=lambda result, **_kwargs: result
+        ):
+            result = generate_from_analysis(
+                analysis,
+                profile,
+                _minimal_config(),
+                artifact_context={"run_id": "run-1", "run_job_id": "job-1", "replay_only": True},
+            )
+        assert result["provider_output_replay"] == {
+            "status": "replay_unavailable",
+            "provider_calls": 0,
+            "code": "provider_output_missing",
+        }
+        return captured[0]
+
+    baseline = lookup_fingerprint(base_analysis, _minimal_profile())
+    changed_evidence = deepcopy(base_analysis)
+    changed_evidence["evidence_payload"].append({"evidence_id": "exp-2", "text": "Different evidence"})
+    changed_handoff = deepcopy(base_analysis)
+    changed_handoff["ranking_cv_handoff"] = {"handoff_fingerprint": "handoff-2"}
+    changed_claim = deepcopy(base_analysis)
+    changed_claim["content_plan"]["approved_claims"][0]["claim"] = "Claim B"
+    changed_profile = _minimal_profile() | {"revision": "authorized-profile-2"}
+
+    assert lookup_fingerprint(changed_evidence, _minimal_profile()) != baseline
+    assert lookup_fingerprint(changed_handoff, _minimal_profile()) != baseline
+    assert lookup_fingerprint(changed_claim, _minimal_profile()) != baseline
+    assert lookup_fingerprint(base_analysis, changed_profile) != baseline
+
+def test_provider_output_replay_rejects_schema_and_plan_mismatches_without_generation() -> None:
+    analysis = {
+        **_minimal_analysis_record(),
+        "historical_replay": True,
+        "preserve_content_plan": True,
+        "content_plan": {
+            "schema_version": "cv_content_plan_v1",
+            "approved_claims": [],
+            "records_selected_for_render": {"experience": [], "projects": []},
+        },
+    }
+    for saved in (
+        {"output_schema": "obsolete-schema", "content_plan_fingerprint": "any"},
+        {"output_schema": "fitcv_structured_cv_document_v1", "content_plan_fingerprint": "wrong-plan"},
+    ):
+        with patch("fitcv_cp.sqlite_store.find_cv_generation_provider_output", return_value=saved), patch.object(
+            generation_module, "_generate_fresh_from_analysis", side_effect=AssertionError("provider generation invoked")
+        ), patch.object(
+            generation_module, "_finalize_generation_result", side_effect=lambda result, **_kwargs: result
+        ):
+            result = generate_from_analysis(
+                analysis,
+                _minimal_profile(),
+                _minimal_config(),
+                artifact_context={"run_id": "run-1", "run_job_id": "job-1", "replay_only": True},
+            )
+        assert result["provider_output_replay"]["status"] == "replay_unavailable"
+        assert result["provider_output_replay"]["code"] == "provider_output_identity_mismatch"
 
 def test_zero_selected_evidence_keeps_canonical_records_and_complete_audit_contract() -> None:
     profile = {

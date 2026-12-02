@@ -1,3 +1,4 @@
+import json
 from unittest.mock import MagicMock, patch
 
 from fitcv.ranking_contract import build_ranking_cv_handoff
@@ -77,12 +78,37 @@ def _summary(*, ranking_status="completed", generation_status="completed", gener
     }
 
 
-def test_generation_failure_is_a_terminal_technical_failure():
+def test_item_generation_failure_is_not_a_terminal_run_failure():
     failure = _stage_technical_failure(
-        _summary(generation_records=[{"status": "generation_failed"}])
+        _summary(
+            generation_records=[
+                {"status": "accepted"},
+                {"status": "generation_failed", "error": {"scope": "item"}},
+            ]
+        )
     )
 
-    assert failure == {"failure_code": "generation_failed", "stage": "cv_generation"}
+    assert failure is None
+
+def test_legacy_failed_generation_stage_does_not_promote_item_failure_to_run_failure():
+    summary = _summary(
+        generation_status="failed",
+        generation_records=[{"status": "generation_failed", "error": {"scope": "item"}}],
+    )
+
+    assert _stage_technical_failure(summary) is None
+
+def test_shared_generation_failure_is_a_terminal_run_failure():
+    failure = _stage_technical_failure(
+        _summary(
+            generation_records=[
+                {"status": "accepted"},
+                {"status": "generation_failed", "error": {"scope": "shared", "code": "provider_store_unavailable"}},
+            ]
+        )
+    )
+
+    assert failure == {"failure_code": "provider_store_unavailable", "stage": "cv_generation"}
 
 
 def test_partial_ranking_with_usable_rows_is_not_a_terminal_technical_failure():
@@ -152,7 +178,7 @@ def test_complete_generation_with_review_required_is_not_a_technical_failure():
     ) is None
 
 
-def test_worker_persists_failure_for_partial_ranking_and_generation_failure():
+def test_worker_persists_item_failure_without_failing_run():
     client = MagicMock()
     client.query.return_value.result.return_value = iter([])
     mock_run = MagicMock(effective_settings_json=None)
@@ -161,35 +187,39 @@ def test_worker_persists_failure_for_partial_ranking_and_generation_failure():
     mock_run.checkpoint_payload_json = '{"checkpoint_payload":{"resume_token":"preserve"}}'
     summary = _summary(
         ranking_status="partial",
-        generation_records=[{"status": "generation_failed"}],
+        generation_records=[
+            {"status": "accepted"},
+            {"status": "generation_failed", "error": {"scope": "item", "code": "routing_invalid"}},
+        ],
     )
+    summary["cvs_generated"] = 1
+    summary["stage_transition_artifacts"]["stages"]["cv_generation"]["output_counts"]["accepted"] = 1
 
     with patch("fitcv_cp.worker_job.run_pipeline", return_value=summary), \
         patch("fitcv_cp.worker_job._get_bq", return_value=client), \
         patch("fitcv_cp.worker_job.get_run", return_value=mock_run), \
         patch("fitcv_cp.worker_job.update_run_status") as update_status, \
         patch("fitcv_cp.worker_job.update_run_checkpoint") as update_checkpoint, \
-        patch("fitcv_cp.worker_job.update_run_progress") as update_progress:
+        patch("fitcv_cp.worker_job.update_run_progress") as update_progress, \
+        patch("fitcv_cp.worker_job.update_run_cv_generation_debug") as update_debug:
         execute_pipeline_run(
             run_id="run-terminalization",
             jobs_path="data/sample_jobs.json",
             config_path=".env.yaml",
         )
 
-    failed_calls = [
-        call for call in update_status.call_args_list
-        if len(call.args) >= 2 and call.args[1] == RunStatus.FAILED
-    ]
-    assert failed_calls
-    assert failed_calls[-1].kwargs["error_stage"] == "cv_generation"
-    assert failed_calls[-1].kwargs["error_message"] == "generation_failed"
-    checkpoint = update_checkpoint.call_args.kwargs
-    assert checkpoint["checkpoint_status"] == "failed"
-    assert checkpoint["next_stage"] == "cv_generation"
-    assert checkpoint["last_completed_stage"] == "cv_analysis"
-    assert checkpoint["completed_stages"] == [
-        "normalize", "enrich", "rule_filter", "shortlist", "ranking", "cv_analysis"
-    ]
+    assert any(
+        len(call.args) >= 2 and call.args[1] == RunStatus.SUCCEEDED
+        for call in update_status.call_args_list
+    )
+    assert not any(
+        len(call.args) >= 2 and call.args[1] == RunStatus.FAILED
+        for call in update_status.call_args_list
+    )
+    assert update_checkpoint.call_args.kwargs["checkpoint_status"] == "completed"
+    debug_payload = json.loads(update_debug.call_args.args[1])
+    persisted_records = debug_payload.get("debug_records") or debug_payload.get("cv_generation_debug_records") or []
+    assert any(record.get("status") == "generation_failed" for record in persisted_records)
     update_progress.assert_not_called()
 
 def test_manual_checkpoint_continues_after_partial_ranking_with_usable_rows():

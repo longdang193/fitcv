@@ -91,8 +91,6 @@ from fitcv.config import (
     get_prompt_replacement_metadata,
     get_cv_generation_prompt_version,
     get_ranking_ai_score_model,
-    get_system_initial_backoff_seconds,
-    get_system_maximum_attempts,
     get_stage_runtime_concurrency,
     load_config,
     resolve_retrieval_strategy,
@@ -2597,23 +2595,6 @@ def _build_cv_generation_failure_diagnostic(
     return diagnostic
 
 
-def _is_retryable_item_cv_generation_outcome(outcome: Mapping[str, Any]) -> bool:
-    """Retry only item-scoped runtime failures; leave shared failures to settlement."""
-    canonical_result = outcome.get("canonical_result")
-    if not isinstance(canonical_result, Mapping):
-        return False
-    if str(canonical_result.get("status") or "") != "generation_failed":
-        return False
-    observations = list(canonical_result.get("llm_runtime_observations") or [])
-    for observation in reversed(observations):
-        evidence = observation.get("evidence") if isinstance(observation, Mapping) else None
-        failure = evidence.get("failure") if isinstance(evidence, Mapping) else None
-        if not isinstance(failure, Mapping):
-            continue
-        return bool(failure.get("retryable")) and str(failure.get("scope") or "stage") == "item"
-    return False
-
-
 def _build_incomplete_description_debug_record(
     analysis_record: dict[str, Any],
 ) -> dict[str, Any]:
@@ -3435,6 +3416,7 @@ def _build_stage_transition_artifacts(
         "analysis_failed_count": 0,
         "validation_failed_count": 0,
         "generation_failed_count": 0,
+        "pdf_failed_count": 0,
         "persistence_failed_count": 0,
     }
     for record in cv_generation_debug_records:
@@ -3453,6 +3435,8 @@ def _build_stage_transition_artifacts(
             cv_status_counts["validation_failed_count"] += 1
         elif status == "generation_failed":
             cv_status_counts["generation_failed_count"] += 1
+        elif status == "pdf_failed":
+            cv_status_counts["pdf_failed_count"] += 1
         elif status == "persistence_failed":
             cv_status_counts["persistence_failed_count"] += 1
     enrich_prompt_provenance = get_enrich_prompt_provenance(config)
@@ -5314,7 +5298,7 @@ def run_pipeline(
                 else None
             )
             failure_status = str((persistence_result or {}).get("status") or "generation_failed")
-            failure_result = persistence_result or canonical_result or {
+            failure_result = persistence_result or (deepcopy(canonical_result) if isinstance(canonical_result, dict) else None) or {
                 "status": "generation_failed",
                 "job_url": str(job.get("job_url") or ""),
                 "job_title": str(job.get("title") or job.get("job_title") or ""),
@@ -5340,6 +5324,26 @@ def run_pipeline(
                 "llm_runtime_observations": job_llm_runtime_observations,
                 "cv_generation_trace": job_cv_generation_trace,
             }
+            if isinstance(canonical_result, dict) and not persistence_result:
+                runtime_failure = next(
+                    (
+                        observation.get("evidence", {}).get("failure")
+                        for observation in reversed(list(job_llm_runtime_observations))
+                        if isinstance(observation, dict)
+                        and isinstance(observation.get("evidence"), dict)
+                        and isinstance(observation["evidence"].get("failure"), dict)
+                    ),
+                    None,
+                )
+                item_scoped = isinstance(runtime_failure, dict) and str(runtime_failure.get("scope") or "") == "item"
+                if item_scoped:
+                    failure_error = dict(failure_result.get("error") or {})
+                    failure_error["scope"] = "item"
+                    failure_error["retryable"] = False
+                    failure_facts = dict(failure_error.get("facts") or {})
+                    failure_facts.update({"diagnostic_ref": diagnostic_ref, "attempt_count": generation_attempt_count})
+                    failure_error["facts"] = failure_facts
+                    failure_result["error"] = failure_error
             state["canonical_result"] = failure_result
             failure_diagnostic = _build_cv_generation_failure_diagnostic(
                 generation_result=failure_result,
@@ -5857,59 +5861,19 @@ def run_pipeline(
                 if cv_generation_reuse_enabled and reuse_fingerprint
                 else None
             )
-            maximum_attempts = get_system_maximum_attempts(config)
-            backoff_seconds = get_system_initial_backoff_seconds(config)
-            pipeline_retry_count = 0
-
-            def _annotate_retry_count(outcome: dict[str, Any]) -> dict[str, Any]:
-                outcome["pipeline_retry_count"] = pipeline_retry_count
-                canonical_result = outcome.get("canonical_result")
-                if isinstance(canonical_result, dict):
-                    canonical_result["pipeline_retry_count"] = pipeline_retry_count
-                reporter_payload = outcome.get("deferred_reporter_payload")
-                if isinstance(reporter_payload, dict):
-                    output_snapshot = reporter_payload.get("payload", {}).get("output_snapshot")
-                    if isinstance(output_snapshot, dict):
-                        output_snapshot["pipeline_retry_count"] = pipeline_retry_count
-                return outcome
-
-            for attempt_number in range(1, maximum_attempts + 1):
-                try:
-                    if isinstance(preparation_exception, Exception):
-                        raise preparation_exception
-                    outcome = _compute_cv_generation_outcome(
-                        analysis_record=cast(dict[str, Any], runtime["analysis_record"]),
-                        job=cast(dict[str, Any], runtime["job"]),
-                        generation_state=cast(dict[str, Any], runtime["generation_state"]),
-                        generation_worker_slot=int(runtime["generation_worker_slot"]),
-                        generation_started_at_iso=str(runtime["generation_started_at_iso"]),
-                        reusable_record=reusable_record,
-                    )
-                except Exception as exc:
-                    if not (
-                        bool(getattr(exc, "retryable", False))
-                        and str(getattr(exc, "scope", "stage")) == "item"
-                        and attempt_number < maximum_attempts
-                    ):
-                        return {
-                            "_compute_exception": exc,
-                            "pipeline_retry_count": pipeline_retry_count,
-                        }
-                    pipeline_retry_count += 1
-                    if backoff_seconds > 0:
-                        time.sleep(backoff_seconds)
-                    continue
-
-                if not _is_retryable_item_cv_generation_outcome(outcome) or attempt_number >= maximum_attempts:
-                    return _annotate_retry_count(outcome)
-                pipeline_retry_count += 1
-                if backoff_seconds > 0:
-                    time.sleep(backoff_seconds)
-
-            return {
-                "_compute_exception": RuntimeError("CV generation retry loop exhausted without an outcome"),
-                "pipeline_retry_count": pipeline_retry_count,
-            }
+            try:
+                if isinstance(preparation_exception, Exception):
+                    raise preparation_exception
+                return _compute_cv_generation_outcome(
+                    analysis_record=cast(dict[str, Any], runtime["analysis_record"]),
+                    job=cast(dict[str, Any], runtime["job"]),
+                    generation_state=cast(dict[str, Any], runtime["generation_state"]),
+                    generation_worker_slot=int(runtime["generation_worker_slot"]),
+                    generation_started_at_iso=str(runtime["generation_started_at_iso"]),
+                    reusable_record=reusable_record,
+                )
+            except Exception as exc:
+                return {"_compute_exception": exc, "pipeline_retry_count": 0}
 
         settled_results_by_index: dict[int, list[dict[str, Any]]] = {}
         settled_debug_by_index: dict[int, list[dict[str, Any]]] = {}

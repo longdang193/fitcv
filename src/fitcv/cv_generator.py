@@ -29,7 +29,7 @@ import xml.etree.ElementTree as ET
 from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from jinja2 import BaseLoader, Environment, TemplateError
@@ -5062,6 +5062,7 @@ def _execute_cv_generation_runtime(
     ranking_cv_handoff: dict[str, Any] | None = None,
     adapter: LlmAdapter | None = None,
     validator: Any | None = None,
+    provider_output_capture: Callable[[dict[str, Any]], None] | None = None,
 ) -> LlmRuntimeResult:
     generation_profile = authorized_profile if authorized_profile is not None else profile
     generation_gap = (
@@ -5118,7 +5119,7 @@ def _execute_cv_generation_runtime(
             return LlmValidationResult(valid=False, errors=["provider sections missing"], details={})
         return LlmValidationResult(valid=True, errors=[], details={})
 
-    return execute_llm_task(
+    result = execute_llm_task(
         request,
         parser=_parser,
         validator=validator or _structural_validator,
@@ -5128,6 +5129,12 @@ def _execute_cv_generation_runtime(
         ),
         retry_policy=dict((config.get("runtime_inputs") or {}).get("system_settings_snapshot") or {}),
     )
+    if getattr(result, "status", None) == "succeeded" and provider_output_capture is not None:
+        value = result.parsed_value if isinstance(result.parsed_value, dict) else {}
+        output = value.get("provider_output")
+        if isinstance(output, dict):
+            provider_output_capture(deepcopy(output))
+    return result
 
 
 def _runtime_value_or_raise(result: LlmRuntimeResult) -> dict[str, Any]:
@@ -5196,7 +5203,7 @@ def replay_cv_composition(
     return {
         "status": "replayed",
         "provider_calls": 0,
-        "lineage": deepcopy(lineage),
+        "lineage": deepcopy(effective_lineage),
         "structured_cv": structured_cv,
         "markdown": markdown,
     }
@@ -5300,6 +5307,7 @@ def generate_cv(
     authorized_profile: dict[str, Any] | None = None,
     max_output_tokens: int | None = None,
     ranking_cv_handoff: dict[str, Any] | None = None,
+    provider_output_capture: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Generate structured CV content and render markdown from it."""
     return _compose_runtime_value(
@@ -5317,6 +5325,7 @@ def generate_cv(
             authorized_profile=authorized_profile,
             max_output_tokens=max_output_tokens,
             ranking_cv_handoff=ranking_cv_handoff,
+            provider_output_capture=provider_output_capture,
         ),
         jd=jd,
         evidence=evidence,

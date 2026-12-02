@@ -1027,13 +1027,27 @@ def build_cv_generation_stage_block(
         "pdf_failed",
         "persistence_failed",
     }
-    has_generation_failure = any(
-        str(record.get("status") or "").strip().lower() in generation_failure_statuses
+    item_failures = [
+        record
         for record in cv_generation_debug_records
-    )
+        if str(record.get("status") or "").strip().lower() in generation_failure_statuses
+    ]
+    shared_failures = [
+        record
+        for record in item_failures
+        if str(
+            (
+                (record.get("error") or {}).get("scope")
+                if isinstance(record.get("error"), dict)
+                else None
+            )
+            or record.get("failure_scope")
+            or ""
+        ).strip().lower() in {"global", "shared"}
+    ]
     stage_block = stage_block_builder(
         stage_id="cv_generation",
-        status="failed" if has_generation_failure else "completed",
+        status="failed" if shared_failures else "completed",
         input_counts={
             "analysis_ready_jobs": len(ready_records),
         },
@@ -1042,10 +1056,13 @@ def build_cv_generation_stage_block(
             "review_required": cv_status_counts["review_required_count"],
             "validation_failed": cv_status_counts["validation_failed_count"],
             "generation_failed": cv_status_counts["generation_failed_count"],
+            "pdf_failed": cv_status_counts.get("pdf_failed_count", 0),
             "persistence_failed": cv_status_counts["persistence_failed_count"],
         },
         decision_summary={
             "debug_records_captured": cv_status_counts["debug_records_captured"],
+            "item_failure_total": len(item_failures) - len(shared_failures),
+            "shared_failure_total": len(shared_failures),
             "analysis_ready_jobs_total": len(ready_records),
             "quality_metrics": cv_generation_quality_metrics,
             "reuse_metrics": cv_generation_reuse_metrics,
@@ -1094,11 +1111,19 @@ def build_cv_generation_stage_block(
     failure_diagnostic = next(
         (
             dict(record["failure_diagnostic"])
-            for record in cv_generation_debug_records
+            for record in shared_failures
             if isinstance(record.get("failure_diagnostic"), dict)
         ),
         None,
     )
+    if shared_failures:
+        shared_error = dict(shared_failures[0].get("error") or {})
+        if failure_diagnostic is None:
+            failure_diagnostic = {
+                "stage": str(shared_error.get("stage") or "generation"),
+                "code": str(shared_error.get("code") or shared_failures[0].get("status") or "cv_generation_failed"),
+                "diagnostic_ref": "",
+            }
     if failure_diagnostic:
         stage = str(failure_diagnostic.get("stage") or "generation")[:64]
         code = str(failure_diagnostic.get("code") or "generation_failed")[:64]

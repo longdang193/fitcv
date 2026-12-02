@@ -24,6 +24,7 @@ import math
 from pathlib import Path
 import os
 import re
+import sqlite3
 import time
 import uuid
 from typing import Any, Callable, Literal, TypedDict, cast
@@ -67,6 +68,7 @@ from fitcv.cv_generator import (
     project_authorized_profile,
     render_cv_markdown,
     render_cv_native_acceptance,
+    replay_cv_composition,
     render_item_requirement_support,
     render_proof_matches,
     trim_structured_cv_for_page_fit,
@@ -157,6 +159,29 @@ def _build_cv_artifact_capture(
         artifact_type = str(payload.get("artifact_type") or "markdown").strip().lower()
         supplied_attempt_id = str(payload.get("attempt_id") or "").strip() or None
         attempt_kind = str(payload.get("attempt_kind") or "repair").strip().lower()
+        if artifact_type == "provider_output":
+            if not supplied_attempt_id or root is None:
+                raise RuntimeError("provider_output_persistence_unavailable")
+            from fitcv_cp.sqlite_store import insert_cv_generation_provider_output
+
+            return insert_cv_generation_provider_output(
+                {
+                    "attempt_id": supplied_attempt_id,
+                    "run_id": context.get("run_id"),
+                    "run_job_id": context.get("run_job_id"),
+                    "output_schema": _CV_PROVIDER_OUTPUT_SCHEMA,
+                    "content_plan_fingerprint": context.get("content_plan_fingerprint"),
+                    "semantic_fingerprint": context.get("semantic_fingerprint"),
+                    "provider_output": payload.get("provider_output"),
+                    "lineage": {
+                        "attempt_number": payload.get("attempt_number"),
+                        "attempt_kind": payload.get("attempt_kind"),
+                        "parent_attempt_id": payload.get("parent_attempt_id"),
+                        "ranking_handoff_fingerprint": context.get("ranking_handoff_fingerprint"),
+                    },
+                },
+                database_path=context.get("database_path"),
+            )
         markdown = str(payload.get("markdown") or "")
         if supplied_attempt_id and supplied_attempt_id in known_attempts:
             attempt_number, remembered_parent = known_attempts[supplied_attempt_id]
@@ -2595,22 +2620,7 @@ def _execute_generation_attempt(
     attempt_number: int | None = None,
     attempt_kind: str | None = None,
 ) -> tuple[dict[str, Any] | None, str, dict[str, Any], dict[str, Any] | None]:
-    try:
-        generated_cv = generator(repair_missing_sections)
-    except Exception as exc:
-        provider_output = getattr(exc, "provider_output", None)
-        if artifact_capture is not None and isinstance(provider_output, dict):
-            artifact_capture(
-                {
-                    "attempt_id": attempt_id,
-                    "attempt_number": attempt_number,
-                    "attempt_kind": attempt_kind,
-                    "provider_output": provider_output,
-                    "artifact_status": "provider_output_preserved",
-                    "diagnostics": [{"code": "local_composition_failed"}],
-                }
-            )
-        raise
+    generated_cv = generator(repair_missing_sections)
     structured_cv, markdown, runtime_provenance = _unwrap_generated_cv(generated_cv)
     captured_artifact = None
     if artifact_capture is not None:
@@ -2662,6 +2672,7 @@ def _build_fallback_provider_generator(
     content_plan: dict[str, Any],
     ranking_cv_handoff: dict[str, Any] | None = None,
     authorized_profile: dict[str, Any] | None = None,
+    provider_output_capture: Callable[[dict[str, Any]], None] | None = None,
 ) -> Callable[[list[str] | None], Any]:
     provider_profile = {
         key: value
@@ -2690,6 +2701,7 @@ def _build_fallback_provider_generator(
             target_sections=repair_missing_sections,
             authorized_profile=authorized_profile,
             ranking_cv_handoff=ranking_cv_handoff,
+            provider_output_capture=provider_output_capture,
         )
 
     return _call
@@ -2762,6 +2774,7 @@ def _unwrap_generated_cv(
 _CV_GENERATION_FINGERPRINT_SCHEMA_VERSION = "cv_generation_input_fingerprint_v3"
 _CV_GENERATION_RESULT_CONTRACT_VERSION = "cv_generation_result_v2"
 _MYCVS_PRESENTATION_CONTRACT_VERSION = "mycvs_v1_presentation_v2"
+_CV_PROVIDER_OUTPUT_SCHEMA = "fitcv_structured_cv_document_v1"
 
 
 def build_cv_generation_input_fingerprint(
@@ -3773,6 +3786,8 @@ def _generate_fresh_from_analysis(
     trace_id: str | None = None,
     artifact_capture: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
     execution_id: str | None = None,
+    saved_provider_output: dict[str, Any] | None = None,
+    saved_provider_lineage: dict[str, Any] | None = None,
 ) -> CvGenerationResult:
     started_at = time.monotonic()
     trace_id = str(trace_id or uuid.uuid4())
@@ -3875,18 +3890,47 @@ def _generate_fresh_from_analysis(
         trace_id=trace_id,
     )
     trace_payload["generation_preflight"] = dict(content_plan.get("generation_preflight") or {})
-    provider_generator = _build_fallback_provider_generator(
-        job=job,
-        evidence_payload=writer_evidence_payload,
-        gap_summary=gap_summary,
-        profile=profile,
-        config=config,
-        fit=fit,
-        evidence_selection_summary=evidence_selection_summary,
-        content_plan=content_plan,
-        ranking_cv_handoff=analysis_record.get("ranking_cv_handoff"),
-        authorized_profile=authorized_profile,
-    )
+    provider_attempt: dict[str, Any] = {}
+    provider_output_capture = None
+    if artifact_capture is not None and saved_provider_output is None:
+        provider_output_capture = lambda output: artifact_capture({
+            "artifact_type": "provider_output",
+            **provider_attempt,
+            "provider_output": output,
+        })
+    if saved_provider_output is not None:
+        def provider_generator(_repair_targets: list[str] | None) -> dict[str, Any]:
+            replayed = replay_cv_composition(
+                jd=job,
+                profile=authorized_profile,
+                config=config,
+                content_plan=content_plan,
+                provider_output=saved_provider_output,
+                fit_classification=fit,
+                evidence=writer_evidence_payload,
+                ranking_cv_handoff=analysis_record.get("ranking_cv_handoff"),
+                lineage=saved_provider_lineage,
+            )
+            if replayed.get("status") != "replayed":
+                error = RuntimeError(str(replayed.get("code") or "provider_output_replay_failed"))
+                error.failure_stage = "replay"
+                error.failure_code = str(replayed.get("code") or "provider_output_replay_failed")
+                raise error
+            return replayed
+    else:
+        provider_generator = _build_fallback_provider_generator(
+            job=job,
+            evidence_payload=writer_evidence_payload,
+            gap_summary=gap_summary,
+            profile=profile,
+            config=config,
+            fit=fit,
+            evidence_selection_summary=evidence_selection_summary,
+            content_plan=content_plan,
+            ranking_cv_handoff=analysis_record.get("ranking_cv_handoff"),
+            authorized_profile=authorized_profile,
+            provider_output_capture=provider_output_capture,
+        )
 
     def _call_provider(
         repair_targets: list[str] | None,
@@ -3910,7 +3954,10 @@ def _generate_fresh_from_analysis(
         attempt_index = len(trace_payload["attempts"]) + 1
         attempt_trace = {
             "attempt_index": attempt_index,
-            "attempt_type": "initial_generation" if attempt_index == 1 else "repair_retry",
+            "attempt_type": (
+                "saved_output_replay" if saved_provider_output is not None
+                else "initial_generation" if attempt_index == 1 else "repair_retry"
+            ),
             "input_item_count": len(writer_evidence_payload),
             "input_character_count": writer_input_character_count,
             "input_token_estimate": writer_input_character_count // 4,
@@ -3925,6 +3972,19 @@ def _generate_fresh_from_analysis(
             "generation_preflight": dict(content_plan.get("generation_preflight") or {}),
         }
         trace_payload["attempts"].append(attempt_trace)
+        provider_attempt.update({
+            "parent_attempt_id": (
+                str(uuid.uuid5(uuid.NAMESPACE_URL, f"fitcv-attempt:{artifact_context_key}:{attempt_index - 1}"))
+                if saved_provider_output is None and artifact_context_key and attempt_index > 1
+                else None
+            ),
+            "attempt_id": str(uuid.uuid5(
+                uuid.NAMESPACE_URL,
+                f"fitcv-attempt:{artifact_context_key}:{attempt_index}",
+            )) if artifact_context_key else None,
+            "attempt_number": attempt_index,
+            "attempt_kind": "initial" if attempt_index == 1 else ("repair" if repair_targets else "regeneration"),
+        })
         result = _execute_generation_attempt(
             lambda missing: _call_provider(missing, attempt_trace, attempt_index),
             profile=profile,
@@ -4115,8 +4175,8 @@ def _generate_fresh_from_analysis(
                 else None
             )
             failure_error = _safe_failure_error(
-                stage=failure_stage,
-                code=str(runtime_code or "generation_failed"),
+                stage=str(getattr(exc, "failure_stage", None) or failure_stage),
+                code=str(runtime_code or getattr(exc, "failure_code", None) or "generation_failed"),
                 detail=exc,
                 exc_type=type(exc).__name__,
             )
@@ -4206,6 +4266,40 @@ def generate_from_analysis(
     capture_context = dict(artifact_context or {})
     route_contract = dict(fingerprint_result.get("payload", {}).get("route_contract") or {})
     capture_context.setdefault("input_fingerprint", fingerprint_result.get("fingerprint"))
+    capture_context.setdefault(
+        "content_plan_fingerprint",
+        str((analysis_record.get("content_plan") or {}).get("content_fingerprint") or ""),
+    )
+    semantic_plan = deepcopy(analysis_record.get("content_plan") or {})
+    semantic_plan.pop("renderer_strategy", None)
+    semantic_plan.pop("plan_fingerprint", None)
+    semantic_plan.pop("content_fingerprint", None)
+    semantic_identity = {
+        "analysis_input_fingerprint": str(analysis_record.get("analysis_input_fingerprint") or ""),
+        "raw_job_fingerprint": str(analysis_record.get("raw_job_fingerprint") or ""),
+        "content_plan": semantic_plan,
+        "uncertainties": [item for item in list(analysis_record.get("uncertainties") or []) if isinstance(item, dict)],
+        "fit_classification": str(analysis_record.get("fit_classification") or ""),
+        "prompt_id": get_cv_generation_structured_prompt_id(config),
+        "prompt_version": get_cv_generation_prompt_version(config),
+        "provider_output_schema": _CV_PROVIDER_OUTPUT_SCHEMA,
+        "evidence_payload": [item for item in list(analysis_record.get("evidence_payload") or []) if isinstance(item, dict)],
+        "evidence_used": [item for item in list(analysis_record.get("evidence_used") or []) if isinstance(item, dict)],
+        "ranking_cv_handoff": analysis_record.get("ranking_cv_handoff") if isinstance(analysis_record.get("ranking_cv_handoff"), dict) else None,
+        "profile": profile,
+    }
+    semantic_plan_identity = hashlib.sha256(
+        json.dumps(semantic_plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    capture_context["content_plan_fingerprint"] = semantic_plan_identity
+    capture_context["semantic_fingerprint"] = hashlib.sha256(
+        json.dumps(semantic_identity, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    handoff = analysis_record.get("ranking_cv_handoff")
+    capture_context["ranking_handoff_fingerprint"] = (
+        hashlib.sha256(json.dumps(handoff, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+        if isinstance(handoff, dict) else None
+    )
     capture_context.setdefault("provider_id", route_contract.get("provider"))
     capture_context.setdefault("model", route_contract.get("model"))
     capture_context.setdefault("execution_id", trace_id)
@@ -4233,14 +4327,84 @@ def generate_from_analysis(
                 reused_cv_version_id=str((reusable_record or {}).get("version_id") or "") or None,
                 artifact_capture=artifact_capture,
             )
-    fresh = _generate_fresh_from_analysis(analysis_record, profile, config, trace_id=trace_id, execution_id=trace_id, artifact_capture=artifact_capture)
-    reuse_reason = "candidate_rejected" if reusable_record is not None else "fresh_compute_required"
+    saved_output = None
+    replay_failure_code = None
+    if capture_context.get("run_id") and capture_context.get("run_job_id"):
+        try:
+            from fitcv_cp.sqlite_store import find_cv_generation_provider_output
+
+            saved_output = find_cv_generation_provider_output(capture_context["semantic_fingerprint"])
+        except (OSError, sqlite3.Error, TypeError, ValueError):
+            replay_failure_code = "provider_output_replay_unavailable"
+    replay_requested = bool(capture_context.get("replay_only"))
+    if saved_output is not None:
+        if (
+            saved_output.get("output_schema") != _CV_PROVIDER_OUTPUT_SCHEMA
+            or saved_output.get("content_plan_fingerprint") != semantic_plan_identity
+        ):
+            replay_failure_code = "provider_output_identity_mismatch"
+            saved_output = None
+        else:
+            replay_failure_code = None
+    if replay_failure_code or (replay_requested and saved_output is None):
+        code = replay_failure_code or "provider_output_missing"
+        unavailable = _build_result(
+            analysis_record=analysis_record,
+            job=job,
+            status=GENERATION_FAILED_STATUS,
+            fit_classification=_coerce_fit_classification(analysis_record.get("fit_classification")),
+            structured_cv_initial=None,
+            validation_initial=None,
+            repair_attempt=_empty_repair_attempt(),
+            structured_cv_final=None,
+            markdown_final=None,
+            validation=None,
+            error={"stage": "replay", "code": code, "message": "Saved provider output is unavailable or incompatible."},
+        )
+        unavailable["provider_output_replay"] = {"status": "replay_unavailable", "provider_calls": 0, "code": code}
+        return _finalize_generation_result(
+            unavailable,
+            analysis_record=analysis_record,
+            config=config,
+            fingerprint_result=fingerprint_result,
+            reuse_status="replay_unavailable",
+            reuse_reason_code=code,
+            trace_id=trace_id,
+            profile=profile,
+            artifact_dir=artifact_dir,
+            artifact_capture=artifact_capture,
+        )
+    fresh = _generate_fresh_from_analysis(
+        analysis_record,
+        profile,
+        config,
+        trace_id=trace_id,
+        execution_id=trace_id,
+        artifact_capture=artifact_capture,
+        saved_provider_output=saved_output.get("provider_output") if saved_output else None,
+        saved_provider_lineage=saved_output if saved_output else None,
+    )
+    reuse_status = "replayed_provider_output" if saved_output else "fresh_compute"
+    reuse_reason = "semantic_fingerprint_match" if saved_output else (
+        "candidate_rejected" if reusable_record is not None else "fresh_compute_required"
+    )
+    if saved_output:
+        fresh["provider_output_replay"] = {
+            "status": "replayed" if fresh.get("status") != GENERATION_FAILED_STATUS else "replay_failed",
+            "provider_calls": 0,
+            "attempt_id": saved_output.get("attempt_id"),
+            "content_checksum": saved_output.get("content_checksum"),
+            "lineage": dict(saved_output.get("lineage") or {}),
+        }
+        if fresh.get("status") == GENERATION_FAILED_STATUS:
+            reuse_status = "provider_output_replay_failed"
+            reuse_reason = str((fresh.get("error") or {}).get("code") or "provider_output_replay_failed")
     return _finalize_generation_result(
         fresh,
         analysis_record=analysis_record,
         config=config,
         fingerprint_result=fingerprint_result,
-        reuse_status="fresh_compute",
+        reuse_status=reuse_status,
         reuse_reason_code=reuse_reason,
         trace_id=trace_id,
         profile=profile,

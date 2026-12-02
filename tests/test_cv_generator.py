@@ -1279,6 +1279,23 @@ def test_cv_generation_uses_non_strict_schema_for_optional_section_presence(monk
     assert request.schema_strict is False  # type: ignore[union-attr]
     assert request.schema["properties"]["sections"]["required"] == ["header", "summary"]  # type: ignore[union-attr]
 
+def test_provider_output_capture_runs_before_composition(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    output = {"sections": {"summary": {"text": "Persist me"}}}
+    captured: list[dict[str, object]] = []
+    monkeypatch.setattr("fitcv.cv_generator.build_structured_generation_prompt", lambda **_: "prompt")
+    monkeypatch.setattr(
+        "fitcv.cv_generator.execute_llm_task",
+        lambda *_args, **_kwargs: SimpleNamespace(status="succeeded", parsed_value={"provider_output": output}),
+    )
+    result = _execute_cv_generation_runtime(
+        jd={}, evidence=[], gap={}, profile={}, config={}, fit_classification="strong",
+        provider_output_capture=captured.append,
+    )
+    assert result.status == "succeeded"
+    assert captured == [output]
+
 def test_live_schema_contact_properties_are_all_required_for_strict_provider_schema() -> None:
     contact_schema = build_live_structured_cv_response_schema()["properties"]["sections"]["properties"]["header"]["properties"]["contact"]
 

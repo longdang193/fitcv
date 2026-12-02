@@ -2522,7 +2522,13 @@ def test_candidate_profile_lifecycle_preserves_revision_payload_and_run_snapshot
         restored_again["revision"],
         restored_again["profile"]["checksum"],
     )
-    assert json.loads(snapshot[4]) == canonical
+    profile_snapshot = json.loads(snapshot[4])
+    provenance = profile_snapshot.pop("_runtime_compatibility")
+    assert profile_snapshot == canonical
+    assert provenance["managed_candidate_profile_provenance"] is True
+    assert provenance["candidate_profile_id"] == created["profile_id"]
+    assert provenance["candidate_profile_revision"] == restored_again["revision"]
+    assert provenance["candidate_profile_checksum"] == restored_again["profile"]["checksum"]
 
 
 def test_update_candidate_profile_preserves_existing_run_snapshot(tmp_path: Path) -> None:
@@ -3549,6 +3555,15 @@ def test_delete_archived_runs_reports_bookmark_loss_and_cleans_zero_source_sugge
             idempotency_key=f"{run.run_id}:job-cv:attempt-1:markdown",
         )
     )
+    sqlite_store.insert_cv_generation_provider_output({
+        "attempt_id": "attempt-delete-provider-output",
+        "run_id": run.run_id,
+        "run_job_id": "job-cv",
+        "output_schema": "structured_cv_v1",
+        "content_plan_fingerprint": "plan-delete",
+        "semantic_fingerprint": "semantic-delete",
+        "provider_output": {"sections": {}},
+    })
 
     assert [row["run_id"] for row in sqlite_store.list_cv_generation_artifacts()] == [run.run_id]
 
@@ -3558,7 +3573,9 @@ def test_delete_archived_runs_reports_bookmark_loss_and_cleans_zero_source_sugge
     assert summary["deleted_bookmark_count"] == 1
     assert summary["deleted_synonym_suggestion_count"] == 1
     assert summary["deleted_cv_generation_artifact_count"] == 1
+    assert summary["deleted_cv_generation_provider_output_count"] == 1
     assert sqlite_store.list_cv_generation_artifacts(run_id=run.run_id) == []
+    assert sqlite_store.get_cv_generation_provider_output("attempt-delete-provider-output") is None
 
 def test_preview_delete_archived_runs_reports_missing_active_and_bookmark_counts() -> None:
     archived = _make_run("run-delete-preview-archived")
@@ -8202,3 +8219,28 @@ def test_cv_generation_artifact_list_filters_by_run_and_job(tmp_path: Path) -> N
 
     rows = sqlite_store.list_cv_generation_artifacts("run-cv", "job-cv", database_path=database_path)
     assert [row["attempt_number"] for row in rows] == [1, 2]
+
+def test_cv_generation_provider_output_is_attempt_scoped_and_immutable(tmp_path: Path) -> None:
+    database_path = tmp_path / "provider-output.sqlite3"
+    row = {
+        "attempt_id": "attempt-provider-1",
+        "run_id": "run-cv",
+        "run_job_id": "job-cv",
+        "output_schema": "structured_cv_v1",
+        "content_plan_fingerprint": "plan-1",
+        "semantic_fingerprint": "semantic-1",
+        "provider_output": {"sections": {"summary": {"text": "Grounded summary"}}},
+        "lineage": {"attempt_number": 1},
+    }
+    saved = sqlite_store.insert_cv_generation_provider_output(row, database_path=database_path)
+    assert sqlite_store.get_cv_generation_provider_output(
+        "attempt-provider-1", database_path=database_path
+    ) == saved
+    assert sqlite_store.insert_cv_generation_provider_output(
+        row, database_path=database_path
+    ) == saved
+    with pytest.raises(ValueError, match="cv_generation_provider_output_conflict"):
+        sqlite_store.insert_cv_generation_provider_output(
+            {**row, "provider_output": {"sections": {"summary": {"text": "Changed"}}}},
+            database_path=database_path,
+        )

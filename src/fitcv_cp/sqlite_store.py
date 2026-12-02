@@ -9007,6 +9007,24 @@ def _ensure_cv_generation_artifacts_table(conn: sqlite3.Connection) -> None:
     for name in ("provider_id", "model", "input_fingerprint"):
         if name not in columns:
             conn.execute(f"ALTER TABLE cv_generation_artifacts ADD COLUMN {name} TEXT")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS cv_generation_provider_outputs (
+            attempt_id TEXT PRIMARY KEY,
+            run_id TEXT, run_job_id TEXT,
+            output_schema TEXT NOT NULL,
+            content_plan_fingerprint TEXT NOT NULL,
+            semantic_fingerprint TEXT NOT NULL,
+            content_checksum TEXT NOT NULL,
+            provider_output_json TEXT NOT NULL CHECK (json_valid(provider_output_json)),
+            lineage_json TEXT NOT NULL CHECK (json_valid(lineage_json)),
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_cv_generation_provider_outputs_job ON cv_generation_provider_outputs(run_id, run_job_id)"
+    )
 
 def _ensure_cv_validation_quarantine_table(conn: sqlite3.Connection) -> None:
     conn.execute(
@@ -13290,8 +13308,13 @@ def delete_archived_runs(
                 f"SELECT COUNT(*) FROM bookmarks WHERE run_id IN ({placeholders})", eligible
             ).fetchone()[0])
         deleted_cv_generation_artifacts = 0
+        deleted_cv_generation_provider_outputs = 0
         if eligible:
             placeholders = ",".join("?" for _ in eligible)
+            deleted_cv_generation_provider_outputs = int(conn.execute(
+                f"DELETE FROM cv_generation_provider_outputs WHERE run_id IN ({placeholders})",
+                eligible,
+            ).rowcount)
             deleted_cv_generation_artifacts = int(
                 conn.execute(
                     f"DELETE FROM cv_generation_artifacts WHERE run_id IN ({placeholders})",
@@ -13323,6 +13346,7 @@ def delete_archived_runs(
         "deleted_bookmark_count": bookmark_count,
         "deleted_synonym_suggestion_count": deleted_suggestions,
         "deleted_cv_generation_artifact_count": deleted_cv_generation_artifacts,
+        "deleted_cv_generation_provider_output_count": deleted_cv_generation_provider_outputs,
         "filesystem_cleanup_failed_run_ids": cleanup_failed_run_ids,
         "filesystem_cleanup_error_code": (
             "run_files_cleanup_failed" if cleanup_failed_run_ids else None
@@ -15212,6 +15236,98 @@ def list_cv_generation_artifacts(run_id: str | None = None, run_job_id: str | No
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         rows = conn.execute("SELECT * FROM cv_generation_artifacts" + where + " ORDER BY created_at, artifact_id", params).fetchall()
     return [_decode_cv_generation_artifact_row(row) for row in rows]
+
+def insert_cv_generation_provider_output(row: dict[str, Any], *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+    output = row.get("provider_output")
+    attempt_id = str(row.get("attempt_id") or "").strip()
+    required = ("output_schema", "content_plan_fingerprint", "semantic_fingerprint")
+    if not attempt_id or not isinstance(output, dict) or any(not str(row.get(key) or "").strip() for key in required):
+        raise ValueError("provider_output_identity_invalid")
+    output_json = _quarantine_json(output)
+    checksum = hashlib.sha256(output_json.encode("utf-8")).hexdigest()
+    payload = {
+        "attempt_id": attempt_id,
+        "run_id": row.get("run_id"),
+        "run_job_id": row.get("run_job_id"),
+        "output_schema": str(row["output_schema"]),
+        "content_plan_fingerprint": str(row["content_plan_fingerprint"]),
+        "semantic_fingerprint": str(row["semantic_fingerprint"]),
+        "content_checksum": checksum,
+        "provider_output_json": output_json,
+        "lineage_json": _quarantine_json(row.get("lineage") or {}),
+        "created_at": str(row.get("created_at") or datetime.datetime.now(datetime.timezone.utc).isoformat()),
+    }
+    db_path = Path(_kwargs.get("database_path") or _local_sqlite_path())
+    with _sqlite_connection(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        _ensure_control_plane_schema(conn)
+        conn.execute(
+            """INSERT OR IGNORE INTO cv_generation_provider_outputs
+            (attempt_id, run_id, run_job_id, output_schema, content_plan_fingerprint,
+             semantic_fingerprint, content_checksum, provider_output_json, lineage_json, created_at)
+            VALUES (:attempt_id, :run_id, :run_job_id, :output_schema, :content_plan_fingerprint,
+             :semantic_fingerprint, :content_checksum, :provider_output_json, :lineage_json, :created_at)""",
+            payload,
+        )
+        conn.commit()
+        stored = conn.execute(
+            "SELECT * FROM cv_generation_provider_outputs WHERE attempt_id = ?", (attempt_id,)
+        ).fetchone()
+    result = _decode_cv_generation_provider_output(stored)
+    if any(result.get(key) != payload.get(key) for key in (
+        "run_id", "run_job_id", "content_checksum", "output_schema",
+        "semantic_fingerprint", "content_plan_fingerprint",
+    )):
+        raise ValueError("cv_generation_provider_output_conflict")
+    if result.get("lineage") != _decode_json_or_none(payload["lineage_json"]):
+        raise ValueError("cv_generation_provider_output_conflict")
+    return result
+
+def _decode_cv_generation_provider_output(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+    get = row.get if isinstance(row, dict) else row.__getitem__
+    raw_output = str(get("provider_output_json"))
+    if hashlib.sha256(raw_output.encode("utf-8")).hexdigest() != str(get("content_checksum")):
+        raise ValueError("cv_generation_provider_output_checksum_mismatch")
+    provider_output = _decode_json_or_none(raw_output)
+    if not isinstance(provider_output, dict):
+        raise ValueError("cv_generation_provider_output_invalid")
+    return {
+        "attempt_id": get("attempt_id"), "run_id": get("run_id"), "run_job_id": get("run_job_id"),
+        "output_schema": get("output_schema"), "content_plan_fingerprint": get("content_plan_fingerprint"),
+        "semantic_fingerprint": get("semantic_fingerprint"), "content_checksum": get("content_checksum"),
+        "provider_output": provider_output,
+        "lineage": _decode_json_or_none(get("lineage_json")) or {}, "created_at": get("created_at"),
+    }
+
+def get_cv_generation_provider_output(attempt_id: str, *_args: Any, **_kwargs: Any) -> dict[str, Any] | None:
+    db_path = Path(_kwargs.get("database_path") or _local_sqlite_path())
+    with _sqlite_connection(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        _ensure_control_plane_schema(conn)
+        row = conn.execute("SELECT * FROM cv_generation_provider_outputs WHERE attempt_id = ?", (str(attempt_id),)).fetchone()
+    return _decode_cv_generation_provider_output(row) if row is not None else None
+
+def find_cv_generation_provider_output(semantic_fingerprint: str, *_args: Any, **_kwargs: Any) -> dict[str, Any] | None:
+    fingerprint = str(semantic_fingerprint or "").strip()
+    if not fingerprint:
+        return None
+    db_path = Path(_kwargs.get("database_path") or _local_sqlite_path())
+    with _sqlite_connection(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        _ensure_control_plane_schema(conn)
+        rows = conn.execute(
+            "SELECT * FROM cv_generation_provider_outputs WHERE semantic_fingerprint = ? ORDER BY created_at DESC",
+            (fingerprint,),
+        ).fetchall()
+    corrupt = False
+    for row in rows:
+        try:
+            return _decode_cv_generation_provider_output(row)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            corrupt = True
+    if corrupt:
+        raise ValueError("cv_generation_provider_output_corrupt")
+    return None
 
 def insert_cv_validation_quarantine(row: dict[str, Any], *_args: Any, **_kwargs: Any) -> dict[str, Any]:
     if not isinstance(row, dict):
