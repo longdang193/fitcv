@@ -3095,7 +3095,7 @@ def test_local_recovery_restores_nested_evidence_without_extra_llm_call(monkeypa
 
 
 
-def test_prose_projection_and_merge_enforce_bullet_budget_and_omit_unauthorized_overview() -> None:
+def test_prose_projection_and_merge_enforce_bullet_budget_and_preserve_project_overview() -> None:
     profile = {
         "name": "Test Candidate",
         "experiences": [
@@ -3189,7 +3189,7 @@ def test_prose_projection_and_merge_enforce_bullet_budget_and_omit_unauthorized_
             "projects": [
                 {
                     "record_id": "proj-1",
-                    "overview": "Unauthorized project overview.",
+                    "overview": "Built deterministic renderer.",
                     "bullets": ["Built deterministic renderer.", "Should be capped."],
                 }
             ],
@@ -3215,7 +3215,7 @@ def test_prose_projection_and_merge_enforce_bullet_budget_and_omit_unauthorized_
     assert "overview_writable" not in exp
 
     proj = normalized["sections"]["projects"][0]
-    assert proj.get("overview") is None
+    assert proj.get("overview") == "Built deterministic renderer."
     assert proj["context"] == "Python · SQL"
     assert proj["start"] == "2025-01"
     assert proj["end"] == "2025-04"
@@ -3645,6 +3645,10 @@ def test_mycvs_certificate_focus_projects_only_grounded_topics() -> None:
     ]}, config={"cv": {"composition": {}}})
     assert rows[0]["focus_topics"] == ["SQL", "Python", "analytics"]
     assert rows[1]["focus_topics"] == ["SQL", "Python"]
+    projected = _canonical_profile_sections({"certifications": [
+        {"id": "cert-1", "name": "Cert", "focus_topics": ["SQL", "Python", "analytics"]},
+    ]}, config={"cv": {"composition": {}}})
+    assert projected["certifications"][0]["focus_topics"] == ["SQL", "Python", "analytics"]
 
 
 def test_canonical_prose_prioritizes_measurable_claims_stably() -> None:
@@ -3669,3 +3673,96 @@ def test_canonical_merge_rejects_metric_invention_and_preserves_grounded_values(
     assert merged[0]["bullets"] == [
         "Evaluated 50+ product concepts.", "Improved a €390K campaign by 12%.",
     ]
+
+def test_project_merge_fills_only_missing_overview_for_matched_record() -> None:
+    canonical = [
+        {"id": "p1", "name": "Project One", "overview": None, "bullets": ["Built reports."]},
+        {"id": "p2", "name": "Project Two", "overview": "Canonical description.", "bullets": ["Built models."]},
+    ]
+    generated = [
+        {"record_id": "p1", "overview": "Built reports."},
+        {"record_id": "p2", "overview": "Must not replace canonical description."},
+        {"record_id": "unknown", "overview": "Must not be added."},
+    ]
+
+    merged = _merge_canonical_section_records(generated, canonical, fill_missing_overview=True)
+
+    assert [row["id"] for row in merged] == ["p1", "p2"]
+    assert merged[0]["overview"] == "Built reports."
+    assert merged[1]["overview"] == "Canonical description."
+    document = build_empty_structured_cv(
+        jd={"title": "Analyst"}, profile={"name": "Test Candidate"},
+        config={"cv": {"preset": "mycvs", "renderer": {"strategy": "mycvs_v1"}}},
+        fit_classification="strong",
+    )
+    document.update({"job_id": "job-1", "profile_revision": "profile-1", "score_status": "valid",
+                     "handoff": {"handoff_fingerprint": "project-overview-test"}})
+    document["sections"]["summary"] = {"text": "Analyst with grounded reporting experience."}
+    document["sections"]["projects"] = merged
+    rendered = serialize_mycvs_v1(document)
+    assert rendered.index("Built reports.") < rendered.index("- Built reports.", rendered.index("## Projects"))
+    assert "Canonical description." in rendered
+
+
+def test_mycvs_sparse_focus_topics_render_and_validate_visible_topic_count() -> None:
+    document = build_empty_structured_cv(
+        jd={"title": "Analyst"}, profile={"name": "Test Candidate"},
+        config={"cv": {"preset": "mycvs", "renderer": {"strategy": "mycvs_v1"}}},
+        fit_classification="strong",
+    )
+    document.update({"job_id": "job-1", "profile_revision": "profile-1", "score_status": "valid",
+                     "handoff": {"handoff_fingerprint": "focus-test"}})
+    document["sections"]["summary"] = {"text": "Analyst with grounded business reporting experience."}
+    document["sections"]["certifications"] = [{
+        "canonical_record_id": "cert-1", "name": "Data Certificate", "issuer": "Issuer",
+        "details": "Focus: SQL, Python", "focus_topics": ["SQL", "Python"],
+    }]
+    document["composition_plan"] = {"schema_version": "cv_content_plan_v1", "approved_claims": [],
+                                    "records_selected_for_render": {}}
+
+    rendered = serialize_mycvs_v1(document)
+
+    assert "Focus: SQL, Python" in rendered
+    result = validate_mycvs_v1_markdown(rendered, content_plan={
+        "records_selected_for_render": {"certifications": [{"id": "cert-1", "name": "Data Certificate",
+                                                                  "focus_topics": ["SQL", "Python"]}]}
+    })
+    assert result["valid"] is True
+
+
+def test_mycvs_language_presentation_applies_config_without_mutating_profile() -> None:
+    profile = {"name": "Test Candidate", "languages": [
+        {"id": "de", "name": "Deutsch", "proficiency": "B1"},
+        {"id": "en", "name": "English", "proficiency": "C1"},
+        {"id": "other", "name": "Korean"},
+    ]}
+    original = deepcopy(profile)
+    config = {"cv": {"preset": "mycvs", "renderer": {"strategy": "mycvs_v1"}, "composition": {
+        "languages": {"display_labels": {"Deutsch": "German"}, "display_order": ["English", "German"]}
+    }}}
+    plan = {"schema_version": "cv_content_plan_v1", "section_policy": {},
+            "records_selected_for_render": {"languages": profile["languages"], "skills": []}}
+    normalized = _normalize_structured_cv(
+        {"sections": {"summary": {"text": "Grounded summary."}}}, jd={"title": "Analyst"}, evidence=[],
+        profile=profile, config=config, fit_classification="strong", content_plan=plan,
+    )
+    normalized.update({"job_id": "job-1", "profile_revision": "profile-1", "score_status": "valid",
+                       "handoff": {"handoff_fingerprint": "language-test"}})
+    rendered = serialize_mycvs_v1(normalized)
+
+    assert "English (C1), German (B1), Korean" in rendered
+    assert profile == original
+
+
+def test_certification_prompt_carries_grounded_focus_topics() -> None:
+    prompt = build_generation_prompt(
+        jd={"title": "Analyst"}, evidence=[], gap={}, template="## Certifications\n...",
+        profile={"certifications": [{"id": "cert-1", "name": "Data Certificate",
+                                    "details": "Focus: SQL, Python, analytics"}]},
+        config={"cv": {"preset": "mycvs", "renderer": {"strategy": "mycvs_v1"},
+                  "composition": {"certifications": {"enabled": True}}}},
+        content_plan={"schema_version": "cv_content_plan_v1", "section_policy": {},
+                      "records_selected_for_render": {"certifications": [{"id": "cert-1", "name": "Data Certificate",
+                                                                      "details": "Focus: SQL, Python, analytics"}]}},
+    )
+    assert "Focus: SQL, Python, analytics" in prompt

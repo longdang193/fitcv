@@ -416,6 +416,8 @@ def _select_records_for_claims(
                 if idx in selected_indices:
                     continue
                 overlap = len(_record_text_tokens(record) & tokens) if tokens else 0
+                if tokens and overlap == 0:
+                    continue
                 rec_score = _evidence_score_for_sort(record.get("priority") if record.get("priority") is not None else record.get("score"))
                 remaining.append(((-overlap, -rec_score, idx), deepcopy(record)))
             remaining.sort(key=lambda pair: pair[0])
@@ -894,6 +896,7 @@ def build_cv_content_plan(
             claims_by_section.get("experience", []),
             max_records=exp_budget.get("max_records"),
             allow_zero_claim_backfill=bool(exp_budget.get("zero_claim_backfill", True)),
+            min_backfill_records=2 if jd_tokens else 0,
             jd_tokens=jd_tokens,
         ),
         claims_by_section.get("experience", []),

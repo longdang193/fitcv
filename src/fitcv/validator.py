@@ -560,7 +560,7 @@ def _extract_employer_mentions(cv_text: str) -> list[str]:
     generic_pattern = re.compile(
         r"(?:\bat\b|@)\s+([A-Z][A-Za-z0-9&\s\-'\.]+?)(?:\s*[\(\[\,\n]|$)",
     )
-    mentioned: list[str] = [match.strip() for match in generic_pattern.findall(cv_text) if match.strip()]
+    mentioned: list[str] = []
 
     in_experience = False
     heading_pattern = re.compile(r"^###\s+.+?\s*[—–]\s+(.+?)(?:\s*\(|\s*$)")
@@ -574,6 +574,7 @@ def _extract_employer_mentions(cv_text: str) -> list[str]:
             continue
         if not in_experience:
             continue
+        mentioned.extend(match.strip() for match in generic_pattern.findall(stripped) if match.strip())
         match = heading_pattern.match(stripped)
         if match:
             mention = match.group(1).strip()
@@ -1339,10 +1340,8 @@ def check_employer_grounding(cv_text: str, known_employers: list[str]) -> list[s
 
     Detection strategies (combined):
 
-    1. **Generic patterns** — ``at <Name>``, ``@ <Name>`` anywhere in the text.
-       Em-dashes (``—``, ``–``) are intentionally excluded here because they
-       appear in project titles (e.g. ``FitCV — AI-Powered CV Generation
-       Pipeline``) and cause false positives.
+    1. **Generic patterns** — ``at <Name>``, ``@ <Name>`` within Experience.
+       Other sections contain domain phrases that can resemble employer names.
     2. **Experience heading pattern** — ``### Role — Company (dates)`` lines
        within the ``## Experience`` section.  This is the only context where
        an em-dash reliably separates role from employer.

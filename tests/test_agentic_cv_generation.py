@@ -1108,3 +1108,22 @@ def test_diagnose_and_stale_content_plan_rebuilds_under_current_policy() -> None
     assert diag["content_plan_counts"]["projects"] == 2
     assert diag["content_plan_counts"]["skills"] == 10
     assert diag["content_plan_counts"]["languages"] == 1
+
+def test_experience_selection_backfills_relevant_canonical_records_only() -> None:
+    from fitcv.agentic_cv_generation import _select_records_for_claims
+
+    records = [
+        {"id": "matched", "role": "Analyst", "bullets": ["Built SQL reporting."]},
+        {"id": "relevant", "role": "Engineer", "bullets": ["Automated Python data checks."]},
+        {"id": "irrelevant", "role": "Photographer", "bullets": ["Captured studio portraits."], "priority": 1000},
+        {"id": "irrelevant-2", "role": "Writer", "bullets": ["Edited travel essays."], "priority": 900},
+    ]
+    selected = _select_records_for_claims(
+        records,
+        [{"claim_id": "claim-1", "canonical_source_id": "matched", "score": 1}],
+        max_records=3,
+        min_backfill_records=3,
+        jd_tokens={"sql", "python", "data"},
+    )
+
+    assert [row["id"] for row in selected] == ["matched", "relevant"]

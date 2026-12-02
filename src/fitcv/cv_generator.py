@@ -2276,6 +2276,7 @@ def _merge_canonical_section_records(
     canonical: list[dict[str, Any]] | None,
     *,
     allow_overview: bool = True,
+    fill_missing_overview: bool = False,
 ) -> list[dict[str, Any]]:
     generated_rows = [item for item in generated if isinstance(item, dict)] if isinstance(generated, list) else []
     if canonical is None:
@@ -2409,7 +2410,12 @@ def _merge_canonical_section_records(
         if len(matched_rows) == 1:
             generated_item = matched_rows[0]
             # Overview stays canonical; writer may add clarifiers/details only.
-            for prose_key in (("overview", "functional_clarifier", "details") if allow_overview else ("functional_clarifier", "details")):
+            prose_keys = ("overview", "functional_clarifier", "details") if allow_overview else (
+                ("overview", "functional_clarifier", "details") if fill_missing_overview else ("functional_clarifier", "details")
+            )
+            for prose_key in prose_keys:
+                if prose_key == "overview" and fill_missing_overview and _clean_prose_text(candidate.get("overview")) is not None:
+                    continue
                 cleaned = _clean_prose_text(generated_item.get(prose_key))
                 if cleaned is not None:
                     candidate[prose_key] = cleaned
@@ -2478,6 +2484,22 @@ def _normalize_publications_section(raw_sections: dict[str, Any], *, config: dic
             }
         )
     return _sanitize_section_entries("publications", publication_entries, config=config)
+
+def _apply_mycvs_language_presentation(rows: list[dict[str, Any]], *, config: dict[str, Any]) -> list[dict[str, Any]]:
+    language_config = (((config.get("cv") or {}).get("composition") or {}).get("languages") or {})
+    labels = language_config.get("display_labels") if isinstance(language_config, dict) else {}
+    labels = {str(key).strip().casefold(): str(value).strip() for key, value in labels.items() if str(value).strip()} if isinstance(labels, dict) else {}
+    preferred = language_config.get("display_order") if isinstance(language_config, dict) else []
+    order = {str(name).strip().casefold(): index for index, name in enumerate(preferred) if str(name).strip()} if isinstance(preferred, list) else {}
+    presented = []
+    for index, row in enumerate(rows):
+        item = deepcopy(row)
+        canonical_name = str(item.get("name") or "").strip()
+        item["name"] = labels.get(canonical_name.casefold(), canonical_name)
+        rank = order.get(str(item["name"]).casefold(), order.get(canonical_name.casefold(), len(order)))
+        presented.append((rank, index, item))
+    return [item for _, _, item in sorted(presented)]
+
 
 def _normalize_languages_section(raw_sections: dict[str, Any], *, config: dict[str, Any]) -> list[dict[str, Any]]:
     language_entries: list[dict[str, Any]] = []
@@ -2560,7 +2582,9 @@ def _normalize_structured_cv(
                 if not isinstance(selected_records, dict) or key in selected_records
                 else None
             )
-            normalized["sections"][key] = _merge_canonical_section_records(generated, canonical, allow_overview=False)
+            normalized["sections"][key] = _merge_canonical_section_records(
+                generated, canonical, allow_overview=False, fill_missing_overview=key == "projects"
+            )
         canonical_skills = canonical_sections.get("skills") or {"groups": []}
         # Generated skills cannot expand or replace the canonical grounded skill set.
         normalized["sections"]["skills"] = canonical_skills
@@ -2578,6 +2602,9 @@ def _normalize_structured_cv(
     normalized["sections"]["languages"] = _normalize_languages_section(raw_sections, config=config)
     if composition_mode:
         normalized["sections"]["languages"] = canonical_sections.get("languages") or []
+    normalized["sections"]["languages"] = _apply_mycvs_language_presentation(
+        normalized["sections"]["languages"], config=config
+    )
     if isinstance(ranking_cv_handoff, dict):
         normalized["ranking_cv_handoff"] = deepcopy(ranking_cv_handoff)
     if composition_mode:
@@ -3141,7 +3168,7 @@ def _serialize_mycvs_v1_composed(structured_cv: dict[str, Any]) -> str:
             if year:
                 lines.append(f"  : **{year}**")
             focus_topics = _normalize_certificate_focus(item.get("focus_topics") or item.get("details"))
-            if 3 <= len(focus_topics):
+            if focus_topics:
                 lines.extend(["", "Focus: " + ", ".join(focus_topics[:6])])
             elif item.get("details") and not _is_placeholder_token(item.get("details")) and not re.search(r"(?im)^\s*Focus\s*:", str(item.get("details"))):
                 lines.extend(["", _mycvs_line(item.get("details"))])
@@ -3367,7 +3394,7 @@ def serialize_mycvs_v1(structured_cv: dict[str, Any]) -> str:
             if year and not _is_placeholder_token(year):
                 lines.append(f"  : **{year}**")
             focus_topics = _normalize_certificate_focus(item.get("focus_topics") or item.get("details"))
-            if 3 <= len(focus_topics):
+            if focus_topics:
                 lines.extend(["", "Focus: " + ", ".join(focus_topics[:6])])
             elif item.get("details") and not _is_placeholder_token(item.get("details")) and not re.search(r"(?im)^\s*Focus\s*:", str(item.get("details"))):
                 lines.extend(["", _mycvs_line(item.get("details"))])
@@ -3714,7 +3741,7 @@ def validate_mycvs_v1_markdown(
                     continue
                 identity = str(record.get("name") or record.get("title") or "").strip()
                 topics = _normalize_certificate_focus(record.get("focus_topics") or record.get("focus") or record.get("details") or record.get("description"))
-                if len(topics) < 3 or not identity:
+                if not topics or not identity:
                     continue
                 cert_start = next((idx for idx, line in enumerate(cert_section) if identity.casefold() in line.casefold()), None)
                 cert_end = next((idx for idx, line in enumerate(cert_section) if cert_start is not None and idx > cert_start and line.startswith("**")), len(cert_section))
@@ -3722,8 +3749,8 @@ def validate_mycvs_v1_markdown(
                 focus_match = re.search(r"(?im)^Focus:\s*(.+)$", rendered_cert)
                 if not focus_match:
                     errors.append(f"canonical certificate Focus is missing: {identity}")
-                elif not 3 <= len(_normalize_certificate_focus(focus_match.group(1))) <= 6:
-                    errors.append(f"canonical certificate Focus must contain three to six topics: {identity}")
+                elif len(_normalize_certificate_focus(focus_match.group(1))) != min(len(topics), 6):
+                    errors.append(f"canonical certificate Focus topic count does not match available topics: {identity}")
         for source_keys, section_key, heading in (
             (("experiences", "experience"), "experience", "Experience"),
             (("projects",), "projects", "Projects"),

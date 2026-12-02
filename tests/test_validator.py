@@ -129,10 +129,17 @@ def test_check_chronology_missing_dates_no_violation() -> None:
 
 def test_check_employer_grounding_catches_invented_employer() -> None:
     """@proves cv_system.analysis-grounded-validation"""
-    cv_text = "Worked at InventedCorp from 2020"
+    cv_text = "## Experience\n- Worked at InventedCorp from 2020"
     violations = check_employer_grounding(cv_text, known_employers=["ACME", "TechCo"])
     assert len(violations) > 0
     assert any("InventedCorp" in v for v in violations)
+
+def test_check_employer_grounding_ignores_non_experience_at_phrase() -> None:
+    cv_text = (
+        "## Skills\nBusiness analysis at Supermarket Points of Sale\n"
+        "## Experience\n### Analyst — ACME (2020–2022)"
+    )
+    assert check_employer_grounding(cv_text, known_employers=["ACME"]) == []
 
 
 def test_run_all_validations_rejects_required_skill_without_verified_support() -> None:

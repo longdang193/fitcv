@@ -19,6 +19,7 @@ lifecycle:
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from fitcv.config import CV_SECTION_KEY_TO_NAME
@@ -325,5 +326,13 @@ def certification_evidence_lines(policy: dict[str, Any]) -> list[str]:
         line = " — ".join(parts)
         if year:
             line = f"{line} ({year})"
+        focus = row.get("focus_topics") or row.get("focus") or row.get("details") or row.get("description")
+        if isinstance(focus, list):
+            topics = list(dict.fromkeys(str(topic).strip() for topic in focus if str(topic).strip()))
+        else:
+            match = re.search(r"(?im)^\s*Focus\s*:\s*(.+)$", str(focus or ""))
+            topics = list(dict.fromkeys(part.strip() for part in re.split(r"[,;·|]", match.group(1) if match else "") if part.strip()))
+        if topics:
+            line += " | Focus: " + ", ".join(topics[:6])
         lines.append(line)
     return lines
