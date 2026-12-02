@@ -628,7 +628,7 @@ def test_content_plan_orders_claims_and_applies_one_page_section_budget() -> Non
             "score": index,
             "skills": ["SQL"],
         }
-        for index in range(7)
+        for index in range(12)
     ]
     analysis = {
         "analysis_input_fingerprint": "analysis-budget",
@@ -639,13 +639,18 @@ def test_content_plan_orders_claims_and_applies_one_page_section_budget() -> Non
                 "selected_support": "verified",
                 "supporting_evidence_ids": [f"ev-{index}"],
             }
-            for index in range(7)
+            for index in range(12)
         ],
     }
 
     plan = build_cv_content_plan(analysis, {}, {})
 
     assert plan["approved_evidence_ids"] == [
+        "ev-11",
+        "ev-10",
+        "ev-9",
+        "ev-8",
+        "ev-7",
         "ev-6",
         "ev-5",
         "ev-4",
@@ -654,7 +659,7 @@ def test_content_plan_orders_claims_and_applies_one_page_section_budget() -> Non
     ]
     assert plan["space_budget"]["page_count"] == 1
     assert plan["space_budget"]["page_fit_status"] == "unverified"
-    assert plan["space_budget"]["section_claim_limits"]["experience"] == 5
+    assert plan["space_budget"]["section_claim_limits"]["experience"] == 10
     assert {item["evidence_id"] for item in plan["omitted_evidence"]} == {"ev-0", "ev-1"}
     assert plan["omitted_evidence"][0]["reason"] == "space_budget_exceeded"
 
@@ -845,7 +850,7 @@ def test_zero_selected_evidence_keeps_canonical_records_and_complete_audit_contr
             "experience": [{"role": "Data Engineer", "company": "ACME", "start": "2020", "end": "2022"}],
             "projects": [{"name": "Data Platform", "overview": "Built a platform."}],
             "certifications": [{"name": "Cloud Certificate", "issuer": "Example"}],
-            "skills": {"groups": [{"label": "Core", "items": ["Python"]}]},
+            "skills": {"groups": [{"label": "Programming", "items": ["Python"]}]},
         }
     )
     rendered = serialize_mycvs_v1(document)
@@ -1335,7 +1340,7 @@ def _minimal_structured_cv() -> dict:
             ],
             "projects": [],
             "education": [],
-            "skills": {"groups": [{"label": "Core", "items": ["SQL", "Python"]}]},
+            "skills": {"groups": [{"label": "Programming", "items": ["SQL", "Python"]}]},
             "certifications": [],
             "publications": [],
             "languages": [],
@@ -2294,6 +2299,17 @@ def test_cv_generation_fingerprint_ignores_mode_labels_and_mutable_job_url() -> 
 
     assert toggled == baseline
 
+def test_cv_generation_fingerprint_tracks_presentation_contract_revision(monkeypatch: pytest.MonkeyPatch) -> None:
+    analysis_record = _minimal_analysis_record()
+    config = _minimal_config()
+    baseline = build_cv_generation_input_fingerprint(analysis_record, config)
+
+    monkeypatch.setattr(generation_module, "_MYCVS_PRESENTATION_CONTRACT_VERSION", "mycvs_v1_presentation_next")
+    revised = build_cv_generation_input_fingerprint(analysis_record, config)
+
+    assert revised["fingerprint"] != baseline["fingerprint"]
+    assert revised["payload"]["presentation_contract_version"] == "mycvs_v1_presentation_next"
+
 
 @patch("fitcv.agentic_cv_generation.run_all_validations")
 @patch("fitcv.agentic_cv_generation.generate_cv")
@@ -2354,7 +2370,7 @@ def test_generate_from_analysis_returns_complete_canonical_result(
     assert result["raw_job_fingerprint"] == "raw::job"
     assert result["analysis_input_fingerprint"] == "analysis::input"
     assert result["cv_generation_input_fingerprint"]
-    assert result["cv_generation_input_components"]["schema_version"] == "cv_generation_input_fingerprint_v2"
+    assert result["cv_generation_input_components"]["schema_version"] == "cv_generation_input_fingerprint_v3"
     assert result["cv_generation_reuse_status"] == "fresh_compute"
     assert result["reuse_decision"]["decision"] == "fresh_compute"
     assert result["review_required_reason_code"] is None

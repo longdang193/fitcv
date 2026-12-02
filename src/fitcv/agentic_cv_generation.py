@@ -2759,8 +2759,9 @@ def _unwrap_generated_cv(
 
 
 
-_CV_GENERATION_FINGERPRINT_SCHEMA_VERSION = "cv_generation_input_fingerprint_v2"
+_CV_GENERATION_FINGERPRINT_SCHEMA_VERSION = "cv_generation_input_fingerprint_v3"
 _CV_GENERATION_RESULT_CONTRACT_VERSION = "cv_generation_result_v2"
+_MYCVS_PRESENTATION_CONTRACT_VERSION = "mycvs_v1_presentation_v2"
 
 
 def build_cv_generation_input_fingerprint(
@@ -2788,6 +2789,7 @@ def build_cv_generation_input_fingerprint(
     payload = {
         "schema_version": _CV_GENERATION_FINGERPRINT_SCHEMA_VERSION,
         "generation_contract_version": _CV_GENERATION_RESULT_CONTRACT_VERSION,
+        "presentation_contract_version": _MYCVS_PRESENTATION_CONTRACT_VERSION,
         "diagnostic_schema_version": CV_DIAGNOSTIC_SCHEMA_VERSION,
         "validation_policy_version": validation_policy_version,
         "section_policy_version": str(section_policy.get("version") or ""),
@@ -3205,13 +3207,16 @@ def _render_acceptance_matches_final_content(
     config: dict[str, Any],
     render_acceptance: dict[str, Any] | None,
 ) -> bool:
-    return render_proof_matches(
-        render_acceptance,
-        content_sha256=hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
-        template_sha256=_template_sha256(config),
-        render_config_fingerprint=_render_config_fingerprint(config),
+    return bool(
+        isinstance(render_acceptance, dict)
+        and render_acceptance.get("presentation_contract_version") == _MYCVS_PRESENTATION_CONTRACT_VERSION
+        and render_proof_matches(
+            render_acceptance,
+            content_sha256=hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
+            template_sha256=_template_sha256(config),
+            render_config_fingerprint=_render_config_fingerprint(config),
+        )
     )
-
 
 def _apply_final_artifact_contract(
     result: CvGenerationResult,
@@ -3301,6 +3306,7 @@ def _apply_final_artifact_contract(
                 output_dir=artifact_dir,
                 artifact_name=f"render-{uuid.uuid4().hex}",
             )
+            render_acceptance["presentation_contract_version"] = _MYCVS_PRESENTATION_CONTRACT_VERSION
         except Exception as exc:
             render_error = exc
             render_acceptance = {
@@ -3400,6 +3406,7 @@ def _apply_final_artifact_contract(
                     "error_code": "pdf_render_failed",
                     "error_message": str(exc),
                 }
+            trimmed_render["presentation_contract_version"] = _MYCVS_PRESENTATION_CONTRACT_VERSION
             _capture_render_artifact(trimmed_render, trimmed_validation, markdown_artifact=trimmed_artifact, attempt_kind="trim")
             finalized["trim_attempt_count"] = trim_count
             trimmed_pages = int((trimmed_render or {}).get("page_count") or 0)
@@ -3554,6 +3561,7 @@ def _reusable_result_or_none(
             config,
             output_dir=artifact_dir,
         )
+        render_acceptance["presentation_contract_version"] = _MYCVS_PRESENTATION_CONTRACT_VERSION
         page_fit_status = render_acceptance.get("page_fit_status")
     elif artifact_dir is not None and _native_final_artifact_enabled(config):
         # Re-materialize reusable output for the current pipeline run.
@@ -3565,6 +3573,7 @@ def _reusable_result_or_none(
             config,
             output_dir=artifact_dir,
         )
+        render_acceptance["presentation_contract_version"] = _MYCVS_PRESENTATION_CONTRACT_VERSION
         page_fit_status = render_acceptance.get("page_fit_status")
     if _native_final_artifact_enabled(config) and not final_artifact_acceptance_passes(
         content_acceptance=bool(validation.get("valid")),

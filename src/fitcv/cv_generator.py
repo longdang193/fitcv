@@ -2115,7 +2115,7 @@ def _normalize_project_technology_tags(raw_stack: Any, relevance_tokens: set[str
     for value in source:
         # Category prefixes and common grouped delimiters are display syntax, not tag text.
         value = re.sub(r"^[A-Za-z][A-Za-z0-9 _-]{1,30}:\s*", "", value.strip())
-        candidates.extend(part.strip() for part in re.split(r"[,;·|/]", value) if part.strip())
+        candidates.extend(part.strip() for part in re.split(r"[,;·|]", value) if part.strip())
     distinct: list[str] = []
     seen: set[str] = set()
     for candidate in candidates:
@@ -2161,7 +2161,12 @@ def _canonical_profile_sections(
     projects = []
     for item in rows("projects"):
         prose = _project_section_record_prose(item, section_key="projects")
-        raw_stack = item.get("display_tags") or item.get("technology_tags") or item.get("tech_stack") or item.get("technologies") or item.get("context") or []
+        raw_stack = [
+            value
+            for key in ("capability_tags", "method_tags", "domain_tags", "responsibility_themes", "technology_tags", "tech_stack", "technologies", "display_tags")
+            for value in (item.get(key) if isinstance(item.get(key), list) else [item.get(key)])
+            if value
+        ] or item.get("context") or []
         technology_evidence, tech_stack = _normalize_project_technology_tags(raw_stack, relevance_tokens)
         duration = str(item.get("duration") or "").strip()
         duration_parts = [part.strip() for part in re.split(r"\s+(?:-|\u2013|\u2014|to)\s+", duration) if part.strip()]
@@ -2170,7 +2175,7 @@ def _canonical_profile_sections(
             "name": str(item.get("name") or item.get("title") or "").strip(),
             "context": " · ".join(tech_stack) or None,
             "technology_stack": technology_evidence,
-            "overview": prose["overview"],
+            "overview": prose["overview"] or _clean_prose_text(item.get("description")),
             "business_value": _clean_prose_text(item.get("business_value")),
             "start": str(item.get("start") or item.get("start_date") or (duration_parts[0] if duration_parts else "")).strip() or None,
             "end": str(item.get("end") or item.get("end_date") or (duration_parts[1] if len(duration_parts) > 1 else "")).strip() or None,

@@ -22,6 +22,8 @@ from fitcv.cv_generator import (
     _validate_rendered_pdf_content,
     serialize_mycvs_v1,
     validate_mycvs_v1_markdown,
+    _canonical_profile_sections,
+    _normalize_project_technology_tags,
 )
 from fitcv.pipeline import _is_persistable_cv_generation_result
 from fitcv_cp.run_artifact_contracts import accepted_cv_artifact_event_v1
@@ -29,6 +31,22 @@ from fitcv_cp.run_artifact_contracts import accepted_cv_artifact_event_v1
 
 CONFIG = {"cv": {"preset": "europass"}}
 pytestmark = pytest.mark.render_acceptance
+
+def test_project_tags_are_atomic_bounded_and_project_description_survives() -> None:
+    evidence, selected = _normalize_project_technology_tags(
+        ["Capabilities: automation", "Methods: CI/CD", "Domains: finance", "Technologies: SQL", "SQL"]
+    )
+    assert evidence == ["Capabilities: automation", "Methods: CI/CD", "Domains: finance", "Technologies: SQL", "SQL"]
+    assert selected == ["automation", "CI/CD", "finance"]
+
+    sections = _canonical_profile_sections(
+        {"projects": [{"id": "p1", "name": "Project", "description": "Built finance automation.",
+                       "capability_tags": ["automation"], "method_tags": ["CI/CD"],
+                       "domain_tags": ["finance"], "technology_tags": ["SQL"]}]},
+        config=CONFIG,
+    )
+    assert sections["projects"][0]["overview"] == "Built finance automation."
+    assert sections["projects"][0]["context"] == "automation · CI/CD · finance"
 
 
 def _build_fixture(*, experience_count: int, bullets_per_experience: int, include_optional: bool) -> dict[str, Any]:
@@ -49,7 +67,7 @@ def _build_fixture(*, experience_count: int, bullets_per_experience: int, includ
     )
     sections["summary"] = {"text": "Experienced analyst delivering decision-grade reporting and automation."}
     sections["skills"] = {
-        "groups": [{"label": "Core", "items": ["SQL", "Python", "Power BI", "BigQuery"]}]
+        "groups": [{"label": "Programming", "items": ["SQL", "Python", "Power BI", "BigQuery"]}]
     }
     sections["experience"] = [
         {
@@ -169,7 +187,7 @@ def test_dense_skill_list_fits_one_page(tmp_path: Path) -> None:
     document["sections"]["skills"] = {
         "groups": [
             {
-                "label": "Core",
+                "label": "Programming",
                 "items": [f"Skill {index}" for index in range(32)],
             }
         ]
@@ -660,7 +678,7 @@ def test_cross_boundary_mycvs_pipeline_persists_only_accepted_one_page_artifact(
                 }
             ],
             "certifications": [{"name": "Cloud Data Engineer", "issuer": "Example Institute", "year": "2024"}],
-            "skills": {"groups": [{"label": "Tools & Frameworks", "items": ["SQL", "Python", "Power BI"]}]},
+            "skills": {"groups": [{"label": "Tools", "items": ["SQL", "Python", "Power BI"]}]},
         }
     )
 
