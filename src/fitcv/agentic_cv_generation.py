@@ -56,6 +56,7 @@ from fitcv.cv_generator import (
     _get_enabled_section_names,
     _resolve_template_path,
     _resolve_mycvs_language_level,
+    _resolve_mycvs_skill_category,
     _canonical_render_item_key,
     _render_config_fingerprint,
     _template_sha256,
@@ -2138,7 +2139,10 @@ def _backfill_required_sections_from_profile(
                 profile_skills.append(value)
         unique_skills = list(dict.fromkeys(profile_skills))[:12]
         if unique_skills:
-            sections["skills"] = {"groups": [{"label": "Core Skills", "items": unique_skills}]}
+            groups = {label: [] for label in ("Business / Domain Knowledge", "Programming", "Tools")}
+            for skill in unique_skills:
+                groups[_resolve_mycvs_skill_category(skill, "", {})].append(skill)
+            sections["skills"] = {"groups": [{"label": label, "items": items} for label, items in groups.items() if items]}
             repaired_keys.append("skills")
 
     if "experience" in repair_keys and not (

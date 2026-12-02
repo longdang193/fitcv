@@ -326,7 +326,19 @@ def certification_evidence_lines(policy: dict[str, Any]) -> list[str]:
         line = " — ".join(parts)
         if year:
             line = f"{line} ({year})"
-        focus = row.get("focus_topics") or row.get("focus") or row.get("details") or row.get("description")
+        focus = row.get("focus_topics") or row.get("focus")
+        if not focus:
+            details = row.get("details") or row.get("description")
+            match = re.match(r"(?is)^\s*Focus\s*:", str(details or ""))
+            focus = details if match else None
+        if not focus and isinstance(row.get("evidence"), list):
+            focus = [
+                evidence.get("text") or evidence.get("title")
+                for evidence in row["evidence"]
+                if isinstance(evidence, dict)
+                and str(evidence.get("kind") or "").strip().casefold().replace("-", "_")
+                in {"focus", "focus_topic", "certification_focus"}
+            ]
         if isinstance(focus, list):
             topics = list(dict.fromkeys(str(topic).strip() for topic in focus if str(topic).strip()))
         else:

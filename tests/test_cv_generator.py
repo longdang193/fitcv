@@ -54,7 +54,7 @@ from fitcv.cv_generator import (
     replay_cv_composition,
 )
 from fitcv.ranking_contract import build_ranking_cv_handoff
-from fitcv.section_policy import resolve_mycvs_v1_policy
+from fitcv.section_policy import certification_evidence_lines, resolve_mycvs_v1_policy
 
 
 def test_canonical_experience_bullet_records_are_preserved_for_mycvs() -> None:
@@ -2499,7 +2499,7 @@ def test_mycvs_v1_serializer_matches_sanitized_golden_structure() -> None:
                     "url": "https://example.test/cert",
                 }
             ],
-            "skills": {"groups": [{"label": "Tools & Frameworks", "items": ["Python", "SQL"]}]},
+            "skills": {"groups": [{"label": "Tools", "items": ["Python", "SQL"]}]},
         }
     )
 
@@ -3235,7 +3235,7 @@ def test_prose_projection_and_merge_enforce_bullet_budget_and_preserve_project_o
     assert "**AWS Certified Cloud Practitioner**" in rendered
     assert "**Certifications:**" not in rendered
     assert "**Programming:** SQL" in rendered
-    assert "**Tools & Frameworks:** Power BI" in rendered
+    assert "**Tools:** Power BI" in rendered
     assert "**Languages:** English (Fluent), German (B2)" in rendered
     assert "## Languages" not in rendered
     assert validate_mycvs_v1_markdown(rendered, content_plan=plan)["valid"] is True
@@ -3526,6 +3526,10 @@ def test_mycvs_required_output_contract_matches_expected_fixture() -> None:
     rendered = render_cv_markdown(normalized, config)
     expected = Path("tests/fixtures/mycvs_v1_expected.md").read_text(encoding="utf-8")
     assert _visible_markdown_only(rendered) == _visible_markdown_only(expected)
+    assert "## Summary\n\n" in rendered
+    skill_rows = [line for line in rendered.splitlines() if line.startswith("**") and ":" in line and any(label in line for label in ("Business / Domain Knowledge", "Programming", "Tools", "Languages"))]
+    assert skill_rows == ["**Business / Domain Knowledge:** Market Intelligence, Pricing Analysis, Data Quality", "**Programming:** Python, SQL", "**Tools:** Microsoft Excel, Power BI, BigQuery, SPSS, GitHub Actions", "**Languages:** English (Fluent), German (Intermediate), Vietnamese (Native)"]
+    assert all(f"{left}\n\n{right}" in rendered for left, right in zip(skill_rows, skill_rows[1:]))
     focus_line = next(line for line in rendered.splitlines() if line.startswith("Focus:"))
     assert focus_line == "Focus: Power BI, Power Query, DAX, KPI reporting"
     assert len(cv_generator_module._normalize_certificate_focus(focus_line)) == 4
@@ -3594,11 +3598,11 @@ def test_mycvs_skill_cap_four_groups_languages_and_linked_certs() -> None:
     assert [g["label"] for g in groups] == [
         "Business / Domain Knowledge",
         "Programming",
-        "Tools & Frameworks",
+        "Tools",
     ]
     assert "**Business / Domain Knowledge:**" in rendered
     assert "**Programming:**" in rendered
-    assert "**Tools & Frameworks:**" in rendered
+    assert "**Tools:**" in rendered
     assert "**Languages:**" in rendered
     non_lang_count = sum(len(g["items"]) for g in groups if g["label"] != "Languages")
     assert non_lang_count == 12
@@ -3639,7 +3643,7 @@ def test_education_subject_projection_prioritizes_job_relevance_stably() -> None
 def test_mycvs_certificate_focus_projects_only_grounded_topics() -> None:
     from fitcv.cv_generator import _normalize_certifications_section
 
-    rows = _normalize_certifications_section({"certifications": [
+    rows = cv_generator_module._normalize_certifications_section({"certifications": [
         {"name": "Cert", "details": "Focus: SQL, Python, SQL, analytics"},
         {"name": "Sparse", "details": "Focus: SQL, Python"},
     ]}, config={"cv": {"composition": {}}})
@@ -3735,6 +3739,7 @@ def test_mycvs_language_presentation_applies_config_without_mutating_profile() -
         {"id": "de", "name": "Deutsch", "proficiency": "B1"},
         {"id": "en", "name": "English", "proficiency": "C1"},
         {"id": "other", "name": "Korean"},
+        {"id": "vi", "name": "Vietnamese", "proficiency": "native"},
     ]}
     original = deepcopy(profile)
     config = {"cv": {"preset": "mycvs", "renderer": {"strategy": "mycvs_v1"}, "composition": {
@@ -3750,8 +3755,73 @@ def test_mycvs_language_presentation_applies_config_without_mutating_profile() -
                        "handoff": {"handoff_fingerprint": "language-test"}})
     rendered = serialize_mycvs_v1(normalized)
 
-    assert "English (C1), German (B1), Korean" in rendered
+    assert "English (Fluent), German (Intermediate), Korean, Vietnamese (Native)" in rendered
+    assert [row["level"] for row in normalized["sections"]["languages"]] == ["C1", "B1", None, "native"]
     assert profile == original
+
+
+
+def test_mycvs_project_tags_are_atomic_bounded_and_keep_full_stack() -> None:
+    sections = _canonical_profile_sections({"projects": [{
+        "id": "p1", "name": "Project", "technologies": [
+            "Runtime: TypeScript, Node.js", "Provider: OpenAI-compatible APIs, MCP", "SQL", "sql"
+        ],
+    }]}, config={"cv": {"renderer": {"strategy": "mycvs_v1"}}})
+    project = sections["projects"][0]
+    assert project["context"] == "TypeScript · Node.js · OpenAI-compatible APIs"
+    assert project["technology_stack"] == [
+        "Runtime: TypeScript, Node.js", "Provider: OpenAI-compatible APIs, MCP", "SQL", "sql"
+    ]
+
+
+def test_mycvs_business_value_is_description_fallback_not_bullet() -> None:
+    explicit = cv_generator_module._project_section_record_prose({
+        "overview": "Explicit overview.", "business_value": "Fallback value.", "highlights": ["Fallback value."]
+    }, section_key="projects")
+    fallback = cv_generator_module._project_section_record_prose({
+        "business_value": "Grounded business outcome.", "highlights": ["Grounded business outcome."]
+    }, section_key="projects")
+    assert explicit["overview"] == "Explicit overview."
+    assert "Fallback value." not in explicit["bullets"]
+    canonical = _canonical_profile_sections({"projects": [{"id": "p1", "business_value": "Grounded business outcome."}]}, config={"cv": {"renderer": {"strategy": "mycvs_v1"}}})
+    assert canonical["projects"][0]["business_value"] == "Grounded business outcome."
+    assert fallback["bullets"] == []
+
+
+def test_mycvs_business_value_fallback_renders_once_when_description_missing() -> None:
+    profile = {"name": "Test Candidate", "projects": [{
+        "id": "p1", "name": "Grounded Project", "business_value": "Reduced review time.",
+        "highlights": ["Reduced review time."],
+    }]}
+    plan = {"schema_version": "cv_content_plan_v1", "section_policy": {},
+            "records_selected_for_render": {"projects": profile["projects"], "skills": []}}
+    normalized = _normalize_structured_cv(
+        {"sections": {"summary": {"text": "Grounded summary."}}}, jd={"title": "Analyst"},
+        evidence=[], profile=profile, config={"cv": {"preset": "mycvs", "renderer": {"strategy": "mycvs_v1"}}},
+        fit_classification="strong", content_plan=plan, ranking_cv_handoff={"handoff_fingerprint": "business-value-test"},
+    )
+    rendered = serialize_mycvs_v1(normalized)
+    assert rendered.count("Reduced review time.") == 1
+    assert "**Grounded Project**" in rendered
+
+
+def test_mycvs_certificate_focus_uses_typed_evidence_not_generic_details() -> None:
+    rows = cv_generator_module._normalize_certifications_section({"certifications": [
+        {"name": "Typed", "details": "Ordinary description", "evidence": [
+            {"kind": "certification_focus", "text": "SQL"}, {"kind": "focus_topic", "text": "Data modeling"}
+        ]},
+        {"name": "Generic", "details": "Broad analytics and leadership"},
+    ]}, config={"cv": {"composition": {}}})
+    assert rows[0]["focus_topics"] == ["SQL", "Data modeling"]
+    assert rows[1]["focus_topics"] == []
+
+
+def test_certificate_prompt_does_not_promote_generic_details_to_focus() -> None:
+    lines = certification_evidence_lines({"admissible_rows": [
+        {"name": "Generic", "details": "Broad analytics and leadership"},
+        {"name": "Focused", "evidence": [{"kind": "certification_focus", "text": "SQL"}]},
+    ]})
+    assert lines == ["Generic", "Focused | Focus: SQL"]
 
 
 def test_certification_prompt_carries_grounded_focus_topics() -> None:
