@@ -42,7 +42,7 @@ Relevant subjects: International Marketing, Strategic Management
 ## Projects
 
 **<span class="iconify" data-icon="tabler:brand-github"></span>: [Evidence Workflow](https://github.com/alex-example/evidence-workflow)**
-  : **AI Tools · Data Validation · Reporting Automation**
+  : **Data Validation · AI Tools · Reporting Automation**
   : **Oct 2026 – Present**
 
 Teams need traceable analytical workflows connecting source evidence to recommendations.
@@ -51,7 +51,7 @@ Teams need traceable analytical workflows connecting source evidence to recommen
 - Implemented independent CSV validation to verify assumptions and consistency.
 
 **<span class="iconify" data-icon="tabler:brand-github"></span>: [Ecommerce Analytics](https://github.com/alex-example/ecommerce-analytics)**
-  : **Data Consolidation · SQL · Data Quality**
+  : **Data Quality · Data Consolidation · SQL**
   : **Jan 2026 – Apr 2026**
 
 Teams need consistent commercial metrics from fragmented interaction data.

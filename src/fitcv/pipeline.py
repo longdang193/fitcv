@@ -5686,6 +5686,9 @@ def run_pipeline(
                     "run_id": run_id,
                     "run_job_id": run_job_id,
                     "job_url": job.get("job_url"),
+                    "replay_only": str(
+                        (config.get("runtime_inputs") or {}).get("replay_context", {}).get("replay_mode") or ""
+                    ).strip().lower() == "stage_replay",
                 },
             )
             render_acceptance = dict(generation_result.get("render_acceptance") or {})

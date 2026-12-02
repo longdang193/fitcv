@@ -38,9 +38,9 @@ cv:
       enabled: true
       include_institution: true
       include_major: true
-      include_grade: false
+      include_grade: true
       thesis:
-        mode: "off"
+        mode: "title_only"
         relevance_only: true
     experience:
       enabled: true
@@ -59,6 +59,12 @@ cv:
       enabled: false
     languages:
       enabled: true
+      display_labels:
+        deutsch: German
+      display_order:
+        - English
+        - German
+        - Vietnamese
   validation:
     max_pages: 1
   final_artifact_acceptance:

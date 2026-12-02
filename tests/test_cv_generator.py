@@ -3233,7 +3233,7 @@ def test_prose_projection_and_merge_enforce_bullet_budget_and_preserve_project_o
 
     proj = normalized["sections"]["projects"][0]
     assert proj.get("overview") == "Built deterministic renderer."
-    assert proj["context"] == "Python · SQL"
+    assert proj["context"] == "SQL · Python"
     assert proj["start"] == "2025-01"
     assert proj["end"] == "2025-04"
     assert proj["bullets"] == ["Built deterministic renderer."]
@@ -3647,6 +3647,55 @@ def test_mycvs_policy_clamps_contract_bounds_and_project_projection() -> None:
     assert sections["languages"][0]["level"] == "Fluent"
 
 
+def test_project_context_evidence_becomes_description_not_tag() -> None:
+    sections = _canonical_profile_sections({"projects": [{
+        "id": "p1", "name": "Analytics Platform", "context": "Reporting for regional sales teams",
+        "evidence": [{"id": "ev1", "kind": "project_highlight", "title": "Project context",
+                      "text": "Unified fragmented sales data for regional decision-making."}],
+    }]}, config={"cv": {"composition": {}}})
+    assert sections["projects"][0]["overview"] == "Unified fragmented sales data for regional decision-making."
+    assert sections["projects"][0]["context"] is None
+
+
+def test_project_tags_rank_from_approved_claims_and_selected_skills() -> None:
+    profile = {"name": "Test Candidate", "skills": [{"name": "Python"}], "projects": [{
+        "id": "p1", "name": "Analytics Platform",
+        "technology_tags": ["Terraform", "Power BI", "Python"],
+    }]}
+    plan = {"schema_version": "cv_content_plan_v1", "section_policy": {},
+            "approved_claims": [{"claim": "Power BI dashboards for leadership"}],
+            "records_selected_for_render": {
+                "projects": profile["projects"], "skills": [{"name": "Python"}],
+            }}
+    normalized = _normalize_structured_cv(
+        {"sections": {"summary": {"text": "Grounded analyst summary."}}},
+        jd={"title": "Analyst"}, evidence=[], profile=profile,
+        config={"cv": {"preset": "mycvs", "renderer": {"strategy": "mycvs_v1"}}},
+        fit_classification="strong", content_plan=plan,
+    )
+    assert normalized["sections"]["projects"][0]["context"] == "Power BI · Python · Terraform"
+
+
+def test_experience_order_is_newest_first_and_stable_without_dates() -> None:
+    rows = [
+        {"role": "Older", "start": "2018-02"},
+        {"role": "Unknown A", "start": None},
+        {"role": "Newer", "start": "2022-10"},
+        {"role": "Unknown B", "start": "unknown"},
+    ]
+    ordered = cv_generator_module._sort_mycvs_experience_chronologically(rows)
+    assert [row["role"] for row in ordered] == ["Newer", "Older", "Unknown A", "Unknown B"]
+
+def test_education_projection_includes_only_source_supported_optional_details_when_enabled() -> None:
+    sections = _canonical_profile_sections({"education": [{
+        "degree": "MSc", "institution": "Example University", "gpa": "1.8",
+        "gpa_scale": "German scale", "thesis": {"title": "Grounded Retrieval"},
+    }]}, config={"cv": {"composition": {"education": {
+        "include_grade": True, "thesis": {"mode": "inline"},
+    }}}})
+    assert sections["education"][0]["gpa"] == "1.8 (German scale)"
+    assert sections["education"][0]["thesis"] == "Grounded Retrieval"
+
 def test_education_subject_projection_prioritizes_job_relevance_stably() -> None:
     sections = _canonical_profile_sections(
         {"education": [{"relevant_subjects": ["International Marketing", "SQL Databases", "Strategic Management", "Python Optimization", "Finance"]}]},
@@ -3725,6 +3774,19 @@ def test_project_merge_fills_only_missing_overview_for_matched_record() -> None:
     assert "Canonical description." in rendered
 
 
+def test_project_merge_replaces_identity_only_overview_with_grounded_description() -> None:
+    canonical = [{"id": "p1", "name": "Project One", "overview": "PROJECT ONE!",
+                  "business_value": "Reduced review time.", "bullets": ["Built reports."]}]
+    generated = [{"record_id": "p1", "overview": "Automated reporting reduced manual review."}]
+
+    merged = _merge_canonical_section_records(generated, canonical, fill_missing_overview=True)
+    assert merged[0]["overview"] == "Automated reporting reduced manual review."
+    canonical[0]["overview"] = "Project One"
+    canonical[0].pop("business_value")
+    generated[0]["overview"] = "PROJECT ONE."
+    merged = _merge_canonical_section_records(generated, canonical, fill_missing_overview=True)
+    assert cv_generator_module._is_identity_only_overview(merged[0]["overview"], merged[0])
+
 def test_mycvs_sparse_focus_topics_render_and_validate_visible_topic_count() -> None:
     document = build_empty_structured_cv(
         jd={"title": "Analyst"}, profile={"name": "Test Candidate"},
@@ -3778,6 +3840,13 @@ def test_mycvs_language_presentation_applies_config_without_mutating_profile() -
 
 
 
+def test_project_tag_relevance_and_display_normalization() -> None:
+    canonical, display = cv_generator_module._normalize_project_technology_tags(
+        ["MLOps", "AI-Assisted", "Pytest", "SQL"], {"sql"}
+    )
+    assert canonical == ["MLOps", "AI-Assisted", "Pytest", "SQL"]
+    assert display == ["SQL", "MLOps", "AI-Assisted"]
+
 def test_mycvs_project_tags_are_atomic_bounded_and_keep_full_stack() -> None:
     sections = _canonical_profile_sections({"projects": [{
         "id": "p1", "name": "Project", "technologies": [
@@ -3822,21 +3891,23 @@ def test_mycvs_business_value_fallback_renders_once_when_description_missing() -
     assert "**Grounded Project**" in rendered
 
 
-def test_mycvs_certificate_focus_uses_typed_evidence_not_generic_details() -> None:
+def test_mycvs_certificate_focus_uses_canonical_focus_topics_not_unsupported_evidence_kinds() -> None:
     rows = cv_generator_module._normalize_certifications_section({"certifications": [
-        {"name": "Typed", "details": "Ordinary description", "evidence": [
-            {"kind": "certification_focus", "text": "SQL"}, {"kind": "focus_topic", "text": "Data modeling"}
+        {"name": "Typed", "details": "Ordinary description", "focus_topics": ["SQL", "Data modeling"]},
+        {"name": "Unsupported", "evidence": [
+            {"kind": "certification_focus", "text": "Python"}, {"kind": "focus_topic", "text": "Cloud"}
         ]},
         {"name": "Generic", "details": "Broad analytics and leadership"},
     ]}, config={"cv": {"composition": {}}})
     assert rows[0]["focus_topics"] == ["SQL", "Data modeling"]
     assert rows[1]["focus_topics"] == []
+    assert rows[2]["focus_topics"] == []
 
 
 def test_certificate_prompt_does_not_promote_generic_details_to_focus() -> None:
     lines = certification_evidence_lines({"admissible_rows": [
         {"name": "Generic", "details": "Broad analytics and leadership"},
-        {"name": "Focused", "evidence": [{"kind": "certification_focus", "text": "SQL"}]},
+        {"name": "Focused", "focus_topics": ["SQL"]},
     ]})
     assert lines == ["Generic", "Focused | Focus: SQL"]
 

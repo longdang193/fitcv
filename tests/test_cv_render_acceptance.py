@@ -518,6 +518,29 @@ def test_render_acceptance_rejects_pdf_missing_expected_records(tmp_path: Path, 
     assert result["record_visibility_status"] == "fail"
     assert any("Test Candidate" in error for error in result["expected_text_errors"])
 
+def test_native_renderer_requests_a4_geometry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("fitcv.cv_generator.shutil.which", lambda tool: f"/fake/{tool}")
+    commands = []
+
+    def fake_run(command, **kwargs):
+        commands.append(command)
+        if command[0] == "pandoc":
+            Path(command[command.index("-o") + 1]).write_bytes(b"pdf")
+        elif command[0] == "pdfinfo":
+            return types.SimpleNamespace(stdout="Pages: 1\nPage size: 595.28 x 841.89 pts (A4)\n")
+        elif command[0] == "pdftotext":
+            return types.SimpleNamespace(stdout="Summary\nExperience\n")
+        return types.SimpleNamespace(stdout="")
+
+    monkeypatch.setattr("fitcv.cv_generator.subprocess.run", fake_run)
+    render_cv_native_acceptance(
+        _build_fixture(experience_count=1, bullets_per_experience=3, include_optional=False),
+        CONFIG, output_dir=tmp_path,
+    )
+
+    pandoc = next(command for command in commands if command[0] == "pandoc")
+    assert ["-V", "geometry:a4paper"] == pandoc[-2:]
+
 def test_configured_missing_reference_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("fitcv.cv_generator.shutil.which", lambda tool: f"/fake/{tool}")
     document = build_empty_structured_cv(

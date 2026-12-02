@@ -1525,6 +1525,7 @@ def _project_section_record_prose(
             cleaned
             for key in ("overview", "summary", "description")
             if (cleaned := _clean_prose_text(item.get(key))) is not None
+            and not (section_key == "projects" and _is_identity_only_overview(cleaned, item))
         ),
         None,
     )
@@ -1573,7 +1574,13 @@ def _project_section_record_prose(
             if not text or (kind and kind not in supported_kinds):
                 continue
             if kind == "overview" or entry.get("is_overview") is True:
-                if overview is None:
+                if overview is None and not (
+                    section_key == "projects" and _is_identity_only_overview(text, item)
+                ):
+                    overview = text
+                continue
+            if section_key == "projects" and title == "project context":
+                if overview is None and not _is_identity_only_overview(text, item):
                     overview = text
                 continue
             add_candidate(entry, evidence_kind=kind, evidence_title=title)
@@ -2098,7 +2105,15 @@ def _is_identity_only_overview(overview: str, item: dict[str, Any]) -> bool:
             return True
     url = _mycvs_line(item.get("url"))
     name = _mycvs_line(item.get("name"))
-    if url and name and cleaned.casefold() in {f"{name} | {url}".casefold(), f"{name} ({url})".casefold()}:
+    def identity_key(value: str) -> str:
+        return re.sub(r"[^a-z0-9]+", " ", value.casefold()).strip()
+
+    cleaned_key = identity_key(cleaned)
+    if name and cleaned_key == identity_key(name):
+        return True
+    if url and name and cleaned_key in {
+        identity_key(f"{name} | {url}"), identity_key(f"{name} ({url})"),
+    }:
         return True
     return False
 
@@ -2115,7 +2130,7 @@ def _normalize_project_technology_tags(raw_stack: Any, relevance_tokens: set[str
     for value in source:
         # Category prefixes and common grouped delimiters are display syntax, not tag text.
         value = re.sub(r"^[A-Za-z][A-Za-z0-9 _-]{1,30}:\s*", "", value.strip())
-        candidates.extend(part.strip() for part in re.split(r"[,;·|]", value) if part.strip())
+        candidates.extend(part.strip() for part in re.split(r"[,;·|]|\s+/\s+", value) if part.strip())
     distinct: list[str] = []
     seen: set[str] = set()
     for candidate in candidates:
@@ -2124,6 +2139,8 @@ def _normalize_project_technology_tags(raw_stack: Any, relevance_tokens: set[str
             seen.add(key)
             distinct.append(candidate)
     tokens = relevance_tokens or set()
+    display_names = {"mlops": "MLOps", "ai-assisted": "AI-Assisted", "pytest": "pytest"}
+    distinct = [display_names.get(value.casefold(), value) for value in distinct]
     ranked = sorted(enumerate(distinct), key=lambda pair: (
         -len(set(re.findall(r"[a-z0-9]+", pair[1].casefold())) & tokens), pair[0]
     ))
@@ -2166,7 +2183,10 @@ def _canonical_profile_sections(
             for key in ("capability_tags", "method_tags", "domain_tags", "responsibility_themes", "technology_tags", "tech_stack", "technologies", "display_tags")
             for value in (item.get(key) if isinstance(item.get(key), list) else [item.get(key)])
             if value
-        ] or item.get("context") or []
+        ]
+        context_tags = item.get("context")
+        if not raw_stack and isinstance(context_tags, str) and re.search(r"[,;·|]|\s+/\s+", context_tags):
+            raw_stack = [context_tags]
         technology_evidence, tech_stack = _normalize_project_technology_tags(raw_stack, relevance_tokens)
         duration = str(item.get("duration") or "").strip()
         duration_parts = [part.strip() for part in re.split(r"\s+(?:-|\u2013|\u2014|to)\s+", duration) if part.strip()]
@@ -2461,10 +2481,14 @@ def _merge_canonical_section_records(
                 ("overview", "functional_clarifier", "details") if fill_missing_overview else ("functional_clarifier", "details")
             )
             for prose_key in prose_keys:
-                if prose_key == "overview" and fill_missing_overview and _clean_prose_text(candidate.get("overview")) is not None:
+                existing = _clean_prose_text(candidate.get(prose_key))
+                if prose_key == "overview" and fill_missing_overview and existing is not None and not _is_identity_only_overview(existing, candidate):
                     continue
                 cleaned = _clean_prose_text(generated_item.get(prose_key))
-                if cleaned is not None:
+                if cleaned is not None and not (
+                    prose_key == "overview" and fill_missing_overview
+                    and _is_identity_only_overview(cleaned, candidate)
+                ):
                     candidate[prose_key] = cleaned
             if "bullets" in generated_item:
                 cleaned_bullets = _normalize_prose_bullets(generated_item.get("bullets"))
@@ -2502,6 +2526,15 @@ def _normalize_certificate_focus(value: Any) -> list[str]:
     return result
 
 
+def _sort_mycvs_experience_chronologically(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def start_key(item: dict[str, Any]) -> int:
+        match = re.match(r"^\s*(\d{4})(?:-(\d{1,2}))?", str(item.get("start") or ""))
+        if not match:
+            return -1
+        return int(match.group(1)) * 100 + int(match.group(2) or 1)
+
+    return [item for _, item in sorted(enumerate(rows), key=lambda pair: (-start_key(pair[1]), pair[0]))]
+
 def _project_certificate_focus(item: dict[str, Any]) -> list[str]:
     explicit = item.get("focus_topics") or item.get("focus")
     if explicit:
@@ -2509,14 +2542,7 @@ def _project_certificate_focus(item: dict[str, Any]) -> list[str]:
     details = item.get("details") or item.get("description")
     if re.match(r"(?is)^\s*Focus\s*:", str(details or "")):
         return _normalize_certificate_focus(details)
-    topics = []
-    for evidence in item.get("evidence", []) if isinstance(item.get("evidence"), list) else []:
-        if not isinstance(evidence, dict):
-            continue
-        kind = str(evidence.get("kind") or "").strip().casefold().replace("-", "_")
-        if kind in {"focus", "focus_topic", "certification_focus"}:
-            topics.extend(_normalize_certificate_focus(evidence.get("text") or evidence.get("title")))
-    return list(dict.fromkeys(topics))
+    return []
 
 def _normalize_certifications_section(raw_sections: dict[str, Any], *, config: dict[str, Any]) -> list[dict[str, Any]]:
     certification_entries: list[dict[str, Any]] = []
@@ -2622,10 +2648,18 @@ def _normalize_structured_cv(
     for key in ("required_skills", "preferred_skills"):
         value = jd.get(key) or []
         jd_values.extend(value if isinstance(value, list) else [value])
-    jd_text = " ".join(str(value or "") for value in jd_values)
-    jd_tokens = set(re.findall(r"[a-z0-9]+", jd_text.casefold()))
+    relevance_values = [str(value or "") for value in jd_values]
+    if composition_mode:
+        for claim in list(content_plan.get("approved_claims") or []):
+            if isinstance(claim, dict):
+                relevance_values.extend(str(claim.get(key) or "") for key in ("claim", "canonical_source_label"))
+        selected = content_plan.get("records_selected_for_render")
+        selected_skills = selected.get("skills") if isinstance(selected, dict) else []
+        for skill in list(selected_skills or []):
+            relevance_values.append(str(skill.get("name") or "") if isinstance(skill, dict) else str(skill or ""))
+    relevance_tokens = set(re.findall(r"[a-z0-9]+", " ".join(relevance_values).casefold()))
     canonical_sections = _canonical_profile_sections(
-        projected_profile, config=config, relevance_tokens=jd_tokens
+        projected_profile, config=config, relevance_tokens=relevance_tokens
     ) if composition_mode else {}
     selected_records = content_plan.get("records_selected_for_render") if composition_mode else None
     normalized["sections"]["experience"] = _normalize_experience_section(raw_sections, config=config)
@@ -2648,12 +2682,23 @@ def _normalize_structured_cv(
             normalized["sections"][key] = _merge_canonical_section_records(
                 generated, canonical, allow_overview=False, fill_missing_overview=key == "projects"
             )
+        normalized["sections"]["experience"] = _sort_mycvs_experience_chronologically(
+            normalized["sections"].get("experience", [])
+        )
         canonical_skills = canonical_sections.get("skills") or {"groups": []}
         # Generated skills cannot expand or replace the canonical grounded skill set.
         normalized["sections"]["skills"] = canonical_skills
         for project in normalized["sections"].get("projects", []):
-            if isinstance(project, dict) and not _clean_prose_text(project.get("overview")):
-                project["overview"] = _clean_prose_text(project.get("business_value"))
+            if not isinstance(project, dict):
+                continue
+            overview = _clean_prose_text(project.get("overview"))
+            if overview is None or _is_identity_only_overview(overview, project):
+                business_value = _clean_prose_text(project.get("business_value"))
+                project["overview"] = (
+                    business_value
+                    if business_value and not _is_identity_only_overview(business_value, project)
+                    else None
+                )
 
     normalized["sections"]["certifications"] = _normalize_certifications_section(raw_sections, config=config)
     if composition_mode:
@@ -4028,6 +4073,7 @@ def _render_config_fingerprint(config: dict[str, Any]) -> str:
         "cv_template_path": str(config.get("cv_template_path") or ""),
         "template_path": str(config.get("_template_path") or ""),
         "external_renderer": _external_renderer_config(config),
+        "native_page_geometry": "A4" if get_cv_renderer_strategy(config) == "mycvs_v1" else None,
     }
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -4679,7 +4725,10 @@ def render_cv_native_acceptance(
                 if external.get("font_bold_path"):
                     converter_command.extend(["--inter-bold", external["font_bold_path"]])
             else:
-                converter_command = ["pandoc", str(markdown_path), "-o", str(pdf_path), "--pdf-engine=xelatex"]
+                converter_command = [
+                    "pandoc", str(markdown_path), "-o", str(pdf_path),
+                    "--pdf-engine=xelatex", "-V", "geometry:a4paper",
+                ]
             subprocess.run(
                 converter_command,
                 check=True,

@@ -1848,6 +1848,10 @@ def test_run_pipeline_uses_agentic_late_stage_path_under_hard_flip(
 @patch("fitcv.pipeline.enrich_batch")
 @patch("fitcv.pipeline.load_raw_jobs")
 @patch("fitcv.pipeline.normalize_batch")
+@pytest.mark.parametrize(
+    ("replay_mode", "expected_replay_only"),
+    [(None, False), ("stage_replay", True)],
+)
 @patch("fitcv.pipeline.parse_jobs_file")
 @patch("fitcv.pipeline.load_config")
 def test_run_pipeline_routes_through_agentic_late_stage_when_enabled(
@@ -1872,6 +1876,8 @@ def test_run_pipeline_routes_through_agentic_late_stage_when_enabled(
     mock_generate_cv: MagicMock,
     mock_run_all_validations: MagicMock,
     mock_store_cv_version: MagicMock,
+    replay_mode: str | None,
+    expected_replay_only: bool,
 ) -> None:
     class _Reporter:
         def __init__(self) -> None:
@@ -1884,6 +1890,8 @@ def test_run_pipeline_routes_through_agentic_late_stage_when_enabled(
     profile = _minimal_profile()
     config = _minimal_config()
     config["cv"]["agentic_late_stage"]["enabled"] = True
+    if replay_mode is not None:
+        config["runtime_inputs"] = {"replay_context": {"replay_mode": replay_mode}}
     reporter = _Reporter()
     from concurrent.futures import wait as real_wait
 
@@ -2004,6 +2012,7 @@ def test_run_pipeline_routes_through_agentic_late_stage_when_enabled(
 
     mock_agentic_analysis.assert_called_once()
     mock_agentic_generation.assert_called_once()
+    assert mock_agentic_generation.call_args.kwargs["artifact_context"]["replay_only"] is expected_replay_only
     assert mock_agentic_generation.call_args.kwargs["artifact_dir"]
     stored_version = mock_store_cv_version.call_args.args[0]
     assert stored_version["pdf_content_blob"] == pdf_content
