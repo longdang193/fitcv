@@ -720,9 +720,10 @@ def test_cross_boundary_mycvs_pipeline_persists_only_accepted_one_page_artifact(
     pdf_path = tmp_path / "cross-boundary.pdf"
     pdf_bytes = pdf_path.read_bytes()
     extracted_text = subprocess.run(["pdftotext", str(pdf_path), "-"], check=True, capture_output=True, text=True).stdout
-    assert "Test Candidate" in extracted_text
-    assert "Cloud Data Engineer" in extracted_text
-    assert "Analytics Platform" in extracted_text
+    extracted_compact = re.sub(r"\s+", "", extracted_text)
+    assert "TestCandidate" in extracted_compact
+    assert "CloudDataEngineer" in extracted_compact
+    assert "AnalyticsPlatform" in extracted_compact
 
     generation_result = {
         "status": "review_required",

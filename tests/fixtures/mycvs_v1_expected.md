@@ -30,7 +30,7 @@ Thesis: Analyzed point-of-sale marketing impact using surveys and SPSS.<br>Relev
 
 ## Experience
 
-**R&D Staff — Market Intelligence & Pricing Analysis**
+**R&D Staff — Pricing Analysis**
   : **Example Trading Co, Vietnam**
   : **Sep 2021 – Sep 2023**
 

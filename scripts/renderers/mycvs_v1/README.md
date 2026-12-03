@@ -25,4 +25,4 @@ uv pip install -r scripts/renderers/mycvs_v1/requirements.txt
 uv run playwright install chromium
 ```
 
-Enable the adapter with `FITCV_MYCVS_EXTERNAL_RENDER_ENABLED=1`. When converter, stylesheet, and font paths are not supplied, FitCV resolves the bundled files from this directory. Explicit paths still take precedence for controlled comparisons or a separately pinned renderer revision.
+When `cv.renderer.strategy` is `mycvs_v1`, FitCV always uses this release-pinned converter; no environment opt-in is required and an invalid/missing release must fail closed instead of falling back to Pandoc. When converter, stylesheet, and font paths are not supplied, FitCV resolves the bundled files from this directory. Explicit converter and stylesheet paths still take precedence only when they match the release manifest. Font paths may be overridden, but the manifest does not pin font files.

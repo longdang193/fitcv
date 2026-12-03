@@ -25,6 +25,7 @@ import sys
 import textwrap
 import tempfile
 import unicodedata
+import uuid
 import xml.etree.ElementTree as ET
 from copy import deepcopy
 from pathlib import Path
@@ -2048,6 +2049,15 @@ _MYCVS_SKILL_DISPLAY_NAMES = {
 }
 
 
+def _normalize_mycvs_display_terms(value: str) -> str:
+    for source, display in sorted(_MYCVS_SKILL_DISPLAY_NAMES.items(), key=lambda item: -len(item[0])):
+        value = re.sub(
+            rf"(?<!\w){re.escape(source)}(?!\w)",
+            lambda _: display,
+            value,
+            flags=re.IGNORECASE,
+        )
+    return value
 def _resolve_mycvs_language_level(item: dict[str, Any]) -> str | None:
     level = str(item.get("level") or item.get("proficiency") or "").strip()
     if level:
@@ -2390,6 +2400,13 @@ def _merge_canonical_section_records(
         text = str(value or "")
         return tuple(re.findall(r"(?<![A-Za-z])(?:€|\$|£)?\d+(?:[.,]\d+)?%?(?:\+)?", text))
 
+    def support_tokens(value: Any) -> set[str]:
+        return {
+            token
+            for token in re.findall(r"[a-z0-9+#.-]+", str(value or "").casefold())
+            if token not in {"a", "an", "and", "by", "for", "from", "in", "of", "the", "to", "with"}
+        }
+
     def norm_str(value: Any) -> str:
         cleaned = _clean_prose_text(value) if isinstance(value, str) else None
         if cleaned is not None:
@@ -2527,28 +2544,64 @@ def _merge_canonical_section_records(
                 ):
                     continue
                 cleaned = _clean_prose_text(generated_item.get(prose_key))
+                if cleaned is not None:
+                    cleaned = _normalize_mycvs_display_terms(cleaned)
                 if prose_key == "functional_clarifier" and cleaned is not None:
                     authorized_ids = set(evidence_ids(candidate))
                     cited_ids = {
                         val for value in (generated_item.get("supporting_evidence_ids") or [])
                         if (val := norm_str(value))
                     }
-                    if not authorized_ids.intersection(cited_ids):
+                    linked_ids = authorized_ids.intersection(cited_ids)
+                    if not linked_ids:
                         continue
-                    candidate["supporting_evidence_ids"] = sorted(authorized_ids.intersection(cited_ids))
+                    support_text = " ".join([
+                        str(candidate.get("overview") or ""),
+                        str(candidate.get("details") or ""),
+                        " ".join(str(value) for value in (candidate.get("bullets") or [])),
+                        " ".join(
+                            str(entry.get("text") or entry.get("title") or "")
+                            for entry in (candidate.get("evidence") or [])
+                            if isinstance(entry, dict)
+                            and str(entry.get("id") or entry.get("evidence_id") or "").strip().casefold() in linked_ids
+                        ),
+                    ])
+                    def content_tokens(value: str) -> set[str]:
+                        tokens = set(re.findall(r"[a-z0-9]+", value.casefold()))
+                        return {
+                            token[:-3] if token.endswith("ing") and len(token) > 5
+                            else token[:-2] if token.endswith("ed") and len(token) > 4
+                            else token[:-1] if token.endswith("s") and len(token) > 4
+                            else token
+                            for token in tokens
+                            if token not in {"and", "the", "for", "with", "from", "of", "to"}
+                        }
+                    clarifier_tokens = content_tokens(cleaned)
+                    if not clarifier_tokens or len(clarifier_tokens & content_tokens(support_text)) / len(clarifier_tokens) < 0.75:
+                        continue
+                    candidate["supporting_evidence_ids"] = sorted(linked_ids)
                 if cleaned is not None and not (
                     prose_key == "overview" and fill_missing_overview
                     and _is_identity_only_overview(cleaned, candidate)
                 ):
                     candidate[prose_key] = cleaned
             if "bullets" in generated_item:
-                cleaned_bullets = _normalize_prose_bullets(generated_item.get("bullets"))
+                cleaned_bullets = [
+                    _normalize_mycvs_display_terms(bullet)
+                    for bullet in _normalize_prose_bullets(generated_item.get("bullets"))
+                ]
                 canonical_bullets = list(candidate.get("bullets") or [])
                 if canonical_bullets:
                     accepted_bullets = []
                     for index, rewritten in enumerate(cleaned_bullets[:len(canonical_bullets)]):
                         source_bullet = canonical_bullets[index]
-                        if protected_values(rewritten) == protected_values(source_bullet):
+                        # shortcut: lexical overlap rejects unrelated rewrites; use claim-level grounding when available.
+                        rewrite_tokens = support_tokens(rewritten)
+                        source_tokens = support_tokens(source_bullet)
+                        supported = bool(rewrite_tokens) and (
+                            len(rewrite_tokens & source_tokens) / len(rewrite_tokens) >= 0.5
+                        )
+                        if supported and protected_values(rewritten) == protected_values(source_bullet):
                             accepted_bullets.append(rewritten)
                         else:
                             accepted_bullets.append(source_bullet)
@@ -2575,7 +2628,7 @@ def _normalize_certificate_focus(value: Any) -> list[str]:
         if topic and key not in seen:
             result.append(topic)
             seen.add(key)
-    return result[:6]
+    return result
 
 
 def _sort_mycvs_experience_chronologically(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -4265,7 +4318,12 @@ def _external_renderer_config(config: dict[str, Any]) -> dict[str, str]:
     external = renderer.get("external") if isinstance(renderer, dict) else {}
     if not isinstance(external, dict):
         external = {}
-    enabled = external.get("enabled") or os.environ.get("FITCV_MYCVS_EXTERNAL_RENDER_ENABLED")
+    strategy = get_cv_renderer_strategy(config)
+    enabled = (
+        "1"
+        if strategy == "mycvs_v1"
+        else external.get("enabled") or os.environ.get("FITCV_MYCVS_EXTERNAL_RENDER_ENABLED")
+    )
     bundled_dir = _bundled_resource_root() / "scripts" / "renderers" / "mycvs_v1"
     bundled = {
         "converter_path": bundled_dir / "build_refined_converter_generic.py",
@@ -4780,7 +4838,7 @@ def render_cv_native_acceptance(
     output_dir: str | Path | None = None,
     artifact_name: str = "cv",
 ) -> dict[str, Any]:
-    """Render exact markdown through native tools and return final proof."""
+    """Render exact Markdown through the selected renderer and return proof."""
     structured_cv = content if isinstance(content, dict) else None
     markdown = render_cv_markdown(structured_cv, config) if structured_cv is not None else str(content or "")
     markdown_validation: dict[str, Any] | None = None
@@ -4798,7 +4856,7 @@ def render_cv_native_acceptance(
         _external_release_status(external) if external_requested else (False, [], {})
     )
     external_enabled = external_requested and release_pinned
-    if external_enabled:
+    if external_requested:
         required_tools = ("pdfinfo", "pdftotext")
         if reference_path is not None:
             required_tools = (*required_tools, "pdffonts")
@@ -4828,7 +4886,7 @@ def render_cv_native_acceptance(
         result: dict[str, Any] = {
             **proof_identity,
             "renderer_contract_version": (
-                "mycvs_external_render_v1" if external_enabled
+                "mycvs_external_render_v1" if external_requested
                 else proof_identity.get("renderer_contract_version", NATIVE_RENDER_CONTRACT_VERSION)
             ),
             "render_status": render_status,
@@ -4851,8 +4909,11 @@ def render_cv_native_acceptance(
             "external_renderer_requested": external_requested,
             "external_release_status": "pass" if external_enabled else ("fail" if external_requested else "not_requested"),
             "external_release_errors": release_errors,
-            "renderer_path": "mycvs_external_v1" if external_enabled else "native_pandoc_xelatex",
-            "diagnostic_code": "renderer_capability_missing" if missing_tools else None,
+            "renderer_path": "mycvs_external_v1" if external_requested else "native_pandoc_xelatex",
+            "diagnostic_code": (
+                "renderer_release_unpinned" if external_requested and not release_pinned
+                else "renderer_capability_missing" if missing_tools else None
+            ),
         }
         if external_requested:
             result.update(
@@ -4876,6 +4937,9 @@ def render_cv_native_acceptance(
             if artifact_name == "cv" and not (destination / "cv.md").exists():
                 markdown_destination.replace(destination / "cv.md")
                 result["artifact_markdown_path"] = str(destination / "cv.md")
+        if external_requested and not release_pinned:
+            result.update({"render_status": "render_failed", "renderer_status": "render_failed"})
+            return result
         if missing_tools:
             return result
         if reference_path is not None and not reference_path.is_file():

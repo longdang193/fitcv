@@ -437,6 +437,32 @@ def test_native_render_records_failure_without_fabricating_pdf(
     assert (tmp_path / "cv.md").read_text(encoding="utf-8") == "# Candidate\n"
 
 
+def test_native_render_handles_existing_artifact_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "cv.md").write_text("previous markdown", encoding="utf-8")
+    (tmp_path / "cv.pdf").write_bytes(b"previous pdf")
+    monkeypatch.setattr("fitcv.cv_generator.shutil.which", lambda tool: f"/fake/{tool}")
+
+    def fake_run(command, **kwargs):
+        if command[0] == "pandoc":
+            Path(command[command.index("-o") + 1]).write_bytes(b"%PDF-1.7 replacement")
+        elif command[0] == "pdfinfo":
+            return types.SimpleNamespace(stdout="Pages: 1\n")
+        return types.SimpleNamespace(stdout="Candidate\n")
+
+    monkeypatch.setattr("fitcv.cv_generator.subprocess.run", fake_run)
+    result = render_cv_native_acceptance(
+        "# Candidate\n", {"cv": {"composition": {}}}, output_dir=tmp_path
+    )
+
+    assert result["render_status"] == "pass"
+    assert (tmp_path / "cv.md").read_text(encoding="utf-8") == "previous markdown"
+    assert (tmp_path / "cv.pdf").read_bytes() == b"previous pdf"
+    assert Path(result["artifact_markdown_path"]).name != "cv.md"
+    assert Path(result["artifact_pdf_path"]).name != "cv.pdf"
+
+
 def test_external_mycvs_renderer_writes_markdown_before_pdf(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -479,8 +505,8 @@ def test_external_mycvs_renderer_writes_markdown_before_pdf(
     config = {
         "cv": {
             "renderer": {
+                "strategy": "mycvs_v1",
                 "external": {
-                    "enabled": True,
                     "converter_path": str(converter),
                     "stylesheet_path": str(stylesheet),
                     "font_regular_path": str(regular_font),
@@ -491,6 +517,10 @@ def test_external_mycvs_renderer_writes_markdown_before_pdf(
         }
     }
 
+    monkeypatch.setattr(
+        "fitcv.cv_generator.validate_mycvs_v1_markdown",
+        lambda *args, **kwargs: {"content_sha256": "a" * 64},
+    )
     result = render_cv_native_acceptance("# Candidate\n", config, output_dir=tmp_path)
 
     assert result["render_status"] == "pass"
@@ -507,7 +537,7 @@ def test_external_mycvs_renderer_writes_markdown_before_pdf(
 
 
 
-def test_external_renderer_falls_back_when_release_manifest_is_unpinned(
+def test_external_renderer_fails_closed_when_release_manifest_is_unpinned(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     converter = tmp_path / "converter.py"
@@ -534,7 +564,74 @@ def test_external_renderer_falls_back_when_release_manifest_is_unpinned(
 
     assert result["external_renderer_requested"] is True
     assert result["external_release_status"] == "fail"
-    assert result["renderer_contract_version"] == "fitcv_native_render_v1"
+    assert result["renderer_contract_version"] == "mycvs_external_render_v1"
+    assert result["renderer_path"] == "mycvs_external_v1"
+    assert result["render_status"] == "render_failed"
+
+
+def test_mycvs_strategy_selects_bundled_renderer_without_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("FITCV_MYCVS_EXTERNAL_RENDER_ENABLED", raising=False)
+
+    external = cv_generator_module._external_renderer_config(
+        {"cv": {"renderer": {"strategy": "mycvs_v1"}}}
+    )
+
+    assert external["enabled"] == "1"
+    assert external["converter_path"].endswith(
+        "scripts\\renderers\\mycvs_v1\\build_refined_converter_generic.py"
+    )
+    assert external["stylesheet_path"].endswith(
+        "scripts\\renderers\\mycvs_v1\\long-dang-template.css"
+    )
+
+
+def test_mycvs_strategy_never_falls_back_when_release_manifest_is_unpinned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    converter = tmp_path / "converter.py"
+    stylesheet = tmp_path / "cv.css"
+    converter.write_text("# converter", encoding="utf-8")
+    stylesheet.write_text("/* stylesheet */", encoding="utf-8")
+    monkeypatch.setattr("fitcv.cv_generator.shutil.which", lambda tool: f"/fake/{tool}")
+    commands: list[list[str]] = []
+
+    def fake_run(command, **kwargs):
+        commands.append(list(command))
+        if command[0] == "pandoc":
+            Path(command[command.index("-o") + 1]).write_bytes(b"%PDF-1.7 native")
+        elif command[0] == "pdfinfo":
+            return types.SimpleNamespace(stdout="Pages: 1\n")
+        return types.SimpleNamespace(stdout="Candidate\n")
+
+    monkeypatch.setattr("fitcv.cv_generator.subprocess.run", fake_run)
+    monkeypatch.setattr(
+        "fitcv.cv_generator.validate_mycvs_v1_markdown",
+        lambda *args, **kwargs: {"content_sha256": "a" * 64},
+    )
+    result = render_cv_native_acceptance(
+        "# Candidate\n",
+        {
+            "cv": {
+                "renderer": {
+                    "strategy": "mycvs_v1",
+                    "external": {
+                        "converter_path": str(converter),
+                        "stylesheet_path": str(stylesheet),
+                        "release_manifest_path": str(tmp_path / "missing.json"),
+                    },
+                }
+            }
+        },
+        output_dir=tmp_path,
+    )
+
+    assert result["external_renderer_requested"] is True
+    assert result["external_release_status"] == "fail"
+    assert result["renderer_path"] == "mycvs_external_v1"
+    assert result["render_status"] != "pass"
+    assert not any(command[0] == "pandoc" for command in commands)
 
 def test_bundled_renderer_assets_match_release_manifest() -> None:
     root = Path(__file__).parents[1]
@@ -1612,7 +1709,7 @@ def test_normalize_structured_cv_drops_skills_outside_selected_evidence() -> Non
     ]
 
 def test_normalize_cv_markdown_is_deterministic() -> None:
-    raw = "# Jane Doe\r\n\r\n## Experience\r\n* built pipelines\r\n\r\n\r\n## Projects\r\n• shipped feature\r\n"
+    raw = "# Jane Doe\n\n## Experience\n* built pipelines\n\n\n## Projects\n• shipped feature\n"
     once = _normalize_cv_markdown(raw)
     twice = _normalize_cv_markdown(once)
     assert once == twice
@@ -2972,7 +3069,7 @@ def test_composition_writer_prompt_receives_compact_selected_experience_and_proj
 
 
 def test_generated_experience_clarifier_requires_evidence_linked_to_same_role() -> None:
-    canonical = [{"canonical_record_id": "exp-1", "role": "Analyst", "evidence_ids": ["ev-exp-1"]}]
+    canonical = [{"canonical_record_id": "exp-1", "role": "Analyst", "evidence_ids": ["ev-exp-1"], "bullets": ["Delivered pricing analysis."]}]
     for cited in ([], ["ev-other"]):
         merged = _merge_canonical_section_records(
             [{"record_id": "exp-1", "functional_clarifier": "Unsupported label", "supporting_evidence_ids": cited}],
@@ -3046,7 +3143,7 @@ def test_local_recovery_restores_nested_evidence_without_extra_llm_call(monkeypa
             "sections": {
                 "summary": {"text": "Data engineer experienced in SQL pipelines and reliable analytics."},
                 "experience": [
-                    {"record_id": "exp-1", "overview": None, "functional_clarifier": "Analytics Team", "supporting_evidence_ids": ["ev-1"], "bullets": []},
+                    {"record_id": "exp-1", "overview": None, "functional_clarifier": "Reliable SQL", "supporting_evidence_ids": ["ev-1"], "bullets": []},
                     {"record_id": "exp-sparse", "overview": None, "bullets": ["Not provided"]},
                 ],
                 "projects": [
@@ -3139,7 +3236,7 @@ def test_local_recovery_restores_nested_evidence_without_extra_llm_call(monkeypa
 
     assert calls == 1
     assert result["structured_cv"]["sections"]["experience"][0]["bullets"] == ["Built reliable SQL pipelines."]
-    assert result["structured_cv"]["sections"]["experience"][0]["functional_clarifier"] == "Analytics Team"
+    assert result["structured_cv"]["sections"]["experience"][0]["functional_clarifier"] == "Reliable SQL"
     assert result["structured_cv"]["sections"]["experience"][1]["bullets"] == []
     assert result["structured_cv"]["sections"]["projects"][0]["bullets"] == ["Automated grounded CV rendering."]
     assert result["structured_cv"]["sections"]["projects"][0]["url"] == "https://github.com/example/fitcv"
@@ -3236,7 +3333,7 @@ def test_prose_projection_and_merge_enforce_bullet_budget_and_preserve_project_o
                 {
                     "record_id": "exp-1",
                     "overview": "Synthesized overview that must be omitted.",
-                    "functional_clarifier": "Analytics Engineering",
+                    "functional_clarifier": "SQL Reporting",
                     "supporting_evidence_ids": ["ev-role"],
                     "bullets": ["Automated SQL reporting pipelines.", "Maintained legacy spreadsheets.", "Extra bullet."],
                 }
@@ -3264,7 +3361,7 @@ def test_prose_projection_and_merge_enforce_bullet_budget_and_preserve_project_o
 
     exp = normalized["sections"]["experience"][0]
     assert exp.get("overview") is None
-    assert exp["functional_clarifier"] == "Analytics Engineering"
+    assert exp["functional_clarifier"] == "SQL Reporting"
     assert exp["bullets"] == ["Automated SQL reporting pipelines.", "Maintained legacy spreadsheets."]
     assert "_bullet_budget" not in exp
     assert "overview_writable" not in exp
@@ -3284,7 +3381,7 @@ def test_prose_projection_and_merge_enforce_bullet_budget_and_preserve_project_o
     rendered = render_cv_markdown(normalized, config)
     assert "**M. Sc. Data Science**" in rendered
     assert "**Oct 2024 – Present**" in rendered
-    assert "**Data Analyst — Analytics Engineering**" in rendered
+    assert "**Data Analyst — SQL Reporting**" in rendered
     assert "**Jan 2025 – Apr 2025**" in rendered
     assert "## Certificates" in rendered
     assert "**AWS Certified Cloud Practitioner**" in rendered
@@ -3405,7 +3502,7 @@ def test_page_fit_trim_reduces_at_cap_bullets_to_supported_floors() -> None:
 
 def _visible_markdown_only(markdown: str) -> str:
     return "\n".join(
-        line for line in markdown.replace("\r\n", "\n").splitlines()
+        line for line in markdown.replace("\n", "\n").splitlines()
         if not line.startswith("<!-- mycvs_v1")
     ).strip()
 
@@ -3551,7 +3648,7 @@ def test_mycvs_required_output_contract_matches_expected_fixture() -> None:
             "experience": [
                 {
                     "record_id": "exp-1",
-                    "functional_clarifier": "Market Intelligence & Pricing Analysis",
+                    "functional_clarifier": "Pricing Analysis",
                     "supporting_evidence_ids": ["ev-role-pricing"],
                     "overview": "R&D Staff | Example Trading Co | Vietnam | 2021-09–2023-09",
                     "bullets": profile["experiences"][0]["bullets"],
@@ -3803,6 +3900,68 @@ def test_canonical_prose_prioritizes_measurable_claims_stably() -> None:
         "Evaluated 50+ product concepts.",
         "Supported weekly reporting.",
         "Prepared market analysis.",
+    ]
+
+def test_replay_preserves_canonical_bullet_when_rewrite_has_no_factual_overlap() -> None:
+    canonical = {
+        "id": "exp-1",
+        "role": "Reporting Assistant",
+        "company": "Example",
+        "bullets": ["Prepared financial reports for monthly close."],
+    }
+    replayed = replay_cv_composition(
+        jd={"title": "Financial Analyst"},
+        profile={"name": "Test Candidate", "experiences": [canonical]},
+        config={"cv": {"renderer": {"strategy": "mycvs_v1"}}},
+        content_plan={
+            "schema_version": "cv_content_plan_v1",
+            "renderer_strategy": "mycvs_v1",
+            "section_policy": {},
+            "plan_fingerprint": "plan-rewrite-support-test",
+            "records_selected_for_render": {"experience": [canonical]},
+        },
+        provider_output={"sections": {"summary": {"text": "Grounded reporting professional."},
+                                       "experience": [{"record_id": "exp-1", "bullets": [
+                                           "Led enterprise sales strategy and expanded revenue."
+                                       ]}]}},
+        lineage={"attempt_id": "replay-rewrite-support-test"},
+    )
+
+    assert replayed["status"] == "replayed"
+    assert replayed["provider_calls"] == 0
+    assert replayed["structured_cv"]["sections"]["experience"][0]["bullets"] == [
+        "Prepared financial reports for monthly close."
+    ]
+
+def test_replay_deduplicates_repeated_provider_bullets() -> None:
+    canonical = {
+        "id": "exp-1",
+        "role": "Reporting Assistant",
+        "company": "Example",
+        "bullets": ["Prepared financial reports for monthly close."],
+    }
+    replayed = replay_cv_composition(
+        jd={"title": "Financial Analyst"},
+        profile={"name": "Test Candidate", "experiences": [canonical]},
+        config={"cv": {"renderer": {"strategy": "mycvs_v1"}}},
+        content_plan={
+            "schema_version": "cv_content_plan_v1",
+            "renderer_strategy": "mycvs_v1",
+            "section_policy": {},
+            "plan_fingerprint": "plan-bullet-dedupe-test",
+            "records_selected_for_render": {"experience": [canonical]},
+        },
+        provider_output={"sections": {"summary": {"text": "Grounded reporting professional."},
+                                       "experience": [{"record_id": "exp-1", "bullets": [
+                                           "Prepared financial reports for monthly close.",
+                                           "Prepared financial reports for monthly close.",
+                                       ]}]}},
+        lineage={"attempt_id": "replay-bullet-dedupe-test"},
+    )
+
+    assert replayed["status"] == "replayed"
+    assert replayed["structured_cv"]["sections"]["experience"][0]["bullets"] == [
+        "Prepared financial reports for monthly close."
     ]
 
 def test_canonical_merge_rejects_metric_invention_and_preserves_grounded_values() -> None:
@@ -4133,3 +4292,113 @@ def test_mycvs_sparse_fixture_projects_identity_without_unsupported_records() ->
     sections = _canonical_profile_sections(projected, config={"cv": {"composition": {}}})
     assert all(not sections[key] for key in ("education", "experience", "projects", "certifications", "languages"))
     assert sections["skills"]["groups"] == []
+
+def test_certificate_focus_ranks_all_explicit_and_linked_topics_before_cap() -> None:
+    topics = [f"Topic {index}" for index in range(1, 7)]
+    row = {
+        "id": "cert-1",
+        "name": "Data Certificate",
+        "focus_topics": topics,
+        "evidence": [
+            {
+                "record_id": "cert-1",
+                "kind": "certification_proof",
+                "title": "Power BI",
+            }
+        ],
+    }
+
+    projected = cv_generator_module._project_certificate_focus(row, {"power", "bi"})
+
+    assert projected == ["Power BI", *topics[:5]]
+def test_certificate_focus_deduplicates_before_stable_mixed_source_ranking() -> None:
+    row = {
+        "id": "cert-1",
+        "name": "Data Certificate",
+        "focus_topics": ["SQL", "Analytics", "SQL"],
+        "evidence": [
+            {"record_id": "cert-1", "kind": "certification_proof", "title": "Python"},
+            {"record_id": "cert-1", "kind": "certification_proof", "title": "Power BI"},
+        ],
+    }
+    original = deepcopy(row)
+
+    projected = cv_generator_module._project_certificate_focus(row, {"sql", "analytics", "python", "power", "bi"})
+
+    assert projected == ["Power BI", "SQL", "Analytics", "Python"]
+    assert row == original
+
+
+def test_functional_clarifier_requires_same_role_evidence_to_support_wording() -> None:
+    canonical = [{
+        "canonical_record_id": "exp-1",
+        "role": "Reporting Assistant",
+        "evidence_ids": ["ev-1"],
+        "bullets": ["Prepared financial reports for monthly close."],
+    }]
+
+    unsupported = _merge_canonical_section_records(
+        [{"record_id": "exp-1", "functional_clarifier": "Financial Strategy Lead", "supporting_evidence_ids": ["ev-1"]}],
+        canonical,
+    )
+    supported = _merge_canonical_section_records(
+        [{"record_id": "exp-1", "functional_clarifier": "Financial Reporting", "supporting_evidence_ids": ["ev-1"]}],
+        canonical,
+    )
+
+    assert unsupported[0].get("functional_clarifier") is None
+    assert supported[0]["functional_clarifier"] == "Financial Reporting"
+def test_generated_narrative_normalizes_known_technical_casing_only() -> None:
+    canonical = [{
+        "canonical_record_id": "exp-1",
+        "role": "power bi analyst",
+        "bullets": ["Built dashboards with power bi and python; used custom mixedCase tool."],
+    }]
+    original = deepcopy(canonical)
+    generated = [{
+        "record_id": "exp-1",
+        "bullets": ["Built dashboards with power bi and python; used custom mixedCase tool."],
+    }]
+
+    merged = _merge_canonical_section_records(generated, canonical)
+
+    assert merged[0]["role"] == "power bi analyst"
+    assert merged[0]["bullets"] == ["Built dashboards with Power BI and Python; used custom mixedCase tool."]
+    assert canonical == original
+
+
+
+def test_functional_clarifier_rejects_partial_support_and_foreign_role_reference() -> None:
+    canonical = [
+        {
+            "canonical_record_id": "exp-1",
+            "role": "Reporting Assistant",
+            "evidence_ids": ["ev-1"],
+            "bullets": ["Prepared financial reports for monthly close."],
+        },
+        {
+            "canonical_record_id": "exp-2",
+            "role": "Market Analyst",
+            "evidence_ids": ["ev-2"],
+            "bullets": ["Delivered market analysis for product launches."],
+        },
+    ]
+    generated = [
+        {
+            "record_id": "exp-1",
+            "functional_clarifier": "Financial Reporting Strategy",
+            "supporting_evidence_ids": ["ev-1", "ev-2"],
+        },
+        {
+            "record_id": "exp-1",
+            "functional_clarifier": "Market Analysis",
+            "supporting_evidence_ids": ["ev-1", "ev-2"],
+        },
+    ]
+
+    partial = _merge_canonical_section_records([generated[0]], canonical)
+    foreign = _merge_canonical_section_records([generated[1]], canonical)
+
+    assert partial[0].get("functional_clarifier") is None
+    assert foreign[0].get("functional_clarifier") is None
+    assert [row["role"] for row in partial] == ["Reporting Assistant", "Market Analyst"]

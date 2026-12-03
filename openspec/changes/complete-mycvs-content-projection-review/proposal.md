@@ -6,10 +6,10 @@ The review of commit `5be0f6459ad7298c7b6027a2d1e319538d887db6` found that rende
 
 ## What Changes
 
-- Resolve one CV narrative language from explicit application requirements or the primary job-description language and carry it through writing, normalization, and validation; prevent canonical fallback from silently restoring foreign-language prose when localized metrics use equivalent representations.
-- Strengthen evidence-linked composition: preserve official experience titles, ground optional role clarifiers to same-role evidence, select multilingual job-relevant evidence, and reduce repetitive or low-value bullets without losing supported quantitative claims.
-- Apply consistent technical terminology presentation across narrative and structured sections, and recover certificate Focus topics only from admitted, certificate-linked evidence.
-- Prove language, grounding, relevance, and editorial behavior with representative German and English production artifacts; retain existing output-policy boundaries and avoid new provider stages or hard stylistic gates.
+- Resolve one CV narrative language through deterministic precedence and safe fallback, including unresolved/conflicting language signals; preserve only metric-equivalent factual rewrites and prevent foreign-language canonical fallback.
+- Strengthen evidence-linked composition: preserve official experience titles, require both same-role provenance and factual support for optional clarifiers, select multilingual job-relevant claims, and compress without distorting retained quantitative facts.
+- Consolidate certificate Focus sources, precedence, relevance ranking, deduplication, and display cap; keep semantic redundancy advisory while suppressing deterministic duplicates.
+- Use task 8.7 as sole final production acceptance contract; tasks 4.2 and 5.4 remain open until that evidence closes their applicable criteria. Retain existing failure isolation and avoid new provider stages or hard stylistic gates.
 
 - Treat title-only project overviews as missing during canonical merge and serialization; promote substantive canonical project-context evidence before grounded generated prose.
 - Let the existing CV writer concisely rewrite meaningful canonical project descriptions and avoid repeating project tags or bullets; retain writing targets as prompt guidance, not hard validation thresholds.
@@ -39,4 +39,9 @@ The review of commit `5be0f6459ad7298c7b6027a2d1e319538d887db6` found that rende
 
 - Likely code/tests: existing CV writer prompt, `src/fitcv/cv_generator.py`, canonical candidate/evidence projection, native renderer configuration, focused CV tests, and OpenSpec acceptance artifacts.
 - No new retry framework or shared failure coupling. No unrelated/untracked files included.
-- The reviewed change's fixed 10-skill cap remains unchanged because review materials conflict on that policy.
+- `config/policy/cv.yaml` remains source of truth for Skills display maximum (`max_items: 20`); the count is a ceiling, not a required target. The separately named checklist was not present in the reviewed repository snapshot.
+
+
+## Review follow-up
+
+The pinned OpenSpec review identified unresolved contracts rather than verified implementation defects. This revision resolves language/fallback disposition, Focus source precedence, factual support for clarifiers, quantitative compression, composition-to-render validation, and final acceptance evidence. It also narrows Section 8 tasks to defects not already covered by completed Section 7 work.
