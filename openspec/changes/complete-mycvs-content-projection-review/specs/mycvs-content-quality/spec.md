@@ -11,6 +11,10 @@ When the configured renderer strategy is `mycvs_v1`, PDF generation SHALL use th
 - **WHEN** the myCVs release manifest is missing, invalid, or does not match selected converter assets
 - **THEN** PDF generation fails with renderer diagnostics and does not invoke native Pandoc/XeLaTeX
 
+#### Scenario: PDF failure retains accepted Markdown
+- **WHEN** accepted myCVs Markdown cannot be converted to PDF for one job
+- **THEN** FitCV persists the Markdown with `pdf_failed` status and renderer diagnostics, exposes the Markdown for review/download, and continues independent jobs without substituting another renderer
+
 ### Requirement: Project descriptions contain grounded substance
 A Project description SHALL communicate grounded purpose, problem, or value. Identity-only descriptions SHALL be omitted, and rendered content SHALL correspond to accepted composition after serialization.
 
@@ -166,7 +170,7 @@ The official role title SHALL remain unchanged. A functional clarifier MAY be di
 
 
 ### Requirement: CV narrative uses one resolved output language
-The CV pipeline SHALL resolve one narrative language by defined precedence and apply it through writing, normalization, and validation. Accepted rewrites SHALL preserve grounded facts; fallback SHALL NOT reintroduce foreign-language prose.
+The CV pipeline SHALL resolve one narrative language by this precedence: explicit user/application request, explicit CV-language instruction in the job description, detectable primary language of substantive job-description text, then deterministic English fallback. It SHALL apply the single resolved language through writing, normalization, and validation. Accepted rewrites SHALL preserve grounded facts; fallback SHALL NOT reintroduce foreign-language prose.
 
 #### Scenario: Explicit application language takes precedence
 - **WHEN** an application requirement explicitly specifies CV language
@@ -180,9 +184,17 @@ The CV pipeline SHALL resolve one narrative language by defined precedence and a
 - **WHEN** user/application request and JD contain conflicting explicit CV-language instructions
 - **THEN** the higher-precedence user/application request determines narrative language consistently
 
+#### Scenario: Explicit job-description language instruction precedes language detection
+- **WHEN** no user/application language request is supplied and the job description explicitly requests a CV language
+- **THEN** the pipeline resolves to the requested language rather than the detected primary language of the job-description text
+
 #### Scenario: Unresolved language uses deterministic fallback
 - **WHEN** explicit instructions are absent and substantive JD language is undetectable
 - **THEN** narrative uses the defined English fallback without an extra provider stage
+
+#### Scenario: Bilingual job description without a detectable primary language uses fallback
+- **WHEN** explicit instructions are absent and substantive job-description text contains multiple languages without a detectable primary language
+- **THEN** narrative uses the defined English fallback consistently through writing, normalization, and validation
 
 #### Scenario: Foreign-language fallback is omitted safely
 - **WHEN** the available canonical fallback is in another language and no verified localized composition exists
@@ -197,7 +209,7 @@ Experience and Project composition SHALL select job-relevant supported claims an
 
 #### Scenario: Controlled cross-language fixture preserves relevance
 - **WHEN** paired fixtures differ only in German versus English wording for the same job requirement and evidence, alongside clearly irrelevant evidence
-- **THEN** relevant evidence remains eligible and outranks clearly irrelevant evidence in both fixtures, without requiring identical scores across languages
+- **THEN** relevant supported evidence remains eligible, outranks clearly irrelevant evidence, and retains its same-record traceability in both fixtures, without requiring identical scores across languages
 
 #### Scenario: Requirement extraction handles malformed text and rejects false aliases
 - **WHEN** requirement input contains malformed separators or a near-match alias that is not semantically equivalent

@@ -1585,6 +1585,53 @@ def test_retrieve_evidence_bundle_does_not_fill_top_k_without_marginal_gain() ->
     assert bundle["selected_evidence_ids"] == ["ev-sql-a"]
 
 
+def test_cross_language_retrieval_keeps_relevant_evidence_and_traceability() -> None:
+    localized_pairs = (
+        (
+            "Analyze sales data and report performance",
+            "Analyzed sales data and reported performance",
+            "Organized office events and booked travel",
+        ),
+        (
+            "Analysiere Verkaufsdaten und berichte die Leistung",
+            "Analysierte Verkaufsdaten und berichtete die Leistung",
+            "Organisierte Büroveranstaltungen und buchte Reisen",
+        ),
+    )
+    for requirement, relevant_text, irrelevant_text in localized_pairs:
+        profile = _cached_evidence_profile(
+            _cached_evidence_item("ev-relevant", ["analysis", "reporting"], relevant_text),
+            _cached_evidence_item("ev-irrelevant", ["office administration"], irrelevant_text),
+        )
+        profile["_projected_evidence_pool"][0]["parent_id"] = "exp-shared"
+        profile["_projected_evidence_pool"][1]["parent_id"] = "exp-shared"
+        bundle = retrieve_evidence_bundle(
+            profile,
+            {
+                "title": "Analyst",
+                "job_family": "analysis",
+                "required_skills_canonical": ["analysis", "reporting"],
+                "responsibilities": [requirement],
+            },
+            top_k=2,
+            config={"cv_analysis": {"semantic_alignment": {"enabled": False, "channel_pool_size": 2}}},
+        )
+        selected = bundle["selected_evidence"]
+        assert [item["evidence_id"] for item in selected] == ["ev-relevant"]
+        assert selected[0]["parent_id"] == "exp-shared"
+        assert "ev-relevant" in bundle["selected_evidence_ids"]
+
+
+def test_required_skill_retrieval_rejects_non_equivalent_near_alias() -> None:
+    score = evidence_module._score_required_skill_support(
+        {
+            "skills": ["JavaScript"],
+            "scoring_context": "Built JavaScript applications.",
+        },
+        {"required_skills": ["Java"]},
+    )
+    assert score == 0.0
+
 def test_retrieve_evidence_bundle_emits_responsibility_scoped_selected_support() -> None:
     profile = _cached_evidence_profile(
         _cached_evidence_item("ev-sql", ["SQL"], "Built SQL pipelines"),

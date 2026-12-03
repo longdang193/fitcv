@@ -520,7 +520,7 @@ def test_control_plane_schema_initializes_normalized_tables_and_foreign_keys() -
             "scan_outputs",
             "run_scan_inputs",
         } <= tables
-        assert sqlite_store.CONTROL_PLANE_SCHEMA_VERSION == 7
+        assert sqlite_store.CONTROL_PLANE_SCHEMA_VERSION == 8
         assert conn.execute("PRAGMA user_version").fetchone()[0] == sqlite_store.CONTROL_PLANE_SCHEMA_VERSION
         assert any(row[2] == "pipeline_runs" and row[6] == "CASCADE" for row in conn.execute("PRAGMA foreign_key_list(run_inputs)"))
         assert any(row[2] == "candidate_profiles" and row[6] == "RESTRICT" for row in conn.execute("PRAGMA foreign_key_list(candidate_profile_revisions)"))
@@ -555,7 +555,7 @@ def test_concurrent_startup_converges_on_one_initialized_database(tmp_path: Path
         list(executor.map(lambda _index: bootstrap(), range(2)))
 
     with sqlite3.connect(database_path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 8
         assert connection.execute(
             "SELECT COUNT(*) FROM configuration_resources"
         ).fetchone()[0] == 8
@@ -730,7 +730,7 @@ def test_schema_v6_to_v7_backfills_deterministically_and_quarantines_invalid_row
         connection.commit()
         sqlite_store._ensure_control_plane_schema(connection)
 
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 8
         configs = connection.execute(
             "SELECT company_id, provider_config_json, is_scannable FROM tracked_companies ORDER BY company_id"
         ).fetchall()
@@ -1085,7 +1085,7 @@ def test_control_plane_schema_upgrades_version_3_without_losing_settings() -> No
         sqlite_store._ensure_control_plane_schema(conn)
         sqlite_store._ensure_control_plane_schema(conn)
 
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
 
 
 def _create_candidate_profile_v4_fixture(database_path: Path) -> None:
@@ -1189,7 +1189,7 @@ def test_control_plane_schema_migrates_v4_candidate_profiles_without_identity_lo
         sqlite_store._configure_sqlite_connection(conn)
         sqlite_store._ensure_control_plane_schema(conn)
 
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
         assert conn.execute(
             "SELECT candidate_profile_id, profile_name, lifecycle, is_default, sort_order, revision "
             "FROM candidate_profiles ORDER BY candidate_profile_id"
@@ -7095,6 +7095,71 @@ def test_cv_versions_are_immutable_and_download_verifies_checksum() -> None:
         sqlite_store.get_cv_download("cv-1")
 
 
+
+def test_pdf_failed_cv_keeps_markdown_available_for_review_and_download() -> None:
+    run_job_id = _create_normalized_run_with_jobs(
+        "run-cv-pdf-failed", [{"title": "PDF Failure Job"}]
+    )[0]
+    markdown = "# CV retained after renderer failure\n"
+    sqlite_store.insert_cv_version_row({
+        "version_id": "cv-pdf-failed",
+        "run_job_id": run_job_id,
+        "generation_status": "pdf_failed",
+        "cv_markdown": markdown,
+        "pdf_status": "failed",
+        "pdf_error_code": "renderer_execution_failed",
+    })
+
+    version = sqlite_store.list_cv_versions(run_job_id)[0]
+    download = sqlite_store.get_cv_download("cv-pdf-failed")
+
+    assert version["generation_status"] == "pdf_failed"
+    assert download is not None and download["content"].decode("utf-8") == markdown
+
+def test_schema_v7_migrates_cv_status_constraint_without_losing_rows() -> None:
+    run_job_id = _create_normalized_run_with_jobs(
+        "run-cv-schema-v7", [{"title": "Existing CV"}]
+    )[0]
+    database_path = Path(sqlite_store._local_sqlite_path())
+    with sqlite3.connect(database_path) as connection:
+        connection.execute("PRAGMA foreign_keys = OFF")
+        create_sql = str(connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='cv_versions'"
+        ).fetchone()[0])
+        legacy_sql = create_sql.replace("'review_required', 'pdf_failed', 'validation_failed'", "'review_required', 'validation_failed'")
+        legacy_sql = legacy_sql.replace(
+            "generation_status NOT IN ('generated', 'review_required', 'pdf_failed')",
+            "generation_status NOT IN ('generated', 'review_required')",
+        )
+        connection.execute("DROP TABLE cv_versions")
+        connection.execute(legacy_sql)
+        content = b"# Existing CV\n"
+        connection.execute(
+            """INSERT INTO cv_versions (version_id, run_job_id, generation_status, filename,
+                       media_type, content_length, content_checksum, content_blob)
+               VALUES (?, ?, 'generated', 'existing.md', 'text/markdown', ?, ?, ?)""",
+            ("cv-existing-v7", run_job_id, len(content), hashlib.sha256(content).hexdigest(), content),
+        )
+        connection.execute("PRAGMA user_version = 7")
+        connection.commit()
+        connection.execute("PRAGMA foreign_keys = ON")
+        sqlite_store._ensure_control_plane_schema(connection)
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 8
+        assert connection.execute(
+            "SELECT content_blob FROM cv_versions WHERE version_id='cv-existing-v7'"
+        ).fetchone()[0] == content
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND name='ux_cv_versions_idempotency'"
+        ).fetchone() is not None
+
+    sqlite_store.insert_cv_version_row({
+        "version_id": "cv-new-pdf-failed-v8",
+        "run_job_id": run_job_id,
+        "generation_status": "pdf_failed",
+        "cv_markdown": "# Preserved Markdown\n",
+    })
+    assert sqlite_store.get_cv_markdown("cv-new-pdf-failed-v8") == "# Preserved Markdown\n"
 
 def test_cv_version_persists_review_state_as_review_event() -> None:
     run_job_id = _create_normalized_run_with_jobs("run-cv-review-state", [{"title": "CV Job"}])[0]

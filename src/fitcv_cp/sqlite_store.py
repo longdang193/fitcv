@@ -141,7 +141,7 @@ _EVENT_APPEND_RETRY_DELAY_SECONDS = 0.2
 _DEGRADATION_REASON_NONE = "none"
 _SQLITE_OPEN_RETRY_ATTEMPTS = 3
 _SQLITE_OPEN_RETRY_DELAY_SECONDS = 0.2
-CONTROL_PLANE_SCHEMA_VERSION = 7
+CONTROL_PLANE_SCHEMA_VERSION = 8
 _CV_PDF_STATUSES = {"pending", "generated", "failed"}
 _CV_SUBMISSION_CLEARANCES = {"blocked", "eligible"}
 SCAN_PROVIDER_CATALOG_MIGRATION = "fitcv_scan_provider_catalog_v1"
@@ -644,6 +644,48 @@ def _quarantine_legacy_example_companies(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_control_plane_schema_7_to_8(conn: sqlite3.Connection) -> None:
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='cv_versions'"
+    ).fetchone()
+    if row is None:
+        return
+    create_sql = str(row[0] or "")
+    if "'pdf_failed'" in create_sql:
+        return
+    updated_sql = create_sql.replace(
+        "'review_required', 'validation_failed'",
+        "'review_required', 'pdf_failed', 'validation_failed'",
+        1,
+    ).replace(
+        "generation_status NOT IN ('generated', 'review_required')",
+        "generation_status NOT IN ('generated', 'review_required', 'pdf_failed')",
+        1,
+    )
+    if updated_sql == create_sql:
+        raise RuntimeError("cv_versions generation_status constraint migration failed")
+    dependent_sql = [
+        str(item[0])
+        for item in conn.execute(
+            "SELECT sql FROM sqlite_master WHERE tbl_name='cv_versions' "
+            "AND type IN ('index', 'trigger') AND sql IS NOT NULL"
+        ).fetchall()
+    ]
+    columns = [
+        str(item[1]) for item in conn.execute("PRAGMA table_info(cv_versions)").fetchall()
+    ]
+    column_list = ", ".join(f'"{column}"' for column in columns)
+    conn.execute(updated_sql.replace("CREATE TABLE cv_versions", "CREATE TABLE cv_versions_v8", 1))
+    conn.execute(
+        f"INSERT INTO cv_versions_v8 ({column_list}) "
+        f"SELECT {column_list} FROM cv_versions"
+    )
+    conn.execute("DROP TABLE cv_versions")
+    conn.execute("ALTER TABLE cv_versions_v8 RENAME TO cv_versions")
+    for statement in dependent_sql:
+        conn.execute(statement)
+
+
 def _ensure_control_plane_schema(
     conn: sqlite3.Connection,
     *,
@@ -657,7 +699,7 @@ def _ensure_control_plane_schema(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
         )
     }
-    if version not in {0, 3, 4, 5, 6, CONTROL_PLANE_SCHEMA_VERSION} or (version == 0 and existing_tables):
+    if version not in {0, 3, 4, 5, 6, 7, CONTROL_PLANE_SCHEMA_VERSION} or (version == 0 and existing_tables):
         raise DatabaseSchemaIncompatibleError(version)
     validate_catalog(tuple(record.as_dict() for record in BUNDLED_COMPANY_CATALOG))
     if version == CONTROL_PLANE_SCHEMA_VERSION and "integration_migrations" in existing_tables:
@@ -1007,7 +1049,7 @@ def _ensure_control_plane_schema(
         run_job_id TEXT REFERENCES run_jobs(run_job_id) ON DELETE CASCADE,
         parent_cv_version_id TEXT REFERENCES cv_versions(version_id),
         ordinal INTEGER,
-        generation_status TEXT NOT NULL DEFAULT 'pending' CHECK (generation_status IN ('pending', 'running', 'generated', 'review_required', 'validation_failed', 'generation_failed', 'persistence_failed', 'cancelled')),
+        generation_status TEXT NOT NULL DEFAULT 'pending' CHECK (generation_status IN ('pending', 'running', 'generated', 'review_required', 'pdf_failed', 'validation_failed', 'generation_failed', 'persistence_failed', 'cancelled')),
         created_at TEXT,
         started_at TEXT,
         finished_at TEXT,
@@ -1052,7 +1094,7 @@ def _ensure_control_plane_schema(
         pdf_content_checksum TEXT,
         pdf_content_blob BLOB,
         UNIQUE (run_job_id, ordinal),
-        CHECK (generation_status NOT IN ('generated', 'review_required') OR (content_blob IS NOT NULL AND content_checksum IS NOT NULL AND content_length IS NOT NULL))
+        CHECK (generation_status NOT IN ('generated', 'review_required', 'pdf_failed') OR (content_blob IS NOT NULL AND content_checksum IS NOT NULL AND content_length IS NOT NULL))
     );
     CREATE UNIQUE INDEX IF NOT EXISTS ux_cv_versions_idempotency
         ON cv_versions(run_job_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
@@ -1410,7 +1452,7 @@ def _ensure_control_plane_schema(
         )
     );
     """
-    foreign_keys_disabled = version == 4
+    foreign_keys_disabled = version in {4, 7}
     if foreign_keys_disabled:
         conn.execute("PRAGMA foreign_keys = OFF")
     try:
@@ -1458,6 +1500,8 @@ def _ensure_control_plane_schema(
         _ensure_run_history_migration_tables(conn)
         if version == 6:
             _migrate_control_plane_schema_6_to_7(conn)
+        if version == 7:
+            _migrate_control_plane_schema_7_to_8(conn)
         _quarantine_legacy_example_companies(conn)
         conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS ux_tracked_companies_catalog_identity "
@@ -12915,7 +12959,7 @@ def query_bookmarks(
                        i.rating, i.rating_contract_revision,
                        cv.version_id AS cv_version_id,
                        cv.generation_status AS cv_generation_status,
-                       CASE WHEN cv.generation_status IN ('generated', 'review_required')
+                       CASE WHEN cv.generation_status IN ('generated', 'review_required', 'pdf_failed')
                             AND cv.content_checksum IS NOT NULL
                             AND cv.content_length IS NOT NULL THEN 1 ELSE 0 END AS cv_available
                 FROM bookmarks b
@@ -13625,7 +13669,7 @@ def _usable_cv_job_ids(conn: sqlite3.Connection, run_id: str) -> set[str]:
                FROM cv_versions v
                JOIN run_jobs j ON j.run_job_id = v.run_job_id
                WHERE j.run_id = ?
-                 AND v.generation_status IN ('generated', 'review_required')
+                 AND v.generation_status IN ('generated', 'review_required', 'pdf_failed')
                  AND v.content_blob IS NOT NULL
                  AND v.content_length = length(v.content_blob)
                  AND v.content_checksum IS NOT NULL""",
@@ -16225,7 +16269,7 @@ def get_cv_download(version_id: str, *_args: Any, **_kwargs: Any) -> dict[str, A
         ).fetchone()
     if row is None:
         return None
-    if str(row["generation_status"]) not in {"generated", "review_required"}:
+    if str(row["generation_status"]) not in {"generated", "review_required", "pdf_failed"}:
         return None
     content = bytes(row["content_blob"] or b"")
     if (
@@ -16278,7 +16322,7 @@ def get_cv_preview(version_id: str, *_args: Any, **_kwargs: Any) -> dict[str, An
     if row is None:
         return None
     status = str(row["generation_status"])
-    if status not in {"generated", "review_required"}:
+    if status not in {"generated", "review_required", "pdf_failed"}:
         return {
             "version_id": version_id,
             "generation_status": status,

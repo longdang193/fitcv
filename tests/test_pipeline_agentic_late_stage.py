@@ -323,6 +323,25 @@ def test_finalization_propagates_ranking_handoff_into_structured_cv() -> None:
     assert result["structured_cv_final"]["ranking_cv_handoff"] == analysis_record["ranking_cv_handoff"]
 
 
+def test_cv_generation_fingerprint_tracks_resolved_cleaned_description_language() -> None:
+    analysis_record = _minimal_analysis_record()
+    analysis_record["analysis_input_fingerprint"] = "analysis::stable"
+    analysis_record["job_snapshot"] = {
+        "description": "The role has responsibilities and experience requirements.",
+        "description_cleaned": "Sie bringen Erfahrung mit Datenanalyse und Berichterstattung mit.",
+    }
+    config = _minimal_config()
+
+    german = build_cv_generation_input_fingerprint(analysis_record, config)
+    analysis_record["job_snapshot"]["description_cleaned"] = (
+        "The role has experience requirements and reporting responsibilities."
+    )
+    english = build_cv_generation_input_fingerprint(analysis_record, config)
+
+    assert german["payload"]["resolved_language"] == "de"
+    assert english["payload"]["resolved_language"] == "en"
+    assert german["fingerprint"] != english["fingerprint"]
+
 @patch("fitcv.agentic_cv_generation.run_all_validations")
 @patch("fitcv.agentic_cv_generation.generate_cv")
 def test_generation_passes_ranking_handoff_before_first_render(
@@ -848,6 +867,10 @@ def test_provider_output_replay_identity_tracks_evidence_profile_handoff_and_cla
         "preserve_content_plan": True,
         "analysis_input_fingerprint": "analysis-1",
         "raw_job_fingerprint": "job-1",
+        "job_snapshot": {
+            "description": "The role has responsibilities and experience requirements.",
+            "description_cleaned": "Sie bringen Erfahrung mit Datenanalyse und Berichterstattung mit.",
+        },
         "content_plan": base_plan,
     }
 
@@ -879,11 +902,16 @@ def test_provider_output_replay_identity_tracks_evidence_profile_handoff_and_cla
     changed_handoff["ranking_cv_handoff"] = {"handoff_fingerprint": "handoff-2"}
     changed_claim = deepcopy(base_analysis)
     changed_claim["content_plan"]["approved_claims"][0]["claim"] = "Claim B"
+    changed_language = deepcopy(base_analysis)
+    changed_language["job_snapshot"]["description_cleaned"] = (
+        "The role has experience requirements and reporting responsibilities."
+    )
     changed_profile = _minimal_profile() | {"revision": "authorized-profile-2"}
 
     assert lookup_fingerprint(changed_evidence, _minimal_profile()) != baseline
     assert lookup_fingerprint(changed_handoff, _minimal_profile()) != baseline
     assert lookup_fingerprint(changed_claim, _minimal_profile()) != baseline
+    assert lookup_fingerprint(changed_language, _minimal_profile()) != baseline
     assert lookup_fingerprint(base_analysis, changed_profile) != baseline
 
 def test_provider_output_replay_rejects_schema_and_plan_mismatches_without_generation() -> None:

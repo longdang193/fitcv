@@ -121,9 +121,18 @@ def test_candidate_profile_import_and_progression_work_before_onboarding_complet
     filename: str,
     media_type: str,
     content: bytes,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from fitcv_cp.candidate_profile_service import execute_candidate_profile_stage
+    from fitcv_cp import candidate_profile_service
 
+    def no_provider_available(*_args, **_kwargs):
+        raise candidate_profile_service.CandidateProfileServiceError(
+            "candidate_profile_llm_unavailable",
+            "LLM routing is unavailable for candidate_profile_base_mapping",
+        )
+
+    monkeypatch.setattr(candidate_profile_service, "_run_llm", no_provider_available)
+    execute_candidate_profile_stage = candidate_profile_service.execute_candidate_profile_stage
     local_client.app.state.enqueue_candidate_profile_stage = lambda **kwargs: (
         execute_candidate_profile_stage(**kwargs) or f"inline:{kwargs['attempt_id']}:{kwargs['stage']}"
     )

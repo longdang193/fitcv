@@ -142,6 +142,30 @@ def test_check_employer_grounding_ignores_non_experience_at_phrase() -> None:
     assert check_employer_grounding(cv_text, known_employers=["ACME"]) == []
 
 
+def test_run_all_validations_surfaces_item_scoped_projection_diagnostics() -> None:
+    result = run_all_validations(
+        "## Summary\nGrounded English summary.\n",
+        {"skills": [], "experiences": [], "projects": []},
+        {"required_cv_sections": ["Summary"], "cv_max_pages": 2},
+        structured_cv={"sections": {"summary": {"text": "Grounded English summary."}},
+                       "projection_diagnostics": ["foreign_language_content:experience:exp-1:bullets"]},
+    )
+
+    assert "foreign_language_content:experience:exp-1:bullets" in result["warnings"]
+
+def test_empty_summary_after_foreign_language_omission_fails_required_section_policy() -> None:
+    result = run_all_validations(
+        "",
+        {"skills": [], "experiences": [], "projects": []},
+        {"required_cv_sections": ["Summary"], "cv_max_pages": 2},
+        structured_cv={"schema_version": "test", "preset": "test", "locale": "en", "job_url": "",
+                       "fit_classification": "strong", "target_role": "Analyst",
+                       "sections": {"header": {}, "summary": {"text": ""}}},
+    )
+
+    assert result["valid"] is False
+    assert "Summary" in result["missing_sections"]
+
 def test_run_all_validations_rejects_required_skill_without_verified_support() -> None:
     result = run_all_validations(
         "## Skills\nSQL\n",

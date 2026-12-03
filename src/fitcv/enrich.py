@@ -294,7 +294,7 @@ _SPARSE_REQUIRED_SKILLS_THRESHOLD = 3
 _FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", re.IGNORECASE)
 _MISSING_STRING_COMMA_RE = re.compile(r'"([^"\\]*(?:\\.[^"\\]*)*)"\s+"([^"\\]*(?:\\.[^"\\]*)*)"')
 _DESCRIPTION_SEGMENT_SPLIT_RE = re.compile(r"(?:\r?\n+|[•●▪◦·]+)")
-_DESCRIPTION_LIST_SPLIT_RE = re.compile(r"\s*(?:,|;|\bund\b|\band\b|\boder\b|\bor\b)\s*", re.IGNORECASE)
+_DESCRIPTION_LIST_SPLIT_RE = re.compile(r"\s*(?:,|;|\||\bund\b|\band\b|\boder\b|\bor\b)\s*", re.IGNORECASE)
 _DESCRIPTION_REQUIREMENT_MARKERS: tuple[str, ...] = (
     "experience",
     "erfahrung",

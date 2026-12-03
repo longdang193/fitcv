@@ -1310,6 +1310,18 @@ def test_merge_scraped_and_enriched_keeps_technology_mentions_separate_from_requ
     assert result["tech_stack"] == ["Excel", "Sheets", "SQL", "BI-Tools"]
 
 
+def test_merge_scraped_and_enriched_splits_malformed_pipe_separators_in_requirements() -> None:
+    result = merge_scraped_and_enriched(
+        scraped={"job_url": "https://example.com/jobs/malformed", "description": "Kenntnisse: Excel | Power BI und SQL"},
+        enriched={
+            "required_skills": [], "required_skills_canonical": [], "required_skill_entities": [],
+            "preferred_skills": [], "preferred_skills_canonical": [], "preferred_skill_entities": [],
+            "responsibilities": [], "tech_stack": [], "keywords": [],
+        },
+        config={},
+    )
+    assert result["required_skills"] == ["Excel", "Power BI", "SQL"]
+
 def test_merge_scraped_and_enriched_supplements_sparse_generic_required_skills_from_description() -> None:
     result = merge_scraped_and_enriched(
         scraped={

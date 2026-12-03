@@ -56,6 +56,7 @@ from fitcv.cv_generator import (
     _project_section_record_prose,
     _get_enabled_section_names,
     _resolve_template_path,
+    _resolve_cv_language,
     _resolve_mycvs_language_level,
     _resolve_mycvs_skill_category,
     _canonical_render_item_key,
@@ -2808,6 +2809,7 @@ def build_cv_generation_input_fingerprint(
         "section_policy_version": str(section_policy.get("version") or ""),
         "skill_provenance_version": SKILL_PROVENANCE_VERSION,
         "analysis_input_fingerprint": str(analysis_record.get("analysis_input_fingerprint") or ""),
+        "resolved_language": _resolve_cv_language(dict(analysis_record.get("job_snapshot") or {}), config),
         "content_plan": dict(analysis_record.get("content_plan") or {}),
         "uncertainties": [item for item in list(analysis_record.get("uncertainties") or []) if isinstance(item, dict)],
         "fit_classification": str(analysis_record.get("fit_classification") or ""),
@@ -4276,6 +4278,7 @@ def generate_from_analysis(
     semantic_plan.pop("content_fingerprint", None)
     semantic_identity = {
         "analysis_input_fingerprint": str(analysis_record.get("analysis_input_fingerprint") or ""),
+        "resolved_language": _resolve_cv_language(job, config),
         "raw_job_fingerprint": str(analysis_record.get("raw_job_fingerprint") or ""),
         "content_plan": semantic_plan,
         "uncertainties": [item for item in list(analysis_record.get("uncertainties") or []) if isinstance(item, dict)],

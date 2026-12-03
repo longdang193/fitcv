@@ -855,6 +855,114 @@ def test_structured_prompt_allows_baseline_profile_when_no_job_claims_are_approv
     assert "do not leave sections empty solely because approved_claims is empty" in prompt
     assert "Use only approved claims and evidence ids" not in prompt
 
+def test_generation_language_uses_application_request_over_jd_and_detected_text() -> None:
+    prompt = build_generation_prompt(
+        jd={"title": "Analyst", "description": "Bitte Lebenslauf auf Deutsch. Wir seek an analyst."},
+        evidence=[], gap={}, template="",
+        config={"cv": {"locale": "en-US"}},
+    )
+    assert "Write all recruiter-facing narrative in English" in prompt
+
+
+def test_generation_language_uses_jd_instruction_then_detects_primary_language() -> None:
+    explicit = build_generation_prompt(
+        jd={"title": "Analyst", "description": "Please submit your CV in English. Wir suchen erfahrene Analysten und bieten moderne Aufgaben."},
+        evidence=[], gap={}, template="",
+    )
+    detected = build_generation_prompt(
+        jd={"title": "Datenanalyst", "description": "Sie bringen Erfahrung mit Datenanalyse und Berichterstattung mit."},
+        evidence=[], gap={}, template="",
+    )
+    assert "Write all recruiter-facing narrative in English" in explicit
+    assert "Write all recruiter-facing narrative in German" in detected
+
+
+def test_generation_language_uses_first_conflicting_explicit_jd_instruction() -> None:
+    prompt = build_generation_prompt(
+        jd={
+            "title": "Analyst",
+            "description": "Please submit your CV in English. Bitte Lebenslauf auf Deutsch.",
+        },
+        evidence=[], gap={}, template="",
+    )
+
+    assert "Write all recruiter-facing narrative in English" in prompt
+
+
+def test_generation_language_detects_primary_language_in_bilingual_jd() -> None:
+    prompt = build_generation_prompt(
+        jd={
+            "title": "Analyst",
+            "description": "Wir suchen erfahrene Analysten und bieten moderne Aufgaben. The role supports our international team.",
+        },
+        evidence=[], gap={}, template="",
+    )
+    assert "Write all recruiter-facing narrative in German" in prompt
+
+def test_generation_language_uses_english_fallback_for_bilingual_or_undetectable_jd() -> None:
+    bilingual = build_generation_prompt(
+        jd={"title": "Analyst", "description": "Analyze data. Analysieren Sie Daten."},
+        evidence=[], gap={}, template="",
+    )
+    unknown = build_generation_prompt(
+        jd={"title": "Analyst", "description": "Data / Daten"},
+        evidence=[], gap={}, template="",
+    )
+    assert "Write all recruiter-facing narrative in English" in bilingual
+    assert "Write all recruiter-facing narrative in English" in unknown
+
+def test_runtime_sends_resolved_language_in_single_existing_writer_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    captured: list[object] = []
+    monkeypatch.setattr(
+        "fitcv.cv_generator.execute_llm_task",
+        lambda request, **_: captured.append(request) or SimpleNamespace(status="failed"),
+    )
+    result = _execute_cv_generation_runtime(
+        jd={"title": "Analyst", "description": "Sie bringen Erfahrung mit Datenanalyse mit."},
+        evidence=[], gap={}, profile={}, config={}, fit_classification="strong",
+    )
+    assert result.status == "failed"
+    assert len(captured) == 1
+    assert "Write all recruiter-facing narrative in German" in captured[0].prompt
+
+def test_structured_cv_locale_uses_same_resolved_language_as_writer_prompt() -> None:
+    jd = {"title": "Analyst", "description": "Sie bringen Erfahrung mit Datenanalyse mit."}
+    config = {"cv": {"renderer": {"strategy": "mycvs_v1"}}}
+    prompt = build_generation_prompt(jd=jd, evidence=[], gap={}, template="", config=config)
+    document = _normalize_structured_cv(
+        {"sections": {"summary": {"text": "Grounded summary."}}},
+        jd=jd,
+        evidence=[],
+        profile={},
+        config=config,
+        fit_classification="strong",
+    )
+    validate_structured_cv(document, config)
+    assert "Write all recruiter-facing narrative in German" in prompt
+    assert document["locale"] == "de"
+
+def test_generation_language_detects_cleaned_german_job_description() -> None:
+    jd = {
+        "title": "Analyst",
+        "description": "The role has responsibilities and experience requirements.",
+        "description_cleaned": "Sie bringen Erfahrung mit Datenanalyse und Berichterstattung mit.",
+    }
+    config = {"cv": {"renderer": {"strategy": "mycvs_v1"}}}
+    prompt = build_generation_prompt(jd=jd, evidence=[], gap={}, template="", config=config)
+    document = _normalize_structured_cv(
+        {"sections": {"summary": {"text": "Grounded summary."}}},
+        jd=jd,
+        evidence=[],
+        profile={},
+        config=config,
+        fit_classification="strong",
+    )
+
+    assert "Write all recruiter-facing narrative in German" in prompt
+    assert document["locale"] == "de"
+
 def test_build_generation_prompt_contains_evidence() -> None:
     prompt = build_generation_prompt(
         jd={"title": "Data Engineer", "required_skills": ["SQL"]},
@@ -3962,6 +4070,34 @@ def test_replay_preserves_canonical_bullet_when_rewrite_has_no_factual_overlap()
         "Prepared financial reports for monthly close."
     ]
 
+def test_replay_omits_foreign_language_canonical_fallback_and_records_item_diagnostic() -> None:
+    record = {
+        "id": "exp-de-1",
+        "role": "Analyst",
+        "company": "Example",
+        "bullets": ["Betreute 1.500 Nutzer und steigerte Aktivierung um 20 Prozent."],
+    }
+    replayed = replay_cv_composition(
+        jd={"title": "Analyst"},
+        profile={"name": "Test Candidate", "experiences": [record]},
+        config={"cv": {"locale": "en", "renderer": {"strategy": "mycvs_v1"}}},
+        content_plan={
+            "schema_version": "cv_content_plan_v1",
+            "renderer_strategy": "mycvs_v1",
+            "section_policy": {},
+            "plan_fingerprint": "plan-language-fallback-test",
+            "records_selected_for_render": {"experience": [record]},
+        },
+        provider_output={"sections": {"summary": {"text": "Grounded English summary."},
+                                       "experience": [{"record_id": "exp-de-1", "bullets": []}]}},
+        lineage={"attempt_id": "replay-language-fallback-test"},
+    )
+
+    assert replayed["status"] == "replayed"
+    assert replayed["provider_calls"] == 0
+    assert replayed["structured_cv"]["sections"]["experience"][0]["bullets"] == []
+    assert "foreign_language_content:experience:exp-de-1:bullets" in replayed["structured_cv"]["projection_diagnostics"]
+
 def test_replay_deduplicates_repeated_provider_bullets() -> None:
     canonical = {
         "id": "exp-1",
@@ -4404,6 +4540,92 @@ def test_generated_narrative_normalizes_known_technical_casing_only() -> None:
     assert canonical == original
 
 
+
+def test_composition_accepts_equivalent_localized_metric_and_rejects_changed_semantics() -> None:
+    canonical = [{
+        "canonical_record_id": "exp-1",
+        "role": "Customer Analyst",
+        "bullets": ["Managed 1,500 users and increased activation by 20%."]
+    }]
+    diagnostics: list[str] = []
+    localized = _merge_canonical_section_records(
+        [{"record_id": "exp-1", "bullets": ["Betreute 1.500 Nutzer und steigerte Aktivierung um 20 Prozent."]}],
+        canonical,
+        output_language="de",
+        diagnostics=diagnostics,
+        section_key="experience",
+    )
+    for altered in (
+        "Betreute 1.500 Euro und steigerte Aktivierung um 20 Prozent.",
+        "Betreute 1,5 Nutzer und steigerte Aktivierung um 20 Prozent.",
+        "Betreute 1.500 Nutzer und senkte Aktivierung um 20 Prozent.",
+        "Betreute 1.500 Nutzer und steigerte Aktivierung um 30 Prozent.",
+        "Betreute mindestens 1.500 Nutzer und steigerte Aktivierung um 20 Prozent.",
+        "Betreute 1.500 Nutzer und steigerte Aktivierung um mehr als 20 Prozent.",
+    ):
+        changed = _merge_canonical_section_records(
+            [{"record_id": "exp-1", "bullets": [altered]}], canonical
+        )
+        assert changed[0]["bullets"] == canonical[0]["bullets"]
+
+    scaled = cv_generator_module._localized_metric_signature("1.5 thousand users", "en")
+    assert scaled == cv_generator_module._localized_metric_signature("1.500 Nutzer", "de")
+    revenue = cv_generator_module._localized_metric_signature("€1,500 revenue", "en")
+    assert revenue == cv_generator_module._localized_metric_signature("1.500 Euro Umsatz", "de")
+    assert revenue != cv_generator_module._localized_metric_signature("£1,500 Umsatz", "en")
+    assert localized[0]["bullets"] == ["Betreute 1.500 Nutzer und steigerte Aktivierung um 20 Prozent."]
+    assert diagnostics == []
+
+def test_composition_omits_foreign_language_item_and_keeps_independent_item() -> None:
+    diagnostics: list[str] = []
+    merged = _merge_canonical_section_records(
+        [
+            {"record_id": "exp-de", "bullets": []},
+            {"record_id": "exp-en", "bullets": ["Built dashboards with Power BI."]},
+        ],
+        [
+            {"canonical_record_id": "exp-de", "role": "Analyst", "bullets": ["Betreute Nutzer."]},
+            {"canonical_record_id": "exp-en", "role": "Analyst", "bullets": ["Built dashboards with Power BI."]},
+        ],
+        output_language="en",
+        diagnostics=diagnostics,
+        section_key="experience",
+    )
+
+    assert merged[0]["bullets"] == []
+    assert merged[1]["bullets"] == ["Built dashboards with Power BI."]
+    assert diagnostics == ["foreign_language_content:experience:exp-de:bullets"]
+
+def test_composition_does_not_accept_unrelated_translation_based_only_on_matching_metrics() -> None:
+    canonical = [{
+        "canonical_record_id": "exp-1",
+        "role": "Customer Analyst",
+        "bullets": ["Managed 1,500 users and increased activation by 20%."]
+    }]
+    merged = _merge_canonical_section_records(
+        [{"record_id": "exp-1", "bullets": ["Tanzte 1.500 Nutzer und steigerte Aktivierung um 20 Prozent."]}],
+        canonical,
+        output_language="de",
+    )
+
+    assert merged[0]["bullets"] == []
+
+def test_composition_omits_foreign_language_canonical_fallback_with_item_diagnostic() -> None:
+    diagnostics: list[str] = []
+    merged = _merge_canonical_section_records(
+        [{"record_id": "exp-1", "bullets": []}],
+        [{
+            "canonical_record_id": "exp-1",
+            "role": "Analyst",
+            "bullets": ["Betreute 1.500 Nutzer und steigerte Aktivierung um 20 Prozent."],
+        }],
+        output_language="en",
+        diagnostics=diagnostics,
+        section_key="experience",
+    )
+
+    assert merged[0]["bullets"] == []
+    assert diagnostics == ["foreign_language_content:experience:exp-1:bullets"]
 
 def test_functional_clarifier_rejects_partial_support_and_foreign_role_reference() -> None:
     canonical = [

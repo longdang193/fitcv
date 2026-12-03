@@ -1673,7 +1673,9 @@ def run_all_validations(
     )
 
     # Non-blocking warnings
-    warnings: list[str] = []
+    warnings: list[str] = [
+        str(item) for item in (structured_cv or {}).get("projection_diagnostics", []) if str(item).strip()
+    ]
     if skill_provenance_status == "provenance_unavailable":
         warnings.append(
             "Skill provenance unavailable: legacy Markdown-only artifact is readable but cannot authorize factual skill validation."

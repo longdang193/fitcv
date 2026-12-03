@@ -16,6 +16,7 @@ lifecycle:
 """
 
 import hashlib
+from decimal import Decimal, InvalidOperation
 import json
 import os
 import re
@@ -680,6 +681,128 @@ def _coerce_string_list(values: Any) -> list[str]:
     return result
 
 
+_LOCALIZED_METRIC_TERMS = {
+    "user": "people", "users": "people", "nutzer": "people", "nutzerinnen": "people",
+    "euro": "currency:EUR", "eur": "currency:EUR", "usd": "currency:USD", "dollar": "currency:USD",
+    "pound": "currency:GBP", "gbp": "currency:GBP", "sku": "sku", "skus": "sku",
+    "percent": "percent", "prozent": "percent", "%": "percent",
+}
+_LOCALIZED_METRIC_WORDS = {
+    "managed": "manage", "betreute": "manage", "betreut": "manage",
+    "increased": "increase", "increase": "increase", "steigerte": "increase", "stieg": "increase", "erhöhte": "increase",
+    "decreased": "decrease", "declined": "decrease", "sank": "decrease", "senkte": "decrease", "reduzierte": "decrease",
+    "activation": "activation", "aktivierung": "activation", "revenue": "revenue", "umsatz": "revenue",
+    "at": "at", "least": "least", "mindestens": "at_least", "more": "more", "than": "than", "über": "more_than",
+    "mehr": "more", "als": "than", "user": "people", "users": "people",
+    "nutzer": "people", "nutzerinnen": "people", "percent": "percent", "prozent": "percent",
+}
+
+
+def _detect_text_language(value: Any) -> str | None:
+    words = re.findall(r"[a-zA-ZäöüÄÖÜß]+", str(value or "").casefold())
+    markers = {
+        "de": {"der", "die", "das", "und", "mit", "für", "sind", "sie", "wir", "erfahrung", "kenntnisse", "aufgaben", "anforderungen", "bewerbung", "datenanalyse", "berichterstattung", "betreute", "betreut", "steigerte", "nutzer", "aktivierung", "umsatz", "senkte", "stieg"},
+        "en": {"the", "and", "with", "for", "are", "you", "your", "we", "experience", "skills", "responsibilities", "requirements", "application", "analysis", "reporting", "seeking", "must", "knowledge", "managed", "increased", "users", "activation", "revenue", "declined"},
+    }
+    counts = {lang: sum(word in vocab for word in words) for lang, vocab in markers.items()}
+    winner = max(counts, key=counts.get)
+    other = "en" if winner == "de" else "de"
+    return winner if counts[winner] >= 2 and counts[winner] >= counts[other] * 1.5 else None
+
+
+def _localized_metric_signature(value: Any, language: str) -> tuple[tuple[str, str, str, str], ...]:
+    text = str(value or "").casefold()
+    signatures = []
+    pattern = re.compile(r"(?P<currency>€|\$|£)?\s*(?P<number>\d+(?:[.,]\d{3})*(?:[.,]\d+)?)\s*(?P<scale>k|m|bn|thousand|million|tausend|millionen)?\s*(?P<unit>%|percent|prozent|users?|nutzer(?:innen)?|skus?|euro|eur|usd|dollars?|gbp|pounds?)?", re.IGNORECASE)
+    for match in pattern.finditer(text):
+        number = match.group("number")
+        if language.casefold().startswith("de"):
+            number = number.replace(".", "").replace(",", ".")
+        else:
+            number = number.replace(",", "")
+        try:
+            numeric_value = Decimal(number)
+        except InvalidOperation:
+            continue
+        scale = (match.group("scale") or "").casefold()
+        numeric_value *= {"k": 1000, "thousand": 1000, "tausend": 1000, "m": 1_000_000, "million": 1_000_000, "millionen": 1_000_000, "bn": 1_000_000_000}.get(scale, 1)
+        normalized_number = format(numeric_value.normalize(), "f")
+        unit_text = (match.group("unit") or "count").casefold()
+        unit = _LOCALIZED_METRIC_TERMS.get(unit_text, unit_text)
+        currency = match.group("currency") or ""
+        currency = {"€": "currency:EUR", "$": "currency:USD", "£": "currency:GBP"}.get(currency, currency)
+        if unit.startswith("currency:"):
+            currency, unit = unit, "currency"
+        elif currency:
+            unit = "currency"
+        context = text[max(0, match.start() - 32): min(len(text), match.end() + 32)]
+        direction = "up" if re.search(r"\b(increased|increase|steigerte|stieg|erhöhte)\b", context) else "down" if re.search(r"\b(decreased|declined|sank|senkte|reduzierte)\b", context) else "neutral"
+        qualifier = "at_least" if re.search(r"\b(at least|mindestens)\b", context) else "more_than" if re.search(r"\b(more than|over|über|mehr als)\b", context) else ""
+        signatures.append((normalized_number, unit, currency, f"{direction}:{qualifier}"))
+    return tuple(signatures)
+
+
+def _localized_support_tokens(value: Any) -> set[str]:
+    tokens = re.findall(r"[a-zA-ZäöüÄÖÜß+#]+", str(value or "").casefold())
+    ignored = {"a", "an", "and", "by", "for", "from", "in", "of", "the", "to", "with", "und", "von", "zu", "im", "um", "people", "percent"}
+    return {_LOCALIZED_METRIC_WORDS.get(token, token) for token in tokens if token not in ignored}
+
+
+def _cv_language_label(language: str) -> str:
+    normalized = str(language or "").strip().casefold().replace("_", "-")
+    if normalized == "de" or normalized.startswith("de-") or normalized in {"german", "deutsch", "deutsche"}:
+        return "German"
+    if normalized == "en" or normalized.startswith("en-") or normalized in {"english", "englisch"}:
+        return "English"
+    return str(language or "English").strip()
+
+
+def _explicit_jd_cv_language(description: str) -> str | None:
+    patterns = (
+        ("de", r"\b(?:cv|resume|curriculum vitae|lebenslauf)\s+(?:in|auf)\s+(?:german|deutsch)\b|\bauf\s+deutsch\b|\bin\s+deutscher\s+sprache\b"),
+        ("en", r"\b(?:cv|resume|curriculum vitae|lebenslauf)\s+(?:in|auf)\s+(?:english|englisch)\b|\bin\s+english\b|\bin\s+englischer\s+sprache\b"),
+    )
+    matches = [
+        (match.start(), language)
+        for language, pattern in patterns
+        if (match := re.search(pattern, description, flags=re.IGNORECASE))
+    ]
+    return min(matches)[1] if matches else None
+
+
+def _detect_jd_cv_language(description: str) -> str | None:
+    markers = {
+        "de": {"der", "die", "das", "und", "mit", "für", "sind", "sie", "wir", "erfahrung", "kenntnisse", "aufgaben", "anforderungen", "bewerbung", "datenanalyse", "berichterstattung", "gesucht"},
+        "en": {"the", "and", "with", "for", "are", "you", "your", "we", "experience", "skills", "responsibilities", "requirements", "application", "analysis", "reporting", "seeking", "must", "knowledge"},
+    }
+    words = re.findall(r"[a-zA-ZäöüÄÖÜß]+", description.casefold())
+    counts = {language: sum(word in vocabulary for word in words) for language, vocabulary in markers.items()}
+    winner = max(counts, key=counts.get)
+    other = "en" if winner == "de" else "de"
+    return winner if counts[winner] >= 2 and counts[winner] >= counts[other] * 1.5 else None
+
+
+def _resolve_cv_language(jd: dict[str, Any], config: dict[str, Any] | None) -> str:
+    cv_config = (config or {}).get("cv") or {}
+    configured = str(cv_config.get("locale") or "").strip()
+    if configured:
+        return configured
+    for key in ("requested_cv_language", "cv_language", "application_language"):
+        language = str(jd.get(key) or "").strip()
+        if language:
+            return language
+    description = " ".join(
+        value for value in (
+            str(jd.get("description_cleaned") or jd.get("description") or ""),
+            str(jd.get("summary") or ""),
+        ) if value
+    )
+    requested = _explicit_jd_cv_language(description)
+    if requested:
+        return requested
+    return _detect_jd_cv_language(description) or DEFAULT_CV_LOCALE
+
+
 def _build_generation_prompt_context(
     *,
     jd: dict[str, Any],
@@ -1009,6 +1132,11 @@ def _build_generation_prompt_context(
                     "Every summary, experience bullet, and project bullet must be supported by selected evidence text; do not use profile-only technologies or claims."
                 )
 
+    resolved_language = _resolve_cv_language(jd, config)
+    language_label = _cv_language_label(resolved_language)
+    constraint_lines.append(
+        f"Write all recruiter-facing narrative in {language_label}; preserve official titles, proper names, and recognized technical terms."
+    )
     constraints = "\n".join(constraint_lines) or "(no specific constraints)"
     filtered_template = _filter_template_by_enabled_sections(template, enabled_section_names)
     section_evidence_lines: list[str] = []
@@ -1140,7 +1268,7 @@ def build_empty_structured_cv(
     return {
         "schema_version": STRUCTURED_CV_SCHEMA_VERSION,
         "preset": str(cv_cfg.get("preset") or ""),
-        "locale": str(cv_cfg.get("locale") or DEFAULT_CV_LOCALE),
+        "locale": _resolve_cv_language(jd, config),
         "job_url": str(jd.get("job_url") or ""),
         "fit_classification": str(fit_classification or "unclassified"),
         "target_role": str(jd.get("title") or ""),
@@ -2416,6 +2544,9 @@ def _merge_canonical_section_records(
     *,
     allow_overview: bool = True,
     fill_missing_overview: bool = False,
+    output_language: str | None = None,
+    diagnostics: list[str] | None = None,
+    section_key: str = "records",
 ) -> list[dict[str, Any]]:
     generated_rows = [item for item in generated if isinstance(item, dict)] if isinstance(generated, list) else []
     if canonical is None:
@@ -2620,18 +2751,52 @@ def _merge_canonical_section_records(
                     for index, rewritten in enumerate(cleaned_bullets[:len(canonical_bullets)]):
                         source_bullet = canonical_bullets[index]
                         # shortcut: lexical overlap rejects unrelated rewrites; use claim-level grounding when available.
-                        rewrite_tokens = support_tokens(rewritten)
-                        source_tokens = support_tokens(source_bullet)
+                        rewrite_tokens = _localized_support_tokens(rewritten)
+                        source_tokens = _localized_support_tokens(source_bullet)
+                        source_language = _detect_text_language(source_bullet)
+                        rewrite_language = _detect_text_language(rewritten)
+                        overlap_threshold = 0.75 if source_language and rewrite_language and source_language != rewrite_language else 0.5
                         supported = bool(rewrite_tokens) and (
-                            len(rewrite_tokens & source_tokens) / len(rewrite_tokens) >= 0.5
+                            len(rewrite_tokens & source_tokens) / len(rewrite_tokens) >= overlap_threshold
                         )
-                        if supported and protected_values(rewritten) == protected_values(source_bullet):
+                        localized_metrics_match = bool(
+                            source_language and rewrite_language and source_language != rewrite_language
+                            and _localized_metric_signature(source_bullet, source_language)
+                            == _localized_metric_signature(rewritten, rewrite_language)
+                            and _localized_metric_signature(source_bullet, source_language)
+                        )
+                        if supported and (
+                            protected_values(rewritten) == protected_values(source_bullet)
+                            or localized_metrics_match
+                        ) and (not output_language or not rewrite_language or rewrite_language == ("de" if _cv_language_label(output_language) == "German" else "en")):
                             accepted_bullets.append(rewritten)
                         else:
                             accepted_bullets.append(source_bullet)
                     cleaned_bullets = accepted_bullets
-                if cleaned_bullets:
+                if output_language:
+                    expected_language = "de" if _cv_language_label(output_language) == "German" else "en"
+                    record_id = next(iter(explicit_ids(candidate)), str(index))
+                    localized = []
+                    for bullet in cleaned_bullets or candidate.get("bullets", []):
+                        detected = _detect_text_language(bullet)
+                        if detected and detected != expected_language:
+                            if diagnostics is not None:
+                                diagnostics.append(f"foreign_language_content:{section_key}:{record_id}:bullets")
+                            continue
+                        localized.append(bullet)
+                    candidate["bullets"] = localized
+                elif cleaned_bullets:
                     candidate["bullets"] = cleaned_bullets
+        if output_language:
+            expected_language = "de" if _cv_language_label(output_language) == "German" else "en"
+            record_id = next(iter(explicit_ids(candidate)), str(index))
+            for prose_key in ("overview", "details", "functional_clarifier"):
+                value = _clean_prose_text(candidate.get(prose_key))
+                detected = _detect_text_language(value)
+                if value and detected and detected != expected_language:
+                    candidate.pop(prose_key, None)
+                    if diagnostics is not None:
+                        diagnostics.append(f"foreign_language_content:{section_key}:{record_id}:{prose_key}")
         merged.append(candidate)
     for candidate in merged:
         candidate.pop("_source_evidence", None)
@@ -2881,7 +3046,14 @@ def _normalize_structured_cv(
         config=config,
     )
 
+    projection_diagnostics: list[str] = []
     if composition_mode:
+        summary_text = str((normalized["sections"].get("summary") or {}).get("text") or "")
+        summary_language = _detect_text_language(summary_text)
+        expected_language = "de" if _cv_language_label(_resolve_cv_language(jd, config)) == "German" else "en"
+        if summary_language and summary_language != expected_language:
+            normalized["sections"]["summary"] = {"text": ""}
+            projection_diagnostics.append("foreign_language_content:summary:summary:text")
         for key in ("experience", "projects", "education", "publications"):
             generated = normalized["sections"].get(key)
             canonical = (
@@ -2890,7 +3062,8 @@ def _normalize_structured_cv(
                 else None
             )
             normalized["sections"][key] = _merge_canonical_section_records(
-                generated, canonical, allow_overview=False, fill_missing_overview=key == "projects"
+                generated, canonical, allow_overview=False, fill_missing_overview=key == "projects",
+                output_language=_resolve_cv_language(jd, config), diagnostics=projection_diagnostics, section_key=key,
             )
         normalized["sections"]["experience"] = _sort_mycvs_experience_chronologically(
             normalized["sections"].get("experience", [])
@@ -2918,9 +3091,12 @@ def _normalize_structured_cv(
             if not isinstance(selected_records, dict) or "certifications" in selected_records
             else None,
             allow_overview=False,
+            output_language=_resolve_cv_language(jd, config), diagnostics=projection_diagnostics, section_key="certifications",
         )
     normalized["sections"]["publications"] = _normalize_publications_section(raw_sections, config=config)
     normalized["sections"]["languages"] = _normalize_languages_section(raw_sections, config=config)
+    if projection_diagnostics:
+        normalized["projection_diagnostics"] = list(dict.fromkeys(projection_diagnostics))
     if composition_mode:
         normalized["sections"]["languages"] = canonical_sections.get("languages") or []
     normalized["sections"]["languages"] = _apply_mycvs_language_presentation(
