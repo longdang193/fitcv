@@ -862,6 +862,7 @@ def _build_generation_prompt_context(
                     "Treat unsupported or unknown requirements as gaps; never turn them into candidate claims.",
                     "Do not expose evidence IDs, requirement IDs, claim IDs, fingerprints, or provenance in recruiter-facing Markdown.",
                     "Summary is mandatory and must contain 2-4 grounded tailored sentences.",
+                    "Preserve official Experience titles. Add a concise job-relevant functional_clarifier only when supported by cited evidence from that same role; return its supporting_evidence_ids.",
                     "Preserve canonical Experience records with one overview and 3-5 achievement bullets where grounded; preserve canonical Projects and their validated links.",
                     "Certifications come from resolved render records and are omitted only when no meaningful selected certifications exist.",
                     "Skills come from resolved render records, normalized and deduplicated deterministically; do not invent unsupported job-only skills.",
@@ -1017,7 +1018,7 @@ def _build_generation_prompt_context(
         if "Experience" in enabled_section_names or not enabled_section_names:
             if compact_experience:
                 section_evidence_lines.append(
-                    "Use these resolved canonical Experience records (preserve record_id; write tailored overview/bullets only):\n"
+                    "Use these resolved canonical Experience records (preserve record_id and evidence IDs; write tailored overview, functional_clarifier, and bullets only):\n"
                     + json.dumps(compact_experience, ensure_ascii=False)
                 )
             elif isinstance(selected_records, dict) and "experience" in selected_records:
@@ -1634,6 +1635,12 @@ def _build_compact_writer_section_records(
             compact["functional_clarifier"] = prose["functional_clarifier"]
         if support_ids := _mycvs_support_evidence_ids(item):
             compact["supporting_evidence_ids"] = support_ids
+        if isinstance(item.get("evidence"), list):
+            compact["evidence"] = [
+                {"id": evidence.get("id") or evidence.get("evidence_id"), **{key: evidence[key] for key in ("kind", "title", "text") if evidence.get(key)}}
+                for evidence in item["evidence"]
+                if isinstance(evidence, dict) and (evidence.get("id") or evidence.get("evidence_id"))
+            ]
         if prose["bullets"]:
             compact["bullets"] = prose["bullets"]
         if compact:
@@ -2046,6 +2053,11 @@ _MYCVS_SKILL_DISPLAY_NAMES = {
     "fastapi": "FastAPI",
     "mlflow": "MLflow",
     "llm": "LLM",
+    "llm infrastructure": "LLM Infrastructure",
+    "context management": "Context Management",
+    "agent-directed context management": "Agent-Directed Context Management",
+    "ai-assisted software development": "AI-Assisted Software Development",
+    "sqlite": "SQLite",
 }
 
 
@@ -2179,12 +2191,26 @@ def _normalize_project_technology_tags(raw_stack: Any, relevance_tokens: set[str
     distinct: list[str] = []
     seen: set[str] = set()
     for candidate in candidates:
+        candidate = _normalize_mycvs_display_terms(candidate)
         key = candidate.casefold()
         if key not in seen:
             seen.add(key)
             distinct.append(candidate)
     tokens = relevance_tokens or set()
-    distinct = [_MYCVS_SKILL_DISPLAY_NAMES.get(value.casefold(), value) for value in distinct]
+    distinct = [
+        value for value in distinct
+        if not any(
+            value.casefold() != other.casefold()
+            and any(
+                other_tokens[index:index + len(value_tokens)] == value_tokens
+                for index in range(len(other_tokens) - len(value_tokens) + 1)
+            )
+            for other in distinct
+            for value_tokens in [re.findall(r"[a-z0-9]+", value.casefold())]
+            for other_tokens in [re.findall(r"[a-z0-9]+", other.casefold())]
+            if value_tokens
+        )
+    ]
     ranked = sorted(enumerate(distinct), key=lambda pair: (
         -len(set(re.findall(r"[a-z0-9]+", pair[1].casefold())) & tokens), pair[0]
     ))
@@ -2216,6 +2242,7 @@ def _canonical_profile_sections(
             "overview": prose["overview"],
             "bullets": prose["bullets"],
             "supporting_evidence_ids": _mycvs_support_evidence_ids(item),
+            "_source_evidence": deepcopy(item.get("evidence", [])) if isinstance(item.get("evidence"), list) else [],
         }
         if prose["functional_clarifier"]:
             record["functional_clarifier"] = prose["functional_clarifier"]
@@ -2556,12 +2583,9 @@ def _merge_canonical_section_records(
                     if not linked_ids:
                         continue
                     support_text = " ".join([
-                        str(candidate.get("overview") or ""),
-                        str(candidate.get("details") or ""),
-                        " ".join(str(value) for value in (candidate.get("bullets") or [])),
                         " ".join(
                             str(entry.get("text") or entry.get("title") or "")
-                            for entry in (candidate.get("evidence") or [])
+                            for entry in (candidate.get("_source_evidence") or candidate.get("evidence") or [])
                             if isinstance(entry, dict)
                             and str(entry.get("id") or entry.get("evidence_id") or "").strip().casefold() in linked_ids
                         ),
@@ -2577,7 +2601,7 @@ def _merge_canonical_section_records(
                             if token not in {"and", "the", "for", "with", "from", "of", "to"}
                         }
                     clarifier_tokens = content_tokens(cleaned)
-                    if not clarifier_tokens or len(clarifier_tokens & content_tokens(support_text)) / len(clarifier_tokens) < 0.75:
+                    if not clarifier_tokens or not clarifier_tokens.issubset(content_tokens(support_text)):
                         continue
                     candidate["supporting_evidence_ids"] = sorted(linked_ids)
                 if cleaned is not None and not (
@@ -2609,6 +2633,8 @@ def _merge_canonical_section_records(
                 if cleaned_bullets:
                     candidate["bullets"] = cleaned_bullets
         merged.append(candidate)
+    for candidate in merged:
+        candidate.pop("_source_evidence", None)
     return merged
 
 
@@ -2643,19 +2669,25 @@ def _sort_mycvs_experience_chronologically(rows: list[dict[str, Any]]) -> list[d
 def _project_certificate_focus(
     item: dict[str, Any], relevance_tokens: set[str] | None = None
 ) -> list[str]:
-    explicit = item.get("focus_topics") or item.get("focus")
     details = item.get("details") or item.get("description")
-    topics = _normalize_certificate_focus(explicit or details if re.match(r"(?is)^\s*Focus\s*:", str(details or "")) else explicit)
-    record_ids = {str(item.get(key) or "").strip().casefold() for key in ("id", "record_id", "credential_id")}
-    for evidence in list(item.get("evidence") or []):
-        if not isinstance(evidence, dict) or str(evidence.get("kind") or "").casefold() != "certification_proof":
+    candidates = [
+        item.get("focus_topics"),
+        item.get("focus"),
+        details if re.match(r"(?is)^\s*Focus\s*:", str(details or "")) else None,
+    ]
+    topics = _normalize_certificate_focus([
+        value for candidate in candidates[:2]
+        for value in (candidate if isinstance(candidate, list) else [candidate])
+        if value
+    ])
+    if candidates[2]:
+        topics.extend(_normalize_certificate_focus(candidates[2]))
+    for evidence in item.get("evidence") or []:
+        if not isinstance(evidence, dict) or str(evidence.get("kind") or "").casefold() not in {"course", "seminar"}:
             continue
-        linked_id = str(evidence.get("record_id") or evidence.get("credential_id") or "").strip().casefold()
-        if not linked_id or linked_id not in record_ids:
-            continue
-        title = str(evidence.get("title") or "").strip()
-        if title:
-            topics.extend(_normalize_certificate_focus([title]))
+        topic = evidence.get("title") or evidence.get("text")
+        if topic:
+            topics.extend(_normalize_certificate_focus([topic]))
     topics = _normalize_certificate_focus(topics)
     tokens = relevance_tokens or set()
     ranked = sorted(enumerate(topics), key=lambda pair: (
@@ -2702,10 +2734,23 @@ def _deduplicate_certification_records(items: list[dict[str, Any]]) -> list[dict
         else:
             identity = ()
         if identity and identity in seen:
+            existing = next(row for row in unique if row.get("_dedup_identity") == identity)
+            existing["focus_topics"] = _normalize_certificate_focus([
+                *(existing.get("focus_topics") or existing.get("focus") or []),
+                *(item.get("focus_topics") or item.get("focus") or []),
+            ])
+            existing["evidence"] = [
+                *list(existing.get("evidence") or []),
+                *list(item.get("evidence") or []),
+            ]
             continue
         if identity:
             seen.add(identity)
+            item = deepcopy(item)
+            item["_dedup_identity"] = identity
         unique.append(item)
+    for item in unique:
+        item.pop("_dedup_identity", None)
     return unique
 
 
@@ -2910,7 +2955,7 @@ def build_structured_generation_prompt(
             {
               "sections": {
                 "summary": {"text": "..."},
-                "experience": [{"record_id": "...", "overview": null, "functional_clarifier": null, "bullets": ["..."]}],
+                "experience": [{"record_id": "...", "overview": null, "functional_clarifier": null, "supporting_evidence_ids": ["..."], "bullets": ["..."]}],
                 "projects": [{"record_id": "...", "overview": null, "functional_clarifier": null, "bullets": ["..."]}],
                 "education": [{"record_id": "...", "details": null}],
                 "certifications": [{"record_id": "...", "details": null}],
@@ -3624,6 +3669,9 @@ def serialize_mycvs_v1(structured_cv: dict[str, Any]) -> str:
                 lines.append("")
             role = _mycvs_line(item.get("role"))
             company = _mycvs_line(item.get("company"))
+            clarifier = _mycvs_line(item.get("functional_clarifier"))
+            if role and clarifier and not _is_placeholder_token(clarifier):
+                role = f"{role} — {clarifier}"
             title = role if role and not _is_placeholder_token(role) else company
             if not title:
                 continue
@@ -4876,6 +4924,8 @@ def render_cv_native_acceptance(
             required_tools = (*required_tools, "pdffonts")
         missing_tools = [tool for tool in required_tools if shutil.which(tool) is None]
     base = Path(output_dir) if output_dir is not None else None
+    if base is not None:
+        base.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=str(base) if base else None) as temporary_dir:
         work_dir = Path(temporary_dir)
         markdown_path = work_dir / f"{artifact_name}.md"

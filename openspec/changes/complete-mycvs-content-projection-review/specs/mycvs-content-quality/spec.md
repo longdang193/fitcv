@@ -45,6 +45,10 @@ The generator SHALL select up to three distinct display tags using approved clai
 - **WHEN** source tags contain category prefixes or grouped delimiters
 - **THEN** display tags are atomic and human-readable while acronyms and punctuation-bearing technologies remain intact
 
+#### Scenario: Display normalization precedes duplicate removal
+- **WHEN** distinct source spellings normalize to the same recognized technical display name
+- **THEN** the normalized display tag appears once, and source order/relevance determines which occurrence is retained
+
 ### Requirement: Certificate Focus uses one certificate-scoped candidate policy
 Certificate Focus SHALL use only explicitly supported certificate-scoped sources, deduplicate before relevance ranking, display at most six topics, and preserve canonical evidence. Names and generic details SHALL NOT be interpreted as topics.
 
@@ -63,6 +67,24 @@ Certificate Focus SHALL use only explicitly supported certificate-scoped sources
 #### Scenario: Sparse linked topics remain advisory
 - **WHEN** fewer than three allowed topics exist for a certificate
 - **THEN** available topics render and no minimum causes CV failure
+
+### Requirement: Clarifier generation preserves evidence associations
+The existing writer contract SHALL request an optional job-relevant functional clarifier when same-role evidence supports one. Its response schema and composition SHALL preserve each proposed claim's evidence references through content-budget projection. Lexical overlap alone SHALL NOT prove factual support.
+
+#### Scenario: Clarifier evidence association survives projection
+- **WHEN** content budgeting selects clarifier wording and its supporting evidence
+- **THEN** each claim retains its authorized same-role evidence association through composition and validation
+
+### Requirement: Certificate Focus projection follows canonical evidence schema
+Projection SHALL read evidence links from the canonical candidate-profile schema and collect every eligible source additively. When records are proven duplicates by the stable-identity requirement, merging SHALL retain the union of their distinct supported Focus topics.
+
+#### Scenario: Canonical linked topics are collected additively
+- **WHEN** schema-valid certificate-scoped evidence contains topics alongside explicit canonical or legacy Focus topics
+- **THEN** all distinct supported topics are eligible before ranking and the six-topic cap
+
+#### Scenario: Duplicate credential merge preserves Focus evidence
+- **WHEN** records for the same credential contain distinct supported Focus topics
+- **THEN** the merged record retains all distinct eligible topics before ranking and the six-topic cap
 
 ### Requirement: Duplicate Certificates are suppressed by stable identity
 Projection SHALL merge certificate records only when stable credential identity and all available issuance identity fields agree. Similar names alone SHALL NOT establish identity. Conflicting credential IDs, issuers, issue dates, expiry dates, or credential URLs SHALL remain separate; when identity is missing or uncertain, use conservative non-merging.
@@ -133,6 +155,14 @@ The official role title SHALL remain unchanged. A functional clarifier MAY be di
 #### Scenario: Mixed valid and foreign-role references are rejected
 - **WHEN** a clarifier cites both same-role evidence and evidence belonging to another role
 - **THEN** foreign-role evidence cannot support it; display only if remaining same-role evidence independently supports every material part
+
+#### Scenario: Clarifier evidence association survives projection
+- **WHEN** content budgeting selects clarifier wording and its supporting evidence
+- **THEN** each claim retains its authorized same-role evidence association through composition and validation
+
+#### Scenario: Supported clarifier renders through either serializer
+- **WHEN** an accepted experience includes an evidence-grounded functional clarifier
+- **THEN** both compatibility and composition serializers display it after the unchanged official title
 
 
 ### Requirement: CV narrative uses one resolved output language

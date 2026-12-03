@@ -437,6 +437,29 @@ def test_native_render_records_failure_without_fabricating_pdf(
     assert (tmp_path / "cv.md").read_text(encoding="utf-8") == "# Candidate\n"
 
 
+def test_native_render_creates_missing_artifact_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    output_dir = tmp_path / "nested" / "artifacts"
+    monkeypatch.setattr("fitcv.cv_generator.shutil.which", lambda tool: f"/fake/{tool}")
+
+    def fake_run(command, **kwargs):
+        if command[0] == "pandoc":
+            Path(command[command.index("-o") + 1]).write_bytes(b"pdf")
+        elif command[0] == "pdfinfo":
+            return types.SimpleNamespace(stdout="Pages: 1\n")
+        return types.SimpleNamespace(stdout="Candidate\n")
+
+    monkeypatch.setattr("fitcv.cv_generator.subprocess.run", fake_run)
+    result = render_cv_native_acceptance(
+        "# Candidate\n", {"cv": {"composition": {}}}, output_dir=output_dir
+    )
+
+    assert result["render_status"] == "pass"
+    assert (output_dir / "cv.md").is_file()
+    assert Path(result["artifact_pdf_path"]).is_file()
+
+
 def test_native_render_handles_existing_artifact_names(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2530,10 +2553,12 @@ def test_mycvs_v1_serializer_is_deterministic_and_validates_checksum() -> None:
             "end": "2025",
             "bullets": ["Built reporting."],
             "evidence_ids": ["ev-1"],
+            "functional_clarifier": "Reporting Analytics",
+            "supporting_evidence_ids": ["ev-1"],
         }
     ]
     document["sections"]["projects"] = [
-        {"name": "Project", "url": "https://github.com/candidate/project", "bullets": ["Built it."]}
+        {"name": "Project", "context": "Power BI · LLM Infrastructure", "url": "https://github.com/candidate/project", "bullets": ["Built it."]}
     ]
     document["sections"]["certifications"] = [
         {"name": "Certificate", "issuer": "Issuer", "year": "2026", "url": "https://example.test/certificate"}
@@ -2549,7 +2574,8 @@ def test_mycvs_v1_serializer_is_deterministic_and_validates_checksum() -> None:
     assert 'data-icon="ic:outline-location-on"' in rendered
     assert rendered.index("# Test Candidate") < rendered.index("## Summary") < rendered.index("## Experience")
     assert rendered.index("## Experience") < rendered.index("## Projects") < rendered.index("## Certificates")
-    assert "**Data Analyst**" in rendered
+    assert "**Data Analyst — Reporting Analytics**" in rendered
+    assert "Power BI · LLM Infrastructure" in rendered
     assert "  : **Acme**" in rendered
     assert "**Data Analyst - Acme**" not in rendered
     assert "## Education" not in rendered
@@ -3069,7 +3095,7 @@ def test_composition_writer_prompt_receives_compact_selected_experience_and_proj
 
 
 def test_generated_experience_clarifier_requires_evidence_linked_to_same_role() -> None:
-    canonical = [{"canonical_record_id": "exp-1", "role": "Analyst", "evidence_ids": ["ev-exp-1"], "bullets": ["Delivered pricing analysis."]}]
+    canonical = [{"canonical_record_id": "exp-1", "role": "Analyst", "evidence_ids": ["ev-exp-1"], "evidence": [{"id": "ev-exp-1", "text": "Delivered pricing analysis."}], "bullets": ["Delivered pricing analysis."]}]
     for cited in ([], ["ev-other"]):
         merged = _merge_canonical_section_records(
             [{"record_id": "exp-1", "functional_clarifier": "Unsupported label", "supporting_evidence_ids": cited}],
@@ -3256,6 +3282,7 @@ def test_prose_projection_and_merge_enforce_bullet_budget_and_preserve_project_o
                 "_bullet_budget": 2,
                 "_prioritized_evidence_ids": ["b-2"],
                 "evidence_ids": ["ev-role"],
+                    "evidence": [{"id": "ev-role", "text": "Automated SQL reporting pipelines."}],
                 "bullets": [
                     {"id": "b-1", "text": "Maintained legacy spreadsheets."},
                     {"id": "b-2", "text": "Automated SQL reporting pipelines."},
@@ -3551,6 +3578,7 @@ def test_mycvs_required_output_contract_matches_expected_fixture() -> None:
                 "start": "2021-09",
                 "end": "2023-09",
                 "evidence_ids": ["ev-role-pricing"],
+                "evidence": [{"id": "ev-role-pricing", "kind": "work_achievement", "text": "Conducted pricing analysis using Gabor-Granger and Van Westendorp methods to support launch decisions."}],
                 "bullets": [
                     "Conducted pricing analysis using Gabor-Granger and Van Westendorp methods to support launch decisions.",
                     "Evaluated 50+ product concepts across focus groups and in-depth interviews.",
@@ -3680,6 +3708,7 @@ def test_mycvs_required_output_contract_matches_expected_fixture() -> None:
     rendered = render_cv_markdown(normalized, config)
     expected = Path("tests/fixtures/mycvs_v1_expected.md").read_text(encoding="utf-8")
     assert _visible_markdown_only(rendered) == _visible_markdown_only(expected)
+    assert "**R&D Staff — Pricing Analysis**" in rendered
     assert "## Summary\n\n" in rendered
     skill_rows = [line for line in rendered.splitlines() if line.startswith("**") and ":" in line and any(label in line for label in ("Business / Domain Knowledge", "Programming", "Tools", "Languages"))]
     assert skill_rows == ["**Business / Domain Knowledge:** Market Intelligence, Pricing Analysis, Data Quality", "**Programming:** Python, SQL", "**Tools & Frameworks:** Microsoft Excel, Power BI, BigQuery, SPSS, GitHub Actions", "**Languages:** English (Fluent), German (Intermediate), Vietnamese (Native)"]
@@ -3976,6 +4005,19 @@ def test_canonical_merge_rejects_metric_invention_and_preserves_grounded_values(
         "Evaluated 50+ product concepts.", "Improved a €390K campaign by 12%.",
     ]
 
+def test_canonical_merge_does_not_combine_unrelated_bullet_metrics() -> None:
+    canonical = [{"id": "exp-1", "role": "Analyst", "company": "Acme", "bullets": [
+        "Evaluated 50+ product concepts.", "Improved a 390K campaign by 12%.",
+    ]}]
+    generated = [{"record_id": "exp-1", "bullets": [
+        "Evaluated 50+ product concepts and improved a 390K campaign by 12%.",
+    ]}]
+
+    merged = _merge_canonical_section_records(generated, canonical)
+
+    assert merged[0]["bullets"]
+    assert all(bullet in canonical[0]["bullets"] for bullet in merged[0]["bullets"])
+
 def test_project_merge_uses_grounded_generated_overview_for_matched_record() -> None:
     canonical = [
         {"id": "p1", "name": "Project One", "overview": None, "bullets": ["Built reports."]},
@@ -4251,14 +4293,19 @@ def test_mycvs_certificate_focus_uses_canonical_focus_topics_not_unsupported_evi
         ]},
         {"name": "Generic", "details": "Broad analytics and leadership"},
         {"id": "cert-linked", "name": "Linked", "evidence": [
-            {"id": "topic-1", "record_id": "cert-linked", "kind": "certification_proof", "title": "power bi", "text": "Certificate lists Power BI as covered topic."},
-            {"id": "topic-2", "record_id": "cert-linked", "kind": "certification_proof", "title": "python", "text": "Certificate lists Python as covered topic."},
-            {"id": "topic-3", "kind": "work_achievement", "title": "SQL", "text": "Unrelated work claim."},
+            {"id": "topic-1", "record_id": "cert-linked", "kind": "certification_proof", "title": "Power BI", "text": "Credential proof."},
+            {"id": "topic-2", "record_id": "cert-linked", "kind": "work_achievement", "title": "SQL", "text": "Unrelated work claim."},
+        ]},
+        {"id": "cert-courses", "name": "Course-backed", "evidence": [
+            {"id": "topic-3", "kind": "course", "title": "Machine Learning"},
+            {"id": "topic-4", "kind": "seminar", "title": "Responsible AI"},
         ]},
     ]}, config={"cv": {"composition": {}}})
     assert rows[0]["focus_topics"] == ["SQL", "Data modeling"]
     assert rows[1]["focus_topics"] == []
     assert rows[2]["focus_topics"] == []
+    assert rows[3]["focus_topics"] == []
+    assert rows[4]["focus_topics"] == ["Machine Learning", "Responsible AI"]
 
 
 def test_certificate_prompt_does_not_promote_generic_details_to_focus() -> None:
@@ -4298,14 +4345,7 @@ def test_certificate_focus_ranks_all_explicit_and_linked_topics_before_cap() -> 
     row = {
         "id": "cert-1",
         "name": "Data Certificate",
-        "focus_topics": topics,
-        "evidence": [
-            {
-                "record_id": "cert-1",
-                "kind": "certification_proof",
-                "title": "Power BI",
-            }
-        ],
+        "focus_topics": ["Power BI", *topics],
     }
 
     projected = cv_generator_module._project_certificate_focus(row, {"power", "bi"})
@@ -4315,11 +4355,7 @@ def test_certificate_focus_deduplicates_before_stable_mixed_source_ranking() -> 
     row = {
         "id": "cert-1",
         "name": "Data Certificate",
-        "focus_topics": ["SQL", "Analytics", "SQL"],
-        "evidence": [
-            {"record_id": "cert-1", "kind": "certification_proof", "title": "Python"},
-            {"record_id": "cert-1", "kind": "certification_proof", "title": "Power BI"},
-        ],
+        "focus_topics": ["SQL", "Analytics", "SQL", "Python", "Power BI"],
     }
     original = deepcopy(row)
 
@@ -4334,6 +4370,7 @@ def test_functional_clarifier_requires_same_role_evidence_to_support_wording() -
         "canonical_record_id": "exp-1",
         "role": "Reporting Assistant",
         "evidence_ids": ["ev-1"],
+        "evidence": [{"id": "ev-1", "text": "Prepared financial reports for monthly close."}],
         "bullets": ["Prepared financial reports for monthly close."],
     }]
 
@@ -4402,3 +4439,88 @@ def test_functional_clarifier_rejects_partial_support_and_foreign_role_reference
     assert partial[0].get("functional_clarifier") is None
     assert foreign[0].get("functional_clarifier") is None
     assert [row["role"] for row in partial] == ["Reporting Assistant", "Market Analyst"]
+
+
+def test_mycvs_clarifier_uses_linked_source_evidence_not_only_visible_bullets() -> None:
+    canonical = cv_generator_module._canonical_profile_sections(
+        {"experiences": [{
+            "id": "exp-1",
+            "role": "Operations Analyst",
+            "company": "Example",
+            "evidence": [
+                {
+                    "id": "ev-cited",
+                    "kind": "work_achievement",
+                    "text": "Maintained office inventory and processed purchase orders.",
+                },
+                {
+                    "id": "ev-uncited",
+                    "kind": "work_achievement",
+                    "text": "Analyzed workforce planning metrics and regional staffing needs.",
+                },
+            ],
+            "bullets": [],
+        }]},
+        config={"cv": {"renderer": {"strategy": "mycvs_v1"}}},
+    )["experience"]
+
+    merged = _merge_canonical_section_records(
+        [{"record_id": "exp-1", "functional_clarifier": "Workforce Planning",
+          "supporting_evidence_ids": ["ev-cited"]}],
+        canonical,
+    )
+
+    assert merged[0].get("functional_clarifier") is None
+    assert "_source_evidence" not in merged[0]
+
+
+def test_project_tags_normalize_before_deduplication_and_preserve_technical_casing() -> None:
+    original = ["microsoft power bi", "Power BI", "llm infrastructure",
+                "agent-directed context management", "Context Management"]
+
+    canonical, display = cv_generator_module._normalize_project_technology_tags(original)
+
+    assert canonical == original
+    assert display == ["Power BI", "LLM Infrastructure", "Agent-Directed Context Management"]
+
+
+def test_duplicate_certificate_records_union_supported_focus_topics() -> None:
+    rows = [{
+        "id": "row-1", "credential_id": "credential-1", "name": "Cloud Certificate",
+        "issuer": "Example", "year": "2024", "focus_topics": ["Cloud Security"],
+    }, {
+        "id": "row-2", "credential_id": "credential-1", "name": "Cloud Certificate",
+        "issuer": "Example", "year": "2024", "focus_topics": ["Identity Management"],
+    }]
+
+    projected = cv_generator_module._normalize_certifications_section(
+        {"certifications": rows}, config={"cv": {"composition": {}}}
+    )
+
+    assert len(projected) == 1
+    assert projected[0]["focus_topics"] == ["Cloud Security", "Identity Management"]
+
+
+def test_experience_writer_prompt_keeps_linked_evidence_outside_bullet_budget() -> None:
+    profile = {"experiences": [{
+        "id": "exp-1",
+        "role": "Operations Analyst",
+        "company": "Example",
+        "_bullet_budget": 0,
+        "evidence_ids": ["ev-role"],
+        "evidence": [{"id": "ev-role", "kind": "work_achievement",
+                      "text": "Analyzed workforce planning metrics."}],
+    }]}
+    plan = {"schema_version": "cv_content_plan_v1", "renderer_strategy": "mycvs_v1",
+            "section_policy": {}, "records_selected_for_render": {"experience": profile["experiences"]}}
+
+    prompt = build_structured_generation_prompt(
+        jd={"title": "Workforce Analyst"}, evidence=[], gap={}, template="## Experience",
+        profile=profile, config={"cv": {"renderer": {"strategy": "mycvs_v1"}}},
+        content_plan=plan,
+    )
+
+    assert "ev-role" in prompt
+    assert "Analyzed workforce planning metrics." in prompt
+    assert "functional_clarifier" in prompt
+    assert "supporting_evidence_ids" in prompt

@@ -25,6 +25,10 @@ The review of commit `5be0f6459ad7298c7b6027a2d1e319538d887db6` found that rende
 - Render canonical Skills group `Tools & Frameworks`, prevent Project descriptions from duplicating bullets, and maintain separate complete-evidence and sparse-evidence acceptance fixtures.
 - Reconcile the skill inventory ceiling against the canonical checklist as an editorial budget; do not add a minimum-count validation gate.
 
+## Corrective review follow-up (2026-12-03)
+
+The attached reviews show that helper-level coverage did not establish the full production contracts. Extend the existing change at current ownership boundaries: carry clarifier evidence with each statement through budget projection and composition; align writer schema and instructions; use evidence-grounded factual validation rather than lexical overlap as proof; normalize project-tag display values before deduplication; collect certificate Focus from schema-valid, certificate-scoped sources without losing topics during record merge; and render clarifiers identically through both serializers. Add regressions through profile-to-projection-to-writer/composition-to-Markdown paths. Keep relevance, bullet integrity, and compatible replay acceptance under existing open tasks; do not add provider stages, services, or gates.
+
 ## Capabilities
 
 ### New Capabilities

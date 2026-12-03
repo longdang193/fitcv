@@ -61,6 +61,14 @@ Treat the attached review of commit `e0ab4b421ecb3d1a832fe095bfacb960d31bc447` a
 No new runtime gates, provider stages, orchestration, whole-document retries, or canonical-profile mutations. Existing renderer, education serialization, skills taxonomy, and title-preservation work remains intact.
 
 
+## Corrective implementation boundaries (2026-12-03)
+
+- Keep per-claim evidence references adjacent to claim text through writer budgeting, parsing, merge, and validation; validate supported meaning with existing grounded evidence, not token overlap as a substitute for factual support.
+- Ask the existing writer for an optional role-specific clarifier when authorized evidence supports one. The prompt, response schema, composition, and compatibility/composition serializers must share that contract and leave official titles unchanged.
+- Normalize recognized project-tag display names before deduplication and selection caps; preserve unknown casing and full canonical stack.
+- Read certificate Focus from schema-valid canonical records and admitted certificate-linked typed evidence. Accumulate sources before ranking/capping; deduplicating the same credential must not drop supported topics.
+- Verify through production-path tests. Do not treat isolated normalizer/projection helper tests as proof of end-to-end behavior.
+
 ## Decisions from pinned OpenSpec review (2026-12-03)
 
 - Resolve narrative language by explicit user/application request, then explicit application-language requirement in the JD, then detectable primary substantive JD language, then deterministic English fallback. Do not start a translation/detection provider stage. If signals conflict, first applicable precedence wins; preserve official names and recognized terms.
