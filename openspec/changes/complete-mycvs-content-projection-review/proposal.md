@@ -6,6 +6,11 @@ The review of commit `5be0f6459ad7298c7b6027a2d1e319538d887db6` found that rende
 
 ## What Changes
 
+- Resolve one CV narrative language from explicit application requirements or the primary job-description language and carry it through writing, normalization, and validation; prevent canonical fallback from silently restoring foreign-language prose when localized metrics use equivalent representations.
+- Strengthen evidence-linked composition: preserve official experience titles, ground optional role clarifiers to same-role evidence, select multilingual job-relevant evidence, and reduce repetitive or low-value bullets without losing supported quantitative claims.
+- Apply consistent technical terminology presentation across narrative and structured sections, and recover certificate Focus topics only from admitted, certificate-linked evidence.
+- Prove language, grounding, relevance, and editorial behavior with representative German and English production artifacts; retain existing output-policy boundaries and avoid new provider stages or hard stylistic gates.
+
 - Treat title-only project overviews as missing during canonical merge and serialization; promote substantive canonical project-context evidence before grounded generated prose.
 - Let the existing CV writer concisely rewrite meaningful canonical project descriptions and avoid repeating project tags or bullets; retain writing targets as prompt guidance, not hard validation thresholds.
 - Rank and normalize up to three atomic project display tags using approved claims, selected skills, and job relevance while preserving full canonical stack.

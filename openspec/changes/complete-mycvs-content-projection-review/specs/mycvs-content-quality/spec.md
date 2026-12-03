@@ -117,3 +117,52 @@ The official role title SHALL remain unchanged. A functional clarifier MAY be di
 #### Scenario: Unsupported clarifier is omitted
 - **WHEN** a proposed clarifier has no valid authorized support reference for that role
 - **THEN** only the official title is displayed and the item remains processable
+
+
+### Requirement: CV narrative uses one resolved output language
+The CV composition pipeline SHALL resolve narrative output language from an explicit application-language requirement when present, otherwise from the primary language of substantive job-description text, and apply that language consistently to generated narrative and accepted fallback content. Official names and recognized technical terminology MAY retain their established forms. Equivalent localized numeric representations SHALL preserve the factual claim during evidence checks.
+
+#### Scenario: Explicit application language takes precedence
+- **WHEN** an application requirement explicitly specifies CV language
+- **THEN** the resolved language is used for generated narrative regardless of other language signals in the job description
+
+#### Scenario: Job description determines language by default
+- **WHEN** no explicit CV language is supplied and substantive job-description text has a detectable primary language
+- **THEN** the pipeline resolves that language once and passes it through writing, normalization, and validation
+
+#### Scenario: Localized numeric representation does not restore source prose
+- **WHEN** a grounded rewrite preserves a source metric using an equivalent locale-specific representation
+- **THEN** evidence validation accepts the equivalent claim and does not replace the localized sentence with canonical prose in another language
+
+### Requirement: Evidence selection and bullet composition preserve relevant facts
+Experience and Project composition SHALL prioritize job-relevant, supported evidence; preserve supported quantitative claims; and avoid duplicate or low-value repetition. Rewriting, reordering, or compression SHALL retain traceability to evidence for the same record. Editorial targets remain guidance, not hard style gates.
+
+#### Scenario: Cross-language equivalent evidence ranks comparably
+- **WHEN** candidate evidence and job requirements express equivalent concepts in German and English
+- **THEN** existing retrieval/ranking selects relevant evidence without systematic penalty solely from language mismatch
+
+#### Scenario: Reordered bullets retain evidence linkage
+- **WHEN** generated role bullets reorder or compress canonical achievements
+- **THEN** each accepted bullet remains grounded in evidence belonging to that role, quantitative claims remain supported, and repeated achievements are removed where safely identifiable
+
+#### Scenario: Sparse evidence does not trigger fabrication
+- **WHEN** relevant evidence is insufficient to fill editorial targets
+- **THEN** composition emits only supported content and uses existing item-scoped diagnostics and retry behavior
+
+### Requirement: Technical terminology has consistent presentation
+Presentation SHALL use the existing terminology normalization capability consistently across Project tags, Skills, certificate Focus, and generated narrative where safe. It SHALL preserve canonical source values and intentional or unknown casing when no recognized display form exists.
+
+#### Scenario: Known technical term is normalized consistently
+- **WHEN** the same recognized term appears in structured labels and narrative
+- **THEN** its approved display casing is consistent without mutating canonical evidence
+
+### Requirement: Certificate Focus survives grounded production composition
+Certificate Focus topics SHALL be selected before truncation from explicit canonical topics and already-admitted typed evidence linked to the same certificate, ordered by relevance to the job, and capped at six. Lack of evidence SHALL result in fewer or no topics, never inferred content.
+
+#### Scenario: Relevant linked topics outrank unrelated topics
+- **WHEN** a certificate has more than six grounded topics and job-relevance signals distinguish them
+- **THEN** the most relevant distinct topics appear, with stable order for ties
+
+#### Scenario: No topics are inferred from certificate name
+- **WHEN** explicit and linked typed Focus evidence is absent
+- **THEN** no Focus topic is fabricated from the certificate name or generic details

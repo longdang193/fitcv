@@ -69,3 +69,14 @@
   - Evidence (2026-12-03): focused regression passes; `tests/test_validator.py`: 66 passed. Replayed retained real analysis record and profile snapshot to `C:\tmp\fitcv-mycvs-direct-generation-rerun-20261203`; validation now passes and Markdown was produced (SHA-256 `0c1f4e1b952b7dbfbac3a1d95a6c857f01ca5c6e6ba2a779de205f4d07771175`). Renderer returned `pdf_failed`; diagnostic PDF exists but spans 3 A4 pages, so one-page acceptance tasks remain open.
 
   - Correction (2026-12-03): prior `pdf_failed`/3-page result came from the default native renderer, not the pinned myCVs renderer. The exact same Markdown rendered successfully through the pinned converter as recorded under task 4.2; no source-code renderer defect found.
+
+
+## 8. Resolve production language and editorial composition defects
+
+- [ ] 8.1 Reproduce mixed-language fallback and locale-formatted metric cases from the attached review; add regression tests before changing composition. Resolve narrative language with explicit requirement precedence, then primary JD language, and propagate it through existing writer, normalization, and validation paths.
+- [ ] 8.2 Align functional-clarifier prompt/schema/merge behavior; accept only same-role authorized evidence references and preserve official role titles. Test supported, foreign-role, missing-reference, and sparse-evidence cases.
+- [ ] 8.3 Reproduce German/English relevance and requirement-extraction failures; correct existing retrieval/extraction boundaries so equivalent concepts rank comparably without new provider stages or mandatory-match gates.
+- [ ] 8.4 Reuse existing terminology normalization consistently across project tags, Skills, certificate Focus, and safe narrative terms; preserve unknown/intentional casing and canonical values.
+- [ ] 8.5 Verify Focus topic assembly occurs before relevance ranking and six-topic cap, using only explicit or already-admitted evidence linked to the certificate; cover sparse and unrelated evidence.
+- [ ] 8.6 Reproduce repetitive and reordered experience bullets; correct existing composition to preserve same-role evidence linkage, metrics, relevance, and safe deduplication. Keep failures item-scoped.
+- [ ] 8.7 Run representative German and English end-to-end production acceptance against the full checklist and matching pinned-render artifacts. Record actual defects and leave any unmet one-page or content-quality criterion open; do not infer acceptance from unit tests or structural validation.

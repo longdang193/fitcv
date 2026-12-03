@@ -43,3 +43,19 @@ The existing content-quality and output-policy implementations already provide c
 - Prevent a Project description from repeating one of its bullets using the existing composition path and grounded fallback; do not introduce a second writing stage or brittle global exact-text gate.
 - Keep a complete-evidence fixture for checklist-oriented presentation and a sparse-evidence fixture for factual-integrity degradation. Neither fixture alone proves production one-page acceptance.
 - Resolve the `skills.max_items` ceiling against the canonical `fitcv_required_output_policy_checklist.md` and `config/policy/cv.yaml`. If the checklist is authoritative, allow up to 20 and guide composition toward the evidence-supported range; never require a minimum count or ignore page-fit constraints.
+
+
+## Follow-up from production review (2026-12-03)
+
+Treat the attached review of commit `e0ab4b421ecb3d1a832fe095bfacb960d31bc447` as defect evidence to reproduce, not as proof of every proposed causal explanation. Keep fixes at existing ownership boundaries:
+
+- Resolve narrative language before the existing CV writer. Thread the resolved value through current prompt/normalization/validation contracts; when no explicit requirement exists, detect primary substantive JD language. Do not create a standalone translation provider stage.
+- Fix evidence comparison at the existing merge boundary so locale-equivalent quantities can be recognized. If a rewrite cannot be verified, retain existing safe fallback semantics only when fallback language matches resolved output language; otherwise keep a grounded localized rewrite or expose item-scoped diagnostic rather than silently mixing prose.
+- Align writer schema, prompt, and composition for functional clarifiers. Resolve every support reference against authorized evidence on the same experience record; never change official title.
+- Improve multilingual relevance using current retrieval and requirement extraction paths. Reproduce language-mismatch rankings and malformed requirement/alias examples before changing scoring. Avoid new ranking infrastructure or mandatory-match gates.
+- Reuse the current technical display-name resolver. Extend its safe application to generated prose and Focus only where deterministic and recognized; unknown capitalization remains unchanged.
+- Ensure certificate Focus candidates are assembled from explicit and admitted certificate-linked typed evidence before relevance ranking and six-item truncation.
+- Replace position-based bullet pairing only if tests confirm it causes translation/reordering loss. Prefer evidence-linked matching/recomposition in existing writer path; preserve role attribution, metrics, deduplication, and per-item retry/failure isolation.
+- Keep checklist review advisory for stylistic targets. Verify outputs through actual existing production composition and pinned renderer; structural validation alone does not establish recruiter-ready content or one-page acceptance.
+
+No new runtime gates, provider stages, orchestration, whole-document retries, or canonical-profile mutations. Existing renderer, education serialization, skills taxonomy, and title-preservation work remains intact.
