@@ -6,9 +6,9 @@ The existing content-quality and output-policy implementations already provide c
 
 ## Goals / Non-Goals
 
-**Goals:** Fix identity-only project descriptions before merge; allow grounded CV-specific compression of longer canonical descriptions; prioritize relevant evidence without duplicating project details; rank and normalize atomic tags; keep certificate Focus typed and scoped; explicitly request A4 and retain failed acceptance truth; preserve deterministic chronology and configured evidence-backed display.
+**Goals:** Fix identity-only and duplicate Project descriptions; allow grounded CV-specific compression; rank and normalize atomic tags; keep certificate Focus and Experience clarifiers evidence-linked; separate education details in both serializer paths; align exact display labels with the checklist; keep bundled renderer hashes synchronized with release metadata; explicitly request A4 and retain failed acceptance truth; preserve chronology and configured language display.
 
-**Non-Goals:** New provider calls or stage, generalized retry framework, taxonomy service, hard prose/word-count rejection, a separate editorial agent, extra repair loops, changes to the conflicting skill-count policy, or fabrication to satisfy a checklist.
+**Non-Goals:** New provider calls or stages, generalized retry framework, taxonomy service, hard prose/word-count or minimum-skill gates, a separate editorial agent, extra repair loops, canonical-profile rewrites, or fabrication to satisfy a checklist. Resolve the skill maximum from the canonical checklist and policy rather than treating review text as authority.
 
 ## Decisions
 
@@ -32,3 +32,14 @@ The existing content-quality and output-policy implementations already provide c
 - Relevance ranking must use already-available claims/skills/context and deterministic fallback, not new model calls or mandatory nonempty-match gates.
 - Explicit A4 settings can change page-fit outcomes and require fresh render proofs; old proofs remain historical, not reusable for changed renderer identity.
 - Real-data records may lack Focus, GPA, thesis, or clarifier evidence. Omission plus diagnostics remains valid; no synthetic content is added.
+
+## Review-derived decisions
+
+- Treat the converter/manifest checksum discrepancy as a confirmed repository-state mismatch: synchronize the release manifest with the bundled converter in the same change and add a test that hashes the actual converter and stylesheet against the manifest. Do not hard-code a perpetually fixed checksum in the test.
+- Render education `Relevant subjects`, `GPA` (including grading scale), and `Thesis` with explicit line boundaries from structured fields in both compatibility and composition serializers. Boundaries must survive normalization and the Pandoc/HTML renderer; do not rely on trailing Markdown spaces or PDF-only keyword heuristics.
+- Reuse one conservative, presentation-only terminology resolver across tags, skills, and certificate Focus. Prefer approved explicit display labels, then curated technical names and safe token casing; preserve unknown or intentional mixed casing and never mutate canonical source values.
+- Keep official employer and role identity canonical. A generated clarifier is optional and usable only when its support references resolve to authorized evidence belonging to that same experience record; omit unsupported clarifiers without failing the CV.
+- Certificate Focus may use only explicit canonical topics and already-admitted, typed evidence linked to that certificate. Rank/deduplicate relevant topics, cap at six, allow fewer than three when evidence is sparse, and never infer topics from names or generic details.
+- Prevent a Project description from repeating one of its bullets using the existing composition path and grounded fallback; do not introduce a second writing stage or brittle global exact-text gate.
+- Keep a complete-evidence fixture for checklist-oriented presentation and a sparse-evidence fixture for factual-integrity degradation. Neither fixture alone proves production one-page acceptance.
+- Resolve the `skills.max_items` ceiling against the canonical `fitcv_required_output_policy_checklist.md` and `config/policy/cv.yaml`. If the checklist is authoritative, allow up to 20 and guide composition toward the evidence-supported range; never require a minimum count or ignore page-fit constraints.

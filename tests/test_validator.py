@@ -1089,6 +1089,16 @@ def test_run_all_validations_supports_semantically_close_soft_claim_from_selecte
     assert result["support_source_summary"]["semantic_supported_soft_claims"] >= 1
 
 
+def test_run_all_validations_accepts_power_bi_display_alias_of_profile_skill() -> None:
+    result = run_all_validations(
+        "## Summary\nAnalyst.\n## Skills\nPower BI\n## Experience\nAnalyst\n",
+        profile={"skills": [{"name": "Microsoft Power BI"}], "experiences": [], "projects": []},
+        config=_CV_CONFIG,
+        structured_cv={"sections": {"skills": {"groups": [{"items": ["Power BI"]}]}}},
+    )
+
+    assert not any("Structured skill 'power bi'" in item for item in result["skill_violations"])
+
 def test_run_all_validations_rejects_unresolved_template_placeholders() -> None:
     profile = {
         "experiences": [{"role": "Data Analyst", "company": "ACME"}],

@@ -20,15 +20,13 @@ Operations research student and data analyst building reliable reporting, pricin
   : **Example University, Berlin, Germany**
   : **Oct 2024 – Present**
 
-Relevant subjects: Business Decision Making, Data Mining, Machine Learning
-GPA: 1.8 (German scale; 1.0 = best)
+Relevant subjects: Business Decision Making, Data Mining, Machine Learning<br>GPA: 1.8 (German scale; 1.0 = best)
 
 **Bachelor's Degree in International Business**
   : **Example College, Hanoi, Vietnam**
   : **Sep 2015 – Sep 2019**
 
-Thesis: Analyzed point-of-sale marketing impact using surveys and SPSS.
-Relevant subjects: International Marketing, Strategic Management
+Thesis: Analyzed point-of-sale marketing impact using surveys and SPSS.<br>Relevant subjects: International Marketing, Strategic Management
 
 ## Experience
 
@@ -65,7 +63,7 @@ Teams need consistent commercial metrics from fragmented interaction data.
   : **DataCamp**
   : **Jun 2026**
 
-Focus: Power BI, Power Query, DAX, KPI reporting
+Focus: Power BI, Power Query, DAX, KPI Reporting
 
 ## Skills
 
@@ -73,7 +71,7 @@ Focus: Power BI, Power Query, DAX, KPI reporting
 
 **Programming:** Python, SQL
 
-**Tools:** Microsoft Excel, Power BI, BigQuery, SPSS, GitHub Actions
+**Tools & Frameworks:** Microsoft Excel, Power BI, BigQuery, SPSS, GitHub Actions
 
 **Languages:** English (Fluent), German (Intermediate), Vietnamese (Native)
 

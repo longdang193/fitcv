@@ -72,8 +72,8 @@ MYCVS_V1_SECTION_BUDGET = {
     },
     "skills": {
         "min_tokens": 0,
-        "max_tokens": 10,
-        "max_items": 10,
+        "max_tokens": 20,
+        "max_items": 20,
         "display_mode": "grouped",
     },
     "languages": {"min_records": 0, "max_records": 5},
@@ -182,7 +182,7 @@ def resolve_mycvs_v1_policy(config: dict[str, Any] | None = None) -> dict[str, A
             "experience": {"max_records": (1, 2), "max_bullets": (6, 10), "max_bullets_per_record": (3, 5)},
             "projects": {"max_records": (2, 3), "max_bullets": (4, 9), "max_bullets_per_record": (2, 3)},
             "certifications": {"max_records": (0, 3)},
-            "skills": {"max_items": (0, 10), "max_tokens": (0, 10)},
+            "skills": {"max_items": (0, 20), "max_tokens": (0, 20)},
             "education": {"max_records": (0, 2)},
             "languages": {"max_records": (0, 5)},
         }.get(section_key, {})

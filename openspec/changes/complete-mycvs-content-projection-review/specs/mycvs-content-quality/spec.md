@@ -84,3 +84,36 @@ The existing CV-writing request SHALL prioritize relevant evidence, concise word
 #### Scenario: Editorial failure stays item-scoped
 - **WHEN** one item's writing or validation attempt fails
 - **THEN** the canonical retry policy governs that item and unrelated items continue; only a shared/global failure may abort the stage or run
+
+### Requirement: Project descriptions do not repeat Project bullets
+A rendered Project description SHALL not restate a Project bullet. Composition SHALL use the existing grounded description path to produce distinct purpose/value wording when evidence supports it; otherwise it SHALL omit the redundant description and record an item-level advisory without failing unrelated records.
+
+#### Scenario: Duplicate description is replaced with distinct grounded prose
+- **WHEN** a composed Project description repeats a bullet after conservative normalization and distinct canonical context or existing grounded composition is available
+- **THEN** the rendered description communicates supported purpose/value without repeating the bullet text
+
+#### Scenario: Sparse Project does not fabricate a description
+- **WHEN** the only available description duplicates a bullet and no distinct supporting evidence exists
+- **THEN** the redundant description is omitted with an item-level diagnostic and the Project remains processable
+
+### Requirement: Certificate Focus can use linked typed evidence
+Certificate Focus SHALL preserve explicit canonical topics and may select additional topics only from already-admitted typed evidence linked to that certificate. Topics SHALL be deduplicated and relevance-ranked, with a display maximum of six; fewer than three SHALL remain valid when fewer are grounded. Certificate names and generic unlinked details SHALL NOT be used to infer topics.
+
+#### Scenario: Linked certificate evidence supplies Focus topics
+- **WHEN** explicit Focus topics are absent but schema-supported evidence is explicitly linked to the certificate
+- **THEN** relevant grounded topics may be projected under that certificate without creating unsupported evidence kinds or a new provider stage
+
+#### Scenario: Sparse linked topics remain advisory
+- **WHEN** fewer than three supported topics exist for a certificate
+- **THEN** available topics render and no missing-topic minimum causes CV failure
+
+### Requirement: Experience clarifiers preserve identity and evidence provenance
+The official role title SHALL remain unchanged. A functional clarifier MAY be displayed when explicit canonical data or a composition proposal is supported by authorized evidence references belonging to the same experience record. Missing or unsupported clarifiers SHALL be omitted without failing the CV.
+
+#### Scenario: Generated clarifier is grounded to its role
+- **WHEN** composition proposes a clarifier with evidence references authorized for that experience record
+- **THEN** the clarifier is displayed after the unchanged official title
+
+#### Scenario: Unsupported clarifier is omitted
+- **WHEN** a proposed clarifier has no valid authorized support reference for that role
+- **THEN** only the official title is displayed and the item remains processable

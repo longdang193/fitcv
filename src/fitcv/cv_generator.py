@@ -1333,7 +1333,7 @@ def build_live_structured_cv_response_schema(
         section_properties["header"]["required"] = []
         section_properties["header"]["properties"] = {}
         writer_shapes = {
-            "experience": {"record_id": {"type": "string"}, "overview": nullable_string_schema, "functional_clarifier": nullable_string_schema, "bullets": {"type": "array", "items": bullet_schema}},
+            "experience": {"record_id": {"type": "string"}, "overview": nullable_string_schema, "functional_clarifier": nullable_string_schema, "supporting_evidence_ids": {"type": "array", "items": {"type": "string"}}, "bullets": {"type": "array", "items": bullet_schema}},
             "projects": {"record_id": {"type": "string"}, "overview": nullable_string_schema, "functional_clarifier": nullable_string_schema, "bullets": {"type": "array", "items": bullet_schema}},
             "education": {"record_id": {"type": "string"}, "details": nullable_string_schema},
             "certifications": {"record_id": {"type": "string"}, "details": nullable_string_schema},
@@ -1631,6 +1631,8 @@ def _build_compact_writer_section_records(
             compact["overview"] = prose["overview"]
         if prose["functional_clarifier"]:
             compact["functional_clarifier"] = prose["functional_clarifier"]
+        if support_ids := _mycvs_support_evidence_ids(item):
+            compact["supporting_evidence_ids"] = support_ids
         if prose["bullets"]:
             compact["bullets"] = prose["bullets"]
         if compact:
@@ -1863,6 +1865,7 @@ def _normalize_experience_section(raw_sections: dict[str, Any], *, config: dict[
             "end": str(item.get("end") or "").strip() or None,
             "location": str(item.get("location") or "").strip() or None,
             "bullets": _normalize_prose_bullets(item.get("bullets")),
+            "supporting_evidence_ids": _mycvs_list(item.get("supporting_evidence_ids")),
         }, item)
         if (overview := _clean_prose_text(item.get("overview"))) is not None:
             entry["overview"] = overview
@@ -1970,7 +1973,7 @@ def _profile_for_content_plan(
 MYCVS_ALLOWED_SKILL_CATEGORIES = (
     "Business / Domain Knowledge",
     "Programming",
-    "Tools",
+    "Tools & Frameworks",
     "Languages",
 )
 
@@ -1989,16 +1992,16 @@ _MYCVS_SKILL_CATEGORY_ALIASES = {
     "programming": "Programming",
     "programming languages": "Programming",
     "programming & engineering": "Programming",
-    "tools & frameworks": "Tools",
-    "tools": "Tools",
-    "frameworks": "Tools",
-    "business intelligence tools": "Tools",
-    "analytics tools": "Tools",
-    "analytics & bi": "Tools",
-    "bi": "Tools",
-    "cloud": "Tools",
-    "devops": "Tools",
-    "databases": "Tools",
+    "tools & frameworks": "Tools & Frameworks",
+    "tools": "Tools & Frameworks",
+    "frameworks": "Tools & Frameworks",
+    "business intelligence tools": "Tools & Frameworks",
+    "analytics tools": "Tools & Frameworks",
+    "analytics & bi": "Tools & Frameworks",
+    "bi": "Tools & Frameworks",
+    "cloud": "Tools & Frameworks",
+    "devops": "Tools & Frameworks",
+    "databases": "Tools & Frameworks",
 }
 
 _MYCVS_PROGRAMMING_SKILLS = {
@@ -2013,6 +2016,12 @@ _MYCVS_TOOL_SKILLS = {
 }
 
 _MYCVS_SKILL_DISPLAY_NAMES = {
+    "python": "Python",
+    "terraform": "Terraform",
+    "node.js": "Node.js",
+    "pytest": "pytest",
+    "mlops": "MLOps",
+    "ai-assisted": "AI-Assisted",
     "sql": "SQL",
     "microsoft power bi": "Power BI",
     "power bi": "Power BI",
@@ -2074,7 +2083,7 @@ def _resolve_mycvs_skill_category(value: str, raw_category: str, presentation_ma
     if val_key in _MYCVS_PROGRAMMING_SKILLS:
         return "Programming"
     if val_key in _MYCVS_TOOL_SKILLS:
-        return "Tools"
+        return "Tools & Frameworks"
     return "Business / Domain Knowledge"
 
 
@@ -2117,6 +2126,27 @@ def _is_identity_only_overview(overview: str, item: dict[str, Any]) -> bool:
         return True
     return False
 
+def _mycvs_education_details(item: dict[str, Any]) -> str | None:
+    details = [
+        line.strip()
+        for line in str(item.get("details") or "").splitlines()
+        if line.strip() and not _is_placeholder_token(line.strip())
+    ]
+    semantic_lines = []
+    thesis = _mycvs_line(item.get("thesis"))
+    subjects = _mycvs_list(item.get("relevant_subjects"))
+    gpa = _mycvs_line(item.get("gpa"))
+    if thesis:
+        semantic_lines.append(f"Thesis: {thesis}")
+    if subjects:
+        semantic_lines.append(f"Relevant subjects: {', '.join(subjects)}")
+    if gpa:
+        semantic_lines.append(f"GPA: {gpa}")
+    semantic_prefixes = ("thesis:", "relevant subjects:", "gpa:")
+    details = [line for line in details if not line.casefold().startswith(semantic_prefixes)]
+    result = semantic_lines + details
+    return "<br>".join(result) if result else None
+
 def _mycvs_visible_project_overview(value: Any, item: dict[str, Any]) -> str | None:
     overview = _mycvs_line(value)
     if not overview or _is_placeholder_token(overview) or _is_identity_only_overview(overview, item):
@@ -2144,8 +2174,7 @@ def _normalize_project_technology_tags(raw_stack: Any, relevance_tokens: set[str
             seen.add(key)
             distinct.append(candidate)
     tokens = relevance_tokens or set()
-    display_names = {"mlops": "MLOps", "ai-assisted": "AI-Assisted", "pytest": "pytest"}
-    distinct = [display_names.get(value.casefold(), value) for value in distinct]
+    distinct = [_MYCVS_SKILL_DISPLAY_NAMES.get(value.casefold(), value) for value in distinct]
     ranked = sorted(enumerate(distinct), key=lambda pair: (
         -len(set(re.findall(r"[a-z0-9]+", pair[1].casefold())) & tokens), pair[0]
     ))
@@ -2176,6 +2205,7 @@ def _canonical_profile_sections(
             "location": str(item.get("location") or "").strip() or None,
             "overview": prose["overview"],
             "bullets": prose["bullets"],
+            "supporting_evidence_ids": _mycvs_support_evidence_ids(item),
         }
         if prose["functional_clarifier"]:
             record["functional_clarifier"] = prose["functional_clarifier"]
@@ -2271,7 +2301,7 @@ def _canonical_profile_sections(
             "year": str(item.get("year") or item.get("issue_date") or item.get("date") or "").strip() or None,
             "url": str(item.get("url") or item.get("link") or "").strip() or None,
             "details": str(item.get("details") or item.get("description") or "").strip() or None,
-            "focus_topics": _project_certificate_focus(item),
+            "focus_topics": _project_certificate_focus(item, relevance_tokens),
         })
     publications = []
     for item in rows("publications"):
@@ -2376,12 +2406,14 @@ def _merge_canonical_section_records(
 
     def evidence_ids(item: dict[str, Any]) -> list[str]:
         ids: list[str] = []
-        if (val := norm_str(item.get("evidence_id"))):
-            ids.append(val)
+        for key in ("evidence_id", "evidence_ids", "supporting_evidence_ids"):
+            values = item.get(key) or []
+            values = list(values) if isinstance(values, (list, tuple, set)) else [values]
+            ids.extend(val for value in values if (val := norm_str(value)))
         for ev in list(item.get("evidence") or []):
             if isinstance(ev, dict) and (val := norm_str(ev.get("id") or ev.get("evidence_id"))):
                 ids.append(val)
-        return ids
+        return list(dict.fromkeys(ids))
 
     def legacy_key_tiers(item: dict[str, Any]) -> list[list[tuple[str, ...]]]:
         role = norm_str(item.get("role"))
@@ -2495,6 +2527,15 @@ def _merge_canonical_section_records(
                 ):
                     continue
                 cleaned = _clean_prose_text(generated_item.get(prose_key))
+                if prose_key == "functional_clarifier" and cleaned is not None:
+                    authorized_ids = set(evidence_ids(candidate))
+                    cited_ids = {
+                        val for value in (generated_item.get("supporting_evidence_ids") or [])
+                        if (val := norm_str(value))
+                    }
+                    if not authorized_ids.intersection(cited_ids):
+                        continue
+                    candidate["supporting_evidence_ids"] = sorted(authorized_ids.intersection(cited_ids))
                 if cleaned is not None and not (
                     prose_key == "overview" and fill_missing_overview
                     and _is_identity_only_overview(cleaned, candidate)
@@ -2529,11 +2570,12 @@ def _normalize_certificate_focus(value: Any) -> list[str]:
     seen: set[str] = set()
     for item in candidates:
         topic = re.sub(r"\s+", " ", item).strip()
+        topic = _MYCVS_SKILL_DISPLAY_NAMES.get(topic.casefold(), topic)
         key = topic.casefold()
         if topic and key not in seen:
             result.append(topic)
             seen.add(key)
-    return result
+    return result[:6]
 
 
 def _sort_mycvs_experience_chronologically(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -2545,14 +2587,28 @@ def _sort_mycvs_experience_chronologically(rows: list[dict[str, Any]]) -> list[d
 
     return [item for _, item in sorted(enumerate(rows), key=lambda pair: (-start_key(pair[1]), pair[0]))]
 
-def _project_certificate_focus(item: dict[str, Any]) -> list[str]:
+def _project_certificate_focus(
+    item: dict[str, Any], relevance_tokens: set[str] | None = None
+) -> list[str]:
     explicit = item.get("focus_topics") or item.get("focus")
-    if explicit:
-        return _normalize_certificate_focus(explicit)
     details = item.get("details") or item.get("description")
-    if re.match(r"(?is)^\s*Focus\s*:", str(details or "")):
-        return _normalize_certificate_focus(details)
-    return []
+    topics = _normalize_certificate_focus(explicit or details if re.match(r"(?is)^\s*Focus\s*:", str(details or "")) else explicit)
+    record_ids = {str(item.get(key) or "").strip().casefold() for key in ("id", "record_id", "credential_id")}
+    for evidence in list(item.get("evidence") or []):
+        if not isinstance(evidence, dict) or str(evidence.get("kind") or "").casefold() != "certification_proof":
+            continue
+        linked_id = str(evidence.get("record_id") or evidence.get("credential_id") or "").strip().casefold()
+        if not linked_id or linked_id not in record_ids:
+            continue
+        title = str(evidence.get("title") or "").strip()
+        if title:
+            topics.extend(_normalize_certificate_focus([title]))
+    topics = _normalize_certificate_focus(topics)
+    tokens = relevance_tokens or set()
+    ranked = sorted(enumerate(topics), key=lambda pair: (
+        -len(set(re.findall(r"[a-z0-9]+", pair[1].casefold())) & tokens), pair[0]
+    ))
+    return [topic for _, topic in ranked[:6]]
 
 def _deduplicate_certification_records(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     seen: set[tuple[Any, ...]] = set()
@@ -3038,8 +3094,11 @@ def _mycvs_list(value: Any) -> list[str]:
     return list(dict.fromkeys(_mycvs_line(item) for item in value if _mycvs_line(item)))
 
 
-def _append_mycvs_bullets(lines: list[str], value: Any) -> None:
+def _append_mycvs_bullets(lines: list[str], value: Any, *, exclude_text: Any = None) -> None:
     bullets = [bullet for bullet in _mycvs_list(value) if not _is_placeholder_token(bullet)]
+    excluded = re.sub(r"[^a-z0-9]+", "", str(exclude_text or "").casefold())
+    if excluded:
+        bullets = [bullet for bullet in bullets if re.sub(r"[^a-z0-9]+", "", bullet.casefold()) != excluded]
     if not bullets:
         return
     if lines and lines[-1] != "":
@@ -3087,13 +3146,31 @@ def _mycvs_handoff_context(structured_cv: dict[str, Any]) -> tuple[dict[str, Any
 
 def _mycvs_source_ids(item: dict[str, Any]) -> list[str]:
     values: list[str] = []
-    for key in ("source_ids", "evidence_ids", "source_refs", "evidence_refs"):
+    for key in ("source_ids", "evidence_ids", "supporting_evidence_ids", "source_refs", "evidence_refs"):
         raw = item.get(key)
         if isinstance(raw, dict):
             raw = list(raw.keys())
         values.extend(_mycvs_list(raw))
-    return list(dict.fromkeys(values))
+    for evidence in list(item.get("evidence") or []):
+        if isinstance(evidence, dict):
+            source_id = evidence.get("id") or evidence.get("evidence_id")
+            if source_id:
+                values.append(_mycvs_line(source_id))
+    return list(dict.fromkeys(value for value in values if value))
 
+
+def _mycvs_support_evidence_ids(item: dict[str, Any]) -> list[str]:
+    values: list[str] = []
+    for key in ("supporting_evidence_ids", "evidence_ids", "evidence_id"):
+        raw = item.get(key)
+        raw = list(raw.keys()) if isinstance(raw, dict) else raw
+        values.extend(_mycvs_list(raw))
+    for evidence in list(item.get("evidence") or []):
+        if isinstance(evidence, dict):
+            value = evidence.get("id") or evidence.get("evidence_id")
+            if value:
+                values.append(_mycvs_line(value))
+    return list(dict.fromkeys(value for value in values if value))
 
 def _mycvs_sources(structured_cv: dict[str, Any], experience: list[dict[str, Any]]) -> list[dict[str, str]]:
     raw_sources = structured_cv.get("sources")
@@ -3250,11 +3327,9 @@ def _serialize_mycvs_v1_composed(structured_cv: dict[str, Any]) -> str:
             period = " – ".join(value for value in (_format_mycvs_date(item.get("start")), _format_mycvs_date(item.get("end"))) if value)
             if period:
                 lines.append(f"  : **{period}**")
-            raw_details = str(item.get("details") or "").strip()
-            detail_lines = [line.strip() for line in raw_details.splitlines() if line.strip() and not _is_placeholder_token(line.strip())]
-            if detail_lines:
-                lines.append("")
-                lines.extend(detail_lines)
+            details = _mycvs_education_details(item)
+            if details:
+                lines.extend(["", details])
 
     experience = [
         item for item in sections.get("experience", [])
@@ -3316,7 +3391,7 @@ def _serialize_mycvs_v1_composed(structured_cv: dict[str, Any]) -> str:
             overview = _mycvs_line(item.get("overview"))
             if overview and not _is_placeholder_token(overview) and not _is_identity_only_overview(overview, item):
                 lines.extend(["", overview])
-            _append_mycvs_bullets(lines, item.get("bullets"))
+            _append_mycvs_bullets(lines, item.get("bullets"), exclude_text=overview)
 
     certificates = [
         item for item in sections.get("certifications", [])
@@ -3363,6 +3438,7 @@ def _serialize_mycvs_v1_composed(structured_cv: dict[str, Any]) -> str:
         add_heading("Skills")
         for group in skill_groups:
             label = _mycvs_line(group.get("label"))
+            label = _MYCVS_SKILL_CATEGORY_ALIASES.get(label.casefold(), label)
             items = _mycvs_list(group.get("items"))
             if label and items:
                 if lines and lines[-1] != "":
@@ -3479,8 +3555,8 @@ def serialize_mycvs_v1(structured_cv: dict[str, Any]) -> str:
             period = " – ".join(value for value in (_format_mycvs_date(item.get("start")), _format_mycvs_date(item.get("end"))) if value)
             if period:
                 lines.append(f"  : **{period}**")
-            details = _mycvs_line(item.get("details"))
-            if details and not _is_placeholder_token(details):
+            details = _mycvs_education_details(item)
+            if details:
                 lines.extend(["", details])
 
     experience = [
@@ -3545,7 +3621,7 @@ def serialize_mycvs_v1(structured_cv: dict[str, Any]) -> str:
             overview = _mycvs_visible_project_overview(item.get("overview"), item)
             if overview:
                 lines.extend(["", overview])
-            _append_mycvs_bullets(lines, item.get("bullets"))
+            _append_mycvs_bullets(lines, item.get("bullets"), exclude_text=overview)
 
     certificates = [
         item for item in sections.get("certifications", [])
@@ -3582,6 +3658,7 @@ def serialize_mycvs_v1(structured_cv: dict[str, Any]) -> str:
         add_heading("Skills")
         for group in skill_groups:
             label = _mycvs_line(group.get("label"))
+            label = _MYCVS_SKILL_CATEGORY_ALIASES.get(label.casefold(), label)
             items = _mycvs_list(group.get("items"))
             if label and items:
                 if lines and lines[-1] != "":

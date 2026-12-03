@@ -48,7 +48,7 @@ cv:
     skills:
       enabled: true
       display_mode: grouped
-      max_items: 10
+      max_items: 20
     certifications:
       enabled: true
       display_mode: standalone

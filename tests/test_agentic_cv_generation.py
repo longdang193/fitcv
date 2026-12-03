@@ -1020,7 +1020,7 @@ def test_build_cv_content_plan_enforces_budgets_on_zero_claims_and_distinguishes
     assert len(selected["experience"]) == 2
     assert len(selected["projects"]) == 2
     assert len(selected["certifications"]) == 3
-    assert len(selected["skills"]) == 10
+    assert len(selected["skills"]) == 20
     assert len(selected["languages"]) == 1
     assert sum(rec["_bullet_budget"] for rec in selected["experience"]) == 10
     assert sum(rec["_bullet_budget"] for rec in selected["projects"]) == 6
@@ -1106,7 +1106,7 @@ def test_diagnose_and_stale_content_plan_rebuilds_under_current_policy() -> None
     diag = diagnose_cv_generation_path(analysis_record, profile, config)
     assert diag["content_plan_source"] == "rebuilt"
     assert diag["content_plan_counts"]["projects"] == 2
-    assert diag["content_plan_counts"]["skills"] == 10
+    assert diag["content_plan_counts"]["skills"] == 20
     assert diag["content_plan_counts"]["languages"] == 1
 
 def test_experience_selection_backfills_relevant_canonical_records_only() -> None:

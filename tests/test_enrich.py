@@ -569,12 +569,19 @@ def test_merge_scraped_and_enriched_normalizes_datetime_enriched_at() -> None:
     assert merged["enriched_at"] == "2026-04-03T12:00:00+00:00"
 
 
-def test_merge_scraped_and_enriched_uses_config_model() -> None:
+def test_merge_scraped_and_enriched_uses_config_model(monkeypatch) -> None:
+    from fitcv import config as fitcv_config
+
+    monkeypatch.setattr(
+        fitcv_config,
+        "resolve_model_routing_part",
+        lambda _part, *, model_fallback: {"model": model_fallback},
+    )
     scraped = {"job_url": "url1", "title": "DE"}
     enriched = {}
     config = {"ai_score_model": "cx/gpt-5.4-mini", "enrichment_version": "v1"}
     merged = merge_scraped_and_enriched(scraped, enriched, config=config)
-    assert merged["enrichment_model"] == "cx/gpt-5.6-luna"
+    assert merged["enrichment_model"] == "cx/gpt-5.4-mini"
     assert merged["enrichment_version"] == "v1"
 
 

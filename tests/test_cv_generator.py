@@ -160,7 +160,7 @@ def test_writer_schema_excludes_canonical_fields() -> None:
     experience = sections["properties"]["experience"]
     assert experience["additionalProperties"] is False
     assert set(experience["items"]["properties"]) == {
-        "record_id", "overview", "functional_clarifier", "bullets"
+        "record_id", "overview", "functional_clarifier", "supporting_evidence_ids", "bullets"
     }
     assert "company" not in experience["items"]["properties"]
     assert "start" not in experience["items"]["properties"]
@@ -535,6 +535,27 @@ def test_external_renderer_falls_back_when_release_manifest_is_unpinned(
     assert result["external_renderer_requested"] is True
     assert result["external_release_status"] == "fail"
     assert result["renderer_contract_version"] == "fitcv_native_render_v1"
+
+def test_bundled_renderer_assets_match_release_manifest() -> None:
+    root = Path(__file__).parents[1]
+    manifest = json.loads((root / "config/policy/mycvs_v1_release.json").read_text(encoding="utf-8"))
+    assets = {
+        "converter_revision": root / "scripts/renderers/mycvs_v1/build_refined_converter_generic.py",
+        "stylesheet_revision": root / "scripts/renderers/mycvs_v1/long-dang-template.css",
+    }
+    assert all(manifest[key] == hashlib.sha256(path.read_bytes()).hexdigest() for key, path in assets.items())
+
+def test_mycvs_education_details_use_explicit_breaks_and_semantic_fields() -> None:
+    details = cv_generator_module._mycvs_education_details({
+        "details": "Relevant subjects: Machine Learning, Data Mining\nGPA: 1.8 (German scale)",
+        "relevant_subjects": ["Machine Learning", "Data Mining"],
+        "gpa": "1.8 (German scale)",
+        "thesis": "Grounded Retrieval",
+    })
+    assert details == (
+        "Thesis: Grounded Retrieval<br>Relevant subjects: Machine Learning, Data Mining"
+        "<br>GPA: 1.8 (German scale)"
+    )
 
 def test_external_mycvs_renderer_uses_bundled_assets_when_paths_are_omitted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -2950,6 +2971,21 @@ def test_composition_writer_prompt_receives_compact_selected_experience_and_proj
     assert "plan_fingerprint" not in prompt
 
 
+def test_generated_experience_clarifier_requires_evidence_linked_to_same_role() -> None:
+    canonical = [{"canonical_record_id": "exp-1", "role": "Analyst", "evidence_ids": ["ev-exp-1"]}]
+    for cited in ([], ["ev-other"]):
+        merged = _merge_canonical_section_records(
+            [{"record_id": "exp-1", "functional_clarifier": "Unsupported label", "supporting_evidence_ids": cited}],
+            canonical,
+        )
+        assert merged[0].get("functional_clarifier") is None
+    accepted = _merge_canonical_section_records(
+        [{"record_id": "exp-1", "functional_clarifier": "Pricing Analysis", "supporting_evidence_ids": ["ev-exp-1"]}],
+        canonical,
+    )
+    assert accepted[0]["role"] == "Analyst"
+    assert accepted[0]["functional_clarifier"] == "Pricing Analysis"
+
 def test_identity_safe_merge_precedence_quarantine_and_placeholder_fallback() -> None:
     canonical = [
         {
@@ -3010,7 +3046,7 @@ def test_local_recovery_restores_nested_evidence_without_extra_llm_call(monkeypa
             "sections": {
                 "summary": {"text": "Data engineer experienced in SQL pipelines and reliable analytics."},
                 "experience": [
-                    {"record_id": "exp-1", "overview": None, "functional_clarifier": "Analytics Team", "bullets": []},
+                    {"record_id": "exp-1", "overview": None, "functional_clarifier": "Analytics Team", "supporting_evidence_ids": ["ev-1"], "bullets": []},
                     {"record_id": "exp-sparse", "overview": None, "bullets": ["Not provided"]},
                 ],
                 "projects": [
@@ -3122,6 +3158,7 @@ def test_prose_projection_and_merge_enforce_bullet_budget_and_preserve_project_o
                 "company": "Acme",
                 "_bullet_budget": 2,
                 "_prioritized_evidence_ids": ["b-2"],
+                "evidence_ids": ["ev-role"],
                 "bullets": [
                     {"id": "b-1", "text": "Maintained legacy spreadsheets."},
                     {"id": "b-2", "text": "Automated SQL reporting pipelines."},
@@ -3200,6 +3237,7 @@ def test_prose_projection_and_merge_enforce_bullet_budget_and_preserve_project_o
                     "record_id": "exp-1",
                     "overview": "Synthesized overview that must be omitted.",
                     "functional_clarifier": "Analytics Engineering",
+                    "supporting_evidence_ids": ["ev-role"],
                     "bullets": ["Automated SQL reporting pipelines.", "Maintained legacy spreadsheets.", "Extra bullet."],
                 }
             ],
@@ -3252,7 +3290,7 @@ def test_prose_projection_and_merge_enforce_bullet_budget_and_preserve_project_o
     assert "**AWS Certified Cloud Practitioner**" in rendered
     assert "**Certifications:**" not in rendered
     assert "**Programming:** SQL" in rendered
-    assert "**Tools:** Power BI" in rendered
+    assert "**Tools & Frameworks:** Power BI" in rendered
     assert "**Languages:** English (Fluent), German (B2)" in rendered
     assert "## Languages" not in rendered
     assert validate_mycvs_v1_markdown(rendered, content_plan=plan)["valid"] is True
@@ -3415,6 +3453,7 @@ def test_mycvs_required_output_contract_matches_expected_fixture() -> None:
                 "location": "Vietnam",
                 "start": "2021-09",
                 "end": "2023-09",
+                "evidence_ids": ["ev-role-pricing"],
                 "bullets": [
                     "Conducted pricing analysis using Gabor-Granger and Van Westendorp methods to support launch decisions.",
                     "Evaluated 50+ product concepts across focus groups and in-depth interviews.",
@@ -3513,6 +3552,7 @@ def test_mycvs_required_output_contract_matches_expected_fixture() -> None:
                 {
                     "record_id": "exp-1",
                     "functional_clarifier": "Market Intelligence & Pricing Analysis",
+                    "supporting_evidence_ids": ["ev-role-pricing"],
                     "overview": "R&D Staff | Example Trading Co | Vietnam | 2021-09–2023-09",
                     "bullets": profile["experiences"][0]["bullets"],
                 }
@@ -3545,10 +3585,10 @@ def test_mycvs_required_output_contract_matches_expected_fixture() -> None:
     assert _visible_markdown_only(rendered) == _visible_markdown_only(expected)
     assert "## Summary\n\n" in rendered
     skill_rows = [line for line in rendered.splitlines() if line.startswith("**") and ":" in line and any(label in line for label in ("Business / Domain Knowledge", "Programming", "Tools", "Languages"))]
-    assert skill_rows == ["**Business / Domain Knowledge:** Market Intelligence, Pricing Analysis, Data Quality", "**Programming:** Python, SQL", "**Tools:** Microsoft Excel, Power BI, BigQuery, SPSS, GitHub Actions", "**Languages:** English (Fluent), German (Intermediate), Vietnamese (Native)"]
+    assert skill_rows == ["**Business / Domain Knowledge:** Market Intelligence, Pricing Analysis, Data Quality", "**Programming:** Python, SQL", "**Tools & Frameworks:** Microsoft Excel, Power BI, BigQuery, SPSS, GitHub Actions", "**Languages:** English (Fluent), German (Intermediate), Vietnamese (Native)"]
     assert all(f"{left}\n\n{right}" in rendered for left, right in zip(skill_rows, skill_rows[1:]))
     focus_line = next(line for line in rendered.splitlines() if line.startswith("Focus:"))
-    assert focus_line == "Focus: Power BI, Power Query, DAX, KPI reporting"
+    assert focus_line == "Focus: Power BI, Power Query, DAX, KPI Reporting"
     assert len(cv_generator_module._normalize_certificate_focus(focus_line)) == 4
     assert validate_mycvs_v1_markdown(rendered, content_plan=plan)["valid"] is True
 
@@ -3615,11 +3655,11 @@ def test_mycvs_skill_cap_four_groups_languages_and_linked_certs() -> None:
     assert [g["label"] for g in groups] == [
         "Business / Domain Knowledge",
         "Programming",
-        "Tools",
+        "Tools & Frameworks",
     ]
     assert "**Business / Domain Knowledge:**" in rendered
     assert "**Programming:**" in rendered
-    assert "**Tools:**" in rendered
+    assert "**Tools & Frameworks:**" in rendered
     assert "**Languages:**" in rendered
     non_lang_count = sum(len(g["items"]) for g in groups if g["label"] != "Languages")
     assert non_lang_count == 12
@@ -3633,7 +3673,7 @@ def test_mycvs_policy_clamps_contract_bounds_and_project_projection() -> None:
     }}})
     assert policy["section_budget"]["projects"]["max_records"] == 3
     assert policy["section_budget"]["projects"]["zero_claim_backfill"] is True
-    assert policy["section_budget"]["skills"]["max_items"] == 10
+    assert policy["section_budget"]["skills"]["max_items"] == 20
     assert policy["section_budget"]["experience"]["max_bullets_per_record"] == 3
     assert len(policy["legacy_setting_diagnostics"]) >= 3
 
@@ -3803,7 +3843,9 @@ def test_project_merge_uses_grounded_generated_overview_for_matched_record() -> 
     document["sections"]["summary"] = {"text": "Analyst with grounded reporting experience."}
     document["sections"]["projects"] = merged
     rendered = serialize_mycvs_v1(document)
-    assert rendered.index("Built reports.") < rendered.index("- Built reports.", rendered.index("## Projects"))
+    project_section = rendered.split("## Projects", 1)[1]
+    assert project_section.count("Built reports.") == 1
+    assert "- Built reports." not in project_section
     assert "Must not replace canonical description." in rendered
 
 
@@ -3895,6 +3937,7 @@ def test_mycvs_markdown_validator_requires_description_paragraph_at_project_posi
         "canonical_record_id": "project-1", "name": "Customer Churn Prediction", "context": "Python · Azure ML",
         "overview": composed_description, "bullets": [
             "Trained and evaluated churn models.", composed_description,
+            "Compared model performance across validation cohorts.",
         ],
     }]
     plan = {"records_selected_for_render": {"projects": [{
@@ -3903,6 +3946,7 @@ def test_mycvs_markdown_validator_requires_description_paragraph_at_project_posi
     }]}}
     markdown = serialize_mycvs_v1(document)
     assert validate_mycvs_v1_markdown(markdown, content_plan=plan, structured_cv=document)["valid"] is True
+    assert markdown.count(composed_description) == 1
 
     project_block = markdown.split("## Projects\n\n", 1)[1].split("## ", 1)[0]
     without_description = project_block.replace(f"\n\n{composed_description}\n\n", "\n\n", 1)
@@ -3990,6 +4034,12 @@ def test_project_tag_relevance_and_display_normalization() -> None:
     assert canonical == ["MLOps", "AI-Assisted", "Pytest", "SQL"]
     assert display == ["SQL", "MLOps", "AI-Assisted"]
 
+def test_project_tag_display_names_preserve_known_technical_casing_and_unknown_source() -> None:
+    _, display = cv_generator_module._normalize_project_technology_tags(
+        ["terraform", "node.js", "unknownThing"]
+    )
+    assert display == ["Terraform", "Node.js", "unknownThing"]
+
 def test_mycvs_project_tags_are_atomic_bounded_and_keep_full_stack() -> None:
     sections = _canonical_profile_sections({"projects": [{
         "id": "p1", "name": "Project", "technologies": [
@@ -4041,6 +4091,11 @@ def test_mycvs_certificate_focus_uses_canonical_focus_topics_not_unsupported_evi
             {"kind": "certification_focus", "text": "Python"}, {"kind": "focus_topic", "text": "Cloud"}
         ]},
         {"name": "Generic", "details": "Broad analytics and leadership"},
+        {"id": "cert-linked", "name": "Linked", "evidence": [
+            {"id": "topic-1", "record_id": "cert-linked", "kind": "certification_proof", "title": "power bi", "text": "Certificate lists Power BI as covered topic."},
+            {"id": "topic-2", "record_id": "cert-linked", "kind": "certification_proof", "title": "python", "text": "Certificate lists Python as covered topic."},
+            {"id": "topic-3", "kind": "work_achievement", "title": "SQL", "text": "Unrelated work claim."},
+        ]},
     ]}, config={"cv": {"composition": {}}})
     assert rows[0]["focus_topics"] == ["SQL", "Data modeling"]
     assert rows[1]["focus_topics"] == []
@@ -4067,3 +4122,14 @@ def test_certification_prompt_carries_grounded_focus_topics() -> None:
                                                                       "details": "Focus: SQL, Python, analytics"}]}},
     )
     assert "Focus: SQL, Python, analytics" in prompt
+
+
+def test_mycvs_sparse_fixture_projects_identity_without_unsupported_records() -> None:
+    profile = json.loads(Path("tests/fixtures/mycvs_v1_sparse_profile.json").read_text(encoding="utf-8"))
+    projected = project_authorized_profile(profile, evidence=[])
+
+    assert projected["name"] == "Sparse Candidate"
+    assert all(projected[key] == [] for key in ("education", "experiences", "projects", "certifications", "skills", "languages"))
+    sections = _canonical_profile_sections(projected, config={"cv": {"composition": {}}})
+    assert all(not sections[key] for key in ("education", "experience", "projects", "certifications", "languages"))
+    assert sections["skills"]["groups"] == []

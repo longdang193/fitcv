@@ -10,3 +10,14 @@ The native myCVs renderer SHALL request A4 page dimensions explicitly. Render pr
 #### Scenario: Failed real-data proof remains open
 - **WHEN** replay produces a multi-page, non-A4, or checklist-invalid artifact
 - **THEN** the artifact is recorded as failed acceptance and the acceptance task remains open, regardless of provider-call count or missing future replay inputs
+
+### Requirement: Bundled renderer assets match release metadata
+A synchronized renderer release SHALL update the release manifest in the same change as any bundled converter or stylesheet change. The declared SHA-256 values SHALL match the actual bundled assets before the renderer is considered valid; stale or missing pins SHALL fail closed with actionable diagnostics and SHALL NOT produce accepted render proof.
+
+#### Scenario: Bundled asset checksums match manifest
+- **WHEN** renderer release integrity is checked
+- **THEN** the actual converter and stylesheet hashes match the manifest values
+
+#### Scenario: Renderer sync without manifest update is rejected
+- **WHEN** a bundled renderer asset changes without its corresponding release hash update
+- **THEN** integrity validation reports the mismatch and no render is accepted under stale release identity

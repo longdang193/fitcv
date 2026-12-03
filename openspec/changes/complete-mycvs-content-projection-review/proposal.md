@@ -2,7 +2,7 @@
 
 ## Why
 
-Reviews of commits `1ba4c32b061d8276c6e2cdf08a45805477ad0836` and `3eaf495a0ec882b1dd8f4053a16b366c38f165d9` found remaining myCVs output defects: project identity labels can pass as descriptions, meaningful canonical descriptions cannot be shortened for the CV, project tags and certificate Focus can be lost or poorly presented, and A4 one-page output lacks passing real-data proof. Close these gaps while preserving grounded facts, canonical profile data, and independent item processing.
+The review of commit `5be0f6459ad7298c7b6027a2d1e319538d887db6` found that renderer asset synchronization can leave the release manifest stale, while the required-output checklist still has presentation gaps in education, technical labels, experience clarifiers, certificate Focus, and project prose. Close these gaps at existing integrity, projection, composition, and serialization boundaries; treat review claims as hypotheses until regression tests prove them.
 
 ## What Changes
 
@@ -13,16 +13,22 @@ Reviews of commits `1ba4c32b061d8276c6e2cdf08a45805477ad0836` and `3eaf495a0ec88
 - Make native PDF paper size explicitly A4 and keep failed one-page/checklist evidence open until matching artifact identity passes.
 - Preserve supported presentation rules for Experience chronology, functional title clarifiers, configured language ordering/labels, and optional GPA, grading-scale, and thesis details without inference.
 - Keep item-scoped failures isolated and existing retry policy authoritative; do not add provider calls, stages, taxonomy services, repair loops, or subjective length gates.
+- Update bundled renderer release metadata atomically with renderer asset synchronization and test the actual bundle against the manifest.
+- Preserve education subjects, GPA, grading scale, and thesis as separate display lines across both serializers and normalization.
+- Apply one conservative technical display-name resolver to project tags, skills, and certificate Focus while preserving source values and intentional casing.
+- Keep official experience titles intact; render optional functional clarifiers only when supported by authorized evidence linked to that experience.
+- Render canonical Skills group `Tools & Frameworks`, prevent Project descriptions from duplicating bullets, and maintain separate complete-evidence and sparse-evidence acceptance fixtures.
+- Reconcile the skill inventory ceiling against the canonical checklist as an editorial budget; do not add a minimum-count validation gate.
 
 ## Capabilities
 
 ### New Capabilities
-- None.
+- `mycvs-content-quality`: Grounded Project, Experience, and certificate presentation with non-duplicative descriptions and safe sparse-evidence behavior.
+- `mycvs-output-policy-projection`: Deterministic, checklist-aligned recruiter-facing labels and line presentation without mutating canonical facts.
+- `mycvs-output-artifact-integrity`: Matching renderer release metadata, bundled asset checksums, and artifact-specific A4 acceptance proof.
 
 ### Modified Capabilities
-- `mycvs-content-quality`: Complete grounded content projection and acceptance behavior already introduced by the prior content-quality change.
-- `mycvs-output-policy-projection`: Keep display normalization and canonical evidence projection consistent with existing output policy.
-- `mycvs-output-artifact-integrity`: Require explicit A4 renderer identity and successful matching render evidence before marking one-page acceptance complete.
+- None. The repository has no canonical `openspec/specs` entries yet; these change specs establish the capabilities.
 
 ## Impact
 

@@ -768,6 +768,9 @@ def _skill_claim_support(
         for skill in candidate_skills
         if str(skill).strip()
     }
+    # The renderer intentionally displays Microsoft's product name without its vendor prefix.
+    if "microsoft power bi" in candidate_canonical:
+        candidate_canonical.add("power bi")
     evidence_skill_map: dict[str, set[str]] = {}
     evidence_ids: set[str] = set()
     for item in list((analysis_grounding or {}).get("evidence_payload") or []) + list(
