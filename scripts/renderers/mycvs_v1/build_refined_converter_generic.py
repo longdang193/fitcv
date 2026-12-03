@@ -61,7 +61,7 @@ PRINT_CSS = """
 #vue-smart-pages-preview .cv-triple + p {margin-top:2px;}
 #vue-smart-pages-preview .education-subjects {margin:2px 0 0;}
 #vue-smart-pages-preview .education-gpa {margin:4px 0 5px; line-height:1.25;}
-#vue-smart-pages-preview ul:not(.crossref-list) {padding-left:1.15em; list-style-position:outside;}
+#vue-smart-pages-preview ul:not(.crossref-list) {padding-left:1.8em; list-style-position:outside;}
 #vue-smart-pages-preview ul {margin:3px 0 6px; padding-left:1.15em; line-height:1.25; min-width:0; max-width:100%; box-sizing:border-box;}
 #vue-smart-pages-preview li {margin-bottom:2px; min-width:0; max-width:100%; overflow-wrap:break-word; white-space:normal; box-sizing:border-box;}
 #vue-smart-pages-preview .certificate-row {margin:0;line-height:1.2;}
@@ -265,6 +265,24 @@ async def choose_print_scale(render, min_scale: float, max_scale: float = MAX_PR
     return max(min_scale, low - 0.002)
 
 
+def sanitize_generated_html(soup: BeautifulSoup) -> None:
+    """Remove executable markup and fetch-capable resource elements before printing."""
+    for tag in soup.find_all(["base", "embed", "form", "iframe", "img", "link", "meta", "object", "script", "source", "track", "video", "audio"]):
+        tag.decompose()
+    for tag in soup.find_all(True):
+        for attribute in list(tag.attrs):
+            name = str(attribute).lower()
+            if name.startswith("on") or name == "style":
+                del tag.attrs[attribute]
+                continue
+            if name not in {"action", "formaction", "href", "src"}:
+                continue
+            value = str(tag.attrs.get(attribute) or "").strip()
+            if urlparse(value).scheme.lower() in {"data", "javascript", "vbscript"}:
+                tag.decompose()
+                break
+
+
 async def _convert_document(source: Path, css_path: Path, destination: Path, min_scale: float,
                               inter_regular: Path, inter_bold: Path, print_css: str = PRINT_CSS):
     if not shutil.which("pandoc"):
@@ -370,24 +388,6 @@ async def _convert_document(source: Path, css_path: Path, destination: Path, min
     print(f"Created {destination} (A4, 1 page; print scale {chosen:.1%})")
     if chosen < 0.76:
         print("Warning: The CV is dense. Consider reducing content for legibility.")
-
-
-def sanitize_generated_html(soup: BeautifulSoup) -> None:
-    """Remove executable markup and fetch-capable resource elements before printing."""
-    for tag in soup.find_all(["base", "embed", "form", "iframe", "img", "link", "meta", "object", "script", "source", "track", "video", "audio"]):
-        tag.decompose()
-    for tag in soup.find_all(True):
-        for attribute in list(tag.attrs):
-            name = str(attribute).lower()
-            if name.startswith("on") or name == "style":
-                del tag.attrs[attribute]
-                continue
-            if name not in {"action", "formaction", "href", "src"}:
-                continue
-            value = str(tag.attrs.get(attribute) or "").strip()
-            if urlparse(value).scheme.lower() in {"data", "javascript", "vbscript"}:
-                tag.decompose()
-                break
 
 
 def strip_outer_code_fence(markdown: str) -> str:
