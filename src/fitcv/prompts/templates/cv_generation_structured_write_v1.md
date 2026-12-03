@@ -31,9 +31,10 @@ $constraints
 
 ## Editorial Writing Guidance
 - Write a concise, role-tailored CV rather than an exhaustive profile inventory; strictly respect the provided record and bullet budgets.
+- Aim for approximately 580 words overall as an approximate target, not a hard count; prioritize relevant evidence and omit lower-value repetition when space is tight.
 - **Summary:** Write 2-4 concise sentences (~40-50 words total) establishing current academic or professional identity and role-relevant strengths from grounded facts only.
 - **Experience:** Write crisp action/scope/method/impact bullets; avoid repeating overview phrasing inside bullets and never invent metrics or numbers absent from the source record.
-- **Projects:** State problem, implementation, grounded evidence, and intended value within the allocated bullet budget; never fabricate ungrounded metrics or business outcomes.
+- **Projects:** Write one concise, grounded sentence explaining the problem, purpose, or business/technical value; do not repeat the project title or restate its context tags. Prioritize project evidence relevant to the target role, then state implementation and any demonstrated outcome within allocated fields; never fabricate metrics or business outcomes.
 
 ## Section-Specific Evidence
 $section_evidence

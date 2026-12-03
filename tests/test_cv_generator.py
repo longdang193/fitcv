@@ -3744,7 +3744,7 @@ def test_canonical_merge_rejects_metric_invention_and_preserves_grounded_values(
         "Evaluated 50+ product concepts.", "Improved a €390K campaign by 12%.",
     ]
 
-def test_project_merge_fills_only_missing_overview_for_matched_record() -> None:
+def test_project_merge_uses_grounded_generated_overview_for_matched_record() -> None:
     canonical = [
         {"id": "p1", "name": "Project One", "overview": None, "bullets": ["Built reports."]},
         {"id": "p2", "name": "Project Two", "overview": "Canonical description.", "bullets": ["Built models."]},
@@ -3759,7 +3759,7 @@ def test_project_merge_fills_only_missing_overview_for_matched_record() -> None:
 
     assert [row["id"] for row in merged] == ["p1", "p2"]
     assert merged[0]["overview"] == "Built reports."
-    assert merged[1]["overview"] == "Canonical description."
+    assert merged[1]["overview"] == "Must not replace canonical description."
     document = build_empty_structured_cv(
         jd={"title": "Analyst"}, profile={"name": "Test Candidate"},
         config={"cv": {"preset": "mycvs", "renderer": {"strategy": "mycvs_v1"}}},
@@ -3771,7 +3771,117 @@ def test_project_merge_fills_only_missing_overview_for_matched_record() -> None:
     document["sections"]["projects"] = merged
     rendered = serialize_mycvs_v1(document)
     assert rendered.index("Built reports.") < rendered.index("- Built reports.", rendered.index("## Projects"))
-    assert "Canonical description." in rendered
+    assert "Must not replace canonical description." in rendered
+
+
+def test_project_merge_prefers_shorter_grounded_cv_rewrite_without_profile_mutation() -> None:
+    profile = {"name": "Test Candidate", "projects": [{
+        "id": "p1", "name": "Project One",
+        "overview": "A detailed canonical description of the system, its broad capabilities, and extensive implementation context.",
+        "bullets": ["Built reporting workflows.", "Evaluated reporting outcomes."],
+    }]}
+    original_profile = deepcopy(profile)
+    normalized = _normalize_structured_cv(
+        {"sections": {
+            "summary": {"text": "Analyst with grounded reporting experience."},
+            "projects": [{
+                "record_id": "p1", "overview": "Automated reporting reduced review effort.",
+                "bullets": ["Built reporting workflows.", "Evaluated reporting outcomes."],
+            }],
+        }},
+        jd={"title": "Analyst"}, evidence=[], profile=profile,
+        config={"cv": {"preset": "mycvs", "renderer": {"strategy": "mycvs_v1"}}},
+        fit_classification="strong",
+        ranking_cv_handoff={"handoff_fingerprint": "project-rewrite-test"},
+        content_plan={"schema_version": "cv_content_plan_v1", "section_policy": {},
+                      "records_selected_for_render": {"projects": profile["projects"], "skills": []}},
+    )
+
+    assert normalized["sections"]["projects"][0]["overview"] == "Automated reporting reduced review effort."
+    assert profile == original_profile
+
+@pytest.mark.parametrize("composition_backed", [False, True])
+def test_mycvs_project_serializers_omit_identity_only_overview(composition_backed: bool) -> None:
+    title = "Project OS Starter — AI Coding-Agent Orchestration"
+    document = build_empty_structured_cv(
+        jd={"title": "Analyst"}, profile={"name": "Test Candidate"},
+        config={"cv": {"preset": "mycvs", "renderer": {"strategy": "mycvs_v1"}}},
+        fit_classification="strong",
+    )
+    document.update({"job_id": "job-1", "profile_revision": "profile-1", "score_status": "valid",
+                     "handoff": {"handoff_fingerprint": "project-title-test"}})
+    document["sections"]["summary"] = {"text": "Analyst with grounded project delivery experience."}
+    document["sections"]["projects"] = [{
+        "name": title, "context": "Python · pytest", "start": "2026-01", "end": "Present",
+        "overview": "PROJECT OS STARTER: AI CODING-AGENT ORCHESTRATION!",
+        "bullets": ["Built reusable task workflows.", "Verified outputs against acceptance evidence."],
+    }]
+    document["sections"]["projects"].append({
+        "name": "Evidence-Grounded Project",
+        "overview": "Automated evidence checks to reduce manual review effort.",
+        "bullets": ["Added deterministic checks.", "Recorded review outcomes."],
+    })
+    if composition_backed:
+        document["composition_plan"] = {
+            "schema_version": "cv_content_plan_v1", "renderer_strategy": "mycvs_v1", "section_policy": {},
+        }
+
+    rendered = serialize_mycvs_v1(document)
+
+    assert not any(
+        line.strip() in {title, document["sections"]["projects"][0]["overview"]}
+        for line in rendered.splitlines()
+    )
+    assert "Automated evidence checks to reduce manual review effort." in rendered
+    assert "Built reusable task workflows." in rendered
+    assert "Verified outputs against acceptance evidence." in rendered
+
+
+def test_canonical_project_projection_does_not_restore_identity_only_description() -> None:
+    title = "Project OS Starter — AI Coding-Agent Orchestration"
+    sections = _canonical_profile_sections({"projects": [{
+        "id": "project-1", "name": title, "overview": title, "description": f"{title}!",
+        "bullets": ["Built reusable workflows."],
+    }]}, config={"cv": {"renderer": {"strategy": "mycvs_v1"}}})
+
+    assert sections["projects"][0]["overview"] is None
+
+
+def test_mycvs_markdown_validator_requires_description_paragraph_at_project_position() -> None:
+    canonical_description = "A workflow for evaluating customer retention risk."
+    composed_description = "Prioritized outreach using validated churn forecasts."
+    document = build_empty_structured_cv(
+        jd={"title": "Analyst"}, profile={"name": "Test Candidate"},
+        config={"cv": {"preset": "mycvs", "renderer": {"strategy": "mycvs_v1"}}},
+        fit_classification="strong",
+    )
+    document.update({"job_id": "job-1", "profile_revision": "profile-1", "score_status": "valid",
+                     "handoff": {"handoff_fingerprint": "project-paragraph-test"}})
+    document["sections"]["summary"] = {"text": "Analyst focused on evidence-based retention decisions."}
+    document["sections"]["projects"] = [{
+        "canonical_record_id": "project-1", "name": "Customer Churn Prediction", "context": "Python · Azure ML",
+        "overview": composed_description, "bullets": [
+            "Trained and evaluated churn models.", composed_description,
+        ],
+    }]
+    plan = {"records_selected_for_render": {"projects": [{
+        "id": "project-1", "name": "Customer Churn Prediction", "overview": canonical_description,
+        "bullets": ["Trained and evaluated churn models.", "Compared model performance."],
+    }]}}
+    markdown = serialize_mycvs_v1(document)
+    assert validate_mycvs_v1_markdown(markdown, content_plan=plan, structured_cv=document)["valid"] is True
+
+    project_block = markdown.split("## Projects\n\n", 1)[1].split("## ", 1)[0]
+    without_description = project_block.replace(f"\n\n{composed_description}\n\n", "\n\n", 1)
+    assert without_description != project_block
+    tampered = markdown.replace(project_block, without_description, 1)
+    payload, footer = tampered.rsplit("<!-- mycvs_v1:", 1)
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    tampered = payload + "<!-- mycvs_v1:" + cv_generator_module.re.sub(
+        r"content_sha256=[0-9a-f]{64}", f"content_sha256={digest}", footer, count=1
+    )
+    with pytest.raises(ValueError, match="project description paragraph is missing"):
+        validate_mycvs_v1_markdown(tampered, content_plan=plan, structured_cv=document)
 
 
 def test_project_merge_replaces_identity_only_overview_with_grounded_description() -> None:

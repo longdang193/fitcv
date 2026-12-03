@@ -1525,7 +1525,7 @@ def _project_section_record_prose(
             cleaned
             for key in ("overview", "summary", "description")
             if (cleaned := _clean_prose_text(item.get(key))) is not None
-            and not (section_key == "projects" and _is_identity_only_overview(cleaned, item))
+            and (section_key != "projects" or _mycvs_visible_project_overview(cleaned, item) is not None)
         ),
         None,
     )
@@ -2117,6 +2117,11 @@ def _is_identity_only_overview(overview: str, item: dict[str, Any]) -> bool:
         return True
     return False
 
+def _mycvs_visible_project_overview(value: Any, item: dict[str, Any]) -> str | None:
+    overview = _mycvs_line(value)
+    if not overview or _is_placeholder_token(overview) or _is_identity_only_overview(overview, item):
+        return None
+    return overview
 
 def _normalize_project_technology_tags(raw_stack: Any, relevance_tokens: set[str] | None = None) -> tuple[list[str], list[str]]:
     if isinstance(raw_stack, str):
@@ -2195,7 +2200,7 @@ def _canonical_profile_sections(
             "name": str(item.get("name") or item.get("title") or "").strip(),
             "context": " · ".join(tech_stack) or None,
             "technology_stack": technology_evidence,
-            "overview": prose["overview"] or _clean_prose_text(item.get("description")),
+            "overview": prose["overview"],
             "business_value": _clean_prose_text(item.get("business_value")),
             "start": str(item.get("start") or item.get("start_date") or (duration_parts[0] if duration_parts else "")).strip() or None,
             "end": str(item.get("end") or item.get("end_date") or (duration_parts[1] if len(duration_parts) > 1 else "")).strip() or None,
@@ -2482,7 +2487,12 @@ def _merge_canonical_section_records(
             )
             for prose_key in prose_keys:
                 existing = _clean_prose_text(candidate.get(prose_key))
-                if prose_key == "overview" and fill_missing_overview and existing is not None and not _is_identity_only_overview(existing, candidate):
+                if (
+                    prose_key == "overview"
+                    and fill_missing_overview
+                    and existing is not None
+                    and _mycvs_visible_project_overview(generated_item.get(prose_key), candidate) is None
+                ):
                     continue
                 cleaned = _clean_prose_text(generated_item.get(prose_key))
                 if cleaned is not None and not (
@@ -3228,8 +3238,8 @@ def _serialize_mycvs_v1_composed(structured_cv: dict[str, Any]) -> str:
                 lines.append(f"  : **{employer_location}**")
             if period:
                 lines.append(f"  : **{period}**")
-            overview = _mycvs_line(item.get("overview"))
-            if overview and not _is_placeholder_token(overview) and not _is_identity_only_overview(overview, item):
+            overview = _mycvs_visible_project_overview(item.get("overview"), item)
+            if overview:
                 lines.extend(["", overview])
             _append_mycvs_bullets(lines, item.get("bullets"))
 
@@ -3486,8 +3496,8 @@ def serialize_mycvs_v1(structured_cv: dict[str, Any]) -> str:
             period = " – ".join(value for value in (_format_mycvs_date(item.get("start")), _format_mycvs_date(item.get("end"))) if value)
             if period:
                 lines.append(f"  : **{period}**")
-            overview = _mycvs_line(item.get("overview"))
-            if overview and not _is_placeholder_token(overview):
+            overview = _mycvs_visible_project_overview(item.get("overview"), item)
+            if overview:
                 lines.extend(["", overview])
             _append_mycvs_bullets(lines, item.get("bullets"))
 
@@ -3562,6 +3572,7 @@ def validate_mycvs_v1_markdown(
     *,
     expected_handoff: str | None = None,
     content_plan: dict[str, Any] | None = None,
+    structured_cv: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Validate myCVs Markdown and return its normalized checksum metadata."""
     text = str(markdown or "")
@@ -3848,10 +3859,49 @@ def validate_mycvs_v1_markdown(
                 if visible_count > maximum:
                     errors.append(f"canonical {section_key} record exceeds {maximum} bullets: {identity}")
                 if section_key == "projects":
-                    section_text = "\n".join(rendered_rows[start_index:end_index])
-                    if source_prose["overview"] and source_prose["overview"].casefold() not in section_text.casefold():
-                        errors.append(f"canonical project description is missing: {identity}")
-                    context_match = next((line for line in rendered_rows[start_index + 1:end_index] if line.startswith("  : **")), "")
+                    project_block = rendered_rows[start_index + 1:end_index]
+                    rendered_description = next(
+                        (
+                            line.strip()
+                            for line in project_block
+                            if line.strip()
+                            and not line.startswith("  :")
+                            and not line.startswith("- ")
+                        ),
+                        None,
+                    )
+                    identity_only_description = (
+                        rendered_description is not None
+                        and _is_identity_only_overview(rendered_description, record)
+                    )
+                    structured_sections = structured_cv.get("sections") if isinstance(structured_cv, dict) else {}
+                    structured_projects = structured_sections.get("projects", []) if isinstance(structured_sections, dict) else []
+                    structured_project = next(
+                        (
+                            project for project in structured_projects
+                            if isinstance(project, dict)
+                            and (
+                                (
+                                    str(project.get("canonical_record_id") or project.get("record_id") or "").strip()
+                                    and str(project.get("canonical_record_id") or project.get("record_id") or "").strip()
+                                    == str(record.get("id") or record.get("record_id") or record.get("evidence_id") or "").strip()
+                                )
+                                or _mycvs_line(project.get("name") or project.get("title")).casefold() == identity.casefold()
+                            )
+                        ),
+                        None,
+                    ) if isinstance(structured_projects, list) else None
+                    expected_overview = (
+                        _mycvs_visible_project_overview(structured_project.get("overview"), structured_project)
+                        if structured_project is not None else source_prose["overview"]
+                    )
+                    if expected_overview and not rendered_description:
+                        errors.append(f"project description paragraph is missing: {identity}")
+                    elif expected_overview and structured_project is not None and rendered_description != expected_overview:
+                        errors.append(f"project description paragraph differs from structured content: {identity}")
+                    if identity_only_description:
+                        errors.append(f"project description paragraph repeats the project identity: {identity}")
+                    context_match = next((line for line in project_block if line.startswith("  : **")), "")
                     tags = [tag.strip() for tag in re.sub(r"^  : \*\*|\*\*$", "", context_match).split("·") if tag.strip()]
                     if len(tags) > 3:
                         errors.append(f"project technologies exceed three tags: {identity}")
@@ -4615,6 +4665,7 @@ def render_cv_native_acceptance(
         markdown_validation = validate_mycvs_v1_markdown(
             markdown,
             content_plan=structured_cv.get("composition_plan") if isinstance(structured_cv, dict) else None,
+            structured_cv=structured_cv,
         )
     external = _external_renderer_config(config)
     reference_path_value = _reference_pdf_path(config)

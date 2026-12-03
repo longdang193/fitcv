@@ -120,6 +120,25 @@ def test_render_prompt_cv_generation_structured_write_includes_schema() -> None:
     assert '{"sections": {}}' in rendered.text
 
 
+def test_structured_cv_writer_guides_concise_grounded_project_descriptions() -> None:
+    rendered = render_prompt(
+        "cv_generation.structured_write.v1",
+        {
+            "title": "Data Analyst", "required_skills": "SQL, Python",
+            "selected_evidence": "- Project evidence", "allowed_skills": "SQL, Python",
+            "allowed_certifications": "(none)", "evidence_usage_guidance": "- Use evidence",
+            "analysis_summary": "Selected evidence count: 2", "constraints": "Do not invent claims.",
+            "section_evidence": "(none)", "output_template": "## Projects",
+            "structured_schema": '{"sections": {}}',
+            "output_instruction": "Write only valid JSON matching the schema below.",
+        },
+    )
+
+    assert "one concise, grounded sentence" in rendered.text
+    assert "do not repeat the project title" in rendered.text
+    assert "Aim for approximately 580 words overall" in rendered.text
+    assert "approximate target, not a hard count" in rendered.text
+
 def test_candidate_profile_prompts_name_required_response_collections() -> None:
     baseline = render_prompt(
         "candidate_profile.base_mapping.v1",
