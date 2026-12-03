@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-02
+goal: Render grounded project descriptions, relevant tags, certificate Focus,
+  and verifiable A4 output without adding brittle pipeline gates.

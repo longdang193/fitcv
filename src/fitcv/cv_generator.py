@@ -2263,7 +2263,7 @@ def _canonical_profile_sections(
             "details": "\n".join(detail_lines) or None,
         })
     certifications = []
-    for item in rows("certifications"):
+    for item in _deduplicate_certification_records(rows("certifications")):
         certifications.append({
             "canonical_record_id": item.get("id") or item.get("record_id") or item.get("evidence_id"),
             "name": str(item.get("name") or item.get("title") or "").strip(),
@@ -2554,9 +2554,55 @@ def _project_certificate_focus(item: dict[str, Any]) -> list[str]:
         return _normalize_certificate_focus(details)
     return []
 
+def _deduplicate_certification_records(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: set[tuple[Any, ...]] = set()
+    unique: list[dict[str, Any]] = []
+    for item in items:
+        credential_id = re.sub(
+            r"\s+", " ", str(item.get("credential_id") or "").strip()
+        )
+        name = re.sub(
+            r"\s+", " ", str(item.get("name") or item.get("title") or "").strip()
+        ).casefold()
+        issuer = re.sub(
+            r"\s+", " ", str(item.get("issuer") or item.get("organization") or "").strip()
+        ).casefold()
+        issued = re.sub(
+            r"\s+",
+            " ",
+            str(item.get("year") or item.get("issue_date") or item.get("date") or "").strip(),
+        ).casefold()
+        expires = re.sub(
+            r"\s+", " ", str(item.get("expires") or item.get("expiry") or "").strip()
+        ).casefold()
+        url = str(item.get("url") or item.get("link") or "").strip()
+        details = re.sub(
+            r"\s+", " ", str(item.get("details") or item.get("description") or "").strip()
+        ).casefold()
+        focus = item.get("focus_topics") or item.get("focus") or []
+        focus_values = focus if isinstance(focus, list) else [focus]
+        focus_key = tuple(sorted({
+            re.sub(r"\s+", " ", str(value).strip()).casefold()
+            for value in focus_values
+            if str(value).strip()
+        }))
+        if credential_id:
+            identity = ("credential", issuer, credential_id, issued, expires)
+        elif name and issuer and (issued or expires or url or details or focus_key):
+            identity = ("record", name, issuer, issued, expires, url, details, focus_key)
+        else:
+            identity = ()
+        if identity and identity in seen:
+            continue
+        if identity:
+            seen.add(identity)
+        unique.append(item)
+    return unique
+
+
 def _normalize_certifications_section(raw_sections: dict[str, Any], *, config: dict[str, Any]) -> list[dict[str, Any]]:
     certification_entries: list[dict[str, Any]] = []
-    for item in _coerce_object_list(raw_sections.get("certifications")):
+    for item in _deduplicate_certification_records(_coerce_object_list(raw_sections.get("certifications"))):
         certification_entries.append(
             {
                 "canonical_record_id": item.get("canonical_record_id") or item.get("record_id") or item.get("id"),

@@ -3696,6 +3696,15 @@ def test_education_projection_includes_only_source_supported_optional_details_wh
     assert sections["education"][0]["gpa"] == "1.8 (German scale)"
     assert sections["education"][0]["thesis"] == "Grounded Retrieval"
 
+def test_education_projection_does_not_infer_missing_gpa_or_grading_scale() -> None:
+    sections = _canonical_profile_sections({"education": [
+        {"degree": "BSc", "institution": "Example University", "gpa": "3.4"},
+        {"degree": "MSc", "institution": "Example University", "gpa_scale": "4.0 scale"},
+    ]}, config={"cv": {"composition": {"education": {"include_grade": True}}}})
+    assert [row["gpa"] for row in sections["education"]] == ["3.4", None]
+    assert "GPA: 3.4" in sections["education"][0]["details"]
+    assert "4.0 scale" not in (sections["education"][1]["details"] or "")
+
 def test_education_subject_projection_prioritizes_job_relevance_stably() -> None:
     sections = _canonical_profile_sections(
         {"education": [{"relevant_subjects": ["International Marketing", "SQL Databases", "Strategic Management", "Python Optimization", "Finance"]}]},
@@ -3720,6 +3729,30 @@ def test_mycvs_certificate_focus_projects_only_grounded_topics() -> None:
     ]}, config={"cv": {"composition": {}}})
     assert projected["certifications"][0]["focus_topics"] == ["SQL", "Python", "analytics"]
 
+
+def test_mycvs_certificate_projection_deduplicates_same_credential_only() -> None:
+    from fitcv.cv_generator import _normalize_certifications_section
+
+    rows = _normalize_certifications_section({"certifications": [
+        {"id": "row-1", "credential_id": "credential-1", "name": "Cloud Certificate", "issuer": "Example", "year": "2024", "focus_topics": ["Cloud"]},
+        {"id": "row-2", "credential_id": "credential-1", "name": "Cloud Certificate", "issuer": "Example", "year": "2024", "focus_topics": ["Cloud"]},
+        {"id": "row-3", "credential_id": "credential-2", "name": "Cloud Certificate", "issuer": "Example", "year": "2024", "focus_topics": ["Cloud"]},
+        {"id": "row-4", "credential_id": "credential-1", "name": "Cloud Certificate", "issuer": "Example", "year": "2025", "focus_topics": ["Cloud"]},
+        {"id": "row-5", "credential_id": "credential-1", "name": "Cloud Certificate", "issuer": "Example", "year": "2024", "expires": "2027", "focus_topics": ["Cloud"]},
+        {"id": "row-6", "name": "Security Certificate", "issuer": "Example", "year": "2023", "url": "https://example.test/credential/5"},
+        {"id": "row-7", "name": "Security Certificate", "issuer": "Example", "year": "2023", "url": "https://example.test/credential/6"},
+        {"id": "row-8", "name": "Legacy Certificate", "issuer": "Legacy", "year": "2020", "details": "Focus: Research"},
+        {"id": "row-9", "name": "Legacy Certificate", "issuer": "Legacy", "year": "2020", "details": "Focus: Research"},
+    ]}, config={"cv": {"composition": {}}})
+
+    assert [row["canonical_record_id"] for row in rows] == ["row-1", "row-3", "row-4", "row-5", "row-6", "row-7", "row-8"]
+
+    projected = _canonical_profile_sections({"certifications": [
+        {"id": "canonical-1", "credential_id": "same-credential", "name": "Cloud Certificate", "issuer": "Example", "date": "2024"},
+        {"id": "canonical-2", "credential_id": "same-credential", "name": "Cloud Certificate", "issuer": "Example", "date": "2024"},
+        {"id": "canonical-3", "credential_id": "same-credential", "name": "Cloud Certificate", "issuer": "Example", "date": "2025"},
+    ]}, config={"cv": {"composition": {}}})
+    assert [row["canonical_record_id"] for row in projected["certifications"]] == ["canonical-1", "canonical-3"]
 
 def test_canonical_prose_prioritizes_measurable_claims_stably() -> None:
     prose = cv_generator_module._project_section_record_prose(

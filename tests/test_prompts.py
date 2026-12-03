@@ -134,10 +134,13 @@ def test_structured_cv_writer_guides_concise_grounded_project_descriptions() -> 
         },
     )
 
-    assert "one concise, grounded sentence" in rendered.text
+    assert "one or two sentences totaling fewer than 25 words" in rendered.text
     assert "do not repeat the project title" in rendered.text
     assert "Aim for approximately 580 words overall" in rendered.text
     assert "approximate target, not a hard count" in rendered.text
+    assert "Prefer 3 bullets per Experience record" in rendered.text
+    assert "one sentence of about 14-18 words" in rendered.text
+    assert "Prefer 2 bullets per Project record" in rendered.text
 
 def test_candidate_profile_prompts_name_required_response_collections() -> None:
     baseline = render_prompt(
