@@ -164,6 +164,102 @@ def test_writer_schema_excludes_canonical_fields() -> None:
     }
     assert "company" not in experience["items"]["properties"]
     assert "start" not in experience["items"]["properties"]
+    bullets = experience["items"]["properties"]["bullets"]["items"]
+    assert bullets["type"] == "object"
+    assert set(bullets["properties"]) == {"text", "evidence_ids"}
+
+def test_writer_bullet_claims_keep_source_evidence_when_reordered() -> None:
+    canonical = [{
+        "canonical_record_id": "exp-1",
+        "role": "Analyst",
+        "evidence_ids": ["ev-markets", "ev-efficiency"],
+        "evidence": [
+            {"id": "ev-markets", "text": "Built dashboards for 44 markets."},
+            {"id": "ev-efficiency", "text": "Reduced reporting time by 30%."},
+        ],
+        "bullets": [
+            "Built dashboards for 44 markets.",
+            "Reduced reporting time by 30%.",
+        ],
+        "_bullet_evidence": {
+            "Built dashboards for 44 markets.": ["ev-markets"],
+            "Reduced reporting time by 30%.": ["ev-efficiency"],
+        },
+    }]
+    merged = _merge_canonical_section_records(
+        [{
+            "record_id": "exp-1",
+            "bullets": [
+                {"text": "Cut reporting time by 30%.", "evidence_ids": ["ev-efficiency"]},
+                {"text": "Created dashboards across 44 markets.", "evidence_ids": ["ev-markets"]},
+            ],
+        }],
+        canonical,
+        section_key="experience",
+    )
+
+    assert merged[0]["bullets"] == [
+        "Cut reporting time by 30%.",
+        "Created dashboards across 44 markets.",
+    ]
+
+def test_writer_bullet_claim_rejects_unlinked_or_wrong_metric_evidence() -> None:
+    canonical = [{
+        "canonical_record_id": "exp-1",
+        "role": "Analyst",
+        "evidence_ids": ["ev-markets"],
+        "evidence": [{"id": "ev-markets", "text": "Built dashboards for 44 markets."}],
+        "bullets": ["Built dashboards for 44 markets."],
+        "_bullet_evidence": {"Built dashboards for 44 markets.": ["ev-markets"]},
+    }]
+    for generated in (
+        {"text": "Built dashboards for 44 markets.", "evidence_ids": ["ev-other"]},
+        {"text": "Built dashboards for 60 markets.", "evidence_ids": ["ev-markets"]},
+    ):
+        merged = _merge_canonical_section_records(
+            [{"record_id": "exp-1", "bullets": [generated]}], canonical
+        )
+        assert merged[0]["bullets"] == ["Built dashboards for 44 markets."]
+
+def test_replay_preserves_evidence_linked_writer_order_in_final_markdown() -> None:
+    experience = {
+        "id": "exp-1",
+        "role": "Reporting Analyst",
+        "company": "Example",
+        "start": "2022",
+        "bullets": [
+            {"id": "ev-markets", "text": "Built dashboards for 44 markets."},
+            {"id": "ev-time", "text": "Reduced reporting time by 30%."},
+        ],
+    }
+    content_plan = {
+        "schema_version": "cv_content_plan_v1",
+        "renderer_strategy": "mycvs_v1",
+        "section_policy": {},
+        "plan_fingerprint": "plan-editorial-order",
+        "records_selected_for_render": {"experience": [experience]},
+    }
+    result = replay_cv_composition(
+        jd={"title": "Reporting Analyst"},
+        profile={"name": "Test Candidate", "experiences": [experience]},
+        config={"cv": {"renderer": {"strategy": "mycvs_v1"}}},
+        content_plan=content_plan,
+        provider_output={"sections": {
+            "summary": {"text": "Reporting analyst with grounded experience."},
+            "experience": [{"record_id": "exp-1", "bullets": [
+                {"text": "Cut reporting time by 30%.", "evidence_ids": ["ev-time"]},
+                {"text": "Created dashboards across 44 markets.", "evidence_ids": ["ev-markets"]},
+            ]}],
+        }},
+        lineage={"attempt_id": "editorial-order"},
+    )
+
+    assert result["status"] == "replayed"
+    assert result["provider_calls"] == 0
+    bullets = result["structured_cv"]["sections"]["experience"][0]["bullets"]
+    assert bullets == ["Cut reporting time by 30%.", "Created dashboards across 44 markets."]
+    assert result["structured_cv"]["sections"]["experience"][0]["role"] == "Reporting Analyst"
+    assert result["markdown"].index("Cut reporting time by 30%.") < result["markdown"].index("Created dashboards across 44 markets.")
 
 
 def test_canonical_merge_preserves_identity_and_quarantines_unknown_rows() -> None:
@@ -4839,3 +4935,34 @@ def test_experience_writer_prompt_keeps_linked_evidence_outside_bullet_budget() 
     assert "Analyzed workforce planning metrics." in prompt
     assert "functional_clarifier" in prompt
     assert "supporting_evidence_ids" in prompt
+
+def test_writer_prompt_attaches_evidence_ids_to_bullet_claims() -> None:
+    profile = {"experiences": [{
+        "id": "exp-1",
+        "role": "Operations Analyst",
+        "bullets": [{"id": "ev-reporting", "text": "Reduced reporting time by 30%."}],
+    }]}
+    plan = {"schema_version": "cv_content_plan_v1", "renderer_strategy": "mycvs_v1",
+            "section_policy": {}, "records_selected_for_render": {"experience": profile["experiences"]}}
+
+    prompt = build_structured_generation_prompt(
+        jd={"title": "Reporting Analyst"}, evidence=[], gap={}, template="## Experience",
+        profile=profile, config={"cv": {"renderer": {"strategy": "mycvs_v1"}}},
+        content_plan=plan,
+    )
+
+    assert '"text": "Reduced reporting time by 30%.", "evidence_ids": ["ev-reporting"]' in prompt
+    assert "You own relevance-based selection, ordering, and concise reformulation" in prompt
+
+def test_writer_evidence_links_follow_bullets_through_projection_budget() -> None:
+    experience = {
+        "id": "exp-1",
+        "_bullet_budget": 1,
+        "bullets": [
+            {"id": "ev-first", "text": "Prepared weekly reports."},
+            {"id": "ev-second", "text": "Reduced close time by 20%."},
+        ],
+    }
+    compact, _ = cv_generator_module._build_compact_writer_section_records({"experiences": [experience]})
+
+    assert compact[0]["bullets"] == [{"text": "Reduced close time by 20%.", "evidence_ids": ["ev-second"]}]

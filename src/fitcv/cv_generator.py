@@ -982,7 +982,10 @@ def _build_generation_prompt_context(
                 [
                     "Use resolved render records from cv_content_plan_v1 as the factual baseline for Header, Education, Experience, Projects, Certifications, and Skills.",
                     "Use selected job evidence only to tailor relevance and support job-specific claims; do not re-expand excluded profile records.",
+                    "You own relevance-based selection, ordering, and concise reformulation of supported Experience and Project bullets; source order and wording are not mandatory.",
+                    "For each rewritten or combined Experience or Project bullet, return evidence_ids from that same record that support every retained claim; omit claims you cannot support.",
                     "Treat unsupported or unknown requirements as gaps; never turn them into candidate claims.",
+                    "A supported candidate capability may remain in the CV even without a direct JD requirement match; never present it as satisfying an unsupported requirement.",
                     "Do not expose evidence IDs, requirement IDs, claim IDs, fingerprints, or provenance in recruiter-facing Markdown.",
                     "Summary is mandatory and must contain 2-4 grounded tailored sentences.",
                     "Preserve official Experience titles. Add a concise job-relevant functional_clarifier only when supported by cited evidence from that same role; return its supporting_evidence_ids.",
@@ -1463,8 +1466,8 @@ def build_live_structured_cv_response_schema(
         section_properties["header"]["required"] = []
         section_properties["header"]["properties"] = {}
         writer_shapes = {
-            "experience": {"record_id": {"type": "string"}, "overview": nullable_string_schema, "functional_clarifier": nullable_string_schema, "supporting_evidence_ids": {"type": "array", "items": {"type": "string"}}, "bullets": {"type": "array", "items": bullet_schema}},
-            "projects": {"record_id": {"type": "string"}, "overview": nullable_string_schema, "functional_clarifier": nullable_string_schema, "bullets": {"type": "array", "items": bullet_schema}},
+            "experience": {"record_id": {"type": "string"}, "overview": nullable_string_schema, "functional_clarifier": nullable_string_schema, "supporting_evidence_ids": {"type": "array", "items": {"type": "string"}}, "bullets": {"type": "array", "items": {"type": "object", "additionalProperties": False, "required": ["text", "evidence_ids"], "properties": {"text": {"type": "string"}, "evidence_ids": {"type": "array", "items": {"type": "string"}}}}}},
+            "projects": {"record_id": {"type": "string"}, "overview": nullable_string_schema, "functional_clarifier": nullable_string_schema, "bullets": {"type": "array", "items": {"type": "object", "additionalProperties": False, "required": ["text", "evidence_ids"], "properties": {"text": {"type": "string"}, "evidence_ids": {"type": "array", "items": {"type": "string"}}}}}},
             "education": {"record_id": {"type": "string"}, "details": nullable_string_schema},
             "certifications": {"record_id": {"type": "string"}, "details": nullable_string_schema},
             "publications": {"record_id": {"type": "string"}, "details": nullable_string_schema},
@@ -1642,6 +1645,23 @@ def _normalize_prose_bullets(values: Any) -> list[str]:
         result.append(cleaned)
     return result
 
+def _normalize_linked_prose_bullets(values: Any) -> list[Any]:
+    if not isinstance(values, list):
+        return []
+    if not any(isinstance(value, dict) for value in values):
+        return _normalize_prose_bullets(values)
+    result: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw in values:
+        if not isinstance(raw, dict):
+            continue
+        text = _clean_prose_text(raw.get("text"))
+        if not text or text.casefold() in seen:
+            continue
+        seen.add(text.casefold())
+        result.append({"text": text, "evidence_ids": _mycvs_list(raw.get("evidence_ids"))})
+    return result
+
 
 def _project_section_record_prose(
     item: dict[str, Any],
@@ -1670,7 +1690,7 @@ def _project_section_record_prose(
         for value in list(item.get("_prioritized_evidence_ids") or [])
         if str(value).strip()
     }
-    candidates: list[tuple[str, str | None]] = []
+    candidates: list[dict[str, Any]] = []
     project_name = str(item.get("name") or item.get("title") or "").strip().casefold()
     supported_kinds = _EXPERIENCE_EVIDENCE_KINDS if section_key == "experience" else _PROJECT_EVIDENCE_KINDS
     def add_candidate(raw: Any, *, evidence_kind: str | None = None, evidence_title: str = "") -> None:
@@ -1687,7 +1707,14 @@ def _project_section_record_prose(
         if section_key == "projects" and text.casefold() == str(item.get("business_value") or "").strip().casefold():
             return
         raw_id = raw.get("id") or raw.get("evidence_id") if isinstance(raw, dict) else None
-        candidates.append((text, str(raw_id).strip().casefold() if raw_id else None))
+        candidate = next((entry for entry in candidates if entry["text"].casefold() == text.casefold()), None)
+        if candidate is None:
+            candidate = {"text": text, "evidence_ids": [], "index": len(candidates)}
+            candidates.append(candidate)
+        if raw_id:
+            evidence_id = str(raw_id).strip()
+            if evidence_id and evidence_id.casefold() not in {value.casefold() for value in candidate["evidence_ids"]}:
+                candidate["evidence_ids"].append(evidence_id)
     for field in ("bullets", "achievements", "highlights"):
         raw_list = item.get(field)
         if isinstance(raw_list, list):
@@ -1716,19 +1743,24 @@ def _project_section_record_prose(
             add_candidate(entry, evidence_kind=kind, evidence_title=title)
     seen: set[str] = set()
     bullets: list[str] = []
-    ordered = sorted(candidates, key=lambda pair: (0 if pair[1] in prioritized_ids else 1, 0 if re.search(r"(?:\d+\+|\d+%|[€$£]\s*\d|\d+\s+(?:markets?|projects?|products?|customers?|users?|teams?|years?|months?|interviews?|SKUs?|records?|campaigns?|concepts?|percent))", pair[0], re.IGNORECASE) else 1, candidates.index(pair)))
-    for text, _ in ordered:
+    ordered = sorted(candidates, key=lambda entry: (0 if prioritized_ids.intersection(value.casefold() for value in entry["evidence_ids"]) else 1, 0 if re.search(r"(?:\d+\+|\d+%|[€$£]\s*\d|\d+\s+(?:markets?|projects?|products?|customers?|users?|teams?|years?|months?|interviews?|SKUs?|records?|campaigns?|concepts?|percent))", entry["text"], re.IGNORECASE) else 1, entry["index"]))
+    bullet_evidence: dict[str, list[str]] = {}
+    for entry in ordered:
+        text = entry["text"]
         key = text.casefold()
         if key in seen:
             continue
         seen.add(key)
         bullets.append(text)
+        if entry["evidence_ids"]:
+            bullet_evidence[text.casefold()] = entry["evidence_ids"]
         if len(bullets) >= bullet_cap:
             break
     return {
         "overview": overview,
         "functional_clarifier": functional_clarifier,
         "bullets": bullets,
+        "bullet_evidence": bullet_evidence,
     }
 
 def _build_compact_writer_section_records(
@@ -1770,7 +1802,10 @@ def _build_compact_writer_section_records(
                 if isinstance(evidence, dict) and (evidence.get("id") or evidence.get("evidence_id"))
             ]
         if prose["bullets"]:
-            compact["bullets"] = prose["bullets"]
+            compact["bullets"] = [
+                {"text": bullet, "evidence_ids": prose["bullet_evidence"].get(bullet.casefold(), [])}
+                for bullet in prose["bullets"]
+            ]
         if compact:
             experiences.append(compact)
 
@@ -1802,7 +1837,10 @@ def _build_compact_writer_section_records(
         if prose["functional_clarifier"]:
             compact["functional_clarifier"] = prose["functional_clarifier"]
         if prose["bullets"]:
-            compact["bullets"] = prose["bullets"]
+            compact["bullets"] = [
+                {"text": bullet, "evidence_ids": prose["bullet_evidence"].get(bullet.casefold(), [])}
+                for bullet in prose["bullets"]
+            ]
         if compact:
             projects.append(compact)
     return experiences, projects
@@ -2000,7 +2038,7 @@ def _normalize_experience_section(raw_sections: dict[str, Any], *, config: dict[
             "start": str(item.get("start") or "").strip() or None,
             "end": str(item.get("end") or "").strip() or None,
             "location": str(item.get("location") or "").strip() or None,
-            "bullets": _normalize_prose_bullets(item.get("bullets")),
+            "bullets": _normalize_linked_prose_bullets(item.get("bullets")),
             "supporting_evidence_ids": _mycvs_list(item.get("supporting_evidence_ids")),
         }, item)
         if (overview := _clean_prose_text(item.get("overview"))) is not None:
@@ -2017,7 +2055,7 @@ def _normalize_projects_section(raw_sections: dict[str, Any], *, config: dict[st
             "name": str(item.get("name") or "").strip(),
             "context": str(item.get("context") or "").strip() or None,
             "url": str(item.get("url") or item.get("link") or "").strip() or None,
-            "bullets": _normalize_prose_bullets(item.get("bullets")),
+            "bullets": _normalize_linked_prose_bullets(item.get("bullets")),
         }, item)
         for date_key in ("start", "end"):
             if str(item.get(date_key) or "").strip():
@@ -2382,6 +2420,7 @@ def _canonical_profile_sections(
             "location": str(item.get("location") or "").strip() or None,
             "overview": prose["overview"],
             "bullets": prose["bullets"],
+            "_bullet_evidence": prose["bullet_evidence"],
             "supporting_evidence_ids": _mycvs_support_evidence_ids(item),
             "_source_evidence": deepcopy(item.get("evidence", [])) if isinstance(item.get("evidence"), list) else [],
         }
@@ -2414,6 +2453,7 @@ def _canonical_profile_sections(
             "end": str(item.get("end") or item.get("end_date") or (duration_parts[1] if len(duration_parts) > 1 else "")).strip() or None,
             "url": str(item.get("url") or item.get("link") or "").strip() or None,
             "bullets": prose["bullets"],
+            "_bullet_evidence": prose["bullet_evidence"],
         }
         if prose["functional_clarifier"]:
             record["functional_clarifier"] = prose["functional_clarifier"]
@@ -2754,12 +2794,63 @@ def _merge_canonical_section_records(
                 ):
                     candidate[prose_key] = cleaned
             if "bullets" in generated_item:
-                cleaned_bullets = [
-                    _normalize_mycvs_display_terms(bullet)
-                    for bullet in _normalize_prose_bullets(generated_item.get("bullets"))
-                ]
                 canonical_bullets = list(candidate.get("bullets") or [])
-                if canonical_bullets:
+                raw_bullets = generated_item.get("bullets")
+                if isinstance(raw_bullets, list) and any(isinstance(bullet, dict) for bullet in raw_bullets):
+                    source_map = candidate.get("_bullet_evidence") or {}
+                    source_by_id: dict[str, str] = {}
+                    if isinstance(source_map, dict):
+                        for source_text, source_ids in source_map.items():
+                            values = source_ids if isinstance(source_ids, (list, tuple, set)) else [source_ids]
+                            for source_id in values:
+                                source_by_id[str(source_id).strip().casefold()] = str(source_text)
+                    linked_bullets: list[str] = []
+                    seen_linked_bullets: set[str] = set()
+                    for raw_bullet in raw_bullets:
+                        if not isinstance(raw_bullet, dict):
+                            continue
+                        rewritten = _clean_prose_text(raw_bullet.get("text"))
+                        if not rewritten:
+                            continue
+                        cited_ids = {str(value).strip().casefold() for value in (raw_bullet.get("evidence_ids") or []) if str(value).strip()}
+                        source_texts = list(dict.fromkeys(source_by_id[value] for value in cited_ids if value in source_by_id))
+                        if not source_texts:
+                            continue
+                        source_text = " ".join(source_texts)
+                        source_language = _detect_text_language(source_text)
+                        rewrite_language = _detect_text_language(rewritten)
+                        localized_metrics_match = bool(
+                            source_language and rewrite_language and source_language != rewrite_language
+                            and _localized_metric_signature(source_text, source_language)
+                            == _localized_metric_signature(rewritten, rewrite_language)
+                            and _localized_metric_signature(source_text, source_language)
+                        )
+                        display_text = rewritten if (
+                            protected_values(rewritten) == protected_values(source_text) or localized_metrics_match
+                        ) else source_texts[0]
+                        if output_language:
+                            expected_language = "de" if _cv_language_label(output_language) == "German" else "en"
+                            detected_language = _detect_text_language(display_text)
+                            if detected_language and detected_language != expected_language:
+                                fallback = next(
+                                    (value for value in source_texts if _detect_text_language(value) in {None, expected_language}),
+                                    None,
+                                )
+                                if fallback is None:
+                                    continue
+                                display_text = fallback
+                        display_text = _normalize_mycvs_display_terms(display_text)
+                        key = display_text.casefold()
+                        if key not in seen_linked_bullets:
+                            linked_bullets.append(display_text)
+                            seen_linked_bullets.add(key)
+                    cleaned_bullets = linked_bullets or canonical_bullets
+                else:
+                    cleaned_bullets = [
+                        _normalize_mycvs_display_terms(bullet)
+                        for bullet in _normalize_prose_bullets(raw_bullets)
+                    ]
+                if canonical_bullets and not (isinstance(raw_bullets, list) and any(isinstance(bullet, dict) for bullet in raw_bullets)):
                     accepted_bullets = []
                     for index, rewritten in enumerate(cleaned_bullets[:len(canonical_bullets)]):
                         source_bullet = canonical_bullets[index]
@@ -2813,6 +2904,7 @@ def _merge_canonical_section_records(
         merged.append(candidate)
     for candidate in merged:
         candidate.pop("_source_evidence", None)
+        candidate.pop("_bullet_evidence", None)
     return merged
 
 
@@ -3144,8 +3236,8 @@ def build_structured_generation_prompt(
             {
               "sections": {
                 "summary": {"text": "..."},
-                "experience": [{"record_id": "...", "overview": null, "functional_clarifier": null, "supporting_evidence_ids": ["..."], "bullets": ["..."]}],
-                "projects": [{"record_id": "...", "overview": null, "functional_clarifier": null, "bullets": ["..."]}],
+                "experience": [{"record_id": "...", "overview": null, "functional_clarifier": null, "supporting_evidence_ids": ["..."], "bullets": [{"text": "...", "evidence_ids": ["..."]}]}],
+                "projects": [{"record_id": "...", "overview": null, "functional_clarifier": null, "bullets": [{"text": "...", "evidence_ids": ["..."]}]}],
                 "education": [{"record_id": "...", "details": null}],
                 "certifications": [{"record_id": "...", "details": null}],
                 "publications": [{"record_id": "...", "details": null}],

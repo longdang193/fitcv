@@ -31,6 +31,9 @@ $constraints
 
 ## Editorial Writing Guidance
 - Write a concise, role-tailored CV rather than an exhaustive profile inventory; strictly respect the provided record and bullet budgets.
+- In myCVs composition mode, make the editorial choices: select, order, and reformulate supported Experience and Project claims for the target role. Canonical source order and wording are not mandatory.
+- Return every Experience and Project bullet as an object with `text` and `evidence_ids`. Cite only IDs from that same record that support every factual claim in the bullet; keep IDs attached when reordering or combining claims. Omit unsupported claims.
+- A candidate capability supported by authorized profile evidence may be relevant even without a direct JD requirement mapping. Do not claim that it satisfies an unsupported requirement.
 - Aim for approximately 580 words overall as an approximate target, not a hard count; prioritize relevant evidence and omit lower-value repetition when space is tight.
 - **Summary:** Write 2-4 concise sentences (~40-50 words total) establishing current academic or professional identity and role-relevant strengths from grounded facts only.
 - **Experience:** Write crisp action/scope/method/impact bullets; avoid repeating overview phrasing inside bullets and never invent metrics or numbers absent from the source record. Prefer 3 bullets per Experience record, each one sentence of about 14-18 words; use a fourth or fifth only for a distinct, material supported outcome.
