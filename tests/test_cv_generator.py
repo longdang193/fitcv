@@ -5259,6 +5259,75 @@ def test_certificate_focus_unusable_selection_recovers_topics_without_invention(
     assert "missing_curriculum_evidence:certifications:cert-empty" in result["projection_diagnostics"]
 
 
+def test_foreign_business_value_does_not_reenter_project_overview_fallback() -> None:
+    project = {"id": "proj-lang", "name": "Forecasting", "business_value": "Reduced review time for the sales team."}
+    result = _normalize_structured_cv(
+        {"sections": {"projects": [{"record_id": "proj-lang"}]}},
+        jd={"requested_cv_language": "German", "title": "Analyst"}, evidence=[], profile={"projects": [project]},
+        config={"cv": {"preset": "mycvs", "renderer": {"strategy": "mycvs_v1"}}},
+        fit_classification="strong", content_plan={"schema_version": "cv_content_plan_v1", "section_policy": {},
+            "records_selected_for_render": {"projects": [project]}},
+    )
+
+    assert result["sections"]["projects"][0].get("overview") is None
+    assert "foreign_language_content:projects:proj-lang:business_value" in result["projection_diagnostics"]
+
+
+def test_certificate_without_curriculum_diagnosed_without_writer_selection() -> None:
+    certificates = [{"id": "cert-empty", "name": "General Certificate", "focus_topics": []}]
+    result = _normalize_structured_cv(
+        {"sections": {"certifications": [{"record_id": "cert-empty"}]}},
+        jd={"title": "Analyst"}, evidence=[], profile={"certifications": certificates},
+        config={"cv": {"preset": "mycvs", "renderer": {"strategy": "mycvs_v1"}}},
+        fit_classification="strong", content_plan={"schema_version": "cv_content_plan_v1", "section_policy": {},
+            "records_selected_for_render": {"certifications": certificates}},
+    )
+
+    assert result["sections"]["certifications"][0]["focus_topics"] == []
+    assert "missing_curriculum_evidence:certifications:cert-empty" in result["projection_diagnostics"]
+
+
+def test_case_variant_duplicate_linked_bullets_merge_without_losing_evidence() -> None:
+    source = "Built ZephyrCRM pipelines for 44 regions."
+    canonical = [{
+        "canonical_record_id": "exp-dup", "role": "Analyst",
+        "_available_bullets": [{"text": source, "evidence_ids": ["ev-source"]}],
+        "_bullet_evidence": {source: ["ev-source"]}, "bullets": [source],
+    }]
+
+    diagnostics: list[str] = []
+    merged = _merge_canonical_section_records(
+        [{"record_id": "exp-dup", "bullets": [
+            {"text": source, "evidence_ids": ["ev-source", "unknown"]},
+            {"text": source.upper(), "evidence_ids": ["ev-source"]},
+        ]}], canonical, diagnostics=diagnostics, section_key="experience",
+    )
+
+    assert merged[0]["bullets"] == [source]
+    assert merged[0]["_bullet_evidence"] == {source: ["ev-source"]}
+    assert diagnostics == ["unresolved_evidence_refs:experience:exp-dup:bullets"]
+
+
+def test_unmatched_record_recovers_authorized_bullet_in_output_language() -> None:
+    source = "Erstellte Datenmodelle f\u00fcr das Vertriebsteam."
+    canonical = [{
+        "canonical_record_id": "exp-lang", "role": "Analyst",
+        "bullets": ["Built data models for the sales team."],
+        "_available_bullets": [{"text": source, "evidence_ids": ["ev-de"]}],
+        "_bullet_evidence": {source: ["ev-de"]},
+    }]
+    diagnostics: list[str] = []
+
+    merged = _merge_canonical_section_records(
+        [{"record_id": "unmatched", "bullets": []}], canonical,
+        output_language="German", diagnostics=diagnostics, section_key="experience",
+    )
+
+    assert merged[0]["bullets"] == [source]
+    assert merged[0]["_bullet_evidence"] == {source: ["ev-de"]}
+    assert "foreign_language_content:experience:exp-lang:bullets" in diagnostics
+
+
 def test_bullet_fallback_preserves_authoritative_source_casing() -> None:
     source = "Built ZephyrCRM pipelines for 44 regions."
     canonical = [{

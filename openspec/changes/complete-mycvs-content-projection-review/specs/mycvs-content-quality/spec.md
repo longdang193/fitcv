@@ -326,3 +326,62 @@ The pipeline SHALL reject reuse of generated artifacts whose writer, composition
 #### Scenario: Changed writer contract invalidates only incompatible descendants
 - **WHEN** writer schema or composition behavior changes its contract fingerprint
 - **THEN** incompatible generated or presented artifacts are recomputed without discarding compatible upstream analysis and evidence
+
+### Requirement: Composition recovers supported content without editorial rejection gates
+Composition SHALL preserve supported candidate content when a writer proposal is rejected, unmatched, untranslated, or unusable. It SHALL use existing localized composition or item-repair behavior when possible and record item-scoped incompleteness when safe recovery is unavailable. It SHALL NOT silently present a substantive source record as complete after dropping all supported content, nor reject a whole CV for stylistic sparsity.
+
+#### Scenario: Unusable localized bullets do not silently empty an experience record
+- **WHEN** a substantive canonical employment record has supported achievements but all proposed localized bullets are unusable
+- **THEN** existing composition/item-repair behavior recovers supported localized achievements when available, otherwise records item-scoped incompleteness without silently treating identity-only output as complete
+
+#### Scenario: Missing or unmatched writer record uses the same language policy
+- **WHEN** a canonical Experience or Project record has no unique writer-record match
+- **THEN** fallback content follows the same resolved-language and diagnostic policy as matched records, without bypassing localization or silently deleting supported source content
+
+#### Scenario: Later canonical fallback cannot reintroduce untranslated prose
+- **WHEN** composition supplies a canonical Project overview or other narrative fallback after writer merging
+- **THEN** the fallback follows the resolved language policy or is omitted with an item-scoped diagnostic; no separate fallback path bypasses language handling
+
+### Requirement: Skills selection separates authorization, identity, relevance, and presentation
+The existing writer SHALL select among authorized capability identities independently of localized display labels. Composition SHALL resolve writer labels to authorized identities before presentation, preserve intentional omissions and writer order, and recover relevant authorized alternatives only when identity-resolution failure causes unintended sparsity. Display maxima SHALL remain ceilings, not minimum-count gates.
+
+#### Scenario: Localized or synonymous labels resolve to authorized capabilities
+- **WHEN** the writer presents an authorized skill using a supported localized or synonymous label
+- **THEN** composition resolves the canonical capability identity and renders the label in the resolved application language
+
+#### Scenario: Sparse selection is caused by unresolved identities
+- **WHEN** writer selection resolves to an unexpectedly sparse Skills section because authorized labels could not be mapped
+- **THEN** composition recovers relevant authorized capabilities using existing relevance order without inventing items or enforcing a minimum count
+
+#### Scenario: Intentional omission remains editorial
+- **WHEN** the writer intentionally omits an authorized capability and all selected labels resolve
+- **THEN** composition preserves the omission rather than expanding Skills to a fixed target count
+
+### Requirement: Compound JD requirements retain provenance and are assessed by constituent
+Requirement extraction SHALL preserve original requirement text and source provenance while separating independently assessable concepts and shared qualifiers where supported. Language, proficiency, written, and oral requirements SHALL remain distinct from technical-skill requirements. Coverage SHALL assess compound constituents independently and SHALL NOT infer complete compound coverage from one constituent alone.
+
+#### Scenario: Compound Office requirement is decomposed without losing source text
+- **WHEN** one JD requirement names an Office context, Excel, PowerPoint, and a shared proficiency qualifier
+- **THEN** the original requirement remains traceable, each separable capability is assessed independently, and aggregate coverage does not claim full satisfaction from Excel evidence alone
+
+#### Scenario: Language phrase fragment is not promoted to a technical skill
+- **WHEN** extraction encounters a fragment such as `Schrift` within a written-language proficiency statement
+- **THEN** the language and written/oral qualifier remain part of a language requirement and do not become an unrelated technical-skill gap
+
+### Requirement: Accepted claim provenance contains only resolved applicable evidence
+Accepted composition SHALL associate each retained claim with resolved, authorized evidence that actually supports the accepted wording. Duplicate identity, display lookup, and evidence association SHALL use consistent normalized keys while preserving the first accepted display string and deterministic citation order. Unresolved or unused proposed IDs MAY remain in raw writer output or diagnostics but SHALL NOT be represented as accepted provenance.
+
+#### Scenario: Case-variant duplicate bullets merge without failure
+- **WHEN** two otherwise duplicate bullet strings differ only by case
+- **THEN** composition retains the first accepted display string, merges only applicable resolved references deterministically, and does not raise a lookup error
+
+#### Scenario: Unknown or unused references do not enter accepted provenance
+- **WHEN** a proposal contains valid and unknown references, or falls back to only one of several cited source statements
+- **THEN** accepted provenance includes only resolved, applicable supporting references while diagnostics may retain the original proposal references
+
+### Requirement: Final audit distinguishes authorization from displayed output
+CV audit metadata SHALL distinguish authorized candidates, writer proposals, accepted composition, final displayed selections, and omitted content with item-scoped reasons. Planned or authorized inventories SHALL NOT be represented as if every item appeared in final Markdown or PDF.
+
+#### Scenario: Writer selection and final display differ
+- **WHEN** composition omits or recovers Skills, Focus topics, tags, or claims
+- **THEN** persisted audit records the actual accepted and displayed selections plus applicable omission/recovery reasons without overwriting the original authorization inventory

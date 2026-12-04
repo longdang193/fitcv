@@ -43,3 +43,21 @@ Persisted CV metadata SHALL identify the accepted structured content and final d
 #### Scenario: Incompatible artifacts are not reused
 - **WHEN** writer, composition, or presentation contract identity changes
 - **THEN** only incompatible descendants are recomputed and compatible upstream analysis and evidence remain reusable
+
+### Requirement: Compatibility identity covers writer, composition, and presentation behavior
+Artifact reuse SHALL validate identities for the actual writer request/schema, composition and normalization behavior, and presentation contract. Changes to any affected downstream identity SHALL invalidate incompatible descendants while preserving compatible upstream analysis, authorized evidence, and reusable provider responses.
+
+#### Scenario: Composition behavior change prevents stale Markdown reuse
+- **WHEN** composition recovery, evidence mapping, or language normalization changes its compatibility identity
+- **THEN** an artifact accepted under the older behavior is not reused as current Markdown, while compatible upstream inputs remain reusable
+
+#### Scenario: Writer request or schema change invalidates affected descendants
+- **WHEN** substantive writer instructions or structured response schema changes
+- **THEN** writer-dependent output and downstream presentation are regenerated or safely replayed under the new identity without discarding compatible upstream analysis/evidence
+
+### Requirement: Curriculum diagnostics do not invent or gate certificate content
+A retained certificate with missing or unavailable curriculum SHALL receive an item-scoped diagnostic whether or not the writer returned a Focus selection. Diagnostics SHALL NOT invent curriculum topics or reject an otherwise valid CV.
+
+#### Scenario: Certificate has no curriculum and no writer selection
+- **WHEN** a certificate is retained, no authorized curriculum is available, and no Focus selection is returned
+- **THEN** audit records missing curriculum evidence for that certificate without adding topics or blocking the CV

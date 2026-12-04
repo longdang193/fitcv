@@ -2895,7 +2895,7 @@ def _merge_canonical_section_records(
                             for source_id in values:
                                 source_by_id.setdefault(str(source_id).strip().casefold(), str(source_text))
                     linked_bullets: list[str] = []
-                    seen_linked_bullets: set[str] = set()
+                    linked_bullet_keys: dict[str, str] = {}
                     linked_bullet_evidence: dict[str, list[str]] = {}
                     for raw_bullet in raw_bullets:
                         if not isinstance(raw_bullet, dict):
@@ -2903,13 +2903,15 @@ def _merge_canonical_section_records(
                         rewritten = _clean_prose_text(raw_bullet.get("text"))
                         if not rewritten:
                             continue
-                        cited_ids = list(dict.fromkeys(
+                        proposed_ids = list(dict.fromkeys(
                             str(value).strip().casefold()
                             for value in (raw_bullet.get("evidence_ids") or []) if str(value).strip()
                         ))
-                        source_texts = list(dict.fromkeys(
-                            source_by_id[value] for value in cited_ids if value in source_by_id
-                        ))
+                        cited_ids = [value for value in proposed_ids if value in source_by_id]
+                        if diagnostics is not None and len(cited_ids) != len(proposed_ids):
+                            record_id = next(iter(explicit_ids(candidate)), str(index))
+                            diagnostics.append(f"unresolved_evidence_refs:{section_key}:{record_id}:bullets")
+                        source_texts = list(dict.fromkeys(source_by_id[value] for value in cited_ids))
                         if not source_texts:
                             continue
                         source_text = " ".join(source_texts)
@@ -2950,13 +2952,14 @@ def _merge_canonical_section_records(
                                 display_text = fallback
                         display_text = _normalize_mycvs_display_terms(display_text)
                         key = display_text.casefold()
-                        if key not in seen_linked_bullets:
+                        existing_display = linked_bullet_keys.get(key)
+                        if existing_display is None:
                             linked_bullets.append(display_text)
-                            seen_linked_bullets.add(key)
+                            linked_bullet_keys[key] = display_text
                             linked_bullet_evidence[display_text] = cited_ids
                         else:
-                            existing_ids = linked_bullet_evidence[display_text]
-                            linked_bullet_evidence[display_text] = list(dict.fromkeys(existing_ids + cited_ids))
+                            existing_ids = linked_bullet_evidence[existing_display]
+                            linked_bullet_evidence[existing_display] = list(dict.fromkeys(existing_ids + cited_ids))
                     cleaned_bullets = linked_bullets or canonical_bullets
                     if linked_bullet_evidence:
                         candidate["_bullet_evidence"] = linked_bullet_evidence
@@ -3009,6 +3012,41 @@ def _merge_canonical_section_records(
         if output_language:
             expected_language = "de" if _cv_language_label(output_language) == "German" else "en"
             record_id = next(iter(explicit_ids(candidate)), str(index))
+            bullets = [str(value) for value in (candidate.get("bullets") or []) if str(value).strip()]
+            localized_bullets = [
+                value for value in bullets
+                if not (detected := _detect_text_language(value)) or detected == expected_language
+            ]
+            if len(localized_bullets) != len(bullets) and diagnostics is not None:
+                diagnostic = f"foreign_language_content:{section_key}:{record_id}:bullets"
+                if diagnostic not in diagnostics:
+                    diagnostics.append(diagnostic)
+            if not localized_bullets and bullets:
+                fallback_bullets: list[str] = []
+                fallback_evidence: dict[str, list[str]] = {}
+                for source in candidate.get("_available_bullets") or []:
+                    if not isinstance(source, dict):
+                        continue
+                    text = _clean_prose_text(source.get("text"))
+                    if not text:
+                        continue
+                    detected = _detect_text_language(text)
+                    if detected and detected != expected_language:
+                        continue
+                    display = _normalize_mycvs_display_terms(text)
+                    key = display.casefold()
+                    if any(value.casefold() == key for value in fallback_bullets):
+                        continue
+                    fallback_bullets.append(display)
+                    refs = [str(value).strip().casefold() for value in (source.get("evidence_ids") or []) if str(value).strip()]
+                    if refs:
+                        fallback_evidence[display] = refs
+                    if len(fallback_bullets) >= len(bullets):
+                        break
+                localized_bullets = fallback_bullets or localized_bullets
+                if fallback_evidence:
+                    candidate["_bullet_evidence"] = fallback_evidence
+            candidate["bullets"] = localized_bullets
             for prose_key in ("overview", "details", "functional_clarifier"):
                 value = _clean_prose_text(candidate.get(prose_key))
                 detected = _detect_text_language(value)
@@ -3327,6 +3365,14 @@ def _normalize_structured_cv(
             overview = _clean_prose_text(project.get("overview"))
             if overview is None or _is_identity_only_overview(overview, project):
                 business_value = _clean_prose_text(project.get("business_value"))
+                expected_language = "de" if _cv_language_label(_resolve_cv_language(jd, config)) == "German" else "en"
+                detected_language = _detect_text_language(business_value)
+                if business_value and detected_language and detected_language != expected_language:
+                    record_id = str(project.get("canonical_record_id") or "unknown")
+                    projection_diagnostics.append(
+                        f"foreign_language_content:projects:{record_id}:business_value"
+                    )
+                    business_value = None
                 project["overview"] = (
                     business_value
                     if business_value and not _is_identity_only_overview(business_value, project)
@@ -3367,10 +3413,9 @@ def _normalize_structured_cv(
                 certificate["focus_topics"] = list(source.get("focus_topics") or [])[:6]
             else:
                 certificate["focus_topics"] = []
-                if selection is not None:
-                    projection_diagnostics.append(
-                        f"missing_curriculum_evidence:certifications:{certificate.get('canonical_record_id') or 'unknown'}"
-                    )
+                projection_diagnostics.append(
+                    f"missing_curriculum_evidence:certifications:{certificate.get('canonical_record_id') or 'unknown'}"
+                )
     normalized["sections"]["publications"] = _normalize_publications_section(raw_sections, config=config)
     normalized["sections"]["languages"] = _normalize_languages_section(raw_sections, config=config)
     if projection_diagnostics:
