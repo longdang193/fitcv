@@ -26,6 +26,14 @@ The existing content-quality and output-policy implementations already provide c
 - An item-scoped projection or render failure stays item-scoped. The canonical retry owner handles retryable failures; exhausted items persist explicit failures while independent items continue. Only shared/global failures can abort a stage/run.
 - Missing substantive project prose is an item-level content gap, not a serialization-wide blocker. Preserve compatibility behavior for other records and do not add another agent, provider stage, retry loop, or subjective lexical rejection gate.
 
+### Review follow-up: writer selection recovery and provenance
+
+- Resolve certificate Focus once against the full authorized inventory. Preserve non-empty valid writer subsets; when selection is empty or resolves to no authorized topics, rank authorized topics using existing job relevance and use the best six. If no curriculum evidence exists, keep Focus absent and record an item-scoped diagnostic. The validator checks authorization and structure; it does not reject optional omission as a new style gate.
+- Build one ordered evidence-ID-to-original-text index from the complete same-record evidence inventory. Resolve citations in writer order, use the legacy text map only when an ID is absent, and never let case-folded legacy text replace original source. Carry stable claim/evidence associations through accepted composition and page-fit trimming.
+- Make relevance ranking use authorized Project capabilities/tags and complete certificate topics. Preserve distinct alternatives until writer selection; normalize selected labels before deterministic duplicate removal.
+- Keep resolved language and accepted display-content identity available to composition, both serializers, validation, and artifact reuse. Fingerprint incompatible writer, composition, and presentation contracts separately so only incompatible descendants are recomputed.
+- Validate facts and functional abstractions against supported same-record responsibilities without treating lexical overlap or matching numbers as proof. Unsupported items use existing conservative fallback or item-scoped handling; no new semantic service or rejection threshold.
+
 ## Risks / Trade-offs
 
 - Existing identity detection may classify short meaningful prose too broadly; tests must distinguish exact identity variants from grounded descriptive sentences.

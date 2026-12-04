@@ -30,6 +30,10 @@ The review of commit `5be0f6459ad7298c7b6027a2d1e319538d887db6` found that rende
 
 The attached reviews show that helper-level coverage did not establish the full production contracts. Extend the existing change at current ownership boundaries: carry clarifier evidence with each statement through budget projection and composition; align writer schema and instructions; use evidence-grounded factual validation rather than lexical overlap as proof; normalize project-tag display values before deduplication; collect certificate Focus from schema-valid, certificate-scoped sources without losing topics during record merge; and render clarifiers identically through both serializers. Add regressions through profile-to-projection-to-writer/composition-to-Markdown paths. Keep relevance, bullet integrity, and compatible replay acceptance under existing open tasks; do not add provider stages, services, or gates.
 
+## Corrective review follow-up (2026-12-04, pinned to `97bf5c9c`)
+
+Reopen the completed Focus-selection task where implementation regressed: preserve valid writer subsets, but recover relevant authorized curriculum topics when selection is empty or unusable. Keep absence checks in composition and diagnostics, not as a new stylistic validator gate. Use one authoritative ordered evidence-ID index that preserves original source text and claim associations through merge and page-fit trimming; legacy case-folded maps may resolve missing IDs but may not overwrite source values. Complete the existing grounding, localized-language, recruiter-relevance, audit-metadata, and artifact-compatibility obligations before fresh production acceptance. Do not create a parallel OpenSpec change or add provider stages, services, arbitrary thresholds, or stylistic rejection gates.
+
 ## Capabilities
 
 ### New Capabilities

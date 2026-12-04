@@ -204,6 +204,10 @@ def test_writer_bullet_claims_keep_source_evidence_when_reordered() -> None:
         "Cut reporting time by 30%.",
         "Created dashboards across 44 markets.",
     ]
+    assert merged[0]["_bullet_evidence"] == {
+        "Cut reporting time by 30%.": ["ev-efficiency"],
+        "Created dashboards across 44 markets.": ["ev-markets"],
+    }
 
 def test_writer_bullet_claim_rejects_unlinked_or_wrong_metric_evidence() -> None:
     canonical = [{
@@ -262,6 +266,44 @@ def test_replay_preserves_evidence_linked_writer_order_in_final_markdown() -> No
     assert bullets == ["Cut reporting time by 30%.", "Created dashboards across 44 markets."]
     assert result["structured_cv"]["sections"]["experience"][0]["role"] == "Reporting Analyst"
     assert result["markdown"].index("Cut reporting time by 30%.") < result["markdown"].index("Created dashboards across 44 markets.")
+
+def test_replay_allows_writer_to_select_profile_evidence_beyond_initial_display_budget() -> None:
+    bullets = [
+        {"id": f"ev-{index}", "text": f"Delivered verified outcome {index} for regional teams."}
+        for index in range(1, 10)
+    ]
+    experience = {
+        "id": "exp-wide", "role": "Operations Analyst", "company": "Example",
+        "start": "2021", "bullets": bullets,
+    }
+    plan = {
+        "schema_version": "cv_content_plan_v1", "renderer_strategy": "mycvs_v1",
+        "section_policy": {}, "plan_fingerprint": "writer-wide-evidence",
+        "records_selected_for_render": {"experience": [experience]},
+    }
+    prompt = build_structured_generation_prompt(
+        jd={"title": "Operations Analyst"}, evidence=[], gap={}, template="",
+        profile={"name": "Test Candidate", "experiences": [experience]},
+        config={"cv": {"renderer": {"strategy": "mycvs_v1"}}}, content_plan=plan,
+    )
+    assert bullets[-1]["text"] in prompt
+    result = replay_cv_composition(
+        jd={"title": "Operations Analyst"},
+        profile={"name": "Test Candidate", "experiences": [experience]},
+        config={"cv": {"renderer": {"strategy": "mycvs_v1"}}},
+        content_plan=plan,
+        provider_output={"sections": {
+            "summary": {"text": "Operations analyst with grounded experience."},
+            "experience": [{"record_id": "exp-wide", "bullets": [
+                {"text": bullets[-1]["text"], "evidence_ids": ["ev-9"]},
+            ]}],
+        }},
+        lineage={"attempt_id": "writer-wide-evidence"},
+    )
+
+    assert result["status"] == "replayed"
+    assert result["structured_cv"]["sections"]["experience"][0]["bullets"] == [bullets[-1]["text"]]
+    assert bullets[-1]["text"] in result["markdown"]
 
 
 def test_canonical_merge_preserves_identity_and_quarantines_unknown_rows() -> None:
@@ -3767,10 +3809,16 @@ def test_trim_structured_cv_trims_excess_bullets_without_dropping_canonical_reco
     assert len(trimmed["sections"]["projects"][0]["bullets"]) == 2
     overflow = deepcopy(doc)
     overflow["sections"]["experience"][0]["bullets"] = [f"E{i}" for i in range(6)]
+    overflow["sections"]["experience"][0]["_bullet_evidence"] = {
+        f"E{i}": [f"ev-{i}"] for i in range(6)
+    }
     overflow["sections"]["projects"][0]["bullets"] = [f"P{i}" for i in range(4)]
     overflow, first_change = trim_structured_cv_for_page_fit(overflow, content_plan=plan)
     assert first_change == ["trimmed_bullet_experience:exp-1"]
     assert len(overflow["sections"]["experience"][0]["bullets"]) == 5
+    assert overflow["sections"]["experience"][0]["_bullet_evidence"] == {
+        f"E{i}": [f"ev-{i}"] for i in range(5)
+    }
     overflow, second_change = trim_structured_cv_for_page_fit(overflow, content_plan=plan)
     assert second_change == ["trimmed_bullet_projects:proj-1"]
     assert len(overflow["sections"]["projects"][0]["bullets"]) == 3
@@ -5172,3 +5220,80 @@ def test_language_proficiency_requirement_does_not_override_primary_jd_language(
     }, {"cv": {}})
 
     assert cv_generator_module._cv_language_label(resolved) == "German"
+
+
+def test_certificate_focus_empty_writer_selection_recovers_relevant_topics() -> None:
+    topics = [f"Topic {index}" for index in range(1, 9)]
+    certificates = [{"id": "cert-empty", "name": "Data Certificate", "focus_topics": topics}]
+    result = _normalize_structured_cv(
+        {"sections": {"summary": {"text": "Data analyst."}, "certifications": [
+            {"record_id": "cert-empty", "selected_focus_topics": []},
+        ]}},
+        jd={"title": "Data Analyst"}, evidence=[], profile={"certifications": certificates},
+        config={"cv": {"preset": "mycvs", "renderer": {"strategy": "mycvs_v1"}}},
+        fit_classification="strong", content_plan={"schema_version": "cv_content_plan_v1", "section_policy": {},
+            "records_selected_for_render": {"certifications": certificates}},
+    )
+
+    assert result["sections"]["certifications"][0]["focus_topics"] == topics[:6]
+
+
+def test_certificate_focus_unusable_selection_recovers_topics_without_invention() -> None:
+    topics = ["SQL", "Analytics"]
+    certificates = [{"id": "cert-valid", "name": "Data Certificate", "focus_topics": topics},
+                    {"id": "cert-empty", "name": "General Certificate", "focus_topics": []}]
+    result = _normalize_structured_cv(
+        {"sections": {"summary": {"text": "Data analyst."}, "certifications": [
+            {"record_id": "cert-valid", "selected_focus_topics": ["invented topic"]},
+            {"record_id": "cert-empty", "selected_focus_topics": ["invented topic"]},
+        ]}},
+        jd={"title": "Data Analyst"}, evidence=[], profile={"certifications": certificates},
+        config={"cv": {"preset": "mycvs", "renderer": {"strategy": "mycvs_v1"}}},
+        fit_classification="strong", content_plan={"schema_version": "cv_content_plan_v1", "section_policy": {},
+            "records_selected_for_render": {"certifications": certificates}},
+    )
+
+    projected = result["sections"]["certifications"]
+    assert projected[0]["focus_topics"] == topics
+    assert projected[1]["focus_topics"] == []
+    assert "missing_curriculum_evidence:certifications:cert-empty" in result["projection_diagnostics"]
+
+
+def test_bullet_fallback_preserves_authoritative_source_casing() -> None:
+    source = "Built ZephyrCRM pipelines for 44 regions."
+    canonical = [{
+        "canonical_record_id": "exp-casing", "role": "Analyst",
+        "_available_bullets": [{"text": source, "evidence_ids": ["ev-source"]}],
+        "_bullet_evidence": {source.casefold(): ["ev-source"]},
+        "bullets": [source],
+    }]
+
+    merged = _merge_canonical_section_records(
+        [{"record_id": "exp-casing", "bullets": [
+            {"text": "Managed 500 regions.", "evidence_ids": ["ev-source"]},
+        ]}], canonical, section_key="experience",
+    )
+
+    assert merged[0]["bullets"] == [source]
+
+
+def test_bullet_fallback_uses_writer_evidence_reference_order() -> None:
+    first = "Led ArgoDB migration for 20 teams."
+    second = "Built ZephyrCRM pipelines for 44 regions."
+    canonical = [{
+        "canonical_record_id": "exp-order", "role": "Analyst",
+        "_available_bullets": [
+            {"text": second, "evidence_ids": ["ev-second"]},
+            {"text": first, "evidence_ids": ["ev-first"]},
+        ],
+        "_bullet_evidence": {second.casefold(): ["ev-second"], first.casefold(): ["ev-first"]},
+        "bullets": [second, first],
+    }]
+
+    merged = _merge_canonical_section_records(
+        [{"record_id": "exp-order", "bullets": [
+            {"text": "Built ZephyrCRM pipelines for 500 regions.", "evidence_ids": ["ev-first", "ev-second"]},
+        ]}], canonical, section_key="experience",
+    )
+
+    assert merged[0]["bullets"] == [first]

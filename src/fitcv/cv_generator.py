@@ -2876,15 +2876,6 @@ def _merge_canonical_section_records(
                     if selected and selected not in selected_tags:
                         selected_tags.append(selected)
                 candidate["context"] = " · ".join(selected_tags[:3]) or None
-            if section_key == "certifications" and isinstance(generated_item.get("selected_focus_topics"), list):
-                allowed_topics = list(candidate.get("_available_focus_topics") or candidate.get("focus_topics") or [])
-                allowed_by_key = {str(value).casefold(): value for value in allowed_topics}
-                selected_topics = []
-                for value in generated_item["selected_focus_topics"]:
-                    selected = allowed_by_key.get(str(value).strip().casefold())
-                    if selected and selected not in selected_topics:
-                        selected_topics.append(selected)
-                candidate["focus_topics"] = selected_topics
             if "bullets" in generated_item:
                 canonical_bullets = list(candidate.get("bullets") or [])
                 raw_bullets = generated_item.get("bullets")
@@ -2895,22 +2886,30 @@ def _merge_canonical_section_records(
                         if not isinstance(source_bullet, dict):
                             continue
                         for source_id in source_bullet.get("evidence_ids") or []:
-                            source_by_id[str(source_id).strip().casefold()] = str(source_bullet.get("text") or "")
+                            source_by_id.setdefault(str(source_id).strip().casefold(), str(source_bullet.get("text") or ""))
                     if isinstance(source_map, dict):
                         for source_text, source_ids in source_map.items():
                             values = source_ids if isinstance(source_ids, (list, tuple, set)) else [source_ids]
+                            if isinstance(values, set):
+                                values = sorted(values, key=str)
                             for source_id in values:
-                                source_by_id[str(source_id).strip().casefold()] = str(source_text)
+                                source_by_id.setdefault(str(source_id).strip().casefold(), str(source_text))
                     linked_bullets: list[str] = []
                     seen_linked_bullets: set[str] = set()
+                    linked_bullet_evidence: dict[str, list[str]] = {}
                     for raw_bullet in raw_bullets:
                         if not isinstance(raw_bullet, dict):
                             continue
                         rewritten = _clean_prose_text(raw_bullet.get("text"))
                         if not rewritten:
                             continue
-                        cited_ids = {str(value).strip().casefold() for value in (raw_bullet.get("evidence_ids") or []) if str(value).strip()}
-                        source_texts = list(dict.fromkeys(source_by_id[value] for value in cited_ids if value in source_by_id))
+                        cited_ids = list(dict.fromkeys(
+                            str(value).strip().casefold()
+                            for value in (raw_bullet.get("evidence_ids") or []) if str(value).strip()
+                        ))
+                        source_texts = list(dict.fromkeys(
+                            source_by_id[value] for value in cited_ids if value in source_by_id
+                        ))
                         if not source_texts:
                             continue
                         source_text = " ".join(source_texts)
@@ -2954,7 +2953,13 @@ def _merge_canonical_section_records(
                         if key not in seen_linked_bullets:
                             linked_bullets.append(display_text)
                             seen_linked_bullets.add(key)
+                            linked_bullet_evidence[display_text] = cited_ids
+                        else:
+                            existing_ids = linked_bullet_evidence[display_text]
+                            linked_bullet_evidence[display_text] = list(dict.fromkeys(existing_ids + cited_ids))
                     cleaned_bullets = linked_bullets or canonical_bullets
+                    if linked_bullet_evidence:
+                        candidate["_bullet_evidence"] = linked_bullet_evidence
                 else:
                     cleaned_bullets = [
                         _normalize_mycvs_display_terms(bullet)
@@ -3011,10 +3016,10 @@ def _merge_canonical_section_records(
                     candidate.pop(prose_key, None)
                     if diagnostics is not None:
                         diagnostics.append(f"foreign_language_content:{section_key}:{record_id}:{prose_key}")
+        _trim_bullet_evidence(candidate)
         merged.append(candidate)
     for candidate in merged:
         candidate.pop("_source_evidence", None)
-        candidate.pop("_bullet_evidence", None)
         candidate.pop("_available_bullets", None)
         candidate.pop("_available_tags", None)
         candidate.pop("_available_focus_topics", None)
@@ -3048,6 +3053,16 @@ def _sort_mycvs_experience_chronologically(rows: list[dict[str, Any]]) -> list[d
         return int(match.group(1)) * 100 + int(match.group(2) or 1)
 
     return [item for _, item in sorted(enumerate(rows), key=lambda pair: (-start_key(pair[1]), pair[0]))]
+
+def _trim_bullet_evidence(item: dict[str, Any]) -> None:
+    associations = item.get("_bullet_evidence")
+    if not isinstance(associations, dict):
+        return
+    visible = {str(bullet).strip().casefold() for bullet in item.get("bullets") or []}
+    item["_bullet_evidence"] = {
+        text: ids for text, ids in associations.items()
+        if str(text).strip().casefold() in visible
+    }
 
 def _project_certificate_focus(
     item: dict[str, Any], relevance_tokens: set[str] | None = None, *, limit: int | None = 6
@@ -3342,11 +3357,20 @@ def _normalize_structured_cv(
                 == str(certificate.get("canonical_record_id") or "").casefold()
                 and isinstance(item.get("selected_focus_topics"), list)
             ), None)
-            if selection is not None:
-                certificate["focus_topics"] = list(dict.fromkeys(
-                    allowed[str(value).strip().casefold()] for value in selection
-                    if str(value).strip().casefold() in allowed
-                ))
+            selected_topics = list(dict.fromkeys(
+                allowed[str(value).strip().casefold()] for value in (selection or [])
+                if str(value).strip().casefold() in allowed
+            ))
+            if selected_topics:
+                certificate["focus_topics"] = selected_topics[:6]
+            elif allowed:
+                certificate["focus_topics"] = list(source.get("focus_topics") or [])[:6]
+            else:
+                certificate["focus_topics"] = []
+                if selection is not None:
+                    projection_diagnostics.append(
+                        f"missing_curriculum_evidence:certifications:{certificate.get('canonical_record_id') or 'unknown'}"
+                    )
     normalized["sections"]["publications"] = _normalize_publications_section(raw_sections, config=config)
     normalized["sections"]["languages"] = _normalize_languages_section(raw_sections, config=config)
     if projection_diagnostics:
@@ -5713,6 +5737,7 @@ def trim_structured_cv_for_page_fit(
                 if len(bullets) <= maximum:
                     continue
                 item["bullets"] = bullets[:-1]
+                _trim_bullet_evidence(item)
                 sections[section_key] = items
                 changes.append(f"trimmed_bullet_{section_key}:{_trim_item_identity(item)}")
                 break
@@ -5739,6 +5764,7 @@ def trim_structured_cv_for_page_fit(
                 if len(bullets) <= floor:
                     continue
                 item["bullets"] = bullets[:-1]
+                _trim_bullet_evidence(item)
                 sections[section_key] = items
                 changes.append(f"trimmed_bullet_{section_key}:{_trim_item_identity(item)}")
                 break

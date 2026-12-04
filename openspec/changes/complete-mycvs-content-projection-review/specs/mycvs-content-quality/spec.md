@@ -272,23 +272,31 @@ Display normalization SHALL preserve recognized technical spelling, acronyms, of
 
 
 ### Requirement: Writer selections survive composition and final structural validation
-The composition boundary SHALL resolve writer-selected bullets and display items against the same complete authorized inventories supplied to the writer. It SHALL preserve supported selections and ordering within existing display budgets and SHALL validate the final output without requiring canonical inventory counts or wording.
+The composition boundary SHALL resolve writer selections against complete authorized inventories, preserve supported subsets and order, and recover relevant authorized content when a selection is unusable. Validation SHALL enforce authorization and structure without requiring canonical inventory counts or wording.
 
 #### Scenario: Evidence beyond initial display projection survives
 - **WHEN** the writer selects an authorized same-record claim outside the initial display projection
-- **THEN** composition resolves its evidence reference and the selected claim can appear in final Markdown within output budgets
+- **THEN** composition resolves its evidence reference from the complete inventory and the selected claim can appear in final Markdown within output budgets
 
-#### Scenario: Certificate Focus selection is a subset
-- **WHEN** the writer selects a valid subset, including an empty subset, from the complete authorized Focus inventory
-- **THEN** final Markdown validation accepts the chosen subset without requiring the source topic count
+#### Scenario: Certificate Focus selection is an authorized subset
+- **WHEN** the writer selects one or more authorized Focus topics from the complete inventory
+- **THEN** composition preserves that subset without requiring the source topic count and displays no more than six
 
-#### Scenario: Unusable Focus selection falls back safely
-- **WHEN** the writer selection is empty or unusable while authorized topics exist
-- **THEN** composition uses only grounded fallback topics or emits an item diagnostic without inventing topics
+#### Scenario: Empty or unusable Focus selection recovers relevant topics
+- **WHEN** the writer selects no authorized Focus topics while curriculum evidence exists
+- **THEN** composition selects the most relevant authorized topics using existing job relevance and does not rely on validator failure to repair the output
+
+#### Scenario: Missing curriculum evidence is diagnosed without invention
+- **WHEN** a certificate has no authorized curriculum topics and writer selection is empty or unusable
+- **THEN** Focus remains absent and composition records an item-scoped diagnostic without inventing topics
 
 #### Scenario: Writer-selected Skills order is retained
 - **WHEN** the writer orders authorized Skills by relevance
 - **THEN** composition preserves that order within existing taxonomy and display limits
+
+#### Scenario: Evidence text and references remain stable
+- **WHEN** composition resolves multiple ordered evidence references or trims a claim for page fit
+- **THEN** original source text and the accepted claim-to-evidence associations remain deterministic and available for validation and audit
 
 ### Requirement: Output language follows application intent end to end
 The existing generation pipeline SHALL resolve CV language from explicit application-language intent or primary substantive JD language, without treating language proficiency requirements as output-language instructions. The resolved language SHALL govern narrative composition and localized presentation while preserving official identities and recognized technical terminology.

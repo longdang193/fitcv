@@ -32,3 +32,14 @@ A synchronized renderer release SHALL update the release manifest in the same ch
 #### Scenario: Renderer sync without manifest update is rejected
 - **WHEN** a bundled renderer asset changes without its corresponding release hash update
 - **THEN** integrity validation reports the mismatch and no render is accepted under stale release identity
+
+### Requirement: Audit metadata describes accepted rendered content
+Persisted CV metadata SHALL identify the accepted structured content and final displayed content separately, retaining the authorized content plan and stable evidence associations needed to reproduce composition.
+
+#### Scenario: Displayed selection differs from canonical inventory
+- **WHEN** the writer selects an authorized subset or composition recovers a grounded fallback
+- **THEN** audit metadata records the actual accepted and displayed selection without replacing the original authorization inventory
+
+#### Scenario: Incompatible artifacts are not reused
+- **WHEN** writer, composition, or presentation contract identity changes
+- **THEN** only incompatible descendants are recomputed and compatible upstream analysis and evidence remain reusable

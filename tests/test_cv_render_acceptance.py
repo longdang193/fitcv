@@ -37,7 +37,7 @@ def test_project_tags_are_atomic_bounded_and_project_description_survives() -> N
         ["Capabilities: automation", "Methods: CI/CD", "Domains: finance", "Technologies: SQL", "SQL"]
     )
     assert evidence == ["Capabilities: automation", "Methods: CI/CD", "Domains: finance", "Technologies: SQL", "SQL"]
-    assert selected == ["automation", "CI/CD", "finance"]
+    assert selected == ["Automation", "CI/CD", "Finance"]
 
     sections = _canonical_profile_sections(
         {"projects": [{"id": "p1", "name": "Project", "description": "Built finance automation.",
@@ -46,7 +46,7 @@ def test_project_tags_are_atomic_bounded_and_project_description_survives() -> N
         config=CONFIG,
     )
     assert sections["projects"][0]["overview"] == "Built finance automation."
-    assert sections["projects"][0]["context"] == "automation · CI/CD · finance"
+    assert sections["projects"][0]["context"] == "Automation · CI/CD · Finance"
 
 
 def _build_fixture(*, experience_count: int, bullets_per_experience: int, include_optional: bool) -> dict[str, Any]:
