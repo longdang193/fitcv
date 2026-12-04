@@ -1701,6 +1701,13 @@ def test_control_plane_schema_rejects_unversioned_existing_database() -> None:
             sqlite_store._ensure_control_plane_schema(conn)
 
         assert exc_info.value.code == "database_schema_incompatible"
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='local_pipeline_runs'"
+        ).fetchone() == ("local_pipeline_runs",)
+        assert conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='candidate_profiles'"
+        ).fetchone() is None
 
 
 def test_control_plane_schema_rejects_previous_version_database() -> None:
@@ -4928,6 +4935,7 @@ def test_cv_version_quality_warnings_round_trip() -> None:
     run_job_id = _create_normalized_run_with_jobs(
         "run-cv-warnings", [{"title": "Warning Job", "job_url": "https://example.com/warning"}]
     )[0]
+    pdf_bytes = b"%PDF-1.7\nquality warning fixture\n"
     envelope = {
         "contract_version": "1",
         "artifact_version_id": "cv-warning-1",
@@ -4941,11 +4949,13 @@ def test_cv_version_quality_warnings_round_trip() -> None:
             "renderer_status": "rendered",
             "page_count": 1,
             "page_fit_status": "pass",
-            "artifact_checksum": "a" * 64,
+            "artifact_checksum": hashlib.sha256(pdf_bytes).hexdigest(),
             "content_sha256": hashlib.sha256(b"# Warning CV").hexdigest(),
             "template_sha256": "c" * 64,
             "render_config_fingerprint": "d" * 64,
             "renderer_contract_version": "fitcv_native_render_v1",
+            "native_page_geometry": "A4",
+            "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
         },
     }
     sqlite_store.insert_cv_version_row({
@@ -4953,6 +4963,9 @@ def test_cv_version_quality_warnings_round_trip() -> None:
         "run_job_id": run_job_id,
         "generation_status": "generated",
         "cv_markdown": "# Warning CV",
+        "content_checksum": hashlib.sha256(b"# Warning CV").hexdigest(),
+        "pdf_content_checksum": hashlib.sha256(pdf_bytes).hexdigest(),
+        "pdf_content_blob": pdf_bytes,
         "quality_warnings_json": json.dumps(envelope),
     })
 
@@ -4960,6 +4973,7 @@ def test_cv_version_quality_warnings_round_trip() -> None:
     assert version["quality_warnings"]["evidence_state"] == "passed"
     assert version["quality_warnings"]["trace_id"] == envelope["trace_id"]
     assert version["quality_warnings"]["render_proof"] == envelope["render_proof"]
+    assert version["quality_warnings"]["render_proof"]["page_geometry"] == envelope["render_proof"]["page_geometry"]
     assert version["quality_warnings"]["outcome"] == envelope["outcome"]
     assert version["quality_warnings"]["warnings"] == envelope["warnings"]
     assert version["outcome_status"] == "generated"

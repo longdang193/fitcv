@@ -143,7 +143,7 @@ from fitcv_cp.run_artifact_contracts import (
     run_attempt_payload_v1,
     run_mode_label,
     require_payload_keys,
-    render_proof_is_verified,
+    verify_render_proof,
     stable_json_dumps,
     stable_sha256_fingerprint,
     string_or_none,
@@ -1014,16 +1014,12 @@ def execute_cv_regenerate_once(
         markdown = str(generation.get("markdown_final") or "")
         content = markdown.encode("utf-8") if generation_status in {"generated", "review_required", "pdf_failed"} else None
         content_checksum = hashlib.sha256(content).hexdigest() if content is not None else None
-        pdf_verified = bool(
-            pdf_content
-            and render_proof_is_verified(
-                generation.get("render_acceptance"),
-                content_checksum=content_checksum,
-            )
-            and hashlib.sha256(pdf_content).hexdigest() == str(
-                (generation.get("render_acceptance") or {}).get("artifact_checksum") or ""
-            )
+        proof_verification = verify_render_proof(
+            generation.get("render_acceptance"),
+            content_checksum=content_checksum,
+            artifact_bytes=pdf_content,
         )
+        pdf_verified = bool(pdf_content and proof_verification.verified)
         pdf_status = (
             "generated"
             if pdf_verified
@@ -1031,7 +1027,7 @@ def execute_cv_regenerate_once(
             if content is not None
             else "pending"
         )
-        pdf_error_code = None if pdf_verified or content is None else "render_proof_incomplete"
+        pdf_error_code = None if pdf_verified or content is None else proof_verification.reason
         pdf_error_message = (
             None
             if pdf_verified or content is None
@@ -1057,6 +1053,7 @@ def execute_cv_regenerate_once(
             run_job_id=run_job_id,
             trace_id=generation.get("trace_id"),
             render_acceptance=generation.get("render_acceptance"),
+            artifact_bytes=pdf_content,
             trim_count=generation.get("trim_count", generation.get("trim_attempt_count", 0)),
         )
         terminal = update_cv_version(
@@ -1082,6 +1079,8 @@ def execute_cv_regenerate_once(
                 "submission_clearance": submission_clearance,
                 "pdf_filename": f"fitcv-cv-{reserved_version_id}.pdf" if pdf_content else None,
                 "pdf_media_type": "application/pdf" if pdf_content else None,
+                "pdf_content_length": len(pdf_content) if pdf_content is not None else None,
+                "pdf_content_checksum": hashlib.sha256(pdf_content).hexdigest() if pdf_content is not None else None,
                 "pdf_content_blob": pdf_content,
             },
             error_code=(str((generation.get("error") or {}).get("stage") or "") or None),
@@ -1697,6 +1696,7 @@ def _build_cv_generation_debug_payload(
             trace_id=record.get("trace_id"),
             page_fit_status=record.get("page_fit_status"),
             render_acceptance=record.get("render_acceptance"),
+            content_checksum=record.get("content_checksum"),
             artifact_bytes=(
                 Path(str((record.get("render_acceptance") or {}).get("artifact_pdf_path"))).read_bytes()
                 if Path(str((record.get("render_acceptance") or {}).get("artifact_pdf_path") or "")).is_file()
@@ -1710,13 +1710,13 @@ def _build_cv_generation_debug_payload(
             content_acceptance=True,
             page_fit_status=record.get("page_fit_status"),
             render_acceptance=record.get("render_acceptance"),
+            content_checksum=record.get("content_checksum"),
             artifact_bytes=(
                 Path(str((record.get("render_acceptance") or {}).get("artifact_pdf_path"))).read_bytes()
                 if Path(str((record.get("render_acceptance") or {}).get("artifact_pdf_path") or "")).is_file()
                 else None
             ),
         )
-        and render_proof_is_verified(record.get("render_acceptance"), content_checksum=record.get("content_checksum"))
     ]
     existing_events = [
         item for item in list(summary.get("accepted_artifact_events") or [])

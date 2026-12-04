@@ -80,6 +80,7 @@ def test_render_prompt_cv_generation_write_includes_sections() -> None:
         "cv_generation.write.v1",
         {
             "title": "Data Analyst",
+            "job_context": "Primary job description context.",
             "required_skills": "SQL, Python",
             "selected_evidence": "- Experience",
             "evidence_usage_guidance": "- Use evidence",
@@ -101,6 +102,7 @@ def test_render_prompt_cv_generation_structured_write_includes_schema() -> None:
         "cv_generation.structured_write.v1",
         {
             "title": "Data Analyst",
+            "job_context": "Primary job description context.",
             "required_skills": "SQL, Python",
             "selected_evidence": "- Experience",
             "allowed_skills": "SQL, Python",
@@ -124,7 +126,7 @@ def test_structured_cv_writer_guides_concise_grounded_project_descriptions() -> 
     rendered = render_prompt(
         "cv_generation.structured_write.v1",
         {
-            "title": "Data Analyst", "required_skills": "SQL, Python",
+            "title": "Data Analyst", "job_context": "Primary job description context.", "required_skills": "SQL, Python",
             "selected_evidence": "- Project evidence", "allowed_skills": "SQL, Python",
             "allowed_certifications": "(none)", "evidence_usage_guidance": "- Use evidence",
             "analysis_summary": "Selected evidence count: 2", "constraints": "Do not invent claims.",
@@ -233,6 +235,7 @@ tags:
             "cv_generation.structured_write.v1",
             {
                 "title": "Data Analyst",
+                "job_context": "Primary job description context.",
                 "required_skills": "SQL",
                 "selected_evidence": "- Evidence",
                 "allowed_skills": "SQL",

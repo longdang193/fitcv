@@ -597,8 +597,8 @@ def test_packaged_local_pages_encode_approved_ui_states(local_client: TestClient
     assert "Pipeline Prompts" in prompts and "Synonym Prompts" in prompts
     assert '<option value="default">Default</option>' in prompts
     assert '<option value="custom">Custom</option>' in prompts
-    assert 'maxlength="4000"' in prompts
-    assert "3600" in prompts and "Character limit reached." in prompts
+    assert 'maxlength="16000"' in prompts
+    assert "14400" in prompts and "Character limit reached." in prompts
     assert "Discard unsaved prompt changes?" in prompts
     assert "prompt_configuration_revision_conflict" in prompts
 

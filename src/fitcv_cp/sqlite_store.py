@@ -15016,6 +15016,7 @@ def _cv_projection(
             (row["version_id"],),
         ).fetchone()
     item = dict(row)
+    pdf_artifact_bytes = item.get("pdf_content_blob")
     item.pop("content_blob", None)
     item.pop("pdf_content_blob", None)
     item["cv_structured"] = _decode_json_or_none(item.get("cv_structured_json"))
@@ -15036,6 +15037,7 @@ def _cv_projection(
         else (raw_quality_warnings or {}).get("render_acceptance")
         if isinstance(raw_quality_warnings, dict)
         else None,
+        artifact_bytes=bytes(pdf_artifact_bytes) if pdf_artifact_bytes is not None else None,
         trim_count=(raw_quality_warnings or {}).get("trim_count", 0)
         if isinstance(raw_quality_warnings, dict)
         else 0,
@@ -15146,7 +15148,7 @@ _ARTIFACT_METADATA_LIMIT = 4096
 _ARTIFACT_VALIDATION_KEYS = {
     "valid", "missing_sections", "failed_rule_ids", "first_failing_section_key",
     "status", "quality_flags", "markdown_quality_review_flags", "diagnostic_code",
-    "validation_execution_failed",
+    "validation_execution_failed", "attempt_type", "retry_reason", "validation_outcome",
 }
 _ARTIFACT_RENDER_KEYS = {
     "render_status", "renderer_status", "page_count", "page_fit_status", "artifact_checksum",

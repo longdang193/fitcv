@@ -4025,6 +4025,18 @@ def _generate_fresh_from_analysis(
             attempt_kind="initial" if attempt_index == 1 else ("repair" if repair_targets else "regeneration"),
         )
         if artifact_capture is not None:
+            artifact_validation = dict(result[2]) if isinstance(result[2], dict) else {}
+            artifact_validation.update(
+                {
+                    "attempt_type": attempt_trace["attempt_type"],
+                    "retry_reason": attempt_trace["retry_reason"] or "not_applicable",
+                    "validation_outcome": (
+                        "failed" if artifact_validation.get("validation_execution_failed")
+                        else "accepted" if artifact_validation.get("valid") else "rejected"
+                    ),
+                    "failed_rule_ids": list(artifact_validation.get("failed_rule_ids") or []),
+                }
+            )
             artifact_capture(
                 {
                     "attempt_id": str(
@@ -4037,7 +4049,7 @@ def _generate_fresh_from_analysis(
                     "attempt_kind": "initial" if attempt_index == 1 else ("repair" if repair_targets else "regeneration"),
                     "markdown": result[1],
                     "structured_cv": result[0],
-                    "validation": result[2],
+                    "validation": artifact_validation,
                 }
             )
         if result[3] is not None:

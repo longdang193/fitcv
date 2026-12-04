@@ -19,7 +19,9 @@ from __future__ import annotations
 import datetime
 import hashlib
 import json as _json
+import math
 import re
+from dataclasses import dataclass
 from typing import Any
 
 from fitcv.contracts import (
@@ -124,12 +126,15 @@ def accepted_cv_artifact_event_v1(
     ).strip().lower()
     if normalized_render_acceptance.get("page_count") != 1 or render_page_fit_status != "pass":
         raise ValueError("accepted_cv_artifact final artifact acceptance failed")
-    if not render_proof_is_verified(
+    proof_verification = verify_render_proof(
         normalized_render_acceptance,
         content_checksum=content_checksum,
         artifact_bytes=artifact_bytes,
-    ):
-        raise ValueError("accepted_cv_artifact final artifact render proof incomplete")
+    )
+    if not proof_verification.verified:
+        raise ValueError(
+            f"accepted_cv_artifact final artifact render proof incomplete: {proof_verification.reason}"
+        )
     return {
         "schema_version": ACCEPTED_CV_ARTIFACT_SCHEMA_VERSION,
         "final_artifact_contract_version": (
@@ -156,12 +161,54 @@ def accepted_cv_artifact_event_v1(
         "generation_input_fingerprint": str(generation_input_fingerprint or "").strip() or None,
         "attempt_id": str(attempt_id or "").strip() or None,
         "page_fit_status": normalized_page_fit_status,
-        "render_acceptance": normalized_render_acceptance,
-        "render_proof_status": (
-            "verified" if _render_acceptance_is_verified(normalized_render_acceptance) else "incomplete"
-        ),
+        "render_acceptance": _sanitized_render_acceptance(normalized_render_acceptance),
+        "artifact_pdf_sha256": hashlib.sha256(bytes(artifact_bytes)).hexdigest(),
+        "artifact_pdf_byte_length": len(bytes(artifact_bytes)),
+        "render_proof_status": "verified",
     }
 
+
+_RENDER_ACCEPTANCE_SAFE_FIELDS = frozenset(
+    {
+        "artifact_id", "artifact_pdf_id", "artifact_markdown_id", "artifact_byte_length",
+        "artifact_checksum", "artifact_content_sha256", "content_sha256", "template_sha256",
+        "render_config_fingerprint", "renderer_contract_version", "renderer_strategy",
+        "renderer_path", "renderer_status", "render_status", "page_count", "page_fit_status",
+        "page_geometry", "native_page_geometry", "final_artifact_contract_version",
+        "handoff_fingerprint", "converter_revision", "stylesheet_revision", "external_renderer_requested",
+        "external_release_status", "expected_text_status", "record_visibility_status",
+        "reference_layout_status", "reference_pdf_sha256", "reference_layout_fingerprint",
+        "diagnostic_code", "error_code",
+    }
+)
+
+
+def _sanitized_render_acceptance(value: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    sanitized = {key: value[key] for key in _RENDER_ACCEPTANCE_SAFE_FIELDS if key in value}
+    geometry = sanitized.get("page_geometry")
+    if isinstance(geometry, dict):
+        sanitized["page_geometry"] = {
+            key: geometry[key]
+            for key in ("pages", "width", "height", "rotation")
+            if key in geometry
+            and isinstance(geometry[key], (int, float))
+            and math.isfinite(float(geometry[key]))
+        }
+    else:
+        sanitized.pop("page_geometry", None)
+    for key in ("renderer_path", "renderer_strategy", "converter_revision", "stylesheet_revision", "artifact_id", "artifact_pdf_id", "artifact_markdown_id"):
+        candidate = str(sanitized.get(key) or "")
+        if candidate and not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", candidate):
+            sanitized.pop(key, None)
+    for key in ("diagnostic_code", "error_code"):
+        if key not in sanitized:
+            continue
+        code = str(sanitized.get(key) or "")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", code):
+            sanitized.pop(key, None)
+    return sanitized
 
 def _render_acceptance_is_verified(value: Any) -> bool:
     if not isinstance(value, dict):
@@ -199,17 +246,74 @@ def render_proof_is_verified(
     content_checksum: str | None = None,
     artifact_bytes: bytes | None = None,
 ) -> bool:
-    if not _render_acceptance_is_verified(value):
-        return False
-    if content_checksum is None:
-        content_matches = True
-    else:
-        content_matches = str(value.get("content_sha256") or "").strip().lower() == str(content_checksum).strip().lower()
-    if not content_matches:
-        return False
+    return verify_render_proof(
+        value,
+        content_checksum=content_checksum,
+        artifact_bytes=artifact_bytes,
+    ).verified
+
+
+@dataclass(frozen=True)
+class RenderProofVerification:
+    verified: bool
+    reason: str | None = None
+
+
+def verify_render_proof(
+    value: dict[str, Any] | None,
+    *,
+    content_checksum: str | None = None,
+    artifact_bytes: bytes | None = None,
+) -> RenderProofVerification:
+    if not isinstance(value, dict):
+        return RenderProofVerification(False, "missing_proof")
+    renderer_contract_version = str(value.get("renderer_contract_version") or "").strip()
+    if not renderer_contract_version:
+        return RenderProofVerification(False, "incomplete_proof")
+    if renderer_contract_version not in _RECOGNIZED_RENDER_CONTRACT_VERSIONS:
+        return RenderProofVerification(False, "renderer_identity_mismatch")
+    if str(value.get("render_status") or "").strip().lower() != "pass":
+        return RenderProofVerification(False, "render_check_failed")
+    try:
+        if int(value.get("page_count") or 0) != 1 or str(value.get("page_fit_status") or "").strip().lower() != "pass":
+            return RenderProofVerification(False, "page_check_failed")
+        proof_complete = _render_acceptance_is_verified(value)
+    except (TypeError, ValueError):
+        return RenderProofVerification(False, "incomplete_proof")
+    if str(value.get("native_page_geometry") or "").strip().upper() == "A4":
+        geometry = value.get("page_geometry")
+        try:
+            width = float(geometry["width"])
+            height = float(geometry["height"])
+            pages = int(geometry["pages"])
+            geometry_passes = (
+                pages == 1
+                and math.isfinite(width)
+                and math.isfinite(height)
+                and abs(width - 595.28) <= 2
+                and abs(height - 841.89) <= 2
+            )
+        except (KeyError, TypeError, ValueError):
+            geometry_passes = False
+        if not geometry_passes:
+            return RenderProofVerification(False, "page_check_failed")
+    if renderer_contract_version == MYCVS_EXTERNAL_RENDER_CONTRACT_VERSION:
+        if any(
+            str(value.get(field) or "").strip().lower() == "fail"
+            for field in ("external_release_status", "expected_text_status")
+        ):
+            return RenderProofVerification(False, "render_check_failed")
+        if str(value.get("record_visibility_status") or "").strip().lower() == "fail":
+            return RenderProofVerification(False, "visibility_check_failed")
+    if not proof_complete:
+        return RenderProofVerification(False, "incomplete_proof")
+    if content_checksum is not None and str(value.get("content_sha256") or "").strip().lower() != str(content_checksum).strip().lower():
+        return RenderProofVerification(False, "markdown_hash_mismatch")
     if artifact_bytes is None:
-        return True
-    return hashlib.sha256(bytes(artifact_bytes)).hexdigest() == str(value.get("artifact_checksum") or "").strip().lower()
+        return RenderProofVerification(False, "missing_pdf_bytes")
+    if hashlib.sha256(bytes(artifact_bytes)).hexdigest() != str(value.get("artifact_checksum") or "").strip().lower():
+        return RenderProofVerification(False, "pdf_hash_mismatch")
+    return RenderProofVerification(True)
 
 
 def build_final_cv_evidence_envelope(
@@ -221,6 +325,7 @@ def build_final_cv_evidence_envelope(
     run_job_id: str | None,
     trace_id: str | None,
     render_acceptance: dict[str, Any] | None,
+    artifact_bytes: bytes | None = None,
     trim_count: Any = 0,
     outcome: Any = None,
     warnings: Any = None,
@@ -231,7 +336,8 @@ def build_final_cv_evidence_envelope(
     normalized_stored_content_checksum = str(stored_content_checksum or "").strip().lower() or None
     normalized_run_job_id = str(run_job_id or "").strip() or None
     normalized_trace_id = str(trace_id or "").strip() or None
-    proof = dict(render_acceptance) if isinstance(render_acceptance, dict) else None
+    raw_proof = dict(render_acceptance) if isinstance(render_acceptance, dict) else None
+    proof = _sanitized_render_acceptance(raw_proof)
     page_count = int(proof.get("page_count") or 0) if proof else None
     page_fit_status = str((proof or {}).get("page_fit_status") or "").strip().lower() or None
     render_status = str((proof or {}).get("render_status") or "").strip().lower() or None
@@ -245,11 +351,16 @@ def build_final_cv_evidence_envelope(
         and normalized_content_checksum == normalized_stored_content_checksum
     )
     proof_content_matches = bool(
-        proof
+        raw_proof
         and normalized_content_checksum
-        and str(proof.get("content_sha256") or "").strip().lower() == normalized_content_checksum
+        and str(raw_proof.get("content_sha256") or "").strip().lower() == normalized_content_checksum
     )
-    proof_complete = bool(proof and _render_acceptance_is_verified(proof) and proof_content_matches)
+    proof_verification = verify_render_proof(
+        raw_proof,
+        content_checksum=normalized_content_checksum,
+        artifact_bytes=artifact_bytes,
+    )
+    proof_complete = proof_verification.verified and proof_content_matches
     warning_items = warnings if isinstance(warnings, (list, tuple)) else []
     normalized_warnings = [str(item).strip() for item in warning_items if str(item).strip()]
     normalized_outcome = str(outcome or "").strip() or None
@@ -269,6 +380,9 @@ def build_final_cv_evidence_envelope(
         "page_fit_status": page_fit_status,
         "render_status": render_status,
         "artifact_checksum": artifact_checksum,
+        "artifact_pdf_sha256": hashlib.sha256(bytes(artifact_bytes)).hexdigest() if artifact_bytes is not None else None,
+        "artifact_pdf_byte_length": len(bytes(artifact_bytes)) if artifact_bytes is not None else None,
+        "render_proof_rejection_reason": proof_verification.reason,
         "render_proof": proof,
         "outcome": normalized_outcome,
         "warnings": normalized_warnings,
@@ -571,6 +685,7 @@ def build_accepted_cv_effort_projection(
                 "final_artifact_contract_version": artifact.get("final_artifact_contract_version"),
                 "page_fit_status": artifact.get("page_fit_status"),
                 "render_acceptance": artifact.get("render_acceptance"),
+                "render_proof_status": artifact.get("render_proof_status"),
             }
             for artifact in deduplicated_artifacts
         ]
@@ -654,7 +769,10 @@ def build_accepted_cv_effort_projection(
         output_summary = dict(trace.get("output_summary") or {})
         content_plan = dict(trace.get("cv_content_plan") or {})
         artifact_render_acceptance = dict(action.get("render_acceptance") or {})
-        artifact_render_verified = _render_acceptance_is_verified(artifact_render_acceptance)
+        artifact_render_verified = (
+            str(action.get("render_proof_status") or "").strip().lower() == "verified"
+            and _render_acceptance_is_verified(artifact_render_acceptance)
+        )
         page_fit_candidates = (
             artifact_render_acceptance.get("page_fit_status") if artifact_render_verified else None,
             action.get("page_fit_status") if artifact_render_verified else None,

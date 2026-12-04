@@ -73,7 +73,7 @@ from fitcv.agentic_cv_generation import (
     transition_cv_generation_persistence_failed,
 )
 from fitcv.cv_generator import final_artifact_acceptance_passes
-from fitcv_cp.run_artifact_contracts import render_proof_is_verified
+from fitcv_cp.run_artifact_contracts import render_proof_is_verified, verify_render_proof
 from fitcv.candidate import (
     canonical_candidate_checksum,
     converge_candidate_profile_for_runtime,
@@ -5583,12 +5583,14 @@ def run_pipeline(
                 "generated" if canonical_status == "accepted" else canonical_status
             )
             content_checksum = hashlib.sha256(cv.encode("utf-8")).hexdigest() if cv else None
-            pdf_verified = render_proof_is_verified(
+            proof_verification = verify_render_proof(
                 render_acceptance,
                 content_checksum=content_checksum,
+                artifact_bytes=pdf_content,
             )
+            pdf_verified = proof_verification.verified
             pdf_status = "generated" if pdf_verified else "failed" if cv else "pending"
-            pdf_error_code = None if pdf_verified or not cv else "render_proof_incomplete"
+            pdf_error_code = None if pdf_verified or not cv else proof_verification.reason
             version["pdf_status"] = pdf_status
             version["pdf_error_code"] = pdf_error_code
             if pdf_content:

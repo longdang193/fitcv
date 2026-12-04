@@ -61,3 +61,41 @@ A retained certificate with missing or unavailable curriculum SHALL receive an i
 #### Scenario: Certificate has no curriculum and no writer selection
 - **WHEN** a certificate is retained, no authorized curriculum is available, and no Focus selection is returned
 - **THEN** audit records missing curriculum evidence for that certificate without adding topics or blocking the CV
+
+
+### Requirement: Render proof has one byte-verified decision contract
+Every managed PDF acceptance decision SHALL use one shared verification operation returning a result and stable rejection reason. It SHALL distinguish proof, content/PDF checksum, byte, renderer identity, render, page-fit, geometry, expected-text, and visibility failures. Metadata alone SHALL NOT verify a PDF. Worker, pipeline, final acceptance, and evidence envelopes SHALL report the same result and reason.
+
+#### Scenario: Metadata without artifact bytes is rejected
+- **WHEN** render metadata claims success but the managed PDF bytes are unavailable
+- **THEN** verification fails with the missing-PDF-bytes reason and no consumer marks the artifact generated or verified
+
+#### Scenario: Content or PDF checksum differs
+- **WHEN** proof content identity differs from persisted Markdown or actual PDF bytes differ from the recorded PDF checksum
+- **THEN** verification returns the corresponding checksum-mismatch reason and all managed consumers report that same failure
+
+#### Scenario: Renderer identity or acceptance checks fail
+- **WHEN** renderer identity differs from the proof or render/page/geometry/visibility checks fail
+- **THEN** verification returns the specific identity or check failure and retains the artifact as unverified
+
+### Requirement: Render diagnostics and generation attempts are privacy-safe and distinguishable
+Managed records SHALL retain sanitized renderer identity, diagnostic codes, checksums, artifact IDs, page geometry, and proof outcomes. Telemetry SHALL distinguish writer calls, transport retries, replay, deterministic repair/trim, and rendering, with attempt number/kind, retry reason, validation outcome, and applicable rule IDs. Raw CV/JD, prompts, responses, and credentials SHALL NOT enter general diagnostics.
+
+#### Scenario: Render failure remains diagnosable
+- **WHEN** managed rendering or proof verification fails
+- **THEN** persisted diagnostics identify the render/proof failure category and safe identity/geometry/checksum fields without storing private document or provider content
+
+#### Scenario: Writer retry and deterministic recovery are not conflated
+- **WHEN** generation performs multiple writer calls, transport retries, replay, local repair, trimming, or rendering
+- **THEN** persisted attempt records identify each kind and its validation/retry reason without reporting them as one undifferentiated attempt count
+
+### Requirement: Render-only recovery preserves source content and avoids provider work
+The existing recovery boundary SHALL rerender persisted content-valid Markdown only when matching structured content and source identity are available. It SHALL render exact Markdown bytes, bind proof to the source checksum and renderer identity, and make zero provider calls. Missing or mismatched inputs SHALL stop with a diagnostic; recovery SHALL NOT regenerate or replay changed content.
+
+#### Scenario: Valid persisted artifact is rerendered without provider calls
+- **WHEN** content-valid Markdown and matching structured content are available for recovery
+- **THEN** the renderer receives byte-identical Markdown, the resulting PDF proof references the same source checksum, and provider invocation count is zero
+
+#### Scenario: Recovery source is missing or incompatible
+- **WHEN** persisted Markdown, matching structured content, or compatible artifact identity is unavailable
+- **THEN** render-only recovery stops with a specific diagnostic and does not invoke a provider or alter source content

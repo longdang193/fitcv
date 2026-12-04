@@ -11,6 +11,7 @@ tags:
 """
 
 import json
+import hashlib
 import pytest
 
 from fitcv_cp.run_artifact_contracts import (
@@ -31,12 +32,16 @@ from fitcv_cp.run_artifact_contracts import (
     accepted_cv_artifact_event_v1 as _accepted_cv_artifact_event_v1,
     collect_normalized_generation_traces,
     render_proof_is_verified,
+    verify_render_proof,
 )
+
+PDF_BYTES = b"%PDF-1.7\nartifact fixture\n"
 
 
 def accepted_cv_artifact_event_v1(**kwargs):
     kwargs.setdefault("page_fit_status", "pass")
     kwargs.setdefault("render_acceptance", dict(_native_render_proof()))
+    kwargs.setdefault("artifact_bytes", PDF_BYTES)
     return _accepted_cv_artifact_event_v1(**kwargs)
 
 
@@ -46,7 +51,7 @@ def _native_render_proof(*, page_count: int = 1, render_status: str = "pass") ->
         "renderer_status": "rendered",
         "page_count": page_count,
         "page_fit_status": "pass" if page_count == 1 else "fail",
-        "artifact_checksum": "a" * 64,
+        "artifact_checksum": hashlib.sha256(PDF_BYTES).hexdigest(),
         "content_sha256": "b" * 64,
         "template_sha256": "c" * 64,
         "render_config_fingerprint": "d" * 64,
@@ -63,6 +68,7 @@ def test_final_cv_evidence_envelope_accepts_identity_bound_native_proof() -> Non
         run_job_id="job-1",
         trace_id="trace-1",
         render_acceptance=_native_render_proof(),
+        artifact_bytes=PDF_BYTES,
         trim_count=1,
         outcome="warning",
         warnings=["missing_nonessential_requirement"],
@@ -109,6 +115,60 @@ def test_final_cv_evidence_envelope_rejects_stale_or_invalid_proof(
 
     assert envelope["evidence_state"] == expected_state
 
+def test_render_proof_verifies_only_when_pdf_bytes_match_recorded_checksum() -> None:
+    assert verify_render_proof(
+        _native_render_proof(), content_checksum="b" * 64, artifact_bytes=PDF_BYTES
+    ).verified
+
+
+def test_render_proof_persistence_keeps_safe_diagnostics_and_drops_paths_and_payloads() -> None:
+    proof = {
+        **_native_render_proof(),
+        "renderer_path": "native_pandoc_xelatex",
+        "diagnostic_code": "reference_layout_failed",
+        "native_page_geometry": "A4",
+        "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
+        "artifact_pdf_path": r"C:\\private\\candidate.pdf",
+        "error_message": "candidate email private@example.com",
+        "release_manifest": {"candidate": "private@example.com"},
+    }
+    event = accepted_cv_artifact_event_v1(
+        artifact_id="cv-private-test",
+        job_url="https://example.test/job",
+        run_id="run-private-test",
+        acceptance_mode="automatic",
+        accepted_at="2026-12-04T00:00:00Z",
+        finalized_at="2026-12-04T00:00:00Z",
+        content_checksum="b" * 64,
+        render_acceptance=proof,
+        artifact_bytes=PDF_BYTES,
+    )
+    persisted = event["render_acceptance"]
+    assert event["artifact_pdf_sha256"] == hashlib.sha256(PDF_BYTES).hexdigest()
+    assert event["artifact_pdf_byte_length"] == len(PDF_BYTES)
+    assert persisted["diagnostic_code"] == "reference_layout_failed"
+    assert persisted["page_geometry"] == proof["page_geometry"]
+    assert "artifact_pdf_path" not in persisted
+    assert "error_message" not in persisted
+    assert "release_manifest" not in persisted
+    assert "private@example.com" not in str(event)
+
+    envelope = build_final_cv_evidence_envelope(
+        artifact_version_id="cv-private-test",
+        content_checksum="b" * 64,
+        stored_artifact_version_id="cv-private-test",
+        stored_content_checksum="b" * 64,
+        run_job_id="job-private-test",
+        trace_id="trace-private-test",
+        render_acceptance=proof,
+        artifact_bytes=PDF_BYTES,
+    )
+    assert envelope["evidence_state"] == "passed"
+    assert envelope["artifact_pdf_sha256"] == hashlib.sha256(PDF_BYTES).hexdigest()
+    assert envelope["artifact_pdf_byte_length"] == len(PDF_BYTES)
+    assert "artifact_pdf_path" not in envelope["render_proof"]
+    assert "private@example.com" not in str(envelope)
+
 
 def test_external_render_contract_requires_complete_sha256_proof() -> None:
     proof = _native_render_proof()
@@ -121,8 +181,7 @@ def test_external_render_contract_requires_complete_sha256_proof() -> None:
         }
     )
 
-    assert render_proof_is_verified(proof) is True
-    assert render_proof_is_verified(proof, content_checksum="b" * 64) is True
+    assert render_proof_is_verified(proof) is False
 
     incomplete = dict(proof)
     incomplete["template_sha256"] = ""
@@ -131,6 +190,32 @@ def test_external_render_contract_requires_complete_sha256_proof() -> None:
     mismatched = dict(proof)
     mismatched["content_sha256"] = "e" * 64
     assert render_proof_is_verified(mismatched, content_checksum="b" * 64) is False
+
+
+@pytest.mark.parametrize(
+    ("proof", "content_checksum", "artifact_bytes", "reason"),
+    [
+        (None, None, None, "missing_proof"),
+        ({"renderer_contract_version": "unknown"}, None, b"%PDF-", "renderer_identity_mismatch"),
+        (_native_render_proof(), None, None, "missing_pdf_bytes"),
+        ({**_native_render_proof(), "render_status": "fail"}, None, b"%PDF-", "render_check_failed"),
+        ({**_native_render_proof(), "page_count": 2}, None, b"%PDF-", "page_check_failed"),
+        ({**_native_render_proof(), "native_page_geometry": "A4", "page_geometry": {"pages": 1, "width": 600, "height": 842, "rotation": 0}}, None, PDF_BYTES, "page_check_failed"),
+        ({**_native_render_proof(), "artifact_checksum": "x"}, None, b"%PDF-", "incomplete_proof"),
+        ({**_native_render_proof(), "content_sha256": "e" * 64}, "b" * 64, b"%PDF-", "markdown_hash_mismatch"),
+        (_native_render_proof(), None, b"%PDF-", "pdf_hash_mismatch"),
+        ({**_native_render_proof(), "renderer_contract_version": "mycvs_external_render_v1", "external_release_status": "pass", "expected_text_status": "pass", "record_visibility_status": "fail"}, None, PDF_BYTES, "visibility_check_failed"),
+        ({**_native_render_proof(), "renderer_contract_version": "mycvs_external_render_v1", "external_release_status": "pass", "expected_text_status": "fail", "record_visibility_status": "pass"}, None, PDF_BYTES, "render_check_failed"),
+    ],
+)
+def test_render_proof_verification_returns_specific_rejection_reason(
+    proof: dict | None, content_checksum: str | None, artifact_bytes: bytes | None, reason: str
+) -> None:
+    result = verify_render_proof(
+        proof, content_checksum=content_checksum, artifact_bytes=artifact_bytes
+    )
+    assert result.verified is False
+    assert result.reason == reason
 
 
 
@@ -426,7 +511,7 @@ def test_accepted_cv_artifact_event_preserves_trace_id() -> None:
             "renderer_status": "rendered",
             "page_count": 1,
             "page_fit_status": "pass",
-            "artifact_checksum": "a" * 64,
+            "artifact_checksum": hashlib.sha256(PDF_BYTES).hexdigest(),
             "content_sha256": "b" * 64,
             "template_sha256": "c" * 64,
             "render_config_fingerprint": "d" * 64,
@@ -484,7 +569,7 @@ def test_accepted_cv_effort_projection_counts_only_verified_render_proof() -> No
         "render_status": "pass",
         "page_count": 1,
         "page_fit_status": "pass",
-        "artifact_checksum": "a" * 64,
+        "artifact_checksum": hashlib.sha256(PDF_BYTES).hexdigest(),
         "content_sha256": "b" * 64,
         "template_sha256": "c" * 64,
         "render_config_fingerprint": "d" * 64,
@@ -740,7 +825,7 @@ def test_accepted_cv_effort_projection_prefers_finalized_page_fit_over_plan_defa
             "renderer_status": "rendered",
             "page_count": 1,
             "page_fit_status": "pass",
-            "artifact_checksum": "a" * 64,
+            "artifact_checksum": hashlib.sha256(PDF_BYTES).hexdigest(),
             "content_sha256": "b" * 64,
             "template_sha256": "c" * 64,
             "render_config_fingerprint": "d" * 64,
@@ -773,7 +858,7 @@ def test_accepted_cv_effort_projection_prefers_artifact_render_acceptance() -> N
             "renderer_status": "rendered",
             "page_count": 1,
             "page_fit_status": "pass",
-            "artifact_checksum": "a" * 64,
+            "artifact_checksum": hashlib.sha256(PDF_BYTES).hexdigest(),
             "content_sha256": "b" * 64,
             "template_sha256": "c" * 64,
             "render_config_fingerprint": "d" * 64,

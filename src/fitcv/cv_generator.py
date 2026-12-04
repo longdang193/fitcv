@@ -5589,6 +5589,7 @@ def render_cv_native_acceptance(
                 result["diagnostic_code"] = "renderer_output_invalid"
                 return result
             page_count = int(page_match.group(1))
+            page_geometry = _pdf_info_metrics(page_info)
             extracted_text = subprocess.run(
                 ["pdftotext", str(pdf_path), "-"],
                 check=True,
@@ -5613,6 +5614,7 @@ def render_cv_native_acceptance(
                     "render_status": "pass",
                     "renderer_status": "rendered",
                     "page_count": page_count,
+                    "page_geometry": page_geometry,
                     "page_fit_status": "pass" if page_count <= int(
                         (((config.get("cv") or {}).get("validation") or {}).get("max_pages") or 1)
                     ) else "fail",

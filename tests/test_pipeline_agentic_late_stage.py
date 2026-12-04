@@ -97,7 +97,13 @@ def test_cv_artifact_capture_keeps_invalid_markdown_history_and_lineage(tmp_path
             "attempt_id": "attempt-1",
             "attempt_kind": "initial",
             "markdown": "# First\n",
-            "validation": {"valid": False},
+            "validation": {
+                "valid": False,
+                "attempt_type": "initial_generation",
+                "retry_reason": "not_applicable",
+                "validation_outcome": "rejected",
+                "failed_rule_ids": ["missing_experience"],
+            },
             "artifact_status": "invalid",
         }
     )
@@ -106,7 +112,13 @@ def test_cv_artifact_capture_keeps_invalid_markdown_history_and_lineage(tmp_path
             "attempt_id": "attempt-2",
             "attempt_kind": "repair",
             "markdown": "# Second\n",
-            "validation": {"valid": True},
+            "validation": {
+                "valid": True,
+                "attempt_type": "repair_retry",
+                "retry_reason": "missing_or_shallow_sections",
+                "validation_outcome": "accepted",
+                "failed_rule_ids": [],
+            },
             "parent_artifact_id": initial["artifact_id"],
         }
     )
@@ -120,6 +132,19 @@ def test_cv_artifact_capture_keeps_invalid_markdown_history_and_lineage(tmp_path
     assert Path(records[0]["artifact_path"]).read_text(encoding="utf-8") == "# First\n"
     assert Path(records[1]["artifact_path"]).read_text(encoding="utf-8") == "# Second\n"
     assert records[0]["content_checksum"] != records[1]["content_checksum"]
+    assert records[0]["attempt_number"] == 1
+    assert records[1]["attempt_number"] == 2
+    assert records[0]["validation"] == {
+        "attempt_type": "initial_generation",
+        "failed_rule_ids": ["missing_experience"],
+        "retry_reason": "not_applicable",
+        "valid": False,
+        "validation_outcome": "rejected",
+    }
+    assert records[1]["validation"]["attempt_type"] == "repair_retry"
+    assert records[1]["validation"]["retry_reason"] == "missing_or_shallow_sections"
+    assert records[1]["validation"]["validation_outcome"] == "accepted"
+    assert records[1]["validation"]["failed_rule_ids"] == []
 
 
 def test_render_item_provenance_protects_ambiguous_support_but_allows_unmatched_optional_trim() -> None:

@@ -503,7 +503,7 @@ def migrate_packaged_local_integration_state(paths: LocalStoragePaths) -> dict[s
                     f"## Additional User Instructions\n{addendum}\n\n{anchor}",
                     1,
                 )
-                migration_state = "needs_review" if len(replacement) > 4000 else "clean"
+                migration_state = "needs_review" if len(replacement) > 16000 else "clean"
             migrate_prompt_configuration(
                 task_id,
                 replacement_text=replacement,

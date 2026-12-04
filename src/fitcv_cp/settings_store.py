@@ -620,8 +620,8 @@ def patch_prompt_configuration(
             normalized = replacement_text.replace("\r\n", "\n").replace("\r", "\n")
             if not normalized.strip():
                 raise ValueError("replacement_text must not be empty")
-            if len(normalized) > 4000:
-                raise ValueError("replacement_text must not exceed 4000 characters")
+            if len(normalized) > 16000:
+                raise ValueError("replacement_text must not exceed 16000 characters")
             if normalized == default_text.replace("\r\n", "\n").replace("\r", "\n"):
                 raise ValueError("replacement_text must differ from the current default")
             if required_template_variables(normalized) != default_variables:

@@ -2467,16 +2467,15 @@ def _append_accepted_artifact_event(
 ) -> None:
     if not artifact_id:
         return
+    render_acceptance = (record or {}).get("render_acceptance")
+    pdf_path = Path(str((render_acceptance or {}).get("artifact_pdf_path") or ""))
+    pdf_bytes = pdf_path.read_bytes() if isinstance(render_acceptance, dict) and pdf_path.is_file() else None
     if not final_artifact_acceptance_passes(
         content_acceptance=True,
         page_fit_status=(record or {}).get("page_fit_status"),
-        render_acceptance=(record or {}).get("render_acceptance"),
-        artifact_bytes=(
-            Path(str((record or {}).get("render_acceptance", {}).get("artifact_pdf_path"))).read_bytes()
-            if isinstance((record or {}).get("render_acceptance"), dict)
-            and Path(str((record or {}).get("render_acceptance", {}).get("artifact_pdf_path") or "")).is_file()
-            else None
-        ),
+        render_acceptance=render_acceptance,
+        content_checksum=(record or {}).get("content_checksum"),
+        artifact_bytes=pdf_bytes,
     ):
         return
     events = [item for item in list(payload.get("accepted_artifact_events") or []) if isinstance(item, dict)]
@@ -2494,7 +2493,9 @@ def _append_accepted_artifact_event(
             finalized_at=finalized_at,
             generation_input_fingerprint=(record or {}).get("cv_generation_input_fingerprint"),
             page_fit_status=(record or {}).get("page_fit_status"),
-            render_acceptance=(record or {}).get("render_acceptance"),
+            render_acceptance=render_acceptance,
+            content_checksum=(record or {}).get("content_checksum"),
+            artifact_bytes=pdf_bytes,
         )
     )
     payload["accepted_artifact_events"] = events

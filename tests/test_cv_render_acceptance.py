@@ -717,6 +717,9 @@ def test_cross_boundary_mycvs_pipeline_persists_only_accepted_one_page_artifact(
     assert render_acceptance["renderer_status"] == "rendered"
     assert render_acceptance["page_count"] == 1
     assert render_acceptance["page_fit_status"] == "pass"
+    assert render_acceptance["page_geometry"]["pages"] == 1
+    assert abs(render_acceptance["page_geometry"]["width"] - 595.28) <= 2
+    assert abs(render_acceptance["page_geometry"]["height"] - 841.89) <= 2
     pdf_path = tmp_path / "cross-boundary.pdf"
     pdf_bytes = pdf_path.read_bytes()
     extracted_text = subprocess.run(["pdftotext", str(pdf_path), "-"], check=True, capture_output=True, text=True).stdout
@@ -745,6 +748,8 @@ def test_cross_boundary_mycvs_pipeline_persists_only_accepted_one_page_artifact(
         generation_input_fingerprint=content_plan["content_fingerprint"],
         page_fit_status="pass",
         render_acceptance=render_acceptance,
+        content_checksum=hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
+        artifact_bytes=pdf_bytes,
     )
     assert persisted_event["render_proof_status"] == "verified"
 

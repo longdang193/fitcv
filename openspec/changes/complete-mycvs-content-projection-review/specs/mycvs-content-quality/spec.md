@@ -385,3 +385,19 @@ CV audit metadata SHALL distinguish authorized candidates, writer proposals, acc
 #### Scenario: Writer selection and final display differ
 - **WHEN** composition omits or recovers Skills, Focus topics, tags, or claims
 - **THEN** persisted audit records the actual accepted and displayed selections plus applicable omission/recovery reasons without overwriting the original authorization inventory
+
+
+### Requirement: Composition preserves supported meaning without lexical subset gating
+Composition SHALL preserve factual boundaries, metric associations, responsibility scope, and authorized evidence for retained claims. Supported paraphrase, compression, and localization SHALL be allowed. Lexical containment or shared vocabulary alone SHALL NOT decide meaning or support. Unsafe recovery SHALL produce item-scoped diagnostics and preserve item-level failure isolation.
+
+#### Scenario: Supported paraphrase and localization are retained
+- **WHEN** proposed wording is a supported paraphrase or translation whose factual subject, action, scope, quantities, and outcomes remain grounded in authorized evidence
+- **THEN** composition accepts the wording even when it is not a lexical subset of source prose
+
+#### Scenario: Same vocabulary does not prove unsupported content
+- **WHEN** proposed wording repeats source terms but changes responsibility, scope, metric association, or outcome beyond the cited evidence
+- **THEN** composition rejects or repairs the unsupported claim and records an item-scoped reason
+
+#### Scenario: Safe localized recovery is unavailable
+- **WHEN** a record's candidate text is filtered or rejected and authorized evidence cannot safely support localized recovery
+- **THEN** composition records the omitted item and reason without silently presenting an identity-only record as complete or failing unrelated records

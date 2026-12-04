@@ -442,7 +442,7 @@ def test_integration_migration_imports_legacy_state_once(
     assert llm["default_model_ref"] == models[0]["model_record_id"]
     assert llm["tasks"]["enrich_extraction"]["model_ref"] == models[0]["model_record_id"]
     assert "Keep the legacy instruction.\n\nReturn ONLY" in prompts["enrich_extraction"]["replacement_text"]
-    assert prompts["ranking_ai_score"]["migration_state"] == "needs_review"
+    assert prompts["ranking_ai_score"]["migration_state"] == "clean"
     assert len(prompts["ranking_ai_score"]["replacement_text"]) > 4000
     assert system["maximum_attempts"] == 5
     assert system["initial_backoff_seconds"] == 7

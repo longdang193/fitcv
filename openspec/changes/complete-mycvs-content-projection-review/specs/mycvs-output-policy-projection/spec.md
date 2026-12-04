@@ -36,3 +36,19 @@ Project tags, Skills, and certificate Focus topics SHALL use shared presentation
 #### Scenario: Legacy Skills category maps to canonical label
 - **WHEN** source Skills data uses `Tools` or `tools & frameworks`
 - **THEN** output uses exactly `Tools & Frameworks` and validators/fixtures accept that canonical category
+
+
+### Requirement: Recruiter-facing content follows one application language and job relevance
+Composition SHALL use one resolved application language for headings, dates, education, qualifiers, projects, Focus, and Skills while preserving official identities and technical terms. Relevance SHALL use JD context, recruiter priorities, authorized evidence, curriculum, policy, and style-only examples; examples SHALL NOT authorize facts. Preserve compound-requirement provenance and assess constituents separately; keep language fragments out of technical skills.
+
+#### Scenario: German application localizes narrative presentation
+- **WHEN** the resolved application language is German and source evidence supports the displayed content
+- **THEN** headings, dates, education details, qualifiers, project prose, Focus, and Skills labels use German presentation while official names and recognized technical terms remain intact
+
+#### Scenario: Job relevance does not expand authorized facts
+- **WHEN** writer selection uses job requirements, recruiter priorities, curriculum, policy, and style examples
+- **THEN** displayed claims remain limited to authorized evidence and style examples contribute no factual claims
+
+#### Scenario: Compound and language requirements retain correct identities
+- **WHEN** analysis encounters a compound requirement with shared qualifiers or a written/oral language phrase
+- **THEN** source wording/provenance remains traceable, constituents are assessed separately, qualifiers apply to relevant constituents, and language fragments are not emitted as technical skills

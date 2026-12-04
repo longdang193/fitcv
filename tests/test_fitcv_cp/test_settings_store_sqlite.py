@@ -375,10 +375,22 @@ def test_prompt_configuration_normalizes_newlines_and_enforces_limit(tmp_path, m
     )
 
     assert updated["replacement_text"] == replacement
-    with pytest.raises(ValueError, match="4000"):
+    over_four_thousand = default_text + " " * (5000 - len(default_text))
+    updated = ss.patch_prompt_configuration(
+        "cv_generation_structured_write",
+        replacement_text=over_four_thousand,
+        expected_revision=updated["revision"],
+    )
+    at_limit = default_text + " " * (16000 - len(default_text))
+    updated = ss.patch_prompt_configuration(
+        "cv_generation_structured_write",
+        replacement_text=at_limit,
+        expected_revision=updated["revision"],
+    )
+    with pytest.raises(ValueError, match="16000"):
         ss.patch_prompt_configuration(
             "cv_generation_structured_write",
-            replacement_text="x" * 4001,
+            replacement_text=default_text + " " * (16001 - len(default_text)),
             expected_revision=updated["revision"],
         )
 
