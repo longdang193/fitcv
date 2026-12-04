@@ -72,7 +72,7 @@ from fitcv.agentic_cv_generation import (
     hitl_review_reason_for_case as _hitl_review_reason_for_agentic_case,
     transition_cv_generation_persistence_failed,
 )
-from fitcv.cv_generator import final_artifact_acceptance_passes
+from fitcv.cv_generator import build_render_proof_identity, final_artifact_acceptance_passes
 from fitcv_cp.run_artifact_contracts import render_proof_is_verified, verify_render_proof
 from fitcv.candidate import (
     canonical_candidate_checksum,
@@ -2070,6 +2070,11 @@ def _is_persistable_cv_generation_result(
             render_acceptance=generation_result.get("render_acceptance"),
             content_checksum=hashlib.sha256(markdown.encode("utf-8")).hexdigest() if markdown else None,
             artifact_bytes=pdf_content,
+            expected_renderer_identity=(
+                build_render_proof_identity(generation_result["structured_cv_final"], config)
+                if isinstance(generation_result.get("structured_cv_final"), dict) and isinstance(config, dict)
+                else None
+            ),
         )
     if status not in {CV_GENERATION_REVIEW_REQUIRED_STATUS, CV_GENERATION_PDF_FAILED_STATUS}:
         return False
@@ -2090,6 +2095,11 @@ def _is_persistable_cv_generation_result(
         render_acceptance,
         content_checksum=content_checksum,
         artifact_bytes=pdf_content,
+        expected_renderer_identity=(
+            build_render_proof_identity(generation_result["structured_cv_final"], config)
+            if isinstance(config, dict)
+            else None
+        ),
     )
 
 def _cv_generation_enabled_sections(config: dict[str, Any]) -> list[str]:
@@ -5587,6 +5597,7 @@ def run_pipeline(
                 render_acceptance,
                 content_checksum=content_checksum,
                 artifact_bytes=pdf_content,
+                expected_renderer_identity=build_render_proof_identity(structured_cv, config),
             )
             pdf_verified = proof_verification.verified
             pdf_status = "generated" if pdf_verified else "failed" if cv else "pending"

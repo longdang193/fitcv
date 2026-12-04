@@ -31,7 +31,7 @@ from fitcv.decision_feedback import build_decision_feedback_source
 from fitcv.candidate import runtime_profile_value
 from fitcv.agentic_cv_analysis import analyze_ranked_job
 from fitcv.agentic_cv_generation import generate_from_analysis
-from fitcv.cv_generator import final_artifact_acceptance_passes
+from fitcv.cv_generator import build_render_proof_identity, final_artifact_acceptance_passes
 from fitcv.enrich import build_raw_job_fingerprint
 from fitcv.evidence import (
     EXPERIENCE_EVIDENCE_POLICY_VERSION,
@@ -79,6 +79,7 @@ from fitcv.telemetry import (
 from fitcv_cp.backend_runtime import resolve_backend_runtime, resolve_backend_runtime_or_active, set_backend_runtime
 from fitcv_cp.sqlite_store import (
     append_event,
+    get_cv_pdf_download,
     apply_synonym_suggestion_action,
     get_events,
     get_run,
@@ -147,6 +148,7 @@ from fitcv_cp.run_artifact_contracts import (
     stable_json_dumps,
     stable_sha256_fingerprint,
     string_or_none,
+    _sanitized_render_acceptance,
 )
 
 from fitcv_cp.worker_run_support import (
@@ -1018,6 +1020,11 @@ def execute_cv_regenerate_once(
             generation.get("render_acceptance"),
             content_checksum=content_checksum,
             artifact_bytes=pdf_content,
+            expected_renderer_identity=(
+                build_render_proof_identity(generation["structured_cv_final"], config)
+                if isinstance(generation.get("structured_cv_final"), dict)
+                else None
+            ),
         )
         pdf_verified = bool(pdf_content and proof_verification.verified)
         pdf_status = (
@@ -1054,6 +1061,11 @@ def execute_cv_regenerate_once(
             trace_id=generation.get("trace_id"),
             render_acceptance=generation.get("render_acceptance"),
             artifact_bytes=pdf_content,
+            expected_renderer_identity=(
+                build_render_proof_identity(generation["structured_cv_final"], config)
+                if isinstance(generation.get("structured_cv_final"), dict)
+                else None
+            ),
             trim_count=generation.get("trim_count", generation.get("trim_attempt_count", 0)),
         )
         terminal = update_cv_version(
@@ -1528,6 +1540,7 @@ def _build_cv_generation_debug_payload(
     run_record: Any,
     summary: dict[str, Any],
     finished_at: datetime.datetime,
+    effective_config: dict[str, Any] | None = None,
     terminal_status: RunStatus | str = RunStatus.SUCCEEDED,
 ) -> str:
     failure_statuses = {
@@ -1587,13 +1600,28 @@ def _build_cv_generation_debug_payload(
     def _sanitize_failure_record(record: dict[str, Any]) -> dict[str, Any]:
         status = str(record.get("status") or "").strip().lower()
         if status not in failure_statuses:
-            return record
+            sanitized_record = dict(record)
+            if "render_acceptance" in sanitized_record:
+                sanitized_record["render_acceptance"] = _sanitized_render_acceptance(
+                    sanitized_record.get("render_acceptance")
+                )
+            if sanitized_record.get("render_proof_status") not in {"verified", "failed"}:
+                sanitized_record.pop("render_proof_status", None)
+            if sanitized_record.get("render_proof_rejection_reason") not in {
+                "missing_proof", "incomplete_proof", "markdown_hash_mismatch",
+                "missing_pdf_bytes", "pdf_hash_mismatch", "renderer_identity_mismatch",
+                "render_check_failed", "page_check_failed", "visibility_check_failed",
+                None,
+            }:
+                sanitized_record.pop("render_proof_rejection_reason", None)
+            return sanitized_record
         allowed_fields = {
             "job_url", "run_job_id", "status", "resolution_status", "review_item_id",
             "cv_version_id", "generated_at", "accepted_at", "finalized_at",
             "content_checksum", "cv_generation_input_fingerprint", "trace_id",
-            "page_fit_status", "render_acceptance", "ranking_fit_label", "reranker_fit_label",
-            "error", "error_summary", "cv_generation_trace",
+            "page_fit_status", "render_acceptance", "render_proof_rejection_reason",
+            "ranking_fit_label", "reranker_fit_label", "error", "error_summary",
+            "cv_generation_trace",
         }
         if status == "validation_failed":
             # Validation failures retain the generated draft for operator review.
@@ -1603,6 +1631,18 @@ def _build_cv_generation_debug_payload(
         if safe_error is not None:
             sanitized["error"] = safe_error
             sanitized["error_summary"] = safe_error
+        if "render_acceptance" in sanitized:
+            sanitized["render_acceptance"] = _sanitized_render_acceptance(
+                sanitized.get("render_acceptance")
+            )
+        if sanitized.get("render_proof_status") not in {"verified", "failed"}:
+            sanitized.pop("render_proof_status", None)
+        if sanitized.get("render_proof_rejection_reason") not in {
+            "missing_proof", "incomplete_proof", "markdown_hash_mismatch",
+            "missing_pdf_bytes", "pdf_hash_mismatch", "renderer_identity_mismatch",
+            "render_check_failed", "page_check_failed", "visibility_check_failed", None,
+        }:
+            sanitized.pop("render_proof_rejection_reason", None)
         sanitized.pop("error_message", None)
         trace = record.get("cv_generation_trace")
         if isinstance(trace, dict):
@@ -1663,10 +1703,36 @@ def _build_cv_generation_debug_payload(
             truncated["markdown_final"] = markdown_preview
         return truncated
 
-    debug_records = [
-        _truncate_large_fields(record)
-        for record in list(summary.get("cv_generation_debug_records") or [])
+    source_records = [
+        dict(record) for record in list(summary.get("cv_generation_debug_records") or [])
+        if isinstance(record, dict)
     ]
+    persisted_pdf_bytes: dict[str, bytes | None] = {}
+    for record in source_records:
+        version_id = str(record.get("cv_version_id") or "").strip()
+        if not version_id:
+            continue
+        if version_id not in persisted_pdf_bytes:
+            try:
+                download = get_cv_pdf_download(version_id)
+                content = download.get("content") if isinstance(download, dict) else None
+                persisted_pdf_bytes[version_id] = bytes(content) if content else None
+            except Exception:
+                persisted_pdf_bytes[version_id] = None
+        expected_identity = (
+            build_render_proof_identity(record["structured_cv_final"], effective_config or {})
+            if isinstance(record.get("structured_cv_final"), dict)
+            else None
+        )
+        verification = verify_render_proof(
+            record.get("render_acceptance"),
+            content_checksum=record.get("content_checksum"),
+            artifact_bytes=persisted_pdf_bytes[version_id],
+            expected_renderer_identity=expected_identity,
+        )
+        record["render_proof_status"] = "verified" if verification.verified else "failed"
+        record["render_proof_rejection_reason"] = verification.reason
+    debug_records = [_truncate_large_fields(record) for record in source_records]
     for idx, record in enumerate(debug_records):
         if not isinstance(record, dict):
             continue
@@ -1683,41 +1749,49 @@ def _build_cv_generation_debug_payload(
         if reranker_fit_label is None and ranking_fit_label is not None:
             record["reranker_fit_label"] = ranking_fit_label
     debug_records = json_safe(debug_records)
-    accepted_artifact_events = [
-        accepted_cv_artifact_event_v1(
-            artifact_id=str(record.get("cv_version_id") or ""),
-            job_url=str(record.get("job_url") or ""),
-            run_id=run_id,
-            run_job_id=record.get("run_job_id"),
-            acceptance_mode="automatic",
-            accepted_at=record.get("accepted_at") or record.get("generated_at") or finished_at.isoformat(),
-            finalized_at=record.get("finalized_at") or record.get("generated_at") or finished_at.isoformat(),
-            generation_input_fingerprint=record.get("cv_generation_input_fingerprint"),
-            trace_id=record.get("trace_id"),
-            page_fit_status=record.get("page_fit_status"),
-            render_acceptance=record.get("render_acceptance"),
-            content_checksum=record.get("content_checksum"),
-            artifact_bytes=(
-                Path(str((record.get("render_acceptance") or {}).get("artifact_pdf_path"))).read_bytes()
-                if Path(str((record.get("render_acceptance") or {}).get("artifact_pdf_path") or "")).is_file()
+    accepted_artifact_events: list[dict[str, Any]] = []
+    for record in debug_records:
+        artifact_id = str(record.get("cv_version_id") or "").strip()
+        if str(record.get("status") or "").strip() != "accepted" or not artifact_id:
+            continue
+        artifact_bytes = persisted_pdf_bytes.get(artifact_id)
+        try:
+            expected_identity = (
+                build_render_proof_identity(record["structured_cv_final"], effective_config or {})
+                if isinstance(record.get("structured_cv_final"), dict)
                 else None
-            ),
-        )
-        for record in debug_records
-        if str(record.get("status") or "").strip() == "accepted"
-        and str(record.get("cv_version_id") or "").strip()
-        and final_artifact_acceptance_passes(
-            content_acceptance=True,
-            page_fit_status=record.get("page_fit_status"),
-            render_acceptance=record.get("render_acceptance"),
-            content_checksum=record.get("content_checksum"),
-            artifact_bytes=(
-                Path(str((record.get("render_acceptance") or {}).get("artifact_pdf_path"))).read_bytes()
-                if Path(str((record.get("render_acceptance") or {}).get("artifact_pdf_path") or "")).is_file()
-                else None
-            ),
-        )
-    ]
+            )
+            accepted = final_artifact_acceptance_passes(
+                content_acceptance=True,
+                page_fit_status=record.get("page_fit_status"),
+                render_acceptance=record.get("render_acceptance"),
+                content_checksum=record.get("content_checksum"),
+                artifact_bytes=artifact_bytes,
+                expected_renderer_identity=expected_identity,
+            )
+            if not accepted:
+                continue
+            accepted_artifact_events.append(
+                accepted_cv_artifact_event_v1(
+                    artifact_id=artifact_id,
+                    job_url=str(record.get("job_url") or ""),
+                    run_id=run_id,
+                    run_job_id=record.get("run_job_id"),
+                    acceptance_mode="automatic",
+                    accepted_at=record.get("accepted_at") or record.get("generated_at") or finished_at.isoformat(),
+                    finalized_at=record.get("finalized_at") or record.get("generated_at") or finished_at.isoformat(),
+                    generation_input_fingerprint=record.get("cv_generation_input_fingerprint"),
+                    trace_id=record.get("trace_id"),
+                    page_fit_status=record.get("page_fit_status"),
+                    render_acceptance=record.get("render_acceptance"),
+                    content_checksum=record.get("content_checksum"),
+                    artifact_bytes=artifact_bytes,
+                    expected_renderer_identity=expected_identity,
+                )
+            )
+        except Exception:
+            # Telemetry failure must not invalidate an accepted CV or stop other jobs.
+            continue
     existing_events = [
         item for item in list(summary.get("accepted_artifact_events") or [])
         if isinstance(item, dict)
@@ -3412,6 +3486,7 @@ def execute_pipeline_run(
                             run_record=run_record,
                             summary=summary,
                             finished_at=finished_at or datetime.datetime.now(datetime.timezone.utc),
+                            effective_config=effective_config,
                             terminal_status=terminal_status,
                         ),
                         client=client,
@@ -3529,6 +3604,7 @@ def execute_pipeline_run(
                                 run_record=run_record,
                                 summary=summary,
                                 finished_at=artifact_snapshot_at,
+                                effective_config=effective_config,
                                 terminal_status=terminal_status,
                             ),
                             client=client,

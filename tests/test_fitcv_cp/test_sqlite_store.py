@@ -8250,12 +8250,38 @@ def test_cv_generation_artifact_schema_and_metadata_only_storage(tmp_path: Path)
         sqlite_store._configure_sqlite_connection(conn)
         sqlite_store._ensure_control_plane_schema(conn)
 
-    saved = sqlite_store.insert_cv_generation_artifact(
-        _cv_generation_artifact_row(tmp_path), database_path=database_path
-    )
+    row = _cv_generation_artifact_row(tmp_path)
+    row["render"] = {
+        "render_status": "pass",
+        "renderer_status": "rendered",
+        "renderer_contract_version": "fitcv_native_render_v1",
+        "page_count": 1,
+        "page_fit_status": "pass",
+        "native_page_geometry": "A4",
+        "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
+        "external_release_status": "pass",
+        "record_visibility_status": "pass",
+        "artifact_checksum": "a" * 64,
+        "content_sha256": "b" * 64,
+        "artifact_pdf_id": "pdf-artifact-1",
+        "render_proof_rejection_reason": "incomplete_proof",
+        "artifact_pdf_path": r"C:\private\candidate.pdf",
+        "error_message": "candidate private@example.com",
+        "release_manifest": {"candidate": "private@example.com"},
+    }
+    saved = sqlite_store.insert_cv_generation_artifact(row, database_path=database_path)
 
     assert saved["artifact_id"] == "artifact-1"
     assert saved["validation"] == {"valid": False}
+    assert saved["render"]["page_geometry"] == row["render"]["page_geometry"]
+    assert saved["render"]["external_release_status"] == "pass"
+    assert saved["render"]["record_visibility_status"] == "pass"
+    assert saved["render"]["artifact_pdf_id"] == "pdf-artifact-1"
+    assert saved["render"]["render_proof_rejection_reason"] == "incomplete_proof"
+    assert "artifact_pdf_path" not in saved["render"]
+    assert "error_message" not in saved["render"]
+    assert "release_manifest" not in saved["render"]
+    assert "private@example.com" not in str(saved["render"])
     assert sqlite_store.get_cv_generation_artifact("artifact-1", database_path=database_path) == saved
     with sqlite3.connect(database_path) as conn:
         columns = {row[1] for row in conn.execute("PRAGMA table_info(cv_generation_artifacts)")}

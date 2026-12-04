@@ -51,9 +51,15 @@ from fitcv.agentic_cv_generation import (
 from fitcv_cp import sqlite_store
 
 
-def _valid_pdf_render_proof(markdown: str) -> tuple[bytes, dict[str, str | int]]:
+def _valid_pdf_render_proof(
+    markdown: str,
+    structured_cv: dict[str, Any] | None = None,
+    config: dict[str, Any] | None = None,
+) -> tuple[bytes, dict[str, Any]]:
     pdf_content = b"%PDF-1.7\nfitcv-review-regression\n"
+    identity = generation_module.build_render_proof_identity(structured_cv, config) if structured_cv is not None and config is not None else {}
     return pdf_content, {
+        **identity,
         "render_status": "pass",
         "page_count": 1,
         "page_fit_status": "pass",
@@ -62,6 +68,8 @@ def _valid_pdf_render_proof(markdown: str) -> tuple[bytes, dict[str, str | int]]
         "template_sha256": "a" * 64,
         "render_config_fingerprint": "b" * 64,
         "renderer_contract_version": "fitcv_native_render_v1",
+        "native_page_geometry": "A4",
+        "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
     }
 
 
@@ -69,7 +77,11 @@ def _write_review_pdf(generation_result: dict[str, Any]):
     pdf_content, render_acceptance = _valid_pdf_render_proof(str(generation_result["markdown_final"]))
     generation_result["render_acceptance"] = render_acceptance
 
-    def _generate(*, artifact_dir: str, **_: Any) -> dict[str, Any]:
+    def _generate(*, artifact_dir: str, config: dict[str, Any], **_: Any) -> dict[str, Any]:
+        identity = generation_module.build_render_proof_identity(
+            generation_result.get("structured_cv_final") or {}, config
+        )
+        render_acceptance.update(identity)
         artifact_path = Path(artifact_dir, "attempt-001.pdf")
         artifact_path.write_bytes(pdf_content)
         generation_result["render_acceptance"]["artifact_pdf_path"] = str(artifact_path)
@@ -899,6 +911,13 @@ def test_unvalidated_exception_provider_output_is_not_persisted() -> None:
         )
 
     assert captured == []
+
+def test_failed_rule_ids_are_derived_from_validation_diagnostics() -> None:
+    assert generation_module._extract_failed_rule_ids({
+        "grounding_violations": [{"rule_id": "unsupported_claim"}],
+        "markdown_quality_blocking_issues": ["missing_evidence"],
+        "failed_rule_ids": ["stale_projection"],
+    }) == ["missing_evidence", "unsupported_claim"]
 
 def test_provider_output_artifact_capture_persists_attempt_record(tmp_path: Path) -> None:
     database_path = tmp_path / "control.sqlite3"
@@ -2127,6 +2146,8 @@ def test_run_pipeline_routes_through_agentic_late_stage_when_enabled(
         "template_sha256": "a" * 64,
         "render_config_fingerprint": "b" * 64,
         "renderer_contract_version": "fitcv_native_render_v1",
+        "native_page_geometry": "A4",
+        "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
     }
 
     with patch(
@@ -2889,7 +2910,9 @@ def test_generate_from_analysis_reuses_exact_canonical_result(
         "content_sha256": hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
         "template_sha256": generation_module._template_sha256(config),
         "render_config_fingerprint": generation_module._render_config_fingerprint(config),
-        "renderer_contract_version": "fitcv_native_render_v1",
+        **generation_module.build_render_proof_identity(_minimal_structured_cv(), config),
+        "native_page_geometry": "A4",
+        "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
     }
 
     fresh = generate_from_analysis(analysis_record, _minimal_profile(), config)
@@ -3067,7 +3090,9 @@ def test_reuse_with_failed_rerender_is_generation_failed_without_provider_call(
         "content_sha256": hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
         "template_sha256": generation_module._template_sha256(config),
         "render_config_fingerprint": generation_module._render_config_fingerprint(config),
-        "renderer_contract_version": "fitcv_native_render_v1",
+        **generation_module.build_render_proof_identity(_minimal_structured_cv(), config),
+        "native_page_geometry": "A4",
+        "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
     }
 
     fresh = generate_from_analysis(analysis_record, _minimal_profile(), config)
@@ -3082,7 +3107,9 @@ def test_reuse_with_failed_rerender_is_generation_failed_without_provider_call(
         "content_sha256": hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
         "template_sha256": generation_module._template_sha256(config),
         "render_config_fingerprint": generation_module._render_config_fingerprint(config),
-        "renderer_contract_version": "fitcv_native_render_v1",
+        **generation_module.build_render_proof_identity(_minimal_structured_cv(), config),
+        "native_page_geometry": "A4",
+        "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
     }
     reused = generate_from_analysis(
         analysis_record,

@@ -20,6 +20,7 @@ import json
 import os
 from copy import deepcopy
 from pathlib import Path
+from fitcv.cv_generator import build_render_proof_identity
 from fitcv_cp.backend_runtime import BackendRuntime, set_backend_runtime
 from fitcv_cp import sqlite_store
 from fitcv_cp.worker_job import execute_pipeline_run
@@ -433,7 +434,11 @@ def test_execute_cv_regenerate_once_invokes_canonical_generator_and_persists_str
             "content_sha256": hashlib.sha256(b"# Fresh generated CV").hexdigest(),
             "template_sha256": "c" * 64,
             "render_config_fingerprint": "d" * 64,
-            "renderer_contract_version": "fitcv_native_render_v1",
+            **build_render_proof_identity(
+                {"name": "Candidate"}, {}
+            ),
+            "native_page_geometry": "A4",
+            "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
         },
     }
     def generate_with_pdf(*_args, **kwargs):
@@ -4135,7 +4140,9 @@ def test_build_cv_generation_debug_payload_preserves_effort_and_page_fit_telemet
     assert trace["efficiency_summary"]["human_action_count"] == 1
 
 
-def test_build_cv_generation_debug_payload_persists_render_acceptance_on_artifact(tmp_path: Path) -> None:
+def test_build_cv_generation_debug_payload_persists_render_acceptance_on_artifact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from types import SimpleNamespace
 
     from fitcv_cp.worker_job import _build_cv_generation_debug_payload
@@ -4143,6 +4150,8 @@ def test_build_cv_generation_debug_payload_persists_render_acceptance_on_artifac
     pdf_bytes = b"%PDF-1.7\nfixture\n"
     pdf_path = tmp_path / "accepted.pdf"
     pdf_path.write_bytes(pdf_bytes)
+    persisted_pdf = MagicMock(return_value={"content": pdf_bytes})
+    monkeypatch.setattr("fitcv_cp.worker_job.get_cv_pdf_download", persisted_pdf)
 
     payload = json.loads(
         _build_cv_generation_debug_payload(
@@ -4166,7 +4175,10 @@ def test_build_cv_generation_debug_payload_persists_render_acceptance_on_artifac
                             "template_sha256": "c" * 64,
                             "render_config_fingerprint": "d" * 64,
                             "renderer_contract_version": "fitcv_native_render_v1",
+                            "native_page_geometry": "A4",
+                            "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
                             "artifact_pdf_path": str(pdf_path),
+                            "error_message": "private diagnostic text",
                         },
                     }
                 ],
@@ -4178,6 +4190,53 @@ def test_build_cv_generation_debug_payload_persists_render_acceptance_on_artifac
     event = payload["accepted_artifact_events"][0]
     assert event["page_fit_status"] == "pass"
     assert event["render_acceptance"]["page_count"] == 1
+    assert event["artifact_pdf_sha256"] == hashlib.sha256(pdf_bytes).hexdigest()
+    assert "artifact_pdf_path" not in event["render_acceptance"]
+    assert "error_message" not in event["render_acceptance"]
+    assert "artifact_pdf_path" not in payload["debug_records"][0]["render_acceptance"]
+    assert persisted_pdf.call_count == 1
+
+def test_debug_render_telemetry_failure_does_not_drop_accepted_record(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from fitcv_cp.worker_job import _build_cv_generation_debug_payload
+
+    monkeypatch.setattr(
+        "fitcv_cp.worker_job.get_cv_pdf_download",
+        MagicMock(side_effect=ValueError("pdf_artifact_integrity_mismatch")),
+    )
+    payload = json.loads(_build_cv_generation_debug_payload(
+        run_id="run-render-telemetry-failure",
+        run_record=SimpleNamespace(),
+        summary={
+            "ranked": 1,
+            "cv_generation_debug_records": [{
+                "status": "accepted",
+                "job_url": "https://example.com/job-rendered",
+                "cv_version_id": "cv-rendered-missing-pdf",
+                "page_fit_status": "pass",
+                "content_checksum": "b" * 64,
+                "render_acceptance": {
+                    "render_status": "pass",
+                    "page_count": 1,
+                    "page_fit_status": "pass",
+                    "artifact_checksum": "a" * 64,
+                    "content_sha256": "b" * 64,
+                    "template_sha256": "c" * 64,
+                    "render_config_fingerprint": "d" * 64,
+                    "renderer_contract_version": "fitcv_native_render_v1",
+                    "native_page_geometry": "A4",
+                    "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
+                },
+            }],
+        },
+        finished_at=datetime.datetime(2026, 10, 2, 10, 0, tzinfo=datetime.timezone.utc),
+    ))
+
+    assert payload["debug_records"][0]["status"] == "accepted"
+    assert payload["debug_records"][0]["render_proof_rejection_reason"] == "missing_pdf_bytes"
+    assert payload["accepted_artifact_events"] == []
 
 def test_build_stage_transition_artifacts_payload_dict_has_required_shape() -> None:
     from fitcv.contracts import STAGE_TRANSITION_ARTIFACTS_RUN_SCHEMA_VERSION

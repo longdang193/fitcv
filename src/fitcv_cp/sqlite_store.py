@@ -86,7 +86,10 @@ from fitcv_cp.run_lifecycle import (
     run_display_status,
     run_stage_status_from_pipeline,
 )
-from fitcv_cp.run_artifact_contracts import build_final_cv_evidence_envelope
+from fitcv_cp.run_artifact_contracts import (
+    _sanitized_render_acceptance,
+    build_final_cv_evidence_envelope,
+)
 
 DATE_RANGE_VALUES = {"today", "24h", "7d", "30d", "all"}
 
@@ -15151,9 +15154,15 @@ _ARTIFACT_VALIDATION_KEYS = {
     "validation_execution_failed", "attempt_type", "retry_reason", "validation_outcome",
 }
 _ARTIFACT_RENDER_KEYS = {
-    "render_status", "renderer_status", "page_count", "page_fit_status", "artifact_checksum",
-    "content_sha256", "template_sha256", "render_config_fingerprint", "renderer_contract_version",
-    "diagnostic_code", "error_code", "reference_layout_status", "expected_text_status",
+    "render_status", "renderer_status", "page_count", "page_fit_status", "page_geometry",
+    "native_page_geometry", "artifact_checksum", "artifact_content_sha256", "content_sha256",
+    "artifact_byte_length", "template_sha256", "render_config_fingerprint",
+    "renderer_contract_version", "renderer_strategy", "renderer_path", "converter_revision",
+    "stylesheet_revision", "artifact_id", "artifact_pdf_id", "artifact_markdown_id",
+    "diagnostic_code", "error_code", "render_proof_status", "render_proof_rejection_reason",
+    "source_markdown_artifact_id", "source_markdown_checksum",
+    "reference_layout_status", "reference_pdf_sha256", "reference_layout_fingerprint",
+    "external_release_status", "expected_text_status", "record_visibility_status",
     "source_markdown_artifact_id", "source_markdown_checksum",
 }
 
@@ -15206,7 +15215,8 @@ def insert_cv_generation_artifact(row: dict[str, Any], *_args: Any, **_kwargs: A
     if not idempotency_key: raise ValueError("idempotency_key is required")
     diagnostics = row.get("diagnostics") if row.get("diagnostics") is not None else []
     validation = row.get("validation")
-    render = row.get("render")
+    raw_render = row.get("render")
+    render = _sanitized_render_acceptance(raw_render) if isinstance(raw_render, dict) else raw_render
     created_at = str(row.get("created_at") or datetime.datetime.now(datetime.timezone.utc).isoformat())
     payload = {
         "artifact_id": artifact_id, "run_id": str(row.get("run_id") or "").strip() or None,

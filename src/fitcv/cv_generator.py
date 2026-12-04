@@ -163,7 +163,11 @@ def build_render_proof_identity(structured_cv: dict[str, Any], config: dict[str,
         "artifact_content_sha256": _stable_render_fingerprint(structured_cv),
         "template_sha256": _template_sha256(config) or "",
         "render_config_fingerprint": _render_config_fingerprint(config),
-        "renderer_contract_version": _RENDER_CONTRACT_VERSION,
+        "renderer_contract_version": (
+            "mycvs_external_render_v1"
+            if _external_renderer_config(config).get("enabled", "").lower() in {"1", "true", "yes", "on"}
+            else _RENDER_CONTRACT_VERSION
+        ),
         "renderer_strategy": get_cv_renderer_strategy(config),
     }
     if proof["renderer_strategy"] == "mycvs_v1":
@@ -5697,6 +5701,7 @@ def final_artifact_acceptance_passes(
     page_fit_status: str | None = None,
     content_checksum: str | None = None,
     artifact_bytes: bytes | None = None,
+    expected_renderer_identity: dict[str, Any] | None = None,
 ) -> bool:
     if not (content_valid if content_valid is not None else content_acceptance) or not isinstance(render_acceptance, dict):
         return False
@@ -5707,6 +5712,7 @@ def final_artifact_acceptance_passes(
             render_acceptance,
             content_checksum=content_checksum,
             artifact_bytes=artifact_bytes,
+            expected_renderer_identity=expected_renderer_identity,
         )
         and str(page_fit_status or render_acceptance.get("page_fit_status") or "").strip().lower() == "pass"
     )

@@ -64,7 +64,7 @@ A retained certificate with missing or unavailable curriculum SHALL receive an i
 
 
 ### Requirement: Render proof has one byte-verified decision contract
-Every managed PDF acceptance decision SHALL use one shared verification operation returning a result and stable rejection reason. It SHALL distinguish proof, content/PDF checksum, byte, renderer identity, render, page-fit, geometry, expected-text, and visibility failures. Metadata alone SHALL NOT verify a PDF. Worker, pipeline, final acceptance, and evidence envelopes SHALL report the same result and reason.
+Managed PDF acceptance SHALL use one shared verifier with normalized results and stable reasons. It SHALL bind expected Markdown checksum, trusted renderer/configuration identity, and required measured page geometry; proof metadata cannot waive these checks. Malformed values yield typed rejection. Metadata alone cannot verify PDF bytes, and worker, pipeline, final acceptance, and evidence envelope SHALL report same decision.
 
 #### Scenario: Metadata without artifact bytes is rejected
 - **WHEN** render metadata claims success but the managed PDF bytes are unavailable
@@ -78,16 +78,33 @@ Every managed PDF acceptance decision SHALL use one shared verification operatio
 - **WHEN** renderer identity differs from the proof or render/page/geometry/visibility checks fail
 - **THEN** verification returns the specific identity or check failure and retains the artifact as unverified
 
+#### Scenario: Measured geometry is missing or malformed
+- **WHEN** measured geometry is missing, malformed, or outside required A4 bounds, regardless of optional proof markers
+- **THEN** verification returns incomplete proof or geometry failure and never accepts the PDF
+
+#### Scenario: Malformed proof cannot escape typed verification
+- **WHEN** page count or measured geometry contains an invalid, overflowing, or non-finite value
+- **THEN** verification returns a stable typed rejection and evidence projections reuse its normalized fields without raising
+
 ### Requirement: Render diagnostics and generation attempts are privacy-safe and distinguishable
-Managed records SHALL retain sanitized renderer identity, diagnostic codes, checksums, artifact IDs, page geometry, and proof outcomes. Telemetry SHALL distinguish writer calls, transport retries, replay, deterministic repair/trim, and rendering, with attempt number/kind, retry reason, validation outcome, and applicable rule IDs. Raw CV/JD, prompts, responses, and credentials SHALL NOT enter general diagnostics.
+Managed records SHALL use one bounded safe proof projection. Retain identity, reasons, checksums, artifact IDs, geometry and visibility outcomes. Verify authoritative persisted PDF bytes once. Separate provider, transport, replay, local repair/trim and render attempts. Exclude private content, paths, exception text and credentials.
 
 #### Scenario: Render failure remains diagnosable
 - **WHEN** managed rendering or proof verification fails
-- **THEN** persisted diagnostics identify the render/proof failure category and safe identity/geometry/checksum fields without storing private document or provider content
+- **THEN** persisted diagnostics identify the render/proof failure category and the same safe identity/geometry/checksum/visibility fields in each projection without storing private document or provider content
 
 #### Scenario: Writer retry and deterministic recovery are not conflated
 - **WHEN** generation performs multiple writer calls, transport retries, replay, local repair, trimming, or rendering
-- **THEN** persisted attempt records identify each kind and its validation/retry reason without reporting them as one undifferentiated attempt count
+- **THEN** persisted attempt records identify each kind and its validation/retry reason; provider-effort metrics count actual provider invocations only, not replay, local repair/trim, or rendering
+
+
+#### Scenario: Temporary renderer path is unavailable after persistence
+- **WHEN** the renderer's temporary PDF path has been removed but authoritative persisted PDF bytes remain
+- **THEN** acceptance-event verification uses the persisted bytes once and emits the same verified artifact identity without depending on the temporary path
+
+#### Scenario: Telemetry construction fails after content acceptance
+- **WHEN** accepted content and proof are valid but an acceptance-event projection cannot be built
+- **THEN** the telemetry failure is recorded safely and does not invalidate content acceptance or stop unrelated jobs
 
 ### Requirement: Render-only recovery preserves source content and avoids provider work
 The existing recovery boundary SHALL rerender persisted content-valid Markdown only when matching structured content and source identity are available. It SHALL render exact Markdown bytes, bind proof to the source checksum and renderer identity, and make zero provider calls. Missing or mismatched inputs SHALL stop with a diagnostic; recovery SHALL NOT regenerate or replay changed content.

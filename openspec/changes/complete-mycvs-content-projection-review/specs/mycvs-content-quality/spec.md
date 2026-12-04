@@ -327,6 +327,17 @@ The pipeline SHALL reject reuse of generated artifacts whose writer, composition
 - **WHEN** writer schema or composition behavior changes its contract fingerprint
 - **THEN** incompatible generated or presented artifacts are recomputed without discarding compatible upstream analysis and evidence
 
+### Requirement: Project purpose prose stays distinct from achievements
+Project descriptions SHALL communicate concise supported purpose, problem, or business value; achievement bullets SHALL carry implementation, evidence, responsibility, and impact. Description length targets SHALL remain editorial guidance, not hard acceptance gates, and fallback composition SHALL NOT replace a supported concise rewrite with longer canonical prose solely due to lexical mismatch.
+
+#### Scenario: Concise supported project description survives composition
+- **WHEN** a concise writer description is grounded in authorized project evidence but uses paraphrased or localized wording
+- **THEN** composition preserves its supported meaning, keeps implementation achievements in bullets, and does not restore longer source prose based only on vocabulary mismatch
+
+#### Scenario: Evidence-rich experience retains supported achievements
+- **WHEN** a substantive role has multiple relevant authorized achievement facts but a writer proposal or downstream filtering would leave the record without meaningful achievement coverage
+- **THEN** existing record-level recovery preserves supported information or emits item-scoped loss diagnostics; no fixed bullet count, mandatory metric, or whole-CV rejection gate is introduced
+
 ### Requirement: Composition recovers supported content without editorial rejection gates
 Composition SHALL preserve supported candidate content when a writer proposal is rejected, unmatched, untranslated, or unusable. It SHALL use existing localized composition or item-repair behavior when possible and record item-scoped incompleteness when safe recovery is unavailable. It SHALL NOT silently present a substantive source record as complete after dropping all supported content, nor reject a whole CV for stylistic sparsity.
 

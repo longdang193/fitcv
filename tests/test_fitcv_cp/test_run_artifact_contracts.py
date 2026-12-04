@@ -40,7 +40,10 @@ PDF_BYTES = b"%PDF-1.7\nartifact fixture\n"
 
 def accepted_cv_artifact_event_v1(**kwargs):
     kwargs.setdefault("page_fit_status", "pass")
-    kwargs.setdefault("render_acceptance", dict(_native_render_proof()))
+    proof = dict(kwargs.get("render_acceptance") or _native_render_proof())
+    proof.setdefault("native_page_geometry", "A4")
+    proof.setdefault("page_geometry", {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0})
+    kwargs["render_acceptance"] = proof
     kwargs.setdefault("artifact_bytes", PDF_BYTES)
     return _accepted_cv_artifact_event_v1(**kwargs)
 
@@ -56,6 +59,8 @@ def _native_render_proof(*, page_count: int = 1, render_status: str = "pass") ->
         "template_sha256": "c" * 64,
         "render_config_fingerprint": "d" * 64,
         "renderer_contract_version": "fitcv_native_render_v1",
+        "native_page_geometry": "A4",
+        "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
     }
 
 
@@ -121,6 +126,35 @@ def test_render_proof_verifies_only_when_pdf_bytes_match_recorded_checksum() -> 
     ).verified
 
 
+def test_render_proof_uses_measured_geometry_without_optional_marker() -> None:
+    proof = _native_render_proof()
+    proof.pop("native_page_geometry")
+    result = verify_render_proof(proof, content_checksum="b" * 64, artifact_bytes=PDF_BYTES)
+    assert result.verified is True
+    proof["page_geometry"]["width"] = 600
+    result = verify_render_proof(proof, content_checksum="b" * 64, artifact_bytes=PDF_BYTES)
+    assert result.verified is False
+    assert result.reason == "page_check_failed"
+
+def test_final_cv_evidence_envelope_normalizes_malformed_geometry_without_raising() -> None:
+    proof = _native_render_proof()
+    proof["page_count"] = "unknown"
+    proof["page_geometry"]["width"] = 10**400
+    envelope = build_final_cv_evidence_envelope(
+        artifact_version_id="cv-1",
+        content_checksum="b" * 64,
+        stored_artifact_version_id="cv-1",
+        stored_content_checksum="b" * 64,
+        run_job_id="job-1",
+        trace_id=None,
+        render_acceptance=proof,
+        artifact_bytes=PDF_BYTES,
+    )
+    assert envelope["evidence_state"] == "failed"
+    assert envelope["render_proof_status"] == "failed"
+    assert envelope["render_proof_rejection_reason"] in {"incomplete_proof", "page_check_failed"}
+    assert envelope["page_count"] is None
+
 def test_render_proof_persistence_keeps_safe_diagnostics_and_drops_paths_and_payloads() -> None:
     proof = {
         **_native_render_proof(),
@@ -164,6 +198,7 @@ def test_render_proof_persistence_keeps_safe_diagnostics_and_drops_paths_and_pay
         artifact_bytes=PDF_BYTES,
     )
     assert envelope["evidence_state"] == "passed"
+    assert envelope["render_proof_status"] == "verified"
     assert envelope["artifact_pdf_sha256"] == hashlib.sha256(PDF_BYTES).hexdigest()
     assert envelope["artifact_pdf_byte_length"] == len(PDF_BYTES)
     assert "artifact_pdf_path" not in envelope["render_proof"]
@@ -218,6 +253,53 @@ def test_render_proof_verification_returns_specific_rejection_reason(
     assert result.reason == reason
 
 
+
+
+@pytest.mark.parametrize(
+    "proof_update",
+    [
+        {"page_count": True},
+        {"page_count": 1.5},
+        {"page_geometry": {"pages": 1.5, "width": 595.28, "height": 841.89}},
+        {"page_geometry": {"pages": 1, "width": 10**400, "height": 841.89}},
+        {"page_geometry": None},
+    ],
+)
+def test_render_proof_rejects_malformed_or_overflow_page_measurements(proof_update: dict) -> None:
+    proof = {**_native_render_proof(), **proof_update}
+
+    result = verify_render_proof(proof, content_checksum="b" * 64, artifact_bytes=PDF_BYTES)
+
+    assert result.verified is False
+    assert result.reason == "page_check_failed"
+
+
+@pytest.mark.parametrize("field", ["template_sha256", "render_config_fingerprint"])
+def test_render_proof_rejects_malformed_renderer_configuration_identity(field: str) -> None:
+    proof = {**_native_render_proof(), field: "not-a-sha256"}
+
+    result = verify_render_proof(proof, content_checksum="b" * 64, artifact_bytes=PDF_BYTES)
+
+    assert result.verified is False
+    assert result.reason == "renderer_identity_mismatch"
+
+
+def test_render_proof_rejects_mismatched_trusted_renderer_identity() -> None:
+    proof = _native_render_proof()
+
+    result = verify_render_proof(
+        proof,
+        content_checksum="b" * 64,
+        artifact_bytes=PDF_BYTES,
+        expected_renderer_identity={
+            "renderer_contract_version": "cv_native_render_v2",
+            "template_sha256": "c" * 64,
+            "render_config_fingerprint": "d" * 64,
+        },
+    )
+
+    assert result.verified is False
+    assert result.reason == "renderer_identity_mismatch"
 
 
 def test_external_render_contract_rejects_missing_visibility_proof() -> None:
@@ -574,6 +656,8 @@ def test_accepted_cv_effort_projection_counts_only_verified_render_proof() -> No
         "template_sha256": "c" * 64,
         "render_config_fingerprint": "d" * 64,
         "renderer_contract_version": "fitcv_native_render_v1",
+        "native_page_geometry": "A4",
+        "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
     }
     artifact = accepted_cv_artifact_event_v1(
         artifact_id="cv-verified-page-fit",

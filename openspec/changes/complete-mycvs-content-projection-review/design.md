@@ -138,3 +138,12 @@ These are contract and regression obligations, not claims that the illustrative 
 - **Composition:** Retain factual identity, subject/action/scope/quantity/outcome relationships and authorized evidence links. Remove lexical subset containment as decisive proof of meaning. Permit supported paraphrase, compression, and localization; do not infer facts or introduce stylistic content gates.
 - **Independent investigations:** Fix prompt-context tests and the incompatible 4,000-character customization limit at their owning boundaries. Investigate the separate database-schema failure independently; do not combine persistence/schema conclusions with renderer diagnosis.
 - **Acceptance:** Inspect actual managed renderer diagnostics before changing converter, stylesheet, or runtime environment. Run final English and German production acceptance separately under task 8.7 with matching revision/input/artifact identities, pinned renderer, actual one-page A4 geometry, hashes, and full checklist.
+
+
+## Review refinement (pinned to `4d144f609c8cda88fbbd4a33b7e9e331226210a7`, 2026-12-04)
+
+- The verifier consumes expected content and renderer identities plus required page geometry from trusted existing configuration; proof metadata cannot self-assert these requirements. Normalize untrusted proof values once and use that result for both acceptance and evidence projections.
+- Read PDF bytes from authoritative persisted artifact storage once at acceptance-event boundaries. Build every diagnostic view from the same privacy-safe projection; telemetry failures stay isolated from content acceptance.
+- Derive failed validation rule identifiers through the existing extraction helper, and calculate provider effort only from actual provider invocations, not replay, local repair/trim, or render events.
+- Detect meaningful achievement loss at record scope using authorized evidence and item diagnostics. Keep project description purpose/value distinct from achievement bullets; do not add mandatory bullet counts or hard word-count checks.
+- Review is static and cannot establish artifact provenance or renderer root cause. Task 8.7 remains production acceptance authority.

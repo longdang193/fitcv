@@ -3365,6 +3365,7 @@ def _apply_final_artifact_contract(
         render_acceptance=render_acceptance,
         content_checksum=content_checksum,
         artifact_bytes=_render_artifact_bytes(render_acceptance),
+        expected_renderer_identity=build_render_proof_identity(structured_cv, config),
     )
     max_pages = int((((config.get("cv") or {}).get("validation") or {}).get("max_pages") or 1))
     measured_overflow = (
@@ -3460,6 +3461,7 @@ def _apply_final_artifact_contract(
                 render_acceptance=trimmed_render,
                 content_checksum=hashlib.sha256(trimmed_markdown.encode("utf-8")).hexdigest(),
                 artifact_bytes=_render_artifact_bytes(trimmed_render),
+                expected_renderer_identity=build_render_proof_identity(trimmed, config),
             ):
                 final_ok = True
                 break
@@ -3617,6 +3619,7 @@ def _reusable_result_or_none(
         render_acceptance=render_acceptance,
         content_checksum=hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
         artifact_bytes=_render_artifact_bytes(render_acceptance),
+        expected_renderer_identity=build_render_proof_identity(structured_cv, config),
     ):
         return _build_result(
             analysis_record=analysis_record,
@@ -4034,7 +4037,7 @@ def _generate_fresh_from_analysis(
                         "failed" if artifact_validation.get("validation_execution_failed")
                         else "accepted" if artifact_validation.get("valid") else "rejected"
                     ),
-                    "failed_rule_ids": list(artifact_validation.get("failed_rule_ids") or []),
+                    "failed_rule_ids": _extract_failed_rule_ids(artifact_validation),
                 }
             )
             artifact_capture(
