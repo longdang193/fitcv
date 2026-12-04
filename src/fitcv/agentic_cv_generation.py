@@ -50,6 +50,7 @@ from fitcv.contracts import FINAL_ARTIFACT_CONTRACT_VERSION, TRACE_CONTRACT_VERS
 from fitcv.rule_filter import canonicalize_skill
 from fitcv.section_policy import meaningful_certification_rows, resolve_mycvs_v1_policy
 from fitcv.runtime_routing import resolve_cv_generation_routing_snapshot
+from fitcv.prompts.registry import get_prompt_definition
 from fitcv.cv_generator import (
     _clean_prose_text,
     _execute_cv_generation_runtime,
@@ -2772,11 +2773,28 @@ def _unwrap_generated_cv(
 
 
 
-_CV_GENERATION_FINGERPRINT_SCHEMA_VERSION = "cv_generation_input_fingerprint_v3"
+_CV_GENERATION_FINGERPRINT_SCHEMA_VERSION = "cv_generation_input_fingerprint_v4"
 _CV_GENERATION_RESULT_CONTRACT_VERSION = "cv_generation_result_v2"
 _MYCVS_PRESENTATION_CONTRACT_VERSION = "mycvs_v1_presentation_v2"
+_MYCVS_COMPOSITION_CONTRACT_VERSION = "mycvs_v1_composition_v2"
+_MYCVS_NORMALIZATION_CONTRACT_VERSION = "mycvs_v1_normalization_v2"
 _CV_PROVIDER_OUTPUT_SCHEMA = "fitcv_structured_cv_document_v1"
 
+
+def _cv_writer_contract_fingerprints(config: dict[str, Any]) -> dict[str, str]:
+    prompt_id = get_cv_generation_structured_prompt_id(config)
+    try:
+        prompt_path = Path(get_prompt_definition(prompt_id).template_path)
+        prompt_fingerprint = hashlib.sha256(prompt_path.read_bytes()).hexdigest()
+    except (OSError, KeyError, TypeError):
+        prompt_fingerprint = ""
+    schema = _canonical_live_structured_cv_response_schema(config, writer_only=True)
+    schema_seed = json.dumps(schema, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return {
+        "prompt_id": prompt_id,
+        "writer_prompt_fingerprint": prompt_fingerprint,
+        "writer_schema_fingerprint": hashlib.sha256(schema_seed.encode("utf-8")).hexdigest(),
+    }
 
 def build_cv_generation_input_fingerprint(
     analysis_record: dict[str, Any],
@@ -2789,6 +2807,7 @@ def build_cv_generation_input_fingerprint(
         template_fingerprint = hashlib.sha256(template_path.read_bytes()).hexdigest()
     except OSError:
         template_fingerprint = ""
+    writer_contract = _cv_writer_contract_fingerprints(config)
     routing = resolve_cv_generation_routing_snapshot(
         config,
         default_model=get_cv_generation_model(config),
@@ -2804,6 +2823,8 @@ def build_cv_generation_input_fingerprint(
         "schema_version": _CV_GENERATION_FINGERPRINT_SCHEMA_VERSION,
         "generation_contract_version": _CV_GENERATION_RESULT_CONTRACT_VERSION,
         "presentation_contract_version": _MYCVS_PRESENTATION_CONTRACT_VERSION,
+        "composition_contract_version": _MYCVS_COMPOSITION_CONTRACT_VERSION,
+        "normalization_contract_version": _MYCVS_NORMALIZATION_CONTRACT_VERSION,
         "diagnostic_schema_version": CV_DIAGNOSTIC_SCHEMA_VERSION,
         "validation_policy_version": validation_policy_version,
         "section_policy_version": str(section_policy.get("version") or ""),
@@ -2813,7 +2834,7 @@ def build_cv_generation_input_fingerprint(
         "content_plan": dict(analysis_record.get("content_plan") or {}),
         "uncertainties": [item for item in list(analysis_record.get("uncertainties") or []) if isinstance(item, dict)],
         "fit_classification": str(analysis_record.get("fit_classification") or ""),
-        "prompt_id": get_cv_generation_structured_prompt_id(config),
+        **writer_contract,
         "prompt_version": get_cv_generation_prompt_version(config),
         "template_path": str(template_path),
         "template_fingerprint": template_fingerprint,
@@ -4285,6 +4306,8 @@ def generate_from_analysis(
         "fit_classification": str(analysis_record.get("fit_classification") or ""),
         "prompt_id": get_cv_generation_structured_prompt_id(config),
         "prompt_version": get_cv_generation_prompt_version(config),
+        "writer_prompt_fingerprint": fingerprint_result["payload"]["writer_prompt_fingerprint"],
+        "writer_schema_fingerprint": fingerprint_result["payload"]["writer_schema_fingerprint"],
         "provider_output_schema": _CV_PROVIDER_OUTPUT_SCHEMA,
         "evidence_payload": [item for item in list(analysis_record.get("evidence_payload") or []) if isinstance(item, dict)],
         "evidence_used": [item for item in list(analysis_record.get("evidence_used") or []) if isinstance(item, dict)],

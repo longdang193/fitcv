@@ -3,6 +3,7 @@ You are a professional CV writer. Generate a tailored CV as a structured JSON do
 ## Job Description
 Title: $title
 Required skills: $required_skills
+$job_context
 
 ## Selected Evidence
 $selected_evidence
@@ -28,6 +29,9 @@ $constraints
 - Never invent certifications, training, skills, employment, education, projects, or job-specific claims.
 - Never expose evidence IDs, provenance, audit metadata, or implementation details in recruiter-facing content.
 - Omit genuinely empty optional sections instead of emitting placeholders. Page fit and Markdown layout are handled by the host serializer and renderer.
+
+## Style and Structure Example (style only; not candidate evidence)
+Use this structure: "[Action] [scope] using [method], producing [supported outcome]." Never copy placeholders or treat this example as a candidate fact.
 
 ## Editorial Writing Guidance
 - Write a concise, role-tailored CV rather than an exhaustive profile inventory; strictly respect the provided record and bullet budgets.

@@ -3435,6 +3435,45 @@ def test_composition_writer_prompt_receives_compact_selected_experience_and_proj
     assert "plan_fingerprint" not in prompt
 
 
+def test_writer_prompt_includes_substantive_jd_and_recruiter_priorities_as_context() -> None:
+    prompt = build_structured_generation_prompt(
+        jd={
+            "title": "Commercial Analyst",
+            "required_skills": ["Excel"],
+            "description_cleaned": "Own monthly reporting and improve commercial decision support.",
+            "responsibilities": ["Coordinate monthly close reporting"],
+            "recruiter_priorities": ["Strong hands-on analytics"],
+        },
+        evidence=[],
+        gap={},
+        template="# Candidate\n## Summary",
+        profile={
+            "name": "Jane Doe",
+            "projects": [{"id": "project-1", "name": "Forecasting", "capability_tags": ["Commercial planning"]}],
+            "certifications": [{"id": "cert-1", "name": "Analytics Certificate", "focus_topics": [f"Topic {i}" for i in range(1, 8)]}],
+        },
+        config={"cv": {"renderer": {"strategy": "mycvs_v1"}}},
+        content_plan={
+            "schema_version": "cv_content_plan_v1",
+            "renderer_strategy": "mycvs_v1",
+            "section_policy": {},
+            "records_selected_for_render": {
+                "experience": [], "projects": [{"id": "project-1", "name": "Forecasting", "capability_tags": ["Commercial planning"]}],
+                "certifications": [{"id": "cert-1", "name": "Analytics Certificate", "focus_topics": [f"Topic {i}" for i in range(1, 8)]}],
+                "skills": [], "education": [], "languages": [], "publications": [],
+            },
+        },
+    )
+
+    assert "Own monthly reporting and improve commercial decision support." in prompt
+    assert "Responsibilities: Coordinate monthly close reporting" in prompt
+    assert "Recruiter priorities: Strong hands-on analytics" in prompt
+    assert "Style and Structure Example (style only; not candidate evidence)" in prompt
+    assert "Never copy placeholders or treat this example as a candidate fact." in prompt
+    assert "Commercial Planning" in prompt
+    assert '"Topic 7"' in prompt
+
+
 def test_generated_experience_clarifier_requires_evidence_linked_to_same_role() -> None:
     canonical = [{"canonical_record_id": "exp-1", "role": "Analyst", "evidence_ids": ["ev-exp-1"], "evidence": [{"id": "ev-exp-1", "text": "Delivered pricing analysis."}], "bullets": ["Delivered pricing analysis."]}]
     for cited in ([], ["ev-other"]):
@@ -5038,6 +5077,58 @@ def test_functional_clarifier_accepts_grounded_role_abstraction_without_token_co
     assert merged[0]["role"] == "Reporting Analyst"
     assert merged[0]["functional_clarifier"] == "Business Analytics & Performance Reporting"
 
+def test_functional_clarifier_accepts_localized_label_from_same_role_evidence() -> None:
+    canonical = [{
+        "canonical_record_id": "exp-1",
+        "role": "Reporting Analyst",
+        "evidence_ids": ["ev-reporting"],
+        "evidence": [{"id": "ev-reporting", "text": "Prepared financial reporting for month-end close."}],
+        "bullets": [],
+    }]
+
+    merged = _merge_canonical_section_records(
+        [{"record_id": "exp-1", "functional_clarifier": "Berichterstattung für Monatsabschluss",
+          "supporting_evidence_ids": ["ev-reporting"]}],
+        canonical,
+    )
+
+    assert merged[0]["functional_clarifier"] == "Berichterstattung für Monatsabschluss"
+
+def test_production_composition_keeps_localized_functional_clarifier() -> None:
+    experience = {
+        "id": "exp-1",
+        "role": "Reporting Analyst",
+        "company": "Example",
+        "evidence": [{"id": "ev-reporting", "kind": "work_responsibility",
+                      "text": "Prepared financial reporting for month-end close."}],
+        "bullets": [],
+    }
+    normalized = _normalize_structured_cv(
+        {"sections": {
+            "summary": {"text": "Reporting analyst with finance experience."},
+            "experience": [{
+                "record_id": "exp-1",
+                "functional_clarifier": "Berichterstattung für Monatsabschluss",
+                "supporting_evidence_ids": ["ev-reporting"],
+                "bullets": [],
+            }],
+        }},
+        jd={"title": "Reporting Analyst", "requested_cv_language": "de"},
+        evidence=[],
+        profile={"name": "Test Candidate", "experiences": [experience]},
+        config={"cv": {"preset": "mycvs", "renderer": {"strategy": "mycvs_v1"}}},
+        fit_classification="strong",
+        content_plan={
+            "schema_version": "cv_content_plan_v1",
+            "section_policy": {},
+            "records_selected_for_render": {"experience": [experience]},
+        },
+    )
+
+    assert normalized["sections"]["experience"][0]["functional_clarifier"] == (
+        "Berichterstattung für Monatsabschluss"
+    )
+
 def test_linked_bullet_can_compress_away_irrelevant_source_metric() -> None:
     source = "Managed 40 campaigns and increased revenue by 20%."
     canonical = [{
@@ -5200,6 +5291,38 @@ def test_certificate_focus_validator_allows_explicit_empty_selection() -> None:
     assert result["valid"] is True
 
 
+def test_writer_skill_selection_resolves_canonical_identity_before_localized_display() -> None:
+    profile = {"skills": [{"name": "Data Analysis"}, {"name": "SQL"}]}
+    plan = {"schema_version": "cv_content_plan_v1", "section_policy": {},
+            "records_selected_for_render": {"skills": profile["skills"]}}
+    config = {"cv": {"preset": "mycvs", "renderer": {"strategy": "mycvs_v1"}, "composition": {
+        "skills": {"skill_presentation": {"data analysis": {"label": "Datenanalyse"}}}
+    }}}
+    normalized = _normalize_structured_cv(
+        {"sections": {"summary": {"text": "Analyst."}, "skills": {"selected_skills": ["Data Analysis"]}}},
+        jd={"title": "Analyst"}, evidence=[], profile=profile, config=config,
+        fit_classification="strong", content_plan=plan,
+    )
+
+    assert normalized["sections"]["skills"]["groups"] == [
+        {"label": "Business / Domain Knowledge", "items": ["Datenanalyse"]}
+    ]
+
+
+def test_writer_can_intentionally_omit_all_authorized_skills() -> None:
+    profile = {"skills": [{"name": "Data Analysis"}, {"name": "SQL"}]}
+    plan = {"schema_version": "cv_content_plan_v1", "section_policy": {},
+            "records_selected_for_render": {"skills": profile["skills"]}}
+    normalized = _normalize_structured_cv(
+        {"sections": {"summary": {"text": "Analyst."}, "skills": {"selected_skills": []}}},
+        jd={"title": "Analyst"}, evidence=[], profile=profile,
+        config={"cv": {"preset": "mycvs", "renderer": {"strategy": "mycvs_v1"}}},
+        fit_classification="strong", content_plan=plan,
+    )
+
+    assert normalized["sections"]["skills"] == {"groups": []}
+
+
 def test_writer_skill_order_survives_canonical_grouping() -> None:
     profile = {"skills": [{"name": "SQL"}, {"name": "Python"}]}
     plan = {"schema_version": "cv_content_plan_v1", "section_policy": {},
@@ -5262,7 +5385,10 @@ def test_certificate_focus_unusable_selection_recovers_topics_without_invention(
 def test_foreign_business_value_does_not_reenter_project_overview_fallback() -> None:
     project = {"id": "proj-lang", "name": "Forecasting", "business_value": "Reduced review time for the sales team."}
     result = _normalize_structured_cv(
-        {"sections": {"projects": [{"record_id": "proj-lang"}]}},
+        {"sections": {"projects": [{
+            "record_id": "proj-lang",
+            "overview": "Reduced review time for the sales team.",
+        }]}},
         jd={"requested_cv_language": "German", "title": "Analyst"}, evidence=[], profile={"projects": [project]},
         config={"cv": {"preset": "mycvs", "renderer": {"strategy": "mycvs_v1"}}},
         fit_classification="strong", content_plan={"schema_version": "cv_content_plan_v1", "section_policy": {},
@@ -5271,6 +5397,61 @@ def test_foreign_business_value_does_not_reenter_project_overview_fallback() -> 
 
     assert result["sections"]["projects"][0].get("overview") is None
     assert "foreign_language_content:projects:proj-lang:business_value" in result["projection_diagnostics"]
+
+def test_project_overview_fallback_uses_localized_business_value() -> None:
+    project = {
+        "id": "proj-lang",
+        "name": "Forecasting",
+        "overview": "Reduced review time for the sales team.",
+        "business_value": "Verbesserte Effizienz und Qualität für das Team.",
+    }
+    result = _normalize_structured_cv(
+        {"sections": {"projects": [{"record_id": "proj-lang"}]}},
+        jd={"requested_cv_language": "German", "title": "Analyst"},
+        evidence=[],
+        profile={"projects": [project]},
+        config={"cv": {"preset": "mycvs", "renderer": {"strategy": "mycvs_v1"}}},
+        fit_classification="strong",
+        content_plan={
+            "schema_version": "cv_content_plan_v1",
+            "section_policy": {},
+            "records_selected_for_render": {"projects": [project]},
+        },
+    )
+
+    assert result["sections"]["projects"][0]["overview"] == project["business_value"]
+    assert "foreign_language_content:projects:proj-lang:overview" in result["projection_diagnostics"]
+
+def test_production_composition_recovers_localized_experience_bullet() -> None:
+    experience = {
+        "id": "exp-lang",
+        "role": "Analyst",
+        "company": "Example",
+        "bullets": [
+            {"id": "ev-de", "text": "Erstellte Datenmodelle für das Vertriebsteam."},
+            {"id": "ev-en", "text": "Built data models for the sales team."},
+        ],
+    }
+    result = _normalize_structured_cv(
+        {"sections": {"experience": [{
+            "record_id": "exp-lang",
+            "bullets": [{"text": "Built data models for the sales team.", "evidence_ids": ["ev-en"]}],
+        }]}},
+        jd={"requested_cv_language": "German", "title": "Analyst"},
+        evidence=[],
+        profile={"name": "Test Candidate", "experiences": [experience]},
+        config={"cv": {"preset": "mycvs", "renderer": {"strategy": "mycvs_v1"}}},
+        fit_classification="strong",
+        content_plan={
+            "schema_version": "cv_content_plan_v1",
+            "section_policy": {},
+            "records_selected_for_render": {"experience": [experience]},
+        },
+    )
+
+    assert result["sections"]["experience"][0]["bullets"] == [
+        "Erstellte Datenmodelle für das Vertriebsteam."
+    ]
 
 
 def test_certificate_without_curriculum_diagnosed_without_writer_selection() -> None:

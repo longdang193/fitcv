@@ -823,6 +823,14 @@ def _build_generation_prompt_context(
 ) -> dict[str, str]:
     title = str(jd.get("title") or "")
     required_skills = list(jd.get("required_skills") or [])
+    job_context_lines = [str(jd.get("description_cleaned") or jd.get("description") or "").strip()]
+    responsibilities = _coerce_string_list(jd.get("responsibilities"))
+    recruiter_priorities = _coerce_string_list(jd.get("recruiter_priorities"))
+    if responsibilities:
+        job_context_lines.append("Responsibilities: " + "; ".join(responsibilities))
+    if recruiter_priorities:
+        job_context_lines.append("Recruiter priorities: " + "; ".join(recruiter_priorities))
+    job_context = "\n\n".join(line for line in job_context_lines if line) or "(not provided)"
     candidate_name = resolved_candidate_profile_name(profile)
 
     composition_mode = _is_mycvs_v1_composition_plan(content_plan, config)
@@ -1247,6 +1255,7 @@ def _build_generation_prompt_context(
     return {
         "title": title,
         "required_skills": ", ".join(required_skills) or "(none specified)",
+        "job_context": job_context,
         "selected_evidence": evidence_lines,
         "evidence_usage_guidance": evidence_usage_guidance,
         "analysis_summary": analysis_summary,
@@ -2853,7 +2862,12 @@ def _merge_canonical_section_records(
                         }
                     if not support_text.strip():
                         continue
-                    if not content_tokens(cleaned).intersection(content_tokens(support_text)):
+                    claim_language = _detect_text_language(cleaned)
+                    evidence_language = _detect_text_language(support_text)
+                    if (
+                        not (claim_language and evidence_language and claim_language != evidence_language)
+                        and not content_tokens(cleaned).intersection(content_tokens(support_text))
+                    ):
                         continue
                     qualifier_scope = set(re.findall(r"[a-z]+", cleaned.casefold()))
                     source_scope = set(re.findall(r"[a-z]+", support_text.casefold()))
@@ -3344,19 +3358,33 @@ def _normalize_structured_cv(
         canonical_skills = deepcopy(canonical_sections.get("skills") or {"groups": []})
         raw_skill_selection = (raw_sections.get("skills") or {}).get("selected_skills") if isinstance(raw_sections.get("skills"), dict) else None
         if isinstance(raw_skill_selection, list):
-            selected_keys = {canonicalize_skill(str(value), config).casefold() for value in raw_skill_selection}
-            selected_order = {canonicalize_skill(str(value), config).casefold(): index for index, value in enumerate(raw_skill_selection)}
+            skill_config = (((config.get("cv") or {}).get("composition") or {}).get("skills") or {})
+            presentation_map = skill_config.get("skill_presentation") if isinstance(skill_config.get("skill_presentation"), dict) else {}
+            display_identities: dict[str, str] = {}
+            for raw_skill in list(projected_profile.get("skills") or []):
+                name = str(raw_skill.get("name") or "").strip() if isinstance(raw_skill, dict) else str(raw_skill).strip()
+                presentation = presentation_map.get(name.casefold()) if isinstance(presentation_map, dict) else None
+                label = str(presentation.get("label") or "").strip() if isinstance(presentation, dict) else ""
+                if name and label:
+                    display_identities.setdefault(label.casefold(), canonicalize_skill(name, config).casefold())
+
+            def skill_identity(value: Any) -> str:
+                text = str(value).strip()
+                return display_identities.get(text.casefold(), canonicalize_skill(text, config).casefold())
+
+            selected_keys = {skill_identity(value) for value in raw_skill_selection}
+            selected_order = {skill_identity(value): index for index, value in enumerate(raw_skill_selection)}
             canonical_skills["groups"] = [
                 {**group, "items": [
                     item for item in group.get("items", [])
-                    if canonicalize_skill(str(item), config).casefold() in selected_keys
+                    if skill_identity(item) in selected_keys
                 ]}
                 for group in canonical_skills.get("groups", [])
                 if isinstance(group, dict)
             ]
             canonical_skills["groups"] = [group for group in canonical_skills["groups"] if group["items"]]
             for group in canonical_skills["groups"]:
-                group["items"].sort(key=lambda item: selected_order[canonicalize_skill(str(item), config).casefold()])
+                group["items"].sort(key=lambda item: selected_order[skill_identity(item)])
         # Writer selection can narrow canonical skills but cannot add unsupported ones.
         normalized["sections"]["skills"] = canonical_skills
         for project in normalized["sections"].get("projects", []):

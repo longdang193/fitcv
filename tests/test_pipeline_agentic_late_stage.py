@@ -342,6 +342,57 @@ def test_cv_generation_fingerprint_tracks_resolved_cleaned_description_language(
     assert english["payload"]["resolved_language"] == "en"
     assert german["fingerprint"] != english["fingerprint"]
 
+def test_cv_generation_fingerprint_tracks_composition_and_normalization_contracts(monkeypatch: pytest.MonkeyPatch) -> None:
+    analysis_record = _minimal_analysis_record()
+    config = _minimal_config()
+    baseline = build_cv_generation_input_fingerprint(analysis_record, config)
+
+    monkeypatch.setattr(generation_module, "_MYCVS_COMPOSITION_CONTRACT_VERSION", "mycvs_v1_composition_next", raising=False)
+    composition_revision = build_cv_generation_input_fingerprint(analysis_record, config)
+    monkeypatch.setattr(generation_module, "_MYCVS_NORMALIZATION_CONTRACT_VERSION", "mycvs_v1_normalization_next", raising=False)
+    normalization_revision = build_cv_generation_input_fingerprint(analysis_record, config)
+
+    assert composition_revision["fingerprint"] != baseline["fingerprint"]
+    assert normalization_revision["fingerprint"] != composition_revision["fingerprint"]
+
+
+def test_cv_generation_fingerprint_tracks_writer_response_schema(monkeypatch: pytest.MonkeyPatch) -> None:
+    analysis_record = _minimal_analysis_record()
+    config = _minimal_config()
+    baseline = build_cv_generation_input_fingerprint(analysis_record, config)
+
+    original_schema = generation_module._canonical_live_structured_cv_response_schema
+    monkeypatch.setattr(
+        generation_module,
+        "_canonical_live_structured_cv_response_schema",
+        lambda config, *, writer_only=False: {**original_schema(config, writer_only=writer_only), "revision": "next"},
+    )
+    revised = build_cv_generation_input_fingerprint(analysis_record, config)
+
+    assert revised["fingerprint"] != baseline["fingerprint"]
+    assert revised["payload"]["writer_schema_fingerprint"] != baseline["payload"]["writer_schema_fingerprint"]
+
+
+def test_cv_generation_fingerprint_tracks_writer_prompt_template(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    analysis_record = _minimal_analysis_record()
+    config = _minimal_config()
+    prompt_template = tmp_path / "writer.md"
+    prompt_template.write_text("writer brief v1", encoding="utf-8")
+    monkeypatch.setattr(
+        generation_module,
+        "get_prompt_definition",
+        lambda prompt_id: type("PromptDefinition", (), {"template_path": prompt_template})(),
+        raising=False,
+    )
+
+    baseline = build_cv_generation_input_fingerprint(analysis_record, config)
+    prompt_template.write_text("writer brief v2", encoding="utf-8")
+    revised = build_cv_generation_input_fingerprint(analysis_record, config)
+
+    assert revised["fingerprint"] != baseline["fingerprint"]
+    assert revised["payload"]["writer_prompt_fingerprint"] != baseline["payload"]["writer_prompt_fingerprint"]
+
+
 @patch("fitcv.agentic_cv_generation.run_all_validations")
 @patch("fitcv.agentic_cv_generation.generate_cv")
 def test_generation_passes_ranking_handoff_before_first_render(
@@ -854,7 +905,7 @@ def test_provider_output_artifact_capture_persists_attempt_record(tmp_path: Path
     assert saved["semantic_fingerprint"] == "semantic-1"
 
 
-def test_provider_output_replay_identity_tracks_evidence_profile_handoff_and_claims() -> None:
+def test_provider_output_replay_identity_tracks_evidence_profile_handoff_and_claims(monkeypatch: pytest.MonkeyPatch) -> None:
     base_plan = {
         "schema_version": "cv_content_plan_v1",
         "content_fingerprint": "plan-fingerprint",
@@ -913,6 +964,47 @@ def test_provider_output_replay_identity_tracks_evidence_profile_handoff_and_cla
     assert lookup_fingerprint(changed_claim, _minimal_profile()) != baseline
     assert lookup_fingerprint(changed_language, _minimal_profile()) != baseline
     assert lookup_fingerprint(base_analysis, changed_profile) != baseline
+
+    monkeypatch.setattr(generation_module, "_MYCVS_COMPOSITION_CONTRACT_VERSION", "mycvs_v1_composition_next")
+    assert lookup_fingerprint(base_analysis, _minimal_profile()) == baseline
+
+def test_provider_output_replay_identity_tracks_writer_prompt_template(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    analysis = {
+        **_minimal_analysis_record(),
+        "historical_replay": True,
+        "preserve_content_plan": True,
+        "content_plan": {
+            "schema_version": "cv_content_plan_v1",
+            "approved_claims": [],
+            "records_selected_for_render": {"experience": [], "projects": []},
+        },
+    }
+    config = _minimal_config()
+    prompt_template = tmp_path / "writer.md"
+    prompt_template.write_text("writer brief v1", encoding="utf-8")
+    monkeypatch.setattr(
+        generation_module,
+        "get_prompt_definition",
+        lambda prompt_id: type("PromptDefinition", (), {"template_path": prompt_template})(),
+        raising=False,
+    )
+
+    def replay_identity() -> str:
+        captured: list[str] = []
+        with patch(
+            "fitcv_cp.sqlite_store.find_cv_generation_provider_output",
+            side_effect=lambda fingerprint: captured.append(fingerprint) or None,
+        ), patch.object(generation_module, "_finalize_generation_result", side_effect=lambda result, **_kwargs: result):
+            generate_from_analysis(
+                analysis, _minimal_profile(), config,
+                artifact_context={"run_id": "run-1", "run_job_id": "job-1", "replay_only": True},
+            )
+        return captured[0]
+
+    baseline = replay_identity()
+    prompt_template.write_text("writer brief v2", encoding="utf-8")
+    assert replay_identity() != baseline
+
 
 def test_provider_output_replay_rejects_schema_and_plan_mismatches_without_generation() -> None:
     analysis = {
@@ -2509,7 +2601,7 @@ def test_generate_from_analysis_returns_complete_canonical_result(
     assert result["raw_job_fingerprint"] == "raw::job"
     assert result["analysis_input_fingerprint"] == "analysis::input"
     assert result["cv_generation_input_fingerprint"]
-    assert result["cv_generation_input_components"]["schema_version"] == "cv_generation_input_fingerprint_v3"
+    assert result["cv_generation_input_components"]["schema_version"] == "cv_generation_input_fingerprint_v4"
     assert result["cv_generation_reuse_status"] == "fresh_compute"
     assert result["reuse_decision"]["decision"] == "fresh_compute"
     assert result["review_required_reason_code"] is None
