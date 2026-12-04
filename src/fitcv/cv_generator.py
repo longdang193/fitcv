@@ -2237,7 +2237,20 @@ def _resolve_mycvs_skill_category(value: str, raw_category: str, presentation_ma
     return "Business / Domain Knowledge"
 
 
+def _mycvs_link_label(value: Any) -> str:
+    label = _mycvs_line(value)
+    unwrapped = False
+    while True:
+        label, count = re.subn(r"\[([^\[\]]+)\]\((?:<[^>\r\n]+>|[^)\r\n]+)\)", r"\1", label)
+        if not count:
+            break
+        unwrapped = True
+    if unwrapped:
+        label = re.sub(r"^\[([^\[\]]+)\]$", r"\1", label)
+    return label
+
 def _mycvs_markdown_link(label: str, url: str) -> str:
+    label = _mycvs_link_label(label)
     if any(ch in url for ch in (" ", "(", ")", "<", ">")):
         return f"[{label}](<{url}>)"
     return f"[{label}]({url})"
@@ -3495,7 +3508,7 @@ def _mycvs_link_is_valid(url: str) -> bool:
 
 
 def _mycvs_contact_link(icon: str, label: str, target: str) -> str:
-    return f'<span class="iconify" data-icon="{icon}"></span> [{label}](<{target}>)'
+    return f'<span class="iconify" data-icon="{icon}"></span> [{_mycvs_link_label(label)}](<{target}>)'
 
 
 def _format_mycvs_date(value: Any) -> str:
@@ -3530,7 +3543,7 @@ def _serialize_mycvs_v1_composed(structured_cv: dict[str, Any]) -> str:
     primary_contact_values: list[str] = []
     github_contact = ""
     for key in ("email", "phone", "linkedin", "github"):
-        value = _mycvs_line(contact.get(key))
+        value = _mycvs_link_label(contact.get(key))
         if not value or _is_placeholder_token(value):
             continue
         if key == "email":
@@ -3647,7 +3660,7 @@ def _serialize_mycvs_v1_composed(structured_cv: dict[str, Any]) -> str:
         for index, item in enumerate(projects):
             if index and lines and lines[-1] != "":
                 lines.append("")
-            name = _mycvs_line(item.get("name"))
+            name = _mycvs_link_label(item.get("name"))
             if not name or _is_placeholder_token(name):
                 continue
             url = _mycvs_line(item.get("url"))
@@ -3683,7 +3696,7 @@ def _serialize_mycvs_v1_composed(structured_cv: dict[str, Any]) -> str:
             if url:
                 if not _mycvs_url_is_valid(url):
                     raise ValueError(f"mycvs_v1 certificate URL is not validated: {url!r}")
-                name = _mycvs_markdown_link(name, url)
+                name = _mycvs_markdown_link(_mycvs_link_label(name), url)
             lines.append(f"**{name}**")
             issuer = _mycvs_line(item.get("issuer"))
             year = _format_mycvs_date(item.get("year"))
@@ -3757,10 +3770,10 @@ def serialize_mycvs_v1(structured_cv: dict[str, Any]) -> str:
     source_ids = {item["source_id"] for item in sources}
     contact = header.get("contact") if isinstance(header.get("contact"), dict) else {}
     contact_lines: list[str] = []
-    email = _mycvs_line(contact.get("email"))
-    phone = _mycvs_line(contact.get("phone"))
-    linkedin = _mycvs_line(contact.get("linkedin"))
-    github = _mycvs_line(contact.get("github"))
+    email = _mycvs_link_label(contact.get("email"))
+    phone = _mycvs_link_label(contact.get("phone"))
+    linkedin = _mycvs_link_label(contact.get("linkedin"))
+    github = _mycvs_link_label(contact.get("github"))
     location = _mycvs_line(header.get("location"))
     if email or phone or linkedin:
         contact_items: list[str] = []
@@ -3880,14 +3893,14 @@ def serialize_mycvs_v1(structured_cv: dict[str, Any]) -> str:
         for index, item in enumerate(projects):
             if index and lines and lines[-1] != "":
                 lines.append("")
-            name = _mycvs_line(item.get("name"))
+            name = _mycvs_link_label(item.get("name"))
             if not name or _is_placeholder_token(name):
                 continue
             url = _mycvs_line(item.get("url"))
             if url:
                 if not _mycvs_url_is_valid(url):
                     raise ValueError(f"mycvs_v1 project URL is not validated: {url!r}")
-                name = f'<span class="iconify" data-icon="tabler:brand-github"></span>: [{name}]({url})'
+                name = f'<span class="iconify" data-icon="tabler:brand-github"></span>: {_mycvs_markdown_link(name, url)}'
             lines.append(f"**{name}**")
             context_text = _mycvs_line(item.get("context"))
             if context_text and not _is_placeholder_token(context_text):
@@ -3908,14 +3921,14 @@ def serialize_mycvs_v1(structured_cv: dict[str, Any]) -> str:
     if certificates:
         add_heading("Certificates")
         for item in certificates:
-            name = _mycvs_line(item.get("name"))
+            name = _mycvs_link_label(item.get("name"))
             if not name or _is_placeholder_token(name):
                 continue
             url = _mycvs_line(item.get("url"))
             if url:
                 if not _mycvs_url_is_valid(url):
                     raise ValueError(f"mycvs_v1 certificate URL is not validated: {url!r}")
-                name = f"[{name}](<{url}>)"
+                name = f"[{_mycvs_link_label(name)}](<{url}>)"
             lines.append(f"**{name}**")
             issuer = _mycvs_line(item.get("issuer"))
             year = _mycvs_line(item.get("year"))

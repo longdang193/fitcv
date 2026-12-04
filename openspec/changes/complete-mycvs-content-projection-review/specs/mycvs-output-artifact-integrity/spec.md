@@ -1,5 +1,16 @@
 ## ADDED Requirements
 
+### Requirement: Markdown links serialize as single valid links
+Generated CV Markdown SHALL serialize each supported contact, project, and certificate destination as one valid Markdown link. Display labels SHALL NOT contain nested link markup, destinations SHALL NOT be duplicated, and supported `mailto:`, `tel:`, and `https:` schemes SHALL be preserved through both compatibility and composition serializers.
+
+#### Scenario: Supported links remain valid across serializer paths
+- **WHEN** contact details, Project records, or certificates contain supported destinations
+- **THEN** each rendered destination appears in exactly one Markdown link with the intended display label and URI scheme, without nested or duplicated link markup
+
+#### Scenario: Already-formatted labels do not create nested links
+- **WHEN** a serializer receives a display label that already contains Markdown link syntax
+- **THEN** output contains one valid link rather than nested links or duplicate destinations
+
 ### Requirement: Native PDF rendering uses explicit A4 identity
 The native myCVs renderer SHALL request A4 page dimensions explicitly. Render provenance SHALL include effective paper size and page limit so a render proof matches the output it validates. One-page acceptance SHALL remain failed or pending until the same Markdown checksum and renderer identity produce a one-page A4 PDF; failed acceptance evidence SHALL NOT be marked complete due only to input unavailability.
 

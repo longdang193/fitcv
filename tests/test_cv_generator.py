@@ -460,6 +460,35 @@ def test_native_render_creates_missing_artifact_directory(
     assert Path(result["artifact_pdf_path"]).is_file()
 
 
+def test_native_render_acceptance_handles_relative_artifact_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("fitcv.cv_generator.shutil.which", lambda tool: f"/fake/{tool}")
+
+    def fake_run(command, **kwargs):
+        cwd = Path(kwargs["cwd"])
+        if command[0] == "pandoc":
+            markdown_path = Path(command[1])
+            pdf_path = Path(command[command.index("-o") + 1])
+            if not markdown_path.is_absolute():
+                markdown_path = cwd / markdown_path
+            if not pdf_path.is_absolute():
+                pdf_path = cwd / pdf_path
+            assert markdown_path.is_file()
+            pdf_path.write_bytes(b"relative-path-pdf")
+        elif command[0] == "pdfinfo":
+            return types.SimpleNamespace(stdout="Pages: 1\n")
+        return types.SimpleNamespace(stdout="Candidate\n")
+
+    monkeypatch.setattr("fitcv.cv_generator.subprocess.run", fake_run)
+    result = render_cv_native_acceptance(
+        "# Candidate\n", {"cv": {"composition": {}}}, output_dir=Path("artifacts") / "nested"
+    )
+
+    assert result["render_status"] == "pass"
+    assert Path(result["artifact_pdf_path"]).is_file()
+
 def test_native_render_handles_existing_artifact_names(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2691,6 +2720,70 @@ def test_mycvs_v1_serializer_is_deterministic_and_validates_checksum() -> None:
     assert "mycvs_v1_audit:" in rendered
     assert "content_sha256=" in rendered
     assert validate_mycvs_v1_markdown(rendered)["handoff"] == "handoff-1"
+
+
+@pytest.mark.parametrize("composition_backed", [False, True])
+def test_mycvs_v1_serializers_unwrap_existing_links_before_rendering(composition_backed: bool) -> None:
+    document = build_empty_structured_cv(
+        jd={"title": "Analyst"},
+        profile={"name": "Test Candidate"},
+        config={"cv": {"preset": "mycvs", "renderer": {"strategy": "mycvs_v1"}}},
+        fit_classification="strong",
+    )
+    document.update(
+        {
+            "job_id": "job-links",
+            "profile_revision": "profile-links",
+            "score_status": "valid",
+            "handoff": {"handoff_fingerprint": "handoff-links"},
+        }
+    )
+    document["sections"]["header"] = {
+        "name": "Test Candidate",
+        "contact": {
+            "email": "[[alex@example.test](mailto:alex@example.test)]",
+            "phone": "+49 123",
+            "linkedin": None,
+            "github": None,
+            "location": None,
+        },
+    }
+    document["sections"]["summary"] = {"text": "Grounded summary."}
+    document["sections"]["projects"] = [
+        {
+            "name": "[[Evidence Workflow](https://old.example.test/project)]",
+            "url": "https://github.com/example/workflow",
+            "overview": "Built a traceable workflow.",
+        }
+    ]
+    document["sections"]["certifications"] = [
+        {
+            "name": "[[Data Analytics Certificate](https://old.example.test/certificate)]",
+            "issuer": "Example Institute",
+            "year": "2025",
+            "url": "https://example.test/certificate",
+        }
+    ]
+    if composition_backed:
+        document["composition_plan"] = {"schema_version": "cv_content_plan_v1", "section_policy": {}}
+
+    rendered = serialize_mycvs_v1(document)
+
+    assert "[alex@example.test](<mailto:alex@example.test>)" in rendered
+    assert "[+49 123](<tel:+49123>)" in rendered
+    assert "[Evidence Workflow](https://github.com/example/workflow)" in rendered
+    expected_certificate_link = (
+        "[Data Analytics Certificate](https://example.test/certificate)"
+        if composition_backed
+        else "[Data Analytics Certificate](<https://example.test/certificate>)"
+    )
+    assert expected_certificate_link in rendered
+    assert rendered.count("mailto:alex@example.test") == 1
+    assert rendered.count("tel:+49123") == 1
+    assert rendered.count("https://github.com/example/workflow") == 1
+    assert rendered.count("https://example.test/certificate") == 1
+    assert "old.example.test" not in rendered
+    assert validate_mycvs_v1_markdown(rendered)["valid"] is True
 
 
 def test_mycvs_v1_serializer_matches_sanitized_golden_structure() -> None:

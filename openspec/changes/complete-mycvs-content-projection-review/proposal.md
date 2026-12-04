@@ -20,6 +20,7 @@ The review of commit `5be0f6459ad7298c7b6027a2d1e319538d887db6` found that rende
 - Keep item-scoped failures isolated and existing retry policy authoritative; do not add provider calls, stages, taxonomy services, repair loops, or subjective length gates.
 - Update bundled renderer release metadata atomically with renderer asset synchronization and test the actual bundle against the manifest.
 - Preserve education subjects, GPA, grading scale, and thesis as separate display lines across both serializers and normalization.
+- Serialize contact, project, and certificate links as one valid Markdown link, preserving supported `mailto:`, `tel:`, and `https:` destinations without nested or duplicated link markup.
 - Apply one conservative technical display-name resolver to project tags, skills, and certificate Focus while preserving source values and intentional casing.
 - Keep official experience titles intact; render optional functional clarifiers only when supported by authorized evidence linked to that experience.
 - Render canonical Skills group `Tools & Frameworks`, prevent Project descriptions from duplicating bullets, and maintain separate complete-evidence and sparse-evidence acceptance fixtures.

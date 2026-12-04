@@ -6,7 +6,7 @@ The existing content-quality and output-policy implementations already provide c
 
 ## Goals / Non-Goals
 
-**Goals:** Fix identity-only and duplicate Project descriptions; allow grounded CV-specific compression; rank and normalize atomic tags; keep certificate Focus and Experience clarifiers evidence-linked; separate education details in both serializer paths; align exact display labels with the checklist; keep bundled renderer hashes synchronized with release metadata; explicitly request A4 and retain failed acceptance truth; preserve chronology and configured language display.
+**Goals:** Fix identity-only and duplicate Project descriptions; allow grounded CV-specific compression; rank and normalize atomic tags; keep certificate Focus and Experience clarifiers evidence-linked; separate education details in both serializer paths; serialize valid non-nested contact and record links; align exact display labels with the checklist; keep bundled renderer hashes synchronized with release metadata; explicitly request A4 and retain failed acceptance truth; preserve chronology and configured language display.
 
 **Non-Goals:** New provider calls or stages, generalized retry framework, taxonomy service, hard prose/word-count or minimum-skill gates, a separate editorial agent, extra repair loops, canonical-profile rewrites, or fabrication to satisfy a checklist. Resolve the skill maximum from the canonical checklist and policy rather than treating review text as authority.
 
@@ -14,6 +14,7 @@ The existing content-quality and output-policy implementations already provide c
 
 - Reuse `_is_identity_only_overview` at canonical projection/merge and serializer boundaries; identity-only values count as absent, but no lexical minimum is imposed on legitimate concise descriptions.
 - Keep both composition-backed and compatibility serializers under the same project-overview display rule. Validate the standalone paragraph at its rendered position against structured composition; do not infer presence from a substring anywhere in the Project block or reject grounded paraphrases through exact-text matching.
+- Keep link generation at the existing Markdown serialization boundary: use the structured display label and destination once, preserve supported URI schemes, and ensure already-formatted labels cannot become nested links.
 - Prefer canonical `business_value`/project-context evidence that is substantive and belongs to the project; use generated description only as the existing grounded fallback.
 - Give the existing writer access to selected canonical evidence and let it control CV-specific wording and compression. Do not mutate canonical profile text or require a rendered description to contain canonical wording verbatim.
 - Put project-description targets (one or two sentences, fewer than 25 words), non-duplication guidance, and an approximately 580-word whole-document budget in the existing writer request. Treat these as editorial direction, not hard acceptance thresholds.
