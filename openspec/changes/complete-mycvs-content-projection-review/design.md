@@ -91,3 +91,16 @@ Treat the attached review as identified residual risks, not proof that its illus
 - Reproduce defects with schema-valid production-path fixtures before claiming fixes. Final acceptance remains task 8.7 and requires matching English/German artifacts, pinned renderer, one-page A4 proof, and full checklist; do not infer acceptance from helper tests or a prior revision.
 
 No new agent, provider stage, scoring service, parallel policy, canonical-profile mutation, mandatory optional-field gate, or whole-document regeneration loop.
+
+
+## Review update (pinned to `5ce4778d`, 2026-12-04)
+
+Treat the new review as static evidence of contract inconsistencies, not proof its illustrative CV came from this revision. Implementation stays inside existing writer, canonical evidence, content-plan, composition, validator, replay, and renderer boundaries.
+
+- **Writer-to-merge evidence:** one full authorized evidence inventory feeds writer selection and merge-side resolution; display caps apply after selection. Preserve original evidence text and references through final trimming.
+- **Selections and acceptance:** resolve Focus against complete authorized inventory, allow relevant subsets, and keep grounded fallback. Preserve writer ordering for Skills and relevant authorized tags. Final validation checks structure and material facts, not exhaustive canonical wording/counts.
+- **Grounding:** lexical overlap and matching numeric tokens are not entailment. Retained claims keep cited evidence associations and preserve subject/action/scope/object/quantity/outcome relationships. Deterministic limits use existing item-level handling; editorial preferences remain guidance.
+- **Language and relevance:** resolve application language from actual instructions or primary JD prose; carry it across composition and presentation. Add project capability and curriculum evidence to current relevance inputs. Keep examples style-only.
+- **Reuse:** validate generation/composition/presentation fingerprints at affected artifact boundaries; retain compatible upstream evidence.
+
+No new provider, translation stage, semantic scoring service, broad validator gate, or whole-document retry. Final bilingual production proof remains task 8.7.

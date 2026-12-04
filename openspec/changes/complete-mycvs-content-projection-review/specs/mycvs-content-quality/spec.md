@@ -269,3 +269,52 @@ Display normalization SHALL preserve recognized technical spelling, acronyms, of
 #### Scenario: Unknown descriptive tag uses readable casing
 - **WHEN** an unrecognized ordinary descriptive Project tag is lowercase
 - **THEN** its display form uses context-appropriate capitalization without changing its canonical value
+
+
+### Requirement: Writer selections survive composition and final structural validation
+The composition boundary SHALL resolve writer-selected bullets and display items against the same complete authorized inventories supplied to the writer. It SHALL preserve supported selections and ordering within existing display budgets and SHALL validate the final output without requiring canonical inventory counts or wording.
+
+#### Scenario: Evidence beyond initial display projection survives
+- **WHEN** the writer selects an authorized same-record claim outside the initial display projection
+- **THEN** composition resolves its evidence reference and the selected claim can appear in final Markdown within output budgets
+
+#### Scenario: Certificate Focus selection is a subset
+- **WHEN** the writer selects a valid subset, including an empty subset, from the complete authorized Focus inventory
+- **THEN** final Markdown validation accepts the chosen subset without requiring the source topic count
+
+#### Scenario: Unusable Focus selection falls back safely
+- **WHEN** the writer selection is empty or unusable while authorized topics exist
+- **THEN** composition uses only grounded fallback topics or emits an item diagnostic without inventing topics
+
+#### Scenario: Writer-selected Skills order is retained
+- **WHEN** the writer orders authorized Skills by relevance
+- **THEN** composition preserves that order within existing taxonomy and display limits
+
+### Requirement: Output language follows application intent end to end
+The existing generation pipeline SHALL resolve CV language from explicit application-language intent or primary substantive JD language, without treating language proficiency requirements as output-language instructions. The resolved language SHALL govern narrative composition and localized presentation while preserving official identities and recognized technical terminology.
+
+#### Scenario: Proficiency requirement does not override JD language
+- **WHEN** a German JD lists English proficiency but does not request an English application
+- **THEN** output remains German
+
+#### Scenario: Explicit English CV request overrides German JD prose
+- **WHEN** a German JD explicitly requests an English CV
+- **THEN** output language is English throughout generated narrative and presentation labels
+
+### Requirement: Factual associations remain attached to retained claims
+For each retained rewritten claim, composition SHALL preserve its authorized evidence association and verify enforceable material facts without relying on citation presence, lexical overlap, or numeric equality alone. Supported compression, reordering, and localization SHALL remain allowed; editorial preferences SHALL NOT become new rejection gates.
+
+#### Scenario: Metric association is preserved
+- **WHEN** a rewrite repeats a source number but changes its measured object, unit, outcome, or material qualifier
+- **THEN** matching numeric value alone does not establish support
+
+#### Scenario: Claim references survive composition and trimming
+- **WHEN** composition or page-fit trimming retains a rewritten claim
+- **THEN** its stable evidence references remain available for validation and audit
+
+### Requirement: Artifact reuse respects writer and composition contracts
+The pipeline SHALL reject reuse of generated artifacts whose writer, composition, or presentation contract fingerprints are incompatible with current behavior while retaining compatible upstream artifacts.
+
+#### Scenario: Changed writer contract invalidates only incompatible descendants
+- **WHEN** writer schema or composition behavior changes its contract fingerprint
+- **THEN** incompatible generated or presented artifacts are recomputed without discarding compatible upstream analysis and evidence

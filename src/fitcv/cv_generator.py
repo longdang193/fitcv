@@ -760,7 +760,7 @@ def _cv_language_label(language: str) -> str:
 def _explicit_jd_cv_language(description: str) -> str | None:
     patterns = (
         ("de", r"\b(?:cv|resume|curriculum vitae|lebenslauf)\s+(?:in|auf)\s+(?:german|deutsch)\b|\bauf\s+deutsch\b|\bin\s+deutscher\s+sprache\b"),
-        ("en", r"\b(?:cv|resume|curriculum vitae|lebenslauf)\s+(?:in|auf)\s+(?:english|englisch)\b|\bin\s+english\b|\bin\s+englischer\s+sprache\b"),
+        ("en", r"\b(?:cv|resume|curriculum vitae|lebenslauf)\s+(?:in|auf)\s+(?:english|englisch)\b|\bin\s+englischer\s+sprache\b"),
     )
     matches = [
         (match.start(), language)
@@ -800,7 +800,12 @@ def _resolve_cv_language(jd: dict[str, Any], config: dict[str, Any] | None) -> s
     requested = _explicit_jd_cv_language(description)
     if requested:
         return requested
-    return _detect_jd_cv_language(description) or DEFAULT_CV_LOCALE
+    language_neutralized = re.sub(
+        r"(?i)\b(?:fluent|proficient|professional proficiency|native speaker)\s+(?:in|with)\s+(?:english|german|deutsch|englisch)\b",
+        "",
+        description,
+    )
+    return _detect_jd_cv_language(language_neutralized) or DEFAULT_CV_LOCALE
 
 
 def _build_generation_prompt_context(
@@ -1180,7 +1185,7 @@ def _build_generation_prompt_context(
             if not isinstance(item, dict):
                 continue
             record_id = str(item.get("canonical_record_id") or item.get("record_id") or item.get("id") or "").strip()
-            topics = _project_certificate_focus(item)
+            topics = _project_certificate_focus(item, limit=None)
             if record_id and topics:
                 certificate_options.append({"record_id": record_id, "focus_topics": topics})
         if certificate_options:
@@ -2479,6 +2484,7 @@ def _canonical_profile_sections(
             "overview": prose["overview"],
             "bullets": prose["bullets"],
             "_bullet_evidence": prose["bullet_evidence"],
+            "_available_bullets": prose["available_bullets"],
             "supporting_evidence_ids": _mycvs_support_evidence_ids(item),
             "_source_evidence": deepcopy(item.get("evidence", [])) if isinstance(item.get("evidence"), list) else [],
         }
@@ -2513,6 +2519,7 @@ def _canonical_profile_sections(
             "url": str(item.get("url") or item.get("link") or "").strip() or None,
             "bullets": prose["bullets"],
             "_bullet_evidence": prose["bullet_evidence"],
+            "_available_bullets": prose["available_bullets"],
         }
         if prose["functional_clarifier"]:
             record["functional_clarifier"] = prose["functional_clarifier"]
@@ -2579,6 +2586,7 @@ def _canonical_profile_sections(
             "url": str(item.get("url") or item.get("link") or "").strip() or None,
             "details": str(item.get("details") or item.get("description") or "").strip() or None,
             "focus_topics": _project_certificate_focus(item, relevance_tokens),
+            "_available_focus_topics": _project_certificate_focus(item, relevance_tokens, limit=None),
         })
     publications = []
     for item in rows("publications"):
@@ -2876,13 +2884,18 @@ def _merge_canonical_section_records(
                     selected = allowed_by_key.get(str(value).strip().casefold())
                     if selected and selected not in selected_topics:
                         selected_topics.append(selected)
-                candidate["focus_topics"] = selected_topics[:6]
+                candidate["focus_topics"] = selected_topics
             if "bullets" in generated_item:
                 canonical_bullets = list(candidate.get("bullets") or [])
                 raw_bullets = generated_item.get("bullets")
                 if isinstance(raw_bullets, list) and any(isinstance(bullet, dict) for bullet in raw_bullets):
                     source_map = candidate.get("_bullet_evidence") or {}
                     source_by_id: dict[str, str] = {}
+                    for source_bullet in candidate.get("_available_bullets") or []:
+                        if not isinstance(source_bullet, dict):
+                            continue
+                        for source_id in source_bullet.get("evidence_ids") or []:
+                            source_by_id[str(source_id).strip().casefold()] = str(source_bullet.get("text") or "")
                     if isinstance(source_map, dict):
                         for source_text, source_ids in source_map.items():
                             values = source_ids if isinstance(source_ids, (list, tuple, set)) else [source_ids]
@@ -3002,6 +3015,7 @@ def _merge_canonical_section_records(
     for candidate in merged:
         candidate.pop("_source_evidence", None)
         candidate.pop("_bullet_evidence", None)
+        candidate.pop("_available_bullets", None)
         candidate.pop("_available_tags", None)
         candidate.pop("_available_focus_topics", None)
     return merged
@@ -3036,7 +3050,7 @@ def _sort_mycvs_experience_chronologically(rows: list[dict[str, Any]]) -> list[d
     return [item for _, item in sorted(enumerate(rows), key=lambda pair: (-start_key(pair[1]), pair[0]))]
 
 def _project_certificate_focus(
-    item: dict[str, Any], relevance_tokens: set[str] | None = None
+    item: dict[str, Any], relevance_tokens: set[str] | None = None, *, limit: int | None = 6
 ) -> list[str]:
     details = item.get("details") or item.get("description")
     candidates = [
@@ -3062,7 +3076,7 @@ def _project_certificate_focus(
     ranked = sorted(enumerate(topics), key=lambda pair: (
         -len(set(re.findall(r"[a-z0-9]+", pair[1].casefold())) & tokens), pair[0]
     ))
-    return [topic for _, topic in ranked[:6]]
+    return [topic for _, topic in (ranked if limit is None else ranked[:limit])]
 
 def _deduplicate_certification_records(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     seen: set[tuple[Any, ...]] = set()
@@ -3134,8 +3148,8 @@ def _normalize_certifications_section(raw_sections: dict[str, Any], *, config: d
                 "year": str(item.get("year") or "").strip() or None,
                 "url": str(item.get("url") or item.get("link") or "").strip() or None,
                 "details": str(item.get("details") or item.get("description") or "").strip() or None,
-                "focus_topics": _project_certificate_focus(item),
-                "_available_focus_topics": _project_certificate_focus(item),
+                "focus_topics": _project_certificate_focus(item, limit=None),
+                "_available_focus_topics": _project_certificate_focus(item, limit=None),
                 **({"selected_focus_topics": _normalize_certificate_focus(item.get("selected_focus_topics"))} if isinstance(item.get("selected_focus_topics"), list) else {}),
             }
         )
@@ -3278,6 +3292,7 @@ def _normalize_structured_cv(
         raw_skill_selection = (raw_sections.get("skills") or {}).get("selected_skills") if isinstance(raw_sections.get("skills"), dict) else None
         if isinstance(raw_skill_selection, list):
             selected_keys = {canonicalize_skill(str(value), config).casefold() for value in raw_skill_selection}
+            selected_order = {canonicalize_skill(str(value), config).casefold(): index for index, value in enumerate(raw_skill_selection)}
             canonical_skills["groups"] = [
                 {**group, "items": [
                     item for item in group.get("items", [])
@@ -3287,6 +3302,8 @@ def _normalize_structured_cv(
                 if isinstance(group, dict)
             ]
             canonical_skills["groups"] = [group for group in canonical_skills["groups"] if group["items"]]
+            for group in canonical_skills["groups"]:
+                group["items"].sort(key=lambda item: selected_order[canonicalize_skill(str(item), config).casefold()])
         # Writer selection can narrow canonical skills but cannot add unsupported ones.
         normalized["sections"]["skills"] = canonical_skills
         for project in normalized["sections"].get("projects", []):
@@ -3311,6 +3328,25 @@ def _normalize_structured_cv(
             allow_overview=False,
             output_language=_resolve_cv_language(jd, config), diagnostics=projection_diagnostics, section_key="certifications",
         )
+        canonical_certificates = {
+            str(item.get("canonical_record_id") or "").casefold(): item
+            for item in canonical_sections.get("certifications", []) if isinstance(item, dict)
+        }
+        for certificate in normalized["sections"]["certifications"]:
+            source = canonical_certificates.get(str(certificate.get("canonical_record_id") or "").casefold(), {})
+            allowed = {topic.casefold(): topic for topic in source.get("_available_focus_topics", source.get("focus_topics", []))}
+            selection = next((
+                item.get("selected_focus_topics") for item in _coerce_object_list(raw_sections.get("certifications"))
+                if isinstance(item, dict)
+                and str(item.get("record_id") or item.get("canonical_record_id") or "").casefold()
+                == str(certificate.get("canonical_record_id") or "").casefold()
+                and isinstance(item.get("selected_focus_topics"), list)
+            ), None)
+            if selection is not None:
+                certificate["focus_topics"] = list(dict.fromkeys(
+                    allowed[str(value).strip().casefold()] for value in selection
+                    if str(value).strip().casefold() in allowed
+                ))
     normalized["sections"]["publications"] = _normalize_publications_section(raw_sections, config=config)
     normalized["sections"]["languages"] = _normalize_languages_section(raw_sections, config=config)
     if projection_diagnostics:
@@ -4473,8 +4509,6 @@ def validate_mycvs_v1_markdown(
                 end_index = next((index for index in starts if index > start_index), len(rendered_rows))
                 visible_count = sum(1 for line in rendered_rows[start_index + 1:end_index] if line.startswith("- "))
                 maximum = 5 if section_key == "experience" else 3
-                if visible_count < minimum:
-                    errors.append(f"canonical {section_key} record has fewer than {minimum} grounded bullets: {identity}")
                 if visible_count > maximum:
                     errors.append(f"canonical {section_key} record exceeds {maximum} bullets: {identity}")
                 if section_key == "projects":
@@ -4532,17 +4566,17 @@ def validate_mycvs_v1_markdown(
                 if not isinstance(record, dict):
                     continue
                 identity = str(record.get("name") or record.get("title") or "").strip()
-                topics = _project_certificate_focus(record)
+                topics = _project_certificate_focus(record, limit=None)
                 if not topics or not identity:
                     continue
                 cert_start = next((idx for idx, line in enumerate(cert_section) if identity.casefold() in line.casefold()), None)
                 cert_end = next((idx for idx, line in enumerate(cert_section) if cert_start is not None and idx > cert_start and line.startswith("**")), len(cert_section))
                 rendered_cert = "\n".join(cert_section[cert_start:cert_end]) if cert_start is not None else ""
                 focus_match = re.search(r"(?im)^Focus:\s*(.+)$", rendered_cert)
-                if not focus_match:
-                    errors.append(f"canonical certificate Focus is missing: {identity}")
-                elif len(_normalize_certificate_focus(focus_match.group(1))) != min(len(topics), 6):
-                    errors.append(f"canonical certificate Focus topic count does not match available topics: {identity}")
+                if focus_match:
+                    allowed = {topic.casefold() for topic in topics}
+                    if any(topic.casefold() not in allowed for topic in _normalize_certificate_focus(focus_match.group(1))):
+                        errors.append(f"certificate Focus contains unauthorized topics: {identity}")
         for source_keys, section_key, heading in (
             (("experiences", "experience"), "experience", "Experience"),
             (("projects",), "projects", "Projects"),

@@ -5009,23 +5009,42 @@ def test_linked_bullet_can_compress_away_irrelevant_source_metric() -> None:
 
     assert merged[0]["bullets"] == ["Managed 40 campaigns."]
 
+def test_writer_selection_beyond_display_budget_resolves_at_merge() -> None:
+    profile = {"experiences": [{
+        "id": "exp-1", "role": "Analyst", "company": "Example", "_bullet_budget": 1,
+        "bullets": [
+            {"id": "ev-first", "text": "Prepared weekly reports."},
+            {"id": "ev-relevant", "text": "Coordinated customer interviews."},
+        ],
+    }]}
+    canonical = _canonical_profile_sections(profile, config={"cv": {"composition": {}}})["experience"]
+
+    merged = _merge_canonical_section_records(
+        [{"record_id": "exp-1", "bullets": [
+            {"text": "Coordinated customer interviews.", "evidence_ids": ["ev-relevant"]},
+        ]}], canonical, section_key="experience",
+    )
+
+    assert merged[0]["bullets"] == ["Coordinated customer interviews."]
+
+
 def test_writer_receives_authorized_claims_beyond_display_bullet_budget() -> None:
     profile = {"experiences": [{
         "id": "exp-1", "_bullet_budget": 1,
         "bullets": [
             {"id": "ev-first", "text": "Prepared weekly reports."},
-            {"id": "ev-relevant", "text": "Reduced close time by 20%."},
+            {"id": "ev-relevant", "text": "Coordinated customer interviews."},
         ],
     }]}
 
     compact, _ = cv_generator_module._build_compact_writer_section_records(profile)
 
     assert compact[0]["bullets"] == [
-        {"text": "Reduced close time by 20%.", "evidence_ids": ["ev-relevant"]}
+        {"text": "Prepared weekly reports.", "evidence_ids": ["ev-first"]}
     ]
     assert compact[0]["available_bullets"] == [
-        {"text": "Reduced close time by 20%.", "evidence_ids": ["ev-relevant"]},
         {"text": "Prepared weekly reports.", "evidence_ids": ["ev-first"]},
+        {"text": "Coordinated customer interviews.", "evidence_ids": ["ev-relevant"]},
     ]
 
 def test_writer_can_select_only_authorized_project_tags_certificate_focus_and_skills() -> None:
@@ -5069,3 +5088,87 @@ def test_project_tag_display_capitalizes_unknown_descriptive_labels_only() -> No
 
     assert canonical == ["customer analytics", "sqlite", "AI-Assisted", "customTool"]
     assert display[:3] == ["Customer Analytics", "SQLite", "AI-Assisted"]
+
+
+def test_certificate_focus_selection_resolves_against_complete_inventory() -> None:
+    topics = [f"Topic {index}" for index in range(1, 9)]
+    profile = {"certifications": [{"id": "cert-1", "name": "Data Certificate", "focus_topics": topics}]}
+    plan = {"schema_version": "cv_content_plan_v1", "section_policy": {},
+            "records_selected_for_render": {"certifications": profile["certifications"]}}
+
+    normalized = _normalize_structured_cv(
+        {"sections": {"summary": {"text": "Data analyst."}, "certifications": [
+            {"record_id": "cert-1", "selected_focus_topics": ["Topic 8"]},
+        ]}},
+        jd={"title": "Data Analyst"}, evidence=[], profile=profile,
+        config={"cv": {"preset": "mycvs", "renderer": {"strategy": "mycvs_v1"}}},
+        fit_classification="strong", content_plan=plan,
+    )
+
+    assert normalized["sections"]["certifications"][0]["focus_topics"] == ["Topic 8"]
+
+
+def test_certificate_focus_validator_accepts_authorized_subset() -> None:
+    topics = [f"Topic {index}" for index in range(1, 9)]
+    document = build_empty_structured_cv(
+        jd={"title": "Analyst"}, profile={"name": "Test Candidate"},
+        config={"cv": {"preset": "mycvs", "renderer": {"strategy": "mycvs_v1"}}},
+        fit_classification="strong",
+    )
+    document.update({"job_id": "job-1", "profile_revision": "profile-1", "score_status": "valid",
+                     "handoff": {"handoff_fingerprint": "focus-subset"}})
+    document["sections"]["summary"] = {"text": "Grounded data analyst."}
+    document["sections"]["certifications"] = [{"canonical_record_id": "cert-1", "name": "Data Certificate",
+                                                  "focus_topics": ["Topic 8", "Topic 3"]}]
+    rendered = serialize_mycvs_v1(document)
+
+    result = validate_mycvs_v1_markdown(rendered, content_plan={
+        "records_selected_for_render": {"certifications": [{"id": "cert-1", "name": "Data Certificate",
+                                                                  "focus_topics": topics}]}
+    })
+
+    assert result["valid"] is True
+
+
+def test_certificate_focus_validator_allows_explicit_empty_selection() -> None:
+    document = build_empty_structured_cv(
+        jd={"title": "Analyst"}, profile={"name": "Test Candidate"},
+        config={"cv": {"preset": "mycvs", "renderer": {"strategy": "mycvs_v1"}}},
+        fit_classification="strong",
+    )
+    document.update({"job_id": "job-1", "profile_revision": "profile-1", "score_status": "valid",
+                     "handoff": {"handoff_fingerprint": "focus-empty"}})
+    document["sections"]["summary"] = {"text": "Grounded analyst."}
+    document["sections"]["certifications"] = [{"canonical_record_id": "cert-1", "name": "Data Certificate",
+                                                  "focus_topics": []}]
+    rendered = serialize_mycvs_v1(document)
+
+    result = validate_mycvs_v1_markdown(rendered, content_plan={
+        "records_selected_for_render": {"certifications": [{"id": "cert-1", "name": "Data Certificate",
+                                                                  "focus_topics": ["SQL", "Analytics"]}]}
+    })
+
+    assert "Focus:" not in rendered
+    assert result["valid"] is True
+
+
+def test_writer_skill_order_survives_canonical_grouping() -> None:
+    profile = {"skills": [{"name": "SQL"}, {"name": "Python"}]}
+    plan = {"schema_version": "cv_content_plan_v1", "section_policy": {},
+            "records_selected_for_render": {"skills": profile["skills"]}}
+    normalized = _normalize_structured_cv(
+        {"sections": {"summary": {"text": "Analyst."}, "skills": {"selected_skills": ["Python", "SQL"]}}},
+        jd={"title": "Analyst"}, evidence=[], profile=profile,
+        config={"cv": {"preset": "mycvs", "renderer": {"strategy": "mycvs_v1"}}},
+        fit_classification="strong", content_plan=plan,
+    )
+
+    assert normalized["sections"]["skills"]["groups"][0]["items"] == ["Python", "SQL"]
+
+
+def test_language_proficiency_requirement_does_not_override_primary_jd_language() -> None:
+    resolved = cv_generator_module._resolve_cv_language({
+        "description": "Wir suchen erfahrene Analysten mit Kenntnissen in Datenanalyse und Berichterstattung. You must be fluent in English for stakeholder communication."
+    }, {"cv": {}})
+
+    assert cv_generator_module._cv_language_label(resolved) == "German"
