@@ -229,3 +229,43 @@ Presentation SHALL use the existing terminology normalization capability consist
 #### Scenario: Known technical term is normalized consistently
 - **WHEN** the same recognized term appears in structured labels and narrative
 - **THEN** its approved display casing is consistent without mutating canonical evidence
+
+### Requirement: Writer selects from authorized evidence within output budgets
+The existing writer SHALL receive the authorized evidence pool independently of displayed-item budgets and SHALL choose relevant, supported claims and structured display items within the existing output budgets. Deterministic composition SHALL preserve canonical identities and final structure without requiring source-order or source-wording reproduction.
+
+#### Scenario: Relevant evidence falls outside initial display budget
+- **WHEN** authorized same-record evidence contains relevant content beyond the initial displayed-bullet budget
+- **THEN** the writer may select it within the output budget, and each emitted claim remains linked to its supporting evidence
+
+#### Scenario: Writer selects structured display items
+- **WHEN** authorized Project tags, certificate Focus topics, and Skills are available
+- **THEN** the writer may select and order relevant authorized items, while composition rejects arbitrary additions and preserves official identities
+
+### Requirement: Factual safeguards protect retained claims without blocking supported editing
+Composition SHALL verify material retained facts and quantities against the evidence associated with each claim. It SHALL permit supported paraphrase, compression, reordering, and omission of irrelevant facts without requiring lexical containment, equal whole-source metric sets, or canonical position. Unsupported material claims SHALL be omitted or handled under existing item-scoped failure policy; stylistic preferences SHALL NOT become new rejection gates.
+
+#### Scenario: Accurate compression omits unrelated metrics
+- **WHEN** a rewritten claim preserves a supported outcome but omits an unrelated metric from a longer source bullet
+- **THEN** composition accepts the grounded retained claim without requiring every source metric to appear
+
+#### Scenario: Matching citation and number do not authorize a new claim
+- **WHEN** generated wording cites valid evidence and repeats a number but changes the supported outcome or relationship
+- **THEN** composition does not treat the citation or number alone as proof of the rewritten claim
+
+#### Scenario: Functional qualifier abstracts supported responsibilities
+- **WHEN** cited responsibilities jointly support a concise functional description whose words are not literally present in the evidence
+- **THEN** the writer may express that abstraction without an all-token lexical containment requirement, while official title remains unchanged
+
+### Requirement: Writer brief supplies role context and authoritative style guidance
+The existing writer SHALL receive substantive job context, recruiter priorities where available, authorized evidence, authoritative editorial policy, and an acceptable CV example for style and structure. Examples SHALL NOT authorize facts or claims unrelated to the candidate evidence.
+
+#### Scenario: Example informs presentation only
+- **WHEN** the writer uses an example CV to shape structure or style
+- **THEN** candidate-specific claims remain grounded only in the candidate's authorized evidence
+
+### Requirement: Display labels preserve technical identity and improve descriptive readability
+Display normalization SHALL preserve recognized technical spelling, acronyms, official identities, and intentional casing while applying context-appropriate capitalization to ordinary descriptive labels. Normalization SHALL NOT mutate canonical source values.
+
+#### Scenario: Unknown descriptive tag uses readable casing
+- **WHEN** an unrecognized ordinary descriptive Project tag is lowercase
+- **THEN** its display form uses context-appropriate capitalization without changing its canonical value

@@ -50,3 +50,9 @@ The attached reviews show that helper-level coverage did not establish the full 
 ## Review follow-up
 
 The pinned OpenSpec review identified unresolved contracts rather than verified implementation defects. This revision resolves language/fallback disposition, Focus source precedence, factual support for clarifiers, quantitative compression, composition-to-render validation, and final acceptance evidence. It also narrows Section 8 tasks to defects not already covered by completed Section 7 work.
+
+## Review findings (pinned to `7e93afa`, 2026-12-04)
+
+The attached review identifies residual production-path defects that narrow prior completed claims: clarifier composition still uses lexical containment; bullet links plus metric equality do not establish semantic support and block legitimate compression that drops irrelevant metrics; evidence is pre-trimmed before writer selection; and structured Project tags, certificate Focus, and Skills remain host-selected rather than writer-selected. Known-term casing fixes do not solve ordinary descriptive labels. The review also confirms that final production acceptance remains open and does not establish that the previously observed defective Markdown was regenerated at this revision.
+
+This change remains the owning plan. Reopen or extend only requirements contradicted by reproducible evidence. Keep the existing writer as editor, canonical evidence as factual boundary, and deterministic composition as identity/fact safeguard and renderer. Do not solve ambiguity by adding rejection heuristics, lexical thresholds, a provider stage, or whole-document retries.

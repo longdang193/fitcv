@@ -983,7 +983,10 @@ def _build_generation_prompt_context(
                     "Use resolved render records from cv_content_plan_v1 as the factual baseline for Header, Education, Experience, Projects, Certifications, and Skills.",
                     "Use selected job evidence only to tailor relevance and support job-specific claims; do not re-expand excluded profile records.",
                     "You own relevance-based selection, ordering, and concise reformulation of supported Experience and Project bullets; source order and wording are not mandatory.",
+                    "Choose Experience and Project bullets from available_bullets, which contains all authorized candidates regardless of initial display budget; final section and item budgets still apply.",
                     "For each rewritten or combined Experience or Project bullet, return evidence_ids from that same record that support every retained claim; omit claims you cannot support.",
+                    "For Projects, select up to three relevant selected_tags only from available_tags on that same record. For Certifications, select relevant selected_focus_topics only from the listed topics for that record. For Skills, select relevant selected_skills only from authorized Skills candidates.",
+                    "A functional clarifier may concisely abstract several cited responsibilities; do not inflate seniority, ownership, or official title beyond the evidence.",
                     "Treat unsupported or unknown requirements as gaps; never turn them into candidate claims.",
                     "A supported candidate capability may remain in the CV even without a direct JD requirement match; never present it as satisfying an unsupported requirement.",
                     "Do not expose evidence IDs, requirement IDs, claim IDs, fingerprints, or provenance in recruiter-facing Markdown.",
@@ -1166,6 +1169,25 @@ def _build_generation_prompt_context(
                 section_evidence_lines.append(
                     "Projects selection is explicitly empty ([]): return \"projects\": []."
                 )
+    if composition_mode and isinstance(prompt_profile, dict):
+        skill_options = flatten_skills(prompt_profile)
+        if skill_options:
+            section_evidence_lines.append(
+                "Authorized Skills candidates (select only relevant items): " + json.dumps(skill_options, ensure_ascii=False)
+            )
+        certificate_options = []
+        for item in list(prompt_profile.get("certifications") or []):
+            if not isinstance(item, dict):
+                continue
+            record_id = str(item.get("canonical_record_id") or item.get("record_id") or item.get("id") or "").strip()
+            topics = _project_certificate_focus(item)
+            if record_id and topics:
+                certificate_options.append({"record_id": record_id, "focus_topics": topics})
+        if certificate_options:
+            section_evidence_lines.append(
+                "Authorized certificate Focus candidates; select only these topics for matching records: "
+                + json.dumps(certificate_options, ensure_ascii=False)
+            )
     if "Certifications" in enabled_section_names:
         cert_policy = certification_policy_decisions(
             config=config,
@@ -1467,9 +1489,9 @@ def build_live_structured_cv_response_schema(
         section_properties["header"]["properties"] = {}
         writer_shapes = {
             "experience": {"record_id": {"type": "string"}, "overview": nullable_string_schema, "functional_clarifier": nullable_string_schema, "supporting_evidence_ids": {"type": "array", "items": {"type": "string"}}, "bullets": {"type": "array", "items": {"type": "object", "additionalProperties": False, "required": ["text", "evidence_ids"], "properties": {"text": {"type": "string"}, "evidence_ids": {"type": "array", "items": {"type": "string"}}}}}},
-            "projects": {"record_id": {"type": "string"}, "overview": nullable_string_schema, "functional_clarifier": nullable_string_schema, "bullets": {"type": "array", "items": {"type": "object", "additionalProperties": False, "required": ["text", "evidence_ids"], "properties": {"text": {"type": "string"}, "evidence_ids": {"type": "array", "items": {"type": "string"}}}}}},
+            "projects": {"record_id": {"type": "string"}, "overview": nullable_string_schema, "functional_clarifier": nullable_string_schema, "selected_tags": {"type": "array", "items": {"type": "string"}}, "bullets": {"type": "array", "items": {"type": "object", "additionalProperties": False, "required": ["text", "evidence_ids"], "properties": {"text": {"type": "string"}, "evidence_ids": {"type": "array", "items": {"type": "string"}}}}}},
             "education": {"record_id": {"type": "string"}, "details": nullable_string_schema},
-            "certifications": {"record_id": {"type": "string"}, "details": nullable_string_schema},
+            "certifications": {"record_id": {"type": "string"}, "details": nullable_string_schema, "selected_focus_topics": {"type": "array", "items": {"type": "string"}}},
             "publications": {"record_id": {"type": "string"}, "details": nullable_string_schema},
             "languages": {"record_id": {"type": "string"}},
         }
@@ -1481,7 +1503,9 @@ def build_live_structured_cv_response_schema(
             section["items"]["required"] = []
         section_properties["skills"]["additionalProperties"] = False
         section_properties["skills"]["required"] = []
-        section_properties["skills"]["properties"] = {}
+        section_properties["skills"]["properties"] = {
+            "selected_skills": {"type": "array", "items": {"type": "string"}}
+        }
     return schema
 
 def validate_structured_cv(
@@ -1760,6 +1784,10 @@ def _project_section_record_prose(
         "overview": overview,
         "functional_clarifier": functional_clarifier,
         "bullets": bullets,
+        "available_bullets": [
+            {"text": entry["text"], "evidence_ids": list(entry["evidence_ids"])}
+            for entry in ordered
+        ],
         "bullet_evidence": bullet_evidence,
     }
 
@@ -1806,6 +1834,7 @@ def _build_compact_writer_section_records(
                 {"text": bullet, "evidence_ids": prose["bullet_evidence"].get(bullet.casefold(), [])}
                 for bullet in prose["bullets"]
             ]
+            compact["available_bullets"] = prose["available_bullets"]
         if compact:
             experiences.append(compact)
 
@@ -1832,6 +1861,14 @@ def _build_compact_writer_section_records(
                 compact[out_key] = value
         if prose["overview"]:
             compact["overview"] = prose["overview"]
+        raw_tags = [
+            value
+            for key in ("capability_tags", "method_tags", "domain_tags", "responsibility_themes", "technology_tags", "tech_stack", "technologies", "display_tags")
+            for value in (item.get(key) if isinstance(item.get(key), list) else [item.get(key)])
+            if value
+        ]
+        if raw_tags:
+            _, compact["available_tags"] = _normalize_project_technology_tags(raw_tags, limit=None)
         if _clean_prose_text(item.get("business_value")):
             compact["business_value"] = _clean_prose_text(item.get("business_value"))
         if prose["functional_clarifier"]:
@@ -1841,6 +1878,7 @@ def _build_compact_writer_section_records(
                 {"text": bullet, "evidence_ids": prose["bullet_evidence"].get(bullet.casefold(), [])}
                 for bullet in prose["bullets"]
             ]
+            compact["available_bullets"] = prose["available_bullets"]
         if compact:
             projects.append(compact)
     return experiences, projects
@@ -2064,6 +2102,8 @@ def _normalize_projects_section(raw_sections: dict[str, Any], *, config: dict[st
             entry["overview"] = overview
         if (clarifier := _clean_prose_text(item.get("functional_clarifier"))) is not None:
             entry["functional_clarifier"] = clarifier
+        if isinstance(item.get("selected_tags"), list):
+            entry["selected_tags"] = _coerce_string_list(item["selected_tags"])
         project_entries.append(entry)
     return _sanitize_section_entries("projects", project_entries, config=config)
 
@@ -2354,7 +2394,25 @@ def _mycvs_visible_project_overview(value: Any, item: dict[str, Any]) -> str | N
         return None
     return overview
 
-def _normalize_project_technology_tags(raw_stack: Any, relevance_tokens: set[str] | None = None) -> tuple[list[str], list[str]]:
+def _normalize_project_tag_display(value: str) -> str:
+    normalized = _normalize_mycvs_display_terms(value)
+    known = _MYCVS_SKILL_DISPLAY_NAMES.get(normalized.casefold())
+    if known:
+        return known
+    if any(character.isupper() for character in normalized[1:]):
+        return normalized
+    return re.sub(
+        r"[A-Za-z][A-Za-z0-9]*(?:[-'][A-Za-z][A-Za-z0-9]*)*",
+        lambda match: match.group(0).title(),
+        normalized,
+    )
+
+def _normalize_project_technology_tags(
+    raw_stack: Any,
+    relevance_tokens: set[str] | None = None,
+    *,
+    limit: int | None = 3,
+) -> tuple[list[str], list[str]]:
     if isinstance(raw_stack, str):
         source = [raw_stack]
     elif isinstance(raw_stack, list):
@@ -2370,7 +2428,7 @@ def _normalize_project_technology_tags(raw_stack: Any, relevance_tokens: set[str
     distinct: list[str] = []
     seen: set[str] = set()
     for candidate in candidates:
-        candidate = _normalize_mycvs_display_terms(candidate)
+        candidate = _normalize_project_tag_display(candidate)
         key = candidate.casefold()
         if key not in seen:
             seen.add(key)
@@ -2393,7 +2451,7 @@ def _normalize_project_technology_tags(raw_stack: Any, relevance_tokens: set[str
     ranked = sorted(enumerate(distinct), key=lambda pair: (
         -len(set(re.findall(r"[a-z0-9]+", pair[1].casefold())) & tokens), pair[0]
     ))
-    return canonical, [value for _, value in ranked[:3]]
+    return canonical, [value for _, value in ranked[:limit]] if limit is not None else [value for _, value in ranked]
 
 def _canonical_profile_sections(
     profile: dict[str, Any] | None,
@@ -2447,6 +2505,7 @@ def _canonical_profile_sections(
             "name": str(item.get("name") or item.get("title") or "").strip(),
             "context": " · ".join(tech_stack) or None,
             "technology_stack": technology_evidence,
+            "_available_tags": _normalize_project_technology_tags(raw_stack, limit=None)[1],
             "overview": prose["overview"],
             "business_value": _clean_prose_text(item.get("business_value")),
             "start": str(item.get("start") or item.get("start_date") or (duration_parts[0] if duration_parts else "")).strip() or None,
@@ -2784,8 +2843,15 @@ def _merge_canonical_section_records(
                             for token in tokens
                             if token not in {"and", "the", "for", "with", "from", "of", "to"}
                         }
-                    clarifier_tokens = content_tokens(cleaned)
-                    if not clarifier_tokens or not clarifier_tokens.issubset(content_tokens(support_text)):
+                    if not support_text.strip():
+                        continue
+                    if not content_tokens(cleaned).intersection(content_tokens(support_text)):
+                        continue
+                    qualifier_scope = set(re.findall(r"[a-z]+", cleaned.casefold()))
+                    source_scope = set(re.findall(r"[a-z]+", support_text.casefold()))
+                    role_scope = set(re.findall(r"[a-z]+", str(candidate.get("role") or "").casefold()))
+                    seniority_terms = {"senior", "junior", "lead", "manager", "director", "head", "chief", "executive", "principal"}
+                    if any(term in qualifier_scope and term not in source_scope | role_scope for term in seniority_terms):
                         continue
                     candidate["supporting_evidence_ids"] = sorted(linked_ids)
                 if cleaned is not None and not (
@@ -2793,6 +2859,24 @@ def _merge_canonical_section_records(
                     and _is_identity_only_overview(cleaned, candidate)
                 ):
                     candidate[prose_key] = cleaned
+            if section_key == "projects" and isinstance(generated_item.get("selected_tags"), list):
+                allowed_tags = list(candidate.get("_available_tags") or [])
+                allowed_by_key = {str(value).casefold(): value for value in allowed_tags}
+                selected_tags = []
+                for value in generated_item["selected_tags"]:
+                    selected = allowed_by_key.get(str(value).strip().casefold())
+                    if selected and selected not in selected_tags:
+                        selected_tags.append(selected)
+                candidate["context"] = " · ".join(selected_tags[:3]) or None
+            if section_key == "certifications" and isinstance(generated_item.get("selected_focus_topics"), list):
+                allowed_topics = list(candidate.get("_available_focus_topics") or candidate.get("focus_topics") or [])
+                allowed_by_key = {str(value).casefold(): value for value in allowed_topics}
+                selected_topics = []
+                for value in generated_item["selected_focus_topics"]:
+                    selected = allowed_by_key.get(str(value).strip().casefold())
+                    if selected and selected not in selected_topics:
+                        selected_topics.append(selected)
+                candidate["focus_topics"] = selected_topics[:6]
             if "bullets" in generated_item:
                 canonical_bullets = list(candidate.get("bullets") or [])
                 raw_bullets = generated_item.get("bullets")
@@ -2825,9 +2909,22 @@ def _merge_canonical_section_records(
                             == _localized_metric_signature(rewritten, rewrite_language)
                             and _localized_metric_signature(source_text, source_language)
                         )
-                        display_text = rewritten if (
-                            protected_values(rewritten) == protected_values(source_text) or localized_metrics_match
-                        ) else source_texts[0]
+                        source_language_for_metrics = source_language or rewrite_language or "en"
+                        rewrite_language_for_metrics = rewrite_language or source_language or "en"
+                        source_metrics = _localized_metric_signature(source_text, source_language_for_metrics)
+                        rewrite_metrics = _localized_metric_signature(rewritten, rewrite_language_for_metrics)
+                        source_numeric = protected_values(source_text)
+                        rewrite_numeric = protected_values(rewritten)
+                        def metric_fact(metric: tuple[str, str, str, str]) -> tuple[str, str, str, str]:
+                            number, unit, currency, direction = metric
+                            return (number, unit, currency, direction if unit != "count" else "")
+                        source_facts = [metric_fact(metric) for metric in source_metrics]
+                        rewrite_facts = [metric_fact(metric) for metric in rewrite_metrics]
+                        metric_subset = (
+                            all(rewrite_facts.count(metric) <= source_facts.count(metric) for metric in set(rewrite_facts))
+                            and all(rewrite_numeric.count(value) <= source_numeric.count(value) for value in set(rewrite_numeric))
+                        )
+                        display_text = rewritten if metric_subset or localized_metrics_match else source_texts[0]
                         if output_language:
                             expected_language = "de" if _cv_language_label(output_language) == "German" else "en"
                             detected_language = _detect_text_language(display_text)
@@ -2905,6 +3002,8 @@ def _merge_canonical_section_records(
     for candidate in merged:
         candidate.pop("_source_evidence", None)
         candidate.pop("_bullet_evidence", None)
+        candidate.pop("_available_tags", None)
+        candidate.pop("_available_focus_topics", None)
     return merged
 
 
@@ -3036,6 +3135,8 @@ def _normalize_certifications_section(raw_sections: dict[str, Any], *, config: d
                 "url": str(item.get("url") or item.get("link") or "").strip() or None,
                 "details": str(item.get("details") or item.get("description") or "").strip() or None,
                 "focus_topics": _project_certificate_focus(item),
+                "_available_focus_topics": _project_certificate_focus(item),
+                **({"selected_focus_topics": _normalize_certificate_focus(item.get("selected_focus_topics"))} if isinstance(item.get("selected_focus_topics"), list) else {}),
             }
         )
     return _sanitize_section_entries("certifications", certification_entries, config=config)
@@ -3173,8 +3274,20 @@ def _normalize_structured_cv(
         normalized["sections"]["experience"] = _sort_mycvs_experience_chronologically(
             normalized["sections"].get("experience", [])
         )
-        canonical_skills = canonical_sections.get("skills") or {"groups": []}
-        # Generated skills cannot expand or replace the canonical grounded skill set.
+        canonical_skills = deepcopy(canonical_sections.get("skills") or {"groups": []})
+        raw_skill_selection = (raw_sections.get("skills") or {}).get("selected_skills") if isinstance(raw_sections.get("skills"), dict) else None
+        if isinstance(raw_skill_selection, list):
+            selected_keys = {canonicalize_skill(str(value), config).casefold() for value in raw_skill_selection}
+            canonical_skills["groups"] = [
+                {**group, "items": [
+                    item for item in group.get("items", [])
+                    if canonicalize_skill(str(item), config).casefold() in selected_keys
+                ]}
+                for group in canonical_skills.get("groups", [])
+                if isinstance(group, dict)
+            ]
+            canonical_skills["groups"] = [group for group in canonical_skills["groups"] if group["items"]]
+        # Writer selection can narrow canonical skills but cannot add unsupported ones.
         normalized["sections"]["skills"] = canonical_skills
         for project in normalized["sections"].get("projects", []):
             if not isinstance(project, dict):
@@ -3237,9 +3350,10 @@ def build_structured_generation_prompt(
               "sections": {
                 "summary": {"text": "..."},
                 "experience": [{"record_id": "...", "overview": null, "functional_clarifier": null, "supporting_evidence_ids": ["..."], "bullets": [{"text": "...", "evidence_ids": ["..."]}]}],
-                "projects": [{"record_id": "...", "overview": null, "functional_clarifier": null, "bullets": [{"text": "...", "evidence_ids": ["..."]}]}],
+                "projects": [{"record_id": "...", "overview": null, "functional_clarifier": null, "selected_tags": ["..."], "bullets": [{"text": "...", "evidence_ids": ["..."]}]}],
                 "education": [{"record_id": "...", "details": null}],
-                "certifications": [{"record_id": "...", "details": null}],
+                "certifications": [{"record_id": "...", "details": null, "selected_focus_topics": ["..."]}],
+                "skills": {"selected_skills": ["..."]},
                 "publications": [{"record_id": "...", "details": null}],
                 "languages": [{"record_id": "..."}]
               }

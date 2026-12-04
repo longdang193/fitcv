@@ -156,7 +156,9 @@ def test_writer_schema_excludes_canonical_fields() -> None:
     sections = schema["properties"]["sections"]
     assert sections["additionalProperties"] is False
     assert sections["properties"]["header"]["properties"] == {}
-    assert sections["properties"]["skills"]["properties"] == {}
+    assert sections["properties"]["skills"]["properties"] == {
+        "selected_skills": {"type": "array", "items": {"type": "string"}}
+    }
     experience = sections["properties"]["experience"]
     assert experience["additionalProperties"] is False
     assert set(experience["items"]["properties"]) == {
@@ -4966,3 +4968,104 @@ def test_writer_evidence_links_follow_bullets_through_projection_budget() -> Non
     compact, _ = cv_generator_module._build_compact_writer_section_records({"experiences": [experience]})
 
     assert compact[0]["bullets"] == [{"text": "Reduced close time by 20%.", "evidence_ids": ["ev-second"]}]
+
+def test_functional_clarifier_accepts_grounded_role_abstraction_without_token_containment() -> None:
+    canonical = [{
+        "canonical_record_id": "exp-1",
+        "role": "Reporting Analyst",
+        "evidence_ids": ["ev-dashboards", "ev-analysis"],
+        "evidence": [
+            {"id": "ev-dashboards", "text": "Developed Power BI dashboards for sales leadership."},
+            {"id": "ev-analysis", "text": "Analyzed sales performance and reported KPI trends."},
+        ],
+        "bullets": [],
+    }]
+
+    merged = _merge_canonical_section_records(
+        [{"record_id": "exp-1", "functional_clarifier": "Business Analytics & Performance Reporting",
+          "supporting_evidence_ids": ["ev-dashboards", "ev-analysis"]}],
+        canonical,
+    )
+
+    assert merged[0]["role"] == "Reporting Analyst"
+    assert merged[0]["functional_clarifier"] == "Business Analytics & Performance Reporting"
+
+def test_linked_bullet_can_compress_away_irrelevant_source_metric() -> None:
+    source = "Managed 40 campaigns and increased revenue by 20%."
+    canonical = [{
+        "canonical_record_id": "exp-1",
+        "role": "Campaign Analyst",
+        "evidence_ids": ["ev-campaigns"],
+        "evidence": [{"id": "ev-campaigns", "text": source}],
+        "bullets": [source],
+        "_bullet_evidence": {source: ["ev-campaigns"]},
+    }]
+
+    merged = _merge_canonical_section_records(
+        [{"record_id": "exp-1", "bullets": [
+            {"text": "Managed 40 campaigns.", "evidence_ids": ["ev-campaigns"]},
+        ]}], canonical, section_key="experience",
+    )
+
+    assert merged[0]["bullets"] == ["Managed 40 campaigns."]
+
+def test_writer_receives_authorized_claims_beyond_display_bullet_budget() -> None:
+    profile = {"experiences": [{
+        "id": "exp-1", "_bullet_budget": 1,
+        "bullets": [
+            {"id": "ev-first", "text": "Prepared weekly reports."},
+            {"id": "ev-relevant", "text": "Reduced close time by 20%."},
+        ],
+    }]}
+
+    compact, _ = cv_generator_module._build_compact_writer_section_records(profile)
+
+    assert compact[0]["bullets"] == [
+        {"text": "Reduced close time by 20%.", "evidence_ids": ["ev-relevant"]}
+    ]
+    assert compact[0]["available_bullets"] == [
+        {"text": "Reduced close time by 20%.", "evidence_ids": ["ev-relevant"]},
+        {"text": "Prepared weekly reports.", "evidence_ids": ["ev-first"]},
+    ]
+
+def test_writer_can_select_only_authorized_project_tags_certificate_focus_and_skills() -> None:
+    profile = {
+        "name": "Test Candidate",
+        "projects": [{"id": "proj-1", "name": "Insights", "technology_tags": ["customer analytics", "SQL", "AI-Assisted"]}],
+        "certifications": [{"id": "cert-1", "name": "Analytics Certificate", "focus_topics": ["SQL", "Business Analytics"]}],
+        "skills": [{"name": "SQL"}, {"name": "Python"}],
+    }
+    plan = {
+        "schema_version": "cv_content_plan_v1",
+        "section_policy": {},
+        "records_selected_for_render": {
+            "projects": profile["projects"],
+            "certifications": profile["certifications"],
+            "skills": profile["skills"],
+        },
+    }
+    normalized = cv_generator_module._normalize_structured_cv(
+        {"sections": {
+            "summary": {"text": "Analytics professional."},
+            "projects": [{"record_id": "proj-1", "selected_tags": ["SQL", "unsupported tag"]}],
+            "certifications": [{"record_id": "cert-1", "selected_focus_topics": ["Business Analytics", "invented topic"]}],
+            "skills": {"selected_skills": ["SQL", "invented skill"]},
+        }},
+        jd={"title": "Data Analyst"}, evidence=[], profile=profile,
+        config={"cv": {"preset": "mycvs", "renderer": {"strategy": "mycvs_v1"}}},
+        fit_classification="strong", content_plan=plan,
+    )
+
+    assert normalized["sections"]["projects"][0]["context"] == "SQL"
+    assert normalized["sections"]["certifications"][0]["focus_topics"] == ["Business Analytics"]
+    assert normalized["sections"]["skills"] == {"groups": [{"label": "Programming", "items": ["SQL"]}]}
+    assert "_available_tags" not in normalized["sections"]["projects"][0]
+    assert "_available_focus_topics" not in normalized["sections"]["certifications"][0]
+
+def test_project_tag_display_capitalizes_unknown_descriptive_labels_only() -> None:
+    canonical, display = cv_generator_module._normalize_project_technology_tags(
+        ["customer analytics", "sqlite", "AI-Assisted", "customTool"]
+    )
+
+    assert canonical == ["customer analytics", "sqlite", "AI-Assisted", "customTool"]
+    assert display[:3] == ["Customer Analytics", "SQLite", "AI-Assisted"]

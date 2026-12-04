@@ -32,6 +32,9 @@ $constraints
 ## Editorial Writing Guidance
 - Write a concise, role-tailored CV rather than an exhaustive profile inventory; strictly respect the provided record and bullet budgets.
 - In myCVs composition mode, make the editorial choices: select, order, and reformulate supported Experience and Project claims for the target role. Canonical source order and wording are not mandatory.
+- Treat available_bullets as the authorized candidate pool, not additional output slots; choose from the full pool and stay within the final record and section budgets.
+- Select relevant Project selected_tags, certificate selected_focus_topics, and Skills selected_skills only from the explicitly supplied authorized candidates for each record/category.
+- Functional clarifiers may abstract multiple cited responsibilities; never inflate seniority, ownership, or official titles beyond their evidence.
 - Return every Experience and Project bullet as an object with `text` and `evidence_ids`. Cite only IDs from that same record that support every factual claim in the bullet; keep IDs attached when reordering or combining claims. Omit unsupported claims.
 - A candidate capability supported by authorized profile evidence may be relevant even without a direct JD requirement mapping. Do not claim that it satisfies an unsupported requirement.
 - Aim for approximately 580 words overall as an approximate target, not a hard count; prioritize relevant evidence and omit lower-value repetition when space is tight.

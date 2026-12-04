@@ -118,3 +118,17 @@
 
 - Section 7 tasks document baseline behavior already implemented; Section 8 is limited to residual defects and new regression dimensions identified by the pinned OpenSpec review. Do not repeat completed tasks without a reproduced gap.
 - Task 8.7 is final acceptance authority. Tasks 4.2 and 5.4 close only from its matching proof artifacts; replay/no-provider-call status alone is not acceptance.
+
+## 10. Close residual writer-ownership gaps from pinned review (2026-12-04)
+
+- [x] 10.1 Reproduce the clarifier lexical-containment false rejection with schema-valid profile-to-writer fixtures; permit accurate role-function abstractions grounded across cited same-role responsibilities, retain official titles, and keep unsupported qualifiers omitted without adding style gates.
+- [ ] 10.2 Replace linked-bullet acceptance based on citation validity plus metric equality with retained-claim fact verification. Accept accurate compression that omits irrelevant source metrics; reject fabricated nonnumeric outcomes and transferred/combined metrics; preserve claim-to-evidence links after composition and isolate bad items.
+  - Not complete: current code does not establish semantic entailment for nonnumeric claims. No semantic validator or broader rejection gate added; this conflicts with writer-ownership goal and needs a safe bounded writer-owned strategy.
+- [x] 10.3 Separate authorized evidence availability from initial display budgets and let existing writer select relevant same-record claims beyond the initial bullet projection without exceeding final section/item budgets.
+- [x] 10.4 Extend existing structured writer contract to select/order relevant authorized Project tags, certificate Focus topics, and Skills. Keep evidence/concept references authoritative; test unsupported additions, relevance, redundancy, caps, and canonical identity preservation.
+- [x] 10.5 Apply context-aware presentation casing to ordinary descriptive labels while preserving technical names, acronyms, intentional mixed case, official identities, and canonical values; cover unknown lowercase Project tags.
+- [ ] 10.6 Supply substantive JD context, recruiter priorities when available, authorized evidence, authoritative editorial policy, and an acceptable style/structure example to existing writer; prove examples cannot authorize candidate facts and no provider stage/call is added.
+  - Evidence (2026-12-04): regressions cover grounded role abstraction, budget-independent evidence availability, authorized structured selection with unsupported values filtered, and descriptive tag casing. `pytest -q tests/test_cv_generator.py tests/test_pipeline_agentic_late_stage.py tests/test_validator.py`: 318 passed. Strict OpenSpec validation and `git diff --check` pass.
+- [ ] 10.7 Re-run the schema-valid observed defects through production composition, then complete final English and German acceptance only under task 8.7 with matching implementation/artifact identities, full checklist, pinned renderer, and one-page A4 proof. Keep tasks 4.2 and 5.4 open until that proof passes.
+
+Review boundary: findings are pinned to `7e93afa`. The attached review explicitly does not establish recurrence of its illustrative Markdown at that revision; reproduce each defect before implementation claims. Do not add rejection thresholds, semantic scoring services, provider stages, or whole-document retries.

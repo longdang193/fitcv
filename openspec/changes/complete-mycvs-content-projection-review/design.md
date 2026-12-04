@@ -78,3 +78,16 @@ No new runtime gates, provider stages, orchestration, whole-document retries, or
 - Cross-language ranking uses controlled equivalent German/English fixture pairs; relevant evidence must remain eligible and outrank clearly irrelevant evidence, not receive identical cross-language scores.
 - Use task 8.7 as final production acceptance exercise. Tasks 4.2 and 5.4 are linked obligations, not separate proof paths. Reuse artifacts only when input/profile identity, implementation revision, Markdown checksum, pinned renderer identity, PDF checksum, measured A4 geometry/page count, and checklist outcome remain applicable. Keep fixture acceptance distinct from item-failure-isolation proof.
 - Section 7 records baseline completed behavior. Section 8 must reproduce additional production defects and add non-overlapping regression coverage rather than repeat completed work.
+
+## Review update (2026-12-04, pinned to `7e93afa`)
+
+Treat the attached review as identified residual risks, not proof that its illustrative output recurs at the pinned revision. Extend the existing writer/composition path:
+
+- Give the writer the authorized evidence pool independently of display budgets; budgets constrain emitted content, not selectable support.
+- Let writer choose and order supported role claims, concise functional clarifiers, Project tags, certificate Focus topics, and authorized Skills. Return stable evidence/concept references; host keeps official identities and final structure.
+- Verify retained claim facts and material metrics against cited same-record evidence. Permit accurate compression that omits irrelevant metrics; do not treat citation validity, equal numbers, or lexical overlap as semantic proof. Preserve item-scoped omission/failure behavior for unsupported claims without making editorial preferences new rejection gates.
+- Build the existing writer brief from substantive JD context, recruiter priorities, authorized evidence, authoritative editorial policy, and a style/structure example. The example is not evidence.
+- Normalize ordinary descriptive labels contextually while preserving recognized technical spelling, acronyms, intentional casing, and source values.
+- Reproduce defects with schema-valid production-path fixtures before claiming fixes. Final acceptance remains task 8.7 and requires matching English/German artifacts, pinned renderer, one-page A4 proof, and full checklist; do not infer acceptance from helper tests or a prior revision.
+
+No new agent, provider stage, scoring service, parallel policy, canonical-profile mutation, mandatory optional-field gate, or whole-document regeneration loop.
