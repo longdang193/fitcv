@@ -689,6 +689,8 @@ _LOCALIZED_METRIC_TERMS = {
 }
 _LOCALIZED_METRIC_WORDS = {
     "managed": "manage", "betreute": "manage", "betreut": "manage",
+    "cut": "reduce", "reduced": "reduce", "reduce": "reduce",
+    "built": "build", "created": "build", "create": "build",
     "increased": "increase", "increase": "increase", "steigerte": "increase", "stieg": "increase", "erhöhte": "increase",
     "decreased": "decrease", "declined": "decrease", "sank": "decrease", "senkte": "decrease", "reduzierte": "decrease",
     "activation": "activation", "aktivierung": "activation", "revenue": "revenue", "umsatz": "revenue",
@@ -744,7 +746,7 @@ def _localized_metric_signature(value: Any, language: str) -> tuple[tuple[str, s
 
 def _localized_support_tokens(value: Any) -> set[str]:
     tokens = re.findall(r"[a-zA-ZäöüÄÖÜß+#]+", str(value or "").casefold())
-    ignored = {"a", "an", "and", "by", "for", "from", "in", "of", "the", "to", "with", "und", "von", "zu", "im", "um", "people", "percent"}
+    ignored = {"a", "an", "and", "by", "for", "from", "in", "of", "the", "to", "with", "across", "und", "von", "zu", "im", "um", "people", "percent"}
     return {_LOCALIZED_METRIC_WORDS.get(token, token) for token in tokens if token not in ignored}
 
 
@@ -2644,12 +2646,6 @@ def _canonical_profile_sections(
         label = _resolve_mycvs_skill_category(value, category, presentation_map)
         grouped_skills.setdefault(label, []).append(shown)
         flat_skills.append(shown)
-    max_items = skill_config.get("max_items", 12)
-    try:
-        if max_items is not None:
-            flat_skills = flat_skills[: max(0, int(max_items))]
-    except (TypeError, ValueError):
-        pass
     allowed = set(flat_skills)
     skill_groups = [
         {"label": label, "items": [item for item in grouped_skills.get(label, []) if item in allowed]}
@@ -2814,6 +2810,7 @@ def _merge_canonical_section_records(
     merged: list[dict[str, Any]] = []
     for index, item in enumerate(canonical):
         candidate = deepcopy(item)
+        original_bullet_count = len(candidate.get("bullets") or [])
         matched_rows = matched_rows_by_index.get(index) or []
         if len(matched_rows) == 1:
             generated_item = matched_rows[0]
@@ -2842,32 +2839,37 @@ def _merge_canonical_section_records(
                     linked_ids = authorized_ids.intersection(cited_ids)
                     if not linked_ids:
                         continue
-                    support_text = " ".join([
-                        " ".join(
-                            str(entry.get("text") or entry.get("title") or "")
-                            for entry in (candidate.get("_source_evidence") or candidate.get("evidence") or [])
-                            if isinstance(entry, dict)
-                            and str(entry.get("id") or entry.get("evidence_id") or "").strip().casefold() in linked_ids
-                        ),
-                    ])
+                    evidence_rows = []
+                    for key in ("_source_evidence", "evidence", "_available_bullets"):
+                        for entry in candidate.get(key) or []:
+                            if not isinstance(entry, dict):
+                                continue
+                            entry_ids = [entry.get("id"), entry.get("evidence_id"), *(entry.get("evidence_ids") or [])]
+                            if linked_ids.intersection(str(value).strip().casefold() for value in entry_ids if value):
+                                evidence_rows.append(entry)
+                    support_text = " ".join(str(entry.get("text") or entry.get("title") or "") for entry in evidence_rows)
+
                     def content_tokens(value: str) -> set[str]:
+                        aliases = {"berichterstattung": "reporting", "monatsabschluss": "month end close"}
                         tokens = set(re.findall(r"[a-z0-9]+", value.casefold()))
+                        expanded = {
+                            alias
+                            for token in tokens
+                            for alias in aliases.get(token, token).split()
+                        }
                         return {
                             token[:-3] if token.endswith("ing") and len(token) > 5
                             else token[:-2] if token.endswith("ed") and len(token) > 4
                             else token[:-1] if token.endswith("s") and len(token) > 4
                             else token
-                            for token in tokens
-                            if token not in {"and", "the", "for", "with", "from", "of", "to"}
+                            for token in expanded
+                            if token not in {"and", "the", "for", "with", "from", "of", "to", "der", "die", "das", "und", "fuer", "fur"}
                         }
                     if not support_text.strip():
                         continue
                     claim_language = _detect_text_language(cleaned)
                     evidence_language = _detect_text_language(support_text)
-                    if (
-                        not (claim_language and evidence_language and claim_language != evidence_language)
-                        and not content_tokens(cleaned).intersection(content_tokens(support_text))
-                    ):
+                    if not content_tokens(cleaned).intersection(content_tokens(support_text)):
                         continue
                     qualifier_scope = set(re.findall(r"[a-z]+", cleaned.casefold()))
                     source_scope = set(re.findall(r"[a-z]+", support_text.casefold()))
@@ -2952,7 +2954,10 @@ def _merge_canonical_section_records(
                             all(rewrite_facts.count(metric) <= source_facts.count(metric) for metric in set(rewrite_facts))
                             and all(rewrite_numeric.count(value) <= source_numeric.count(value) for value in set(rewrite_numeric))
                         )
-                        display_text = rewritten if metric_subset or localized_metrics_match else source_texts[0]
+                        rewrite_tokens = _localized_support_tokens(rewritten)
+                        source_tokens = _localized_support_tokens(source_text)
+                        meaning_preserved = bool(rewrite_tokens) and rewrite_tokens.issubset(source_tokens)
+                        display_text = rewritten if meaning_preserved and (metric_subset or localized_metrics_match) else source_texts[0]
                         if output_language:
                             expected_language = "de" if _cv_language_label(output_language) == "German" else "en"
                             detected_language = _detect_text_language(display_text)
@@ -2964,16 +2969,19 @@ def _merge_canonical_section_records(
                                 if fallback is None:
                                     continue
                                 display_text = fallback
+                        applicable_ids = cited_ids if display_text == rewritten else [
+                            value for value in cited_ids if source_by_id[value] == display_text
+                        ]
                         display_text = _normalize_mycvs_display_terms(display_text)
                         key = display_text.casefold()
                         existing_display = linked_bullet_keys.get(key)
                         if existing_display is None:
                             linked_bullets.append(display_text)
                             linked_bullet_keys[key] = display_text
-                            linked_bullet_evidence[display_text] = cited_ids
+                            linked_bullet_evidence[display_text] = applicable_ids
                         else:
                             existing_ids = linked_bullet_evidence[existing_display]
-                            linked_bullet_evidence[existing_display] = list(dict.fromkeys(existing_ids + cited_ids))
+                            linked_bullet_evidence[existing_display] = list(dict.fromkeys(existing_ids + applicable_ids))
                     cleaned_bullets = linked_bullets or canonical_bullets
                     if linked_bullet_evidence:
                         candidate["_bullet_evidence"] = linked_bullet_evidence
@@ -3035,7 +3043,7 @@ def _merge_canonical_section_records(
                 diagnostic = f"foreign_language_content:{section_key}:{record_id}:bullets"
                 if diagnostic not in diagnostics:
                     diagnostics.append(diagnostic)
-            if not localized_bullets and bullets:
+            if not localized_bullets and original_bullet_count:
                 fallback_bullets: list[str] = []
                 fallback_evidence: dict[str, list[str]] = {}
                 for source in candidate.get("_available_bullets") or []:
@@ -3055,7 +3063,7 @@ def _merge_canonical_section_records(
                     refs = [str(value).strip().casefold() for value in (source.get("evidence_ids") or []) if str(value).strip()]
                     if refs:
                         fallback_evidence[display] = refs
-                    if len(fallback_bullets) >= len(bullets):
+                    if len(fallback_bullets) >= original_bullet_count:
                         break
                 localized_bullets = fallback_bullets or localized_bullets
                 if fallback_evidence:
@@ -3357,34 +3365,47 @@ def _normalize_structured_cv(
         )
         canonical_skills = deepcopy(canonical_sections.get("skills") or {"groups": []})
         raw_skill_selection = (raw_sections.get("skills") or {}).get("selected_skills") if isinstance(raw_sections.get("skills"), dict) else None
+        skill_config = (((config.get("cv") or {}).get("composition") or {}).get("skills") or {})
+        presentation_map = skill_config.get("skill_presentation") if isinstance(skill_config.get("skill_presentation"), dict) else {}
+        display_identities: dict[str, str] = {}
+        for raw_skill in list(projected_profile.get("skills") or []):
+            name = str(raw_skill.get("name") or "").strip() if isinstance(raw_skill, dict) else str(raw_skill).strip()
+            presentation = presentation_map.get(name.casefold()) if isinstance(presentation_map, dict) else None
+            label = str(presentation.get("label") or "").strip() if isinstance(presentation, dict) else ""
+            if name and label:
+                display_identities.setdefault(label.casefold(), canonicalize_skill(name, config).casefold())
+
+        def skill_identity(value: Any) -> str:
+            text = str(value).strip()
+            return display_identities.get(text.casefold(), canonicalize_skill(text, config).casefold())
+
+        selected_order: dict[str, int] = {}
         if isinstance(raw_skill_selection, list):
-            skill_config = (((config.get("cv") or {}).get("composition") or {}).get("skills") or {})
-            presentation_map = skill_config.get("skill_presentation") if isinstance(skill_config.get("skill_presentation"), dict) else {}
-            display_identities: dict[str, str] = {}
-            for raw_skill in list(projected_profile.get("skills") or []):
-                name = str(raw_skill.get("name") or "").strip() if isinstance(raw_skill, dict) else str(raw_skill).strip()
-                presentation = presentation_map.get(name.casefold()) if isinstance(presentation_map, dict) else None
-                label = str(presentation.get("label") or "").strip() if isinstance(presentation, dict) else ""
-                if name and label:
-                    display_identities.setdefault(label.casefold(), canonicalize_skill(name, config).casefold())
-
-            def skill_identity(value: Any) -> str:
-                text = str(value).strip()
-                return display_identities.get(text.casefold(), canonicalize_skill(text, config).casefold())
-
             selected_keys = {skill_identity(value) for value in raw_skill_selection}
             selected_order = {skill_identity(value): index for index, value in enumerate(raw_skill_selection)}
             canonical_skills["groups"] = [
-                {**group, "items": [
-                    item for item in group.get("items", [])
-                    if skill_identity(item) in selected_keys
-                ]}
-                for group in canonical_skills.get("groups", [])
-                if isinstance(group, dict)
+                {**group, "items": [item for item in group.get("items", []) if skill_identity(item) in selected_keys]}
+                for group in canonical_skills.get("groups", []) if isinstance(group, dict)
             ]
             canonical_skills["groups"] = [group for group in canonical_skills["groups"] if group["items"]]
             for group in canonical_skills["groups"]:
                 group["items"].sort(key=lambda item: selected_order[skill_identity(item)])
+
+        max_items = skill_config.get("max_items", 12)
+        try:
+            max_items = max(0, int(max_items)) if max_items is not None else None
+        except (TypeError, ValueError):
+            max_items = None
+        ordered_items = [item for group in canonical_skills["groups"] for item in group["items"]]
+        if selected_order:
+            ordered_items.sort(key=lambda item: selected_order.get(skill_identity(item), len(selected_order)))
+        if max_items is not None:
+            allowed_items = {skill_identity(item) for item in ordered_items[:max_items]}
+            canonical_skills["groups"] = [
+                {**group, "items": [item for item in group["items"] if skill_identity(item) in allowed_items]}
+                for group in canonical_skills["groups"]
+            ]
+            canonical_skills["groups"] = [group for group in canonical_skills["groups"] if group["items"]]
         # Writer selection can narrow canonical skills but cannot add unsupported ones.
         normalized["sections"]["skills"] = canonical_skills
         for project in normalized["sections"].get("projects", []):

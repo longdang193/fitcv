@@ -5094,6 +5094,24 @@ def test_functional_clarifier_accepts_localized_label_from_same_role_evidence() 
 
     assert merged[0]["functional_clarifier"] == "Berichterstattung für Monatsabschluss"
 
+def test_functional_clarifier_rejects_unrelated_cross_language_responsibility() -> None:
+    canonical = [{
+        "canonical_record_id": "exp-1",
+        "role": "Reporting Analyst",
+        "evidence_ids": ["ev-reporting"],
+        "evidence": [{"id": "ev-reporting", "text": "Prepared financial reporting for month-end close."}],
+        "bullets": [],
+    }]
+
+    merged = _merge_canonical_section_records(
+        [{"record_id": "exp-1", "functional_clarifier": "Leitung der strategischen Beschaffung und des Einkaufs",
+          "supporting_evidence_ids": ["ev-reporting"]}],
+        canonical,
+    )
+
+    assert merged[0].get("functional_clarifier") is None
+
+
 def test_production_composition_keeps_localized_functional_clarifier() -> None:
     experience = {
         "id": "exp-1",
@@ -5128,6 +5146,35 @@ def test_production_composition_keeps_localized_functional_clarifier() -> None:
     assert normalized["sections"]["experience"][0]["functional_clarifier"] == (
         "Berichterstattung für Monatsabschluss"
     )
+
+def test_linked_bullet_rejects_action_and_object_substitution_with_matching_metrics() -> None:
+    source_action = "Prepared weekly sales reports."
+    source_object = "Managed reporting across 44 markets."
+    canonical = [{
+        "canonical_record_id": "exp-facts",
+        "role": "Analyst",
+        "evidence_ids": ["ev-action", "ev-object"],
+        "evidence": [
+            {"id": "ev-action", "text": source_action},
+            {"id": "ev-object", "text": source_object},
+        ],
+        "bullets": [source_action, source_object],
+        "_available_bullets": [
+            {"text": source_action, "evidence_ids": ["ev-action"]},
+            {"text": source_object, "evidence_ids": ["ev-object"]},
+        ],
+        "_bullet_evidence": {source_action: ["ev-action"], source_object: ["ev-object"]},
+    }]
+
+    merged = _merge_canonical_section_records(
+        [{"record_id": "exp-facts", "bullets": [
+            {"text": "Led procurement transformation.", "evidence_ids": ["ev-action"]},
+            {"text": "Managed reporting across 44 suppliers.", "evidence_ids": ["ev-object"]},
+        ]}], canonical, section_key="experience",
+    )
+
+    assert merged[0]["bullets"] == [source_action, source_object]
+
 
 def test_linked_bullet_can_compress_away_irrelevant_source_metric() -> None:
     source = "Managed 40 campaigns and increased revenue by 20%."
@@ -5309,6 +5356,24 @@ def test_writer_skill_selection_resolves_canonical_identity_before_localized_dis
     ]
 
 
+def test_writer_can_select_authorized_skill_beyond_composition_display_ceiling() -> None:
+    profile = {"skills": [{"name": f"Capability {index}"} for index in range(13)]}
+    plan = {"schema_version": "cv_content_plan_v1", "section_policy": {},
+            "records_selected_for_render": {"skills": profile["skills"]}}
+    normalized = _normalize_structured_cv(
+        {"sections": {"summary": {"text": "Analyst."},
+                      "skills": {"selected_skills": ["Capability 12"]}}},
+        jd={"title": "Analyst"}, evidence=[], profile=profile,
+        config={"cv": {"preset": "mycvs", "renderer": {"strategy": "mycvs_v1"},
+                        "composition": {"skills": {"max_items": 12}}}},
+        fit_classification="strong", content_plan=plan,
+    )
+
+    assert normalized["sections"]["skills"]["groups"] == [
+        {"label": "Business / Domain Knowledge", "items": ["Capability 12"]}
+    ]
+
+
 def test_writer_can_intentionally_omit_all_authorized_skills() -> None:
     profile = {"skills": [{"name": "Data Analysis"}, {"name": "SQL"}]}
     plan = {"schema_version": "cv_content_plan_v1", "section_policy": {},
@@ -5454,6 +5519,34 @@ def test_production_composition_recovers_localized_experience_bullet() -> None:
     ]
 
 
+def test_matched_record_recovers_localized_bullet_after_filter_empties_projection() -> None:
+    source_en = "Built data models for the sales team."
+    source_de = "Erstellte Datenmodelle f\u00fcr das Vertriebsteam."
+    canonical = [{
+        "canonical_record_id": "exp-lang-budget",
+        "role": "Analyst",
+        "evidence_ids": ["ev-en"],
+        "bullets": [source_en],
+        "_available_bullets": [
+            {"text": source_en, "evidence_ids": ["ev-en"]},
+            {"text": source_de, "evidence_ids": ["ev-de"]},
+        ],
+        "_bullet_evidence": {source_en: ["ev-en"]},
+    }]
+
+    merged = _merge_canonical_section_records(
+        [{"record_id": "exp-lang-budget", "bullets": [
+            {"text": source_en, "evidence_ids": ["ev-en"]},
+        ]}],
+        canonical,
+        output_language="German",
+        section_key="experience",
+    )
+
+    assert merged[0]["bullets"] == [source_de]
+    assert merged[0]["_bullet_evidence"] == {source_de: ["ev-de"]}
+
+
 def test_certificate_without_curriculum_diagnosed_without_writer_selection() -> None:
     certificates = [{"id": "cert-empty", "name": "General Certificate", "focus_topics": []}]
     result = _normalize_structured_cv(
@@ -5547,3 +5640,4 @@ def test_bullet_fallback_uses_writer_evidence_reference_order() -> None:
     )
 
     assert merged[0]["bullets"] == [first]
+    assert merged[0]["_bullet_evidence"] == {first: ["ev-first"]}
