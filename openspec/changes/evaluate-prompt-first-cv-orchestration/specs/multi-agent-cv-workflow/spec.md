@@ -61,6 +61,24 @@ The workflow SHALL produce a complete job-specific Markdown CV as the canonical 
 - **WHEN** Composer and Validator are invoked
 - **THEN** the workflow reuses that evidence rather than introducing a second evidence retrieval subsystem
 
+#### Scenario: Render the actual presentation reference and editorial contract
+- **GIVEN** the approved myCVs Markdown example and user-provided editorial requirements are available
+- **WHEN** Composer or Validator prompts are rendered
+- **THEN** each receives the actual presentation structure and substantive shared requirements, not only a list of section headings
+- **AND** requirements cover supported functional title qualifiers, certification Focus, evidence-rich achievement and project narratives, relevance, readability, and ATS discoverability
+
+#### Scenario: Deterministic Markdown checks accept valid frontmatter
+- **GIVEN** a complete CV begins with valid YAML frontmatter before its title
+- **WHEN** deterministic Markdown checks run
+- **THEN** frontmatter does not cause a valid title or required heading check to fail
+- **AND** malformed Markdown or genuinely missing required content still fails
+
+#### Scenario: Verify rendered prompt context
+- **GIVEN** selected evidence, requirement context, required sections, current draft, check errors, or Validator corrections exist in workflow state
+- **WHEN** Composer or Validator invocation is prepared
+- **THEN** applicable values appear in the actual rendered request
+- **AND** regression tests inspect rendered requests rather than stopping at state dictionaries or mocking prompt rendering
+
 ### Requirement: Independent validation controls bounded revision
 The workflow SHALL have an independent Validator assess the exact current Markdown draft against original job and candidate sources, deterministic checks, and the supplied CV checklist. The orchestrator SHALL own final routing, mandatory deterministic checks SHALL take precedence over Validator PASS, and material correction SHALL guide the same Composer during bounded revision. The default automatic editorial revision budget SHALL be one revision after initial composition.
 

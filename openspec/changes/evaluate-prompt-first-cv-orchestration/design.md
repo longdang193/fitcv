@@ -92,6 +92,10 @@ If end-to-end testing demonstrates usable, factually grounded output and correct
 
 ## Independent Review Reconciliation
 
+### Markdown-native composition review — 2026-12-05
+
+A separate review of the Markdown-native workflow identified prompt-contract and validation gaps: heading lists did not convey the actual myCVs presentation, selected evidence/context could remain only in graph state, the Markdown checker could reject frontmatter-bearing CVs, and revision feedback/tests did not prove the rendered request carried required information. Address these within the existing three-agent design: use one shared source for the presentation reference and editorial checklist; interpolate the existing state fields into the correct versioned prompts; make deterministic parsing frontmatter-aware; and test rendered requests. Do not add agents, schemas, evaluation frameworks, or revision loops. This follow-up does not clear production cutover; existing real-job and PDF-proof blockers remain.
+
 Two read-only reviews were captured on 2026-12-05 against GitHub revision `9cc7b20bbb21765f6c17b70fc666cce53b93f90d`: GPT-5.6-Sol (High) and GPT-6.2 (High). Their convergent findings are reflected in tasks 1.2–1.6 and 2.1–2.4: explicitly pass selected evidence and source provenance; enforce required sections and typed Validator/revision contracts; preserve warnings and corrections; persist successful node outputs; bind reuse to output-affecting identities and artifact integrity; and integrate exact Markdown plus separate PDF status into canonical FitCV persistence.
 
 The reviews differed on whether incumbent generation running after the LangGraph test was itself a defect. GPT-6.2 treated it as a blocker to end-to-end operation; GPT-5.6-Sol recognized it as intentional isolation for an optional experiment. Reconcile this by preserving isolated test mode and incumbent default until verification succeeds, while requiring production mode to select LangGraph as the sole orchestration path after the cutover criteria pass. Do not keep permanent shadow generation.

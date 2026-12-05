@@ -9,6 +9,13 @@
 - [x] 1.5 Preserve Researcher warnings, Validator warnings, final corrections, and check errors in final state and manifest; verify node outputs merge diagnostics without erasure.
 - [x] 1.6 Persist successful Researcher and Composer outputs before downstream failure, wire existing LangGraph checkpointer with per-job/input identity, and validate artifact reuse against complete input/prompt/config/model/render identity and artifact integrity; verify resumed validation skips completed LLM nodes and stale/missing/failed artifacts are not reused.
 
+## 1A. Close Markdown Composition Review Findings
+
+- [ ] 1A.1 Add actual myCVs Markdown presentation reference and complete shared editorial checklist to rendered Composer and Validator prompts; preserve user's substantive instructions, including title qualifiers, Certification Focus, achievement/project narrative quality, relevance, readability, and ATS discoverability.
+- [ ] 1A.2 Fix deterministic Markdown parsing/checks to recognize valid frontmatter before title and required headings while still rejecting malformed or missing required content.
+- [ ] 1A.3 Ensure selected evidence, requirement context, required sections, current draft, deterministic failures, and Validator corrections reach the appropriate rendered Composer/Validator requests; keep same Composer, one default editorial revision, one independent Validator, and existing small routing verdict.
+- [ ] 1A.4 Add focused tests against actual rendered prompts and frontmatter-bearing Markdown; avoid tests that mock agent invocation before template rendering. Run focused workflow tests and strict OpenSpec validation.
+
 ## 2. Integrate Markdown Workflow with Canonical FitCV Boundaries
 
 - [x] 2.1 Make workflow selection explicit: opt-in test mode leaves incumbent outputs untouched; selected production mode uses LangGraph as alternative, not shadow execution; verify incumbent generator runs only when selected and pipeline input includes existing evidence context.
