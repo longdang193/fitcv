@@ -73,6 +73,27 @@ _PROMPT_REGISTRY: dict[str, PromptDefinition] = {
         template_path=_TEMPLATES_DIR / "cv_generation_structured_write_v1.md",
         summary="Primary CV generation writer prompt for structured JSON CV output.",
     ),
+    "cv_workflow.research.v1": PromptDefinition(
+        prompt_id="cv_workflow.research.v1",
+        stage_id="cv_generation",
+        version="v1",
+        template_path=_TEMPLATES_DIR / "cv_workflow_research_v1.md",
+        summary="Source-bound job research for the optional Markdown-native workflow.",
+    ),
+    "cv_workflow.compose.v1": PromptDefinition(
+        prompt_id="cv_workflow.compose.v1",
+        stage_id="cv_generation",
+        version="v1",
+        template_path=_TEMPLATES_DIR / "cv_workflow_compose_v1.md",
+        summary="Holistic Markdown CV composition and revision.",
+    ),
+    "cv_workflow.validate.v1": PromptDefinition(
+        prompt_id="cv_workflow.validate.v1",
+        stage_id="cv_generation",
+        version="v1",
+        template_path=_TEMPLATES_DIR / "cv_workflow_validate_v1.md",
+        summary="Independent factual and editorial validation of exact CV Markdown.",
+    ),
     "synonym_triage.recommendation.v1": PromptDefinition(
         prompt_id="synonym_triage.recommendation.v1",
         stage_id="synonym_triage",

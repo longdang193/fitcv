@@ -2054,6 +2054,7 @@ def test_run_pipeline_routes_through_agentic_late_stage_when_enabled(
     profile = _minimal_profile()
     config = _minimal_config()
     config["cv"]["agentic_late_stage"]["enabled"] = True
+    config["cv"]["workflow"] = {"enabled": True}
     if replay_mode is not None:
         config["runtime_inputs"] = {"replay_context": {"replay_mode": replay_mode}}
     reporter = _Reporter()
@@ -2100,6 +2101,7 @@ def test_run_pipeline_routes_through_agentic_late_stage_when_enabled(
 
     agentic_analysis_result = {
         "status": "ready_for_generation",
+        "job_snapshot": ranked_job,
         "analysis_input_fingerprint": "agentic::fingerprint",
         "evidence_payload": [{"evidence_id": "exp-1", "evidence_type": "experience_entry"}],
         "evidence_used": [{"evidence_id": "exp-1"}],
@@ -2151,6 +2153,9 @@ def test_run_pipeline_routes_through_agentic_late_stage_when_enabled(
     }
 
     with patch(
+        "fitcv.pipeline.run_cv_workflow",
+        return_value={"outcome": "accepted", "pdf_status": "failed"},
+    ) as mock_cv_workflow, patch(
         "fitcv.pipeline.analyze_ranked_job",
         create=True,
         return_value=agentic_analysis_result,
@@ -2178,6 +2183,9 @@ def test_run_pipeline_routes_through_agentic_late_stage_when_enabled(
 
     mock_agentic_analysis.assert_called_once()
     mock_agentic_generation.assert_called_once()
+    mock_cv_workflow.assert_called_once()
+    assert Path(mock_cv_workflow.call_args.kwargs["artifact_dir"]).name == "prompt-first-workflow"
+    assert mock_cv_workflow.call_args.kwargs["job"] == ranked_job
     assert mock_agentic_generation.call_args.kwargs["artifact_context"]["replay_only"] is expected_replay_only
     assert mock_agentic_generation.call_args.kwargs["artifact_dir"]
     stored_version = mock_store_cv_version.call_args.args[0]

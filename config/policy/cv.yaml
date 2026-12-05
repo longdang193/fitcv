@@ -31,6 +31,8 @@ cv:
   generation:
     model: cx/gpt-5.6-luna
     prompt_version: v1
+  workflow:
+    enabled: false
   composition:
     summary:
       enabled: true

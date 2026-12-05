@@ -72,6 +72,7 @@ from fitcv.agentic_cv_generation import (
     hitl_review_reason_for_case as _hitl_review_reason_for_agentic_case,
     transition_cv_generation_persistence_failed,
 )
+from fitcv.cv_workflow import run_cv_workflow
 from fitcv.cv_generator import build_render_proof_identity, final_artifact_acceptance_passes
 from fitcv_cp.run_artifact_contracts import render_proof_is_verified, verify_render_proof
 from fitcv.candidate import (
@@ -5689,6 +5690,39 @@ def run_pipeline(
                 run_job_id = hashlib.sha256(str(job.get("job_url") or "").encode("utf-8")).hexdigest()[:16]
             artifact_dir = Path("artifacts") / f"live_run_{run_id}" / "cv" / run_job_id
             artifact_dir.mkdir(parents=True, exist_ok=True)
+            workflow_settings = dict(((config.get("cv") or {}).get("workflow") or {}))
+            if workflow_settings.get("enabled") is True:
+                candidate_dir = artifact_dir / "prompt-first-workflow"
+                try:
+                    candidate_result = run_cv_workflow(
+                        job=job,
+                        profile=profile or {},
+                        config=config,
+                        artifact_dir=candidate_dir,
+                    )
+                    generation_state["cv_workflow_experiment"] = {
+                        "outcome": str(candidate_result.get("outcome") or "unknown"),
+                        "artifact_dir": str(candidate_dir),
+                    }
+                    logger.info(
+                        "[run_id=%s] Optional prompt-first CV workflow for %s: %s",
+                        run_id,
+                        job.get("job_url"),
+                        generation_state["cv_workflow_experiment"]["outcome"],
+                    )
+                except Exception as exc:
+                    # Candidate failure must not change incumbent production generation.
+                    generation_state["cv_workflow_experiment"] = {
+                        "outcome": "technical_failure",
+                        "error_type": type(exc).__name__,
+                        "artifact_dir": str(candidate_dir),
+                    }
+                    logger.warning(
+                        "[run_id=%s] Optional prompt-first CV workflow failed for %s (%s); incumbent path continues",
+                        run_id,
+                        job.get("job_url"),
+                        type(exc).__name__,
+                    )
             generation_result = run_agentic_cv_generation(
                 analysis_record=analysis_record,
                 profile=profile,

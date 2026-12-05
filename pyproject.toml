@@ -10,6 +10,7 @@ description = "End-to-end pipeline for ingesting job postings, matching against 
 license = { text = "MIT" }
 dependencies = [
     "jinja2>=3.1.6",
+    "langgraph>=1.0,<2.0",
     "pydantic>=2.0",
 ]
 

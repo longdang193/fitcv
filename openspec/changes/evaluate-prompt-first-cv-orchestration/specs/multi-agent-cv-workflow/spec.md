@@ -1,0 +1,146 @@
+# Spec Delta
+
+## Purpose
+
+Defines a full three-agent LangGraph workflow that uses Markdown as canonical CV content. The workflow runs opt-in while tested through real FitCV jobs; it replaces incumbent CV-analysis/generation orchestration only after practical end-to-end verification succeeds.
+
+## ADDED Requirements
+
+### Requirement: Workflow accepts supported job inputs without changing ranking behavior
+The workflow SHALL generate from a persisted ranked job or a manually supplied job-description URL, while treating ranking metadata as advisory context rather than a CV eligibility gate.
+
+#### Scenario: Generate from a persisted ranked job
+- **GIVEN** a persisted ranked job and an available canonical candidate profile
+- **WHEN** CV generation starts
+- **THEN** the workflow uses that job and profile without rerunning upstream ranking
+
+#### Scenario: Generate from a supplied job URL
+- **GIVEN** a manually supplied job-description URL and an available canonical candidate profile
+- **WHEN** CV generation starts
+- **THEN** the workflow retrieves or receives usable job-description content and proceeds without requiring a ranking run
+
+#### Scenario: Missing qualifications do not block a truthful CV
+- **GIVEN** the candidate lacks one or more preferred or required job qualifications
+- **WHEN** the candidate has other relevant, verified evidence
+- **THEN** the workflow may produce a truthful tailored CV and SHALL NOT represent missing qualifications as satisfied
+
+### Requirement: Job research produces a sourced, uncertainty-aware artifact
+The workflow SHALL produce a Markdown job-research artifact that separates job facts, hiring priorities, internship classification, application channels, sources, and unresolved uncertainty.
+
+#### Scenario: Optional research fails while original job description remains usable
+- **GIVEN** usable original job-description content
+- **WHEN** company or alternative-channel research fails
+- **THEN** CV composition proceeds with a warning and does not invent research findings
+
+#### Scenario: No usable job description exists
+- **GIVEN** neither retrieval nor supplied content yields a usable job description
+- **WHEN** job research completes
+- **THEN** that job receives an item-level blocker and no CV is composed from invented role details
+
+### Requirement: CV composition emits Markdown as canonical content
+The workflow SHALL produce a complete job-specific Markdown CV as the canonical CV content artifact, grounded in the canonical candidate profile and verified evidence, while keeping machine-readable contracts limited to interoperability boundaries.
+
+#### Scenario: Compose grounded Markdown
+- **GIVEN** usable job context, canonical candidate facts, verified evidence, and the selected template/checklist
+- **WHEN** composition completes
+- **THEN** the output is a complete Markdown CV with supported role-specific language and no fabricated facts, placeholders, or embedded audit metadata
+
+#### Scenario: Preserve supported facts without treating fit as authorization
+- **GIVEN** a relevant capability supported by candidate evidence but not listed as a job requirement
+- **WHEN** the Composer selects CV content
+- **THEN** the capability may be included truthfully and SHALL NOT be labeled as a satisfied job requirement unless evidence supports that match
+
+### Requirement: Independent validation controls bounded revision
+The workflow SHALL have an independent Validator assess the exact current Markdown draft against original job and candidate sources, deterministic checks, and the supplied CV checklist. The orchestrator SHALL own final routing, mandatory deterministic checks SHALL take precedence over Validator PASS, and material correction SHALL guide the same Composer during bounded revision. The default automatic editorial revision budget SHALL be one revision after initial composition.
+
+#### Scenario: Accept a sound draft
+- **GIVEN** deterministic checks pass and the independent Validator finds no material defect
+- **WHEN** validation returns PASS
+- **THEN** the current Markdown draft is eligible for content acceptance without mandatory regeneration
+
+#### Scenario: Revise a correctable material defect
+- **GIVEN** the Validator identifies a material, correctable defect and revision budget remains
+- **WHEN** validation returns REVISE
+- **THEN** the same Composer revises the existing draft using the required corrections, and the Validator evaluates that exact revised draft
+
+#### Scenario: Mandatory-check failure cannot be overridden by Validator PASS
+- **GIVEN** one or more mandatory deterministic checks fail
+- **WHEN** Validator returns PASS or another verdict
+- **THEN** the orchestrator does not accept or render the draft as accepted; it routes correctable content to the Composer within the revision budget or preserves the item for review
+
+#### Scenario: Contradictory or uncertain verdict routes safely
+- **GIVEN** validation results conflict, material uncertainty remains, or Validator does not provide a valid clear PASS
+- **WHEN** the orchestrator selects an outcome
+- **THEN** it preserves the latest draft as review-required rather than silently accepting it
+
+#### Scenario: Preserve unresolved or exhausted draft for review
+- **GIVEN** material uncertainty remains or the bounded revision budget is exhausted
+- **WHEN** validation cannot return an acceptable PASS
+- **THEN** the latest draft is retained as review-required and is not silently accepted
+
+#### Scenario: Validator fails or returns malformed output
+- **GIVEN** the Validator returns malformed output
+- **WHEN** the graph routes the result
+- **THEN** the workflow fails closed to review-required or an explicit item-level failure and never treats the draft as accepted
+
+#### Scenario: Technical retry does not consume editorial revision budget
+- **GIVEN** a graph node fails due to a retryable technical error
+- **WHEN** the existing runtime retries or resumes that node
+- **THEN** technical attempts use existing retry policy and do not increment the Composer's editorial revision count
+
+#### Scenario: Technical failure remains distinct from editorial review
+- **GIVEN** a non-retryable agent or infrastructure failure occurs
+- **WHEN** the item outcome is persisted
+- **THEN** the item records technical failure separately from PASS, REVISE, or review-required editorial outcome
+
+### Requirement: Deterministic checks and rendering remain authoritative at their boundaries
+The workflow SHALL run lightweight deterministic content checks before independent validation and SHALL preserve existing PDF page-fit, renderer-identity, and artifact-integrity acceptance contracts after Markdown content acceptance.
+
+#### Scenario: Invalid Markdown fails before PDF rendering
+- **GIVEN** Markdown fails a required deterministic content or structural check
+- **WHEN** the workflow reaches the rendering boundary
+- **THEN** invalid content is not submitted for PDF acceptance and its diagnostic is retained
+
+#### Scenario: PDF rendering fails after valid Markdown
+- **GIVEN** content-valid Markdown and a failed PDF render or page-fit check
+- **WHEN** artifact outcomes are persisted
+- **THEN** valid Markdown remains available, PDF failure is recorded separately, and the Markdown is not overwritten or invalidated
+
+### Requirement: Opt-in testing is isolated from incumbent production
+The workflow SHALL be invocable through an explicit opt-in path while incumbent orchestration remains default. Testing SHALL use representative real FitCV inputs and existing quality, artifact, and operational checks without requiring a frozen benchmark corpus or formal promotion framework.
+
+#### Scenario: Run workflow without affecting incumbent outputs
+- **GIVEN** incumbent orchestration remains the production default
+- **WHEN** the opt-in workflow runs for a job
+- **THEN** it does not mutate managed incumbent outputs or its retry/checkpoint state
+
+### Requirement: Production replacement depends on successful verification
+Production routing SHALL switch to LangGraph only after end-to-end verification demonstrates usable, factually grounded Markdown and correct integration with persistence, resume, rendering, and failure isolation. If verification fails, incumbent SHALL remain default while demonstrated defects are fixed.
+
+#### Scenario: Keep incumbent active when verification fails
+- **GIVEN** real-job or integration verification finds a material unresolved defect
+- **WHEN** production disposition is determined
+- **THEN** incumbent remains default and findings identify the defect to resolve
+
+#### Scenario: Replace incumbent after successful end-to-end verification
+- **GIVEN** representative real-job checks and required integration tests pass
+- **WHEN** production routing is changed
+- **THEN** LangGraph becomes the single CV-analysis/generation orchestration while ranking, canonical evidence, persistence, rendering, and historical artifact access remain supported
+
+#### Scenario: Roll back without losing artifacts
+- **GIVEN** the cutover causes a production regression
+- **WHEN** rollback is invoked
+- **THEN** production routing can return to incumbent without deleting or rewriting historical Markdown, PDF, ranking, or analysis artifacts
+
+### Requirement: Per-job failure and resume remain isolated
+The workflow SHALL reuse existing durable artifact and lifecycle persistence, checkpoint execution only as needed for per-job resume, retain item-level diagnostics, and avoid rerunning successful siblings when another job fails or resumes. Checkpoints SHALL not duplicate authoritative artifact or lifecycle records.
+
+#### Scenario: Resume compatible completed work
+- **GIVEN** a job has compatible persisted research or generation artifacts and matching input and prompt identities
+- **WHEN** the run resumes
+- **THEN** compatible artifacts are reused and only missing or incompatible descendants execute
+
+#### Scenario: One job fails in a batch
+- **GIVEN** one job's research, composition, or validation fails
+- **WHEN** a batch continues
+- **THEN** that job records its own failure or review-required state while successful sibling outputs remain unchanged

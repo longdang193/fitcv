@@ -1,0 +1,30 @@
+# Proposal
+
+## Why
+
+Build the approved full LangGraph-based, multi-agent, Markdown-native CV workflow as an opt-in path. Test it through real FitCV jobs; replace incumbent CV-analysis/generation orchestration only after the new path works and its outputs and operational behavior pass practical verification.
+
+## What Changes
+
+- Add an opt-in LangGraph workflow with three specialized agents: Job Researcher, holistic CV Composer, and independent CV Validator, plus lightweight deterministic checks and deterministic graph routing.
+- Keep `job_review.md` and `cv.md` as canonical Markdown artifacts. Restrict structured data to minimal routing, verdict, provenance, lifecycle, and integration contracts.
+- Integrate with persisted ranked jobs or manually supplied job descriptions, candidate evidence, existing LLM runtime, persistence/resume, rendering, and required consumers.
+- Verify the complete path using representative real jobs and existing factual-integrity, artifact, and operational checks. Fix demonstrated defects; avoid a separate benchmark framework or fixed-corpus promotion ceremony.
+- If verification shows the workflow works, cut over to it as the single CV-analysis/generation orchestration and retire obsolete overlapping paths safely. If verification fails, keep incumbent active and iterate on the opt-in workflow.
+
+## Capabilities
+
+### New Capabilities
+
+- `multi-agent-cv-workflow`: Full three-agent LangGraph workflow for sourced research, holistic Markdown composition, independent validation, bounded revision, isolated testing, and conditional production replacement.
+
+### Modified Capabilities
+
+None. This change adds an opt-in workflow; incumbent capability requirements remain in force until a verified cutover changes them.
+
+## Impact
+
+- New workflow modules and versioned agent prompts, integrated at existing pipeline/runtime boundaries.
+- LangGraph dependency and minimal typed verdict contract.
+- Existing analysis/generation, persistence, resume, rendering, observability, and frontend consumers require compatibility review before cutover.
+- Tests and practical real-job verification cover agent boundaries, graph routing, factual integrity, lifecycle, failure isolation, artifact compatibility, and rollback. No formal benchmarking infrastructure is required.
