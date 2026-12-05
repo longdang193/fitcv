@@ -90,6 +90,14 @@ If end-to-end testing demonstrates usable, factually grounded output and correct
 4. On successful verification, switch production routing to LangGraph and preserve upstream ranking and existing persistence/artifact contracts.
 5. Verify resume, sibling isolation, historical reads, PDF/page-fit proof, and rollback; then remove obsolete overlapping orchestration and stale configuration. Do not rewrite historical artifacts.
 
+## Independent Review Reconciliation
+
+Two read-only reviews were captured on 2026-12-05 against GitHub revision `9cc7b20bbb21765f6c17b70fc666cce53b93f90d`: GPT-5.6-Sol (High) and GPT-6.2 (High). Their convergent findings are reflected in tasks 1.2–1.6 and 2.1–2.4: explicitly pass selected evidence and source provenance; enforce required sections and typed Validator/revision contracts; preserve warnings and corrections; persist successful node outputs; bind reuse to output-affecting identities and artifact integrity; and integrate exact Markdown plus separate PDF status into canonical FitCV persistence.
+
+The reviews differed on whether incumbent generation running after the LangGraph test was itself a defect. GPT-6.2 treated it as a blocker to end-to-end operation; GPT-5.6-Sol recognized it as intentional isolation for an optional experiment. Reconcile this by preserving isolated test mode and incumbent default until verification succeeds, while requiring production mode to select LangGraph as the sole orchestration path after the cutover criteria pass. Do not keep permanent shadow generation.
+
+Both reviews support the existing three-agent graph and bounded revision design. They do not justify a supervisor agent, extra orchestration layer, frozen evaluation corpus, or formal promotion framework. Current real-data evidence does not clear the cutover gate: only one job was exercised in the latest FitCV-entry probe, the canonical PDF proof is incomplete, and independent job-source attribution remains unverified. Keep tasks 3.1, 3.3, and 3.4 open; keep incumbent as default.
+
 ## Risks / Trade-offs
 
 - **Independent validator misses or hallucinates defects** -> provide original sources, require evidence excerpts for material claims, keep deterministic checks, fail closed on malformed/timeout verdicts, and include seeded positive/negative cases in evaluation.

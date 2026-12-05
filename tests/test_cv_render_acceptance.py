@@ -19,6 +19,7 @@ from fitcv.cv_generator import (
     render_cv_markdown,
     render_cv_native_acceptance,
     _validate_pdf_against_reference,
+    _validate_markdown_rendered_pdf_content,
     _validate_rendered_pdf_content,
     serialize_mycvs_v1,
     validate_mycvs_v1_markdown,
@@ -533,6 +534,54 @@ def test_render_acceptance_rejects_pdf_missing_expected_records(tmp_path: Path, 
     assert result["expected_text_status"] == "fail"
     assert result["record_visibility_status"] == "fail"
     assert any("Test Candidate" in error for error in result["expected_text_errors"])
+
+
+def test_markdown_native_render_proof_checks_visible_source_text() -> None:
+    markdown = "# Candidate\n\n## Summary\nBuilt **reliable** data pipelines.\n\n- SQL\n"
+
+    visible = _validate_markdown_rendered_pdf_content(
+        "Candidate\nSummary\nBuilt reliable data pipelines.\nSQL\n", markdown
+    )
+    missing = _validate_markdown_rendered_pdf_content(
+        "Candidate\nSummary\nBuilt reliable data pipelines.\n", markdown
+    )
+
+    assert visible["status"] == "pass"
+    assert visible["expected_text_status"] == "pass"
+    assert visible["record_visibility_status"] == "pass"
+    assert missing["status"] == "fail"
+    assert missing["record_visibility_status"] == "fail"
+    assert any("sql" in error for error in missing["expected_text_errors"])
+    assert _validate_markdown_rendered_pdf_content("TRAIN", "AI")["status"] == "fail"
+
+
+@pytest.mark.parametrize("visible_text, expected", [("Candidate Summary Built reliable data pipelines. SQL", "pass"), ("Candidate Summary Built reliable data pipelines.", "fail")])
+def test_markdown_native_renderer_records_content_proof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, visible_text: str, expected: str
+) -> None:
+    monkeypatch.setattr("fitcv.cv_generator.shutil.which", lambda tool: f"/fake/{tool}")
+
+    def fake_run(command, **kwargs):
+        if command[0] == "pandoc":
+            Path(command[command.index("-o") + 1]).write_bytes(b"fake-pdf")
+            return types.SimpleNamespace(stdout="")
+        if command[0] == "pdfinfo":
+            return types.SimpleNamespace(stdout="Pages: 1\nPage size: 595.28 x 841.89 pts (A4)\nPage rot: 0\n")
+        if command[0] == "pdftotext":
+            return types.SimpleNamespace(stdout=visible_text)
+        raise AssertionError(command)
+
+    monkeypatch.setattr("fitcv.cv_generator.subprocess.run", fake_run)
+    result = render_cv_native_acceptance(
+        "# Candidate\n\n## Summary\nBuilt **reliable** data pipelines.\n\n- SQL\n",
+        CONFIG,
+        output_dir=tmp_path,
+        markdown_native=True,
+    )
+
+    assert result["expected_text_status"] == expected
+    assert result["record_visibility_status"] == expected
+    assert result["render_status"] == expected
 
 def test_native_renderer_requests_a4_geometry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("fitcv.cv_generator.shutil.which", lambda tool: f"/fake/{tool}")

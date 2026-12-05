@@ -5123,6 +5123,34 @@ def _validate_rendered_pdf_content(
     }
 
 
+def _validate_markdown_rendered_pdf_content(extracted_text: str, markdown: str) -> dict[str, Any]:
+    visible = _normalize_rendered_text_for_match(extracted_text)
+    expected: list[str] = []
+    for line in str(markdown or "").splitlines():
+        line = re.sub(r"^\s{0,3}(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+[.)]\s+)", "", line)
+        line = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", line)
+        line = re.sub(r"<[^>]+>|[*_~]", "", line).replace(chr(96), "")
+        line = line.strip(" |\t")
+        for cell in line.split("|") if "|" in line else (line,):
+            normalized = _normalize_rendered_text_for_match(cell)
+            if normalized and not re.fullmatch(r"[-: ]+", normalized):
+                expected.append(normalized)
+    errors = [
+        f"expected Markdown text is missing from rendered PDF: {item}"
+        for item in expected
+        if not re.search(rf"(?<!\w){re.escape(item)}(?!\w)", visible)
+    ]
+    return {
+        "status": "pass" if not errors else "fail",
+        "expected_text_status": "pass" if not errors else "fail",
+        "expected_text_errors": errors,
+        "record_visibility_status": "pass" if not errors else "fail",
+        "record_visibility_errors": errors,
+        "prose_visibility_status": "not_applicable",
+        "prose_visibility_errors": [],
+    }
+
+
 def _normalize_rendered_text_for_match(value: Any) -> str:
     """Normalize PDF extraction quirks without changing recruiter-facing text checks."""
     raw = str(value or "").replace("\u00ad", "")
@@ -5606,13 +5634,17 @@ def render_cv_native_acceptance(
                 timeout=30,
             ).stdout
             checksum = hashlib.sha256(pdf_path.read_bytes()).hexdigest()
-            visibility = _validate_rendered_pdf_content(
-                extracted_text,
-                structured_cv,
-                certifications_heading=(
-                    "Certificates" if get_cv_renderer_strategy(config) == "mycvs_v1" else "Certifications"
-                ),
-                require_section_prose=True,
+            visibility = (
+                _validate_markdown_rendered_pdf_content(extracted_text, markdown)
+                if markdown_native and structured_cv is None
+                else _validate_rendered_pdf_content(
+                    extracted_text,
+                    structured_cv,
+                    certifications_heading=(
+                        "Certificates" if get_cv_renderer_strategy(config) == "mycvs_v1" else "Certifications"
+                    ),
+                    require_section_prose=True,
+                )
             )
             result.update(
                 {

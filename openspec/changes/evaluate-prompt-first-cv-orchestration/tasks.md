@@ -30,6 +30,13 @@
 - [ ] 3.3 Switch production CV-analysis/generation routing to LangGraph only after tasks 3.1–3.2 demonstrate end-to-end success; verify ranked-job behavior, status, persistence, artifact access, rendering, and rollback. If verification fails, keep incumbent default and resolve findings before cutover.
 - [ ] 3.4 After verified cutover, remove only obsolete overlapping orchestration and stale configuration; verify no remaining callers or historical artifact regressions and update affected documentation.
 
+### Independent review disposition — 2026-12-05
+
+- Review provenance: GPT-5.6-Sol (High) and GPT-6.2 (High), both captured against GitHub revision `9cc7b20bbb21765f6c17b70fc666cce53b93f90d`. These reviews predate the current implementation commit and inform the requirements; they are not reviews of the later revision.
+- Evidence grounding and research provenance map to task 1.2; deterministic structure, Validator contract, and revision feedback map to 1.3–1.4; warning/correction retention maps to 1.5; resumability and safe artifact reuse map to 1.6.
+- Canonical Markdown integration and conditional sole-path selection map to 2.1–2.3. Test mode remains isolated; production selection replaces incumbent orchestration only after task 3.1–3.2 acceptance.
+- The latest FitCV-entry probe exercised one job, persisted accepted Markdown, and settled the canonical CV version as `pdf_failed`; local replay produced a PDF but its external proof was `incomplete_proof`. Source attribution also remains unverified. This evidence does not complete task 3.1 or authorize tasks 3.3–3.4.
+
 ### Initial real-data probe — 2026-12-05
 
 - Reused no prior-run artifacts: the matching retained run has upstream stages complete, but its captured candidate-profile snapshot differs from the requested private profile. Stage replay would therefore test the wrong profile.
@@ -68,3 +75,10 @@
 - No control-plane render-only retry route is exposed: canonical CV download/preview routes are read-only, while `/cvs/actions/regenerate` queues a new analysis/generation. Reused the persisted Markdown through the existing renderer directly; did not trigger regeneration to avoid another paid agent run or switching away from LangGraph. Prior-run stage replay was unsafe because profile snapshot identity differed.
 - Private run evidence remains local: `C:\tmp\fitcv-langgraph-probe-final-627f85271c764c8a8666767e453f4b68\artifacts\live_run_a7855021-4d95-49f0-bb8c-2b9b20d6a05d\`; render-only replay files remain in `C:\tmp\fitcv-langgraph-probe-final-627f85271c764c8a8666767e453f4b68\stage-replay-render-only\`. Task 3.1 remains open: one job is insufficient for representative-job coverage; accepted-draft PDF proof and independent job-source attribution remain unverified. Tasks 3.3–3.4 remain open; incumbent routing stays default.
 - Fresh verification: `python -m pytest -q tests/test_cv_workflow.py tests/test_cv_workflow_pipeline_adapter.py tests/test_fitcv_pipeline_prototype.py tests/test_pipeline_agentic_late_stage.py tests/test_cv_render_acceptance.py` — 123 passed; `python -m pytest -q tests/test_config.py -k cv_workflow_mode` — 1 passed; `python -m ruff check src/fitcv/cv_workflow tests/test_cv_workflow_pipeline_adapter.py` — passed; `uv lock --check` — passed; `openspec validate evaluate-prompt-first-cv-orchestration --strict` — passed.
+
+### Markdown-native PDF proof follow-up — 2026-12-05
+
+- Fixed renderer visibility proof for Markdown-native input: compare rendered PDF text against normalized Markdown text and populate required `expected_text_status` / `record_visibility_status`; missing source text fails closed. Structured-CV validation stays unchanged.
+- Added renderer integration regressions for complete and incomplete extracted PDF text. `python -m pytest -q tests/test_cv_render_acceptance.py tests/test_fitcv_cp/test_run_artifact_contracts.py` — 94 passed.
+- Replayed existing persisted Markdown from run `a7855021-4d95-49f0-bb8c-2b9b20d6a05d` with isolated settings, no agent regeneration. Render remained one page, but new visibility proof found two source-text omissions and rejected PDF (`renderer_visibility_failed` / `render_check_failed`). No PDF attached to canonical CV version; quality issue remains open for follow-up.
+- Replayed after tightening word-boundary matching: same 2 missing source-text segments; proof still fails closed. Run used existing candidate/job evidence and configured external renderer; latest outputs remain under `C:\tmp\fitcv-langgraph-probe-final-627f85271c764c8a8666767e453f4b68\stage-replay-render-proof-fix2\`. Private Markdown/PDF contents and credentials are not committed. Keep tasks 3.1, 3.3, and 3.4 open; no cutover or obsolete-path removal.
