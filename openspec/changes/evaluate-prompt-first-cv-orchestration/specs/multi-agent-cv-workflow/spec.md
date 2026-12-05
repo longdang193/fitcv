@@ -57,6 +57,13 @@ The workflow SHALL produce a complete job-specific Markdown CV as the canonical 
 - **AND** both receive the evidence-selection summary
 - **AND** profile-only information does not silently substitute for selected evidence
 
+#### Scenario: Select for relevance and evidence density
+- **GIVEN** pipeline evidence candidates are relevant to the job
+- **WHEN** the existing evidence-selection boundary chooses material for the workflow
+- **THEN** it considers both job relevance and the amount of credible, supported detail available to express material achievement dimensions
+- **AND** it does not prefer thin evidence over similarly relevant richer evidence solely because both match the same requirement
+- **AND** it reuses existing evidence preparation without adding a parallel retrieval system
+
 #### Scenario: Do not add a parallel evidence retrieval system
 - **GIVEN** the pipeline has already prepared job-specific evidence
 - **WHEN** Composer and Validator are invoked
@@ -81,18 +88,26 @@ The workflow SHALL produce a complete job-specific Markdown CV as the canonical 
 - **THEN** applicable values appear in the actual rendered request
 - **AND** regression tests inspect rendered requests rather than stopping at state dictionaries or mocking prompt rendering
 
-#### Scenario: Preserve evidence-supported achievement detail
-- **GIVEN** candidate evidence supports achievement or project facts
-- **WHEN** Composer writes experience and project narratives
-- **THEN** it preserves supported contribution, scope, method/tools, and impact where available and relevant
-- **AND** it does not invent metrics, responsibilities, or outcomes to fill a narrative template
-- **AND** sparse source evidence may produce concise truthful entries without being treated as an omission
+#### Scenario: Include every supported material achievement dimension
+- **GIVEN** verified candidate evidence supports relevant contribution, evidence or scale, method or tool, or business or technical impact
+- **WHEN** Composer writes Experience or Project content
+- **THEN** it SHALL include each material supported dimension in a clear, credible narrative unless another supported fact makes it misleading or redundant
+- **AND** it SHALL NOT omit supported detail solely to make the narrative shorter
+- **AND** it SHALL NOT invent metrics, responsibilities, methods, or outcomes
 
-#### Scenario: Validate omissions against original evidence
-- **GIVEN** a draft and original candidate evidence are available
-- **WHEN** Validator checks achievement and project coverage
-- **THEN** it flags material relevant evidence omitted from the draft and gives specific source-grounded correction guidance
-- **AND** it does not require every source fact or unsupported narrative dimensions
+#### Scenario: Keep unsupported dimensions truthful
+- **GIVEN** one or more achievement dimensions have no supporting candidate evidence
+- **WHEN** Composer writes Experience or Project content
+- **THEN** it omits only unsupported dimensions and produces a concise truthful narrative from available evidence
+- **AND** missing evidence alone is not treated as a content defect
+
+#### Scenario: Compare draft against original evidence
+- **GIVEN** Validator receives the draft and original candidate evidence
+- **WHEN** it reviews material achievements and projects
+- **THEN** it compares each relevant source passage with the draft for supported contribution, evidence or scale, method or tool, and impact
+- **AND** it distinguishes unavailable information from a supported dimension omitted during composition
+- **AND** each omission correction identifies the affected draft excerpt and the available supporting source detail
+- **AND** it does not require every source fact or unsupported dimension
 
 ### Requirement: Independent validation controls bounded revision
 The workflow SHALL use an independent Validator to assess the current Markdown draft against original sources, deterministic checks, and the supplied checklist. The orchestrator SHALL own final routing; mandatory deterministic failures SHALL take precedence over Validator verdicts. The same Composer SHALL address material corrections within the configured round budget.
@@ -103,7 +118,7 @@ The workflow SHALL use an independent Validator to assess the current Markdown d
 - **THEN** it does not accept the draft and routes correction through the same Composer when budget remains
 
 ### Requirement: Editorial revision budget is configurable and bounded
-The workflow SHALL use cv.workflow.max_rounds as the maximum total Composer-Validator rounds, including initial composition. The default SHALL be three. Stop on valid acceptance; technical retries do not consume rounds. On exhaustion, preserve the latest draft and feedback and return review-required.
+The workflow SHALL use `cv.workflow.max_rounds` as the maximum total Composer-Validator rounds, including initial composition. The default SHALL be three. Stop on valid acceptance; technical retries do not consume rounds. On exhaustion, preserve the latest draft and feedback and return review-required.
 
 #### Scenario: Accept before budget exhaustion
 - **GIVEN** Validator accepts a draft and mandatory deterministic checks pass before the configured maximum
@@ -120,20 +135,28 @@ The workflow SHALL use cv.workflow.max_rounds as the maximum total Composer-Vali
 - **WHEN** validation returns PASS
 - **THEN** the current Markdown draft is eligible for content acceptance without mandatory regeneration
 
-#### Scenario: Revise a correctable material defect
-- **GIVEN** the Validator identifies a material, correctable defect and revision budget remains
-- **WHEN** validation returns REVISE
-- **THEN** the same Composer revises the existing draft using the required corrections, and the Validator evaluates that exact revised draft
+#### Scenario: Revise defects and recover omitted evidence
+- **GIVEN** Validator returns actionable corrections for a material defect or important supported evidence omitted from the draft, and rounds remain
+- **WHEN** the same Composer revises the existing draft
+- **THEN** it corrects defects and incorporates the cited omitted evidence while preserving unaffected supported content
+- **AND** Validator evaluates that exact revised draft
 
 #### Scenario: Stop after configured round budget
 - **GIVEN** the Validator continues to request revision when the configured total round budget is exhausted
 - **WHEN** the final permitted validation completes
 - **THEN** the workflow preserves draft and feedback and returns review-required without accepting the draft
 
-#### Scenario: Reject contradictory PASS corrections
-- **GIVEN** Validator returns PASS together with material corrections
+#### Scenario: Route contradictory verdicts consistently
+- **GIVEN** Validator returns PASS together with material corrections, or returns REVISE without corrections
 - **WHEN** the verdict contract is checked
-- **THEN** the contradictory response is rejected through the existing technical validation retry boundary
+- **THEN** the response is rejected through the existing bounded technical validation retry boundary
+- **AND** after that retry is exhausted, the item is recorded as a technical failure, never as accepted or silently downgraded to review-required
+
+#### Scenario: Deterministic errors override semantic verdicts
+- **GIVEN** mandatory deterministic errors remain, regardless of Validator verdict
+- **WHEN** the orchestrator selects an outcome
+- **THEN** it routes correctable errors to the same Composer when rounds remain, otherwise preserves the draft as review-required
+- **AND** it accepts only when mandatory checks pass and Validator returns PASS without material corrections
 
 #### Scenario: Mandatory-check failure cannot be overridden by Validator PASS
 - **GIVEN** one or more mandatory deterministic checks fail
@@ -235,7 +258,7 @@ Testing SHALL use existing quality, artifact, and operational checks; it SHALL N
 - **THEN** existing quality, artifact, and operational checks provide verification evidence
 
 ### Requirement: Production replacement depends on successful verification
-Production routing SHALL switch to LangGraph only after end-to-end verification demonstrates usable, factually grounded Markdown and correct integration with persistence, resume, rendering, and failure isolation. If verification fails, incumbent SHALL remain default while demonstrated defects are fixed.
+Production routing SHALL switch to LangGraph only after achievement-quality requirements, semantic regressions, authorized-regeneration behavior, representative real-job factual review, canonical persistence, and successful PDF presentation/proof verification pass. If any verification fails, incumbent SHALL remain default while demonstrated defects are fixed.
 
 #### Scenario: Keep incumbent active when verification fails
 - **GIVEN** real-job or integration verification finds a material unresolved defect
@@ -243,7 +266,7 @@ Production routing SHALL switch to LangGraph only after end-to-end verification 
 - **THEN** incumbent remains default and findings identify the defect to resolve
 
 #### Scenario: Replace incumbent after successful end-to-end verification
-- **GIVEN** representative real-job checks and required integration tests pass
+- **GIVEN** all achievement-quality, semantic-regression, reuse, representative real-job, PDF-presentation/proof, and required integration checks pass
 - **WHEN** production routing is changed
 - **THEN** LangGraph becomes the single CV-analysis/generation orchestration while ranking, canonical evidence, persistence, rendering, and historical artifact access remain supported
 
@@ -259,6 +282,13 @@ The workflow SHALL reuse existing durable artifact and lifecycle persistence, ch
 - **GIVEN** a job has compatible persisted research or generation artifacts and matching input and prompt identities
 - **WHEN** the run resumes
 - **THEN** compatible artifacts are reused and only missing or incompatible descendants execute
+
+#### Scenario: Authorized improvement bypasses terminal CV reuse
+- **GIVEN** a user explicitly authorizes improvement or regeneration for a job whose compatible terminal CV or verdict would otherwise be reused
+- **WHEN** the workflow resumes or starts that authorized improvement
+- **THEN** it bypasses reuse of the terminal generated CV and terminal verdict and runs composition and validation again
+- **AND** it reuses compatible job research, candidate evidence preparation, and other successful intermediates where safe
+- **AND** it does not invalidate unrelated upstream artifacts or trigger a replacement run without that authorization
 
 #### Scenario: Resume after Validator failure
 - **GIVEN** Researcher and Composer completed successfully but Validator failed technically

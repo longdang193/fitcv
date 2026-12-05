@@ -1639,7 +1639,7 @@ def _validate_nested_cv_config(cfg: dict[str, Any]) -> None:
     workflow = cv_cfg.get("workflow", {})
     if not isinstance(workflow, dict):
         raise ValueError("cv.workflow must be a dict")
-    unsupported_workflow_keys = sorted(set(workflow) - {"enabled", "mode"})
+    unsupported_workflow_keys = sorted(set(workflow) - {"enabled", "mode", "max_rounds", "regenerate"})
     if unsupported_workflow_keys:
         raise ValueError(
             "Unsupported cv.workflow keys: " + ", ".join(unsupported_workflow_keys)
@@ -1648,6 +1648,10 @@ def _validate_nested_cv_config(cfg: dict[str, Any]) -> None:
         raise ValueError("cv.workflow.enabled must be a boolean")
     if workflow.get("mode") not in {None, "incumbent", "test", "production"}:
         raise ValueError("cv.workflow.mode must be incumbent, test, or production")
+    if "max_rounds" in workflow and (type(workflow["max_rounds"]) is not int or workflow["max_rounds"] < 1):
+        raise ValueError("cv.workflow.max_rounds must be a positive integer")
+    if "regenerate" in workflow and type(workflow["regenerate"]) is not bool:
+        raise ValueError("cv.workflow.regenerate must be a boolean")
 
     # content_rules was retired from the active pipeline contract.
     # Older config files may still include the block; it is ignored.

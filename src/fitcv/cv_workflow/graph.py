@@ -6,7 +6,7 @@ from typing import Any, Literal, TypedDict
 from langgraph.graph import END, START, StateGraph
 
 
-MAX_EDITORIAL_REVISIONS = 1
+DEFAULT_MAX_ROUNDS = 3
 Verdict = Literal["PASS", "REVISE", "REVIEW_REQUIRED"]
 Agent = Callable[[dict[str, Any]], Any]
 
@@ -65,8 +65,7 @@ def build_cv_workflow(
         return {"job_review": result.strip(), "research_warnings": []}
 
     def compose_node(state: CvWorkflowState) -> dict[str, Any]:
-        revised = bool(str(state.get("cv_markdown") or "").strip())
-        revision_count = int(state.get("revision_count") or 0) + int(revised)
+        revision_count = int(state.get("revision_count") or 0) + 1
         composer_state = dict(state)
         composer_state["revision_count"] = revision_count
         result = composer(composer_state)
@@ -99,7 +98,7 @@ def build_cv_workflow(
         }
 
     def route_after_validation(state: CvWorkflowState) -> str:
-        budget = min(max(int(state.get("revision_budget") or 0), 0), MAX_EDITORIAL_REVISIONS)
+        budget = int(state.get("revision_budget", DEFAULT_MAX_ROUNDS))
         has_budget = int(state.get("revision_count") or 0) < budget
         needs_revision = (
             bool(state.get("check_errors"))

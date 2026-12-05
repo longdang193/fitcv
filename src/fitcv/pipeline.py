@@ -5770,6 +5770,7 @@ def run_pipeline(
                             "gap_summary": generation_state.get("gap"),
                         },
                         artifact_dir=candidate_dir,
+                        force_regenerate=workflow_settings.get("regenerate") is True,
                     )
                 except Exception as exc:
                     workflow_result = {"outcome": "technical_failure", "reason": type(exc).__name__}

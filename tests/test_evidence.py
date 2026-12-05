@@ -237,6 +237,29 @@ def test_requirement_support_reports_canonical_retrieved_and_selected_layers() -
     assert set(support["selected"]) <= set(support["pool"])
 
 
+def test_evidence_selection_rewards_relevance_and_multi_channel_density() -> None:
+    policy = {
+        "channel_weights": {channel: 1.0 for channel in evidence_module.RETRIEVAL_CHANNELS},
+        "multi_channel_bonus": 0.1,
+    }
+    relevant_single = {
+        "channel_scores": {channel: 0.0 for channel in evidence_module.RETRIEVAL_CHANNELS},
+        "matched_channels": [evidence_module.RETRIEVAL_CHANNELS[0]],
+    }
+    relevant_dense = {
+        "channel_scores": {channel: 0.0 for channel in evidence_module.RETRIEVAL_CHANNELS},
+        "matched_channels": list(evidence_module.RETRIEVAL_CHANNELS[:2]),
+    }
+    relevant_single["channel_scores"][evidence_module.RETRIEVAL_CHANNELS[0]] = 0.8
+    relevant_dense["channel_scores"][evidence_module.RETRIEVAL_CHANNELS[0]] = 0.8
+    relevant_dense["channel_scores"][evidence_module.RETRIEVAL_CHANNELS[1]] = 0.6
+
+    single_score = evidence_module._base_selection_score(relevant_single, policy=policy)
+    dense_score = evidence_module._base_selection_score(relevant_dense, policy=policy)
+    assert single_score == 0.8
+    assert dense_score == 1.5
+
+
 def test_requirement_support_annotations_reach_channel_selection() -> None:
     profile = _cached_evidence_profile(
         _cached_evidence_item("ev-a-distractor", ["Java"], "Java"),

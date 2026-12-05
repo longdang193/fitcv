@@ -12,7 +12,7 @@ def _base_state() -> dict[str, Any]:
         "job_id": "job-1",
         "job_description": "Build reliable data products using Python and SQL.",
         "candidate_profile": {"name": "Candidate", "skills": ["Python", "SQL"]},
-        "revision_budget": 1,
+        "revision_budget": 3,
     }
 
 
@@ -40,7 +40,7 @@ def test_workflow_accepts_only_after_checks_and_independent_pass() -> None:
     assert calls == ["researcher", "composer", "validator"]
 
 
-def test_workflow_revises_same_composer_once_then_accepts() -> None:
+def test_workflow_revises_same_composer_then_accepts() -> None:
     composer_states: list[dict[str, Any]] = []
     verdicts = iter([
         {"verdict": "REVISE", "corrections": ["Add evidence for Python claim."], "warnings": []},
@@ -50,7 +50,7 @@ def test_workflow_revises_same_composer_once_then_accepts() -> None:
     def composer(state: dict[str, Any]) -> str:
         composer_states.append(dict(state))
         if state.get("cv_markdown"):
-            assert state["revision_count"] == 1
+            assert state["revision_count"] == 2
             assert state["corrections"] == ["Add evidence for Python claim."]
             return "# Candidate\n\n## Summary\nBuilt data products using Python, supported by project evidence."
         return "# Candidate\n\n## Summary\nPython expert."
@@ -64,7 +64,7 @@ def test_workflow_revises_same_composer_once_then_accepts() -> None:
 
     assert result["outcome"] == "accepted"
     assert len(composer_states) == 2
-    assert result["revision_count"] == 1
+    assert result["revision_count"] == 2
 
 
 def test_mandatory_check_failure_overrides_validator_pass() -> None:
@@ -79,7 +79,7 @@ def test_mandatory_check_failure_overrides_validator_pass() -> None:
     ).invoke(_base_state())
 
     assert result["outcome"] == "accepted"
-    assert result["revision_count"] == 1
+    assert result["revision_count"] == 2
 
 
 def test_unresolved_validator_result_preserves_draft_for_review() -> None:
@@ -451,3 +451,137 @@ def test_pdf_retry_reuses_accepted_markdown_without_rerunning_agents(tmp_path, m
     assert second["reused"] is True
     assert len(agent_calls) == 3
     assert render_calls == 2
+
+
+def test_workflow_uses_configured_total_round_budget_and_stops_on_acceptance() -> None:
+    composer_calls = 0
+    validator_calls = 0
+
+    def composer(_state: dict[str, Any]) -> str:
+        nonlocal composer_calls
+        composer_calls += 1
+        return f"# Candidate\n\n## Summary\nVerified draft {composer_calls}."
+
+    def validator(_state: dict[str, Any]) -> dict[str, Any]:
+        nonlocal validator_calls
+        validator_calls += 1
+        if validator_calls < 3:
+            return {"verdict": "REVISE", "corrections": ["Include supported achievement details."]}
+        return {"verdict": "PASS", "corrections": []}
+
+    result = build_cv_workflow(
+        lambda _state: "# Research\n\nJD supplied.", composer, validator
+    ).invoke({**_base_state(), "revision_budget": 3})
+    assert result["outcome"] == "accepted"
+    assert result["revision_count"] == composer_calls == validator_calls == 3
+
+
+def test_workflow_max_rounds_must_be_positive_integer() -> None:
+    from fitcv.cv_workflow.runtime import _max_rounds
+
+    assert _max_rounds({}) == 3
+    assert _max_rounds({"cv": {"workflow": {"max_rounds": 2}}}) == 2
+    for value in (0, -1, True, 1.5, "3"):
+        with pytest.raises(ValueError, match="cv.workflow.max_rounds must be a positive integer"):
+            _max_rounds({"cv": {"workflow": {"max_rounds": value}}})
+
+
+def test_semantic_prompts_require_supported_dimensions_and_omission_recovery() -> None:
+    from fitcv.cv_workflow import runtime
+    from fitcv.cv_workflow.runtime import _shared_cv_prompt_resources
+    from fitcv.prompts.renderer import render_prompt
+
+    resources = _shared_cv_prompt_resources()
+    composer = render_prompt("cv_workflow.compose.v1", runtime._prompt_values(_base_state(), {}, resources)).text
+    validator = render_prompt("cv_workflow.validate.v1", runtime._prompt_values(_base_state(), {}, resources)).text
+    assert "business or technical impact" in composer and "business or technical impact" in validator
+    assert "never fabricate facts or metrics" in composer
+    assert "Omit a dimension only when the supplied evidence does not support it" in composer
+    assert "do not flag a dimension that sources genuinely lack" in validator
+    assert "Do not demand unsupported metrics or invented claims" in validator
+    validator = render_prompt("cv_workflow.validate.v1", runtime._prompt_values(_base_state(), {}, resources)).text
+    assert "available source detail" in validator
+
+
+def test_explicit_regeneration_reuses_research_but_bypasses_terminal_draft(tmp_path, monkeypatch) -> None:
+    from fitcv.cv_workflow import runtime
+
+    calls: list[str] = []
+    outputs = iter(["# Candidate\n\n## Summary\nInitial grounded draft.", "# Candidate\n\n## Summary\nImproved grounded draft."])
+
+    def invoke(prompt_id, _state, _config, **_kwargs):
+        stage = prompt_id.rsplit(".", 2)[1]
+        calls.append(stage)
+        if stage == "validate":
+            return {"verdict": "REVIEW_REQUIRED", "corrections": [], "warnings": ["Needs review."]}
+        if stage == "compose":
+            return {"text": next(outputs)}
+        return {"text": "# Job Research\n\nVerified JD."}
+
+    monkeypatch.setattr(runtime, "_invoke_agent", invoke)
+    kwargs = {"job": {"job_id": "regen-1", "title": "Analyst", "description": "Build reports."}, "profile": {}, "config": {}, "artifact_dir": tmp_path}
+    assert runtime.run_cv_workflow(**kwargs)["outcome"] == "review_required"
+    result = runtime.run_cv_workflow(**kwargs, force_regenerate=True)
+    assert result["outcome"] == "review_required"
+    assert result["cv_markdown"].endswith("Improved grounded draft.")
+    assert calls == ["research", "compose", "validate", "compose", "validate"]
+
+
+def test_composer_recovers_verified_omission_from_validator_feedback() -> None:
+    drafts: list[str] = []
+    corrections = ["Experience excerpt `Prepared monthly reports`: source `Automated monthly reporting with Python`, reducing manual reconciliation. Add supported method and impact."]
+
+    def composer(state: dict[str, Any]) -> str:
+        if state.get("cv_markdown"):
+            assert state["corrections"] == corrections
+            revised = "# Candidate\n\n## Summary\nAutomated monthly reporting with Python, reducing manual reconciliation."
+            drafts.append(revised)
+            return revised
+        draft = "# Candidate\n\n## Summary\nPrepared monthly reports."
+        drafts.append(draft)
+        return draft
+
+    def validator(state: dict[str, Any]) -> dict[str, Any]:
+        if "Automated monthly reporting" not in state["cv_markdown"]:
+            return {"verdict": "REVISE", "corrections": corrections, "warnings": []}
+        return {"verdict": "PASS", "corrections": [], "warnings": []}
+
+    result = build_cv_workflow(
+        lambda _state: "# Job Research\n\nReporting role.", composer, validator
+    ).invoke({
+        **_base_state(),
+        "candidate_profile": {"experience": [{"text": "Automated monthly reporting with Python, reducing manual reconciliation."}]},
+        "selected_evidence": [{"evidence_id": "exp-1", "text": "Automated monthly reporting with Python, reducing manual reconciliation."}],
+    })
+    assert result["outcome"] == "accepted"
+    assert len(drafts) == 2
+    assert "reducing manual reconciliation" in drafts[-1]
+
+
+def test_round_exhaustion_preserves_latest_draft_and_validator_feedback() -> None:
+    correction = "Add verified project impact from source `proj-2`."
+    result = build_cv_workflow(
+        lambda _state: "# Research\n\nJD supplied.",
+        lambda _state: "# Candidate\n\n## Summary\nGrounded current draft.",
+        lambda _state: {"verdict": "REVISE", "corrections": [correction], "warnings": []},
+    ).invoke({**_base_state(), "revision_budget": 1})
+    assert result["outcome"] == "review_required"
+    assert result["cv_markdown"].endswith("Grounded current draft.")
+    assert result["corrections"] == [correction]
+    assert result["revision_count"] == 1
+
+
+def test_pass_with_corrections_is_not_accepted_until_corrected() -> None:
+    drafts = iter(["# Candidate\n\n## Summary\nIncomplete draft.", "# Candidate\n\n## Summary\nVerified complete draft."])
+    verdicts = iter([
+        {"verdict": "PASS", "corrections": ["Recover cited supported impact detail."], "warnings": []},
+        {"verdict": "PASS", "corrections": [], "warnings": []},
+    ])
+    result = build_cv_workflow(
+        lambda _state: "# Research\n\nJD supplied.",
+        lambda _state: next(drafts),
+        lambda _state: next(verdicts),
+    ).invoke(_base_state())
+    assert result["outcome"] == "accepted"
+    assert result["revision_count"] == 2
+    assert result["cv_markdown"].endswith("Verified complete draft.")

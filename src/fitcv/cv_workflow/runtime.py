@@ -7,13 +7,19 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from fitcv.cv_workflow.graph import MAX_EDITORIAL_REVISIONS, build_cv_workflow
+from fitcv.cv_workflow.graph import DEFAULT_MAX_ROUNDS, build_cv_workflow
 from fitcv.prompts.loader import load_prompt_template
 from fitcv.prompts.renderer import render_prompt
 
 
 class CvWorkflowTechnicalError(RuntimeError):
     pass
+
+def _max_rounds(config: dict[str, Any]) -> int:
+    value = ((config.get("cv") or {}).get("workflow") or {}).get("max_rounds", DEFAULT_MAX_ROUNDS)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError("cv.workflow.max_rounds must be a positive integer")
+    return value
 
 
 class ValidationVerdict(BaseModel):
@@ -280,7 +286,7 @@ def _workflow_fingerprint(
         "config": config,
         "prompt_ids": prompt_ids,
         "prompt_hashes": prompt_hashes,
-        "revision_budget": MAX_EDITORIAL_REVISIONS,
+        "revision_budget": _max_rounds(config),
     }
     encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
@@ -296,6 +302,7 @@ def run_cv_workflow(
     artifact_dir: str | Path,
     adapter: Any = None,
     checkpointer: Any = None,
+    force_regenerate: bool = False,
 ) -> dict[str, Any]:
     """Run isolated workflow, persisting Markdown and PDF outcome beside its manifest."""
     from fitcv.cv_generator import render_cv_native_acceptance
@@ -370,7 +377,7 @@ def run_cv_workflow(
         pdf_sha256 = hashlib.sha256(pdf_bytes).hexdigest() if pdf_bytes else ""
         accepted = bool(pdf_sha256) and pdf_proof_valid(render, markdown, pdf_sha256)
         return ("accepted" if accepted else "failed"), render, pdf_sha256
-    if manifest_path.exists() and markdown_path.exists() and review_path.exists():
+    if not force_regenerate and manifest_path.exists() and markdown_path.exists() and review_path.exists():
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             markdown = markdown_path.read_text(encoding="utf-8")
@@ -397,6 +404,8 @@ def run_cv_workflow(
         except (OSError, ValueError, TypeError):
             pass
     cached_stages = _read_stage_checkpoint(destination, fingerprint)
+    if force_regenerate:
+        cached_stages.pop("composer", None)
     state = {
         "job_id": job_id,
         "resume_from": "validator" if {"researcher", "composer"}.issubset(cached_stages) else "composer" if "researcher" in cached_stages else "researcher",
@@ -408,7 +417,7 @@ def run_cv_workflow(
         "requirement_context": dict(requirement_context or {}),
         "job_source_url": str(job.get("job_url") or job.get("url") or ""),
         "job_source_label": str(job.get("source_label") or job.get("source") or "job description"),
-        "revision_budget": MAX_EDITORIAL_REVISIONS,
+        "revision_budget": _max_rounds(config),
         "revision_count": 0,
         "warnings": list((cached_stages.get("researcher") or {}).get("warnings") or []),
         "research_warnings": list((cached_stages.get("researcher") or {}).get("warnings") or []),
