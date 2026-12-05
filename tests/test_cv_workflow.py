@@ -186,6 +186,114 @@ def test_required_headings_fail_but_unrequired_sections_stay_optional() -> None:
     assert check_markdown(markdown, ["Summary"]) == []
     assert check_markdown(markdown) == []
 
+def test_frontmatter_is_excluded_from_title_and_required_heading_checks() -> None:
+    markdown = """---
+name: Candidate
+layout: mycvs_v1
+---
+
+# Candidate
+
+## Summary
+Grounded experience.
+"""
+    assert check_markdown(markdown, ["Summary"]) == []
+
+def test_frontmatter_cannot_supply_document_title_or_required_headings() -> None:
+    markdown = """---
+title: '# Candidate'
+section: '## Summary'
+---
+
+## Education
+Grounded experience.
+"""
+    assert check_markdown(markdown, ["Summary"]) == [
+        "missing_document_title",
+        "missing_required_section:Summary",
+    ]
+
+@pytest.mark.parametrize("markdown", [
+    "---\nname: [unterminated\n---\n\n# Candidate\n\n## Summary\nText",
+    "---\nname: Candidate\n\n# Candidate\n\n## Summary\nText",
+    "---\n- not a mapping\n---\n\n# Candidate\n\n## Summary\nText",
+])
+def test_malformed_or_unterminated_frontmatter_fails(markdown: str) -> None:
+    assert "invalid_frontmatter" in check_markdown(markdown, ["Summary"])
+
+def test_shared_prompt_resources_resolve_outside_repository_cwd(tmp_path, monkeypatch) -> None:
+    from fitcv.cv_workflow import runtime
+
+    monkeypatch.chdir(tmp_path)
+    resources = runtime._shared_cv_prompt_resources()
+
+    assert resources["cv_template"].startswith("---\n---\n")
+    assert "Certificate Focus requirement" in resources["cv_checklist"]
+
+def test_rendered_agent_requests_include_shared_contract_evidence_and_revision_feedback(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from fitcv.cv_workflow import runtime
+
+    requests: list[Any] = []
+    composer_outputs = iter([
+        "---\n---\n\n# Candidate\n\n## Required Section Marker 73\nTODO: supported-summary",
+        "---\n---\n\n# Candidate\n\n## Required Section Marker 73\nGrounded evidence-backed experience.",
+    ])
+    validator_outputs = iter([
+        {"verdict": "REVISE", "corrections": ["Use verified qualifier."], "warnings": []},
+        {"verdict": "PASS", "corrections": [], "warnings": []},
+    ])
+
+    def execute(request, **_kwargs):
+        requests.append(request)
+        if request.response_mode == "json_object":
+            parsed_value = next(validator_outputs)
+        elif "Job Researcher" in request.prompt:
+            parsed_value = {"text": "# Job Review\n\nTarget: SOURCE-REQUIREMENT-7"}
+        else:
+            parsed_value = {"text": next(composer_outputs)}
+        return SimpleNamespace(status="succeeded", parsed_value=parsed_value, failure=None)
+
+    monkeypatch.setattr("fitcv.llm_runtime.execute_llm_task", execute)
+    state = {
+        **_base_state(),
+        "job_description": "JD-MARKER-47 requires SQL.",
+        "candidate_profile": {"name": "Profile-MARKER-19"},
+        "selected_evidence": [{"id": "EVIDENCE-MARKER-23", "text": "Built reports."}],
+        "evidence_selection_summary": {"selection_marker": "SUMMARY-MARKER-31"},
+        "requirement_context": {"coverage_marker": "REQUIREMENT-MARKER-59"},
+        "required_sections": ["Required Section Marker 73"],
+        "job_source_url": "https://example.test/jobs/47",
+        "job_source_label": "SOURCE-LABEL-47",
+    }
+    result = runtime.build_runtime_workflow({}).invoke(state)
+
+    assert result["outcome"] == "accepted"
+    researcher_prompt, initial_composer, first_validator, revision_composer, final_validator = [
+        request.prompt for request in requests
+    ]
+    prompt_resources = runtime._shared_cv_prompt_resources()
+    reference = prompt_resources["cv_template"]
+    checklist = prompt_resources["cv_checklist"]
+
+    assert "SOURCE-LABEL-47" in researcher_prompt
+    for prompt in (initial_composer, first_validator, revision_composer, final_validator):
+        assert "EVIDENCE-MARKER-23" in prompt
+        assert "Profile-MARKER-19" in prompt
+        assert "SUMMARY-MARKER-31" in prompt
+        assert "REQUIREMENT-MARKER-59" in prompt
+        assert "JD-MARKER-47" in prompt
+        assert "Required Section Marker 73" in prompt
+        assert reference in prompt
+        assert checklist in prompt
+    assert "TODO" in revision_composer
+    assert "TODO" in first_validator
+    assert "Use verified qualifier." in revision_composer
+    assert "unresolved_placeholder" in revision_composer
+    assert "Use verified qualifier." in final_validator
+    assert "unresolved_placeholder" in first_validator
+
 
 def test_revise_verdict_requires_corrections_without_consuming_revision() -> None:
     from fitcv.cv_workflow import runtime

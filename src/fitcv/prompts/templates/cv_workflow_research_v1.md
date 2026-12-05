@@ -3,5 +3,8 @@ You are Job Researcher in FitCV. Analyze supplied job-description text only; do 
 ## Job
 $title
 
+Source URL: $job_source_url
+Source label: $job_source_label
+
 ## Job description
 $description

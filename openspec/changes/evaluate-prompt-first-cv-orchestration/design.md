@@ -53,7 +53,7 @@ input
        REVIEW_REQUIRED / exhausted / unsafe error -> preserve draft, review required
 ```
 
-The revision edge targets the same Composer node, not a fourth agent. The Validator receives the exact current draft after every revision and independently sees the original JD, canonical candidate profile, pipeline-selected job-specific evidence and requirement coverage, template/checklist, and deterministic-check results. Composer receives that same selected evidence and gap context. Researcher output may inform composition but cannot authorize candidate facts. Use minimal shared state: input/job identity, source identities, JD content and source URL/label, ranking metadata, original profile and selected evidence references, `job_review.md`, current `cv.md`, deterministic results, validator verdict/corrections, revision count/budget, and lifecycle/artifact identity. Keep candidate evidence out of general telemetry.
+The revision edge targets the same Composer node, not a fourth agent. The Validator receives the exact current draft after every revision and independently sees the original JD, canonical candidate profile, pipeline-selected job-specific evidence, evidence-selection summary, requirement coverage/gaps, source provenance, template/checklist, and deterministic-check results. Composer receives that same selected evidence and gap context. Researcher output may inform composition but cannot authorize candidate facts. Use minimal shared state: input/job identity, source identities, JD content and source URL/label, ranking metadata, original profile and selected evidence references, `job_review.md`, current `cv.md`, deterministic results, validator verdict/corrections, revision count/budget, and lifecycle/artifact identity. Keep candidate evidence out of general telemetry.
 
 ### Agent and prompt contracts
 
@@ -102,6 +102,15 @@ The reviews differed on whether incumbent generation running after the LangGraph
 
 Both reviews support the existing three-agent graph and bounded revision design. They do not justify a supervisor agent, extra orchestration layer, frozen evaluation corpus, or formal promotion framework. Current real-data evidence does not clear the cutover gate: only one job was exercised in the latest FitCV-entry probe, the canonical PDF proof is incomplete, and independent job-source attribution remains unverified. Keep tasks 3.1, 3.3, and 3.4 open; keep incumbent as default.
 
+### Markdown prompt-contract implementation
+
+- Store the shared runtime assets at `src/fitcv/prompts/templates/mycvs_v1_reference.md` and `src/fitcv/prompts/templates/mycvs_v1_checklist.md`; derive the checklist from the attached Appendix A, excluding its chat-output wrapper and adapting functional qualifiers, certificate `Focus:`, and proficiency labels as specified in the review.
+- Resolve both files from the installed package path, load one shared resource mapping per workflow build, interpolate it into both Composer and Validator, and include both file hashes in workflow identity so edits invalidate cached outputs.
+- Package `src/fitcv/prompts/templates/*.md` in distributions. Keep versioned role wrappers thin; retain actual request construction and provider/runtime contracts.
+- Parse YAML frontmatter before checking title, headings, and placeholders. Check only Markdown body for those requirements; malformed, unterminated, or non-mapping frontmatter fails closed. Do not normalize or mutate persisted Markdown.
+- Test `LlmTaskRequest.prompt` after normal rendering with distinctive synthetic context, including revision requests; test valid/malformed frontmatter and body-only title/headings. Do not mock `_invoke_agent` for this proof.
+- Keep 1A completion separate from the real-job/PDF acceptance gate. Production cutover remains blocked until task 3.1 and all task 3.3 prerequisites pass.
+
 ## Risks / Trade-offs
 
 - **Independent validator misses or hallucinates defects** -> provide original sources, require evidence excerpts for material claims, keep deterministic checks, fail closed on malformed/timeout verdicts, and include seeded positive/negative cases in evaluation.
@@ -117,4 +126,4 @@ The workflow remains opt-in until practical end-to-end verification succeeds. A 
 
 ## Open Questions
 
-None block planning. Confirm exact prompt placement against current repository conventions during implementation; keep prompts versioned and identity-bearing.
+No open design questions. Prompt placement, resource loading, packaging, prompt identity, and body-only frontmatter checks are specified above.

@@ -25,6 +25,9 @@ multilingual = ["sentence-transformers==6.1.0", "torch==2.14.0"]
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+"fitcv.prompts" = ["templates/*.md"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src", "."]

@@ -1,29 +1,13 @@
-# @architecture
-# owner: cv_system
-# features:
-#   - cv_system
-# stages:
-#   - cv_generation
-# capabilities:
-#   - cv_system.config-owned-generation-contract
-# role: config
-# canonical: true
-
-# CV generation and validation defaults
-# Owned by this file — do not duplicate in env.yaml or pipeline.yaml.
-# Override any key in .env.yaml for environment-specific values.
-
 cv_acceptance_policy:
   required_match:
     min_ratio_by_fit:
-      strong: 0.80
-      stretch: 0.50
+      strong: 0.8
+      stretch: 0.5
     max_missing_by_fit:
       strong: 0
       stretch: 1
   force_review_when_any_required_missing_for_fits:
-    - stretch
-
+  - stretch
 cv:
   preset: mycvs
   renderer:
@@ -42,7 +26,7 @@ cv:
       include_major: true
       include_grade: true
       thesis:
-        mode: "title_only"
+        mode: title_only
         relevance_only: true
     experience:
       enabled: true
@@ -64,9 +48,9 @@ cv:
       display_labels:
         deutsch: German
       display_order:
-        - English
-        - German
-        - Vietnamese
+      - English
+      - German
+      - Vietnamese
   validation:
     max_pages: 1
   final_artifact_acceptance:

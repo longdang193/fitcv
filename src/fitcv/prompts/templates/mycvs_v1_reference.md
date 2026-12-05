@@ -1,0 +1,66 @@
+---
+---
+
+# [Candidate Name]
+
+<span class="iconify" data-icon="tabler:mail"></span> [[Email]](mailto:[Email])
+  : <span class="iconify" data-icon="tabler:phone"></span> [[Phone]](tel:[PhoneWithoutSpaces])
+  : <span class="iconify" data-icon="tabler:brand-linkedin"></span> [[LinkedIn short URL]]([LinkedIn URL])
+
+<span class="iconify" data-icon="tabler:brand-github"></span> [[GitHub or portfolio short URL]]([Verified URL])
+  : <span class="iconify" data-icon="ic:outline-location-on"></span> [Location]
+
+## Summary
+
+[Current degree or status, strongest job-relevant capabilities, supporting evidence, and target-role fit; maximum 50 words.]
+
+## Education
+
+**[Degree; abbreviate M. Sc. where applicable]**
+  : **[University, Location]**
+  : **[Date range]**
+
+Relevant subjects: [Two to five relevant subjects, when supported]
+GPA: [Omit unless relevant and available]
+
+## Experience
+
+**[Official historical title — supported functional qualifier]**
+  : **[Company, Location]**
+  : **[Date range]**
+
+[Optional concise context stating verified scope or domain.]
+
+- [Contribution or achievement + verified evidence or scale + method/tool + supported impact.]
+
+## Projects
+
+**<span class="iconify" data-icon="tabler:brand-github"></span>: [Project Name]([Verified URL])**
+  : **[Up to three relevant tools, methods, or domain terms]**
+  : **[Date range]**
+
+[Problem context: who needs it, what unmet need exists, and why solving it matters.]
+
+- [Solution or contribution + method/tool + problem addressed.]
+- [Evaluation or result + verifiable evidence.]
+- [Testing, validation, or deployment + demonstrated practical relevance.]
+
+## Certificates
+
+**[Certificate Name]([Verified URL])**
+  : **[Issuer]**
+  : **[Date]**
+
+Focus: [Verified relevant topics only; omit unsupported topics and empty line.]
+
+## Skills
+
+**Business / Domain Knowledge:** [Supported capabilities]
+
+**Programming:** [Supported languages]
+
+**Tools & Frameworks:** [Supported technologies]
+
+**Languages:** [Language (configured display proficiency)]
+
+Use only applicable sections and verified details. Omit unavailable fields, unsupported optional sections, and every illustrative placeholder from the final CV.

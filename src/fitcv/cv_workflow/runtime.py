@@ -8,6 +8,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from fitcv.cv_workflow.graph import MAX_EDITORIAL_REVISIONS, build_cv_workflow
+from fitcv.prompts.loader import load_prompt_template
 from fitcv.prompts.renderer import render_prompt
 
 
@@ -29,10 +30,24 @@ class ValidationVerdict(BaseModel):
         return self
 
 
-def _prompt_values(state: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
+def _shared_cv_prompt_resources() -> dict[str, str]:
+    template_dir = Path(__file__).resolve().parents[1] / "prompts" / "templates"
+    return {
+        "cv_checklist": load_prompt_template(template_dir / "mycvs_v1_checklist.md"),
+        "cv_template": load_prompt_template(template_dir / "mycvs_v1_reference.md"),
+    }
+
+def _prompt_values(
+    state: dict[str, Any], config: dict[str, Any], prompt_resources: dict[str, str] | None = None
+) -> dict[str, Any]:
     from fitcv.config import get_required_cv_section_names
 
-    return {
+    state_sections = state.get("required_sections")
+    required_sections = (
+        state_sections if isinstance(state_sections, list)
+        else get_required_cv_section_names(config)
+    )
+    values = {
         "title": state.get("job_title", ""),
         "description": state.get("job_description", ""),
         "job_title": state.get("job_title", ""),
@@ -45,13 +60,15 @@ def _prompt_values(state: dict[str, Any], config: dict[str, Any]) -> dict[str, A
         "check_errors": state.get("check_errors", []),
         "corrections": state.get("corrections", []),
         "revision_count": state.get("revision_count", 0),
-        "required_sections": get_required_cv_section_names(config),
-        "selected_evidence": state.get("selected_evidence", []),
-        "evidence_selection_summary": state.get("evidence_selection_summary", {}),
-        "requirement_context": state.get("requirement_context", {}),
+        "required_sections": required_sections,
+        "selected_evidence": json.dumps(state.get("selected_evidence", []), ensure_ascii=False, indent=2, default=str),
+        "evidence_selection_summary": json.dumps(state.get("evidence_selection_summary", {}), ensure_ascii=False, indent=2, default=str),
+        "requirement_context": json.dumps(state.get("requirement_context", {}), ensure_ascii=False, indent=2, default=str),
         "job_source_url": state.get("job_source_url", ""),
         "job_source_label": state.get("job_source_label", ""),
     }
+    values.update(prompt_resources or _shared_cv_prompt_resources())
+    return values
 
 
 def _invoke_agent(
@@ -60,6 +77,7 @@ def _invoke_agent(
     config: dict[str, Any],
     *,
     structured: bool,
+    prompt_resources: dict[str, str] | None = None,
     adapter: Any = None,
     checkpointer: Any = None,
 ) -> dict[str, Any]:
@@ -71,7 +89,7 @@ def _invoke_agent(
     )
     from fitcv.runtime_routing import resolve_llm_routing
 
-    rendered = render_prompt(prompt_id, _prompt_values(state, config))
+    rendered = render_prompt(prompt_id, _prompt_values(state, config, prompt_resources))
     request = LlmTaskRequest(
         routing_part="cv_generation_structured_write",
         prompt=rendered.text,
@@ -174,10 +192,13 @@ def build_runtime_workflow(
     config: dict[str, Any], *, adapter: Any = None, artifact_dir: Path | None = None,
     input_fingerprint: str = "", checkpointer: Any = None,
 ):
+    prompt_resources = _shared_cv_prompt_resources()
+
     def researcher(state: dict[str, Any]) -> dict[str, Any]:
         try:
             value = _invoke_agent(
-                "cv_workflow.research.v1", state, config, structured=False, adapter=adapter
+                "cv_workflow.research.v1", state, config, structured=False,
+                prompt_resources=prompt_resources, adapter=adapter
             )
             review = str(value.get("text") or "").strip()
             if not review:
@@ -198,7 +219,8 @@ def build_runtime_workflow(
 
     def composer(state: dict[str, Any]) -> str:
         value = _invoke_agent(
-            "cv_workflow.compose.v1", state, config, structured=False, adapter=adapter
+            "cv_workflow.compose.v1", state, config, structured=False,
+            prompt_resources=prompt_resources, adapter=adapter
         )
         markdown = str(value.get("text") or "").strip()
         if artifact_dir is not None and markdown:
@@ -210,7 +232,8 @@ def build_runtime_workflow(
 
     def validator(state: dict[str, Any]) -> dict[str, Any]:
         return _invoke_agent(
-            "cv_workflow.validate.v1", state, config, structured=True, adapter=adapter
+            "cv_workflow.validate.v1", state, config, structured=True,
+            prompt_resources=prompt_resources, adapter=adapter
         )
 
     return build_cv_workflow(researcher, composer, validator, checkpointer=checkpointer)
@@ -237,6 +260,13 @@ def _workflow_fingerprint(
         ).hexdigest()
         for prompt_id in prompt_ids
     }
+    prompt_hashes.update({
+        name: hashlib.sha256((prompt_dir / filename).read_bytes()).hexdigest()
+        for name, filename in (
+            ("cv_checklist", "mycvs_v1_checklist.md"),
+            ("cv_template", "mycvs_v1_reference.md"),
+        )
+    })
     payload = {
         "job_id": job_id,
         "job_title": job_title,

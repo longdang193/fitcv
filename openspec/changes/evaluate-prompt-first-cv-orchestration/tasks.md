@@ -3,18 +3,18 @@
 ## 1. Complete Agent Contracts and Recovery
 
 - [x] 1.1 Add and lock Python-compatible LangGraph dependency in `pyproject.toml` and `uv.lock`; verify dependency resolution with `uv lock --check` and existing test collection with `python -m pytest --collect-only -q` (4,051 tests collected).
-- [x] 1.2 Pass pipeline-prepared job-specific evidence, evidence-selection summary, requirement coverage/gap context, and job source URL/label into workflow state; verify both Composer and Validator prompts receive identical selected evidence and Researcher prompt receives source provenance.
+- [x] 1.2 Pass pipeline-prepared job-specific evidence, evidence-selection summary, requirement coverage/gap context, and job source URL/label into workflow state; prior tests verified state mapping only. Rendered-request proof is tracked in 1A.3–1A.4.
 - [x] 1.3 Add exact applicable required-section names to Validator prompt and deterministic checks; verify missing mandatory headings fail while evidence-unsupported optional sections remain optional.
-- [x] 1.4 Pass deterministic check errors and Validator corrections to same Composer revision; validate verdict enum and require corrections for `REVISE` within existing runtime retry boundary; verify malformed verdicts retry technically and do not consume editorial revision budget.
+- [x] 1.4 Pass deterministic check errors and Validator corrections through graph state to same Composer revision; validate verdict enum and require corrections for `REVISE` within existing runtime retry boundary. Prior tests verified graph state/routing only; rendered revision feedback is tracked in 1A.3–1A.4.
 - [x] 1.5 Preserve Researcher warnings, Validator warnings, final corrections, and check errors in final state and manifest; verify node outputs merge diagnostics without erasure.
 - [x] 1.6 Persist successful Researcher and Composer outputs before downstream failure, wire existing LangGraph checkpointer with per-job/input identity, and validate artifact reuse against complete input/prompt/config/model/render identity and artifact integrity; verify resumed validation skips completed LLM nodes and stale/missing/failed artifacts are not reused.
 
 ## 1A. Close Markdown Composition Review Findings
 
-- [ ] 1A.1 Add actual myCVs Markdown presentation reference and complete shared editorial checklist to rendered Composer and Validator prompts; preserve user's substantive instructions, including title qualifiers, Certification Focus, achievement/project narrative quality, relevance, readability, and ATS discoverability.
-- [ ] 1A.2 Fix deterministic Markdown parsing/checks to recognize valid frontmatter before title and required headings while still rejecting malformed or missing required content.
-- [ ] 1A.3 Ensure selected evidence, requirement context, required sections, current draft, deterministic failures, and Validator corrections reach the appropriate rendered Composer/Validator requests; keep same Composer, one default editorial revision, one independent Validator, and existing small routing verdict.
-- [ ] 1A.4 Add focused tests against actual rendered prompts and frontmatter-bearing Markdown; avoid tests that mock agent invocation before template rendering. Run focused workflow tests and strict OpenSpec validation.
+- [x] 1A.1 Add actual myCVs Markdown presentation reference and complete shared editorial checklist to rendered Composer and Validator prompts; preserve user's substantive instructions, including title qualifiers, Certification Focus, achievement/project narrative quality, relevance, readability, and ATS discoverability.
+- [x] 1A.2 Fix deterministic Markdown parsing/checks to recognize valid frontmatter before title and required headings while still rejecting malformed or missing required content.
+- [x] 1A.3 Ensure canonical profile, selected evidence and selection summary, requirement context, required sections, source provenance, current draft, deterministic failures, and Validator corrections reach the appropriate rendered Composer/Validator requests; keep same Composer, one default editorial revision, one independent Validator, and existing small routing verdict.
+- [x] 1A.4 Add focused tests against actual rendered prompts and frontmatter-bearing Markdown; avoid tests that mock agent invocation before template rendering. Run focused workflow tests and strict OpenSpec validation.
 
 ## 2. Integrate Markdown Workflow with Canonical FitCV Boundaries
 
@@ -34,7 +34,7 @@
 
 - [ ] 3.1 Run representative real jobs through the actual FitCV entry point with existing profile and evidence; inspect research provenance, factual claims, generated Markdown, Validator outcome, rendered PDF, and persisted CV version; record run and artifact identities and fix demonstrated defects.
 - [x] 3.2 Run focused regression and backend boundary tests for evidence handoff, revision feedback, malformed verdict retry, required sections, warnings/corrections, checkpoint resume, artifact reuse integrity, canonical Markdown persistence, PDF failure/retry, and sibling isolation; record fresh command results.
-- [ ] 3.3 Switch production CV-analysis/generation routing to LangGraph only after tasks 3.1–3.2 demonstrate end-to-end success; verify ranked-job behavior, status, persistence, artifact access, rendering, and rollback. If verification fails, keep incumbent default and resolve findings before cutover.
+- [ ] 3.3 Switch production CV-analysis/generation routing to LangGraph only after tasks 1A.1–1A.4 and 3.1–3.2 demonstrate prompt-contract and end-to-end success; verify ranked-job behavior, status, persistence, artifact access, rendering, and rollback. If verification fails, keep incumbent default and resolve findings before cutover.
 - [ ] 3.4 After verified cutover, remove only obsolete overlapping orchestration and stale configuration; verify no remaining callers or historical artifact regressions and update affected documentation.
 
 ### Independent review disposition — 2026-12-05
@@ -89,3 +89,15 @@
 - Added renderer integration regressions for complete and incomplete extracted PDF text. `python -m pytest -q tests/test_cv_render_acceptance.py tests/test_fitcv_cp/test_run_artifact_contracts.py` — 94 passed.
 - Replayed existing persisted Markdown from run `a7855021-4d95-49f0-bb8c-2b9b20d6a05d` with isolated settings, no agent regeneration. Render remained one page, but new visibility proof found two source-text omissions and rejected PDF (`renderer_visibility_failed` / `render_check_failed`). No PDF attached to canonical CV version; quality issue remains open for follow-up.
 - Replayed after tightening word-boundary matching: same 2 missing source-text segments; proof still fails closed. Run used existing candidate/job evidence and configured external renderer; latest outputs remain under `C:\tmp\fitcv-langgraph-probe-final-627f85271c764c8a8666767e453f4b68\stage-replay-render-proof-fix2\`. Private Markdown/PDF contents and credentials are not committed. Keep tasks 3.1, 3.3, and 3.4 open; no cutover or obsolete-path removal.
+
+### Three-job FitCV-entry probe - 2026-12-05
+
+- Ran isolated FitCV `/runs` entry point against a 3-record subset of the supplied 55-job file and the exact configured candidate-profile path. Run identity and private artifacts remain in local probe storage; all six pipeline stages completed, all 3 records passed, and 3 Markdown CV versions persisted. Production remains opt-in; run is awaiting review.
+- Workflow manifests report two `accepted` / `PASS` outcomes with one revision each and no deterministic check errors; third outcome is `review_required` / `REVISE` after one revision. Research reviews expose one job URL each, but independent page/source corroboration and full claim-by-claim verification remain undone.
+- Both accepted workflow manifests report `renderer_execution_failed`; canonical CV-version rows settled `pdf_failed` with `renderer_identity_mismatch` because adapter found no matching verified proof. Persisted Markdown and workflow artifacts exist, but no PDF was attached. Third version remains PDF-pending because Validator did not accept it. Existing safe render-only replay path lacks verified proof in prior probes; no agent regeneration or unsafe stage replay was run.
+- Private run artifacts and isolated SQLite database remain local and are excluded from publication. No credentials or generated CV text copied into this change. Task 3.1 remains open: PDF proof and independent source/factual review failed acceptance; tasks 3.3-3.4 remain open and incumbent routing stays default.
+
+### Direct myCVs renderer spot-check - 2026-12-05
+
+- Converted both accepted persisted Markdown artifacts with `scripts/renderers/mycvs_v1/build_refined_converter_generic.py` into local one-page A4 PDFs kept outside the repository; no model calls or canonical CV-version writes.
+- Visual inspection found horizontal clipping in both outputs: contact URL and date-column text run past the right page edge. Keep renderer-integrated proof and production use blocked; task 3.1 remains open pending corrected layout, verified render proof, and source/factual review.

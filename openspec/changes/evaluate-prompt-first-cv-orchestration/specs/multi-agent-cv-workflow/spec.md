@@ -51,9 +51,10 @@ The workflow SHALL produce a complete job-specific Markdown CV as the canonical 
 - **THEN** the capability may be included truthfully and SHALL NOT be labeled as a satisfied job requirement unless evidence supports that match
 
 #### Scenario: Use pipeline-selected evidence
-- **GIVEN** the pipeline has prepared job-specific verified evidence and requirement coverage
+- **GIVEN** the pipeline has prepared job-specific verified evidence, an evidence-selection summary, and requirement coverage/gap context
 - **WHEN** Composer and Validator run
 - **THEN** both receive the same relevant evidence and requirement context in their rendered prompts
+- **AND** both receive the evidence-selection summary
 - **AND** profile-only information does not silently substitute for selected evidence
 
 #### Scenario: Do not add a parallel evidence retrieval system
@@ -71,10 +72,11 @@ The workflow SHALL produce a complete job-specific Markdown CV as the canonical 
 - **GIVEN** a complete CV begins with valid YAML frontmatter before its title
 - **WHEN** deterministic Markdown checks run
 - **THEN** frontmatter does not cause a valid title or required heading check to fail
-- **AND** malformed Markdown or genuinely missing required content still fails
+- **AND** title and required-heading checks inspect Markdown body, not frontmatter values
+- **AND** malformed or unterminated frontmatter and genuinely missing required content still fail
 
 #### Scenario: Verify rendered prompt context
-- **GIVEN** selected evidence, requirement context, required sections, current draft, check errors, or Validator corrections exist in workflow state
+- **GIVEN** the canonical profile, selected evidence, evidence-selection summary, requirement context, required sections, source provenance, current draft, check errors, or Validator corrections exist in workflow state
 - **WHEN** Composer or Validator invocation is prepared
 - **THEN** applicable values appear in the actual rendered request
 - **AND** regression tests inspect rendered requests rather than stopping at state dictionaries or mocking prompt rendering
@@ -110,9 +112,15 @@ The workflow SHALL have an independent Validator assess the exact current Markdo
 - **AND** must address those reasons without discarding still-valid content
 
 #### Scenario: Contradictory or uncertain verdict routes safely
-- **GIVEN** validation results conflict, material uncertainty remains, or Validator does not provide a valid clear PASS
+- **GIVEN** an irreconcilable verdict conflict or material uncertainty remains after applicable deterministic corrections
 - **WHEN** the orchestrator selects an outcome
 - **THEN** it preserves the latest draft as review-required rather than silently accepting it
+
+#### Scenario: Correctable deterministic failure is not an irreconcilable verdict conflict
+- **GIVEN** a deterministic check fails and Validator returns PASS
+- **WHEN** the failure is correctable and revision budget remains
+- **THEN** the orchestrator routes the failure to the same Composer for bounded correction
+- **AND** it preserves the draft for review if the failure remains after budget exhaustion
 
 #### Scenario: Preserve unresolved or exhausted draft for review
 - **GIVEN** material uncertainty remains or the bounded revision budget is exhausted
