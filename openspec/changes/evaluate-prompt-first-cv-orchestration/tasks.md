@@ -1,27 +1,33 @@
 # Tasks
 
-## 1. Build the Full Multi-Agent Workflow
+## 1. Complete Agent Contracts and Recovery
 
 - [x] 1.1 Add and lock Python-compatible LangGraph dependency in `pyproject.toml` and `uv.lock`; verify dependency resolution with `uv lock --check` and existing test collection with `python -m pytest --collect-only -q` (4,051 tests collected).
-- [ ] 1.2 Implement minimal graph state and deterministic LangGraph topology with Job Researcher, Composer, deterministic checks, independent Validator, same-Composer revision edge, and per-job identity; verify routing and resume cases.
-- [ ] 1.3 Implement Job Researcher and versioned Markdown prompt; verify sourced role priorities, uncertainty, bounded configured tools, optional-research degradation, and no-JD blocker.
-- [ ] 1.4 Implement holistic Markdown Composer and versioned prompt; verify accurate evidence selection, truthful stretch-fit language, concise template-compliant output, and revision that preserves valid content.
-- [ ] 1.5 Implement lightweight deterministic checks and independent Validator prompt/contract; verify factual defects, acceptable paraphrases, advisory suggestions, mandatory-check precedence, malformed verdict handling, and fail-closed routing.
-- [ ] 1.6 Set one automatic editorial revision as default; keep technical retry/resume under existing runtime ownership and verify technical retries do not consume revision budget.
+- [x] 1.2 Pass pipeline-prepared job-specific evidence, evidence-selection summary, requirement coverage/gap context, and job source URL/label into workflow state; verify both Composer and Validator prompts receive identical selected evidence and Researcher prompt receives source provenance.
+- [x] 1.3 Add exact applicable required-section names to Validator prompt and deterministic checks; verify missing mandatory headings fail while evidence-unsupported optional sections remain optional.
+- [x] 1.4 Pass deterministic check errors and Validator corrections to same Composer revision; validate verdict enum and require corrections for `REVISE` within existing runtime retry boundary; verify malformed verdicts retry technically and do not consume editorial revision budget.
+- [x] 1.5 Preserve Researcher warnings, Validator warnings, final corrections, and check errors in final state and manifest; verify node outputs merge diagnostics without erasure.
+- [x] 1.6 Persist successful Researcher and Composer outputs before downstream failure, wire existing LangGraph checkpointer with per-job/input identity, and validate artifact reuse against complete input/prompt/config/model/render identity and artifact integrity; verify resumed validation skips completed LLM nodes and stale/missing/failed artifacts are not reused.
 
-## 2. Integrate with FitCV
+## 2. Integrate Markdown Workflow with Canonical FitCV Boundaries
 
-- [ ] 2.1 Add explicit opt-in entry through existing FitCV pipeline; verify persisted-ranked-job and manual-JD inputs without rerunning ranking or changing incumbent output.
-- [ ] 2.2 Reuse existing candidate evidence, LLM runtime, configuration, and research-tool availability; verify privacy-safe telemetry, bounded calls, and item-level provider errors.
-- [ ] 2.3 Persist canonical `job_review.md` and `cv.md`, minimal verdict/identity metadata, and execution checkpoints using existing ownership; verify no complete legacy CV reconstruction is required for acceptance, persistence, display, or rendering.
-- [ ] 2.4 Connect accepted Markdown bytes to existing PDF renderer and artifact acceptance; verify renderer/page-fit checks remain authoritative and PDF failure preserves valid Markdown.
-- [ ] 2.5 Add integration regressions for persistence, lifecycle, resume, historical reads, and per-job failure isolation; verify failed jobs do not alter or rerun successful siblings.
+- [x] 2.1 Make workflow selection explicit: opt-in test mode leaves incumbent outputs untouched; selected production mode uses LangGraph as alternative, not shadow execution; verify incumbent generator runs only when selected and pipeline input includes existing evidence context.
+- [x] 2.2 Adapt Markdown-native accepted, review-required, technical-failure, and PDF-failed outcomes to existing pipeline settlement and CV-version storage without synthesizing legacy structured CV; verify exact Markdown is preserved and existing consumers can read it.
+- [x] 2.3 Preserve separate content and PDF statuses, bind PDF proof to exact Markdown checksum, renderer configuration, and PDF integrity; verify accepted content with failed render settles as `pdf_failed` and render retry reuses Markdown without regenerating agents.
+- [x] 2.4 Add integration regressions for canonical persistence, lifecycle, replay/resume, historical reads, and per-job isolation; verify a failed or resumed item does not rerun or alter successful siblings.
+
+### Integration completed — 2026-12-05
+
+- Added `cv.workflow.mode` routing: default `incumbent`, isolated `test`, and sole-orchestrator `production`; legacy `enabled: true` remains test-only.
+- Production adapter preserves Markdown without structured-CV synthesis and maps accepted, review-required, PDF-failed, and technical-failure results into canonical settlement. Review-required content with no render attempt remains PDF-pending; actual failed render settles as `pdf_failed`.
+- Reused canonical render-proof verification for workflow artifacts. Proof binds exact Markdown checksum, renderer configuration, one-page geometry, and PDF checksum; failed PDF retry reuses saved Markdown and skips all agents.
+- Integration evidence: `tests/test_pipeline_agentic_late_stage.py -q -k routes_through_agentic_late_stage_when_enabled` — 6 passed, including incumbent isolation and workflow-only production selection; `tests/test_cv_workflow.py` and adapter tests — 18 passed at first pass, 22 passed across workflow and routing selection after canonical proof hardening. Full focused batch recorded below after final run.
 
 ## 3. Verify and Conditionally Replace
 
-- [ ] 3.1 Run representative real jobs through opt-in FitCV entry points; inspect research sources, factual claims, editorial quality, Markdown output, and rendered PDFs against the existing checklist; record identities and fix demonstrated defects.
-- [ ] 3.2 Verify end-to-end success, technical failure/resume, exhausted editorial revision, validator uncertainty, optional research failure, PDF failure, and sibling isolation with automated tests and fresh run evidence.
-- [ ] 3.3 If verification passes, switch production CV-analysis/generation routing to LangGraph; verify existing ranked-job behavior, status, persistence, artifact access, rendering, and rollback. If verification fails, keep incumbent default and resolve findings before cutover.
+- [ ] 3.1 Run representative real jobs through the actual FitCV entry point with existing profile and evidence; inspect research provenance, factual claims, generated Markdown, Validator outcome, rendered PDF, and persisted CV version; record run and artifact identities and fix demonstrated defects.
+- [x] 3.2 Run focused regression and backend boundary tests for evidence handoff, revision feedback, malformed verdict retry, required sections, warnings/corrections, checkpoint resume, artifact reuse integrity, canonical Markdown persistence, PDF failure/retry, and sibling isolation; record fresh command results.
+- [ ] 3.3 Switch production CV-analysis/generation routing to LangGraph only after tasks 3.1–3.2 demonstrate end-to-end success; verify ranked-job behavior, status, persistence, artifact access, rendering, and rollback. If verification fails, keep incumbent default and resolve findings before cutover.
 - [ ] 3.4 After verified cutover, remove only obsolete overlapping orchestration and stale configuration; verify no remaining callers or historical artifact regressions and update affected documentation.
 
 ### Initial real-data probe — 2026-12-05
@@ -41,3 +47,24 @@
 - Found and fixed integration contract gap: pipeline supplies `description_cleaned`, while the workflow previously rejected that field. Added regression coverage in `tests/test_cv_workflow.py`; focused workflow/pipeline suite passes (80 tests).
 - Control-plane run `5c5dbb75-3f05-4d49-b0c2-f954007438d7` completed all 6 stages; 1 job passed and incumbent CV generated. Optional LangGraph artifact persisted `job_review.md`, `cv.md`, and `workflow.json`; deterministic checks passed, but independent validator returned `REVIEW_REQUIRED`, with no editorial revision and PDF rendering not started. Research review has no HTTP source links, so factual/source validation and accepted-draft PDF proof remain open. No cutover.
 - Evidence: `artifacts/live_run_5c5dbb75-3f05-4d49-b0c2-f954007438d7/cv/5b69aa2b-a649-5354-b43a-111f3bb96b2d/prompt-first-workflow/`. Keep tasks 3.1–3.4 open.
+
+
+### Final focused verification — 2026-12-05
+
+- `python -m pytest -q tests/test_cv_workflow.py tests/test_cv_workflow_pipeline_adapter.py tests/test_fitcv_pipeline_prototype.py tests/test_pipeline_agentic_late_stage.py tests/test_cv_render_acceptance.py` — 123 passed. Coverage includes canonical persistence adapters, workflow and PDF retry, route selection/isolation, checkpoint/replay integrity, and existing per-job persistence lifecycle regressions.
+- `python -m pytest -q tests/test_config.py -k cv_workflow_mode` — 1 passed. `uv lock --check` — passed.
+- `python -m ruff check src/fitcv/cv_workflow tests/test_cv_workflow_pipeline_adapter.py` — passed. Broader Ruff run over legacy pipeline/generator/test files reports pre-existing findings outside the narrow change scope.
+- `openspec validate evaluate-prompt-first-cv-orchestration --strict` — passed.
+- Real-data production run `3d676a29-fa9b-41ba-bc01-da31a89677c1` completed Researcher/Composer/Validator with `accepted`, one revision, deterministic checks passing, and Markdown persisted. Initial PDF attempt exposed `mycvs_v1` structured-input validation incorrectly applied to Markdown-native output. Fixed by making native Markdown an explicit renderer mode and skipping structured validation only for that mode; direct rerender of persisted Markdown produced a one-page PDF with matching Markdown checksum. The retry has not yet been applied to canonical CV-version persistence. Probe artifacts remain local and contain private candidate data.
+- Production remains opt-in; incumbent default remains. Keep 3.1 open until representative accepted output, PDF proof, and canonical persisted CV version are verified through FitCV entry point. Keep 3.3–3.4 open until acceptance evidence establishes cutover safety.
+
+
+### Latest FitCV-entry probe — 2026-12-05
+
+- Started fresh isolated run `a7855021-4d95-49f0-bb8c-2b9b20d6a05d` because retained-run artifacts did not establish the supplied profile and job input identity. Verified candidate-profile filename and raw input checksum match `data/candidate_profile.private.2026-11-06.v5.yaml`; selected record 54 of 55 from `data/jobs.2026-11-28-21.test.json`. Used isolated copy of configured control-plane settings and credentials; no credential values or generated CV content are committed.
+- All six pipeline stages succeeded: 1 job passed, 1 CV version created. LangGraph workflow returned `accepted` / `PASS`, with zero editorial revisions and no deterministic check errors.
+- Canonical Markdown persisted as CV version `83d485c2-7ffc-446e-8150-828c9d9750a3` (`text/markdown; charset=utf-8`, 5,292 bytes). Initial configured `mycvs_external_v1` render failed with `renderer_execution_failed`; persisted version status is `pdf_failed`. A local render-only replay of the exact persisted Markdown and effective settings produced a one-page PDF whose content checksum matched the Markdown and whose artifact checksum matched the PDF bytes, but `verify_render_proof` rejected its external proof as `incomplete_proof`; no verified PDF artifact was attached to the canonical version.
+- Verified workflow Markdown bytes and SHA-256 match canonical CV-version persistence exactly; no common placeholder tokens found. Spot-checked quantitative CV claims against existing profile evidence, including work metrics and FitCV evaluation metrics; all checked claims had supporting profile paths. Persisted Researcher stage has digest/warnings only and job review has zero HTTP source links, so independent job-source attribution remains unverified.
+- No control-plane render-only retry route is exposed: canonical CV download/preview routes are read-only, while `/cvs/actions/regenerate` queues a new analysis/generation. Reused the persisted Markdown through the existing renderer directly; did not trigger regeneration to avoid another paid agent run or switching away from LangGraph. Prior-run stage replay was unsafe because profile snapshot identity differed.
+- Private run evidence remains local: `C:\tmp\fitcv-langgraph-probe-final-627f85271c764c8a8666767e453f4b68\artifacts\live_run_a7855021-4d95-49f0-bb8c-2b9b20d6a05d\`; render-only replay files remain in `C:\tmp\fitcv-langgraph-probe-final-627f85271c764c8a8666767e453f4b68\stage-replay-render-only\`. Task 3.1 remains open: one job is insufficient for representative-job coverage; accepted-draft PDF proof and independent job-source attribution remain unverified. Tasks 3.3–3.4 remain open; incumbent routing stays default.
+- Fresh verification: `python -m pytest -q tests/test_cv_workflow.py tests/test_cv_workflow_pipeline_adapter.py tests/test_fitcv_pipeline_prototype.py tests/test_pipeline_agentic_late_stage.py tests/test_cv_render_acceptance.py` — 123 passed; `python -m pytest -q tests/test_config.py -k cv_workflow_mode` — 1 passed; `python -m ruff check src/fitcv/cv_workflow tests/test_cv_workflow_pipeline_adapter.py` — passed; `uv lock --check` — passed; `openspec validate evaluate-prompt-first-cv-orchestration --strict` — passed.

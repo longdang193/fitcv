@@ -495,6 +495,22 @@ def test_invalid_mycvs_markdown_stops_before_pdf_conversion(tmp_path: Path, monk
     assert calls == []
 
 
+def test_markdown_native_mycvs_render_skips_structured_markdown_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("fitcv.cv_generator.shutil.which", lambda _tool: None)
+    markdown = "# Candidate\n\n## Summary\nGrounded content.\n"
+
+    result = render_cv_native_acceptance(
+        markdown,
+        {"cv": {"renderer": {"strategy": "mycvs_v1"}}},
+        output_dir=tmp_path,
+        markdown_native=True,
+    )
+
+    assert result["render_status"] == "render_unavailable"
+    assert result["markdown_validation_status"] == "not_applicable"
+    assert Path(result["artifact_markdown_path"]).read_text(encoding="utf-8") == markdown
+    assert result["content_sha256"] == hashlib.sha256(markdown.encode("utf-8")).hexdigest()
+
 def test_render_acceptance_rejects_pdf_missing_expected_records(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("fitcv.cv_generator.shutil.which", lambda tool: f"/fake/{tool}")
     document = _build_fixture(experience_count=1, bullets_per_experience=2, include_optional=True)

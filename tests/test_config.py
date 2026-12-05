@@ -125,6 +125,17 @@ def test_get_cv_acceptance_policy_uses_defaults_for_explicit_null_thresholds() -
     }
 
 
+
+def test_cv_workflow_mode_accepts_explicit_routes_and_rejects_unknown_mode() -> None:
+    base = load_config(Path(__file__).parent.parent / ".env.yaml")
+    for mode in ("incumbent", "test", "production"):
+        config = {**base, "cv": {**base["cv"], "workflow": {"mode": mode}}}
+        config_module._validate_nested_cv_config(config)
+
+    invalid = {**base, "cv": {**base["cv"], "workflow": {"mode": "shadow"}}}
+    with pytest.raises(ValueError, match="cv.workflow.mode"):
+        config_module._validate_nested_cv_config(invalid)
+
 def test_load_config_returns_dict() -> None:
     cfg = load_config(Path(__file__).parent.parent / ".env.yaml")
     assert isinstance(cfg, dict)

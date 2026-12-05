@@ -2016,6 +2016,10 @@ def test_run_pipeline_uses_agentic_late_stage_path_under_hard_flip(
     ("replay_mode", "expected_replay_only"),
     [(None, False), ("stage_replay", True)],
 )
+@pytest.mark.parametrize(
+    ("workflow_mode", "workflow_outcome", "incumbent_selected"),
+    [("test", "review_required", True), ("production", "review_required", False), ("production", "pdf_failed", False)],
+)
 @patch("fitcv.pipeline.parse_jobs_file")
 @patch("fitcv.pipeline.load_config")
 def test_run_pipeline_routes_through_agentic_late_stage_when_enabled(
@@ -2042,6 +2046,9 @@ def test_run_pipeline_routes_through_agentic_late_stage_when_enabled(
     mock_store_cv_version: MagicMock,
     replay_mode: str | None,
     expected_replay_only: bool,
+    workflow_mode: str,
+    workflow_outcome: str,
+    incumbent_selected: bool,
 ) -> None:
     class _Reporter:
         def __init__(self) -> None:
@@ -2054,7 +2061,9 @@ def test_run_pipeline_routes_through_agentic_late_stage_when_enabled(
     profile = _minimal_profile()
     config = _minimal_config()
     config["cv"]["agentic_late_stage"]["enabled"] = True
-    config["cv"]["workflow"] = {"enabled": True}
+    if workflow_mode == "production":
+        config["cv"]["renderer"] = {"strategy": "mycvs_v1"}
+    config["cv"]["workflow"] = {"mode": workflow_mode}
     if replay_mode is not None:
         config["runtime_inputs"] = {"replay_context": {"replay_mode": replay_mode}}
     reporter = _Reporter()
@@ -2154,7 +2163,15 @@ def test_run_pipeline_routes_through_agentic_late_stage_when_enabled(
 
     with patch(
         "fitcv.pipeline.run_cv_workflow",
-        return_value={"outcome": "accepted", "pdf_status": "failed"},
+        return_value={
+            "outcome": "accepted" if workflow_outcome == "pdf_failed" else "review_required",
+            "verdict": "PASS" if workflow_outcome == "pdf_failed" else "REVIEW_REQUIRED",
+            "cv_markdown": "# Workflow-native CV\n## Summary\nGrounded content\n",
+            "check_errors": [],
+            "pdf_status": "failed" if workflow_outcome == "pdf_failed" else "not_started",
+            "render_acceptance": {"render_status": "failed", "page_fit_status": "unresolved"},
+            "warnings": ["Human review required"] if workflow_outcome == "review_required" else [],
+        },
     ) as mock_cv_workflow, patch(
         "fitcv.pipeline.analyze_ranked_job",
         create=True,
@@ -2182,35 +2199,56 @@ def test_run_pipeline_routes_through_agentic_late_stage_when_enabled(
         )
 
     mock_agentic_analysis.assert_called_once()
-    mock_agentic_generation.assert_called_once()
     mock_cv_workflow.assert_called_once()
     assert Path(mock_cv_workflow.call_args.kwargs["artifact_dir"]).name == "prompt-first-workflow"
     assert mock_cv_workflow.call_args.kwargs["job"] == ranked_job
-    assert mock_agentic_generation.call_args.kwargs["artifact_context"]["replay_only"] is expected_replay_only
-    assert mock_agentic_generation.call_args.kwargs["artifact_dir"]
-    stored_version = mock_store_cv_version.call_args.args[0]
-    assert stored_version["pdf_content_blob"] == pdf_content
-    assert stored_version["pdf_content_length"] == len(pdf_content)
-    assert stored_version["pdf_content_checksum"] == hashlib.sha256(pdf_content).hexdigest()
-    assert stored_version["pdf_filename"].endswith(".pdf")
+    assert mock_cv_workflow.call_args.kwargs["selected_evidence"] == [{"evidence_id": "exp-1"}]
+    assert mock_cv_workflow.call_args.kwargs["evidence_selection_summary"] == {"selected_evidence_count": 1}
+    if incumbent_selected:
+        mock_agentic_generation.assert_called_once()
+        assert mock_agentic_generation.call_args.kwargs["artifact_context"]["replay_only"] is expected_replay_only
+        assert mock_agentic_generation.call_args.kwargs["artifact_dir"]
+        stored_version = mock_store_cv_version.call_args.args[0]
+        assert stored_version["pdf_content_blob"] == pdf_content
+        assert stored_version["pdf_content_length"] == len(pdf_content)
+        assert stored_version["pdf_content_checksum"] == hashlib.sha256(pdf_content).hexdigest()
+        assert stored_version["pdf_filename"].endswith(".pdf")
+        assert result["cv_generation_debug_records"][0]["status"] == "accepted"
+        assert result["cv_generation_debug_records"][0]["cv_generation_model"] == "cx/gpt-5.5"
+        observation = result["cv_generation_debug_records"][0]["llm_runtime_observations"][0]
+        assert observation["evidence"]["provenance"]["provider"] == "openai"
+        assert result["cv_generation_debug_records"][0]["cv_generation_trace"]["trace_status"] == "completed"
+        assert result["cv_generation_debug_records"][0]["markdown_final"].startswith("# Test Candidate")
+    else:
+        mock_agentic_generation.assert_not_called()
+        stored_version = mock_store_cv_version.call_args.args[0]
+        expected_status = "pdf_failed" if workflow_outcome == "pdf_failed" else "review_required"
+        assert stored_version["cv_markdown"] == "# Workflow-native CV\n## Summary\nGrounded content\n"
+        assert stored_version["cv_structured_json"] is None
+        assert stored_version["generation_status"] == expected_status
+        assert result["cv_generation_debug_records"][0]["status"] == expected_status
+        assert result["cv_generation_debug_records"][0]["markdown_final"] == stored_version["cv_markdown"]
+        if workflow_outcome == "review_required":
+            assert stored_version["review_state"] == "manual_required"
+            assert stored_version["pdf_status"] == "pending"
+        else:
+            assert stored_version["pdf_status"] == "failed"
+            assert stored_version["submission_clearance"] == "blocked"
     mock_generate_cv.assert_not_called()
-    assert result["cv_generation_debug_records"][0]["status"] == "accepted"
-    assert result["cv_generation_debug_records"][0]["cv_generation_model"] == "cx/gpt-5.5"
-    observation = result["cv_generation_debug_records"][0]["llm_runtime_observations"][0]
-    assert observation["evidence"]["provenance"]["provider"] == "openai"
-    assert result["cv_generation_debug_records"][0]["cv_generation_trace"]["trace_status"] == "completed"
-    assert result["cv_generation_debug_records"][0]["markdown_final"].startswith("# Test Candidate")
-    assert result["cv_generation_trace"]["trace_status"] == "completed"
-    assert result["cv_generation_trace"]["trace_family"] == "stage_execution_trace"
-    assert result["cv_generation_trace"]["step_id"] == "cv_generation"
-    assert result["cv_generation_trace"]["records"][0]["attempts"][0]["provider_status"] == "accepted"
     stage_artifacts = result["stage_transition_artifacts"]["stages"]
     assert "late_stage_mode" not in stage_artifacts["cv_analysis"]
     assert "late_stage_mode" not in stage_artifacts["cv_generation"]
     assert stage_artifacts["cv_analysis"]["llm_runtime_summary"]["calls_total"] == 0
-    assert stage_artifacts["cv_generation"]["llm_runtime_summary"]["calls_total"] == 1
-    assert stage_artifacts["cv_generation"]["decision_summary"]["cv_generation_model"] == "cx/gpt-5.5"
-    assert stage_artifacts["cv_generation"]["decision_summary"]["cv_generation_provider"] == "openai"
+    assert stage_artifacts["cv_generation"]["llm_runtime_summary"]["calls_total"] == (1 if incumbent_selected else 0)
+    if incumbent_selected:
+        assert result["cv_generation_trace"]["trace_status"] == "completed"
+        assert result["cv_generation_trace"]["trace_family"] == "stage_execution_trace"
+        assert result["cv_generation_trace"]["step_id"] == "cv_generation"
+        assert result["cv_generation_trace"]["records"][0]["attempts"][0]["provider_status"] == "accepted"
+        assert stage_artifacts["cv_generation"]["decision_summary"]["cv_generation_model"] == "cx/gpt-5.5"
+        assert stage_artifacts["cv_generation"]["decision_summary"]["cv_generation_provider"] == "openai"
+    else:
+        assert result["cv_generation_trace"]["trace_status"] == "partial"
     cv_generation_heartbeat_event = next(
         event for event in reporter.events if event[0] == "cv_generation_heartbeat"
     )
@@ -2227,7 +2265,9 @@ def test_run_pipeline_routes_through_agentic_late_stage_when_enabled(
     assert cv_analysis_invoked_event[3]["output_snapshot"]["configured_concurrency"] == 1
     assert cv_analysis_invoked_event[3]["output_snapshot"]["cv_analysis_concurrency_effective"] == 1
     cv_generation_invoked_event = next(event for event in reporter.events if event[0] == "layer4_cv_generation_invoked")
-    assert cv_generation_invoked_event[3]["provenance"]["cv_generation_model"] == "cx/gpt-5.5"
+    assert cv_generation_invoked_event[3]["provenance"]["cv_generation_model"] == (
+        "cx/gpt-5.5" if incumbent_selected else "cx/gpt-5.4-mini"
+    )
     assert cv_generation_invoked_event[3]["output_snapshot"]["configured_concurrency"] == 1
     assert cv_generation_invoked_event[3]["output_snapshot"]["cv_generation_concurrency_effective"] == 1
     cv_generation_result_event = next(event for event in reporter.events if event[0] == "layer4_cv_generation_result")

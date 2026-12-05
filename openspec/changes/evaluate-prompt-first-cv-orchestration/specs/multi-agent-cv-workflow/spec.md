@@ -50,6 +50,17 @@ The workflow SHALL produce a complete job-specific Markdown CV as the canonical 
 - **WHEN** the Composer selects CV content
 - **THEN** the capability may be included truthfully and SHALL NOT be labeled as a satisfied job requirement unless evidence supports that match
 
+#### Scenario: Use pipeline-selected evidence
+- **GIVEN** the pipeline has prepared job-specific verified evidence and requirement coverage
+- **WHEN** Composer and Validator run
+- **THEN** both receive the same relevant evidence and requirement context in their rendered prompts
+- **AND** profile-only information does not silently substitute for selected evidence
+
+#### Scenario: Do not add a parallel evidence retrieval system
+- **GIVEN** the pipeline has already prepared job-specific evidence
+- **WHEN** Composer and Validator are invoked
+- **THEN** the workflow reuses that evidence rather than introducing a second evidence retrieval subsystem
+
 ### Requirement: Independent validation controls bounded revision
 The workflow SHALL have an independent Validator assess the exact current Markdown draft against original job and candidate sources, deterministic checks, and the supplied CV checklist. The orchestrator SHALL own final routing, mandatory deterministic checks SHALL take precedence over Validator PASS, and material correction SHALL guide the same Composer during bounded revision. The default automatic editorial revision budget SHALL be one revision after initial composition.
 
@@ -68,6 +79,18 @@ The workflow SHALL have an independent Validator assess the exact current Markdo
 - **WHEN** Validator returns PASS or another verdict
 - **THEN** the orchestrator does not accept or render the draft as accepted; it routes correctable content to the Composer within the revision budget or preserves the item for review
 
+#### Scenario: Required sections are checked deterministically
+- **GIVEN** configured mandatory CV sections apply to the candidate and supporting evidence
+- **WHEN** deterministic checks run
+- **THEN** each applicable mandatory section is verified in the Markdown and missing sections are reported as mandatory errors
+- **AND** optional sections without supporting evidence remain optional
+
+#### Scenario: Composer receives mandatory revision reasons
+- **GIVEN** deterministic checks or Validator identify corrections
+- **WHEN** the bounded revision runs
+- **THEN** the same Composer receives both check errors and Validator corrections
+- **AND** must address those reasons without discarding still-valid content
+
 #### Scenario: Contradictory or uncertain verdict routes safely
 - **GIVEN** validation results conflict, material uncertainty remains, or Validator does not provide a valid clear PASS
 - **WHEN** the orchestrator selects an outcome
@@ -82,6 +105,7 @@ The workflow SHALL have an independent Validator assess the exact current Markdo
 - **GIVEN** the Validator returns malformed output
 - **WHEN** the graph routes the result
 - **THEN** the workflow fails closed to review-required or an explicit item-level failure and never treats the draft as accepted
+- **AND** malformed verdict values or a `REVISE` verdict without corrections use the existing bounded technical retry before graph routing
 
 #### Scenario: Technical retry does not consume editorial revision budget
 - **GIVEN** a graph node fails due to a retryable technical error
@@ -106,13 +130,42 @@ The workflow SHALL run lightweight deterministic content checks before independe
 - **WHEN** artifact outcomes are persisted
 - **THEN** valid Markdown remains available, PDF failure is recorded separately, and the Markdown is not overwritten or invalidated
 
-### Requirement: Opt-in testing is isolated from incumbent production
-The workflow SHALL be invocable through an explicit opt-in path while incumbent orchestration remains default. Testing SHALL use representative real FitCV inputs and existing quality, artifact, and operational checks without requiring a frozen benchmark corpus or formal promotion framework.
+#### Scenario: Accepted Markdown with failed PDF is not end-to-end success
+- **GIVEN** Validator accepts Markdown but rendering or page-fit fails
+- **WHEN** the pipeline settles and persists the generation result
+- **THEN** content status remains accepted, PDF status records failure, and canonical end-to-end status is `pdf_failed`
+- **AND** the CV version retains exact Markdown for recovery or retry without rerunning composition
+
+#### Scenario: Markdown-native result reaches canonical persistence
+- **GIVEN** LangGraph is the selected generation path and produces a Markdown draft
+- **WHEN** the pipeline settles a review-required, PDF-failed, or accepted outcome
+- **THEN** the exact Markdown is persisted and exposed through existing CV-version consumers without synthesizing structured CV content
+
+#### Scenario: Render proof matches exact content and renderer
+- **GIVEN** PDF acceptance proof is reused
+- **WHEN** the workflow checks its compatibility
+- **THEN** proof matches the exact Markdown checksum, renderer configuration, and valid PDF artifact integrity
+
+### Requirement: Workflow modes isolate test runs and select one production orchestrator
+The workflow SHALL use `cv.workflow.mode`: `incumbent` by default, `test` for isolated opt-in runs, and `production` for sole LangGraph orchestration. Legacy `cv.workflow.enabled: true` SHALL mean `test`. Test mode SHALL not mutate incumbent-managed outputs or retry/checkpoint state.
 
 #### Scenario: Run workflow without affecting incumbent outputs
-- **GIVEN** incumbent orchestration remains the production default
+- **GIVEN** `cv.workflow.mode` is `test`
 - **WHEN** the opt-in workflow runs for a job
-- **THEN** it does not mutate managed incumbent outputs or its retry/checkpoint state
+- **THEN** it writes isolated candidate artifacts and incumbent generation remains selected
+
+#### Scenario: Select LangGraph as production orchestrator
+- **GIVEN** `cv.workflow.mode` is `production`
+- **WHEN** the pipeline generates a CV
+- **THEN** LangGraph is the only generation orchestrator and its Markdown-native result enters canonical settlement without synthesizing structured CV data
+
+### Requirement: Validate workflow with representative real FitCV inputs
+Testing SHALL use existing quality, artifact, and operational checks; it SHALL NOT require a frozen benchmark corpus or formal promotion framework.
+
+#### Scenario: Verify workflow using existing project checks
+- **GIVEN** representative FitCV profile and job inputs
+- **WHEN** the workflow is evaluated
+- **THEN** existing quality, artifact, and operational checks provide verification evidence
 
 ### Requirement: Production replacement depends on successful verification
 Production routing SHALL switch to LangGraph only after end-to-end verification demonstrates usable, factually grounded Markdown and correct integration with persistence, resume, rendering, and failure isolation. If verification fails, incumbent SHALL remain default while demonstrated defects are fixed.
@@ -139,6 +192,32 @@ The workflow SHALL reuse existing durable artifact and lifecycle persistence, ch
 - **GIVEN** a job has compatible persisted research or generation artifacts and matching input and prompt identities
 - **WHEN** the run resumes
 - **THEN** compatible artifacts are reused and only missing or incompatible descendants execute
+
+#### Scenario: Resume after Validator failure
+- **GIVEN** Researcher and Composer completed successfully but Validator failed technically
+- **WHEN** the same job resumes with unchanged compatible inputs
+- **THEN** persisted research and Markdown are reused and Validator resumes without repeating successful agent calls
+
+#### Scenario: Reject stale or incomplete artifact reuse
+- **GIVEN** title, evidence, prompt, model route, required-section policy, renderer identity, Markdown checksum, PDF, or terminal outcome differs or fails integrity checks
+- **WHEN** the workflow considers reusing artifacts or PDF proof
+- **THEN** incompatible content and render proof are not accepted as reusable
+- **AND** only affected workflow descendants rerun
+
+#### Scenario: Fingerprint every output-affecting input
+- **GIVEN** job title, selected evidence, prompt content, model route, required-section policy, or renderer identity can affect output or render proof
+- **WHEN** workflow computes artifact reuse identity
+- **THEN** the compatibility fingerprint includes those values alongside job identity, description, candidate profile, and revision policy
+
+#### Scenario: Persist completed agent work before downstream failure
+- **GIVEN** Researcher and Composer succeed before Validator or infrastructure fails
+- **WHEN** the workflow records progress
+- **THEN** completed research and Markdown artifacts remain durable or checkpointed for resume without repeating successful LLM calls
+
+#### Scenario: Preserve diagnostic provenance
+- **GIVEN** Researcher falls back to original JD and Validator returns warnings or corrections
+- **WHEN** workflow artifacts and manifest are persisted
+- **THEN** research degradation warnings remain visible, final corrections and check errors are retained, and later warnings do not replace earlier diagnostics
 
 #### Scenario: One job fails in a batch
 - **GIVEN** one job's research, composition, or validation fails

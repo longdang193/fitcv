@@ -105,6 +105,9 @@ def test_technical_agent_failure_propagates_without_editorial_retry() -> None:
 def test_deterministic_markdown_check_rejects_empty_and_placeholders() -> None:
     assert check_markdown("")
     assert check_markdown("# Candidate\n\n## Summary\nTODO")
+    assert check_markdown("# Candidate\n\n## Education\nExpected M.Sc. graduation date: Not provided.") == [
+        "unresolved_placeholder"
+    ]
     assert not check_markdown("# Candidate\n\n## Summary\nBuilt reports using verified SQL evidence.")
 
 def test_workflow_uses_enriched_description_field(tmp_path, monkeypatch) -> None:
@@ -113,7 +116,7 @@ def test_workflow_uses_enriched_description_field(tmp_path, monkeypatch) -> None
     seen: dict[str, str] = {}
 
     class _Graph:
-        def invoke(self, state: dict[str, Any]) -> dict[str, Any]:
+        def invoke(self, state: dict[str, Any], config: dict[str, Any] | None = None) -> dict[str, Any]:
             seen["description"] = state["job_description"]
             return {
                 "outcome": "accepted",
@@ -122,7 +125,10 @@ def test_workflow_uses_enriched_description_field(tmp_path, monkeypatch) -> None
                 "revision_count": 0,
                 "verdict": "PASS",
                 "check_errors": [],
-                "warnings": [],
+                "warnings": ["research unavailable", "claim uncertain"],
+                "research_warnings": ["research unavailable"],
+                "validator_warnings": ["claim uncertain"],
+                "corrections": ["Check source claim."],
             }
 
     monkeypatch.setattr(runtime, "build_runtime_workflow", lambda *_args, **_kwargs: _Graph())
@@ -140,3 +146,200 @@ def test_workflow_uses_enriched_description_field(tmp_path, monkeypatch) -> None
 
     assert result["outcome"] == "accepted"
     assert seen["description"] == "Cleaned real job description."
+    manifest = __import__("json").loads((tmp_path / "workflow.json").read_text(encoding="utf-8"))
+    assert manifest["research_warnings"] == ["research unavailable"]
+    assert manifest["validator_warnings"] == ["claim uncertain"]
+    assert manifest["final_corrections"] == ["Check source claim."]
+
+
+def test_agent_prompts_receive_identical_pipeline_evidence(monkeypatch) -> None:
+    from fitcv.cv_workflow import runtime
+
+    captured: dict[str, dict[str, Any]] = {}
+
+    def invoke(prompt_id, state, _config, **_kwargs):
+        captured[prompt_id] = runtime._prompt_values(state, {})
+        if "validate" in prompt_id:
+            return {"verdict": "PASS", "corrections": [], "warnings": []}
+        return {"text": "# Candidate\n\n## Summary\nEvidence-backed."}
+
+    monkeypatch.setattr(runtime, "_invoke_agent", invoke)
+    runtime.build_runtime_workflow({}).invoke({
+        **_base_state(),
+        "selected_evidence": [{"id": "ev-1", "text": "Built reports"}],
+        "evidence_selection_summary": {"selected": 1},
+        "requirement_context": {"coverage": {"reporting": "supported"}},
+        "job_source_url": "https://example.test/jobs/1",
+        "job_source_label": "source JD",
+    })
+
+    composer = captured["cv_workflow.compose.v1"]
+    validator = captured["cv_workflow.validate.v1"]
+    assert composer["selected_evidence"] == validator["selected_evidence"]
+    assert composer["requirement_context"] == validator["requirement_context"]
+    assert captured["cv_workflow.research.v1"]["job_source_url"] == "https://example.test/jobs/1"
+
+
+def test_required_headings_fail_but_unrequired_sections_stay_optional() -> None:
+    markdown = "# Candidate\n\n## Summary\nGrounded experience."
+    assert check_markdown(markdown, ["Education"]) == ["missing_required_section:Education"]
+    assert check_markdown(markdown, ["Summary"]) == []
+    assert check_markdown(markdown) == []
+
+
+def test_revise_verdict_requires_corrections_without_consuming_revision() -> None:
+    from fitcv.cv_workflow import runtime
+
+    with pytest.raises(ValueError, match="requires corrections"):
+        build_cv_workflow(
+            lambda _state: "# Job review",
+            lambda _state: "# Candidate\n\n## Summary\nGrounded.",
+            lambda _state: {"verdict": "REVISE", "corrections": [], "warnings": []},
+        ).invoke(_base_state())
+
+    with pytest.raises(Exception):
+        runtime.ValidationVerdict.model_validate({"verdict": "NOT_A_VERDICT", "corrections": [], "warnings": []})
+    with pytest.raises(Exception):
+        runtime.ValidationVerdict.model_validate({"verdict": "REVISE", "corrections": [], "warnings": []})
+
+
+def test_research_and_validator_warnings_are_merged_and_retained() -> None:
+    result = build_cv_workflow(
+        lambda _state: {"job_review": "# Review", "warnings": ["research unavailable"]},
+        lambda _state: "# Candidate\n\n## Summary\nGrounded.",
+        lambda _state: {"verdict": "REVIEW_REQUIRED", "corrections": ["Check source claim."], "warnings": ["claim uncertain"]},
+    ).invoke(_base_state())
+
+    assert result["research_warnings"] == ["research unavailable"]
+    assert result["validator_warnings"] == ["claim uncertain"]
+    assert result["warnings"] == ["research unavailable", "claim uncertain"]
+    assert result["corrections"] == ["Check source claim."]
+
+
+
+def test_technical_failure_resumes_from_persisted_agent_outputs(tmp_path, monkeypatch) -> None:
+    from fitcv.cv_workflow import runtime
+
+    calls: list[str] = []
+    fail_validator = True
+
+    def invoke(prompt_id, _state, _config, **_kwargs):
+        nonlocal fail_validator
+        stage = prompt_id.rsplit(".", 2)[1]
+        calls.append(stage)
+        if stage == "validate" and fail_validator:
+            fail_validator = False
+            raise runtime.CvWorkflowTechnicalError("validator:temporary_error")
+        if stage == "validate":
+            return {"verdict": "PASS", "corrections": [], "warnings": []}
+        return {"text": "# Candidate\n\n## Summary\nGrounded experience." if stage == "compose" else "# Review\n\nSource: supplied JD."}
+
+    monkeypatch.setattr(runtime, "_invoke_agent", invoke)
+    monkeypatch.setattr(
+        "fitcv.cv_generator.render_cv_native_acceptance",
+        lambda *_args, **_kwargs: {"render_status": "pass", "page_fit_status": "pass"},
+    )
+    kwargs = {
+        "job": {"job_id": "resume-1", "title": "Analyst", "description": "Build reports."},
+        "profile": {"name": "Candidate"},
+        "config": {},
+        "artifact_dir": tmp_path,
+    }
+
+    failed = runtime.run_cv_workflow(**kwargs)
+    assert failed["outcome"] == "technical_failure"
+    assert (tmp_path / "job_review.md").exists()
+    assert (tmp_path / "cv.md").exists()
+    assert calls == ["research", "compose", "validate"]
+
+    resumed = runtime.run_cv_workflow(**kwargs)
+    assert resumed["outcome"] == "accepted"
+    assert calls == ["research", "compose", "validate", "validate"]
+
+
+
+def test_terminal_artifact_reuse_checks_identity_and_markdown_integrity(tmp_path, monkeypatch) -> None:
+    from fitcv.cv_workflow import runtime
+
+    calls: list[str] = []
+
+    def invoke(prompt_id, _state, _config, **_kwargs):
+        calls.append(prompt_id)
+        if "validate" in prompt_id:
+            return {"verdict": "REVIEW_REQUIRED", "corrections": [], "warnings": []}
+        return {"text": "# Candidate\n\n## Summary\nGrounded." if "compose" in prompt_id else "# Review\n\nJD supplied."}
+
+    monkeypatch.setattr(runtime, "_invoke_agent", invoke)
+    job = {"job_id": "reuse-1", "title": "Analyst", "description": "Build reports."}
+    common = {"job": job, "profile": {"name": "Candidate"}, "config": {}, "artifact_dir": tmp_path}
+
+    first = runtime.run_cv_workflow(**common, selected_evidence=[{"id": "e1"}])
+    assert first["outcome"] == "review_required"
+    first_call_count = len(calls)
+    second = runtime.run_cv_workflow(**common, selected_evidence=[{"id": "e1"}])
+    assert second["reused"] is True
+    assert len(calls) == first_call_count
+
+    (tmp_path / "cv.md").write_text("# Tampered", encoding="utf-8")
+    third = runtime.run_cv_workflow(**common, selected_evidence=[{"id": "e1"}])
+    assert third["reused"] is False
+    assert len(calls) > first_call_count
+
+    prior_calls = len(calls)
+    runtime.run_cv_workflow(**common, selected_evidence=[{"id": "e2"}])
+    assert len(calls) > prior_calls
+
+
+
+def test_pdf_retry_reuses_accepted_markdown_without_rerunning_agents(tmp_path, monkeypatch) -> None:
+    import hashlib
+    from pathlib import Path
+    from fitcv.cv_workflow import runtime
+
+    agent_calls: list[str] = []
+    render_calls = 0
+
+    def invoke(prompt_id, _state, _config, **_kwargs):
+        agent_calls.append(prompt_id)
+        if "validate" in prompt_id:
+            return {"verdict": "PASS", "corrections": [], "warnings": []}
+        return {"text": "# Candidate\n\n## Summary\nGrounded." if "compose" in prompt_id else "# Review\n\nSupplied JD."}
+
+    def render(markdown, _config, *, output_dir, artifact_name, markdown_native=False):
+        nonlocal render_calls
+        render_calls += 1
+        if render_calls == 1:
+            return {"render_status": "failed", "page_fit_status": "unresolved"}
+        pdf_path = Path(output_dir) / f"{artifact_name}.pdf"
+        pdf_bytes = b"%PDF-1.7\nverified output"
+        pdf_path.write_bytes(pdf_bytes)
+        return {
+            "render_status": "pass",
+            "page_fit_status": "pass",
+            "artifact_pdf_path": str(pdf_path),
+            "artifact_checksum": hashlib.sha256(pdf_bytes).hexdigest(),
+            "content_sha256": hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
+            "template_sha256": "a" * 64,
+            "render_config_fingerprint": "b" * 64,
+            "renderer_contract_version": "fitcv_native_render_v1",
+            "page_count": 1,
+            "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
+        }
+
+    monkeypatch.setattr(runtime, "_invoke_agent", invoke)
+    monkeypatch.setattr("fitcv.cv_generator.render_cv_native_acceptance", render)
+    kwargs = {
+        "job": {"job_id": "pdf-retry", "title": "Analyst", "description": "Build reports."},
+        "profile": {"name": "Candidate"},
+        "config": {},
+        "artifact_dir": tmp_path,
+    }
+
+    first = runtime.run_cv_workflow(**kwargs)
+    assert first["outcome"] == "accepted"
+    assert first["pdf_status"] == "failed"
+    second = runtime.run_cv_workflow(**kwargs)
+    assert second["pdf_status"] == "accepted"
+    assert second["reused"] is True
+    assert len(agent_calls) == 3
+    assert render_calls == 2

@@ -2052,6 +2052,54 @@ def create_run_id() -> str:
     return str(uuid.uuid4())
 
 
+def _adapt_cv_workflow_result(
+    workflow_result: dict[str, Any],
+    *,
+    fit_classification: str,
+    selected_evidence: list[dict[str, Any]] | None = None,
+    gap_summary: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    outcome = str(workflow_result.get("outcome") or "technical_failure")
+    verdict = str(workflow_result.get("verdict") or "").upper()
+    markdown = str(workflow_result.get("cv_markdown") or "")
+    checks = list(workflow_result.get("check_errors") or [])
+    pdf_status = str(workflow_result.get("pdf_status") or "not_started")
+    status = (
+        "accepted" if outcome == "accepted" and pdf_status == "accepted"
+        else "pdf_failed" if outcome == "accepted"
+        else "review_required" if outcome == "review_required"
+        else "generation_failed"
+    )
+    validation: dict[str, Any] = {
+        "validator_verdict": verdict,
+        "markdown_checks_passed": not checks,
+        "missing_sections": list(checks),
+    }
+    if status in {"accepted", "pdf_failed"}:
+        validation["valid"] = True
+    return {
+        "status": status,
+        "markdown_native": True,
+        "fit_classification": fit_classification,
+        "markdown_final": markdown,
+        "structured_cv_final": None,
+        "validation": validation,
+        "evidence_used": list(selected_evidence or []),
+        "gap_summary": dict(gap_summary or {}),
+        "quality_warnings": list(workflow_result.get("warnings") or []),
+        "render_acceptance": dict(workflow_result.get("render_acceptance") or {}),
+        "page_fit_status": (workflow_result.get("render_acceptance") or {}).get("page_fit_status"),
+        "cv_generation_input_fingerprint": workflow_result.get("input_fingerprint"),
+        "cv_generation_reuse_status": "reused_artifact" if workflow_result.get("reused") else "fresh_compute",
+        "error": (
+            {"stage": "cv_workflow", "code": str(workflow_result.get("reason") or "workflow_technical_failure")}
+            if status == "generation_failed" else None
+        ),
+        "llm_runtime_observations": [],
+        "cv_generation_trace": None,
+    }
+
+
 def _is_persistable_cv_generation_result(
     generation_result: dict[str, Any],
     config: dict[str, Any] | None = None,
@@ -2079,6 +2127,11 @@ def _is_persistable_cv_generation_result(
         )
     if status not in {CV_GENERATION_REVIEW_REQUIRED_STATUS, CV_GENERATION_PDF_FAILED_STATUS}:
         return False
+    if generation_result.get("markdown_native") is True:
+        return bool(
+            str(generation_result.get("markdown_final") or "").strip()
+            and (generation_result.get("validation") or {}).get("markdown_checks_passed") is True
+        )
     if not isinstance(generation_result.get("structured_cv_final"), dict):
         return False
     if not str(generation_result.get("markdown_final") or "").strip():
@@ -5598,11 +5651,19 @@ def run_pipeline(
                 render_acceptance,
                 content_checksum=content_checksum,
                 artifact_bytes=pdf_content,
-                expected_renderer_identity=build_render_proof_identity(structured_cv, config),
+                expected_renderer_identity=(
+                    build_render_proof_identity(structured_cv, config)
+                    if isinstance(structured_cv, dict)
+                    else None
+                ),
             )
             pdf_verified = proof_verification.verified
-            pdf_status = "generated" if pdf_verified else "failed" if cv else "pending"
-            pdf_error_code = None if pdf_verified or not cv else proof_verification.reason
+            pdf_status = (
+                "generated" if pdf_verified
+                else "failed" if cv and canonical_status in {"accepted", "pdf_failed"}
+                else "pending"
+            )
+            pdf_error_code = proof_verification.reason if pdf_status == "failed" else None
             version["pdf_status"] = pdf_status
             version["pdf_error_code"] = pdf_error_code
             if pdf_content:
@@ -5612,9 +5673,8 @@ def run_pipeline(
                 version["pdf_content_checksum"] = hashlib.sha256(pdf_content).hexdigest()
                 version["pdf_content_blob"] = pdf_content
             version["pdf_error_message"] = (
-                None
-                if pdf_verified or not cv
-                else "PDF render proof is missing, incomplete, or does not match the Markdown artifact."
+                "PDF render proof is missing, incomplete, or does not match the Markdown artifact."
+                if pdf_status == "failed" else None
             )
             review_state = (
                 "stretch"
@@ -5691,53 +5751,62 @@ def run_pipeline(
             artifact_dir = Path("artifacts") / f"live_run_{run_id}" / "cv" / run_job_id
             artifact_dir.mkdir(parents=True, exist_ok=True)
             workflow_settings = dict(((config.get("cv") or {}).get("workflow") or {}))
-            if workflow_settings.get("enabled") is True:
+            workflow_mode = str(
+                workflow_settings.get("mode") or ("test" if workflow_settings.get("enabled") is True else "incumbent")
+            )
+            workflow_result: dict[str, Any] | None = None
+            if workflow_mode in {"test", "production"}:
                 candidate_dir = artifact_dir / "prompt-first-workflow"
                 try:
-                    candidate_result = run_cv_workflow(
+                    workflow_result = run_cv_workflow(
                         job=job,
                         profile=profile or {},
                         config=config,
+                        selected_evidence=list(generation_state.get("evidence_used") or []),
+                        evidence_selection_summary=dict(generation_state.get("evidence_selection_summary") or {}),
+                        requirement_context={
+                            "analysis_input_summary": dict(generation_state.get("analysis_input_summary") or {}),
+                            "analysis_grounding": generation_state.get("analysis_grounding"),
+                            "gap_summary": generation_state.get("gap"),
+                        },
                         artifact_dir=candidate_dir,
                     )
-                    generation_state["cv_workflow_experiment"] = {
-                        "outcome": str(candidate_result.get("outcome") or "unknown"),
-                        "artifact_dir": str(candidate_dir),
-                    }
-                    logger.info(
-                        "[run_id=%s] Optional prompt-first CV workflow for %s: %s",
-                        run_id,
-                        job.get("job_url"),
-                        generation_state["cv_workflow_experiment"]["outcome"],
-                    )
                 except Exception as exc:
-                    # Candidate failure must not change incumbent production generation.
-                    generation_state["cv_workflow_experiment"] = {
-                        "outcome": "technical_failure",
-                        "error_type": type(exc).__name__,
-                        "artifact_dir": str(candidate_dir),
-                    }
-                    logger.warning(
-                        "[run_id=%s] Optional prompt-first CV workflow failed for %s (%s); incumbent path continues",
-                        run_id,
-                        job.get("job_url"),
-                        type(exc).__name__,
-                    )
-            generation_result = run_agentic_cv_generation(
-                analysis_record=analysis_record,
-                profile=profile,
-                config=config,
-                reusable_record=reusable_record,
-                artifact_dir=artifact_dir,
-                artifact_context={
-                    "run_id": run_id,
-                    "run_job_id": run_job_id,
-                    "job_url": job.get("job_url"),
-                    "replay_only": str(
-                        (config.get("runtime_inputs") or {}).get("replay_context", {}).get("replay_mode") or ""
-                    ).strip().lower() == "stage_replay",
-                },
-            )
+                    workflow_result = {"outcome": "technical_failure", "reason": type(exc).__name__}
+                generation_state["cv_workflow"] = {
+                    "outcome": str(workflow_result.get("outcome") or "unknown"),
+                    "artifact_dir": str(candidate_dir),
+                }
+                logger.info(
+                    "[run_id=%s] Prompt-first CV workflow for %s (%s): %s",
+                    run_id,
+                    job.get("job_url"),
+                    workflow_mode,
+                    generation_state["cv_workflow"]["outcome"],
+                )
+            if workflow_mode == "production":
+                generation_result = _adapt_cv_workflow_result(
+                    workflow_result or {},
+                    fit_classification=str(analysis_record.get("fit_classification") or "skip"),
+                    selected_evidence=list(generation_state.get("evidence_used") or []),
+                    gap_summary=dict(generation_state.get("gap") or {}),
+                )
+            else:
+                generation_result = run_agentic_cv_generation(
+                    analysis_record=analysis_record,
+                    profile=profile,
+                    config=config,
+                    reusable_record=reusable_record,
+                    artifact_dir=artifact_dir,
+                    artifact_context={
+                        "run_id": run_id,
+                        "run_job_id": run_job_id,
+                        "job_url": job.get("job_url"),
+                        "replay_only": str(
+                            (config.get("runtime_inputs") or {}).get("replay_context", {}).get("replay_mode") or ""
+                        ).strip().lower() == "stage_replay",
+                    },
+                )
             render_acceptance = dict(generation_result.get("render_acceptance") or {})
             pdf_path = str(render_acceptance.get("artifact_pdf_path") or "").strip()
             if pdf_path and os.path.isfile(pdf_path):

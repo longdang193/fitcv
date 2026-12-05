@@ -5436,12 +5436,13 @@ def render_cv_native_acceptance(
     *,
     output_dir: str | Path | None = None,
     artifact_name: str = "cv",
+    markdown_native: bool = False,
 ) -> dict[str, Any]:
     """Render exact Markdown through the selected renderer and return proof."""
     structured_cv = content if isinstance(content, dict) else None
     markdown = render_cv_markdown(structured_cv, config) if structured_cv is not None else str(content or "")
     markdown_validation: dict[str, Any] | None = None
-    if get_cv_renderer_strategy(config) == "mycvs_v1":
+    if get_cv_renderer_strategy(config) == "mycvs_v1" and not markdown_native:
         markdown_validation = validate_mycvs_v1_markdown(
             markdown,
             content_plan=structured_cv.get("composition_plan") if isinstance(structured_cv, dict) else None,

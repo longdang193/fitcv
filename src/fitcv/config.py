@@ -1639,13 +1639,15 @@ def _validate_nested_cv_config(cfg: dict[str, Any]) -> None:
     workflow = cv_cfg.get("workflow", {})
     if not isinstance(workflow, dict):
         raise ValueError("cv.workflow must be a dict")
-    unsupported_workflow_keys = sorted(set(workflow) - {"enabled"})
+    unsupported_workflow_keys = sorted(set(workflow) - {"enabled", "mode"})
     if unsupported_workflow_keys:
         raise ValueError(
             "Unsupported cv.workflow keys: " + ", ".join(unsupported_workflow_keys)
         )
     if "enabled" in workflow and type(workflow["enabled"]) is not bool:
         raise ValueError("cv.workflow.enabled must be a boolean")
+    if workflow.get("mode") not in {None, "incumbent", "test", "production"}:
+        raise ValueError("cv.workflow.mode must be incumbent, test, or production")
 
     # content_rules was retired from the active pipeline contract.
     # Older config files may still include the block; it is ignored.

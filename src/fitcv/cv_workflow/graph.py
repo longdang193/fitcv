@@ -13,14 +13,23 @@ Agent = Callable[[dict[str, Any]], Any]
 
 class CvWorkflowState(TypedDict, total=False):
     job_id: str
+    resume_from: str
     job_description: str
     job_title: str
     candidate_profile: dict[str, Any]
+    required_sections: list[str]
+    selected_evidence: list[dict[str, Any]]
+    evidence_selection_summary: dict[str, Any]
+    requirement_context: dict[str, Any]
+    job_source_url: str
+    job_source_label: str
     job_review: str
     cv_markdown: str
     verdict: Verdict
     corrections: list[str]
     warnings: list[str]
+    research_warnings: list[str]
+    validator_warnings: list[str]
     check_errors: list[str]
     revision_count: int
     revision_budget: int
@@ -50,10 +59,10 @@ def build_cv_workflow(
             warnings = _strings(result.get("warnings"))
             if not review:
                 raise ValueError("researcher returned empty Markdown")
-            return {"job_review": review, "warnings": warnings}
+            return {"job_review": review, "research_warnings": warnings, "warnings": warnings}
         if not isinstance(result, str) or not result.strip():
             raise ValueError("researcher returned empty Markdown")
-        return {"job_review": result.strip()}
+        return {"job_review": result.strip(), "research_warnings": []}
 
     def compose_node(state: CvWorkflowState) -> dict[str, Any]:
         revised = bool(str(state.get("cv_markdown") or "").strip())
@@ -68,7 +77,7 @@ def build_cv_workflow(
     def checks_node(state: CvWorkflowState) -> dict[str, Any]:
         from fitcv.cv_workflow.checks import check_markdown
 
-        return {"check_errors": check_markdown(str(state.get("cv_markdown") or ""))}
+        return {"check_errors": check_markdown(str(state.get("cv_markdown") or ""), list(state.get("required_sections") or []))}
 
     def validate_node(state: CvWorkflowState) -> dict[str, Any]:
         raw = validator(dict(state))
@@ -77,10 +86,16 @@ def build_cv_workflow(
         verdict = str(raw.get("verdict") or "").strip().upper()
         if verdict not in {"PASS", "REVISE", "REVIEW_REQUIRED"}:
             raise ValueError("validator returned invalid verdict")
+        corrections = _strings(raw.get("corrections"))
+        if verdict == "REVISE" and not corrections:
+            raise ValueError("validator REVISE verdict requires corrections")
+        validator_warnings = _strings(raw.get("warnings"))
+        warnings = list(dict.fromkeys([*_strings(state.get("warnings")), *validator_warnings]))
         return {
             "verdict": verdict,
-            "corrections": _strings(raw.get("corrections")),
-            "warnings": _strings(raw.get("warnings")),
+            "corrections": corrections,
+            "validator_warnings": validator_warnings,
+            "warnings": warnings,
         }
 
     def route_after_validation(state: CvWorkflowState) -> str:
@@ -110,7 +125,14 @@ def build_cv_workflow(
     builder.add_node("validator", validate_node)
     builder.add_node("accept", accept_node)
     builder.add_node("review_required", review_node)
-    builder.add_edge(START, "researcher")
+    def route_from_start(state: CvWorkflowState) -> str:
+        return str(state.get("resume_from") or "researcher")
+
+    builder.add_conditional_edges(
+        START,
+        route_from_start,
+        {"researcher": "researcher", "composer": "composer", "validator": "checks"},
+    )
     builder.add_edge("researcher", "composer")
     builder.add_edge("composer", "checks")
     builder.add_edge("checks", "validator")
