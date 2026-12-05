@@ -1,6 +1,7 @@
-import React from "react";
+import React, { useMemo } from "react";
 import { StatusBadge, StatusVariant } from "../../../components";
 import { RunStageResource } from "../../runs/types";
+import { normalizeVisibleStageId, projectVisibleStages } from "../cv-stage-projection";
 
 export interface StageCardsProps {
   stages: RunStageResource[];
@@ -24,26 +25,34 @@ export const StageCards: React.FC<StageCardsProps> = ({
   selectedStage,
   onSelectStage,
 }) => {
+  const visibleStages = useMemo(() => projectVisibleStages(stages), [stages]);
+  const normalizedSelected = selectedStage === "all" ? "all" : normalizeVisibleStageId(selectedStage);
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       <h2 style={{ fontSize: 18, fontWeight: 600, margin: 0 }}>Pipeline Stages</h2>
       <div
+        className="stage-cards-grid"
         style={{
           display: "grid",
           gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))",
           gap: 12,
         }}
       >
-        {stages.map((st) => {
+        {visibleStages.map((st) => {
           const cfg = stageStatusMap[st.status] || {
             variant: "neutral" as StatusVariant,
             label: st.status,
           };
-          const isSelected = selectedStage === st.stage_id;
+          const badgeLabel = st.display_label || cfg.label;
+          const isSelected = normalizedSelected === st.stage_id;
           return (
             <button
               key={st.stage_id}
               type="button"
+              aria-pressed={isSelected}
+              data-stage-id={st.stage_id}
+              data-backend-stage-ids={st.backend_stage_ids.join(",")}
               onClick={() => {
                 const next = isSelected ? "all" : st.stage_id;
                 onSelectStage(next);
@@ -61,15 +70,20 @@ export const StageCards: React.FC<StageCardsProps> = ({
                 transition: "border-color var(--motion-fast)",
               }}
             >
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
                 <span style={{ fontSize: 11, fontWeight: 700, color: "var(--muted)" }}>
                   STAGE {st.ordinal}
                 </span>
-                <StatusBadge status={cfg.variant} label={cfg.label} />
+                <StatusBadge status={cfg.variant} label={badgeLabel} />
               </div>
               <div style={{ fontWeight: 600, fontSize: 13, color: "var(--text)" }}>
                 {st.label}
               </div>
+              {st.detail && (
+                <div style={{ fontSize: 11, color: "var(--muted)" }}>
+                  {st.detail}
+                </div>
+              )}
               {st.recomputed_counts && (
                 <div style={{ fontSize: 11, color: "var(--muted)" }}>
                   <span style={{ color: "var(--success)" }}>{st.recomputed_counts.passed} pass</span>

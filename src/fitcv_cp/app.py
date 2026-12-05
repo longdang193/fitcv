@@ -12902,6 +12902,64 @@ def create_app(
         _require_canonical_run_job(run_id, run_job_id)
         return _data_response(_resolve_run_store().list_cv_versions(run_job_id))
 
+
+    @app.get("/runs/{run_id}/jobs/{run_job_id}/cvs.zip")
+    def download_canonical_job_cv_archive(run_id: str, run_job_id: str) -> Response:
+        _require_canonical_run_job(run_id, run_job_id)
+        store = _resolve_run_store()
+        artifacts: list[tuple[str, bytes]] = []
+        used_names: set[str] = set()
+        integrity_failure = False
+        for version in store.list_cv_versions(run_job_id):
+            version_id = str(version.get("version_id") or "").strip()
+            if not version_id or version.get("generation_status") not in {
+                "generated", "review_required", "pdf_failed"
+            }:
+                continue
+            safe_id = re.sub(r"[^A-Za-z0-9_-]+", "-", version_id).strip("-_") or "cv"
+            safe_id = re.sub(r"-+", "-", safe_id)
+
+            def unique_name(extension: str) -> str:
+                candidate = f"{safe_id}.{extension}"
+                suffix = 2
+                while candidate.casefold() in used_names:
+                    candidate = f"{safe_id}-{suffix}.{extension}"
+                    suffix += 1
+                used_names.add(candidate.casefold())
+                return candidate
+
+            try:
+                markdown = store.get_cv_download(version_id)
+                if markdown is not None:
+                    artifacts.append((unique_name("md"), bytes(markdown["content"])))
+            except ValueError:
+                integrity_failure = True
+            try:
+                pdf = store.get_cv_pdf_download(version_id)
+                if pdf is not None:
+                    artifacts.append((unique_name("pdf"), bytes(pdf["content"])))
+            except ValueError:
+                integrity_failure = True
+        if not artifacts and integrity_failure:
+            raise ApiError(
+                409,
+                "artifact_not_available",
+                "A CV artifact failed integrity verification.",
+                action="Regenerate CV or inspect Console.",
+            )
+        if not artifacts:
+            raise ApiError(404, "cv_not_found", "No CV artifacts are available for this job.", action="Refresh CV history.")
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, mode="w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for filename, content in artifacts:
+                archive.writestr(filename, content)
+        safe_job_id = re.sub(r"[^A-Za-z0-9._-]+", "-", run_job_id)
+        return Response(
+            content=buffer.getvalue(),
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="fitcv-job-{safe_job_id}-cvs.zip"'},
+        )
+
     def _canonical_cv_review_resource(run_id: str, run_job_id: str) -> dict[str, Any]:
         job = _require_canonical_run_job(run_id, run_job_id)
         store = _resolve_run_store()

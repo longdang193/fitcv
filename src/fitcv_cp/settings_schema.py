@@ -553,6 +553,17 @@ SETTINGS_SCHEMA: list[dict[str, Any]] = [
         "config_path": ["cv", "generation", "model"],
     },
     {
+        "key": "cv.workflow.max_rounds",
+        "type": "int",
+        "default": 3,
+        "min": 1,
+        "label": "Maximum CV Generation Rounds",
+        "description": "Maximum total semantic CV-generation rounds for future runs.",
+        "ui_surface": _UI_SURFACE_EDITABLE,
+        "group": "cv_preset",
+        "config_path": ["cv", "workflow", "max_rounds"],
+    },
+    {
         "key": "cv_preset",
         "type": "str",
         "default": "mycvs",
@@ -1739,6 +1750,13 @@ def coerce_value(key: str, raw: Any) -> int | float | str | bool | list[str]:
     """Cast raw value (string or numeric) to the type declared in the schema."""
     entry = _ALL_SCHEMA_BY_KEY[key]  # raises KeyError for unknown keys
     if entry["type"] == "int":
+        if key == "cv.workflow.max_rounds":
+            if isinstance(raw, bool) or isinstance(raw, float) and not raw.is_integer():
+                raise ValueError(f"{key} must be a positive integer")
+            try:
+                return int(raw)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{key} must be a positive integer") from exc
         return int(raw)
     elif entry["type"] == "float":
         return float(raw)
@@ -2116,6 +2134,7 @@ def pipeline_settings_projection(
             "description": "Set shared provider request pacing and maximum simultaneous jobs.",
             "sections": [{"title": "Runtime", "rows": [
                 row("llm_runtime.request_start_interval_secs"),
+                row("cv.workflow.max_rounds"),
                 managed("runtime-enrichment", "Enrichment", "Set the maximum simultaneous Enrichment jobs.", ["stage_runtime.enrich.concurrency"]),
                 managed("runtime-ranking", "Ranking", "Set the maximum simultaneous Ranking jobs.", ["stage_runtime.ranking.concurrency"]),
                 managed("runtime-cv-analysis", "CV Analysis", "Set the maximum simultaneous local CV Analysis jobs.", ["stage_runtime.cv_analysis.concurrency"]),

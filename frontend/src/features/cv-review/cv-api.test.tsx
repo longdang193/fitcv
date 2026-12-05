@@ -1,12 +1,17 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { apiClient } from "../../lib/api-client";
 import {
   fetchCvVersions,
   fetchCvPreview,
   downloadCvVersion,
+  downloadCvPdf,
+  downloadJobCvArchive,
+  resolveJobCvCapabilities,
   regenerateCvVersion,
   fetchCvReviewResource,
   applyCvReviewAction,
 } from "./api";
+import type { RunJobItem } from "../runs/types";
 
 describe("CV Review route and contracts", () => {
   beforeEach(() => {
@@ -201,5 +206,95 @@ describe("CV Review route and contracts", () => {
 
     await downloadCvVersion("cv-ver-base");
     expect(requestedUrl).toBe("/cv-versions/cv-ver-base/download");
+  });
+
+  it("downloads verified PDF and run-job ZIP archive via canonical routes", async () => {
+    const downloadSpy = vi.spyOn(apiClient, "download").mockResolvedValue(undefined);
+
+    await downloadCvPdf("cv-ver-1", "custom.pdf");
+    expect(downloadSpy).toHaveBeenNthCalledWith(1, "/cv-versions/cv-ver-1/pdf", "custom.pdf");
+
+    await downloadJobCvArchive("run-1", "job-1");
+    expect(downloadSpy).toHaveBeenNthCalledWith(
+      2,
+      "/runs/run-1/jobs/job-1/cvs.zip",
+      "fitcv-job-job-1-cvs.zip"
+    );
+  });
+
+  it("rejects empty identifiers for MD, PDF, and ZIP downloads", async () => {
+    await expect(downloadCvVersion("")).rejects.toThrow(/version ID/i);
+    await expect(downloadCvPdf(" ")).rejects.toThrow(/version ID/i);
+    await expect(downloadJobCvArchive("", "job-1")).rejects.toThrow(/Run ID/i);
+    await expect(downloadJobCvArchive("run-1", "")).rejects.toThrow(/Run Job ID/i);
+  });
+
+  it("resolves MD, PDF, ZIP, and regenerate capabilities independently", () => {
+    const baseJob: RunJobItem = {
+      run_job_id: "job-1",
+      job_id: "j-1",
+      title: "Engineer",
+      company: "Acme",
+      current_stage_id: "cv-generation",
+      status: "generated",
+      result_bucket: "passed",
+      current_cv_version_id: "cv-1",
+      cv_versions_count: 2,
+    };
+
+    // Explicit all enabled
+    expect(
+      resolveJobCvCapabilities({
+        ...baseJob,
+        capabilities: { download_md: true, download_pdf: true, download_zip: true, regenerate_cv: true },
+      })
+    ).toMatchObject({
+      mdAvailable: true,
+      pdfAvailable: true,
+      zipAvailable: true,
+      regenerateAvailable: true,
+    });
+
+    // PDF failed / unavailable keeps MD and ZIP enabled
+    expect(
+      resolveJobCvCapabilities({
+        ...baseJob,
+        latest_cv_generation_status: "pdf_failed",
+        capabilities: { download_md: true, download_pdf: false, download_zip: true, regenerate_cv: true },
+      })
+    ).toMatchObject({
+      mdAvailable: true,
+      pdfAvailable: false,
+      zipAvailable: true,
+      regenerateAvailable: true,
+    });
+
+    // Historical record lacking PDF proof does not invent verified PDF capability
+    expect(
+      resolveJobCvCapabilities({
+        ...baseJob,
+        capabilities: { download_cv: true, regenerate_cv: false },
+      })
+    ).toMatchObject({
+      mdAvailable: true,
+      pdfAvailable: false,
+      zipAvailable: true,
+      regenerateAvailable: false,
+    });
+
+    // Retained drafts only (no published current_cv_version_id) allows ZIP only
+    expect(
+      resolveJobCvCapabilities({
+        ...baseJob,
+        current_cv_version_id: null,
+        cv_versions_count: 1,
+        capabilities: { download_md: false, download_pdf: false, download_zip: true, regenerate_cv: false },
+      })
+    ).toMatchObject({
+      mdAvailable: false,
+      pdfAvailable: false,
+      zipAvailable: true,
+      regenerateAvailable: false,
+    });
   });
 });

@@ -463,6 +463,7 @@ def build_final_cv_evidence_envelope(
         "render_proof_status": "verified" if proof_complete else "failed",
         "render_proof_rejection_reason": proof_verification.reason,
         "render_proof": proof,
+        "renderer_identity": dict(expected_renderer_identity or {}),
         "outcome": normalized_outcome,
         "warnings": normalized_warnings,
         "trace_id": normalized_trace_id,

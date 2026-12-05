@@ -5078,6 +5078,41 @@ def test_create_run_bundle_is_atomic_and_creates_six_stages_and_stable_jobs() ->
     ]
 
 
+
+def test_cv_generation_filter_includes_analysis_without_double_counting() -> None:
+    run = _make_run("run-combined-cv-stage")
+    created = sqlite_store.create_run_bundle(
+        run,
+        input_resource={"candidate_profile_name": "Profile", "candidate_profile_json": "{}"},
+        jobs=[
+            {"title": "Analysis only", "job_url": "https://example.com/analysis"},
+            {"title": "Generated", "job_url": "https://example.com/generated"},
+        ],
+    )
+    analysis_id, generated_id = created["run_job_ids"]
+    with sqlite3.connect(sqlite_store._local_sqlite_path()) as connection:
+        for run_job_id, stage_id, status in (
+            (analysis_id, "cv-analysis", "passed"),
+            (generated_id, "cv-analysis", "passed"),
+            (generated_id, "cv-generation", "generated"),
+        ):
+            connection.execute(
+                """INSERT INTO run_job_stage_results
+                   (run_job_id, stage_id, status, evidence_json)
+                   VALUES (?, ?, ?, '{}')
+                   ON CONFLICT(run_job_id, stage_id) DO UPDATE SET status=excluded.status""",
+                (run_job_id, stage_id, status),
+            )
+        connection.commit()
+
+    combined = sqlite_store.query_run_jobs(run.run_id, page_size=20, stage="cv-generation")
+    analysis = sqlite_store.query_run_jobs(run.run_id, page_size=20, stage="cv-analysis")
+
+    assert combined["total"] == 2
+    assert {item["title"] for item in combined["items"]} == {"Analysis only", "Generated"}
+    assert next(item for item in combined["items"] if item["title"] == "Generated")["stage_id"] == "cv-generation"
+    assert analysis["total"] == 2
+
 def test_query_run_jobs_sorts_by_valid_score_before_pagination() -> None:
     run = _make_run("run-score-sort")
     jobs = [
@@ -7200,6 +7235,14 @@ def test_cv_pdf_artifact_is_persisted_and_integrity_checked() -> None:
     run_job_id = _create_normalized_run_with_jobs("run-cv-pdf", [{"title": "CV Job"}])[0]
     markdown = b"# Generated CV\n"
     pdf = b"%PDF-1.7\n\xffpersisted\x00\n"
+    proof = {
+        "render_status": "pass", "renderer_status": "rendered", "page_count": 1,
+        "page_fit_status": "pass", "artifact_checksum": hashlib.sha256(pdf).hexdigest(),
+        "content_sha256": hashlib.sha256(markdown).hexdigest(), "template_sha256": "c" * 64,
+        "render_config_fingerprint": "d" * 64, "renderer_contract_version": "fitcv_native_render_v1",
+        "native_page_geometry": "A4",
+        "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
+    }
     sqlite_store.insert_cv_version_row(
         {
             "version_id": "cv-pdf-1",
@@ -7209,6 +7252,11 @@ def test_cv_pdf_artifact_is_persisted_and_integrity_checked() -> None:
             "filename": "cv.md",
             "media_type": "text/markdown; charset=utf-8",
             "content_blob": markdown,
+            "quality_warnings_json": json.dumps({
+                "artifact_version_id": "cv-pdf-1",
+                "content_checksum": hashlib.sha256(markdown).hexdigest(),
+                "render_proof": proof,
+            }),
             "pdf_filename": "cv-pdf-1.pdf",
             "pdf_media_type": "application/pdf",
             "pdf_content_blob": pdf,
@@ -7231,6 +7279,83 @@ def test_cv_pdf_artifact_is_persisted_and_integrity_checked() -> None:
         conn.commit()
     with pytest.raises(ValueError, match="pdf_artifact_integrity_mismatch"):
         sqlite_store.get_cv_pdf_download("cv-pdf-1")
+
+def test_run_job_publishes_last_accepted_cv_while_new_attempt_is_pending() -> None:
+    run = _make_run("run-cv-published-version")
+    run_job_id = sqlite_store.create_run_bundle(
+        run,
+        input_resource={"candidate_profile_name": "Profile", "candidate_profile_json": "{}"},
+        jobs=[{"title": "CV Job", "job_url": "https://example.com/cv"}],
+    )["run_job_ids"][0]
+    markdown = b"# Accepted CV\n"
+    pdf = b"%PDF-1.7\nverified\n"
+    proof = {
+        "render_status": "pass", "renderer_status": "rendered", "page_count": 1,
+        "page_fit_status": "pass", "artifact_checksum": hashlib.sha256(pdf).hexdigest(),
+        "content_sha256": hashlib.sha256(markdown).hexdigest(), "template_sha256": "c" * 64,
+        "render_config_fingerprint": "d" * 64, "renderer_contract_version": "fitcv_native_render_v1",
+        "native_page_geometry": "A4",
+        "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
+    }
+    sqlite_store.insert_cv_version_row({
+        "version_id": "accepted-cv", "run_job_id": run_job_id, "ordinal": 1,
+        "generation_status": "generated", "content_blob": markdown,
+        "quality_warnings_json": json.dumps({
+            "artifact_version_id": "accepted-cv",
+            "content_checksum": hashlib.sha256(markdown).hexdigest(),
+            "renderer_identity": {"renderer_contract_version": "fitcv_native_render_v1", "template_sha256": "c" * 64, "render_config_fingerprint": "d" * 64},
+            "render_proof": proof,
+        }),
+        "pdf_content_blob": pdf, "pdf_content_length": len(pdf),
+        "pdf_content_checksum": hashlib.sha256(pdf).hexdigest(),
+    })
+    sqlite_store.insert_cv_version_row({
+        "version_id": "pending-cv", "run_job_id": run_job_id, "ordinal": 2,
+        "generation_status": "pending",
+    })
+
+    job = sqlite_store.get_run_job(run.run_id, run_job_id)
+
+    assert job["current_cv_version_id"] == "accepted-cv"
+    assert job["latest_cv_generation_status"] == "pending"
+    assert job["capabilities"]["download_md"] is True
+    assert job["capabilities"]["download_pdf"] is True
+    assert job["capabilities"]["download_zip"] is True
+
+    stale_proof = {**proof, "render_config_fingerprint": "e" * 64}
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as connection:
+        connection.execute(
+            "UPDATE cv_versions SET quality_warnings_json=? WHERE version_id=?",
+            (json.dumps({
+                "artifact_version_id": "accepted-cv",
+                "content_checksum": hashlib.sha256(markdown).hexdigest(),
+                "renderer_identity": {"renderer_contract_version": "fitcv_native_render_v1", "template_sha256": "c" * 64, "render_config_fingerprint": "d" * 64},
+            "render_proof": stale_proof,
+            }), "accepted-cv"),
+        )
+        connection.commit()
+    stale_job = sqlite_store.get_run_job(run.run_id, run_job_id)
+    assert stale_job["capabilities"]["download_md"] is True
+    assert stale_job["capabilities"]["download_pdf"] is False
+    assert stale_job["capabilities"]["download_zip"] is True
+    with pytest.raises(ValueError, match="pdf_render_proof_mismatch"):
+        sqlite_store.get_cv_pdf_download("accepted-cv")
+
+def test_cv_pdf_download_rejects_missing_or_mismatched_render_proof() -> None:
+    run_job_id = _create_normalized_run_with_jobs("run-cv-pdf-unverified", [{"title": "CV Job"}])[0]
+    markdown = b"# Generated CV\n"
+    pdf = b"%PDF-1.7\nproof\n"
+    sqlite_store.insert_cv_version_row({
+        "version_id": "cv-pdf-unverified",
+        "run_job_id": run_job_id,
+        "generation_status": "generated",
+        "content_blob": markdown,
+        "pdf_content_blob": pdf,
+        "pdf_content_length": len(pdf),
+        "pdf_content_checksum": hashlib.sha256(pdf).hexdigest(),
+    })
+    with pytest.raises(ValueError, match="pdf_render_proof_mismatch"):
+        sqlite_store.get_cv_pdf_download("cv-pdf-unverified")
 
 def test_cv_lifecycle_persists_pdf_failure_without_losing_markdown() -> None:
     run_job_id = _create_normalized_run_with_jobs("run-cv-lifecycle", [{"title": "CV Job"}])[0]

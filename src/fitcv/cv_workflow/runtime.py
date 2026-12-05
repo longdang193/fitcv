@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 from typing import Any, Literal
+from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
@@ -163,13 +164,15 @@ def _read_stage_checkpoint(destination: Path, fingerprint: str) -> dict[str, Any
             if not content.strip() or hashlib.sha256(content.encode("utf-8")).hexdigest() != record.get("sha256"):
                 break
             outputs[stage] = {"content": content, **record}
+        outputs["_attempt_id"] = str(checkpoint.get("attempt_id") or "")
         return outputs
     except (OSError, ValueError, TypeError):
         return {}
 
 
 def _persist_stage_checkpoint(
-    destination: Path, fingerprint: str, stage: str, content: str, metadata: dict[str, Any]
+    destination: Path, fingerprint: str, stage: str, content: str, metadata: dict[str, Any],
+    attempt_id: str,
 ) -> None:
     filename = "job_review.md" if stage == "researcher" else "cv.md"
     path = destination / filename
@@ -187,16 +190,36 @@ def _persist_stage_checkpoint(
         "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
         **metadata,
     }
+    checkpoint["attempt_id"] = attempt_id
     temporary_checkpoint = checkpoint_path.with_suffix(".json.tmp")
     temporary_checkpoint.write_text(
         json.dumps(checkpoint, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     temporary_checkpoint.replace(checkpoint_path)
 
+def _persist_round_draft(
+    destination: Path, fingerprint: str, attempt_id: str, round_number: int, content: str
+) -> Path:
+    draft_dir = destination / "drafts" / fingerprint / attempt_id
+    draft_dir.mkdir(parents=True, exist_ok=True)
+    path = draft_dir / f"round-{round_number:03d}.md"
+    try:
+        with path.open("x", encoding="utf-8", newline="\n") as draft:
+            draft.write(content)
+    except FileExistsError:
+        if path.read_text(encoding="utf-8") != content:
+            raise ValueError(f"Composer round {round_number} already contains different draft")
+    return path
+
+def _write_json_atomic(path: Path, value: dict[str, Any]) -> None:
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary.replace(path)
+
 
 def build_runtime_workflow(
     config: dict[str, Any], *, adapter: Any = None, artifact_dir: Path | None = None,
-    input_fingerprint: str = "", checkpointer: Any = None,
+    input_fingerprint: str = "", attempt_id: str = "", checkpointer: Any = None,
 ):
     prompt_resources = _shared_cv_prompt_resources()
 
@@ -211,7 +234,7 @@ def build_runtime_workflow(
                 raise CvWorkflowTechnicalError("cv_workflow.research.v1:empty_output")
             warnings = list(state.get("warnings") or [])
             if artifact_dir is not None:
-                _persist_stage_checkpoint(artifact_dir, input_fingerprint, "researcher", review, {"warnings": warnings})
+                _persist_stage_checkpoint(artifact_dir, input_fingerprint, "researcher", review, {"warnings": warnings}, attempt_id)
             return {"job_review": review, "warnings": warnings}
         except CvWorkflowTechnicalError:
             description = str(state.get("job_description") or "").strip()
@@ -220,7 +243,7 @@ def build_runtime_workflow(
             review = "# Job Research\n\n## Original Job Description\n\n" + description
             warnings = [*list(state.get("warnings") or []), "optional_job_research_unavailable"]
             if artifact_dir is not None:
-                _persist_stage_checkpoint(artifact_dir, input_fingerprint, "researcher", review, {"warnings": warnings})
+                _persist_stage_checkpoint(artifact_dir, input_fingerprint, "researcher", review, {"warnings": warnings}, attempt_id)
             return {"job_review": review, "warnings": warnings}
 
     def composer(state: dict[str, Any]) -> str:
@@ -230,9 +253,14 @@ def build_runtime_workflow(
         )
         markdown = str(value.get("text") or "").strip()
         if artifact_dir is not None and markdown:
+            _persist_round_draft(
+                artifact_dir, input_fingerprint, attempt_id,
+                int(state.get("revision_count") or 0), markdown
+            )
             _persist_stage_checkpoint(
                 artifact_dir, input_fingerprint, "composer", markdown,
                 {"revision_count": int(state.get("revision_count") or 0)},
+                attempt_id,
             )
         return markdown
 
@@ -404,6 +432,8 @@ def run_cv_workflow(
         except (OSError, ValueError, TypeError):
             pass
     cached_stages = _read_stage_checkpoint(destination, fingerprint)
+    attempt_id = "" if force_regenerate else str(cached_stages.get("_attempt_id") or "")
+    attempt_id = attempt_id or uuid4().hex
     if force_regenerate:
         cached_stages.pop("composer", None)
     state = {
@@ -428,10 +458,13 @@ def run_cv_workflow(
     if "composer" in cached_stages:
         state["cv_markdown"] = cached_stages["composer"]["content"]
         state["revision_count"] = int(cached_stages["composer"].get("revision_count") or 0)
+        _persist_round_draft(
+            destination, fingerprint, attempt_id, state["revision_count"], state["cv_markdown"]
+        )
     try:
         graph = build_runtime_workflow(
             config, adapter=adapter, artifact_dir=destination,
-            input_fingerprint=fingerprint, checkpointer=checkpointer,
+            input_fingerprint=fingerprint, attempt_id=attempt_id, checkpointer=checkpointer,
         )
         result = graph.invoke(state, config={"configurable": {"thread_id": fingerprint}})
     except (CvWorkflowTechnicalError, ValueError, TypeError) as exc:
@@ -439,11 +472,29 @@ def run_cv_workflow(
             "outcome": "technical_failure",
             "error": str(exc),
             "input_fingerprint": fingerprint,
+            "attempt_id": attempt_id,
         }
         manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
         return manifest
     job_review = str(result.get("job_review") or "")
     markdown = str(result.get("cv_markdown") or "")
+    if result.get("outcome") == "review_required" and markdown:
+        corrections = [
+            "".join(char if char in "\t\n" or ord(char) >= 32 else " " for char in str(item)).strip()
+            for item in result.get("corrections") or []
+        ]
+        _write_json_atomic(
+            destination / "drafts" / fingerprint / attempt_id / "terminal.json",
+            {
+                "input_fingerprint": fingerprint,
+                "round": int(result.get("revision_count") or 0),
+                "draft_sha256": hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
+                "outcome": "review_required",
+                "verdict": str(result.get("verdict") or ""),
+                "corrections": corrections,
+                "warnings": list(result.get("warnings") or []),
+            },
+        )
     review_path.write_text(job_review, encoding="utf-8", newline="\n")
     markdown_path.write_text(markdown, encoding="utf-8", newline="\n")
     pdf_status = "not_started"
@@ -454,6 +505,7 @@ def run_cv_workflow(
     manifest = {
         "outcome": str(result.get("outcome") or "review_required"),
         "input_fingerprint": fingerprint,
+        "attempt_id": attempt_id,
         "prompt_ids": ["cv_workflow.research.v1", "cv_workflow.compose.v1", "cv_workflow.validate.v1"],
         "revision_count": int(result.get("revision_count") or 0),
         "verdict": str(result.get("verdict") or ""),

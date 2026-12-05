@@ -1,10 +1,13 @@
 import { apiClient, getCsrfToken, ApiClientError } from "../../lib/api-client";
+import { RunJobItem } from "../runs/types";
+import { hasVerifiedNativeOnePageRender } from "./final-artifact-evidence";
 import {
   CvVersionResource,
   CvPreviewResult,
   CvRegenerateResponseData,
   CvReviewActionRequest,
   CvReviewResource,
+  CvQualityWarningsEnvelope,
 } from "./types";
 
 function unwrapData<T>(payload: T | { data: T }): T {
@@ -101,16 +104,132 @@ export async function fetchCvPreview(versionId: string): Promise<CvPreviewResult
 }
 
 /**
- * Trigger attachment download of CV version
+ * Trigger attachment download of CV version (Markdown)
  */
 export async function downloadCvVersion(
   versionId: string,
   fallbackFilename?: string
 ): Promise<void> {
+  if (!versionId.trim()) {
+    throw new Error("CV version ID is required for Markdown download.");
+  }
   await apiClient.download(
     `/cv-versions/${encodeURIComponent(versionId)}/download`,
     fallbackFilename || `${versionId}.md`
   );
+}
+
+/**
+ * Trigger attachment download of verified CV version PDF
+ */
+export async function downloadCvPdf(versionId: string, fallbackFilename?: string): Promise<void> {
+  if (!versionId.trim()) {
+    throw new Error("CV version ID is required for PDF download.");
+  }
+  return apiClient.download(
+    `/cv-versions/${encodeURIComponent(versionId)}/pdf`,
+    fallbackFilename || `${versionId}.pdf`
+  );
+}
+
+/**
+ * Trigger attachment download of run-job scoped CV ZIP archive
+ */
+export async function downloadJobCvArchive(runId: string, runJobId: string): Promise<void> {
+  if (!runId.trim() || !runJobId.trim()) {
+    throw new Error("Run ID and Run Job ID are required for ZIP archive download.");
+  }
+  return apiClient.download(
+    `/runs/${encodeURIComponent(runId)}/jobs/${encodeURIComponent(runJobId)}/cvs.zip`,
+    `fitcv-job-${runJobId}-cvs.zip`
+  );
+}
+
+export interface ResolvedJobCvCapabilities {
+  hasVersion: boolean;
+  hasAnyArtifacts: boolean;
+  mdAvailable: boolean;
+  pdfAvailable: boolean;
+  zipAvailable: boolean;
+  regenerateAvailable: boolean;
+  mdUnavailableReason?: string;
+  pdfUnavailableReason?: string;
+  zipUnavailableReason?: string;
+}
+
+const NON_DOWNLOADABLE_MD_STATUSES = new Set([
+  "pending",
+  "running",
+  "generation_failed",
+  "validation_failed",
+  "persistence_failed",
+]);
+
+/**
+ * Resolve per-format CV download and regeneration availability independently from backend capabilities.
+ * Never infers verified PDF availability on historical or unverified records.
+ */
+export function resolveJobCvCapabilities(job: RunJobItem): ResolvedJobCvCapabilities {
+  const versionId = typeof job.current_cv_version_id === "string" ? job.current_cv_version_id.trim() : "";
+  const hasVersion = Boolean(versionId);
+  const versionsCount = typeof job.cv_versions_count === "number" ? job.cv_versions_count : 0;
+  const hasAnyArtifacts = hasVersion || versionsCount > 0;
+  const caps = job.capabilities || {};
+  const genStatus = String(job.latest_cv_generation_status || "").trim().toLowerCase();
+
+  const mdCapability =
+    typeof caps.download_md === "boolean"
+      ? caps.download_md
+      : typeof caps.download_cv === "boolean"
+      ? caps.download_cv
+      : hasVersion && !NON_DOWNLOADABLE_MD_STATUSES.has(genStatus);
+  const mdAvailable = hasVersion && Boolean(mdCapability);
+
+  let pdfAvailable = false;
+  if (hasVersion) {
+    if (caps.download_pdf === true) {
+      pdfAvailable = true;
+    } else if (caps.download_pdf === false) {
+      pdfAvailable = false;
+    } else if (job.final_artifact_evidence && typeof job.final_artifact_evidence === "object") {
+      pdfAvailable = hasVerifiedNativeOnePageRender(
+        job.final_artifact_evidence as CvQualityWarningsEnvelope,
+        { artifactVersionId: versionId }
+      );
+    }
+  }
+
+  const zipAvailable =
+    typeof caps.download_zip === "boolean"
+      ? caps.download_zip
+      : hasAnyArtifacts;
+
+  const regenerateAvailable =
+    typeof caps.regenerate_cv === "boolean"
+      ? caps.regenerate_cv
+      : typeof caps.regenerate === "boolean"
+      ? caps.regenerate
+      : hasAnyArtifacts;
+
+  return {
+    hasVersion,
+    hasAnyArtifacts,
+    mdAvailable,
+    pdfAvailable,
+    zipAvailable,
+    regenerateAvailable,
+    mdUnavailableReason: mdAvailable
+      ? undefined
+      : "Markdown CV is not available for this job.",
+    pdfUnavailableReason: pdfAvailable
+      ? undefined
+      : !hasVersion
+      ? "PDF is unavailable because no CV version is published."
+      : "PDF is unavailable or failed render verification for the latest CV version.",
+    zipUnavailableReason: zipAvailable
+      ? undefined
+      : "No retained CV artifacts are available for archive download.",
+  };
 }
 
 /**

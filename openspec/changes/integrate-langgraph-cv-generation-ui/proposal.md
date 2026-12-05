@@ -2,12 +2,12 @@
 
 ## Why
 
-At reviewed revision `ed8d75b338d4f94580eac36ac6bec601e6cf1334`, the review reports that upgraded LangGraph CV generation is not yet the default production path, the interface still exposes separate CV Analysis and CV Generation stages, and artifact/settings integration remains incomplete. Recommendation: proceed with a bounded end-to-end integration, while treating the review as static recommendations rather than verified runtime findings; prove behavior before enabling production defaults.
+At reviewed revision `a2fd0f03ab69bbed96821fa1e317b88f22eca69e`, the independent GPT-5.6-Sol specification review found the proposal directionally sound but not implementation- or production-ready: graph transitions, terminal draft retention, generation handoff/recovery, publication identity, security, acceptance ordering, and traceability remain underspecified. Verdict: proceed with a targeted OpenSpec revision, then implement only gaps confirmed against source; do not activate LangGraph as production default until ordered acceptance evidence passes. These are specification findings, not verified runtime defects.
 
 ## What Changes
 
 - Connect requirement-aware shortlisting and holistic ranking outputs to candidate evidence preparation and LangGraph CV generation without losing enriched job context or candidate evidence.
-- After focused functional verification, make the Researcher–Composer–independent Validator workflow the production CV generation path while retaining existing analysis/generation backend stages, identifiers, diagnostics, checkpoints, and resume behavior.
+- After focused transition/recovery tests and representative end-to-end acceptance pass, make the Researcher–Composer–independent Validator workflow the production CV generation path while retaining existing analysis/generation backend stages, identifiers, diagnostics, checkpoints, and resume behavior.
 - Ensure legacy fit/retrieval gates block only when required for factual integrity; advisory evidence gaps do not unnecessarily prevent truthful CV generation.
 - Project backend CV Analysis and CV Generation into one visible frontend CV Generation stage, with combined status and non-duplicated job counts; preserve historical stage data and access.
 - Replace CV-row Evidence, CV Review, View CV, and Download CV actions with Bookmark, PDF, MD, and ZIP. Keep regeneration available as a secondary action where the current interface supports it.
@@ -17,6 +17,8 @@ At reviewed revision `ed8d75b338d4f94580eac36ac6bec601e6cf1334`, the review repo
 - Keep PDF availability artifact-specific and bound to the same latest CV version as Markdown; conversion failure must not block Markdown or ZIP access.
 - Keep existing final ranked output count unchanged until separately justified; do not silently adopt the review's speculative change from 15 to 30.
 - Verify backend contracts, frontend stage projection/actions/settings, per-job artifact isolation, historical compatibility, and a real end-to-end run including Markdown and PDF proof.
+- Define the bounded Composer–Validator lifecycle, validated ranking handoff, immutable run workflow/settings snapshot, terminal unresolved-draft handling, and safe resume/regeneration behavior.
+- Gate production-default activation on focused tests, an explicitly selected LangGraph acceptance run, artifact/download verification, and rollback/resume checks.
 
 ## Capabilities
 
@@ -35,4 +37,21 @@ At reviewed revision `ed8d75b338d4f94580eac36ac6bec601e6cf1334`, the review repo
 
 ## Review Basis and Verdict
 
-The source document reports findings F01–F12 and recommends proceeding. It explicitly states that its review was static: frontend execution and live pipeline behavior were not tested, and cited repository probes were not independently reproduced. Therefore this proposal records a proceed-to-implementation verdict, not acceptance of those findings as runtime-proven. Revalidate each claimed gap against the checked-out source and tests; resolve discrepancies before changing behavior.
+The GPT-5.6-Sol review at the pinned revision reports R01–R12, rates five high, six medium, and one low, and recommends a targeted specification revision. Its review is static; it did not run tests or the pipeline. Record R01–R12 as specification gaps to reconcile, not runtime-proven defects. The original source for the separately referenced F01–F12 list was unavailable to that review; preserve that limitation and do not claim complete F01–F12 traceability until source findings are available. Reconcile every item against code/tests before changing behavior.
+
+| Review finding | Requirement/task | Initial verification |
+|---|---|---|
+| R01 graph transitions | LangGraph rounds / 2.5 | Verified by `pytest -q tests/test_cv_workflow.py` (28 passed). |
+| R02 terminal draft retention | Completed drafts / 2.4 | Pending |
+| R03 activation ordering | Activation / 2.3, 5.4 | Pending |
+| R04 handoff and recovery | Ranked handoff / 2.1, 2.3 | Pending |
+| R05 publication identity | Artifact downloads / 3.1 | Pending |
+| R06 upstream behavior | Ranked handoff / 5.1 | Pending |
+| R07 stage projection | Frontend stage / 4.1 | Pending |
+| R08 direct-download security | Artifact downloads / 3.2, 5.2 | Pending |
+| R09 round semantics | LangGraph rounds / 2.5, 4.3 | Transition, configured-budget, early-acceptance, and technical-resume tests pass; UI settings binding remains pending. |
+| R10 exact PDF proof | Artifact downloads / 3.1 | Pending |
+| R11 historical compatibility | Recovery / 2.3, 5.2 | Pending |
+| R12 finding traceability | Reconciliation / 1.1 | Pending |
+
+The mapping from these review IDs to original F01–F12 remains unverified because the original finding source was unavailable.

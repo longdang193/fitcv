@@ -14225,6 +14225,10 @@ def _filtered_run_job_rows(
         ).fetchone()
         structured_by_identity = _run_structured_payloads(conn, run_id)
         usable_cv_job_ids = _usable_cv_job_ids(conn, run_id)
+        cv_publication_by_job = {
+            str(job["run_job_id"]): _cv_publication_state(conn, str(job["run_job_id"]))
+            for job in jobs
+        }
 
     results_by_job: dict[str, dict[str, sqlite3.Row]] = {}
     for result_row in result_rows:
@@ -14258,6 +14262,7 @@ def _filtered_run_job_rows(
     normalized_search = search.strip().casefold()
     for job_row in jobs:
         run_job_id = str(job_row["run_job_id"])
+        cv_state = cv_publication_by_job.get(run_job_id, {})
         job_results = results_by_job.get(run_job_id, {})
         selected_result: sqlite3.Row | None = None
         selected_category: str | None = None
@@ -14383,6 +14388,8 @@ def _filtered_run_job_rows(
         projected.append(
             {
                 **job_fields,
+                "current_cv_version_id": cv_state.get("current_cv_version_id"),
+                "latest_cv_generation_status": cv_state.get("latest_cv_generation_status"),
                 "source_snapshot": source_snapshot,
                 "skills": skills,
                 "ai_score": score_state["ai_score"],
@@ -14411,7 +14418,8 @@ def _filtered_run_job_rows(
                         decision_feedback_alternatives,
                     )
                     is not None,
-                    "download_cv": run_job_id in usable_cv_job_ids,
+                    "download_cv": bool(dict(cv_state.get("capabilities") or {}).get("download_md")),
+                    **dict(cv_state.get("capabilities") or {}),
                     "regenerate_cv": bool(job_row["current_cv_version_id"]),
                 },
             }
@@ -14484,7 +14492,9 @@ def _select_run_job_ids(
         selected_category: str | None = None
         selected_evidence: dict[str, Any] = {}
         candidate_stage_ids = (
-            [stage]
+            [stage, "cv-analysis"]
+            if stage == "cv-generation"
+            else [stage]
             if stage not in {None, "all"}
             else [str(job_row["current_stage_id"] or "").strip()]
             + [
@@ -14665,13 +14675,16 @@ def _hydrate_run_job_ids(
         job_row = jobs_by_id.get(run_job_id)
         if job_row is None:
             continue
+        cv_state = _cv_publication_state(conn, run_job_id)
         job_results = results_by_job.get(run_job_id, {})
         selected_result = None
         selected_category = None
         selected_evidence: dict[str, Any] = {}
         current_stage_id = str(job_row["current_stage_id"] or "").strip()
         candidate_stage_ids = (
-            [stage]
+            [stage, "cv-analysis"]
+            if stage == "cv-generation"
+            else [stage]
             if stage not in {None, "all"}
             else ([current_stage_id] if current_stage_id else [])
             + [item.stage_id for item in reversed(PROTOTYPE_STAGES) if item.stage_id != current_stage_id]
@@ -14717,7 +14730,10 @@ def _hydrate_run_job_ids(
         bookmark = bookmarks.get(run_job_id)
         interest = interests.get(run_job_id)
         projected.append({
-            **job_fields, "source_snapshot": source_snapshot, "skills": skills,
+            **job_fields,
+            "current_cv_version_id": cv_state.get("current_cv_version_id"),
+            "latest_cv_generation_status": cv_state.get("latest_cv_generation_status"),
+            "source_snapshot": source_snapshot, "skills": skills,
             "ai_score": score_state["ai_score"],
             "score_status": score_state["score_status"],
             "stage_id": selected_result["stage_id"] if selected_result is not None else None,
@@ -14741,7 +14757,8 @@ def _hydrate_run_job_ids(
                     decision_feedback_alternatives,
                 )
                 is not None,
-                "download_cv": run_job_id in usable_cv_job_ids,
+                "download_cv": bool(dict(cv_state.get("capabilities") or {}).get("download_md")),
+                **dict(cv_state.get("capabilities") or {}),
                 "regenerate_cv": bool(job_row["current_cv_version_id"]),
                 "review_cv": str(selected_result["status"] if selected_result is not None else "").strip() == "review_required",
             },
@@ -15041,6 +15058,10 @@ def _cv_projection(
         if isinstance(raw_quality_warnings, dict)
         else None,
         artifact_bytes=bytes(pdf_artifact_bytes) if pdf_artifact_bytes is not None else None,
+        expected_renderer_identity=(raw_quality_warnings or {}).get("renderer_identity")
+        if isinstance(raw_quality_warnings, dict)
+        and isinstance(raw_quality_warnings.get("renderer_identity"), dict)
+        else None,
         trim_count=(raw_quality_warnings or {}).get("trim_count", 0)
         if isinstance(raw_quality_warnings, dict)
         else 0,
@@ -15099,6 +15120,48 @@ def _cv_projection(
         "regenerate": bool(item.get("run_job_id")),
     }
     return item
+
+
+def _cv_publication_state(conn: sqlite3.Connection, run_job_id: str) -> dict[str, Any]:
+    rows = conn.execute(
+        f"SELECT {_CV_VERSION_PROJECTION_COLUMNS}, content_blob FROM cv_versions "
+        "WHERE run_job_id=? ORDER BY ordinal DESC, created_at DESC, version_id DESC",
+        (run_job_id,),
+    ).fetchall()
+    accepted_version_id = None
+    latest_status = str(rows[0]["generation_status"] or "") if rows else None
+    has_archive_artifact = False
+    accepted_pdf_valid = False
+    for row in rows:
+        status = str(row["generation_status"] or "")
+        markdown = bytes(row["content_blob"] or b"")
+        md_valid = (
+            status in {"generated", "review_required", "pdf_failed"}
+            and bool(markdown)
+            and int(row["content_length"] or -1) == len(markdown)
+            and str(row["content_checksum"] or "") == hashlib.sha256(markdown).hexdigest()
+        )
+        projection = _cv_projection(conn, row, load_related=False)
+        pdf = bytes(row["pdf_content_blob"] or b"")
+        pdf_valid = (
+            bool(pdf)
+            and int(row["pdf_content_length"] or -1) == len(pdf)
+            and str(row["pdf_content_checksum"] or "") == hashlib.sha256(pdf).hexdigest()
+            and projection.get("evidence_state") == "passed"
+        )
+        has_archive_artifact = has_archive_artifact or md_valid or pdf_valid
+        if accepted_version_id is None and status == "generated" and md_valid:
+            accepted_version_id = str(row["version_id"])
+            accepted_pdf_valid = pdf_valid
+    return {
+        "current_cv_version_id": accepted_version_id,
+        "latest_cv_generation_status": latest_status,
+        "capabilities": {
+            "download_md": accepted_version_id is not None,
+            "download_pdf": accepted_pdf_valid,
+            "download_zip": has_archive_artifact,
+        },
+    }
 
 
 def _batch_cv_projections(
@@ -16307,8 +16370,9 @@ def get_cv_pdf_download(version_id: str, *_args: Any, **_kwargs: Any) -> dict[st
         row = conn.execute(
             "SELECT * FROM cv_versions WHERE version_id=?", (version_id,)
         ).fetchone()
-    if row is None or str(row["generation_status"]) not in {"generated", "review_required"}:
-        return None
+        if row is None or str(row["generation_status"]) not in {"generated", "review_required"}:
+            return None
+        projected = _cv_projection(conn, row)
     content = bytes(row["pdf_content_blob"] or b"")
     if (
         not content
@@ -16316,6 +16380,8 @@ def get_cv_pdf_download(version_id: str, *_args: Any, **_kwargs: Any) -> dict[st
         or str(row["pdf_content_checksum"] or "") != hashlib.sha256(content).hexdigest()
     ):
         raise ValueError("pdf_artifact_integrity_mismatch")
+    if str(projected.get("evidence_state") or "") != "passed":
+        raise ValueError("pdf_render_proof_mismatch")
     return {
         "version_id": version_id,
         "content": content,

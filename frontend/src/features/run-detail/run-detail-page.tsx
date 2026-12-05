@@ -33,11 +33,22 @@ import {
 import { setJobBookmark, clearJobBookmark, setJobInterest, clearJobInterest } from "../job-evaluation/api";
 import { getInterestRatingDisabledReason, InterestRating } from "../job-evaluation/components/InterestRating";
 import { PipelineOutcome } from "../job-evaluation/components/PipelineOutcome";
-import { FitEvidenceDrawer } from "../job-evaluation/components/FitEvidenceDrawer";
-import { applyCvReviewAction, fetchCvPreview, fetchCvReviewResource, downloadCvVersion, regenerateCvVersion } from "../cv-review/api";
-import { CvReviewAction, CvReviewResource, CvReviewUncertainty } from "../cv-review/types";
-import { hasVerifiedNativeOnePageRender } from "../cv-review/final-artifact-evidence";
+import {
+  downloadCvVersion,
+  downloadCvPdf,
+  downloadJobCvArchive,
+  regenerateCvVersion,
+  resolveJobCvCapabilities,
+} from "../cv-review/api";
+import { CvReviewUncertainty } from "../cv-review/types";
 import { notificationStore } from "../../lib/notifications";
+import {
+  VISIBLE_PIPELINE_STAGES,
+  mergeCvJobsResponses,
+  projectVisibleProgress,
+  projectVisibleStages,
+  resolveVisibleDefaultResultsStage,
+} from "./cv-stage-projection";
 import { EventConsole } from "./components/EventConsole";
 import { FilterTabs } from "./components/FilterTabs";
 
@@ -74,15 +85,6 @@ const statusMap: Record<string, { variant: StatusVariant; label: string }> = {
   cancelled: { variant: "neutral", label: "Cancelled" },
 };
 
-const PIPELINE_STAGES: { stage_id: RunStageId; label: string; ordinal: number }[] = [
-  { stage_id: "enrichment", label: "Enrichment", ordinal: 1 },
-  { stage_id: "screening", label: "Screening", ordinal: 2 },
-  { stage_id: "shortlisting", label: "Shortlisting", ordinal: 3 },
-  { stage_id: "ranking", label: "Ranking", ordinal: 4 },
-  { stage_id: "cv-analysis", label: "CV Analysis", ordinal: 5 },
-  { stage_id: "cv-generation", label: "CV Generation", ordinal: 6 },
-];
-
 const PAGE_SIZE_OPTIONS = [10, 20, 50];
 export const RESULTS_FILTER_DEBOUNCE_MS = 1000;
 const MAX_EVENT_PAGE_DRAIN = 100;
@@ -94,7 +96,7 @@ export function isTerminalRunStatus(status: string): boolean {
 export function resolveDefaultResultsStage(
   run?: Pick<PipelineRunResource, "default_results_stage"> | null
 ): RunStageId {
-  return run?.default_results_stage || "ranking";
+  return resolveVisibleDefaultResultsStage(run);
 }
 
 export function shouldLoadRunJobs(run: PipelineRunResource | null): boolean {
@@ -132,122 +134,13 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
   // Confirmation dialog
   const [confirmAction, setConfirmAction] = useState<"cancel" | "archive" | "unarchive" | null>(null);
 
-  // CV Preview dialog state
-  const [previewOpen, setPreviewOpen] = useState(false);
-  const [previewLoading, setPreviewLoading] = useState(false);
-  const [previewError, setPreviewError] = useState<string | null>(null);
-  const [previewContent, setPreviewContent] = useState("");
-  const [previewTitle, setPreviewTitle] = useState("");
-
-  // CV Regenerate dialog state
+  // CV Regenerate & download state
   const [regenerateJob, setRegenerateJob] = useState<RunJobItem | null>(null);
   const [regeneratePrompt, setRegeneratePrompt] = useState("");
   const [regenerating, setRegenerating] = useState(false);
+  const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
   const [selectedJobIds, setSelectedJobIds] = useState<string[]>([]);
-  const [inspectingJob, setInspectingJob] = useState<RunJobItem | null>(null);
-  const [cvReviewJob, setCvReviewJob] = useState<RunJobItem | null>(null);
-  const [cvReview, setCvReview] = useState<CvReviewResource | null>(null);
-  const [cvReviewLoading, setCvReviewLoading] = useState(false);
-  const [cvReviewError, setCvReviewError] = useState<string | null>(null);
-  const [cvReviewAnswer, setCvReviewAnswer] = useState("");
-  const [cvReviewUncertaintyId, setCvReviewUncertaintyId] = useState<string | null>(null);
-  const [cvReviewSubmitting, setCvReviewSubmitting] = useState(false);
 
-  const handleInspect = (job: RunJobItem) => {
-    const rawAttrs = (job.attributes || {}) as Record<string, any>;
-    const projectedJob: RunJobItem = {
-      ...job,
-      attributes: {
-        ...rawAttrs,
-        reasons: rawAttrs.reasons || (job.reason_code ? [job.reason_code] : []),
-        fit_factor_results:
-          rawAttrs.fit_factor_results ||
-          (job as any).evidence?.fit_factor_results ||
-          (job as any).evidence ||
-          {},
-      },
-    };
-    setInspectingJob(projectedJob);
-  };
-
-  const handleOpenCvReview = async (job: RunJobItem) => {
-    setCvReviewJob(job);
-    setCvReview(null);
-    setCvReviewError(null);
-    setCvReviewAnswer("");
-    setCvReviewUncertaintyId(null);
-    setCvReviewLoading(true);
-    try {
-      const resource = await fetchCvReviewResource(runId, job.run_job_id);
-      setCvReview(resource);
-      setCvReviewUncertaintyId(getPendingCvReviewUncertainty(resource.uncertainties)?.uncertainty_id || null);
-    } catch (err: any) {
-      setCvReviewError(err.message || "Failed to load CV review.");
-    } finally {
-      setCvReviewLoading(false);
-    }
-  };
-
-  const handleCvReviewAction = async (action: CvReviewAction) => {
-    if (!cvReviewJob || !cvReview) return;
-    const pendingUncertainty = cvReview.uncertainties.find(
-      (uncertainty) => uncertainty.uncertainty_id === cvReviewUncertaintyId
-    ) || getPendingCvReviewUncertainty(cvReview.uncertainties);
-    if (!pendingUncertainty) {
-      setCvReviewError("All review uncertainties are already resolved.");
-      return;
-    }
-    const allowedActions = pendingUncertainty.allowed_actions || cvReview.allowed_actions;
-    if (!pendingUncertainty.is_actionable && pendingUncertainty.is_actionable !== undefined) {
-      setCvReviewError("This uncertainty is already resolved.");
-      return;
-    }
-    if (!allowedActions.includes(action)) {
-      setCvReviewError("Action is not allowed for this uncertainty.");
-      return;
-    }
-    if (action === "RESOLVE_WITH_ANSWER" && !cvReviewAnswer.trim()) {
-      setCvReviewError("Answer required for this action.");
-      return;
-    }
-    setCvReviewSubmitting(true);
-    setCvReviewError(null);
-    try {
-      const refreshed = await applyCvReviewAction(runId, cvReviewJob.run_job_id, {
-        review_item_id: cvReview.review_item_id,
-        uncertainty_id: pendingUncertainty.uncertainty_id,
-        resolution_key: pendingUncertainty.resolution_key || cvReview.resolution_key,
-        review_revision: cvReview.review_revision,
-        action,
-        answer_text: action === "RESOLVE_WITH_ANSWER" ? cvReviewAnswer.trim() : null,
-      });
-      setCvReview(refreshed.refresh_required
-        ? await fetchCvReviewResource(runId, cvReviewJob.run_job_id)
-        : refreshed);
-      setCvReviewUncertaintyId(null);
-      await loadJobs(jobsPage, jobsPageSize, true);
-      setCvReviewAnswer("");
-    } catch (err: any) {
-      if (err?.status === 409 && cvReviewJob) {
-        try {
-          const current = await fetchCvReviewResource(runId, cvReviewJob.run_job_id);
-          setCvReview(current);
-          setCvReviewUncertaintyId(getPendingCvReviewUncertainty(current.uncertainties)?.uncertainty_id || null);
-          setCvReviewAnswer("");
-          setCvReviewError("Review changed in another tab. Current review state loaded.");
-          return;
-        } catch (refreshErr: any) {
-          setCvReviewError(refreshErr.message || err.message || "CV review action failed.");
-          return;
-        }
-      }
-      setCvReviewError(err.message || "CV review action failed.");
-    } finally {
-      setCvReviewSubmitting(false);
-    }
-  };
-
-  // Jobs state & filters
   const [jobs, setJobs] = useState<RunJobItem[]>(initialJobs || []);
   const [jobsLoading, setJobsLoading] = useState(false);
   const [jobsError, setJobsError] = useState<string | null>(null);
@@ -393,7 +286,13 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
       if (!quiet) setJobsError(null);
 
       try {
-        const res = await fetchRunJobs(runId, {
+        const shouldAlsoQueryAnalysis =
+          stageFilter === "cv-generation" &&
+          (!run?.stages ||
+            run.stages.some((st) => st.stage_id === "cv-analysis") ||
+            run.default_results_stage === "cv-analysis");
+
+        const queryParams = {
           page: targetPage,
           page_size: targetSize,
           stage: stageFilter,
@@ -403,7 +302,29 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
           job_title_include: activeJobTitleInclude,
           job_title_exclude: activeJobTitleExclude,
           signal: controller?.signal,
-        });
+        };
+
+        let res: Awaited<ReturnType<typeof fetchRunJobs>>;
+        if (shouldAlsoQueryAnalysis) {
+          const [genSettled, analysisSettled] = await Promise.allSettled([
+            fetchRunJobs(runId, queryParams),
+            fetchRunJobs(runId, { ...queryParams, stage: "cv-analysis" }),
+          ]);
+          if (genSettled.status === "rejected") {
+            if (analysisSettled.status === "fulfilled") {
+              res = mergeCvJobsResponses(analysisSettled.value, null);
+            } else {
+              throw genSettled.reason;
+            }
+          } else {
+            res = mergeCvJobsResponses(
+              genSettled.value,
+              analysisSettled.status === "fulfilled" ? analysisSettled.value : null
+            );
+          }
+        } else {
+          res = await fetchRunJobs(runId, queryParams);
+        }
 
         // Stale response rejection: only latest request identity may update jobs state
         if (!mountedRef.current || requestId !== jobsRequestIdRef.current || jobsKeyRef.current !== queryKey) {
@@ -793,28 +714,12 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
     }
   };
 
-  // View CV Preview
-  const handleViewCv = async (job: RunJobItem) => {
-    const versionId = String(job.current_cv_version_id || "");
-    if (!versionId) return;
-    setPreviewTitle((job.title || "Job") + " — CV Preview");
-    setPreviewOpen(true);
-    setPreviewLoading(true);
-    setPreviewError(null);
-    try {
-      const res = await fetchCvPreview(versionId);
-      setPreviewContent(res.content);
-    } catch (err: any) {
-      setPreviewError(err.message || "Failed to load CV preview.");
-    } finally {
-      setPreviewLoading(false);
-    }
-  };
-
-  // Download CV
   const handleDownloadCv = async (job: RunJobItem) => {
+    const caps = resolveJobCvCapabilities(job);
     const versionId = String(job.current_cv_version_id || "");
-    if (!versionId) return;
+    if (!caps.mdAvailable || !versionId) return;
+    const key = `${job.run_job_id}:md`;
+    setDownloadingKey(key);
     try {
       await downloadCvVersion(versionId, "cv-" + job.run_job_id.slice(0, 8) + ".md");
     } catch (err: any) {
@@ -824,6 +729,47 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
         title: "Download failed",
         message: err.message || "Could not download CV.",
       });
+    } finally {
+      setDownloadingKey((curr) => (curr === key ? null : curr));
+    }
+  };
+
+  const handleDownloadCvPdf = async (job: RunJobItem) => {
+    const caps = resolveJobCvCapabilities(job);
+    const versionId = String(job.current_cv_version_id || "");
+    if (!caps.pdfAvailable || !versionId) return;
+    const key = `${job.run_job_id}:pdf`;
+    setDownloadingKey(key);
+    try {
+      await downloadCvPdf(versionId, `cv-${job.run_job_id.slice(0, 8)}.pdf`);
+    } catch (err: any) {
+      notificationStore.notify({
+        dedupe: "cv:pdf:err:" + versionId,
+        type: "error",
+        title: "PDF download failed",
+        message: err.message || "PDF is not available for this CV.",
+      });
+    } finally {
+      setDownloadingKey((curr) => (curr === key ? null : curr));
+    }
+  };
+
+  const handleDownloadCvArchive = async (job: RunJobItem) => {
+    const caps = resolveJobCvCapabilities(job);
+    if (!caps.zipAvailable) return;
+    const key = `${job.run_job_id}:zip`;
+    setDownloadingKey(key);
+    try {
+      await downloadJobCvArchive(runId, job.run_job_id);
+    } catch (err: any) {
+      notificationStore.notify({
+        dedupe: "cv:zip:err:" + job.run_job_id,
+        type: "error",
+        title: "CV archive download failed",
+        message: err.message || "Could not download CV archive.",
+      });
+    } finally {
+      setDownloadingKey((curr) => (curr === key ? null : curr));
     }
   };
 
@@ -956,6 +902,23 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
       setSelectedJobIds(Array.from(combined));
     }
   };
+  const visibleStages = useMemo(
+    () =>
+      projectVisibleStages(run?.stages, {
+        run,
+        cvJobs: stageFilter === "cv-generation" ? jobs : undefined,
+      }),
+    [run, stageFilter, jobs]
+  );
+  const visibleProgress = useMemo(
+    () => projectVisibleProgress(run, visibleStages),
+    [run, visibleStages]
+  );
+  const cvStageProjection = useMemo(
+    () => visibleStages.find((st) => st.stage_id === "cv-generation") || null,
+    [visibleStages]
+  );
+
   if (loading) {
     return <LoadingState message="Loading run details..." />;
   }
@@ -1209,6 +1172,14 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
               <dt>Status Detail</dt>
               <dd style={{ overflowWrap: "anywhere", wordBreak: "break-word" }}>{run.status_detail || "—"}</dd>
             </div>
+            {run.stages && run.stages.length > 0 && (
+              <div className="detail-item">
+                <dt>Stage Progress</dt>
+                <dd data-visible-progress={`${visibleProgress.completed}/${visibleProgress.total}`}>
+                  {visibleProgress.completed} / {visibleProgress.total} stages
+                </dd>
+              </div>
+            )}
           </dl>
         </div>
       </details>
@@ -1304,7 +1275,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
             <div className="stage-filter" style={{ width: "100%" }}>
               <FilterTabs
                 className="pipeline-stage-tabs"
-                items={PIPELINE_STAGES.map(({ stage_id, label }) => ({ id: stage_id, label, dataAttribute: "data-pipeline-stage" }))}
+                items={VISIBLE_PIPELINE_STAGES.map(({ stage_id, label }) => ({ id: stage_id, label, dataAttribute: "data-pipeline-stage" }))}
                 activeId={stageFilter}
                 ariaLabel="Pipeline stages"
                 panelId="run-results-panel"
@@ -1414,6 +1385,37 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
           </div>
           {/* Run Panel with Selection Banner, Table, and Pagination */}
           <div className="run-panel" id="run-results-panel" role="tabpanel" aria-label="Pipeline results">
+            {stageFilter === "cv-generation" && cvStageProjection && (
+              <div
+                className="cv-stage-summary"
+                role="status"
+                aria-live="polite"
+                data-backend-stages={cvStageProjection.backend_stage_ids.join(",")}
+              >
+                <StatusBadge
+                  status={
+                    cvStageProjection.status === "succeeded"
+                      ? "success"
+                      : cvStageProjection.status === "running"
+                      ? "info"
+                      : cvStageProjection.status === "failed"
+                      ? "danger"
+                      : cvStageProjection.status === "partial" || cvStageProjection.status === "warning"
+                      ? "warn"
+                      : "neutral"
+                  }
+                  label={cvStageProjection.display_label || cvStageProjection.label}
+                />
+                {cvStageProjection.detail && (
+                  <span className="cv-stage-summary-detail">{cvStageProjection.detail}</span>
+                )}
+                {cvStageProjection.recomputed_counts && (
+                  <span className="cv-stage-summary-counts">
+                    {cvStageProjection.recomputed_counts.passed} passed · {cvStageProjection.recomputed_counts.rejected} rejected
+                  </span>
+                )}
+              </div>
+            )}
             {selectedJobIds.length > 0 && (
               <div className="run-selection">
                 <div className="run-selection-copy">
@@ -1461,18 +1463,21 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
                       ) : (
                         jobs.map((item) => {
                           const appUrl = getJobApplicationUrl(item);
-                          const hasCv = Boolean(item.current_cv_version_id || (item.cv_versions_count && item.cv_versions_count > 0));
-                          const reviewAvailable = Boolean(
-                            item.capabilities?.review_cv
-                              ?? item.review_capability?.available
-                              ?? false
-                          );
+                          const jobTitle = item.title || "Job";
+                          const cvCaps = resolveJobCvCapabilities(item);
                           const currentRating = typeof item.rating === "number" ? item.rating : item.interest_rating || 0;
                           const isBookmarked = Boolean(item.bookmarked);
-                          const cvCanRegenerate = Boolean(item.capabilities?.regenerate_cv ?? hasCv);
                           const isSelected = selectedJobIds.includes(item.run_job_id);
-
-
+                          const showCvRowActions =
+                            stageFilter === "cv-generation" ||
+                            cvCaps.hasAnyArtifacts ||
+                            cvCaps.mdAvailable ||
+                            cvCaps.pdfAvailable ||
+                            cvCaps.zipAvailable ||
+                            cvCaps.regenerateAvailable;
+                          const pdfBusy = downloadingKey === `${item.run_job_id}:pdf`;
+                          const mdBusy = downloadingKey === `${item.run_job_id}:md`;
+                          const zipBusy = downloadingKey === `${item.run_job_id}:zip`;
 
                           return (
                             <tr key={item.run_job_id} className={isSelected ? "is-selected" : undefined}>
@@ -1510,12 +1515,12 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
                                       disabled={item.capabilities?.rate === false}
                                       disabledReason={getInterestRatingDisabledReason(item)}
                                       onChange={(newRating) => handleRateJob(item, newRating)}
-                                      ariaLabelPrefix={`Application Interest for ${item.title || "Job"}`}
+                                      ariaLabelPrefix={`Application Interest for ${jobTitle}`}
                                     />
                                     <button
                                       type="button"
                                       className="small-action bookmark-btn"
-                                      aria-label={isBookmarked ? "Remove Bookmark" : "Bookmark Job"}
+                                      aria-label={isBookmarked ? `Bookmarked — remove ${jobTitle}` : `Bookmark ${jobTitle}`}
                                       aria-pressed={isBookmarked}
                                       onClick={() => handleToggleBookmark(item)}
                                     >
@@ -1524,48 +1529,59 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
                                       </svg>
                                       <span>{isBookmarked ? "Bookmarked" : "Bookmark"}</span>
                                     </button>
-                                    <Button
-                                      size="compact"
-                                      variant="secondary"
-                                      onClick={() => handleInspect(item)}
-                                      aria-label={`Inspect fit evidence for ${item.title || "Job"}`}
-                                    >
-                                      Evidence
-                                    </Button>
-                                    {reviewAvailable && (
-                                      <Button
-                                        size="compact"
-                                        variant="secondary"
-                                        onClick={() => handleOpenCvReview(item)}
-                                        aria-label={`Review CV evidence for ${item.title || "Job"}`}
-                                      >
-                                        CV Review
-                                      </Button>
-                                    )}
                                   </div>
 
                                   {/* CV Actions */}
-                                  {hasCv && (
-                                    <div className="job-action-row">
+                                  {showCvRowActions && (
+                                    <div className="job-action-row" role="group" aria-label={`CV actions for ${jobTitle}`}>
                                       <button
                                         type="button"
                                         className="small-action"
-                                        onClick={() => handleViewCv(item)}
+                                        onClick={() => handleDownloadCvPdf(item)}
+                                        disabled={!cvCaps.pdfAvailable || pdfBusy}
+                                        title={cvCaps.pdfUnavailableReason}
+                                        aria-label={
+                                          cvCaps.pdfAvailable
+                                            ? `PDF download for ${jobTitle}`
+                                            : `PDF unavailable for ${jobTitle}`
+                                        }
                                       >
-                                        View CV
+                                        PDF
                                       </button>
                                       <button
                                         type="button"
                                         className="small-action"
                                         onClick={() => handleDownloadCv(item)}
+                                        disabled={!cvCaps.mdAvailable || mdBusy}
+                                        title={cvCaps.mdUnavailableReason}
+                                        aria-label={
+                                          cvCaps.mdAvailable
+                                            ? `MD download for ${jobTitle}`
+                                            : `MD unavailable for ${jobTitle}`
+                                        }
                                       >
-                                        Download CV
+                                        MD
                                       </button>
-                                      {cvCanRegenerate && (
+                                      <button
+                                        type="button"
+                                        className="small-action"
+                                        onClick={() => handleDownloadCvArchive(item)}
+                                        disabled={!cvCaps.zipAvailable || zipBusy}
+                                        title={cvCaps.zipUnavailableReason}
+                                        aria-label={
+                                          cvCaps.zipAvailable
+                                            ? `ZIP archive for ${jobTitle}`
+                                            : `ZIP unavailable for ${jobTitle}`
+                                        }
+                                      >
+                                        ZIP
+                                      </button>
+                                      {cvCaps.regenerateAvailable && (
                                         <button
                                           type="button"
-                                          className="small-action"
+                                          className="small-action small-action-secondary"
                                           onClick={() => handleOpenRegenerate(item)}
+                                          aria-label={`Regenerate CV for ${jobTitle}`}
                                         >
                                           Regenerate CV
                                         </button>
@@ -1691,127 +1707,6 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
         </div>
       </details>
 
-      {/* CV Preview Dialog */}
-      <Dialog
-        open={previewOpen}
-        onClose={() => setPreviewOpen(false)}
-        title={previewTitle || "CV Preview"}
-        description="Review generated content without downloading a file."
-        footer={
-          <Button variant="primary" onClick={() => setPreviewOpen(false)}>
-            Close
-          </Button>
-        }
-      >
-        {previewLoading && <LoadingState message="Loading CV preview..." />}
-        {previewError && <div className="notice error">{previewError}</div>}
-        {!previewLoading && !previewError && (
-          <pre
-            style={{
-              padding: 16,
-              background: "var(--surface-2)",
-              border: "1px solid var(--border)",
-              borderRadius: "var(--radius-md)",
-              fontFamily: "var(--font-mono)",
-              fontSize: 13,
-              whiteSpace: "pre-wrap",
-              maxHeight: "60vh",
-              overflowY: "auto",
-            }}
-          >
-            {previewContent}
-          </pre>
-        )}
-      </Dialog>
-
-      <Dialog
-        open={cvReviewJob !== null}
-        onClose={() => setCvReviewJob(null)}
-        title={cvReviewJob ? `CV Review · ${cvReviewJob.title || "Job"}` : "CV Review"}
-        description="Backend-owned lifecycle, uncertainty, and final-artifact evidence."
-        footer={<Button variant="primary" onClick={() => setCvReviewJob(null)}>Close</Button>}
-      >
-        {cvReviewLoading && <LoadingState message="Loading CV review..." />}
-        {cvReviewError && <div className="notice error" role="alert">{cvReviewError}</div>}
-        {!cvReviewLoading && cvReview && (
-          <div style={{ display: "grid", gap: 12 }}>
-            <div role="status" aria-live="polite"><strong>Status: </strong>{cvReview.status.replaceAll("_", " ")}</div>
-            {cvReview.final_artifact_evidence && (
-              <div role="status" aria-label="Final artifact proof">
-                <strong>Final artifact: </strong>
-                {hasVerifiedNativeOnePageRender(cvReview.final_artifact_evidence, {
-                  artifactVersionId: cvReview.cv_version_id,
-                  contentChecksum: cvReview.cv_version?.content_checksum,
-                })
-                  ? "verified · 1 page · native render passed"
-                  : "proof unavailable or not accepted"}
-              </div>
-            )}
-            {cvReview.uncertainties.length > 0 && (
-              <section aria-label="Qualification evidence">
-                <strong>Qualification evidence</strong>
-                <ul style={{ margin: "6px 0 0", paddingLeft: 20 }}>
-                  {cvReview.uncertainties.map((uncertainty, index) => (
-                    <li key={uncertainty.uncertainty_id || `${uncertainty.resolution_key}-${index}`}>
-                      <label style={{ display: "grid", gap: 4 }}>
-                        <span style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
-                          <input
-                            type="radio"
-                            name="cv-review-uncertainty"
-                            checked={uncertainty.uncertainty_id === cvReviewUncertaintyId}
-                            disabled={uncertainty.is_actionable === false}
-                            onChange={() => {
-                              setCvReviewUncertaintyId(uncertainty.uncertainty_id || null);
-                              setCvReviewAnswer("");
-                            }}
-                          />
-                          <strong>{uncertainty.affected_fact || uncertainty.qualifier || "Unresolved requirement"}</strong>
-                        </span>
-                        <span>{uncertainty.question || uncertainty.message || "Question unavailable"}</span>
-                        {uncertainty.is_actionable === false && (
-                          <span role="status" style={{ color: "var(--muted)" }}>
-                            Resolved: {uncertainty.resolution_status || uncertainty.resolution_action || "read-only"}
-                          </span>
-                        )}
-                        {uncertainty.recommended_disposition && (
-                          <span style={{ color: "var(--muted)" }}>Recommended: {uncertainty.recommended_disposition}</span>
-                        )}
-                      </label>
-                    </li>
-                  ))}
-                </ul>
-              </section>
-            )}
-            {((cvReview.uncertainties.find((item) => item.uncertainty_id === cvReviewUncertaintyId)?.allowed_actions)
-              || getPendingCvReviewUncertainty(cvReview.uncertainties)?.allowed_actions
-              || cvReview.allowed_actions).includes("RESOLVE_WITH_ANSWER") && (
-              <Field
-                label="Answer"
-                value={cvReviewAnswer}
-                onChange={(event) => setCvReviewAnswer(event.target.value)}
-                placeholder="Provide evidence-backed answer"
-                disabled={cvReviewSubmitting}
-              />
-            )}
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-              {(cvReview.uncertainties.find((item) => item.uncertainty_id === cvReviewUncertaintyId)?.allowed_actions
-                || getPendingCvReviewUncertainty(cvReview.uncertainties)?.allowed_actions
-                || cvReview.allowed_actions).map((action) => (
-                <Button
-                  key={action}
-                  variant={action === "OVERRIDE_BLOCK" ? "danger" : "secondary"}
-                  onClick={() => handleCvReviewAction(action)}
-                  loading={cvReviewSubmitting}
-                  disabled={cvReviewSubmitting}
-                >
-                  {action === "RESOLVE_WITH_ANSWER" ? "Resolve with answer" : action === "CONFIRM_OMIT" ? "Confirm omit" : "Override block"}
-                </Button>
-              ))}
-            </div>
-          </div>
-        )}
-      </Dialog>
-
       {/* CV Regenerate Prompt Dialog */}
       <Dialog
         open={regenerateJob !== null}
@@ -1889,11 +1784,6 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
         </div>
       </Dialog>
 
-      <FitEvidenceDrawer
-        job={inspectingJob}
-        open={inspectingJob !== null}
-        onClose={() => setInspectingJob(null)}
-      />
     </div>
   );
 };

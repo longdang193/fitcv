@@ -356,12 +356,17 @@ def test_technical_failure_resumes_from_persisted_agent_outputs(tmp_path, monkey
 
     failed = runtime.run_cv_workflow(**kwargs)
     assert failed["outcome"] == "technical_failure"
+    assert failed["attempt_id"]
     assert (tmp_path / "job_review.md").exists()
     assert (tmp_path / "cv.md").exists()
+    archived_draft = tmp_path / "drafts" / failed["input_fingerprint"] / failed["attempt_id"] / "round-001.md"
+    assert archived_draft.read_text(encoding="utf-8").startswith("# Candidate")
     assert calls == ["research", "compose", "validate"]
 
     resumed = runtime.run_cv_workflow(**kwargs)
     assert resumed["outcome"] == "accepted"
+    assert resumed["attempt_id"] == failed["attempt_id"]
+    assert archived_draft.read_text(encoding="utf-8").startswith("# Candidate")
     assert calls == ["research", "compose", "validate", "validate"]
 
 
@@ -520,10 +525,14 @@ def test_explicit_regeneration_reuses_research_but_bypasses_terminal_draft(tmp_p
 
     monkeypatch.setattr(runtime, "_invoke_agent", invoke)
     kwargs = {"job": {"job_id": "regen-1", "title": "Analyst", "description": "Build reports."}, "profile": {}, "config": {}, "artifact_dir": tmp_path}
-    assert runtime.run_cv_workflow(**kwargs)["outcome"] == "review_required"
+    first = runtime.run_cv_workflow(**kwargs)
+    assert first["outcome"] == "review_required"
     result = runtime.run_cv_workflow(**kwargs, force_regenerate=True)
     assert result["outcome"] == "review_required"
     assert result["cv_markdown"].endswith("Improved grounded draft.")
+    assert result["attempt_id"] != first["attempt_id"]
+    assert (tmp_path / "drafts" / first["input_fingerprint"] / first["attempt_id"] / "round-001.md").exists()
+    assert (tmp_path / "drafts" / result["input_fingerprint"] / result["attempt_id"] / "round-001.md").exists()
     assert calls == ["research", "compose", "validate", "compose", "validate"]
 
 
@@ -570,6 +579,38 @@ def test_round_exhaustion_preserves_latest_draft_and_validator_feedback() -> Non
     assert result["corrections"] == [correction]
     assert result["revision_count"] == 1
 
+
+def test_runtime_archives_each_round_and_terminal_review_state(tmp_path, monkeypatch) -> None:
+    from fitcv.cv_workflow import runtime
+
+    compose_count = 0
+
+    def invoke(prompt_id, _state, _config, **_kwargs):
+        nonlocal compose_count
+        if "compose" in prompt_id:
+            compose_count += 1
+            return {"text": f"# Candidate\n\n## Summary\nDraft {compose_count}."}
+        if "validate" in prompt_id:
+            return {"verdict": "REVISE", "corrections": [f"Use verified evidence {compose_count}."], "warnings": []}
+        return {"text": "# Review\n\nJD supplied."}
+
+    monkeypatch.setattr(runtime, "_invoke_agent", invoke)
+    result = runtime.run_cv_workflow(
+        job={"job_id": "draft-archive", "title": "Analyst", "description": "Build reports."},
+        profile={"name": "Candidate"},
+        config={"cv": {"workflow": {"max_rounds": 2}}},
+        artifact_dir=tmp_path,
+    )
+
+    draft_dir = tmp_path / "drafts" / result["input_fingerprint"] / result["attempt_id"]
+    assert sorted(path.name for path in draft_dir.glob("round-*.md")) == ["round-001.md", "round-002.md"]
+    assert "Draft 1." in (draft_dir / "round-001.md").read_text(encoding="utf-8")
+    assert "Draft 2." in (draft_dir / "round-002.md").read_text(encoding="utf-8")
+    terminal = __import__("json").loads((draft_dir / "terminal.json").read_text(encoding="utf-8"))
+    assert terminal["outcome"] == "review_required"
+    assert terminal["verdict"] == "REVISE"
+    assert terminal["round"] == 2
+    assert terminal["corrections"] == ["Use verified evidence 2."]
 
 def test_pass_with_corrections_is_not_accepted_until_corrected() -> None:
     drafts = iter(["# Candidate\n\n## Summary\nIncomplete draft.", "# Candidate\n\n## Summary\nVerified complete draft."])

@@ -71,6 +71,7 @@ def _native_one_page_render_acceptance() -> dict[str, object]:
         "render_status": "pass",
         "page_count": 1,
         "page_fit_status": "pass",
+        "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
         "artifact_pdf_path": str(pdf_path),
         "artifact_checksum": hashlib.sha256(pdf_bytes).hexdigest(),
         "content_sha256": "b" * 64,
@@ -5799,6 +5800,78 @@ def test_cv_history_download_and_regenerate_contract() -> None:
     assert regenerate.json()["data"]["status"] == "queued"
 
 
+def test_job_cv_archive_is_scoped_and_contains_available_markdown_and_pdf() -> None:
+    app = _app()
+    app.state.run_store.get_run_job_fn = lambda run_id, run_job_id: (
+        {"run_id": run_id, "run_job_id": run_job_id} if (run_id, run_job_id) == ("run-1", "job-1") else None
+    )
+    app.state.run_store.list_cv_versions_fn = lambda run_job_id: [
+        {"version_id": "cv-1", "generation_status": "generated"},
+        {"version_id": "cv-2", "generation_status": "review_required"},
+        {"version_id": "cv/../../secret", "generation_status": "generated"},
+        {"version_id": "cv?../../secret", "generation_status": "generated"},
+        {"version_id": "pending", "generation_status": "pending"},
+    ]
+    app.state.run_store.get_cv_download_fn = lambda version_id: {
+        "content": f"# {version_id}\n".encode(),
+    }
+    app.state.run_store.get_cv_pdf_download_fn = lambda version_id: (
+        {"content": f"%PDF {version_id}".encode()} if version_id == "cv-1" else None
+    )
+    client = TestClient(app)
+
+    response = client.get("/runs/run-1/jobs/job-1/cvs.zip")
+    wrong_scope = client.get("/runs/run-2/jobs/job-1/cvs.zip")
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/zip"
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        names = archive.namelist()
+        assert len(names) == len(set(names))
+        assert all("/" not in name and "\\" not in name and ".." not in name for name in names)
+        assert set(names) == {"cv-1.md", "cv-1.pdf", "cv-2.md", "cv-secret.md", "cv-secret-2.md"}
+        assert archive.read("cv-2.md") == b"# cv-2\n"
+        assert not any(name.startswith("pending") for name in names)
+    assert wrong_scope.status_code == 404
+    app.state.run_store.list_cv_versions_fn = lambda _run_job_id: []
+    empty = client.get("/runs/run-1/jobs/job-1/cvs.zip")
+    assert empty.status_code == 404
+
+    app.state.run_store.list_cv_versions_fn = lambda _run_job_id: [{"version_id": "bad-cv", "generation_status": "generated"}]
+    app.state.run_store.get_cv_download_fn = lambda _version_id: (_ for _ in ()).throw(ValueError("artifact_integrity_mismatch"))
+    corrupt = client.get("/runs/run-1/jobs/job-1/cvs.zip")
+    assert corrupt.status_code == 409
+    assert corrupt.json()["error"]["code"] == "artifact_not_available"
+
+
+def test_job_cv_archive_isolated_between_run_jobs() -> None:
+    app = _app()
+    app.state.run_store.get_run_job_fn = lambda run_id, run_job_id: (
+        {"run_id": run_id, "run_job_id": run_job_id}
+        if run_id == "run-1" and run_job_id in {"job-1", "job-2"}
+        else None
+    )
+    app.state.run_store.list_cv_versions_fn = lambda run_job_id: [
+        {"version_id": f"{run_job_id}-cv", "generation_status": "generated"}
+    ]
+    app.state.run_store.get_cv_download_fn = lambda version_id: {"content": version_id.encode()}
+    app.state.run_store.get_cv_pdf_download_fn = lambda _version_id: None
+    client = TestClient(app)
+
+    archives = {
+        run_job_id: client.get(f"/runs/run-1/jobs/{run_job_id}/cvs.zip")
+        for run_job_id in ("job-1", "job-2")
+    }
+
+    contents = {}
+    for run_job_id, response in archives.items():
+        assert response.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+            entries = archive.namelist()
+            assert len(entries) == 1
+            contents[run_job_id] = archive.read(entries[0])
+    assert contents == {"job-1": b"job-1-cv", "job-2": b"job-2-cv"}
+
 def test_cv_pdf_download_contract() -> None:
     app = _app()
     app.state.run_store.get_cv_pdf_download_fn = lambda version_id: {
@@ -6397,6 +6470,31 @@ def test_patch_pipeline_settings_uses_atomic_mutation() -> None:
     mutate.assert_called_once_with(changes=changes, updated_by="admin")
     assert resp.json()["data"]["values"]["pipeline.final_top_n"] == 8
 
+def test_pipeline_settings_accepts_and_persists_max_rounds() -> None:
+    client = TestClient(_app())
+    current = client.get("/settings/pipeline")
+    assert current.status_code == 200
+    assert current.json()["data"]["values"]["cv.workflow.max_rounds"] == 3
+
+    saved = client.patch(
+        "/settings/pipeline",
+        json={
+            "changes": {"cv.workflow.max_rounds": 5},
+            "expected_revision": current.json()["data"]["revision"],
+        },
+    )
+    assert saved.status_code == 200
+    assert saved.json()["data"]["values"]["cv.workflow.max_rounds"] == 5
+    assert client.get("/settings/pipeline").json()["data"]["values"]["cv.workflow.max_rounds"] == 5
+
+def test_pipeline_settings_rejects_invalid_max_rounds() -> None:
+    response = TestClient(_app()).patch(
+        "/settings/pipeline",
+        json={"changes": {"cv.workflow.max_rounds": 0}},
+    )
+
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "validation_failed"
 
 def test_patch_pipeline_settings_rejects_excluded_key() -> None:
     resp = TestClient(_app()).patch(
@@ -8796,7 +8894,7 @@ def test_review_finalize_replaces_same_artifact_identity_in_sqlite(tmp_path, mon
         "markdown_full": "# Grounded CV",
         "content_acceptance": True,
         "page_fit_status": "pass",
-        "render_acceptance": {"page_count": 1, "page_fit_status": "pass"},
+        "render_acceptance": _native_one_page_render_acceptance(),
     }
 
     first = _finalize_review_draft_as_cv_artifact(
@@ -9149,7 +9247,7 @@ def test_admin_run_cv_review_action_approve_as_is_finalizes_cv_artifact() -> Non
                             "markdown_final": "# Candidate\n\nDraft",
                             "content_acceptance": True,
                             "page_fit_status": "pass",
-                        "render_acceptance": {"page_count": 1, "page_fit_status": "pass"},
+                        "render_acceptance": _native_one_page_render_acceptance(),
                     }
                 ]
             }
@@ -9228,7 +9326,7 @@ def test_admin_run_cv_review_action_approve_as_is_uses_markdown_full_precedence(
                             "markdown_final": "# Candidate\n\nLegacy draft",
                             "content_acceptance": True,
                             "page_fit_status": "pass",
-                        "render_acceptance": {"page_count": 1, "page_fit_status": "pass"},
+                        "render_acceptance": _native_one_page_render_acceptance(),
                     }
                 ]
             }
@@ -9501,7 +9599,7 @@ def test_admin_run_cv_review_batch_action_applies_and_skips_terminal_rows() -> N
                         "markdown_final": "# DE1\n\nAccepted draft",
                         "content_acceptance": True,
                         "page_fit_status": "pass",
-                        "render_acceptance": {"page_count": 1, "page_fit_status": "pass"},
+                        "render_acceptance": _native_one_page_render_acceptance(),
                     },
                     {"job_url": "https://example.com/job-2", "job_title": "DE2", "status": "review_required"},
                 ],
@@ -9798,7 +9896,7 @@ def test_admin_run_cv_review_batch_action_finalize_path_no_longer_needs_zero_cv_
                         "markdown_final": "# DE1\n\nAccepted draft",
                         "content_acceptance": True,
                         "page_fit_status": "pass",
-                        "render_acceptance": {"page_count": 1, "page_fit_status": "pass"},
+                        "render_acceptance": _native_one_page_render_acceptance(),
                     },
                 ],
             }

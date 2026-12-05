@@ -185,9 +185,13 @@ export interface RunJobItem {
   bookmarked?: boolean;
   bookmark_id?: string | null;
   interest_rating?: number | null;
+  current_cv_version_id?: string | null;
   cv_versions_count?: number;
   latest_cv_generation_status?: string | null;
   latest_cv_review_state?: string | null;
+  pdf_status?: string | null;
+  final_artifact_evidence?: Record<string, unknown> | null;
+  stage_summaries?: Array<{ stage_id: RunStageId; status: string }>;
   ai_score?: number | null;
   score_status?: ScoreStatus | string | null;
   failure_code?: string | null;
@@ -198,6 +202,12 @@ export interface RunJobItem {
     interest?: boolean;
     cv_view?: boolean;
     cv_generate?: boolean;
+    download_cv?: boolean;
+    download_md?: boolean;
+    download_pdf?: boolean;
+    download_zip?: boolean;
+    regenerate_cv?: boolean;
+    regenerate?: boolean;
     review_cv?: boolean;
     [key: string]: unknown;
   };

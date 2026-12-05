@@ -64,6 +64,7 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
   it("uses backend-selected result stage for partial runs", () => {
     expect(resolveDefaultResultsStage({ default_results_stage: "screening" } as PipelineRunResource)).toBe("screening");
     expect(resolveDefaultResultsStage(createMockRun("fallback"))).toBe("ranking");
+    expect(resolveDefaultResultsStage({ default_results_stage: "cv-analysis" } as PipelineRunResource)).toBe("cv-generation");
   });
 
   it("selects first unresolved CV review uncertainty", () => {
@@ -320,7 +321,95 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
       expect(markup).not.toContain("Loading run details...");
     });
 
-    it("renders full-page LoadingState only when initial run detail is absent", () => {
+    it("shows one CV stage, format-specific CV downloads, and secondary regeneration", () => {
+      const job: RunJobItem = {
+        ...createMockJob("job-cv", "Engineer"),
+        current_cv_version_id: "cv-version-1",
+        cv_versions_count: 2,
+        capabilities: {
+          bookmark: true,
+          rate: true,
+          download_md: true,
+          download_pdf: true,
+          download_zip: true,
+          regenerate_cv: true,
+        },
+      };
+      const markup = renderToStaticMarkup(
+        React.createElement(RunDetailPage, {
+          runId: "run-cv-ui",
+          onBack: () => {},
+          initialRun: {
+            ...createMockRun("run-cv-ui", "succeeded"),
+            default_results_stage: "cv-analysis",
+            stages: [
+              { stage_id: "enrichment", label: "Enrichment", ordinal: 1, status: "succeeded" },
+              { stage_id: "screening", label: "Screening", ordinal: 2, status: "succeeded" },
+              { stage_id: "shortlisting", label: "Shortlisting", ordinal: 3, status: "succeeded" },
+              { stage_id: "ranking", label: "Ranking", ordinal: 4, status: "succeeded" },
+              { stage_id: "cv-analysis", label: "CV Analysis", ordinal: 5, status: "succeeded" },
+              { stage_id: "cv-generation", label: "CV Generation", ordinal: 6, status: "succeeded" },
+            ],
+          },
+          initialJobs: [job],
+        })
+      );
+
+      expect(markup).toContain("CV Generation");
+      expect(markup).not.toContain("CV Analysis");
+      expect(markup).toContain('data-visible-progress="5/5"');
+      expect(markup).toContain('data-backend-stages="cv-analysis,cv-generation"');
+      expect(markup).toContain(">PDF</button>");
+      expect(markup).toContain(">MD</button>");
+      expect(markup).toContain(">ZIP</button>");
+      expect(markup).toContain("small-action-secondary");
+      expect(markup).toContain(">Regenerate CV</button>");
+      expect(markup).toContain('aria-label="Bookmark Engineer"');
+      expect(markup).toContain("Application Interest for Engineer");
+      expect(markup).not.toContain("View CV");
+      expect(markup).not.toContain("Download CV");
+      expect(markup).not.toContain("CV Review");
+      expect(markup).not.toContain(">Evidence</button>");
+    });
+
+    it("disables only unavailable artifact formats and keeps Bookmark and interest usable", () => {
+      const pdfFailedJob: RunJobItem = {
+        ...createMockJob("job-pdf-fail", "Platform Engineer"),
+        current_cv_version_id: "cv-version-2",
+        latest_cv_generation_status: "pdf_failed",
+        bookmarked: true,
+        rating: 4,
+        capabilities: {
+          bookmark: true,
+          rate: true,
+          download_md: true,
+          download_pdf: false,
+          download_zip: true,
+          regenerate_cv: false,
+        },
+      };
+      const markup = renderToStaticMarkup(
+        React.createElement(RunDetailPage, {
+          runId: "run-pdf-fail",
+          onBack: () => {},
+          initialRun: {
+            ...createMockRun("run-pdf-fail", "succeeded"),
+            default_results_stage: "cv-generation",
+          },
+          initialJobs: [pdfFailedJob],
+        })
+      );
+
+      expect(markup).toContain('aria-label="PDF unavailable for Platform Engineer"');
+      expect(markup).toMatch(/disabled=""[^>]*aria-label="PDF unavailable for Platform Engineer"|aria-label="PDF unavailable for Platform Engineer"[^>]*disabled=""/);
+      expect(markup).toContain('aria-label="MD download for Platform Engineer"');
+      expect(markup).toContain('aria-label="ZIP archive for Platform Engineer"');
+      expect(markup).toContain('aria-label="Bookmarked — remove Platform Engineer"');
+      expect(markup).toContain("Application Interest for Platform Engineer");
+      expect(markup).not.toContain(">Regenerate CV</button>");
+    });
+
+  it("renders full-page LoadingState only when initial run detail is absent", () => {
       const markup = renderToStaticMarkup(
         React.createElement(RunDetailPage, {
           runId: "run-initial-loading",
@@ -330,6 +419,16 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
 
       expect(markup).toContain("Loading run details...");
       expect(markup).not.toContain('id="jobResultsSearch"');
+    });
+
+    it("declares all React hooks before any conditional early return", () => {
+      const source = readFileSync(new URL("./run-detail-page.tsx", import.meta.url), "utf8");
+      const componentStart = source.indexOf("export const RunDetailPage");
+      const firstEarlyReturn = source.indexOf("if (loading) {", componentStart);
+      expect(componentStart).toBeGreaterThan(-1);
+      expect(firstEarlyReturn).toBeGreaterThan(componentStart);
+      const afterEarlyReturn = source.slice(firstEarlyReturn);
+      expect(afterEarlyReturn).not.toMatch(/\buse(State|Effect|Ref|Callback|Memo)\s*\(/);
     });
   });
 });

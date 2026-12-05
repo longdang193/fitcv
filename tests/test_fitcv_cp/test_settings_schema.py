@@ -1409,18 +1409,20 @@ def test_runtime_limits_page_spec_uses_shared_pacing_and_concurrency_only() -> N
     rows = page["sections"][0]["rows"]
 
     assert rows[0]["key"] == "llm_runtime.request_start_interval_secs"
-    assert [row["id"] for row in rows[1:]] == [
+    assert rows[1]["key"] == "cv.workflow.max_rounds"
+    assert rows[1]["default"] == 3
+    assert [row["id"] for row in rows[2:]] == [
         "runtime-enrichment",
         "runtime-ranking",
         "runtime-cv-analysis",
         "runtime-cv-generation",
     ]
     assert all(row["keys"] == [f"stage_runtime.{stage}.concurrency"] for row, stage in zip(
-        rows[1:],
+        rows[2:],
         ("enrich", "ranking", "cv_analysis", "cv_generation"),
         strict=True,
     ))
-    assert "local CV Analysis" in rows[3]["description"]
+    assert "local CV Analysis" in rows[4]["description"]
 
 
 # ── CV settings schema ────────────────────────────────────────────────────────
@@ -1448,6 +1450,15 @@ def test_cv_settings_defaults():
     assert schema_by_key["cv_preset"]["default"] == "mycvs"
     assert schema_by_key["cv_generation_model"]["default"] == "cx/gpt-5.6-luna"
     assert schema_by_key["cv_max_pages"]["default"] == 2
+
+def test_cv_workflow_rounds_validate_persistable_value_and_propagate_to_config():
+    effective = merge_and_validate_settings({"cv.workflow.max_rounds": "5"})
+    config = {"cv": {"workflow": {"max_rounds": 3}}}
+    apply_settings_to_config(config, effective)
+    assert config["cv"]["workflow"]["max_rounds"] == 5
+    for invalid in (0, True, 1.5, "1.5"):
+        with pytest.raises(ValidationError, match="cv.workflow.max_rounds"):
+            merge_and_validate_settings({"cv.workflow.max_rounds": invalid})
 
 
 def test_cv_settings_types():

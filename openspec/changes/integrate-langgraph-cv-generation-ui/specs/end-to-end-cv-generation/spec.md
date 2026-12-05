@@ -7,7 +7,7 @@ Define the end-to-end execution and user-facing contract for generating, reviewi
 ## ADDED Requirements
 
 ### Requirement: Ranked candidates flow into LangGraph CV generation
-The pipeline SHALL pass final eligible ranked run-jobs, enriched job requirements, and attributable candidate evidence into CV evidence preparation and the configured LangGraph Researcher–Composer–independent Validator workflow without dropping available context. The production workflow SHALL become authoritative only after focused functional verification succeeds.
+The pipeline SHALL pass final eligible ranked run-jobs, enriched job requirements, and attributable candidate evidence into CV evidence preparation and the configured LangGraph Researcher–Composer–independent Validator workflow without dropping available context. The production workflow SHALL become authoritative only after focused functional verification and representative end-to-end acceptance succeed.
 
 #### Scenario: Complete ranking hands off to generation
 - **WHEN** a run produces eligible ranked jobs
@@ -21,9 +21,49 @@ The pipeline SHALL pass final eligible ranked run-jobs, enriched job requirement
 - **AND** preserves mandatory factual-integrity gates
 
 #### Scenario: LangGraph activation is not yet proven
-- **WHEN** required focused or end-to-end functional verification has not passed
+- **WHEN** focused transition/recovery tests or the explicitly selected LangGraph end-to-end acceptance run has not passed
 - **THEN** the system does not silently switch production traffic to an unverified workflow
 - **AND** preserves the existing safe execution and recovery behavior
+
+#### Scenario: Upstream pipeline preserves ranking semantics
+- **WHEN** representative acceptance runs from Enrichment and Screening through CV generation
+- **THEN** requirement-aware shortlisting and the existing holistic ranking path preserve their inputs, eligibility decisions, order, and configured output limit
+- **AND** only a valid authoritative ranking handoff can admit a run-job to CV generation
+- **AND** counts or stage-completion flags alone cannot authorize continuation
+
+### Requirement: LangGraph rounds and terminal outcomes are deterministic
+Each semantic round SHALL consist of one Composer draft, lightweight Markdown checks, and independent Validator review. Technical retries SHALL NOT consume semantic rounds. A valid PASS SHALL terminate revision immediately; unresolved terminal output SHALL remain distinct from accepted canonical output.
+
+#### Scenario: Validator returns actionable material corrections
+- **WHEN** validation identifies a material defect and rounds remain
+- **THEN** the workflow sends specific actionable feedback to Composer
+- **AND** feedback identifies the affected excerpt and available supporting information
+- **AND** validates the revised draft before accepting or routing again
+
+#### Scenario: Semantic round limit is applied
+- **WHEN** a run uses configured `cv.workflow.max_rounds` or no override is set
+- **THEN** it permits at most that many total Composer–Validator rounds (default 3)
+
+#### Scenario: Technical retry occurs
+- **WHEN** a provider or infrastructure operation is retried without a new Composer–Validator round
+- **THEN** the retry does not increase the semantic round count
+- **AND** remains represented in existing diagnostics and checkpoint contracts
+
+#### Scenario: Validator accepts before budget exhaustion
+- **WHEN** the Validator returns a valid PASS
+- **THEN** the workflow stops semantic revision immediately
+- **AND** publishes only the accepted draft through the canonical persistence boundary
+
+#### Scenario: Maximum rounds expire with unresolved defects
+- **WHEN** the final permitted round does not pass validation
+- **THEN** the workflow preserves the latest completed Markdown, round/attempt identity, validation outcome, and sanitized feedback
+- **AND** marks the output review-required rather than accepted
+- **AND** does not replace a prior accepted downloadable version
+
+#### Scenario: Workflow terminates after a completed unresolved draft
+- **WHEN** a technical failure, cancellation, or checkpoint boundary ends a run after a Composer draft completed but before acceptance
+- **THEN** the latest completed draft, round/attempt identity, validation outcome, and sanitized feedback remain recoverable
+- **AND** the draft is not represented as an accepted canonical CV
 
 ### Requirement: Backend CV stages retain lifecycle and recovery identity
 The system SHALL retain distinct CV Analysis and CV Generation backend stage identifiers, checkpoints, diagnostics, persisted outcomes, and resume capabilities even when the frontend combines their presentation.
@@ -52,6 +92,12 @@ The frontend SHALL display Enrichment, Screening, Shortlisting, Ranking, and CV 
 - **AND** counts each run-job once
 - **AND** retains diagnostics for jobs that did not generate artifacts
 
+#### Scenario: Aggregate status precedence is deterministic
+- **WHEN** backend outcomes are projected to the visible CV Generation stage
+- **THEN** analysis-running or generation-queued work displays Running; unresolved validation displays review-required/partial; Markdown with failed PDF displays CV available with PDF unavailable; mixed terminal outcomes display partial; and an entirely skipped stage displays skipped
+- **AND** a failed analysis displays failure unless other authoritative job outcomes require partial success
+- **AND** analysis-only history exposes diagnostics without claiming a generated CV
+
 ### Requirement: CV row actions expose scoped artifact formats
 CV Generation job rows SHALL keep Bookmark and expose PDF, MD, and ZIP downloads. They SHALL not expose Evidence, CV Review, View CV, or a generic Download CV action in those rows. Existing application-interest behavior SHALL remain unchanged.
 
@@ -66,6 +112,11 @@ CV Generation job rows SHALL keep Bookmark and expose PDF, MD, and ZIP downloads
 - **AND** PDF is disabled or reported unavailable
 - **AND** the system does not substitute an older PDF
 
+#### Scenario: PDF proof is stale or mismatched
+- **WHEN** the current persisted Markdown, PDF bytes, or renderer configuration differs from the existing PDF proof
+- **THEN** the PDF capability is unavailable until the existing proof contract is satisfied for those exact artifacts
+- **AND** the Markdown capability remains independent
+
 #### Scenario: ZIP is requested for a run-job
 - **WHEN** the user downloads ZIP for an authorized run-job
 - **THEN** the archive contains only retained generated Markdown and PDF artifacts belonging to that run-job's generation attempts and completed rounds
@@ -76,6 +127,14 @@ CV Generation job rows SHALL keep Bookmark and expose PDF, MD, and ZIP downloads
 - **WHEN** a requested artifact format is unavailable
 - **THEN** only that format is unavailable
 - **AND** other available formats and Bookmark remain usable
+
+### Requirement: Artifact downloads enforce identity and authorization
+MD, PDF, and ZIP endpoints SHALL enforce existing run-job authorization and artifact integrity independently of frontend capability flags. A newer pending, failed, or review-required attempt SHALL NOT replace the published downloadable version.
+
+#### Scenario: Direct download request is unauthorized or stale
+- **WHEN** a caller requests an artifact without valid run-job authorization or with mismatched/stale artifact identity
+- **THEN** the server rejects the request using existing authorization and integrity boundaries
+- **AND** an unverified PDF is never returned even if the UI advertises stale capability data
 
 ### Requirement: Completed Composer drafts remain archivable
 Before a later Composer round or regeneration replaces a current draft, the system SHALL retain the completed prior Markdown output under its run-job and attempt identity. Intermediate drafts SHALL NOT trigger PDF rendering solely for archive completeness.
@@ -91,12 +150,17 @@ Before a later Composer round or regeneration replaces a current draft, the syst
 - **AND** does not claim to reconstruct missing drafts
 
 ### Requirement: CV settings reflect effective workflow configuration
-The settings interface SHALL consolidate CV Analysis and CV Generation controls under CV Generation while preserving backend settings required for evidence preparation. The maximum Composer–Validator round budget SHALL use `cv.workflow.max_rounds`, default to 3, and be validated/persisted through the existing settings mechanism. The effective value SHALL be captured in each run configuration snapshot.
+The settings interface SHALL consolidate CV Analysis and CV Generation controls under CV Generation while preserving evidence-preparation settings. The validated `cv.workflow.max_rounds` setting SHALL default to 3 total semantic rounds. New runs SHALL snapshot effective workflow selection and round limit.
 
 #### Scenario: User changes maximum rounds
 - **WHEN** the user saves a valid maximum-round value
 - **THEN** subsequent runs use and snapshot that value
 - **AND** already-running workflows retain their original snapshot
+
+#### Scenario: Resume uses compatible run snapshot
+- **WHEN** a workflow resumes after settings or production defaults change
+- **THEN** it uses the compatible workflow and round-limit snapshot for that run
+- **AND** rejects incompatible checkpoints through existing recovery rules instead of silently switching execution paths
 
 #### Scenario: Settings show ranking or shortlisting controls
 - **WHEN** a setting does not affect the active scoring/admission method
@@ -104,7 +168,7 @@ The settings interface SHALL consolidate CV Analysis and CV Generation controls 
 - **AND** does not imply it changes final scores or shortlist outcomes
 
 ### Requirement: End-to-end activation and artifact behavior are verified
-The production workflow SHALL be activated only after tests and a representative real-input run verify stage transitions, context handoff, CV validation, canonical Markdown, PDF proof and persistence, per-format downloads, settings propagation, historical compatibility, per-job failure isolation, and archive scope.
+Configured LangGraph routing SHALL be testable without changing the production default. Change the production default only after required focused and end-to-end acceptance evidence passes; verify rollback and compatible resume before declaring activation complete.
 
 #### Scenario: PDF conversion fails
 - **WHEN** Markdown generation succeeds but PDF conversion or canonical PDF attachment fails
@@ -112,3 +176,24 @@ The production workflow SHALL be activated only after tests and a representative
 - **AND** valid Markdown remains available
 - **AND** ZIP includes only valid retained artifacts
 - **AND** the run does not report verified PDF success
+
+#### Scenario: Production activation is gated by acceptance
+- **WHEN** focused tests pass but end-to-end acceptance, PDF proof, download, recovery, or rollback evidence is missing or fails
+- **THEN** configured LangGraph execution remains explicitly selectable for acceptance
+- **AND** the production default remains unchanged
+
+#### Scenario: Historical run lacks current workflow or PDF proof metadata
+- **WHEN** a historical record predates workflow snapshots or current renderer proof
+- **THEN** the record and valid historical Markdown remain readable
+- **AND** the system does not invent current workflow provenance or verified PDF capability
+- **AND** rollback does not reinterpret existing checkpoints or artifact identities
+
+#### Scenario: Downloads are requested directly
+- **WHEN** required acceptance evidence is missing or fails
+- **THEN** configured LangGraph remains explicitly selectable for acceptance
+- **AND** the production default remains unchanged
+
+#### Scenario: Acceptance covers upstream and artifact lifecycle
+- **WHEN** the production-default change is proposed
+- **THEN** evidence covers Enrichment, Screening, requirement-aware shortlisting, holistic ranking, valid handoff, LangGraph validation, canonical Markdown, exact PDF proof/persistence, per-format downloads, settings propagation, historical compatibility, per-job isolation, and archive scope
+- **AND** rollback and compatible resume have passed

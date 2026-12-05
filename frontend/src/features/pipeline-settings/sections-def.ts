@@ -244,7 +244,9 @@ export const PIPELINE_SECTIONS: PipelineSectionDef[] = [
       },
       {
         title: "Factor Weights",
-        description: "Informational structured-factor defaults; the active baseline is holistic AI only.",
+        badge: "Inactive · Holistic AI baseline",
+        defaultOpen: false,
+        description: "Inactive informational defaults; the active ranking baseline uses holistic AI fit (1.0) with structured factor weight 0.0 and does not use these weights.",
         fields: [
           {
             key: "ranking_policy.structured_factor_weights.must_have_match",
@@ -310,7 +312,9 @@ export const PIPELINE_SECTIONS: PipelineSectionDef[] = [
       },
       {
         title: "Preference Fit Balance",
-        description: "Choose which declared preferences shape the Preference Fit factor.",
+        badge: "Inactive · Holistic AI baseline",
+        defaultOpen: false,
+        description: "Inactive under the active holistic AI baseline (structured fit weight is 0.0). These preference weights do not change final ranking scores.",
         fields: [
           {
             key: "ranking_policy.declared_preference_component_weights.domain",
@@ -372,10 +376,19 @@ export const PIPELINE_SECTIONS: PipelineSectionDef[] = [
     ],
   },
   {
-    id: "cv-analysis",
-    title: "CV Analysis",
-    description: "Control how CV evidence is compared with each job.",
+    id: "cv-generation",
+    title: "CV Generation",
+    description: "Configure CV generation rounds, included sections, and active evidence preparation.",
     ownedKeys: [
+      "cv.workflow.max_rounds",
+      "cv_summary_enabled",
+      "cv_education_enabled",
+      "cv_experience_enabled",
+      "cv_skills_enabled",
+      "cv_certifications_enabled",
+      "cv_projects_enabled",
+      "cv_publications_enabled",
+      "cv_languages_enabled",
       "pipeline.evidence_top_k",
       "cv_analysis.experience_evidence_mode",
       "cv_analysis.semantic_alignment.enabled",
@@ -390,7 +403,91 @@ export const PIPELINE_SECTIONS: PipelineSectionDef[] = [
     ],
     groups: [
       {
+        title: "Workflow Rounds",
+        description: "Control Composer–Validator revision rounds for subsequent runs.",
+        defaultOpen: true,
+        fields: [
+          {
+            key: "cv.workflow.max_rounds",
+            label: "Maximum Semantic Rounds",
+            description: "Total Composer–Validator rounds allowed per job (default 3). Technical retries do not count toward rounds. Applies to subsequent runs.",
+            type: "number",
+            min: 1,
+            max: 10,
+            step: 1,
+            integer: true,
+            defaultValue: 3,
+          },
+        ],
+      },
+      {
+        title: "Included Sections",
+        description: "Choose which CV sections are included in generated CV output.",
+        defaultOpen: true,
+        fields: [
+          {
+            key: "cv_summary_enabled",
+            label: "Summary",
+            description: "Include professional summary.",
+            type: "boolean",
+            defaultValue: true,
+          },
+          {
+            key: "cv_education_enabled",
+            label: "Education",
+            description: "Include education history.",
+            type: "boolean",
+            defaultValue: true,
+          },
+          {
+            key: "cv_experience_enabled",
+            label: "Experience",
+            description: "Include work experience.",
+            type: "boolean",
+            defaultValue: true,
+          },
+          {
+            key: "cv_skills_enabled",
+            label: "Skills",
+            description: "Include skills section.",
+            type: "boolean",
+            defaultValue: true,
+          },
+          {
+            key: "cv_certifications_enabled",
+            label: "Certifications",
+            description: "Include certifications.",
+            type: "boolean",
+            defaultValue: true,
+          },
+          {
+            key: "cv_projects_enabled",
+            label: "Projects",
+            description: "Include relevant projects.",
+            type: "boolean",
+            defaultValue: true,
+          },
+          {
+            key: "cv_publications_enabled",
+            label: "Publications",
+            description: "Include publications when available.",
+            type: "boolean",
+            defaultValue: false,
+          },
+          {
+            key: "cv_languages_enabled",
+            label: "Languages",
+            description: "Include language proficiency.",
+            type: "boolean",
+            defaultValue: true,
+          },
+        ],
+      },
+      {
         title: "Evidence Scope",
+        badge: "Active · Advanced",
+        defaultOpen: false,
+        description: "Active CV evidence preparation controls applied before generation.",
         fields: [
           {
             key: "pipeline.evidence_top_k",
@@ -400,6 +497,7 @@ export const PIPELINE_SECTIONS: PipelineSectionDef[] = [
             min: 1,
             max: 20,
             step: 1,
+            integer: true,
             defaultValue: 5,
           },
           {
@@ -418,6 +516,8 @@ export const PIPELINE_SECTIONS: PipelineSectionDef[] = [
       },
       {
         title: "Semantic Alignment",
+        badge: "Active · Advanced",
+        defaultOpen: false,
         fields: [
           {
             key: "cv_analysis.semantic_alignment.enabled",
@@ -438,6 +538,8 @@ export const PIPELINE_SECTIONS: PipelineSectionDef[] = [
       },
       {
         title: "Match Methods",
+        badge: "Active · Advanced",
+        defaultOpen: false,
         description: "Balance exact wording against meaning-based similarity for key job areas.",
         fields: [
           {
@@ -519,85 +621,6 @@ export const PIPELINE_SECTIONS: PipelineSectionDef[] = [
             max: 1,
             step: 0.01,
             defaultValue: 0.6,
-          },
-        ],
-      },
-    ],
-  },
-  {
-    id: "cv-generation",
-    title: "CV Generation",
-    description: "Choose content included in generated CVs.",
-    ownedKeys: [
-      "cv_summary_enabled",
-      "cv_education_enabled",
-      "cv_experience_enabled",
-      "cv_skills_enabled",
-      "cv_certifications_enabled",
-      "cv_projects_enabled",
-      "cv_publications_enabled",
-      "cv_languages_enabled",
-    ],
-    groups: [
-      {
-        title: "Included Sections",
-        description: "Choose which CV sections are included in generated CV output.",
-        fields: [
-          {
-            key: "cv_summary_enabled",
-            label: "Summary",
-            description: "Include professional summary.",
-            type: "boolean",
-            defaultValue: true,
-          },
-          {
-            key: "cv_education_enabled",
-            label: "Education",
-            description: "Include education history.",
-            type: "boolean",
-            defaultValue: true,
-          },
-          {
-            key: "cv_experience_enabled",
-            label: "Experience",
-            description: "Include work experience.",
-            type: "boolean",
-            defaultValue: true,
-          },
-          {
-            key: "cv_skills_enabled",
-            label: "Skills",
-            description: "Include skills section.",
-            type: "boolean",
-            defaultValue: true,
-          },
-          {
-            key: "cv_certifications_enabled",
-            label: "Certifications",
-            description: "Include certifications.",
-            type: "boolean",
-            defaultValue: true,
-          },
-          {
-            key: "cv_projects_enabled",
-            label: "Projects",
-            description: "Include relevant projects.",
-            type: "boolean",
-            defaultValue: true,
-          },
-          {
-            key: "cv_publications_enabled",
-            label: "Publications",
-            description: "Include publications when available.",
-            type: "boolean",
-            defaultValue: false,
-          },
-          {
-            key: "cv_languages_enabled",
-            label: "Languages",
-            description: "Include language proficiency.",
-            type: "boolean",
-            defaultValue: true,
           },
         ],
       },
