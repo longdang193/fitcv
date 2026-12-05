@@ -81,8 +81,39 @@ The workflow SHALL produce a complete job-specific Markdown CV as the canonical 
 - **THEN** applicable values appear in the actual rendered request
 - **AND** regression tests inspect rendered requests rather than stopping at state dictionaries or mocking prompt rendering
 
+#### Scenario: Preserve evidence-supported achievement detail
+- **GIVEN** candidate evidence supports achievement or project facts
+- **WHEN** Composer writes experience and project narratives
+- **THEN** it preserves supported contribution, scope, method/tools, and impact where available and relevant
+- **AND** it does not invent metrics, responsibilities, or outcomes to fill a narrative template
+- **AND** sparse source evidence may produce concise truthful entries without being treated as an omission
+
+#### Scenario: Validate omissions against original evidence
+- **GIVEN** a draft and original candidate evidence are available
+- **WHEN** Validator checks achievement and project coverage
+- **THEN** it flags material relevant evidence omitted from the draft and gives specific source-grounded correction guidance
+- **AND** it does not require every source fact or unsupported narrative dimensions
+
 ### Requirement: Independent validation controls bounded revision
-The workflow SHALL have an independent Validator assess the exact current Markdown draft against original job and candidate sources, deterministic checks, and the supplied CV checklist. The orchestrator SHALL own final routing, mandatory deterministic checks SHALL take precedence over Validator PASS, and material correction SHALL guide the same Composer during bounded revision. The default automatic editorial revision budget SHALL be one revision after initial composition.
+The workflow SHALL use an independent Validator to assess the current Markdown draft against original sources, deterministic checks, and the supplied checklist. The orchestrator SHALL own final routing; mandatory deterministic failures SHALL take precedence over Validator verdicts. The same Composer SHALL address material corrections within the configured round budget.
+
+#### Scenario: Mandatory failures take routing precedence
+- **GIVEN** deterministic checks fail or Validator returns a material correction
+- **WHEN** the orchestrator selects the next step
+- **THEN** it does not accept the draft and routes correction through the same Composer when budget remains
+
+### Requirement: Editorial revision budget is configurable and bounded
+The workflow SHALL use cv.workflow.max_rounds as the maximum total Composer-Validator rounds, including initial composition. The default SHALL be three. Stop on valid acceptance; technical retries do not consume rounds. On exhaustion, preserve the latest draft and feedback and return review-required.
+
+#### Scenario: Accept before budget exhaustion
+- **GIVEN** Validator accepts a draft and mandatory deterministic checks pass before the configured maximum
+- **WHEN** validation completes
+- **THEN** the workflow stops without spending remaining rounds
+
+#### Scenario: Exhaust configured budget
+- **GIVEN** unresolved material defects remain after the final configured round
+- **WHEN** validation completes
+- **THEN** the workflow preserves the latest draft and feedback and returns review-required
 
 #### Scenario: Accept a sound draft
 - **GIVEN** deterministic checks pass and the independent Validator finds no material defect
@@ -93,6 +124,16 @@ The workflow SHALL have an independent Validator assess the exact current Markdo
 - **GIVEN** the Validator identifies a material, correctable defect and revision budget remains
 - **WHEN** validation returns REVISE
 - **THEN** the same Composer revises the existing draft using the required corrections, and the Validator evaluates that exact revised draft
+
+#### Scenario: Stop after configured round budget
+- **GIVEN** the Validator continues to request revision when the configured total round budget is exhausted
+- **WHEN** the final permitted validation completes
+- **THEN** the workflow preserves draft and feedback and returns review-required without accepting the draft
+
+#### Scenario: Reject contradictory PASS corrections
+- **GIVEN** Validator returns PASS together with material corrections
+- **WHEN** the verdict contract is checked
+- **THEN** the contradictory response is rejected through the existing technical validation retry boundary
 
 #### Scenario: Mandatory-check failure cannot be overridden by Validator PASS
 - **GIVEN** one or more mandatory deterministic checks fail

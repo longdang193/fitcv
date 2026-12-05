@@ -20,20 +20,20 @@ Follow the requested source layout. `NEW` marks planned workflow/prompt files; `
 
 ```text
 src/fitcv/
-├── cv_workflow/                         # NEW
-│   ├── graph.py                          # LangGraph construction, nodes, routing
-│   ├── state.py                          # Minimal shared graph state and identities
-│   ├── researcher.py                     # Job/company research agent
-│   ├── composer.py                       # Holistic Markdown author and reviser
-│   ├── validator.py                      # Independent semantic CV validator
-│   └── checks.py                         # Lightweight deterministic checks
-├── prompts/                              # existing directory
-│   ├── job_review_v1.md                  # NEW, versioned researcher prompt
-│   ├── cv_compose_v1.md                  # NEW, versioned composer prompt
-│   └── cv_validate_v1.md                 # NEW, versioned validator prompt
-├── llm_runtime.py                        # REUSE, provider routing and invocation
-├── ranking.py                            # REUSE, existing ranking behavior
-└── pipeline.py                           # INTEGRATE, explicit test/production routing
+â”œâ”€â”€ cv_workflow/                         # NEW
+â”‚   â”œâ”€â”€ graph.py                          # LangGraph construction, nodes, routing
+â”‚   â”œâ”€â”€ state.py                          # Minimal shared graph state and identities
+â”‚   â”œâ”€â”€ researcher.py                     # Job/company research agent
+â”‚   â”œâ”€â”€ composer.py                       # Holistic Markdown author and reviser
+â”‚   â”œâ”€â”€ validator.py                      # Independent semantic CV validator
+â”‚   â””â”€â”€ checks.py                         # Lightweight deterministic checks
+â”œâ”€â”€ prompts/                              # existing directory
+â”‚   â”œâ”€â”€ job_review_v1.md                  # NEW, versioned researcher prompt
+â”‚   â”œâ”€â”€ cv_compose_v1.md                  # NEW, versioned composer prompt
+â”‚   â””â”€â”€ cv_validate_v1.md                 # NEW, versioned validator prompt
+â”œâ”€â”€ llm_runtime.py                        # REUSE, provider routing and invocation
+â”œâ”€â”€ ranking.py                            # REUSE, existing ranking behavior
+â””â”€â”€ pipeline.py                           # INTEGRATE, explicit test/production routing
 ```
 
 Add and lock a compatible LangGraph dependency in `pyproject.toml` and `uv.lock`; keep the current Python floor. Reuse Pydantic for the small validator verdict contract only. Represent the complete CV as Markdown, not a nested Pydantic schema.
@@ -92,11 +92,11 @@ If end-to-end testing demonstrates usable, factually grounded output and correct
 
 ## Independent Review Reconciliation
 
-### Markdown-native composition review — 2026-12-05
+### Markdown-native composition review â€” 2026-12-05
 
 A separate review of the Markdown-native workflow identified prompt-contract and validation gaps: heading lists did not convey the actual myCVs presentation, selected evidence/context could remain only in graph state, the Markdown checker could reject frontmatter-bearing CVs, and revision feedback/tests did not prove the rendered request carried required information. Address these within the existing three-agent design: use one shared source for the presentation reference and editorial checklist; interpolate the existing state fields into the correct versioned prompts; make deterministic parsing frontmatter-aware; and test rendered requests. Do not add agents, schemas, evaluation frameworks, or revision loops. This follow-up does not clear production cutover; existing real-job and PDF-proof blockers remain.
 
-Two read-only reviews were captured on 2026-12-05 against GitHub revision `9cc7b20bbb21765f6c17b70fc666cce53b93f90d`: GPT-5.6-Sol (High) and GPT-6.2 (High). Their convergent findings are reflected in tasks 1.2–1.6 and 2.1–2.4: explicitly pass selected evidence and source provenance; enforce required sections and typed Validator/revision contracts; preserve warnings and corrections; persist successful node outputs; bind reuse to output-affecting identities and artifact integrity; and integrate exact Markdown plus separate PDF status into canonical FitCV persistence.
+Two read-only reviews were captured on 2026-12-05 against GitHub revision `9cc7b20bbb21765f6c17b70fc666cce53b93f90d`: GPT-5.6-Sol (High) and GPT-6.2 (High). Their convergent findings are reflected in tasks 1.2â€“1.6 and 2.1â€“2.4: explicitly pass selected evidence and source provenance; enforce required sections and typed Validator/revision contracts; preserve warnings and corrections; persist successful node outputs; bind reuse to output-affecting identities and artifact integrity; and integrate exact Markdown plus separate PDF status into canonical FitCV persistence.
 
 The reviews differed on whether incumbent generation running after the LangGraph test was itself a defect. GPT-6.2 treated it as a blocker to end-to-end operation; GPT-5.6-Sol recognized it as intentional isolation for an optional experiment. Reconcile this by preserving isolated test mode and incumbent default until verification succeeds, while requiring production mode to select LangGraph as the sole orchestration path after the cutover criteria pass. Do not keep permanent shadow generation.
 
@@ -127,3 +127,10 @@ The workflow remains opt-in until practical end-to-end verification succeeds. A 
 ## Open Questions
 
 No open design questions. Prompt placement, resource loading, packaging, prompt identity, and body-only frontmatter checks are specified above.
+
+
+### Achievement quality and bounded revision budget
+
+Use existing profile evidence, selected evidence, original job context, and the shared myCVs presentation/editorial reference. Composer should preserve supported contribution, scope, method/tools, and impact, but detail remains evidence-conditional: sparse evidence permits a concise entry, and unsupported metrics or outcomes remain prohibited. Validator checks material relevant omissions against original evidence and gives excerpt-specific corrections; it must not demand every fact or impose unsupported narrative fields.
+
+Set `cv.workflow.max_rounds` as the total Composer-Validator round limit, including initial composition. Default to three total rounds; stop early on valid acceptance. Technical provider/parse retries remain outside this budget. Mandatory deterministic errors take precedence over `PASS`; `PASS` with corrections is contradictory and follows existing verdict-validation retry. On exhaustion, retain draft and feedback and route to review-required. Include effective round configuration in any reuse identity that can alter generated or accepted outputs. Keep one Composer and one independent Validator; no benchmark framework or additional agent.
