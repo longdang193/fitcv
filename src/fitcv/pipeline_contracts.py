@@ -379,6 +379,9 @@ PIPELINE_STAGE_SEQUENCE: Final[tuple[str, ...]] = (
     "cv_analysis",
     "cv_generation",
 )
+DIRECT_CV_GENERATION_STAGE_SEQUENCE: Final[tuple[str, ...]] = tuple(
+    stage for stage in PIPELINE_STAGE_SEQUENCE if stage != "cv_analysis"
+)
 PIPELINE_STAGE_SET: Final[frozenset[str]] = frozenset(PIPELINE_STAGE_SEQUENCE)
 
 PIPELINE_STAGE_DISPLAY_LABELS: Final[dict[str, str]] = {
@@ -409,6 +412,10 @@ TIMELINE_STAGE_DOWNLOADS: Final[dict[str, str]] = {
     "layer3_ranking": "ranking",
     "layer4_cv_analysis": "cv_analysis",
     "layer4_cv_analysis_skip": "cv_analysis",
+    "layer4_cv_generation_invoked": "cv_generation",
+    "layer4_cv_generation_reused": "cv_generation",
+    "layer4_cv_generation_result": "cv_generation",
+    "layer4_cv_validation_failed": "cv_generation",
     "pipeline_complete": "cv_generation",
     "pipeline_compute_complete": "cv_generation",
     "layer4_cv_skip": "cv_analysis",
@@ -424,6 +431,9 @@ TIMELINE_STAGE_DOWNLOADABLE_EVENTS: Final[frozenset[str]] = frozenset(
         "layer3_ranking",
         "layer4_cv_analysis",
         "layer4_cv_validation_failed",
+        "layer4_cv_generation_invoked",
+        "layer4_cv_generation_reused",
+        "layer4_cv_generation_result",
         "pipeline_complete",
         "pipeline_compute_complete",
     }
@@ -447,6 +457,7 @@ TIMELINE_STAGE_LABELS: Final[dict[str, str]] = {
     "layer4_cv_generation_invoked": "CV Generation",
     "layer4_cv_generation_reused": "CV Generation",
     "layer4_cv_validation_failed": "CV Generation",
+    "layer4_cv_generation_result": "CV Generation",
     "pipeline_complete": "CV Generation",
     "pipeline_compute_complete": "CV Generation",
     "layer4_cv_analysis_blocked_details": "CV Analysis Blocked Details",

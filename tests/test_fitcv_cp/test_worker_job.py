@@ -23,7 +23,7 @@ from pathlib import Path
 from fitcv.cv_generator import build_render_proof_identity
 from fitcv_cp.backend_runtime import BackendRuntime, set_backend_runtime
 from fitcv_cp import sqlite_store
-from fitcv_cp.worker_job import execute_pipeline_run
+from fitcv_cp.worker_job import _stage_handoff_failure, execute_pipeline_run
 from fitcv_cp.models import PipelineRun, RunEvent, RunStatus
 import pytest
 
@@ -340,11 +340,19 @@ def test_pipeline_worker_does_not_start_delivery_before_runtime_ready(
     assert calls == []
 
 
-def test_execute_cv_regenerate_once_invokes_canonical_generator_and_persists_stretch() -> None:
+@pytest.mark.parametrize(
+    ("workflow_mode", "direct_generation"),
+    [("legacy", False), ("production", True), ("production", False)],
+)
+def test_execute_cv_regenerate_once_preserves_workflow_and_persists_stretch(
+    workflow_mode: str,
+    direct_generation: bool,
+) -> None:
     from fitcv_cp.worker_job import execute_cv_regenerate_once
     from fitcv.ranking_contract import build_ranking_cv_handoff
 
     now = datetime.datetime.now(datetime.timezone.utc)
+    effective_config = {"cv": {"workflow": {"mode": workflow_mode}}} if workflow_mode == "production" else {}
     ranking_handoff = build_ranking_cv_handoff(
         {
             "canonical_job_identity": "https://example.com/job-1",
@@ -373,7 +381,12 @@ def test_execute_cv_regenerate_once_invokes_canonical_generator_and_persists_str
         config_path=".env.yaml",
         created_at=now,
         candidate_profile_json=json.dumps({"name": "Candidate"}),
-        effective_settings_json="{}",
+        effective_settings_json=json.dumps(effective_config),
+        checkpoint_payload_json=(
+            json.dumps({"checkpoint_payload": {"direct_cv_generation": True}})
+            if direct_generation
+            else None
+        ),
         stage_transition_artifacts_json=json.dumps(
             {
                 "artifacts": {
@@ -435,7 +448,7 @@ def test_execute_cv_regenerate_once_invokes_canonical_generator_and_persists_str
             "template_sha256": "c" * 64,
             "render_config_fingerprint": "d" * 64,
             **build_render_proof_identity(
-                {"name": "Candidate"}, {}
+                {"name": "Candidate"}, effective_config
             ),
             "native_page_geometry": "A4",
             "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
@@ -446,6 +459,12 @@ def test_execute_cv_regenerate_once_invokes_canonical_generator_and_persists_str
         artifact_path.write_bytes(pdf_bytes)
         generation["render_acceptance"]["artifact_pdf_path"] = str(artifact_path)
         return generation
+
+    def regenerate_with_langgraph(**kwargs):
+        artifact_path = Path(kwargs["artifact_dir"], "attempt-001.pdf")
+        artifact_path.write_bytes(pdf_bytes)
+        generation["render_acceptance"]["artifact_pdf_path"] = str(artifact_path)
+        return analysis, generation
 
     with patch("fitcv_cp.worker_job.get_run", return_value=run), \
          patch("fitcv_cp.worker_job.list_run_structured_jobs", return_value=[{
@@ -462,6 +481,7 @@ def test_execute_cv_regenerate_once_invokes_canonical_generator_and_persists_str
          patch("fitcv_cp.worker_job.insert_cv_review_event") as insert_review, \
          patch("fitcv_cp.worker_job.analyze_ranked_job", return_value=analysis) as analyze_job, \
          patch("fitcv_cp.worker_job.generate_from_analysis", side_effect=generate_with_pdf) as generate_cv, \
+         patch("fitcv_cp.worker_job._run_langgraph_regeneration", side_effect=regenerate_with_langgraph) as regenerate_cv, \
          patch("fitcv_cp.worker_job.append_event") as mock_append:
         execute_cv_regenerate_once(
             run_id="run-regen-1",
@@ -472,13 +492,21 @@ def test_execute_cv_regenerate_once_invokes_canonical_generator_and_persists_str
         )
 
     reserve_version.assert_called_once()
-    analyze_job.assert_called_once()
-    assert analyze_job.call_args.args[0]["baseline_fit_label"] == "stretch"
-    assert "fit_classification_override" not in analyze_job.call_args.kwargs
-    assert analyze_job.call_args.kwargs["ranking_cv_handoff"] == ranking_handoff
-    generate_cv.assert_called_once()
-    assert generate_cv.call_args.args == (analysis, {"name": "Candidate"}, {})
-    artifact_dir = Path(generate_cv.call_args.kwargs["artifact_dir"])
+    if direct_generation:
+        analyze_job.assert_not_called()
+        generate_cv.assert_not_called()
+        regenerate_cv.assert_called_once()
+        assert regenerate_cv.call_args.kwargs["ranking_cv_handoff"] == ranking_handoff
+        artifact_dir = Path(regenerate_cv.call_args.kwargs["artifact_dir"])
+    else:
+        analyze_job.assert_called_once()
+        assert analyze_job.call_args.args[0]["baseline_fit_label"] == "stretch"
+        assert "fit_classification_override" not in analyze_job.call_args.kwargs
+        assert analyze_job.call_args.kwargs["ranking_cv_handoff"] == ranking_handoff
+        generate_cv.assert_called_once()
+        regenerate_cv.assert_not_called()
+        assert generate_cv.call_args.args == (analysis, {"name": "Candidate"}, effective_config)
+        artifact_dir = Path(generate_cv.call_args.kwargs["artifact_dir"])
     assert artifact_dir.parts[-3:] == ("live_run_run-regen-1", "cv", "run-job-1")
     assert update_version.call_args_list[-1].kwargs["generation_status"] == "review_required"
     assert update_version.call_args_list[-1].kwargs["content"] == b"# Fresh generated CV"
@@ -493,6 +521,113 @@ def test_execute_cv_regenerate_once_invokes_canonical_generator_and_persists_str
     assert insert_review.call_args.kwargs["row"]["to_state"] == "stretch"
     stages = [call.args[0].stage for call in mock_append.call_args_list]
     assert stages == ["cv_regenerate_once_started", "cv_regenerate_once_succeeded"]
+
+
+def test_langgraph_regeneration_reuses_validated_ranking_handoff() -> None:
+    from fitcv.ranking_contract import build_ranking_cv_handoff
+    from fitcv_cp.worker_job import _run_langgraph_regeneration
+
+    handoff = build_ranking_cv_handoff(
+        {
+            "canonical_job_identity": "https://example.com/job-1",
+            "job_qualifiers": {"title": "Role"},
+            "baseline_rank": 1,
+            "ai_score": 0.8,
+            "evidence_ids": ["evidence-1"],
+            "confirmed_gaps": [],
+            "confirmed_unknowns": [],
+            "score_status": "valid",
+            "disposition": "admitted",
+            "retry_eligible": False,
+        },
+        candidate_profile_revision="v1",
+        ranking_order_version="ranking_order_v1",
+        ranking_policy_version="policy_v1",
+        ranking_contract_version="ranking_score_contract_v1",
+        source_provenance={"source": "ranking"},
+    )
+    prepared = {
+        "job_snapshot": {"job_url": "https://example.com/job-1"},
+        "ranking_cv_handoff": handoff,
+        "fit_classification": "stretch",
+        "evidence_used": [{"evidence_id": "evidence-1"}],
+        "evidence_selection_summary": {"selected_evidence_count": 1},
+        "analysis_input_summary": {"requirement_count": 1},
+        "gap_summary": {"confirmed_gaps": []},
+    }
+    captured: dict[str, Any] = {}
+
+    def prepare(rows, *_args, **_kwargs):
+        captured["ranked_job"] = rows[0]
+        return [prepared], []
+
+    with patch("fitcv.pipeline._build_direct_cv_generation_inputs", side_effect=prepare), \
+         patch("fitcv.cv_workflow.run_cv_workflow", return_value={"status": "completed"}) as run_workflow, \
+         patch("fitcv.pipeline._adapt_cv_workflow_result", return_value={"status": "review_required"}):
+        analysis, generation = _run_langgraph_regeneration(
+            run_job_id="run-job-1",
+            target_record={
+                "job_url": "https://example.com/job-1",
+                "fit_classification": "stretch",
+                "markdown_full": "# Previous draft",
+            },
+            job={"run_job_id": "run-job-1", "job_url": "https://example.com/job-1"},
+            profile={"revision": "v1"},
+            config={"cv": {"workflow": {"mode": "production"}}},
+            ranking_cv_handoff=handoff,
+            artifact_dir=Path("artifacts/run/cv/run-job-1"),
+        )
+
+    assert captured["ranked_job"]["baseline_rank"] == 1
+    assert captured["ranked_job"]["baseline_fit"] == 0.8
+    assert captured["ranked_job"]["baseline_fit_label"] == "stretch"
+    assert captured["ranked_job"]["candidate_profile_revision"] == "v1"
+    assert analysis["run_job_id"] == "run-job-1"
+    assert generation["status"] == "review_required"
+    run_workflow.assert_called_once()
+    assert run_workflow.call_args.kwargs["selected_evidence"] == prepared["evidence_used"]
+
+
+def test_langgraph_regeneration_rejects_mismatched_run_job_identity() -> None:
+    from fitcv.ranking_contract import build_ranking_cv_handoff
+    from fitcv_cp.worker_job import _run_langgraph_regeneration
+
+    handoff = build_ranking_cv_handoff(
+        {
+            "canonical_job_identity": "https://example.com/job-1",
+            "job_qualifiers": {"title": "Role"},
+            "baseline_rank": 1,
+            "ai_score": 0.8,
+            "score_status": "valid",
+            "disposition": "admitted",
+            "retry_eligible": False,
+            "evidence_ids": [],
+        },
+        candidate_profile_revision="profile-v1",
+        ranking_order_version="ranking-order-v1",
+        ranking_policy_version="policy-v1",
+        ranking_contract_version="ranking-score-v1",
+        source_provenance={"source": "ranking"},
+    )
+
+    with pytest.raises(ValueError, match="ranking_handoff_run_job_identity_conflict"), \
+         patch("fitcv.pipeline._build_direct_cv_generation_inputs") as prepare, \
+         patch("fitcv.cv_workflow.run_cv_workflow") as run_workflow:
+        _run_langgraph_regeneration(
+            run_job_id="run-job-actual",
+            target_record={
+                "run_job_id": "run-job-expected",
+                "job_url": "https://example.com/job-1",
+            },
+            job={"run_job_id": "run-job-actual", "job_url": "https://example.com/job-1"},
+            profile={"revision": "profile-v1"},
+            config={"cv": {"workflow": {"mode": "production"}}},
+            ranking_cv_handoff=handoff,
+            artifact_dir=Path("artifacts/run/cv/run-job-actual"),
+        )
+
+    prepare.assert_not_called()
+    run_workflow.assert_not_called()
 
 
 def test_execute_cv_regenerate_once_fails_closed_when_fit_classification_is_missing() -> None:
@@ -4564,3 +4699,42 @@ def test_load_ranking_cv_handoff_rebuilds_fingerprint_from_persisted_source_job(
     )
 
     assert worker_job._load_ranking_cv_handoff_for_job(run, source_job) == handoff
+
+
+def test_direct_ranking_handoff_failure_is_attributed_to_ranking() -> None:
+    summary = {
+        "cv_generation_debug_records": [
+            {
+                "status": "generation_failed",
+                "error": {"stage": "ranking", "code": "handoff_identity_conflict"},
+            }
+        ],
+    }
+
+    assert _stage_handoff_failure(summary) == {
+        "failure_code": "handoff_identity_conflict",
+        "stage": "ranking",
+    }
+
+
+def test_direct_fit_ineligible_job_is_skipped_not_a_worker_technical_failure() -> None:
+    from fitcv_cp.worker_job import _stage_technical_failure
+
+    summary = {
+        "checkpoint_payload": {"direct_cv_generation": True},
+        "stage_transition_artifacts": {
+            "stages": {
+                "ranking": {"status": "completed", "output_counts": {"ranked_jobs": 1}},
+                "cv_generation": {"status": "skipped"},
+            }
+        },
+        "cv_generation_debug_records": [
+            {
+                "status": "skipped_fit_gate",
+                "error": {"stage": "ranking", "code": "ranking_fit_ineligible"},
+            }
+        ],
+    }
+
+    assert _stage_handoff_failure(summary) is None
+    assert _stage_technical_failure(summary) is None

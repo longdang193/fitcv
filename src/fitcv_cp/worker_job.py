@@ -67,6 +67,7 @@ from fitcv.preference_policy import (
     resolved_preference_policy_from_snapshot,
 )
 from fitcv.pipeline_contracts import (
+    DIRECT_CV_GENERATION_STAGE_SEQUENCE,
     PIPELINE_STAGE_SEQUENCE,
     build_diagnostic_registry,
     normalize_diagnostic,
@@ -513,6 +514,20 @@ def _builtin_synonym_triage_runtime() -> dict[str, Any]:
 
 
 def _stage_handoff_failure(summary: dict[str, Any]) -> dict[str, str] | None:
+    for record in list(summary.get("cv_generation_debug_records") or []):
+        if not isinstance(record, dict):
+            continue
+        error = record.get("error")
+        if (
+            isinstance(error, dict)
+            and str(error.get("stage") or "").strip() == "ranking"
+            and str(record.get("status") or "").strip() != "skipped_fit_gate"
+            and not str(record.get("run_job_id") or record.get("job_url") or "").strip()
+        ):
+            return {
+                "failure_code": str(error.get("code") or "ranking_handoff_invalid").strip(),
+                "stage": "ranking",
+            }
     stage_blocks = dict(
         dict(summary.get("stage_transition_artifacts") or {}).get("stages") or {}
     )
@@ -573,16 +588,14 @@ def _stage_technical_failure(summary: dict[str, Any]) -> dict[str, str] | None:
         "pdf_failed",
         "persistence_failed",
     )
-    for stage_id in (
-        "normalize",
-        "enrich",
-        "rule_filter",
-        "shortlist",
-        "ranking",
-        "cv_analysis",
-        "cv_generation",
-    ):
-        if stage_id == "cv_analysis":
+    direct_cv_generation = dict(summary.get("checkpoint_payload") or {}).get("direct_cv_generation") is True
+    stage_sequence = (
+        DIRECT_CV_GENERATION_STAGE_SEQUENCE
+        if direct_cv_generation
+        else PIPELINE_STAGE_SEQUENCE
+    )
+    for stage_id in stage_sequence:
+        if stage_id in {"ranking", "cv_analysis"}:
             handoff_failure = _stage_handoff_failure(summary)
             if handoff_failure is not None:
                 return handoff_failure
@@ -799,6 +812,83 @@ def _load_ranking_cv_handoff_for_job(
         return {**canonical, "handoff_fingerprint": item["handoff_fingerprint"]}
     return None
 
+
+def _run_langgraph_regeneration(
+    *,
+    run_job_id: str,
+    target_record: dict[str, Any],
+    job: dict[str, Any],
+    profile: dict[str, Any],
+    config: dict[str, Any],
+    ranking_cv_handoff: dict[str, Any] | None,
+    artifact_dir: Path,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    from fitcv.pipeline import _adapt_cv_workflow_result, _build_direct_cv_generation_inputs
+    from fitcv.cv_workflow import run_cv_workflow
+
+    if ranking_cv_handoff is None:
+        raise ValueError("ranking_cv_handoff_missing")
+    expected_run_job_id = str(run_job_id or "").strip()
+    for source in (target_record, job):
+        source_run_job_id = str(source.get("run_job_id") or "").strip()
+        if source_run_job_id and expected_run_job_id and source_run_job_id != expected_run_job_id:
+            raise ValueError("ranking_handoff_run_job_identity_conflict")
+    job_snapshot = target_record.get("job_snapshot")
+    ranked_job = {
+        **target_record,
+        **(dict(job_snapshot) if isinstance(job_snapshot, dict) else {}),
+        **job,
+    }
+    if str(target_record.get("job_url") or "").strip() != str(job.get("job_url") or "").strip():
+        raise ValueError("ranking_handoff_job_identity_conflict")
+    ranked_job.update(
+        {
+            "canonical_job_identity": ranking_cv_handoff.get("canonical_job_identity"),
+            "baseline_rank": ranking_cv_handoff.get("baseline_rank"),
+            "baseline_fit": ranking_cv_handoff.get("baseline_score"),
+            "baseline_fit_label": target_record.get("fit_classification") or target_record.get("ranking_fit_label"),
+            "score_status": ranking_cv_handoff.get("score_status"),
+            "disposition": ranking_cv_handoff.get("disposition"),
+            "retry_eligible": ranking_cv_handoff.get("retry_eligible"),
+            "evidence_ids": ranking_cv_handoff.get("evidence_ids"),
+            "confirmed_gaps": ranking_cv_handoff.get("confirmed_gaps"),
+            "confirmed_unknowns": ranking_cv_handoff.get("confirmed_unknowns"),
+            "ranking_order_version": ranking_cv_handoff.get("ranking_order_version"),
+            "ranking_policy_version": ranking_cv_handoff.get("ranking_policy_version"),
+            "ranking_contract_version": ranking_cv_handoff.get("ranking_contract_version"),
+            "source_provenance": ranking_cv_handoff.get("source_provenance"),
+            "candidate_profile_revision": ranking_cv_handoff.get("candidate_profile_revision"),
+        }
+    )
+    prepared, failures = _build_direct_cv_generation_inputs([ranked_job], profile, config)
+    if failures or len(prepared) != 1:
+        raise ValueError(str((failures[0] if failures else {}).get("code") or "ranking_handoff_invalid"))
+    analysis = prepared[0]
+    supplied_handoff = dict(analysis.get("ranking_cv_handoff") or {})
+    if ranking_cv_handoff_sha256(supplied_handoff) != ranking_cv_handoff_sha256(ranking_cv_handoff):
+        raise ValueError("ranking_handoff_snapshot_conflict")
+    workflow_result = run_cv_workflow(
+        job=dict(analysis.get("job_snapshot") or {}),
+        profile=profile,
+        config=config,
+        selected_evidence=list(analysis.get("evidence_used") or []),
+        evidence_selection_summary=dict(analysis.get("evidence_selection_summary") or {}),
+        requirement_context={
+            "analysis_input_summary": dict(analysis.get("analysis_input_summary") or {}),
+            "analysis_grounding": analysis.get("analysis_grounding"),
+            "gap_summary": dict(analysis.get("gap_summary") or {}),
+        },
+        artifact_dir=artifact_dir / "prompt-first-workflow",
+    )
+    generation = _adapt_cv_workflow_result(
+        dict(workflow_result),
+        fit_classification=str(analysis.get("fit_classification") or "skip"),
+        selected_evidence=list(analysis.get("evidence_used") or []),
+        gap_summary=dict(analysis.get("gap_summary") or {}),
+    )
+    analysis["run_job_id"] = run_job_id
+    return analysis, generation
+
 def execute_cv_regenerate_once(
     *,
     run_id: str,
@@ -883,6 +973,14 @@ def execute_cv_regenerate_once(
         profile = decode_json_object_or_raise(str(getattr(run, "candidate_profile_json", "") or "{}"))
         config = decode_json_object_or_raise(str(getattr(run, "effective_settings_json", "") or "{}"))
         config = dict(config)
+        checkpoint_container = decode_json_object_or_none(
+            str(getattr(run, "checkpoint_payload_json", "") or "")
+        ) or {}
+        checkpoint_payload = checkpoint_container.get("checkpoint_payload")
+        direct_langgraph = (
+            isinstance(checkpoint_payload, dict)
+            and checkpoint_payload.get("direct_cv_generation") is True
+        )
         resolutions = _load_requirement_resolutions(run, profile)
         if resolutions:
             config["_requirement_resolutions"] = resolutions
@@ -919,7 +1017,11 @@ def execute_cv_regenerate_once(
                 "cv_evaluation_id": evaluation_id,
                 "cv_version_id": reserved_version_id,
                 "status": "pending",
-                "evaluator_id": "fitcv.agentic_cv_analysis.analyze_ranked_job",
+                "evaluator_id": (
+                    "fitcv.cv_workflow.run_cv_workflow"
+                    if direct_langgraph
+                    else "fitcv.agentic_cv_analysis.analyze_ranked_job"
+                ),
                 "started_at": now.isoformat(),
                 "is_current": True,
             }
@@ -937,51 +1039,62 @@ def execute_cv_regenerate_once(
             and analysis_job.get("baseline_fit") is None
         ):
             analysis_job["baseline_fit_label"] = prior_fit_classification
-        analysis_kwargs: dict[str, Any] = {}
-        if ranking_cv_handoff is not None:
-            analysis_kwargs["ranking_cv_handoff"] = ranking_cv_handoff
-        analysis = dict(analyze_ranked_job(analysis_job, profile, config, **analysis_kwargs))
-        if str(analysis.get("status") or "") == "handoff_contract_failed":
-            technical_failure = dict(analysis.get("technical_failure") or analysis.get("error") or {})
-            update_cv_evaluation(
-                evaluation_id,
-                status="failed",
-                fit_classification=prior_fit_classification or None,
-                reason=json.dumps(technical_failure, sort_keys=True),
-                evidence={"technical_failure": technical_failure},
-            )
-            update_cv_version(
-                reserved_version_id,
-                generation_status="generation_failed",
-                metadata={
-                    "technical_failure": technical_failure,
-                    "submission_clearance": "blocked",
-                    "pdf_status": "failed",
-                    "review_status": "none",
-                    "persistence_status": "persisted",
-                },
-                error_code=str(technical_failure.get("failure_code") or "handoff_contract_failed"),
-                error_message="Stage 6 to Stage 7 handoff contract validation failed.",
-            )
-            return
         run_job_id = str(job.get("run_job_id") or target_record.get("run_job_id") or "").strip()
         if not run_job_id:
             run_job_id = hashlib.sha256(str(job.get("job_url") or job_url).encode("utf-8")).hexdigest()[:16]
         artifact_dir = Path("artifacts") / f"live_run_{run_id}" / "cv" / run_job_id
         artifact_dir.mkdir(parents=True, exist_ok=True)
-        generation = dict(
-            generate_from_analysis(
-                analysis,
-                profile,
-                config,
+        if direct_langgraph:
+            analysis, generation = _run_langgraph_regeneration(
+                run_job_id=run_job_id,
+                target_record=target_record,
+                job=job,
+                profile=profile,
+                config=config,
+                ranking_cv_handoff=ranking_cv_handoff,
                 artifact_dir=artifact_dir,
-                artifact_context={
-                    "run_id": run_id,
-                    "run_job_id": run_job_id,
-                    "job_url": job.get("job_url") or job_url,
-                },
             )
-        )
+        else:
+            analysis_kwargs: dict[str, Any] = {}
+            if ranking_cv_handoff is not None:
+                analysis_kwargs["ranking_cv_handoff"] = ranking_cv_handoff
+            analysis = dict(analyze_ranked_job(analysis_job, profile, config, **analysis_kwargs))
+            if str(analysis.get("status") or "") == "handoff_contract_failed":
+                technical_failure = dict(analysis.get("technical_failure") or analysis.get("error") or {})
+                update_cv_evaluation(
+                    evaluation_id,
+                    status="failed",
+                    fit_classification=prior_fit_classification or None,
+                    reason=json.dumps(technical_failure, sort_keys=True),
+                    evidence={"technical_failure": technical_failure},
+                )
+                update_cv_version(
+                    reserved_version_id,
+                    generation_status="generation_failed",
+                    metadata={
+                        "technical_failure": technical_failure,
+                        "submission_clearance": "blocked",
+                        "pdf_status": "failed",
+                        "review_status": "none",
+                        "persistence_status": "persisted",
+                    },
+                    error_code=str(technical_failure.get("failure_code") or "handoff_contract_failed"),
+                    error_message="Stage 6 to Stage 7 handoff contract validation failed.",
+                )
+                return
+            generation = dict(
+                generate_from_analysis(
+                    analysis,
+                    profile,
+                    config,
+                    artifact_dir=artifact_dir,
+                    artifact_context={
+                        "run_id": run_id,
+                        "run_job_id": run_job_id,
+                        "job_url": job.get("job_url") or job_url,
+                    },
+                )
+            )
         render_acceptance = dict(generation.get("render_acceptance") or {})
         pdf_path_value = str(render_acceptance.get("artifact_pdf_path") or "").strip()
         pdf_content = Path(pdf_path_value).read_bytes() if pdf_path_value and Path(pdf_path_value).is_file() else None
@@ -3365,14 +3478,20 @@ def execute_pipeline_run(
                         }
                     )
                 update_run_status(run_id, terminal_status, **status_kwargs)
+                direct_cv_generation = dict(summary.get("checkpoint_payload") or {}).get("direct_cv_generation") is True
+                stage_sequence = (
+                    DIRECT_CV_GENERATION_STAGE_SEQUENCE
+                    if direct_cv_generation
+                    else PIPELINE_STAGE_SEQUENCE
+                )
                 if technical_failure is not None:
                     failure_stage = technical_failure["stage"]
-                    failure_index = PIPELINE_STAGE_SEQUENCE.index(failure_stage)
-                    completed_stages = list(PIPELINE_STAGE_SEQUENCE[:failure_index])
+                    failure_index = stage_sequence.index(failure_stage)
+                    completed_stages = list(stage_sequence[:failure_index])
                     last_completed_stage = completed_stages[-1] if completed_stages else None
                     next_stage = failure_stage
                 else:
-                    completed_stages = list(PIPELINE_STAGE_SEQUENCE)
+                    completed_stages = list(stage_sequence)
                     last_completed_stage = completed_stages[-1]
                     next_stage = None
                 if pending_review_required > 0:

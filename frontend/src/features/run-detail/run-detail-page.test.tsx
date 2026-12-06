@@ -569,7 +569,9 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
       );
 
       expect(markup).toContain("CV Generation");
-      expect(markup).not.toContain("CV Analysis");
+      expect(markup).not.toContain('data-stage-id="cv-analysis"');
+      expect(markup).not.toContain('data-pipeline-stage="cv-analysis"');
+      expect(markup).not.toContain(">CV Analysis<");
       expect(markup).toContain('data-visible-progress="5/5"');
       expect(markup).toContain('data-backend-stages="cv-analysis,cv-generation"');
       expect(markup).toContain(">PDF</button>");
@@ -1748,6 +1750,324 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
       expect(container.textContent).toContain("Second Completed CV");
       expect(container.textContent).not.toContain("Second Active CV");
       expect(container.querySelector(".cv-stage-summary-counts")?.textContent).toContain("2 total · 2 accepted");
+    });
+  });
+
+  describe("Task 4.4 new-run and legacy-history projection parity", () => {
+    it("renders generation-only new runs with 1 CV Generation stage, deduplicated counts, diagnostics, recovery links, and per-record actions", () => {
+      const acceptedJob: RunJobItem = {
+        ...createMockJob("gen-acc", "Staff ML Engineer"),
+        stage_id: "cv-generation",
+        current_stage_id: "cv-generation",
+        current_cv_version_id: "cv-ver-1",
+        cv_versions_count: 1,
+        capabilities: {
+          bookmark: true,
+          rate: true,
+          download_md: true,
+          download_pdf: true,
+          download_zip: true,
+          regenerate_cv: true,
+        },
+      };
+      const pdfFailedJob: RunJobItem = {
+        ...createMockJob("gen-pdf-fail", "Platform Architect"),
+        stage_id: "cv-generation",
+        current_stage_id: "cv-generation",
+        current_cv_version_id: "cv-ver-2",
+        cv_versions_count: 1,
+        latest_cv_generation_status: "pdf_failed",
+        capabilities: {
+          bookmark: true,
+          rate: true,
+          download_md: true,
+          download_pdf: false,
+          download_zip: true,
+          regenerate_cv: true,
+        },
+      };
+      const failedGenJob: RunJobItem = {
+        ...createMockJob("gen-fail", "Data Lead"),
+        stage_id: "cv-generation",
+        current_stage_id: "cv-generation",
+        status: "failed",
+        result_bucket: "rejected",
+        latest_cv_generation_status: "generation_failed",
+        reason_code: "validation_failed",
+        capabilities: {
+          bookmark: true,
+          rate: true,
+          download_md: false,
+          download_pdf: false,
+          download_zip: false,
+          regenerate_cv: false,
+        },
+      };
+
+      const markup = renderToStaticMarkup(
+        React.createElement(RunDetailPage, {
+          runId: "run-gen-only",
+          onBack: () => {},
+          initialRun: {
+            ...createMockRun("run-gen-only", "succeeded"),
+            default_results_stage: "cv-generation",
+            progress: { completed: 5, total: 5 },
+            partial_completion: true,
+            status_detail: "1 job failed during CV validation",
+            integrity_warnings: [{ code: "cv_pdf_fallback_used", message: "PDF fallback used" } as any],
+            debug_bundle: { status: "available" } as any,
+            input: { candidate_profile_id: "prof-44" },
+            stages: [
+              { stage_id: "enrichment", label: "Enrichment", ordinal: 1, status: "succeeded", results_available: true },
+              { stage_id: "screening", label: "Screening", ordinal: 2, status: "succeeded", results_available: true },
+              { stage_id: "shortlisting", label: "Shortlisting", ordinal: 3, status: "succeeded", results_available: true },
+              { stage_id: "ranking", label: "Ranking", ordinal: 4, status: "succeeded", results_available: true },
+              { stage_id: "cv-generation", label: "CV Generation", ordinal: 5, status: "partial", results_available: true, recomputed_counts: { passed: 2, rejected: 1 } },
+            ],
+          },
+          initialJobs: [acceptedJob, pdfFailedJob, failedGenJob],
+        })
+      );
+
+      expect(markup).toContain("CV Generation");
+      expect(markup).not.toContain('data-stage-id="cv-analysis"');
+      expect(markup).not.toContain('data-pipeline-stage="cv-analysis"');
+      expect(markup).not.toContain(">CV Analysis<");
+      expect(markup).toContain('data-visible-progress="5/5"');
+      expect(markup).toContain('data-backend-stages="cv-generation"');
+      expect(markup).toContain('data-total-jobs="3"');
+      expect(markup).toContain("3 total · 1 accepted · 1 PDF unavailable · 1 failed");
+      expect(markup).toContain("Partial");
+      expect(markup).toContain("cv_pdf_fallback_used");
+      expect(markup).toContain("Download Debug Bundle");
+      expect(markup).toContain("#/candidate-profile/prof-44");
+
+      expect(markup).toContain('aria-label="PDF download for Staff ML Engineer"');
+      expect(markup).toContain('aria-label="MD download for Staff ML Engineer"');
+      expect(markup).toContain('aria-label="ZIP archive for Staff ML Engineer"');
+      expect(markup).toContain('aria-label="Regenerate CV for Staff ML Engineer"');
+
+      expect(markup).toContain('aria-label="PDF unavailable for Platform Architect"');
+      expect(markup).toContain('aria-label="MD download for Platform Architect"');
+      expect(markup).toContain('aria-label="ZIP archive for Platform Architect"');
+
+      expect(markup).toContain('aria-label="PDF unavailable for Data Lead"');
+      expect(markup).toContain('aria-label="MD unavailable for Data Lead"');
+      expect(markup).toContain('aria-label="ZIP unavailable for Data Lead"');
+      expect(markup).not.toContain('aria-label="Regenerate CV for Data Lead"');
+    });
+
+    it("renders legacy analysis-only partial history without generated CV actions while preserving diagnostics and recovery links", () => {
+      const analysisPassed: RunJobItem = {
+        ...createMockJob("ana-pass", "Legacy Analysis Role"),
+        stage_id: "cv-analysis",
+        current_stage_id: "cv-analysis",
+        status: "passed",
+        result_bucket: "passed",
+        experience_evidence_summary: { gaps: [{ requirement: "Missing Kubernetes evidence" }] },
+        capabilities: { bookmark: true, rate: true },
+      };
+      const analysisFailed: RunJobItem = {
+        ...createMockJob("ana-fail", "Legacy Failed Role"),
+        stage_id: "cv-analysis",
+        current_stage_id: "cv-analysis",
+        status: "failed",
+        result_bucket: "rejected",
+        reason_code: "insufficient_evidence",
+        capabilities: { bookmark: true, rate: true },
+      };
+
+      const markup = renderToStaticMarkup(
+        React.createElement(RunDetailPage, {
+          runId: "run-legacy-ana",
+          onBack: () => {},
+          initialRun: {
+            ...createMockRun("run-legacy-ana", "failed"),
+            default_results_stage: "cv-analysis",
+            partial_completion: true,
+            status_detail: "Stopped after CV Analysis",
+            errors: { code: "ANALYSIS_PARTIAL", message: "Analysis halted before generation" },
+            debug_bundle: { status: "available" } as any,
+            input: { candidate_profile_id: "prof-legacy" },
+            stages: [
+              { stage_id: "enrichment", label: "Enrichment", ordinal: 1, status: "succeeded", results_available: true },
+              { stage_id: "screening", label: "Screening", ordinal: 2, status: "succeeded", results_available: true },
+              { stage_id: "shortlisting", label: "Shortlisting", ordinal: 3, status: "succeeded", results_available: true },
+              { stage_id: "ranking", label: "Ranking", ordinal: 4, status: "succeeded", results_available: true },
+              { stage_id: "cv-analysis", label: "CV Analysis", ordinal: 5, status: "partial", results_available: true, recomputed_counts: { passed: 1, rejected: 1 } },
+            ],
+          },
+          initialJobs: [analysisPassed, analysisFailed],
+        })
+      );
+
+      expect(markup).toContain("CV Generation");
+      expect(markup).not.toContain('data-stage-id="cv-analysis"');
+      expect(markup).not.toContain('data-pipeline-stage="cv-analysis"');
+      expect(markup).not.toContain(">CV Analysis<");
+      expect(markup).toContain('data-visible-progress="5/5"');
+      expect(markup).toContain('data-backend-stages="cv-analysis"');
+      expect(markup).toContain('data-total-jobs="2"');
+      expect(markup).toContain("2 total · 1 failed · 1 analysis-only");
+      expect(markup).toContain("Partial");
+      expect(markup).toContain("Analysis halted before generation");
+      expect(markup).toContain("1 experience evidence gap");
+      expect(markup).toContain("Download Debug Bundle");
+      expect(markup).toContain("#/candidate-profile/prof-legacy");
+
+      expect(markup).toContain('aria-label="PDF unavailable for Legacy Analysis Role"');
+      expect(markup).toContain('aria-label="MD unavailable for Legacy Analysis Role"');
+      expect(markup).toContain('aria-label="ZIP unavailable for Legacy Analysis Role"');
+      expect(markup).not.toContain(">Regenerate CV</button>");
+      expect(markup).toContain('aria-label="Bookmark Legacy Analysis Role"');
+      expect(markup).toContain("Application Interest for Legacy Analysis Role");
+    });
+
+    it("renders complete analysis-plus-generation history and partially populated dual-stage history with deduplicated counts", () => {
+      const completeDualMarkup = renderToStaticMarkup(
+        React.createElement(RunDetailPage, {
+          runId: "run-dual-complete",
+          onBack: () => {},
+          initialRun: {
+            ...createMockRun("run-dual-complete", "succeeded"),
+            default_results_stage: "cv-analysis",
+            input: { candidate_profile_id: "prof-dual" },
+            stages: [
+              { stage_id: "enrichment", label: "Enrichment", ordinal: 1, status: "succeeded", results_available: true },
+              { stage_id: "screening", label: "Screening", ordinal: 2, status: "succeeded", results_available: true },
+              { stage_id: "shortlisting", label: "Shortlisting", ordinal: 3, status: "succeeded", results_available: true },
+              { stage_id: "ranking", label: "Ranking", ordinal: 4, status: "succeeded", results_available: true },
+              { stage_id: "cv-analysis", label: "CV Analysis", ordinal: 5, status: "succeeded", results_available: true },
+              { stage_id: "cv-generation", label: "CV Generation", ordinal: 6, status: "succeeded", results_available: true },
+            ],
+          },
+          initialJobs: [
+            {
+              ...createMockJob("dual-1", "Principal Engineer"),
+              stage_id: "cv-generation",
+              current_cv_version_id: "v-d1",
+              cv_versions_count: 1,
+              experience_evidence_summary: { professional_experience: { verified_requirement_ids: ["req-1"] } },
+              capabilities: { bookmark: true, rate: true, download_md: true, download_pdf: true, download_zip: true, regenerate_cv: true },
+            },
+            {
+              ...createMockJob("dual-2", "Solutions Architect"),
+              stage_id: "cv-generation",
+              current_cv_version_id: "v-d2",
+              cv_versions_count: 1,
+              capabilities: { bookmark: true, rate: true, download_md: true, download_pdf: true, download_zip: true, regenerate_cv: true },
+            },
+          ],
+        })
+      );
+
+      expect(completeDualMarkup).toContain("CV Generation");
+      expect(completeDualMarkup).not.toContain("CV Analysis");
+      expect(completeDualMarkup).toContain('data-visible-progress="5/5"');
+      expect(completeDualMarkup).toContain('data-backend-stages="cv-analysis,cv-generation"');
+      expect(completeDualMarkup).toContain('data-total-jobs="2"');
+      expect(completeDualMarkup).toContain("2 total · 2 accepted");
+      expect(completeDualMarkup).toContain("Completed");
+      expect(completeDualMarkup).toContain("Professional experience verified");
+      expect(completeDualMarkup).toContain("#/candidate-profile/prof-dual");
+
+      // Partially populated dual-stage history with duplicate run_job_ids across stages
+      const partialDualJobs: RunJobItem[] = [
+        {
+          ...createMockJob("p1", "Accepted Dual"),
+          stage_id: "cv-analysis",
+          current_stage_id: "cv-analysis",
+          status: "passed",
+        },
+        {
+          ...createMockJob("p1", "Accepted Dual"),
+          stage_id: "cv-generation",
+          current_stage_id: "cv-generation",
+          current_cv_version_id: "v-p1",
+          cv_versions_count: 1,
+          capabilities: { bookmark: true, rate: true, download_md: true, download_pdf: true, download_zip: true, regenerate_cv: true },
+        },
+        {
+          ...createMockJob("p2", "Pdf Failed Dual"),
+          stage_id: "cv-generation",
+          current_stage_id: "cv-generation",
+          current_cv_version_id: "v-p2",
+          latest_cv_generation_status: "pdf_failed",
+          capabilities: { bookmark: true, rate: true, download_md: true, download_pdf: false, download_zip: true, regenerate_cv: true },
+        },
+        {
+          ...createMockJob("p3", "Analysis Failed Dual"),
+          stage_id: "cv-analysis",
+          current_stage_id: "cv-analysis",
+          status: "failed",
+          result_bucket: "rejected",
+          reason_code: "insufficient_evidence",
+          capabilities: { bookmark: true, rate: true },
+        },
+        {
+          ...createMockJob("p4", "Analysis Only Partial"),
+          stage_id: "cv-analysis",
+          current_stage_id: "cv-analysis",
+          status: "passed",
+          result_bucket: "passed",
+          capabilities: { bookmark: true, rate: true },
+        },
+        {
+          ...createMockJob("p5", "Review Draft Partial"),
+          stage_id: "cv-generation",
+          current_stage_id: "cv-generation",
+          status: "review_required",
+          latest_cv_generation_status: "review_required",
+          result_bucket: "rejected",
+          current_cv_version_id: null,
+          cv_versions_count: 1,
+          capabilities: { bookmark: true, rate: true, download_md: false, download_pdf: false, download_zip: true, regenerate_cv: false },
+        },
+      ];
+
+      const partialDualMarkup = renderToStaticMarkup(
+        React.createElement(RunDetailPage, {
+          runId: "run-dual-partial",
+          onBack: () => {},
+          initialRun: {
+            ...createMockRun("run-dual-partial", "failed"),
+            default_results_stage: "cv-generation",
+            partial_completion: true,
+            status_detail: "Partially populated dual-stage history",
+            errors: { code: "PARTIAL_DUAL_STAGE", message: "Some jobs did not complete generation" },
+            debug_bundle: { status: "available" } as any,
+            input: { candidate_profile_id: "prof-partial" },
+            stages: [
+              { stage_id: "enrichment", label: "Enrichment", ordinal: 1, status: "succeeded", results_available: true },
+              { stage_id: "screening", label: "Screening", ordinal: 2, status: "succeeded", results_available: true },
+              { stage_id: "shortlisting", label: "Shortlisting", ordinal: 3, status: "succeeded", results_available: true },
+              { stage_id: "ranking", label: "Ranking", ordinal: 4, status: "succeeded", results_available: true },
+              { stage_id: "cv-analysis", label: "CV Analysis", ordinal: 5, status: "partial", results_available: true },
+              { stage_id: "cv-generation", label: "CV Generation", ordinal: 6, status: "partial", results_available: true },
+            ],
+          },
+          initialJobs: partialDualJobs,
+        })
+      );
+
+      expect(partialDualMarkup).toContain("CV Generation");
+      expect(partialDualMarkup).not.toContain("CV Analysis");
+      expect(partialDualMarkup).toContain('data-visible-progress="5/5"');
+      expect(partialDualMarkup).toContain('data-backend-stages="cv-analysis,cv-generation"');
+      expect(partialDualMarkup).toContain('data-total-jobs="5"');
+      expect(partialDualMarkup).toContain("5 total · 1 accepted · 1 PDF unavailable · 1 review required · 1 failed · 1 analysis-only");
+      expect(partialDualMarkup).toContain("Partial");
+      expect(partialDualMarkup).toContain("Some jobs did not complete generation");
+      expect(partialDualMarkup).toContain("Download Debug Bundle");
+      expect(partialDualMarkup).toContain("#/candidate-profile/prof-partial");
+
+      expect(partialDualMarkup).toContain('aria-label="PDF download for Accepted Dual"');
+      expect(partialDualMarkup).toContain('aria-label="Regenerate CV for Accepted Dual"');
+      expect(partialDualMarkup).toContain('aria-label="PDF unavailable for Pdf Failed Dual"');
+      expect(partialDualMarkup).toContain('aria-label="MD download for Pdf Failed Dual"');
+      expect(partialDualMarkup).toContain('aria-label="ZIP archive for Review Draft Partial"');
+      expect(partialDualMarkup).toContain('aria-label="MD unavailable for Review Draft Partial"');
+      expect(partialDualMarkup).toContain('aria-label="ZIP unavailable for Analysis Only Partial"');
     });
   });
 });

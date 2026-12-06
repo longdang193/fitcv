@@ -25,6 +25,20 @@ The pipeline SHALL pass final eligible ranked run-jobs, enriched job requirement
 - **THEN** the pipeline records the admission failure and does not invoke LangGraph generation for that job
 - **AND** positive counts or stage-completion flags alone do not authorize generation
 
+#### Scenario: Authoritative partial ranking admits only valid jobs
+- **WHEN** Ranking completes successfully with an authoritative partial result containing eligible and ineligible or invalid run-jobs
+- **THEN** only eligible jobs with valid handoffs enter generation, in authoritative ranking order
+- **AND** each rejected job retains its own admission outcome without blocking valid jobs
+
+#### Scenario: Ranking fails technically despite positive counts
+- **WHEN** Ranking reports a technical failure while stale, partial, or previously computed counts remain positive
+- **THEN** those counts do not constitute an authoritative handoff and no affected job enters generation
+
+#### Scenario: Handoff provenance or evidence is mismatched
+- **WHEN** a handoff has mismatched run-job/job identity, candidate/profile identity or profile revision provenance, or required evidence that cannot be attributed to the candidate
+- **THEN** that job is rejected before LangGraph invocation with an attributable admission failure
+- **AND** other independently valid jobs retain their outcomes
+
 #### Scenario: Upstream pipeline preserves ranking semantics
 - **WHEN** representative acceptance runs from Enrichment and Screening through CV generation
 - **THEN** requirement-aware shortlisting and the existing holistic ranking path preserve their inputs, eligibility decisions, order, and configured output limit
@@ -95,6 +109,11 @@ New-run CV Generation replay from Ranking and manual regeneration SHALL use the 
 - **THEN** the same LangGraph generation entry path and validation contract used by new pipeline runs are invoked
 - **AND** existing reservation, version lineage, idempotency, evaluation history, and per-job isolation are preserved
 
+#### Scenario: Legacy replay and regeneration preserve recorded workflow
+- **WHEN** replay, resume, or regeneration targets a stored run whose recorded workflow is legacy
+- **THEN** the operation preserves compatible recorded workflow semantics and stage identity
+- **AND** switching that run to LangGraph requires an explicit new attempt with a workflow snapshot and preserved reservation, version lineage, and idempotency
+
 ### Requirement: Historical stage identity remains readable
 Historical CV Analysis stage identifiers, persisted records, and failure outcomes SHALL remain decodable without renumbering or rewriting them. New failures SHALL be attributed to the stage that performed the failed operation.
 
@@ -112,6 +131,12 @@ For direct Ranking-to-CV Generation runs, failures SHALL be attributed to the st
 - **AND** other run-jobs retain their independent execution and failure outcomes
 - **AND** previously persisted legacy failures remain interpretable as recorded
 
+#### Scenario: Direct-route settlement covers empty, partial, retry, and resumed outcomes
+- **WHEN** direct-route work settles with zero eligible jobs, ineligible jobs, partial generation failures, a retry, or interruption and resume
+- **THEN** the responsible worker records each job's terminal or resumable outcome and the run's terminal state using existing status contracts
+- **AND** Ranking owns handoff preparation failures while CV Generation owns generation failures
+- **AND** resuming generation does not repeat or rewrite a settled Ranking stage
+
 ### Requirement: Frontend presents one CV Generation stage
 The frontend SHALL display Enrichment, Screening, Shortlisting, Ranking, and CV Generation as its five pipeline stages. It SHALL project CV Analysis and CV Generation into one visible CV Generation stage consistently across navigation, cards, defaults, active indicators, progress, counts, and historical views.
 
@@ -124,6 +149,10 @@ The frontend SHALL display Enrichment, Screening, Shortlisting, Ranking, and CV 
 - **WHEN** one or both legacy CV backend stages exist for a historical run
 - **THEN** frontend presents one CV Generation stage
 - **AND** preserves all per-stage diagnostics and recovery links supported by the existing interface
+
+#### Scenario: Frontend projection covers new and legacy record combinations
+- **WHEN** the projection receives generation-only new-run records, partial analysis-only legacy history, complete analysis-plus-generation history, or partially populated records from both stages
+- **THEN** it renders one visible CV Generation stage, counts each run-job once, preserves available diagnostics, and exposes only actions supported by that job's records and capabilities
 
 #### Scenario: Combined stage summarizes mixed job outcomes
 - **WHEN** CV Analysis or CV Generation jobs have mixed outcomes

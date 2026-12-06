@@ -14,9 +14,10 @@ explains:
 
 # Pipeline
 
-Stage order:
+Stage order depends on the run's recorded workflow:
 
-`normalize -> enrich -> rule_filter -> shortlist -> ranking -> cv_analysis -> cv_generation`
+- Legacy/non-direct runs: `normalize -> enrich -> rule_filter -> shortlist -> ranking -> cv_analysis -> cv_generation`
+- New direct LangGraph runs: `normalize -> enrich -> rule_filter -> shortlist -> ranking -> cv_generation`
 
 This page is a cross-cutting summary of runtime behavior and ownership.
 
@@ -29,8 +30,8 @@ Input jobs contract and normalization: [job-data-input.md](job-data-input.md).
 - `rule_filter`: evaluate symmetric location/language factors, project policy modes, and apply deterministic gating before expensive steps
 - `shortlist`: strategy-controlled admission; `legacy_retrieval_v1` keeps retrieval admission, while `core_pareto_evidence_v1` assesses job-specific requirement coverage, builds core Pareto fronts, and applies deterministic evidence tie-breaking
 - `ranking`: authoritative fit scoring and decision labels
-- `cv_analysis`: one canonical per-job analyzer owns evidence selection, gap, fit-gate, reuse validity, and generation readiness; pipeline owns batch invocation, persistence, and observations
-- `cv_generation`: one canonical `generate_from_analysis` contract owns fingerprints, reuse validity, structured generation, validation, repair, acceptance/review meaning, and result shape; pipeline persists canonical `accepted` results only
+- `cv_analysis`: the legacy per-job analyzer owns evidence selection, gap, fit-gate, reuse validity, and generation readiness; legacy records and checkpoints remain readable
+- `cv_generation`: direct LangGraph runs validate Ranking handoffs and prepare evidence at the generation boundary; legacy runs retain `generate_from_analysis`; the pipeline persists accepted results only
 
 ### Experience Evidence Strictness
 

@@ -671,4 +671,240 @@ describe("CV Stage Projection (CV Analysis + CV Generation -> CV Generation)", (
       })
     ).rejects.toThrow("Page 2 failed");
   });
+
+  it("projects generation-only new runs (5 backend stages, no cv-analysis) accurately", () => {
+    const newRunStages: RunStageResource[] = [
+      { stage_id: "enrichment", label: "Enrichment", ordinal: 1, status: "succeeded", results_available: true },
+      { stage_id: "screening", label: "Screening", ordinal: 2, status: "succeeded", results_available: true },
+      { stage_id: "shortlisting", label: "Shortlisting", ordinal: 3, status: "succeeded", results_available: true },
+      { stage_id: "ranking", label: "Ranking", ordinal: 4, status: "succeeded", results_available: true },
+      { stage_id: "cv-generation", label: "CV Generation", ordinal: 5, status: "running", results_available: false },
+    ];
+    const activeRun = baseRun({
+      backend_status: "running",
+      progress: { completed: 4, total: 5 },
+      stages: newRunStages,
+    });
+    const activeProjected = projectVisibleStages(newRunStages, {
+      run: activeRun,
+      cvJobs: [jobRow("g1", { status: "running", latest_cv_generation_status: "running" })],
+    });
+    expect(activeProjected).toHaveLength(5);
+    expect(activeProjected[4].stage_id).toBe("cv-generation");
+    expect(activeProjected[4].backend_stage_ids).toEqual(["cv-generation"]);
+    expect(activeProjected[4].status).toBe("running");
+    expect(activeProjected[4].display_label).toBe("Running");
+    expect(projectVisibleProgress(activeRun, activeProjected)).toEqual({ completed: 4, total: 5 });
+
+    const terminalStages: RunStageResource[] = newRunStages.map((s) =>
+      s.stage_id === "cv-generation"
+        ? { ...s, status: "partial", results_available: true, recomputed_counts: { passed: 2, rejected: 1 } }
+        : s
+    );
+    const terminalRun = baseRun({
+      backend_status: "succeeded",
+      progress: { completed: 5, total: 5 },
+      stages: terminalStages,
+    });
+    const terminalProjected = projectVisibleStages(terminalStages, {
+      run: terminalRun,
+      cvJobs: [
+        jobRow("g1", {
+          current_cv_version_id: "v1",
+          capabilities: { download_md: true, download_pdf: true, download_zip: true, regenerate_cv: true },
+        }),
+        jobRow("g2", {
+          current_cv_version_id: "v2",
+          latest_cv_generation_status: "pdf_failed",
+          capabilities: { download_md: true, download_pdf: false, download_zip: true, regenerate_cv: true },
+        }),
+        jobRow("g3", {
+          status: "failed",
+          result_bucket: "rejected",
+          latest_cv_generation_status: "generation_failed",
+          reason_code: "validation_failed",
+          capabilities: { download_md: false, download_pdf: false, download_zip: false },
+        }),
+      ],
+    });
+    expect(terminalProjected).toHaveLength(5);
+    expect(terminalProjected[4].backend_stage_ids).toEqual(["cv-generation"]);
+    expect(terminalProjected[4].status).toBe("partial");
+    expect(terminalProjected[4].display_label).toBe("Partial");
+    expect(terminalProjected[4].recomputed_counts).toEqual({ passed: 2, rejected: 1 });
+    expect(terminalProjected[4].breakdown).toMatchObject({
+      total: 3,
+      accepted: 1,
+      pdf_failed: 1,
+      failed: 1,
+      analysis_only: 0,
+    });
+    expect(projectVisibleProgress(terminalRun, terminalProjected)).toEqual({ completed: 5, total: 5 });
+
+    const markup = renderToStaticMarkup(
+      React.createElement(StageCards, {
+        stages: terminalStages,
+        selectedStage: "cv-generation",
+        onSelectStage: () => {},
+        run: terminalRun,
+      })
+    );
+    expect(markup).toContain('data-stage-id="cv-generation"');
+    expect(markup).toContain('data-backend-stage-ids="cv-generation"');
+    expect(markup).not.toContain("CV Analysis");
+  });
+
+  it("projects legacy analysis-only partial history without inventing generated CVs", () => {
+    const legacyStages: RunStageResource[] = [
+      { stage_id: "enrichment", label: "Enrichment", ordinal: 1, status: "succeeded", results_available: true },
+      { stage_id: "screening", label: "Screening", ordinal: 2, status: "succeeded", results_available: true },
+      { stage_id: "shortlisting", label: "Shortlisting", ordinal: 3, status: "succeeded", results_available: true },
+      { stage_id: "ranking", label: "Ranking", ordinal: 4, status: "succeeded", results_available: true },
+      { stage_id: "cv-analysis", label: "CV Analysis", ordinal: 5, status: "partial", results_available: true, recomputed_counts: { passed: 1, rejected: 1 } },
+    ];
+    const legacyJobs: RunJobItem[] = [
+      jobRow("a1", {
+        stage_id: "cv-analysis",
+        current_stage_id: "cv-analysis",
+        status: "passed",
+        result_bucket: "passed",
+        experience_evidence_summary: { professional_experience: { verified_requirement_ids: ["req-1"] } },
+        capabilities: { bookmark: true, rate: true },
+      }),
+      jobRow("a2", {
+        stage_id: "cv-analysis",
+        current_stage_id: "cv-analysis",
+        status: "failed",
+        result_bucket: "rejected",
+        reason_code: "insufficient_evidence",
+        capabilities: { bookmark: true, rate: true },
+      }),
+    ];
+    const projected = projectVisibleStages(legacyStages, {
+      run: baseRun({
+        backend_status: "failed",
+        partial_completion: true,
+        counts: { total: 10, passed: 1, rejected: 9, skipped: 0, cvs_generated: 0 },
+        stages: legacyStages,
+      }),
+      cvJobs: legacyJobs,
+    });
+    expect(projected).toHaveLength(5);
+    expect(projected[4].stage_id).toBe("cv-generation");
+    expect(projected[4].backend_stage_ids).toEqual(["cv-analysis"]);
+    expect(projected[4].status).toBe("partial");
+    expect(projected[4].display_label).toBe("Partial");
+    expect(projected[4].has_generated_cv).toBe(false);
+    expect(projected[4].recomputed_counts).toEqual({ passed: 1, rejected: 1 });
+    expect(projected[4].breakdown).toMatchObject({
+      total: 2,
+      analysis_only: 1,
+      failed: 1,
+      accepted: 0,
+      pdf_failed: 0,
+    });
+  });
+
+  it("projects complete analysis-plus-generation history and partially populated dual-stage history with deduplicated counts", () => {
+    const analysisJobs: RunJobItem[] = [
+      jobRow("j1", {
+        stage_id: "cv-analysis",
+        current_stage_id: "cv-analysis",
+        status: "passed",
+        experience_evidence_summary: { professional_experience: { verified_requirement_ids: ["r1"] } },
+      }),
+      jobRow("j2", {
+        stage_id: "cv-analysis",
+        current_stage_id: "cv-analysis",
+        status: "passed",
+      }),
+      jobRow("j3", {
+        stage_id: "cv-analysis",
+        current_stage_id: "cv-analysis",
+        status: "failed",
+        result_bucket: "rejected",
+        reason_code: "insufficient_evidence",
+        failure_code: "EVIDENCE_GAP",
+      }),
+      jobRow("j4", {
+        stage_id: "cv-analysis",
+        current_stage_id: "cv-analysis",
+        status: "passed",
+        result_bucket: "passed",
+      }),
+    ];
+    const generationJobs: RunJobItem[] = [
+      jobRow("j1", {
+        stage_id: "cv-generation",
+        current_stage_id: "cv-generation",
+        current_cv_version_id: "v1",
+        capabilities: { download_md: true, download_pdf: true, download_zip: true, regenerate_cv: true },
+      }),
+      jobRow("j2", {
+        stage_id: "cv-generation",
+        current_stage_id: "cv-generation",
+        current_cv_version_id: "v2",
+        latest_cv_generation_status: "pdf_failed",
+        capabilities: { download_md: true, download_pdf: false, download_zip: true, regenerate_cv: true },
+      }),
+      jobRow("j3", {
+        stage_id: "cv-generation",
+        current_stage_id: "cv-generation",
+        status: "pending",
+      }),
+      jobRow("j5", {
+        stage_id: "cv-generation",
+        current_stage_id: "cv-generation",
+        status: "review_required",
+        latest_cv_generation_status: "review_required",
+        result_bucket: "rejected",
+        current_cv_version_id: null,
+        cv_versions_count: 1,
+        capabilities: { download_md: false, download_pdf: false, download_zip: true, regenerate_cv: false },
+      }),
+    ];
+
+    const merged = mergeCvStageJobs(analysisJobs, generationJobs);
+    expect(merged).toHaveLength(5);
+    expect(merged.find((j) => j.run_job_id === "j1")?.experience_evidence_summary).toEqual({
+      professional_experience: { verified_requirement_ids: ["r1"] },
+    });
+    expect(merged.find((j) => j.run_job_id === "j3")).toMatchObject({
+      stage_id: "cv-analysis",
+      status: "failed",
+      reason_code: "insufficient_evidence",
+      failure_code: "EVIDENCE_GAP",
+      backend_stage_ids: ["cv-analysis", "cv-generation"],
+    });
+    expect(merged.find((j) => j.run_job_id === "j4")?.backend_stage_ids).toEqual(["cv-analysis"]);
+    expect(merged.find((j) => j.run_job_id === "j5")?.backend_stage_ids).toEqual(["cv-generation"]);
+
+    const projected = projectVisibleStages(
+      baseStages({
+        "cv-analysis": { status: "partial" },
+        "cv-generation": { status: "partial" },
+      }),
+      {
+        run: baseRun({ backend_status: "failed", partial_completion: true }),
+        cvJobs: [...analysisJobs, ...generationJobs],
+      }
+    );
+    expect(projected).toHaveLength(5);
+    expect(projected[4].status).toBe("partial");
+    expect(projected[4].display_label).toBe("Partial");
+    expect(projected[4].backend_stage_ids).toEqual(["cv-analysis", "cv-generation"]);
+    expect(projected[4].recomputed_counts).toEqual({ passed: 3, rejected: 2 });
+    expect(projected[4].breakdown).toEqual({
+      total: 5,
+      passed: 3,
+      rejected: 2,
+      skipped: 0,
+      accepted: 1,
+      review_required: 1,
+      pdf_failed: 1,
+      failed: 1,
+      analysis_only: 1,
+      running: 0,
+    });
+  });
 });

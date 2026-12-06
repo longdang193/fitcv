@@ -25,6 +25,7 @@ from unittest.mock import MagicMock, patch
 from fitcv import agentic_cv_generation as generation_module
 from fitcv.candidate import canonical_candidate_checksum, converge_candidate_profile_for_runtime
 from fitcv.pipeline import (
+    _build_direct_cv_generation_inputs,
     _build_ranking_cv_handoff_for_analysis,
     _is_persistable_cv_generation_result,
     run_pipeline,
@@ -1836,7 +1837,7 @@ def test_run_pipeline_emits_effective_concurrency_for_enrich_and_ranking_events(
     mock_load_structured.return_value = [job]
     mock_load_profile.return_value = profile
     mock_apply_rule_filters.return_value = {"passed": [job["job_url"]], "rejected": []}
-    mock_run_vector_search.return_value = {"production_rows": [{"job_url": job["job_url"], "vector_similarity": 0.9, "vector_rank": 1}]}
+    mock_run_vector_search.return_value = {"production_rows": [{"job_url": job["job_url"], "vector_similarity": 0.9, "vector_rank": 1, "retrieval_strategy": "vector_cosine_v1"}]}
     mock_run_ai_scoring.return_value = [{"job_url": job["job_url"], "ai_score": 0.85, "fit_label": "strong"}]
     ranked_job = {
         **job,
@@ -1893,7 +1894,7 @@ def test_run_pipeline_emits_effective_concurrency_for_enrich_and_ranking_events(
 @patch("fitcv.pipeline.normalize_batch")
 @patch("fitcv.pipeline.parse_jobs_file")
 @patch("fitcv.pipeline.load_config")
-def test_run_pipeline_uses_agentic_late_stage_path_under_hard_flip(
+def test_run_pipeline_routes_ranking_directly_to_langgraph_without_cv_analysis(
     mock_config: MagicMock,
     mock_parse: MagicMock,
     mock_normalize: MagicMock,
@@ -1919,6 +1920,7 @@ def test_run_pipeline_uses_agentic_late_stage_path_under_hard_flip(
     job = _minimal_job()
     profile = _minimal_profile()
     config = _minimal_config()
+    config["cv"]["workflow"] = {"mode": "production", "max_rounds": 2}
 
     mock_config.return_value = config
     mock_parse.return_value = [job]
@@ -1934,8 +1936,16 @@ def test_run_pipeline_uses_agentic_late_stage_path_under_hard_flip(
         "fit_label": "strong",
         "fit_label_source": "reranker",
         "shortlist_origin": "vector_search",
+        "baseline_rank": 1,
+        "baseline_fit": 0.80,
+        "final_rank": 1,
+        "score_status": "valid",
+        "canonical_job_identity": job["job_url"],
     }
-    mock_run_vector_search.return_value = {"production_rows": [{"job_url": job["job_url"], "vector_similarity": 0.9, "vector_rank": 1}]}
+    ranked_job["canonical_job_identity"] = _build_ranking_cv_handoff_for_analysis(
+        ranked_job, profile, config
+    )["canonical_job_identity"]
+    mock_run_vector_search.return_value = {"production_rows": [{"job_url": job["job_url"], "vector_similarity": 0.9, "vector_rank": 1, "retrieval_strategy": "vector_cosine_v1"}]}
     mock_run_ai_scoring.return_value = [{"job_url": job["job_url"], "ai_score": 0.85, "fit_label": "strong"}]
     mock_build_ranking_features.return_value = [ranked_job]
     mock_rank_jobs.return_value = [ranked_job]
@@ -1951,46 +1961,124 @@ def test_run_pipeline_uses_agentic_late_stage_path_under_hard_flip(
         "support_source_summary": {},
     }
 
-    analysis_record = {
-        "status": "ready_for_generation",
-        "job_url": ranked_job["job_url"],
-        "fit_classification": "strong",
-        "analysis_input_summary": {"job_url": ranked_job["job_url"]},
-        "evidence_used": [{"evidence_id": "exp-1", "evidence_type": "experience_entry"}],
-        "evidence_selection_summary": {"selected_evidence_ids": ["exp-1"], "selected_evidence_count": 1},
-        "gap_summary": {"matched": ["SQL"], "missing": []},
-    }
-
-    with patch("fitcv.pipeline.analyze_ranked_job", create=True, return_value=analysis_record) as mock_agentic_analysis, patch(
-        "fitcv.pipeline.run_agentic_cv_generation",
-        create=True,
+    with patch("fitcv.pipeline.analyze_ranked_job", create=True) as mock_agentic_analysis, patch(
+        "fitcv.pipeline.run_cv_workflow",
         return_value={
-            "status": "accepted",
-            "fit_classification": "strong",
-            "analysis_input_summary": {},
-            "evidence_used": analysis_record["evidence_used"],
-            "evidence_selection_summary": analysis_record["evidence_selection_summary"],
-            "gap_summary": analysis_record["gap_summary"],
-            "structured_cv_initial": _minimal_structured_cv(),
-            "validation_initial": {"valid": True, "missing_sections": []},
-            "repair_attempt": {"performed": False, "missing_sections": []},
-            "structured_cv_final": _minimal_structured_cv(),
-            "markdown_final": "# Test Candidate\n## Summary\nGrounded summary",
-            "llm_runtime_observations": [_minimal_runtime_observation(model="cx/gpt-5.2")],
-            "cv_generation_trace": _minimal_cv_generation_trace(),
-            "error": None,
+            "outcome": "accepted",
+            "verdict": "PASS",
+            "cv_markdown": "# Test Candidate\n## Summary\nGrounded summary",
+            "pdf_status": "accepted",
+            "input_fingerprint": "workflow-fingerprint",
         },
-    ) as mock_agentic_generation:
-        result = run_pipeline("data/sample_jobs.json", config_path=".env.yaml", run_id="late-stage-default")
+    ) as mock_langgraph:
+        ranking_checkpoint = run_pipeline(
+            "data/sample_jobs.json",
+            config_path=".env.yaml",
+            run_id="late-stage-default",
+            stop_after_stage="ranking",
+        )
+        assert ranking_checkpoint["next_stage"] == "cv_generation"
+        assert "cv_analysis" not in ranking_checkpoint["completed_stages"]
+        assert ranking_checkpoint["checkpoint_payload"]["direct_cv_generation"] is True
+        result = run_pipeline(
+            "data/sample_jobs.json",
+            config_path=".env.yaml",
+            run_id="late-stage-default",
+            checkpoint_payload=ranking_checkpoint["checkpoint_payload"],
+        )
 
-    mock_agentic_analysis.assert_called_once()
-    mock_agentic_generation.assert_called_once()
+    mock_agentic_analysis.assert_not_called()
+    mock_langgraph.assert_called_once()
     mock_generate_cv.assert_not_called()
     stage_artifacts = result["stage_transition_artifacts"]["stages"]
-    assert "late_stage_mode" not in stage_artifacts["cv_analysis"]
-    assert "late_stage_mode" not in stage_artifacts["cv_generation"]
-    assert stage_artifacts["cv_analysis"]["llm_runtime_summary"]["calls_total"] == 0
-    assert stage_artifacts["cv_generation"]["llm_runtime_summary"]["calls_total"] == 1
+    assert result.get("cv_analysis_results", []) == []
+    assert result.get("cv_analysis_reached", False) is False
+    assert "cv_analysis" not in stage_artifacts
+    assert stage_artifacts["cv_generation"]["status"] == "completed"
+    assert result["checkpoint_payload"]["direct_cv_generation"] is True
+    assert "cv_analysis_results" not in result["checkpoint_payload"]
+    assert "cv_analysis_reached" not in result["checkpoint_payload"]
+    mock_rank_jobs.assert_called_once()
+
+
+def test_direct_generation_rejects_ineligible_ranking_rows_before_retrieval() -> None:
+    job = {
+        **_minimal_job(),
+        "baseline_fit": 0.1,
+        "baseline_rank": 1,
+        "final_rank": 1,
+        "score_status": "valid",
+    }
+
+    ready, failures = _build_direct_cv_generation_inputs(
+        [job], _minimal_profile(), _minimal_config()
+    )
+
+    assert ready == []
+    assert [failure["code"] for failure in failures] == ["ranking_fit_ineligible"]
+
+
+def test_direct_generation_rejects_ranking_evidence_not_in_candidate_profile() -> None:
+    profile = {**_minimal_profile(), "revision": "profile-v1", "candidate_profile_id": "candidate-1"}
+    job = {
+        **_minimal_job(),
+        "canonical_job_identity": "https://example.com/1",
+        "baseline_fit": 0.8,
+        "baseline_rank": 1,
+        "final_rank": 1,
+        "score_status": "valid",
+        "ranking_order_version": "ranking-order-v1",
+        "ranking_policy_version": "ranking-v2",
+        "evidence_ids": ["evidence-from-another-profile"],
+    }
+    evidence_projection = {"items": [{"evidence_id": "candidate-evidence-1"}]}
+
+    ready, failures = _build_direct_cv_generation_inputs(
+        [job], profile, _minimal_config(), evidence_projection=evidence_projection
+    )
+
+    assert ready == []
+    assert [failure["code"] for failure in failures] == ["ranking_handoff_evidence_unattributable"]
+
+
+@pytest.mark.parametrize(
+    ("mismatch", "expected_code"),
+    [
+        ("job_url", "handoff_job_identity_conflict"),
+        ("profile_revision", "handoff_profile_revision_conflict"),
+        ("profile_id", "handoff_profile_id_conflict"),
+    ],
+)
+def test_direct_generation_rejects_mismatched_job_or_profile_provenance(
+    mismatch: str,
+    expected_code: str,
+) -> None:
+    from fitcv.contracts import build_stage_6_to_7_handoff
+
+    profile = {**_minimal_profile(), "revision": "profile-current", "candidate_profile_id": "candidate-current"}
+    job = {
+        **_minimal_job(),
+        "canonical_job_identity": "https://example.com/1",
+        "baseline_fit": 0.8,
+        "baseline_rank": 1,
+        "final_rank": 1,
+        "score_status": "valid",
+        "ranking_order_version": "ranking-order-v1",
+        "ranking_policy_version": "ranking-v2",
+    }
+    stale_job = dict(job)
+    if mismatch == "job_url":
+        job["job_url"] = "https://example.com/2"
+    elif mismatch == "profile_revision":
+        stale_job["candidate_profile_revision"] = "profile-old"
+    else:
+        stale_job["candidate_profile_id"] = "candidate-old"
+    job["stage6_to_stage7_handoff"] = build_stage_6_to_7_handoff(stale_job, profile=profile)
+
+    ready, failures = _build_direct_cv_generation_inputs([job], profile, _minimal_config())
+
+    assert ready == []
+    assert [failure["code"] for failure in failures] == [expected_code]
 
 
 @patch("fitcv.pipeline.store_cv_version")
@@ -2092,7 +2180,15 @@ def test_run_pipeline_routes_through_agentic_late_stage_when_enabled(
         "fit_label": "strong",
         "fit_label_source": "reranker",
         "shortlist_origin": "vector_search",
+        "baseline_rank": 1,
+        "baseline_fit": 0.80,
+        "final_rank": 1,
+        "score_status": "valid",
+        "canonical_job_identity": job["job_url"],
     }
+    ranked_job["canonical_job_identity"] = _build_ranking_cv_handoff_for_analysis(
+        ranked_job, profile, config
+    )["canonical_job_identity"]
     mock_run_vector_search.return_value = {"production_rows": [{"job_url": job["job_url"], "vector_similarity": 0.9, "vector_rank": 1}]}
     mock_run_ai_scoring.return_value = [{"job_url": job["job_url"], "ai_score": 0.85, "fit_label": "strong"}]
     mock_build_ranking_features.return_value = [ranked_job]
@@ -2162,6 +2258,12 @@ def test_run_pipeline_routes_through_agentic_late_stage_when_enabled(
     }
 
     with patch(
+        "fitcv.pipeline.retrieve_evidence_bundle",
+        return_value={
+            "selected_evidence": [] if workflow_mode == "production" else [{"evidence_id": "exp-1"}],
+            "evidence_selection_summary": {"selected_evidence_count": 0 if workflow_mode == "production" else 1},
+        },
+    ), patch(
         "fitcv.pipeline.run_cv_workflow",
         return_value={
             "outcome": "accepted" if workflow_outcome == "pdf_failed" else "review_required",
@@ -2198,13 +2300,19 @@ def test_run_pipeline_routes_through_agentic_late_stage_when_enabled(
             reporter=reporter,
         )
 
-    mock_agentic_analysis.assert_called_once()
+    if workflow_mode == "production":
+        mock_agentic_analysis.assert_not_called()
+    else:
+        mock_agentic_analysis.assert_called_once()
     mock_cv_workflow.assert_called_once()
     assert Path(mock_cv_workflow.call_args.kwargs["artifact_dir"]).name == "prompt-first-workflow"
-    assert mock_cv_workflow.call_args.kwargs["job"] == ranked_job
+    assert mock_cv_workflow.call_args.kwargs["job"]["job_url"] == ranked_job["job_url"]
     assert mock_cv_workflow.call_args.kwargs["config"]["cv"]["workflow"]["max_rounds"] == 2
-    assert mock_cv_workflow.call_args.kwargs["selected_evidence"] == [{"evidence_id": "exp-1"}]
-    assert mock_cv_workflow.call_args.kwargs["evidence_selection_summary"] == {"selected_evidence_count": 1}
+    expected_evidence = [] if workflow_mode == "production" else [{"evidence_id": "exp-1"}]
+    assert mock_cv_workflow.call_args.kwargs["selected_evidence"] == expected_evidence
+    assert mock_cv_workflow.call_args.kwargs["evidence_selection_summary"] == {
+        "selected_evidence_count": len(expected_evidence)
+    }
     if incumbent_selected:
         mock_agentic_generation.assert_called_once()
         assert mock_agentic_generation.call_args.kwargs["artifact_context"]["replay_only"] is expected_replay_only
@@ -2237,9 +2345,13 @@ def test_run_pipeline_routes_through_agentic_late_stage_when_enabled(
             assert stored_version["submission_clearance"] == "blocked"
     mock_generate_cv.assert_not_called()
     stage_artifacts = result["stage_transition_artifacts"]["stages"]
-    assert "late_stage_mode" not in stage_artifacts["cv_analysis"]
+    if workflow_mode == "production":
+        assert "cv_analysis" not in stage_artifacts
+    else:
+        assert "late_stage_mode" not in stage_artifacts["cv_analysis"]
     assert "late_stage_mode" not in stage_artifacts["cv_generation"]
-    assert stage_artifacts["cv_analysis"]["llm_runtime_summary"]["calls_total"] == 0
+    if workflow_mode != "production":
+        assert stage_artifacts["cv_analysis"]["llm_runtime_summary"]["calls_total"] == 0
     assert stage_artifacts["cv_generation"]["llm_runtime_summary"]["calls_total"] == (1 if incumbent_selected else 0)
     if incumbent_selected:
         assert result["cv_generation_trace"]["trace_status"] == "completed"
@@ -2261,10 +2373,14 @@ def test_run_pipeline_routes_through_agentic_late_stage_when_enabled(
     assert cv_generation_started_event[3]["output_snapshot"]["cv_generation_concurrency_effective"] >= 1
     assert "started_at" in cv_generation_started_event[3]["output_snapshot"]
     assert "worker_slot" in cv_generation_started_event[3]["output_snapshot"]
-    cv_analysis_invoked_event = next(event for event in reporter.events if event[0] == "layer4_cv_analysis_invoked")
-    assert cv_analysis_invoked_event[3]["output_snapshot"]["ranked_jobs"] == 1
-    assert cv_analysis_invoked_event[3]["output_snapshot"]["configured_concurrency"] == 1
-    assert cv_analysis_invoked_event[3]["output_snapshot"]["cv_analysis_concurrency_effective"] == 1
+    cv_analysis_events = [event for event in reporter.events if event[0] == "layer4_cv_analysis_invoked"]
+    if workflow_mode == "production":
+        assert cv_analysis_events == []
+    else:
+        assert len(cv_analysis_events) == 1
+        assert cv_analysis_events[0][3]["output_snapshot"]["ranked_jobs"] == 1
+        assert cv_analysis_events[0][3]["output_snapshot"]["configured_concurrency"] == 1
+        assert cv_analysis_events[0][3]["output_snapshot"]["cv_analysis_concurrency_effective"] == 1
     cv_generation_invoked_event = next(event for event in reporter.events if event[0] == "layer4_cv_generation_invoked")
     assert cv_generation_invoked_event[3]["provenance"]["cv_generation_model"] == (
         "cx/gpt-5.5" if incumbent_selected else "cx/gpt-5.4-mini"

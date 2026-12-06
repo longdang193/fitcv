@@ -106,11 +106,13 @@ from fitcv.contracts import (
     STAGE_TRANSITION_ARTIFACTS_PIPELINE_SCHEMA_VERSION,
     build_stage_6_to_7_handoff,
     normalize_analysis_channel_mapping,
+    validate_stage_6_to_7_handoff,
 )
 from fitcv.pipeline_contracts import (
     JOB_OUTCOME_EVENT_STAGE,
     PIPELINE_STAGE_SEQUENCE,
     PIPELINE_STAGE_SET as _PIPELINE_STAGE_SET,
+    DIRECT_CV_GENERATION_STAGE_SEQUENCE,
     build_job_outcome_fact,
     build_stage_dispatch_map as _build_stage_dispatch_map,
     job_outcome_event_reference,
@@ -152,7 +154,7 @@ from fitcv.enrich import (
     load_structured_jobs,
     lookup_reusable_structured_jobs,
 )
-from fitcv.evidence import build_evidence_projection, select_ranking_evidence
+from fitcv.evidence import build_evidence_projection, retrieve_evidence_bundle, select_ranking_evidence
 from fitcv.fit_factors import build_candidate_fit_context
 from fitcv.ingest import load_raw_jobs, parse_jobs_file, prepare_raw_rows
 from fitcv.pipeline_stage_runner import (
@@ -1701,6 +1703,11 @@ def _checkpoint_payload_from_state(state: dict[str, Any]) -> dict[str, Any]:
         "schema_version": int(getattr(PipelineState, "CHECKPOINT_SCHEMA_VERSION", 1)),
     }
     for key in keys:
+        if state.get("direct_cv_generation") is True and key in {
+            "cv_analysis_results",
+            "cv_analysis_reached",
+        }:
+            continue
         if key in {
             "candidate_query_debug",
             "shortlist_diagnostics",
@@ -1721,6 +1728,7 @@ def _checkpoint_payload_from_state(state: dict[str, Any]) -> dict[str, Any]:
             payload[key] = bool(state.get(key))
             continue
         payload[key] = json_safe_value(state.get(key) or [])
+    payload["direct_cv_generation"] = state.get("direct_cv_generation") is True
     return payload
 
 
@@ -1942,11 +1950,30 @@ def _build_stage_progress_summary(
         last_completed_stage=last_completed_stage,
         resolved_preference_policy=dict(state.get("resolved_preference_policy") or {}),
     )
+    direct_cv_generation = state.get("direct_cv_generation") is True
+    stage_sequence = (
+        DIRECT_CV_GENERATION_STAGE_SEQUENCE
+        if direct_cv_generation
+        else PIPELINE_STAGE_SEQUENCE
+    )
+    if direct_cv_generation:
+        stage_transition_artifacts["stages"].pop("cv_analysis", None)
+    completed_stages = (
+        list(stage_sequence[: stage_sequence.index(last_completed_stage) + 1])
+        if last_completed_stage in stage_sequence
+        else completed_pipeline_stages_through(last_completed_stage)
+    )
+    next_stage = (
+        stage_sequence[stage_sequence.index(last_completed_stage) + 1]
+        if last_completed_stage in stage_sequence
+        and stage_sequence.index(last_completed_stage) + 1 < len(stage_sequence)
+        else None
+    )
     return {
         "run_id": run_id,
         "last_completed_stage": last_completed_stage,
-        "completed_stages": completed_pipeline_stages_through(last_completed_stage),
-        "next_stage": next_pipeline_stage(last_completed_stage),
+        "completed_stages": completed_stages,
+        "next_stage": next_stage,
         "total_jobs": len(raw_jobs),
         "passed_filter": len(passed_jobs),
         "ranked": len(ranked),
@@ -2254,6 +2281,105 @@ def _build_ranking_cv_handoff_for_analysis(
         handoff_input,
         candidate_profile_revision=profile_revision,
     )
+
+
+def _build_direct_cv_generation_inputs(
+    ranked_jobs: list[dict[str, Any]],
+    profile: dict[str, Any],
+    config: dict[str, Any],
+    *,
+    evidence_projection: dict[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    ready: list[dict[str, Any]] = []
+    failures: list[dict[str, Any]] = []
+    top_k = int((config.get("pipeline") or {}).get("evidence_top_k") or 8)
+    resolved_evidence_projection = evidence_projection or build_evidence_projection(profile)
+    profile_evidence_ids = {
+        str(item.get("evidence_id") or "").strip()
+        for item in list(resolved_evidence_projection.get("items") or [])
+        if isinstance(item, Mapping) and str(item.get("evidence_id") or "").strip()
+    }
+    for ranked_job in ranked_jobs:
+        job = dict(ranked_job)
+        fit = resolve_ranked_job_fit(job, config)
+        if fit not in {"strong", "stretch"}:
+            failures.append({"job": job, "code": "ranking_fit_ineligible", "status": "skipped_fit_gate"})
+            continue
+        ranking_handoff = _build_ranking_cv_handoff_for_analysis(job, profile, config)
+        if not isinstance(ranking_handoff, dict):
+            failures.append({"job": job, "code": "ranking_handoff_unavailable"})
+            continue
+        job["ranking_cv_handoff"] = ranking_handoff
+        if not str(job.get("canonical_job_identity") or "").strip():
+            job["canonical_job_identity"] = str(ranking_handoff.get("canonical_job_identity") or "").strip()
+        if not isinstance(job.get("stage6_to_stage7_handoff"), Mapping):
+            legacy_baseline_skip = (
+                fit == "skip"
+                and "stage5_admission" not in job
+                and "final_rank" not in job
+            )
+            if not legacy_baseline_skip:
+                job["stage6_to_stage7_handoff"] = build_stage_6_to_7_handoff(job, profile=profile)
+        try:
+            validated_handoff = validate_stage_6_to_7_handoff(
+                job.get("stage6_to_stage7_handoff") or {},
+                job=job,
+                profile=profile,
+            )
+            profile_id = str(runtime_profile_value(profile, "candidate_profile_id") or "").strip()
+            if profile_id and str(validated_handoff.get("candidate_profile_id") or "").strip() != profile_id:
+                raise ValueError("handoff_profile_id_conflict")
+            ranking_evidence_ids = {
+                str(evidence_id or "").strip()
+                for evidence_id in list(ranking_handoff.get("evidence_ids") or [])
+                if str(evidence_id or "").strip()
+            }
+            if not ranking_evidence_ids.issubset(profile_evidence_ids):
+                raise ValueError("ranking_handoff_evidence_unattributable")
+            evidence_bundle = retrieve_evidence_bundle(
+                profile,
+                job,
+                top_k=top_k,
+                config=config,
+                evidence_projection=resolved_evidence_projection,
+            )
+            selected_evidence = [
+                dict(item)
+                for item in list(evidence_bundle.get("selected_evidence") or [])
+                if isinstance(item, Mapping)
+            ]
+            selected_evidence_ids = {
+                str(item.get("evidence_id") or "").strip()
+                for item in selected_evidence
+                if str(item.get("evidence_id") or "").strip()
+            }
+            if len(selected_evidence_ids) != len(selected_evidence) or not selected_evidence_ids.issubset(profile_evidence_ids):
+                raise ValueError("selected_evidence_unattributable")
+        except (TypeError, ValueError, KeyError) as exc:
+            failures.append({"job": job, "code": str(exc) or "ranking_handoff_invalid"})
+            continue
+        evidence = selected_evidence
+        ready.append(
+            {
+                "status": "ready_for_generation",
+                "job_snapshot": job,
+                "fit_classification": fit,
+                "ranking_cv_handoff": ranking_handoff,
+                "evidence_payload": evidence,
+                "evidence_used": evidence,
+                "evidence_selection_summary": dict(evidence_bundle.get("evidence_selection_summary") or {}),
+                "requirement_coverage": [
+                    dict(item)
+                    for item in list(job.get("requirement_coverage") or job.get("stage5_evidence") or [])
+                    if isinstance(item, Mapping)
+                ],
+                "gap_summary": {
+                    "confirmed_gaps": list(job.get("confirmed_gaps") or job.get("gaps") or []),
+                    "confirmed_unknowns": list(job.get("confirmed_unknowns") or job.get("unknowns") or []),
+                },
+            }
+        )
+    return ready, failures
 
 
 def _shortlist_status_for_export_row(
@@ -3930,6 +4056,13 @@ def run_pipeline(
     """
     if config is None:
         config = load_config(config_path)
+    direct_generation = (
+        ((config.get("cv") or {}).get("workflow") or {}).get("mode") == "production"
+        and (
+            not checkpoint_payload
+            or checkpoint_payload.get("direct_cv_generation") is True
+        )
+    )
     pipeline_store = PipelineStore(
         load_raw_jobs_fn=load_raw_jobs,
         load_candidate_profile_fn=load_candidate_profile,
@@ -3950,6 +4083,8 @@ def run_pipeline(
             run_id=run_id,
             config=config,
         ) or PIPELINE_STAGE_SEQUENCE[0]
+        if direct_generation and start_stage == "cv_analysis":
+            start_stage = "cv_generation"
         stop_after_stage = _validate_pipeline_stage_name(stop_after_stage)
         if stop_after_stage is not None:
             if PIPELINE_STAGE_SEQUENCE.index(stop_after_stage) < PIPELINE_STAGE_SEQUENCE.index(start_stage):
@@ -3964,6 +4099,7 @@ def run_pipeline(
             checkpoint_payload=checkpoint_payload,
             config=config,
         )
+        state["direct_cv_generation"] = direct_generation
         effective_strategy = _validate_checkpoint_retrieval_strategy(state)
         checkpoint_policy = dict(state.get("resolved_preference_policy") or {})
         if effective_strategy == "lexical_v1" and checkpoint_policy.get("diagnostic_code") not in {
@@ -4650,7 +4786,7 @@ def run_pipeline(
         cv_prompt_version_value = get_cv_generation_prompt_version(config)
         enabled_cv_sections = _cv_generation_enabled_sections(config)
         cv_analysis_concurrency = _cv_analysis_stage_concurrency(config)
-        if PIPELINE_STAGE_SEQUENCE.index(start_stage) <= PIPELINE_STAGE_SEQUENCE.index("cv_analysis"):
+        if not direct_generation and PIPELINE_STAGE_SEQUENCE.index(start_stage) <= PIPELINE_STAGE_SEQUENCE.index("cv_analysis"):
             with observe_span(
                 "pipeline.cv_analysis",
                 attributes={"run_id": run_id, "ranked_jobs": len(ranked_jobs_for_cv)},
@@ -4987,6 +5123,20 @@ def run_pipeline(
                     return stage_boundary_result
 
         cv_analysis_results = list(state["cv_analysis_results"])
+        generation_inputs = cv_analysis_results
+        if direct_generation:
+            generation_inputs, handoff_failures = _build_direct_cv_generation_inputs(
+                ranked_jobs_for_cv, profile or {}, config,
+                evidence_projection=evidence_projection,
+            )
+            cv_generation_debug_records.extend(
+                {
+                    **failure["job"],
+                    "status": str(failure.get("status") or "generation_failed"),
+                    "error": {"code": failure["code"], "stage": "ranking"},
+                }
+                for failure in handoff_failures
+            )
         if cancellation_check and cancellation_check():
             raise PipelineCancelled("Cancelled before CV generation")
         existing_incomplete_description_keys = {
@@ -4996,7 +5146,7 @@ def run_pipeline(
             == "job_description_incomplete"
             for identity_key in job_identity_keys(debug_record)
         }
-        for analysis_record in cv_analysis_results:
+        for analysis_record in generation_inputs:
             job_snapshot = dict(analysis_record.get("job_snapshot") or {})
             if job_snapshot.get("description_complete") is False:
                 if any(key in existing_incomplete_description_keys for key in job_identity_keys(job_snapshot)):
@@ -5006,7 +5156,7 @@ def run_pipeline(
                 )
                 existing_incomplete_description_keys.update(job_identity_keys(job_snapshot))
         generation_ready_records = [
-            record for record in cv_analysis_results
+            record for record in generation_inputs
             if str(record.get("status") or "") == "ready_for_generation"
             and dict(record.get("job_snapshot") or {}).get("description_complete") is not False
         ]
@@ -6307,6 +6457,8 @@ def run_pipeline(
             config=config,
             resolved_preference_policy=dict(state.get("resolved_preference_policy") or {}),
         )
+        if direct_generation:
+            stage_transition_artifacts["stages"].pop("cv_analysis", None)
         late_stage_reuse_snapshots = _build_late_stage_reuse_snapshots(
             ai_scores=ai_scores,
             cv_analysis_results=cv_analysis_results,

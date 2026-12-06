@@ -1,5 +1,6 @@
 import json
 from unittest.mock import MagicMock, patch
+import pytest
 
 from fitcv.ranking_contract import build_ranking_cv_handoff
 from fitcv_cp.models import RunStatus
@@ -170,6 +171,25 @@ def test_partial_ranking_with_missing_handoff_fails_closed():
     }
 
 
+def test_direct_partial_ranking_with_complete_handoff_is_resumable():
+    summary = _summary(ranking_status="partial")
+    summary["checkpoint_payload"] = {"direct_cv_generation": True}
+    summary["stage_transition_artifacts"]["stages"].pop("cv_analysis")
+
+    assert _stage_technical_failure(summary) is None
+
+
+def test_direct_ranking_failure_with_positive_counts_is_terminal():
+    summary = _summary(ranking_status="failed")
+    summary["checkpoint_payload"] = {"direct_cv_generation": True}
+    summary["stage_transition_artifacts"]["stages"].pop("cv_analysis")
+
+    assert _stage_technical_failure(summary) == {
+        "failure_code": "ranking_failed",
+        "stage": "ranking",
+    }
+
+
 def test_complete_generation_with_review_required_is_not_a_technical_failure():
     assert _stage_technical_failure(
         _summary(
@@ -178,7 +198,8 @@ def test_complete_generation_with_review_required_is_not_a_technical_failure():
     ) is None
 
 
-def test_worker_persists_item_failure_without_failing_run():
+@pytest.mark.parametrize("direct_generation", [False, True])
+def test_worker_persists_item_failure_without_failing_run(direct_generation: bool):
     client = MagicMock()
     client.query.return_value.result.return_value = iter([])
     mock_run = MagicMock(effective_settings_json=None)
@@ -192,6 +213,9 @@ def test_worker_persists_item_failure_without_failing_run():
             {"status": "generation_failed", "error": {"scope": "item", "code": "routing_invalid"}},
         ],
     )
+    if direct_generation:
+        summary["checkpoint_payload"] = {"direct_cv_generation": True}
+        summary["stage_transition_artifacts"]["stages"].pop("cv_analysis")
     summary["cvs_generated"] = 1
     summary["stage_transition_artifacts"]["stages"]["cv_generation"]["output_counts"]["accepted"] = 1
 
@@ -222,7 +246,8 @@ def test_worker_persists_item_failure_without_failing_run():
     assert any(record.get("status") == "generation_failed" for record in persisted_records)
     update_progress.assert_not_called()
 
-def test_manual_checkpoint_continues_after_partial_ranking_with_usable_rows():
+@pytest.mark.parametrize("direct_generation", [False, True])
+def test_manual_checkpoint_continues_after_partial_ranking_with_usable_rows(direct_generation: bool):
     client = MagicMock()
     client.query.return_value.result.return_value = iter([])
     mock_run = MagicMock(effective_settings_json=None)
@@ -233,10 +258,13 @@ def test_manual_checkpoint_continues_after_partial_ranking_with_usable_rows():
     mock_run.completed_stages = ["normalize", "enrich", "rule_filter", "shortlist"]
     mock_run.checkpoint_payload_json = '{"checkpoint_payload":{"resume_token":"preserve"}}'
     summary = _summary(ranking_status="partial")
+    if direct_generation:
+        summary["checkpoint_payload"] = {"direct_cv_generation": True}
+        summary["stage_transition_artifacts"]["stages"].pop("cv_analysis")
     summary.update(
         {
             "paused_after_stage": "ranking",
-            "next_stage": "cv_analysis",
+            "next_stage": "cv_generation" if direct_generation else "cv_analysis",
             "last_completed_stage": "ranking",
             "completed_stages": [
                 "normalize",
@@ -266,7 +294,7 @@ def test_manual_checkpoint_continues_after_partial_ranking_with_usable_rows():
     assert awaiting_calls
     checkpoint = update_checkpoint.call_args.kwargs
     assert checkpoint["checkpoint_status"] == "awaiting_continue"
-    assert checkpoint["next_stage"] == "cv_analysis"
+    assert checkpoint["next_stage"] == ("cv_generation" if direct_generation else "cv_analysis")
     assert checkpoint["last_completed_stage"] == "ranking"
 
 
@@ -325,7 +353,8 @@ def test_manual_checkpoint_required_persistence_failure_is_terminal():
     assert update_checkpoint.call_args.kwargs["checkpoint_status"] == "failed"
 
 
-def test_worker_preserves_success_for_complete_valid_zero_work():
+@pytest.mark.parametrize("direct_generation", [False, True])
+def test_worker_preserves_success_for_complete_valid_zero_work(direct_generation: bool):
     client = MagicMock()
     client.query.return_value.result.return_value = iter([])
     mock_run = MagicMock(effective_settings_json=None)
@@ -333,6 +362,9 @@ def test_worker_preserves_success_for_complete_valid_zero_work():
     mock_run.run_mode = "run_all"
     mock_run.checkpoint_payload_json = None
     summary = _summary(generation_records=[])
+    if direct_generation:
+        summary["checkpoint_payload"] = {"direct_cv_generation": True}
+        summary["stage_transition_artifacts"]["stages"].pop("cv_analysis")
     summary["ranked"] = 0
     summary["stage_transition_artifacts"]["stages"]["ranking"]["output_counts"] = {"ranked_jobs": 0}
     summary["stage_transition_artifacts"]["stages"]["cv_generation"]["output_counts"] = {

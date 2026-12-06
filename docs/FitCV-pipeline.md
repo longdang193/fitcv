@@ -18,10 +18,12 @@ Input jobs
   -> rule_filter
   -> shortlist
   -> ranking
-  -> cv_analysis
   -> cv_generation
   -> persisted outputs and run artifacts
 ```
+
+New direct LangGraph runs proceed from Ranking straight to CV Generation.
+Legacy checkpoints retain their recorded CV Analysis stage and resume semantics.
 
 The control plane wraps that flow with run creation, settings snapshots,
 artifact persistence, inspection, and lifecycle actions.
