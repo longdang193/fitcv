@@ -5872,6 +5872,57 @@ def test_job_cv_archive_isolated_between_run_jobs() -> None:
             contents[run_job_id] = archive.read(entries[0])
     assert contents == {"job-1": b"job-1-cv", "job-2": b"job-2-cv"}
 
+def test_job_cv_archive_includes_only_retained_composer_markdown(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    app = _app()
+    monkeypatch.chdir(tmp_path)
+    app.state.run_store.get_run_job_fn = lambda run_id, run_job_id: (
+        {"run_id": run_id, "run_job_id": run_job_id} if (run_id, run_job_id) == ("run-1", "job-1") else None
+    )
+    app.state.run_store.list_cv_versions_fn = lambda _run_job_id: [
+        {"version_id": "latest", "generation_status": "generated"}
+    ]
+    app.state.run_store.get_cv_download_fn = lambda _version_id: {"content": b"# latest\n"}
+    app.state.run_store.get_cv_pdf_download_fn = lambda _version_id: None
+    drafts = (
+        tmp_path / "artifacts" / "live_run_run-1" / "cv" / "job-1"
+        / "prompt-first-workflow" / "drafts" / "fingerprint" / "attempt-1"
+    )
+    drafts.mkdir(parents=True)
+    (drafts / "round-001.md").write_text("# Round 1\n", encoding="utf-8")
+    (drafts / "round-002.md").write_text("# Round 2\n", encoding="utf-8")
+    (drafts / "terminal.json").write_text("{}", encoding="utf-8")
+    (drafts.parent.parent / "workflow_stages.json").write_text("{}", encoding="utf-8")
+
+    response = TestClient(app).get("/runs/run-1/jobs/job-1/cvs.zip")
+
+    assert response.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        assert set(archive.namelist()) == {
+            "latest.md",
+            "drafts/fingerprint/attempt-1/round-001.md",
+            "drafts/fingerprint/attempt-1/round-002.md",
+        }
+        assert archive.read("drafts/fingerprint/attempt-1/round-001.md") == b"# Round 1\r\n"
+
+def test_job_cv_archive_fails_on_partial_artifact_integrity_error() -> None:
+    app = _app()
+    app.state.run_store.get_run_job_fn = lambda run_id, run_job_id: (
+        {"run_id": run_id, "run_job_id": run_job_id} if (run_id, run_job_id) == ("run-1", "job-1") else None
+    )
+    app.state.run_store.list_cv_versions_fn = lambda _run_job_id: [
+        {"version_id": "cv-1", "generation_status": "generated"},
+        {"version_id": "cv-2", "generation_status": "generated"},
+    ]
+    app.state.run_store.get_cv_download_fn = lambda version_id: (
+        {"content": b"# cv-1"} if version_id == "cv-1" else (_ for _ in ()).throw(ValueError("artifact_integrity_mismatch"))
+    )
+    app.state.run_store.get_cv_pdf_download_fn = lambda _version_id: None
+
+    response = TestClient(app).get("/runs/run-1/jobs/job-1/cvs.zip")
+
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "artifact_not_available"
+
 def test_cv_pdf_download_contract() -> None:
     app = _app()
     app.state.run_store.get_cv_pdf_download_fn = lambda version_id: {
@@ -6434,6 +6485,12 @@ def test_get_pipeline_settings_returns_effective_resource() -> None:
     assert payload["revision"]
     assert resp.headers["etag"] == f'"{payload["revision"]}"'
 
+
+def test_get_pipeline_settings_discloses_effective_cv_workflow() -> None:
+    response = TestClient(_app()).get("/settings/pipeline")
+
+    assert response.status_code == 200
+    assert response.json()["data"]["effective_cv_workflow"] == "incumbent"
 
 def test_get_pipeline_settings_returns_repairable_invalid_state() -> None:
     with patch(

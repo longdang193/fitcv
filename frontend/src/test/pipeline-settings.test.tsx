@@ -9,6 +9,7 @@ import {
   extractManagedGroupsFromSchema,
   getDirtyChanges,
   normalizePipelineSectionId,
+  resolveEffectiveCvWorkflowLabel,
   validatePipelineSettingField,
 } from "../features/pipeline-settings/pipeline-settings-dialog";
 import { buildFallbackDefaults } from "../features/pipeline-settings/sections-def";
@@ -204,6 +205,9 @@ describe("Pipeline Settings Dialog & Feature Suite", () => {
       );
 
       expect(markup).toContain("Workflow Rounds");
+      expect(markup).toContain("Effective Generation Workflow");
+      expect(markup).toContain('id="pipeline-setting-cv-workflow-effective_workflow"');
+      expect(markup).toContain("Controlled by runtime configuration");
       expect(markup).toContain("Maximum Semantic Rounds");
       expect(markup).toContain('id="pipeline-setting-cv-workflow-max_rounds"');
       expect(markup).toContain('value="3"');
@@ -624,6 +628,25 @@ describe("Pipeline Settings Dialog & Feature Suite", () => {
       })
     );
     expect(rankingMarkup).toContain("Inactive · Holistic AI baseline");
+    expect(prefGroup?.fields.every((f) => f.description.includes("does not change final ranking scores"))).toBe(true);
+  });
+
+  it("discloses effective generation workflow read-only without polluting ownedKeys or dirty changes", () => {
+    const cvGenSection = PIPELINE_SECTIONS.find((s) => s.id === "cv-generation")!;
+    expect(cvGenSection.ownedKeys).not.toContain("cv.workflow.effective_workflow");
+
+    expect(resolveEffectiveCvWorkflowLabel({ effective_cv_workflow: "production" })).toContain("LangGraph");
+    expect(resolveEffectiveCvWorkflowLabel({ cv_workflow: { mode: "test" } })).toContain("Test mode");
+    expect(resolveEffectiveCvWorkflowLabel({ values: { "cv.workflow.mode": "incumbent" } })).toContain("Incumbent");
+    expect(resolveEffectiveCvWorkflowLabel({ values: { "cv.workflow.enabled": true } })).toContain("Test mode");
+    expect(resolveEffectiveCvWorkflowLabel({ values: {} })).toBeUndefined();
+
+    const base = buildFallbackDefaults();
+    const dirty = getDirtyChanges(base, {
+      ...base,
+      "cv.workflow.effective_workflow": "LangGraph (Researcher → Composer → Validator · Production)",
+    });
+    expect(dirty).toEqual({});
   });
 
   it("validates cv.workflow.max_rounds as a positive integer within bounds", () => {

@@ -10,7 +10,16 @@ import {
   updateBookmarkInterest,
   generateIdempotencyKey,
 } from "../features/bookmarks/api";
-import { BookmarksPage, buildBookmarksQueryKey, parseBookmarksRoute, SEARCH_DEBOUNCE_MS } from "../features/bookmarks/route";
+import {
+  BookmarksPage,
+  buildBookmarksQueryKey,
+  loadMergedCvBookmarks,
+  mergeCvStageBookmarks,
+  normalizeBookmarkStageFilter,
+  parseBookmarksRoute,
+  resolveBookmarkActionStage,
+  SEARCH_DEBOUNCE_MS,
+} from "../features/bookmarks/route";
 import { BookmarksTable } from "../features/bookmarks/components/BookmarksTable";
 import { BookmarkItem } from "../features/bookmarks/types";
 import { apiClient } from "../lib/api-client";
@@ -65,6 +74,18 @@ describe("bookmarks slice and api", () => {
       stage: "all",
       search: "",
     });
+
+    expect(parseBookmarksRoute("#/bookmarks?date_range=7d&page=2&stage=cv-analysis&search=ml")).toEqual({
+      dateRange: "7d",
+      page: 2,
+      stage: "cv-generation",
+      search: "ml",
+    });
+
+    expect(normalizeBookmarkStageFilter("cv-analysis")).toBe("cv-generation");
+    expect(normalizeBookmarkStageFilter("cv-generation")).toBe("cv-generation");
+    expect(normalizeBookmarkStageFilter("all")).toBe("all");
+    expect(normalizeBookmarkStageFilter("ranking")).toBe("ranking");
   });
 
   it("fetches bookmarks collection with date_range and timezone", async () => {
@@ -337,11 +358,186 @@ describe("bookmarks slice and api", () => {
     expect(markup).toContain("Screening");
     expect(markup).toContain("Shortlisting");
     expect(markup).toContain("Ranking");
-    expect(markup).toContain("CV Analysis");
+    expect(markup).not.toContain("CV Analysis");
     expect(markup).toContain("CV Generation");
+    expect(markup).toContain('data-bookmark-stage="cv-generation"');
+    expect(markup).not.toContain('data-bookmark-stage="cv-analysis"');
+    expect(markup).toContain('id="bookmarkTablePanel-tab-cv-generation"');
     expect(markup).toContain("Search bookmarked jobs, runs, attributes, skills, or outcomes");
     expect(markup).toContain("Export CSV");
     expect(markup).toContain("Export full data");
+  });
+
+  it("merges and deduplicates CV Analysis and CV Generation bookmarks without hiding historical records", async () => {
+    const requestedUrls: string[] = [];
+    vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+      requestedUrls.push(url);
+      const parsed = new URL(url, "http://localhost");
+      const stage = parsed.searchParams.get("stage");
+      const page = Number(parsed.searchParams.get("page") || "1");
+      if (stage === "cv-generation") {
+        return {
+          data: {
+            data:
+              page === 1
+                ? [
+                    {
+                      bookmark_id: "bm-1",
+                      bookmarked_at: "2026-12-05T10:00:00Z",
+                      run_id: "run-1",
+                      run_job_id: "rj-1",
+                      title: "ML Engineer",
+                      company: "Acme",
+                      stage_id: "cv-generation",
+                      status: "generated",
+                      result_bucket: "passed",
+                    },
+                    {
+                      bookmark_id: "bm-2",
+                      bookmarked_at: "2026-12-05T09:00:00Z",
+                      run_id: "run-1",
+                      run_job_id: "rj-2",
+                      title: "Blocked Role",
+                      company: "Beta",
+                      stage_id: "cv-generation",
+                      status: "skipped",
+                      result_bucket: null,
+                    },
+                  ]
+                : [],
+            page: 1,
+            page_size: 50,
+            total_items: 2,
+            total_pages: 1,
+          },
+          status: 200,
+        } as any;
+      }
+      return {
+        data: {
+          data:
+            page === 1
+              ? [
+                  {
+                    bookmark_id: "bm-1",
+                    bookmarked_at: "2026-12-05T10:00:00Z",
+                    run_id: "run-1",
+                    run_job_id: "rj-1",
+                    title: "ML Engineer",
+                    company: "Acme",
+                    stage_id: "cv-analysis",
+                    status: "passed",
+                    evidence: { match_score: 0.9 },
+                  },
+                  {
+                    bookmark_id: "bm-2",
+                    bookmarked_at: "2026-12-05T09:00:00Z",
+                    run_id: "run-1",
+                    run_job_id: "rj-2",
+                    title: "Blocked Role",
+                    company: "Beta",
+                    stage_id: "cv-analysis",
+                    status: "failed",
+                    result_bucket: "rejected",
+                    reason_code: "insufficient_evidence",
+                  },
+                  {
+                    bookmark_id: "bm-hist",
+                    bookmarked_at: "2026-12-05T11:00:00Z",
+                    run_id: "run-hist",
+                    run_job_id: "rj-hist",
+                    title: "Historical Analysis Only",
+                    company: "LegacyCo",
+                    stage_id: "cv-analysis",
+                    status: "passed",
+                    result_bucket: "passed",
+                  },
+                ]
+              : [],
+          page: 1,
+          page_size: 50,
+          total_items: 3,
+          total_pages: 1,
+        },
+        status: 200,
+      } as any;
+    });
+
+    const page1 = await loadMergedCvBookmarks({
+      page: 1,
+      pageSize: 2,
+      search: "",
+      date_range: "today",
+      timezone: "UTC",
+    });
+
+    expect(requestedUrls.some((u) => u.includes("stage=cv-generation"))).toBe(true);
+    expect(requestedUrls.some((u) => u.includes("stage=cv-analysis"))).toBe(true);
+    expect(page1.total_items).toBe(3);
+    expect(page1.total_pages).toBe(2);
+    expect(page1.data.map((b) => b.run_job_id)).toEqual(["rj-hist", "rj-1"]);
+    expect(page1.data[0].stage_id).toBe("cv-analysis");
+    expect(page1.data[0].backend_stage_ids).toEqual(["cv-analysis"]);
+    expect(page1.data[1].stage_id).toBe("cv-generation");
+    expect(page1.data[1].backend_stage_ids).toEqual(["cv-analysis", "cv-generation"]);
+    expect(page1.data[1].evidence).toEqual({ match_score: 0.9 });
+
+    const page2 = await loadMergedCvBookmarks({
+      page: 2,
+      pageSize: 2,
+      search: "",
+      date_range: "today",
+      timezone: "UTC",
+    });
+    expect(page2.data.map((b) => b.run_job_id)).toEqual(["rj-2"]);
+    expect(page2.data[0].stage_id).toBe("cv-analysis");
+    expect(page2.data[0].status).toBe("failed");
+    expect(page2.data[0].backend_stage_ids).toEqual(["cv-analysis", "cv-generation"]);
+
+    const directMerge = mergeCvStageBookmarks([], []);
+    expect(directMerge).toEqual([]);
+  });
+
+  it("resolves backend action stage across combined CV Generation selections without breaking single-stage filters", () => {
+    const items: BookmarkItem[] = [
+      {
+        bookmark_id: "bm-gen",
+        bookmarked_at: "2026-12-05T10:00:00Z",
+        run_id: "run-1",
+        run_job_id: "rj-gen",
+        title: "Gen Role",
+        company: "Acme",
+        stage_id: "cv-generation",
+        backend_stage_ids: ["cv-analysis", "cv-generation"],
+      },
+      {
+        bookmark_id: "bm-gen-only",
+        bookmarked_at: "2026-12-05T09:30:00Z",
+        run_id: "run-2",
+        run_job_id: "rj-gen-only",
+        title: "Gen Only Role",
+        company: "Gamma",
+        stage_id: "cv-generation",
+        backend_stage_ids: ["cv-generation"],
+      },
+      {
+        bookmark_id: "bm-hist",
+        bookmarked_at: "2026-12-05T09:00:00Z",
+        run_id: "run-hist",
+        run_job_id: "rj-hist",
+        title: "Hist Role",
+        company: "Beta",
+        stage_id: "cv-analysis",
+        backend_stage_ids: ["cv-analysis"],
+      },
+    ];
+
+    expect(resolveBookmarkActionStage("all", ["rj-gen"], items)).toBeUndefined();
+    expect(resolveBookmarkActionStage("ranking", ["rj-gen"], items)).toBe("ranking");
+    expect(resolveBookmarkActionStage("cv-generation", ["rj-gen"], items)).toBe("cv-generation");
+    expect(resolveBookmarkActionStage("cv-generation", ["rj-hist"], items)).toBe("cv-analysis");
+    expect(resolveBookmarkActionStage("cv-generation", ["rj-gen", "rj-hist"], items)).toBe("cv-analysis");
+    expect(resolveBookmarkActionStage("cv-generation", ["rj-gen-only", "rj-hist"], items)).toBeUndefined();
   });
 });
 

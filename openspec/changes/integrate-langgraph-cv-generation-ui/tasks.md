@@ -15,22 +15,22 @@
 
 ## 3. Add safe artifact download integration
 
-- [ ] 3.1 Reuse existing Markdown/PDF endpoints and expose capabilities only for the published accepted version; bind PDF proof to exact persisted Markdown, PDF, and renderer configuration. Test pending/failed/review-required regeneration, successful replacement, stale capability data, failed attachment, corrupt/stale PDF proof, and no cross-version fallback.
-- [ ] 3.2 Implement authorized run-job-scoped ZIP using existing artifact/storage helpers; test archive membership, sanitized names, private-file exclusion, empty/unavailable cases, and isolation between jobs/runs. Verify MD/PDF/ZIP direct requests independently enforce authorization and artifact integrity.
+- [ ] 3.1 Reuse existing Markdown/PDF endpoints; publish Validator-accepted Markdown independently of PDF conversion and expose capabilities only for the published version. Bind PDF proof to exact persisted Markdown, PDF, and renderer configuration. Test accepted Markdown with PDF failure, pending/failed/review-required regeneration, successful replacement, stale capability data, failed attachment, corrupt/stale PDF proof, and no cross-version fallback.
+- [ ] 3.2 Implement authorized run-job-scoped ZIP of retained Markdown/PDF only, excluding internal workflow snapshots; test archive membership, sanitized names, private-file exclusion, empty/unavailable cases, expected missing/corrupt artifacts returning explicit errors, and isolation between jobs/runs. Verify MD/PDF/ZIP direct requests independently enforce authorization and artifact identity/integrity.
 - [ ] 3.3 Add frontend PDF, MD, and ZIP download methods and capability-based availability; verify each format independently and preserve Bookmark/application-interest behavior.
 
 ## 4. Consolidate frontend stages and settings
 
-- [ ] 4.1 Add a shared visible-stage projection for CV Analysis/CV Generation across tabs, cards, defaults, progress, counts, and historical views while retaining backend IDs; define status precedence and counter denominators, and test analysis-running, generation-queued, accepted, review-required, PDF-failed, analysis-only, mixed-job, failed, and skipped records.
+- [ ] 4.1 Add a shared visible-stage projection for CV Analysis/CV Generation across tabs, cards, defaults, progress, counts, and historical views while retaining backend IDs; merge and deduplicate rows before stable filtering, sorting, and pagination. Define full-population status precedence and mutually exclusive counter denominators independent of page/filter state; test multi-page results, overlapping stage membership, analysis-running, generation-queued, accepted, review-required, PDF-failed, analysis-only, mixed-job, failed, and skipped records.
 - [ ] 4.2 Replace CV row actions with Bookmark/PDF/MD/ZIP, remove Evidence/CV Review/View CV and generic Download CV from those rows, and keep regeneration reachable as a secondary action if currently supported; verify keyboard/accessibility, unavailable-format states, and existing application-interest behavior.
-- [ ] 4.3 Consolidate CV settings navigation; bind total semantic rounds to `cv.workflow.max_rounds` (default 3), preserve active evidence controls, and accurately label inactive ranking/shortlisting controls; test validation, persistence, actual graph consumption, early PASS, technical retries, and stable effective workflow/settings snapshots on resume.
+- [ ] 4.3 Consolidate CV settings navigation; bind total semantic rounds to `cv.workflow.max_rounds` (default 3), disclose the effective workflow and applicability of workflow-specific controls, preserve active evidence controls, and accurately label inactive ranking/shortlisting controls; test validation, persistence, actual graph consumption, early PASS, technical retries, and stable effective workflow/settings snapshots on resume.
 
 ## 5. End-to-end acceptance
 
 - [ ] 5.1 Explicitly select LangGraph for a representative acceptance run from Enrichment and Screening through requirement-aware shortlisting, holistic ranking, valid handoff, generation, Markdown persistence, PDF proof/conversion, and PDF/MD/ZIP download; record outcomes and artifact identities without exposing private profile data.
 - [ ] 5.2 Verify legacy/history compatibility, failure isolation, direct-download authorization, renderer/PDF failure fallback to Markdown, settings propagation, archive scope, interrupted resume, and rollback using focused backend/frontend tests.
-- [ ] 5.3 Run relevant full test suites, OpenSpec strict validation, and Git diff checks; record evidence for each R01–R12 mapping and remaining blockers. Keep the production default unchanged if any required acceptance evidence is missing or fails.
-- [ ] 5.4 Change the production default only after tasks 2.5, 5.1, and 5.2 pass; verify post-activation rollback and compatible resume before marking activation complete.
+- [ ] 5.3 Run relevant full test suites, OpenSpec strict validation, and Git diff checks; reconcile both follow-up review findings and record evidence for each R01–R12 mapping and remaining blockers. Keep the production default unchanged if any required acceptance evidence is missing or fails.
+- [ ] 5.4 Change the production default only after tasks 2.5, 5.1, 5.2, and 5.3 pass and every required acceptance item has recorded evidence; verify post-activation rollback and compatible resume before marking activation complete.
 
 ## Workflow follow-up
 

@@ -79,7 +79,7 @@ The system SHALL retain distinct CV Analysis and CV Generation backend stage ide
 - **AND** does not invent a generated CV or artifact capability
 
 ### Requirement: Frontend presents one CV Generation stage
-The frontend SHALL display Enrichment, Screening, Shortlisting, Ranking, and CV Generation as its five pipeline stages. It SHALL project CV Analysis and CV Generation into one visible CV Generation stage consistently across stage navigation, cards, default stage selection, active indicators, progress, counts, and historical run views.
+The frontend SHALL display Enrichment, Screening, Shortlisting, Ranking, and CV Generation as its five pipeline stages. It SHALL project CV Analysis and CV Generation into one visible CV Generation stage consistently across navigation, cards, defaults, active indicators, progress, counts, and historical views.
 
 #### Scenario: Current or historical run includes both internal stages
 - **WHEN** either or both CV backend stages exist for a run
@@ -92,11 +92,36 @@ The frontend SHALL display Enrichment, Screening, Shortlisting, Ranking, and CV 
 - **AND** counts each run-job once
 - **AND** retains diagnostics for jobs that did not generate artifacts
 
-#### Scenario: Aggregate status precedence is deterministic
-- **WHEN** backend outcomes are projected to the visible CV Generation stage
-- **THEN** analysis-running or generation-queued work displays Running; unresolved validation displays review-required/partial; Markdown with failed PDF displays CV available with PDF unavailable; mixed terminal outcomes display partial; and an entirely skipped stage displays skipped
-- **AND** a failed analysis displays failure unless other authoritative job outcomes require partial success
+#### Scenario: Aggregate status and counters use all run-jobs
+- **WHEN** backend outcomes are projected to the visible CV Generation stage, including while a page or filter is active
+- **THEN** the aggregate uses all distinct run-jobs represented by either backend stage, not only displayed rows
+- **AND** every run-job contributes once to the total and exactly one outcome counter: active/queued, accepted with PDF unavailable, accepted, review-required, failed, analysis-only, or skipped
+- **AND** all-skipped maps to Skipped; otherwise active/queued work maps to Running unless terminal review-required or failed work coexists, which maps to Partial
+- **AND** without active work, mixed accepted/review-required/failed outcomes map to Partial, all review-required outcomes map to Review-required, all failed outcomes map to Failed, and remaining completed outcomes map to Completed
 - **AND** analysis-only history exposes diagnostics without claiming a generated CV
+
+#### Scenario: Merged stage pagination is stable and deduplicated
+- **WHEN** a run-job appears in both CV backend stages and results span multiple pages with filters or sorting applied
+- **THEN** the visible result set contains that run-job once, with its backend stage identities preserved
+- **AND** pagination, sorting, and filtering operate over the merged population with stable ordering
+- **AND** total-result and outcome counts remain based on the unfiltered full population
+
+### Requirement: Combined CV stage aggregates and paginates run-jobs
+The combined job list SHALL be the deduplicated union of run-jobs represented by either CV backend stage, preserving backend stage identity. Merge before stable sorting, filtering, and pagination. Run-level totals and mutually exclusive outcome counters SHALL use all unique run-jobs, independent of displayed page and filters.
+
+#### Scenario: Aggregate status and counters use all run-jobs
+- **WHEN** backend outcomes are projected to the visible CV Generation stage, including while a page or filter is active
+- **THEN** the aggregate uses all distinct run-jobs represented by either backend stage, not only displayed rows
+- **AND** every run-job contributes once to the total and exactly one outcome counter: active/queued, accepted with PDF unavailable, accepted, review-required, failed, analysis-only, or skipped
+- **AND** all-skipped maps to Skipped; otherwise active/queued work maps to Running unless terminal review-required or failed work coexists, which maps to Partial
+- **AND** without active work, mixed accepted/review-required/failed outcomes map to Partial, all review-required outcomes map to Review-required, all failed outcomes map to Failed, and remaining completed outcomes map to Completed
+- **AND** analysis-only history exposes diagnostics without claiming a generated CV
+
+#### Scenario: Merged stage pagination is stable and deduplicated
+- **WHEN** a run-job appears in both CV backend stages and results span multiple pages with filters or sorting applied
+- **THEN** the visible result set contains that run-job once, with its backend stage identities preserved
+- **AND** pagination, sorting, and filtering operate over the merged population with stable ordering
+- **AND** total-result and outcome counts remain based on the unfiltered full population
 
 ### Requirement: CV row actions expose scoped artifact formats
 CV Generation job rows SHALL keep Bookmark and expose PDF, MD, and ZIP downloads. They SHALL not expose Evidence, CV Review, View CV, or a generic Download CV action in those rows. Existing application-interest behavior SHALL remain unchanged.
@@ -106,8 +131,14 @@ CV Generation job rows SHALL keep Bookmark and expose PDF, MD, and ZIP downloads
 - **THEN** MD downloads that version's Markdown
 - **AND** PDF downloads that same version's verified PDF
 
+#### Scenario: Accepted Markdown publishes when PDF conversion fails
+- **WHEN** a Validator-accepted Markdown version reaches the canonical persistence boundary but its PDF rendering or attachment fails
+- **THEN** MD downloads that accepted version independently of PDF success
+- **AND** PDF is disabled or reported unavailable for that same version
+- **AND** the system does not substitute an older PDF
+
 #### Scenario: Latest Markdown exists but PDF is unavailable
-- **WHEN** Markdown is valid but PDF rendering failed, is missing, or failed integrity verification
+- **WHEN** the published Markdown is valid but its PDF is missing or failed integrity verification
 - **THEN** MD remains available
 - **AND** PDF is disabled or reported unavailable
 - **AND** the system does not substitute an older PDF
@@ -119,9 +150,14 @@ CV Generation job rows SHALL keep Bookmark and expose PDF, MD, and ZIP downloads
 
 #### Scenario: ZIP is requested for a run-job
 - **WHEN** the user downloads ZIP for an authorized run-job
-- **THEN** the archive contains only retained generated Markdown and PDF artifacts belonging to that run-job's generation attempts and completed rounds
+- **THEN** the archive contains retained generated Markdown and PDF artifacts belonging to that run-job's generation attempts and completed rounds, and no internal workflow snapshots
 - **AND** excludes candidate source profiles, credentials, settings snapshots, raw prompts, and unrelated debug files
-- **AND** includes only artifacts that actually exist and pass applicable integrity checks
+- **AND** historical drafts never retained are not expected and are not reconstructed
+
+#### Scenario: Expected ZIP artifact is missing or corrupt
+- **WHEN** an expected retained artifact is missing or fails its applicable integrity check
+- **THEN** the ZIP request fails with an explicit artifact-integrity or incomplete-archive error
+- **AND** the server does not return a successful archive that silently omits that artifact
 
 #### Scenario: No artifact exists for a format
 - **WHEN** a requested artifact format is unavailable
@@ -150,7 +186,7 @@ Before a later Composer round or regeneration replaces a current draft, the syst
 - **AND** does not claim to reconstruct missing drafts
 
 ### Requirement: CV settings reflect effective workflow configuration
-The settings interface SHALL consolidate CV Analysis and CV Generation controls under CV Generation while preserving evidence-preparation settings. The validated `cv.workflow.max_rounds` setting SHALL default to 3 total semantic rounds. New runs SHALL snapshot effective workflow selection and round limit.
+The settings interface SHALL consolidate CV Analysis and CV Generation controls under CV Generation while preserving evidence-preparation settings. It SHALL identify the effective generation workflow and communicate which workflow-specific controls apply to it; a read-only indication is sufficient when selection is controlled elsewhere. The validated `cv.workflow.max_rounds` setting SHALL default to 3 total semantic rounds. New runs SHALL snapshot effective workflow selection and round limit.
 
 #### Scenario: User changes maximum rounds
 - **WHEN** the user saves a valid maximum-round value
@@ -188,10 +224,11 @@ Configured LangGraph routing SHALL be testable without changing the production d
 - **AND** the system does not invent current workflow provenance or verified PDF capability
 - **AND** rollback does not reinterpret existing checkpoints or artifact identities
 
-#### Scenario: Downloads are requested directly
-- **WHEN** required acceptance evidence is missing or fails
-- **THEN** configured LangGraph remains explicitly selectable for acceptance
-- **AND** the production default remains unchanged
+#### Scenario: Direct downloads enforce format and version identity
+- **WHEN** an authorized caller directly requests MD, PDF, or ZIP for a run-job
+- **THEN** MD and PDF resolve only to the published version identity and ZIP resolves only to artifacts scoped to that run-job
+- **AND** unauthorized requests or mismatched/stale artifact identities are rejected by the backend
+- **AND** PDF is never returned without matching integrity/render proof
 
 #### Scenario: Acceptance covers upstream and artifact lifecycle
 - **WHEN** the production-default change is proposed

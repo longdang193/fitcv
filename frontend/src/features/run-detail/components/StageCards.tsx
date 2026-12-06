@@ -1,12 +1,14 @@
 import React, { useMemo } from "react";
 import { StatusBadge, StatusVariant } from "../../../components";
-import { RunStageResource } from "../../runs/types";
+import { PipelineRunResource, RunJobItem, RunStageResource } from "../../runs/types";
 import { normalizeVisibleStageId, projectVisibleStages } from "../cv-stage-projection";
 
 export interface StageCardsProps {
   stages: RunStageResource[];
   selectedStage: string;
   onSelectStage: (stageId: string) => void;
+  run?: PipelineRunResource | null;
+  cvJobs?: RunJobItem[];
 }
 
 const stageStatusMap: Record<string, { variant: StatusVariant; label: string }> = {
@@ -24,8 +26,13 @@ export const StageCards: React.FC<StageCardsProps> = ({
   stages,
   selectedStage,
   onSelectStage,
+  run,
+  cvJobs,
 }) => {
-  const visibleStages = useMemo(() => projectVisibleStages(stages), [stages]);
+  const visibleStages = useMemo(
+    () => projectVisibleStages(stages, { run, cvJobs }),
+    [stages, run, cvJobs]
+  );
   const normalizedSelected = selectedStage === "all" ? "all" : normalizeVisibleStageId(selectedStage);
 
   return (

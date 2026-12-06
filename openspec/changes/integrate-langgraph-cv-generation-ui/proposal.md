@@ -11,10 +11,10 @@ At reviewed revision `a2fd0f03ab69bbed96821fa1e317b88f22eca69e`, the independent
 - Ensure legacy fit/retrieval gates block only when required for factual integrity; advisory evidence gaps do not unnecessarily prevent truthful CV generation.
 - Project backend CV Analysis and CV Generation into one visible frontend CV Generation stage, with combined status and non-duplicated job counts; preserve historical stage data and access.
 - Replace CV-row Evidence, CV Review, View CV, and Download CV actions with Bookmark, PDF, MD, and ZIP. Keep regeneration available as a secondary action where the current interface supports it.
-- Reuse existing Markdown/PDF download boundaries; add a run-job-scoped ZIP containing only retained, generated Markdown/PDF artifacts and safely retained workflow snapshots.
+- Reuse existing Markdown/PDF download boundaries; add a run-job-scoped ZIP containing retained generated Markdown and PDF artifacts only; do not include internal workflow snapshots.
 - Preserve each completed Composer round before overwrite so later rounds and regeneration attempts can be exported; do not generate PDFs for intermediate drafts.
 - Align settings navigation and ownership around one CV Generation section, expose the existing configurable maximum round setting (default 3), and represent active shortlist/ranking controls accurately without implying inactive settings affect scoring.
-- Keep PDF availability artifact-specific and bound to the same latest CV version as Markdown; conversion failure must not block Markdown or ZIP access.
+- Keep PDF availability artifact-specific and bound to the same latest CV version as Markdown; conversion failure must not block Markdown or ZIP access. Surface the effective generation workflow and applicability of workflow-specific settings.
 - Keep existing final ranked output count unchanged until separately justified; do not silently adopt the review's speculative change from 15 to 30.
 - Verify backend contracts, frontend stage projection/actions/settings, per-job artifact isolation, historical compatibility, and a real end-to-end run including Markdown and PDF proof.
 - Define the bounded Composer–Validator lifecycle, validated ranking handoff, immutable run workflow/settings snapshot, terminal unresolved-draft handling, and safe resume/regeneration behavior.
@@ -38,6 +38,21 @@ At reviewed revision `a2fd0f03ab69bbed96821fa1e317b88f22eca69e`, the independent
 ## Review Basis and Verdict
 
 The GPT-5.6-Sol review at the pinned revision reports R01–R12, rates five high, six medium, and one low, and recommends a targeted specification revision. Its review is static; it did not run tests or the pipeline. Record R01–R12 as specification gaps to reconcile, not runtime-proven defects. The original source for the separately referenced F01–F12 list was unavailable to that review; preserve that limitation and do not claim complete F01–F12 traceability until source findings are available. Reconcile every item against code/tests before changing behavior.
+
+## Follow-up OpenSpec Review
+
+Two independent static reviews at the pinned revision found specification gaps in aggregate status/count semantics, merged-stage pagination/filtering, production activation dependencies, Settings disclosure, ZIP omission behavior, and direct-download scenario coverage. One review additionally found ambiguous Markdown publication when PDF conversion fails after acceptance. These are review claims, not confirmed implementation defects; tasks 1.1 and 5.3 reconcile them against source and evidence.
+
+| Follow-up finding | Planned artifact resolution |
+|---|---|
+| Aggregate status/counts depend on population and mixed outcomes | Specify authoritative unique run-job population, mutually exclusive counters, and precedence independent of filters/pages |
+| Combined-stage pagination/filtering unspecified | Specify stable merged rows, deduplication, sorting, filtering, and pagination across both backend stages |
+| Activation task omits full verification | Make task 5.4 depend on task 5.3 and all required acceptance evidence |
+| Settings do not reveal effective workflow/control applicability | Require UI disclosure of active workflow and applicability of workflow-specific controls |
+| ZIP can silently omit expected artifacts | Fail explicitly for missing/corrupt expected retained artifacts; exclude drafts never retained historically |
+| Markdown/PDF publication boundary unclear | Publish Validator-accepted Markdown independently; bind PDF capability to same version, with no older-PDF fallback |
+| Direct-download scenario duplicates activation gating | Replace it with MD/PDF/ZIP direct authorization and artifact-identity acceptance |
+| ZIP snapshot wording exceeds requested Markdown/PDF scope | Exclude internal workflow snapshots from ZIP |
 
 | Review finding | Requirement/task | Initial verification |
 |---|---|---|

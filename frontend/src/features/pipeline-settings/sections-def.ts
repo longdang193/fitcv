@@ -319,7 +319,7 @@ export const PIPELINE_SECTIONS: PipelineSectionDef[] = [
           {
             key: "ranking_policy.declared_preference_component_weights.domain",
             label: "Domain Preference",
-            description: "Higher values favor jobs in declared industries and domains.",
+            description: "Inactive under the active holistic AI baseline; stored for compatibility and does not change final ranking scores.",
             type: "number",
             min: 0,
             max: 1,
@@ -329,7 +329,7 @@ export const PIPELINE_SECTIONS: PipelineSectionDef[] = [
           {
             key: "ranking_policy.declared_preference_component_weights.role_family",
             label: "Role Family Preference",
-            description: "Higher values favor jobs in declared role families.",
+            description: "Inactive under the active holistic AI baseline; stored for compatibility and does not change final ranking scores.",
             type: "number",
             min: 0,
             max: 1,
@@ -339,7 +339,7 @@ export const PIPELINE_SECTIONS: PipelineSectionDef[] = [
           {
             key: "ranking_policy.declared_preference_component_weights.work_mode",
             label: "Work Mode Preference",
-            description: "Higher values favor declared remote, hybrid, or onsite preferences.",
+            description: "Inactive under the active holistic AI baseline; stored for compatibility and does not change final ranking scores.",
             type: "number",
             min: 0,
             max: 1,
@@ -404,13 +404,21 @@ export const PIPELINE_SECTIONS: PipelineSectionDef[] = [
     groups: [
       {
         title: "Workflow Rounds",
-        description: "Control Composer–Validator revision rounds for subsequent runs.",
+        badge: "LangGraph · Subsequent Runs",
+        description: "Effective workflow selection is controlled by runtime configuration. Maximum Semantic Rounds applies to LangGraph Composer–Validator rounds; Included Sections and Evidence controls apply across CV generation. Subsequent runs snapshot active values.",
         defaultOpen: true,
         fields: [
           {
+            key: "cv.workflow.effective_workflow",
+            label: "Effective Generation Workflow",
+            description: "Read-only runtime workflow selection. Maximum Semantic Rounds applies when the LangGraph workflow (Researcher → Composer → Validator) is active.",
+            type: "readonly",
+            defaultValue: "Controlled by runtime configuration (LangGraph Researcher → Composer → Validator when active)",
+          },
+          {
             key: "cv.workflow.max_rounds",
             label: "Maximum Semantic Rounds",
-            description: "Total Composer–Validator rounds allowed per job (default 3). Technical retries do not count toward rounds. Applies to subsequent runs.",
+            description: "Total Composer–Validator semantic rounds allowed per job when LangGraph runs (default 3). Technical retries do not count toward rounds. Applies to subsequent runs.",
             type: "number",
             min: 1,
             max: 10,

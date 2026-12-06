@@ -8,12 +8,14 @@ import {
   buildRunJobsQueryKey,
   getPendingCvReviewUncertainty,
   isTerminalRunStatus,
+  loadMergedCvJobsPage,
   resolveDefaultResultsStage,
   retainEventCursor,
   shouldLoadRunJobs,
 } from "./run-detail-page";
 import { parsePipelineResultTitleFilters } from "./title-filters";
 import { isRunPollingActive, PipelineRunResource, RunJobItem } from "../runs/types";
+import { apiClient } from "../../lib/api-client";
 
 function createMockRun(runId: string, status: string = "running"): PipelineRunResource {
   return {
@@ -407,6 +409,125 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
       expect(markup).toContain('aria-label="Bookmarked — remove Platform Engineer"');
       expect(markup).toContain("Application Interest for Platform Engineer");
       expect(markup).not.toContain(">Regenerate CV</button>");
+    });
+
+    it("keeps MD enabled and PDF disabled for historical CV without PDF proof, and ZIP-only for retained drafts", () => {
+      const historicalJob: RunJobItem = {
+        ...createMockJob("job-hist", "Historical Role"),
+        current_cv_version_id: "cv-hist-1",
+        cv_versions_count: 1,
+        capabilities: { bookmark: true, rate: true, download_cv: true, regenerate_cv: false },
+      };
+      const retainedDraftOnlyJob: RunJobItem = {
+        ...createMockJob("job-draft", "Draft Role"),
+        current_cv_version_id: null,
+        cv_versions_count: 2,
+        status: "review_required",
+        latest_cv_generation_status: "review_required",
+        result_bucket: "rejected",
+        capabilities: { bookmark: true, rate: true, download_md: false, download_pdf: false, download_zip: true, regenerate_cv: false },
+      };
+      const markup = renderToStaticMarkup(
+        React.createElement(RunDetailPage, {
+          runId: "run-hist-ui",
+          onBack: () => {},
+          initialRun: {
+            ...createMockRun("run-hist-ui", "succeeded"),
+            default_results_stage: "cv-generation",
+          },
+          initialJobs: [historicalJob, retainedDraftOnlyJob],
+        })
+      );
+
+      expect(markup).toContain('aria-label="MD download for Historical Role"');
+      expect(markup).toContain('aria-label="PDF unavailable for Historical Role"');
+      expect(markup).toContain('aria-label="ZIP archive for Historical Role"');
+
+      expect(markup).toContain('aria-label="MD unavailable for Draft Role"');
+      expect(markup).toContain('aria-label="PDF unavailable for Draft Role"');
+      expect(markup).toContain('aria-label="ZIP archive for Draft Role"');
+      expect(markup).toContain('data-total-jobs="2"');
+      expect(markup).toContain("1 PDF unavailable · 1 review required");
+    });
+
+    it("drains multi-page CV Analysis and CV Generation populations before filtering, sorting, and pagination", async () => {
+      const requestedUrls: string[] = [];
+      vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+        requestedUrls.push(url);
+        const parsed = new URL(url, "http://localhost");
+        const stage = parsed.searchParams.get("stage");
+        const page = Number(parsed.searchParams.get("page") || "1");
+        if (stage === "cv-generation") {
+          const pages: Record<number, RunJobItem[]> = {
+            1: [
+              { ...createMockJob("j1", "Alpha Engineer"), current_stage_id: "cv-generation", ai_score: 0.9, status: "generated", current_cv_version_id: "v1", capabilities: { download_md: true, download_pdf: true, download_zip: true } },
+              { ...createMockJob("j2", "Beta Architect"), current_stage_id: "cv-generation", ai_score: 0.8, status: "review_required", latest_cv_generation_status: "review_required", result_bucket: "rejected" },
+            ],
+            2: [
+              { ...createMockJob("j3", "Gamma Scientist"), current_stage_id: "cv-generation", ai_score: 0.95, status: "generated", current_cv_version_id: "v3", capabilities: { download_md: true, download_pdf: false, download_zip: true }, latest_cv_generation_status: "pdf_failed" },
+            ],
+          };
+          return {
+            data: {
+              data: pages[page] || [],
+              page: { number: page, size: 2, total_items: 3, total_pages: 2 },
+              meta: { run_id: "run-mp", stage: "cv-generation", result_bucket: "all", search: "", total_evaluated: 3, passed: 2, rejected: 1, skipped: 0 },
+            },
+            status: 200,
+          } as any;
+        }
+        const analysisPages: Record<number, RunJobItem[]> = {
+          1: [
+            { ...createMockJob("j3", "Gamma Scientist"), current_stage_id: "cv-analysis", stage_id: "cv-analysis", ai_score: 0.95, status: "passed", experience_evidence_summary: { mode: "strict" } },
+            { ...createMockJob("j4", "Delta Analyst"), current_stage_id: "cv-analysis", stage_id: "cv-analysis", ai_score: 0.7, status: "passed" },
+          ],
+          2: [
+            { ...createMockJob("j1", "Alpha Engineer"), current_stage_id: "cv-analysis", stage_id: "cv-analysis", ai_score: 0.9, status: "passed" },
+          ],
+        };
+        return {
+          data: {
+            data: analysisPages[page] || [],
+            page: { number: page, size: 2, total_items: 3, total_pages: 2 },
+            meta: { run_id: "run-mp", stage: "cv-analysis", result_bucket: "all", search: "", total_evaluated: 3, passed: 3, rejected: 0, skipped: 0 },
+          },
+          status: 200,
+        } as any;
+      });
+
+      // Page 2 with bucket filter active must still report full-population counts
+      const result = await loadMergedCvJobsPage("run-mp", {
+        includeAnalysis: true,
+        page: 2,
+        pageSize: 2,
+        resultBucket: "passed",
+        search: "",
+        sort: "score_desc",
+        jobTitleInclude: [],
+        jobTitleExclude: [],
+      });
+
+      // Full population fetches used unfiltered stage queries
+      expect(requestedUrls.every((u) => !u.includes("result_bucket=passed"))).toBe(true);
+      expect(result.population).toHaveLength(4);
+      // j3 overlapped across page 2 of cv-generation and page 1 of cv-analysis -> deduped once with strict summary retained
+      const j3 = result.population.find((j) => j.run_job_id === "j3");
+      expect(j3?.backend_stage_ids).toEqual(["cv-analysis", "cv-generation"]);
+      expect(j3?.experience_evidence_summary?.mode).toBe("strict");
+
+      // Passed bucket has 3 jobs sorted by score_desc: j3 (0.95), j1 (0.9), j4 (0.7) -> page 2 size 2 has [j4]
+      expect(result.response.data.map((j) => j.run_job_id)).toEqual(["j4"]);
+      expect(result.response.total_items).toBe(3);
+      expect(result.response.meta?.total_evaluated).toBe(4);
+      expect(result.response.meta?.passed).toBe(3);
+      expect(result.response.meta?.rejected).toBe(1);
+      expect(result.breakdown).toMatchObject({
+        total: 4,
+        accepted: 1,
+        pdf_failed: 1,
+        review_required: 1,
+        analysis_only: 1,
+      });
     });
 
   it("renders full-page LoadingState only when initial run detail is absent", () => {

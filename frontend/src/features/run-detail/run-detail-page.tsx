@@ -44,7 +44,9 @@ import { CvReviewUncertainty } from "../cv-review/types";
 import { notificationStore } from "../../lib/notifications";
 import {
   VISIBLE_PIPELINE_STAGES,
-  mergeCvJobsResponses,
+  CvMergedPopulationResult,
+  ProjectedRunJobItem,
+  buildMergedCvJobsPage,
   projectVisibleProgress,
   projectVisibleStages,
   resolveVisibleDefaultResultsStage,
@@ -88,6 +90,101 @@ const statusMap: Record<string, { variant: StatusVariant; label: string }> = {
 const PAGE_SIZE_OPTIONS = [10, 20, 50];
 export const RESULTS_FILTER_DEBOUNCE_MS = 1000;
 const MAX_EVENT_PAGE_DRAIN = 100;
+const CV_POPULATION_PAGE_SIZE = 50;
+const MAX_CV_POPULATION_PAGES = 200;
+
+async function fetchAllStageRunJobs(
+  runId: string,
+  stage: "cv-generation" | "cv-analysis",
+  signal?: AbortSignal
+): Promise<RunJobItem[]> {
+  const first = await fetchRunJobs(runId, {
+    page: 1,
+    page_size: CV_POPULATION_PAGE_SIZE,
+    stage,
+    result_bucket: "all",
+    search: "",
+    sort: "score_desc",
+    signal,
+  });
+  const items: RunJobItem[] = [...(first.data || [])];
+  const pageSizeUsed = Math.max(1, Number(first.page_size || CV_POPULATION_PAGE_SIZE));
+  const totalPages = Math.min(
+    MAX_CV_POPULATION_PAGES,
+    Math.max(
+      1,
+      Number(first.total_pages || Math.ceil((first.total_items || items.length) / pageSizeUsed) || 1)
+    )
+  );
+  if (totalPages > 1) {
+    const pages = Array.from({ length: totalPages - 1 }, (_, idx) => idx + 2);
+    const rest = await Promise.all(
+      pages.map((p) =>
+        fetchRunJobs(runId, {
+          page: p,
+          page_size: pageSizeUsed,
+          stage,
+          result_bucket: "all",
+          search: "",
+          sort: "score_desc",
+          signal,
+        })
+      )
+    );
+    for (const pageRes of rest) {
+      items.push(...(pageRes.data || []));
+    }
+  }
+  return items;
+}
+
+export async function loadMergedCvJobsPage(
+  runId: string,
+  options: {
+    includeAnalysis: boolean;
+    page: number;
+    pageSize: number;
+    resultBucket: string;
+    search: string;
+    sort: "score_desc" | "title_asc";
+    jobTitleInclude: string[];
+    jobTitleExclude: string[];
+    signal?: AbortSignal;
+  }
+): Promise<CvMergedPopulationResult> {
+  if (options.includeAnalysis) {
+    const [genSettled, analysisSettled] = await Promise.allSettled([
+      fetchAllStageRunJobs(runId, "cv-generation", options.signal),
+      fetchAllStageRunJobs(runId, "cv-analysis", options.signal),
+    ]);
+    if (genSettled.status === "rejected" && analysisSettled.status === "rejected") {
+      throw genSettled.reason;
+    }
+    const generationJobs = genSettled.status === "fulfilled" ? genSettled.value : [];
+    const analysisJobs = analysisSettled.status === "fulfilled" ? analysisSettled.value : [];
+    return buildMergedCvJobsPage(generationJobs, analysisJobs, {
+      runId,
+      page: options.page,
+      pageSize: options.pageSize,
+      resultBucket: options.resultBucket,
+      search: options.search,
+      sort: options.sort,
+      jobTitleInclude: options.jobTitleInclude,
+      jobTitleExclude: options.jobTitleExclude,
+    });
+  }
+  const generationJobs = await fetchAllStageRunJobs(runId, "cv-generation", options.signal);
+  return buildMergedCvJobsPage(generationJobs, [], {
+    runId,
+    page: options.page,
+    pageSize: options.pageSize,
+    resultBucket: options.resultBucket,
+    search: options.search,
+    sort: options.sort,
+    jobTitleInclude: options.jobTitleInclude,
+    jobTitleExclude: options.jobTitleExclude,
+  });
+}
 
 export function isTerminalRunStatus(status: string): boolean {
   return ["succeeded", "failed", "cancelled"].includes(status);
@@ -142,6 +239,9 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
   const [selectedJobIds, setSelectedJobIds] = useState<string[]>([]);
 
   const [jobs, setJobs] = useState<RunJobItem[]>(initialJobs || []);
+  const [cvPopulationJobs, setCvPopulationJobs] = useState<ProjectedRunJobItem[]>(() =>
+    resolveDefaultResultsStage(initialRun) === "cv-generation" && initialJobs ? initialJobs : []
+  );
   const [jobsLoading, setJobsLoading] = useState(false);
   const [jobsError, setJobsError] = useState<string | null>(null);
   const [jobsPage, setJobsPage] = useState(1);
@@ -187,6 +287,8 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
   const finalEventsCompleteRef = useRef(false);
   const terminalFinalizedRef = useRef(false);
   const stageFilterInitializedRef = useRef(Boolean(initialRun));
+  const runRef = useRef(run);
+  runRef.current = run;
   const runReady = shouldLoadRunJobs(run);
 
   const isTerminal = useMemo(() => {
@@ -286,44 +388,41 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
       if (!quiet) setJobsError(null);
 
       try {
+        const currentRun = runRef.current;
         const shouldAlsoQueryAnalysis =
           stageFilter === "cv-generation" &&
-          (!run?.stages ||
-            run.stages.some((st) => st.stage_id === "cv-analysis") ||
-            run.default_results_stage === "cv-analysis");
-
-        const queryParams = {
-          page: targetPage,
-          page_size: targetSize,
-          stage: stageFilter,
-          result_bucket: resultBucketFilter,
-          search: activeJobSearch,
-          sort: jobSort,
-          job_title_include: activeJobTitleInclude,
-          job_title_exclude: activeJobTitleExclude,
-          signal: controller?.signal,
-        };
+          (!currentRun?.stages ||
+            currentRun.stages.some((st) => st.stage_id === "cv-analysis") ||
+            currentRun.default_results_stage === "cv-analysis");
 
         let res: Awaited<ReturnType<typeof fetchRunJobs>>;
-        if (shouldAlsoQueryAnalysis) {
-          const [genSettled, analysisSettled] = await Promise.allSettled([
-            fetchRunJobs(runId, queryParams),
-            fetchRunJobs(runId, { ...queryParams, stage: "cv-analysis" }),
-          ]);
-          if (genSettled.status === "rejected") {
-            if (analysisSettled.status === "fulfilled") {
-              res = mergeCvJobsResponses(analysisSettled.value, null);
-            } else {
-              throw genSettled.reason;
-            }
-          } else {
-            res = mergeCvJobsResponses(
-              genSettled.value,
-              analysisSettled.status === "fulfilled" ? analysisSettled.value : null
-            );
-          }
+        let fullCvPopulation: ProjectedRunJobItem[] | null = null;
+        if (stageFilter === "cv-generation") {
+          const merged = await loadMergedCvJobsPage(runId, {
+            includeAnalysis: shouldAlsoQueryAnalysis,
+            page: targetPage,
+            pageSize: targetSize,
+            resultBucket: resultBucketFilter,
+            search: activeJobSearch,
+            sort: jobSort,
+            jobTitleInclude: activeJobTitleInclude,
+            jobTitleExclude: activeJobTitleExclude,
+            signal: controller?.signal,
+          });
+          res = merged.response;
+          fullCvPopulation = merged.population;
         } else {
-          res = await fetchRunJobs(runId, queryParams);
+          res = await fetchRunJobs(runId, {
+            page: targetPage,
+            page_size: targetSize,
+            stage: stageFilter,
+            result_bucket: resultBucketFilter,
+            search: activeJobSearch,
+            sort: jobSort,
+            job_title_include: activeJobTitleInclude,
+            job_title_exclude: activeJobTitleExclude,
+            signal: controller?.signal,
+          });
         }
 
         // Stale response rejection: only latest request identity may update jobs state
@@ -331,6 +430,9 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
           return false;
         }
 
+        if (fullCvPopulation !== null) {
+          setCvPopulationJobs(fullCvPopulation);
+        }
         setJobs(res.data || []);
         setJobsError(null);
         setJobsPage(res.page || targetPage);
@@ -468,9 +570,14 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
     setLoading(!initialRun);
     if (!initialJobs) {
       setJobs([]);
+      setCvPopulationJobs([]);
       setJobsTotal(0);
       setJobsPage(1);
       setJobsMeta({ total_evaluated: 0, passed: 0, rejected: 0, skipped: 0 });
+    } else {
+      setCvPopulationJobs(
+        resolveDefaultResultsStage(initialRun) === "cv-generation" ? initialJobs : []
+      );
     }
     setError(null);
     setActionNotice(null);
@@ -906,9 +1013,14 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
     () =>
       projectVisibleStages(run?.stages, {
         run,
-        cvJobs: stageFilter === "cv-generation" ? jobs : undefined,
+        cvJobs:
+          cvPopulationJobs.length > 0
+            ? cvPopulationJobs
+            : stageFilter === "cv-generation"
+            ? jobs
+            : undefined,
       }),
-    [run, stageFilter, jobs]
+    [run, stageFilter, cvPopulationJobs, jobs]
   );
   const visibleProgress = useMemo(
     () => projectVisibleProgress(run, visibleStages),
@@ -1409,11 +1521,26 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
                 {cvStageProjection.detail && (
                   <span className="cv-stage-summary-detail">{cvStageProjection.detail}</span>
                 )}
-                {cvStageProjection.recomputed_counts && (
+                {cvStageProjection.breakdown ? (
+                  <span className="cv-stage-summary-counts" data-total-jobs={cvStageProjection.breakdown.total}>
+                    {[
+                      `${cvStageProjection.breakdown.total} total`,
+                      cvStageProjection.breakdown.running > 0 ? `${cvStageProjection.breakdown.running} active` : null,
+                      cvStageProjection.breakdown.accepted > 0 ? `${cvStageProjection.breakdown.accepted} accepted` : null,
+                      cvStageProjection.breakdown.pdf_failed > 0 ? `${cvStageProjection.breakdown.pdf_failed} PDF unavailable` : null,
+                      cvStageProjection.breakdown.review_required > 0 ? `${cvStageProjection.breakdown.review_required} review required` : null,
+                      cvStageProjection.breakdown.failed > 0 ? `${cvStageProjection.breakdown.failed} failed` : null,
+                      cvStageProjection.breakdown.analysis_only > 0 ? `${cvStageProjection.breakdown.analysis_only} analysis-only` : null,
+                      cvStageProjection.breakdown.skipped > 0 ? `${cvStageProjection.breakdown.skipped} skipped` : null,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </span>
+                ) : cvStageProjection.recomputed_counts ? (
                   <span className="cv-stage-summary-counts">
                     {cvStageProjection.recomputed_counts.passed} passed · {cvStageProjection.recomputed_counts.rejected} rejected
                   </span>
-                )}
+                ) : null}
               </div>
             )}
             {selectedJobIds.length > 0 && (

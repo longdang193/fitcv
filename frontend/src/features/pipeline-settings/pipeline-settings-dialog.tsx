@@ -32,6 +32,34 @@ export function validatePipelineSettingField(field: PipelineFieldDef, value: unk
   return null;
 }
 
+export function resolveEffectiveCvWorkflowLabel(data: any): string | undefined {
+  const vals = data?.values || {};
+  const rawMode =
+    data?.effective_cv_workflow ??
+    data?.cv_workflow?.mode ??
+    vals["cv.workflow.mode"];
+  if (typeof rawMode === "string" && rawMode.trim()) {
+    const mode = rawMode.trim().toLowerCase();
+    if (mode === "production" || mode === "langgraph") {
+      return "LangGraph (Researcher → Composer → Validator · Production)";
+    }
+    if (mode === "test") {
+      return "Incumbent + LangGraph shadow (Test mode)";
+    }
+    if (mode === "incumbent") {
+      return "Incumbent (Controlled by runtime configuration)";
+    }
+    return rawMode.trim();
+  }
+  const rawEnabled = data?.cv_workflow?.enabled ?? vals["cv.workflow.enabled"];
+  if (typeof rawEnabled === "boolean") {
+    return rawEnabled
+      ? "Incumbent + LangGraph shadow (Test mode)"
+      : "Incumbent (Controlled by runtime configuration)";
+  }
+  return undefined;
+}
+
 export interface PipelineSettingsDialogProps {
   open: boolean;
   onClose: () => void;
@@ -325,7 +353,14 @@ export const PipelineSettingsDialog: React.FC<PipelineSettingsDialogProps> = ({
       managedGroupsRef.current = extractManagedGroupsFromSchema(data.schema);
 
       const mergedDefaults = { ...buildFallbackDefaults(), ...defs };
-      const initialValues: Record<string, any> = { ...mergedDefaults, ...vals };
+      const effectiveWorkflowLabel = resolveEffectiveCvWorkflowLabel(data);
+      const initialValues: Record<string, any> = {
+        ...mergedDefaults,
+        ...vals,
+        ...(effectiveWorkflowLabel
+          ? { "cv.workflow.effective_workflow": effectiveWorkflowLabel }
+          : {}),
+      };
 
       const isDirty = Object.keys(getDirtyChanges(baseValuesRef.current, draftValuesRef.current)).length > 0;
       const remoteChanged =

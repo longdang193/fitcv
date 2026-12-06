@@ -8799,6 +8799,11 @@ def create_app(
             if str(entry["key"]) in pipeline_owned_keys
         }
         values = {key: effective[key] for key in pipeline_owned_keys}
+        cv_workflow = dict((baseline_config.get("cv") or {}).get("workflow") or {})
+        effective_cv_workflow = str(
+            cv_workflow.get("mode")
+            or ("test" if cv_workflow.get("enabled") is True else "incumbent")
+        )
         return {
             "revision": settings_revision(active),
             "schema": pipeline_projection,
@@ -8808,6 +8813,7 @@ def create_app(
                 key: "override" if key in active else "default"
                 for key in pipeline_owned_keys
             },
+            "effective_cv_workflow": effective_cv_workflow,
             "disabled_reasons": settings_disabled_reasons(effective),
             "warnings": derive_settings_warnings(effective),
             "validation_errors": validation_errors,
@@ -12910,6 +12916,17 @@ def create_app(
         artifacts: list[tuple[str, bytes]] = []
         used_names: set[str] = set()
         integrity_failure = False
+
+        def unique_name(filename: str) -> str:
+            stem, extension = filename.rsplit(".", 1)
+            candidate = filename
+            suffix = 2
+            while candidate.casefold() in used_names:
+                candidate = f"{stem}-{suffix}.{extension}"
+                suffix += 1
+            used_names.add(candidate.casefold())
+            return candidate
+
         for version in store.list_cv_versions(run_job_id):
             version_id = str(version.get("version_id") or "").strip()
             if not version_id or version.get("generation_status") not in {
@@ -12918,33 +12935,58 @@ def create_app(
                 continue
             safe_id = re.sub(r"[^A-Za-z0-9_-]+", "-", version_id).strip("-_") or "cv"
             safe_id = re.sub(r"-+", "-", safe_id)
-
-            def unique_name(extension: str) -> str:
-                candidate = f"{safe_id}.{extension}"
-                suffix = 2
-                while candidate.casefold() in used_names:
-                    candidate = f"{safe_id}-{suffix}.{extension}"
-                    suffix += 1
-                used_names.add(candidate.casefold())
-                return candidate
-
             try:
                 markdown = store.get_cv_download(version_id)
-                if markdown is not None:
-                    artifacts.append((unique_name("md"), bytes(markdown["content"])))
-            except ValueError:
+                if markdown is None:
+                    integrity_failure = True
+                else:
+                    artifacts.append((unique_name(f"{safe_id}.md"), bytes(markdown["content"])))
+            except (KeyError, TypeError, ValueError):
                 integrity_failure = True
             try:
                 pdf = store.get_cv_pdf_download(version_id)
                 if pdf is not None:
-                    artifacts.append((unique_name("pdf"), bytes(pdf["content"])))
-            except ValueError:
+                    artifacts.append((unique_name(f"{safe_id}.pdf"), bytes(pdf["content"])))
+                elif version.get("pdf_status") == "generated":
+                    integrity_failure = True
+            except (KeyError, TypeError, ValueError):
                 integrity_failure = True
-        if not artifacts and integrity_failure:
+
+        artifact_root = Path("artifacts").resolve()
+        run_artifact_root = (artifact_root / f"live_run_{run_id}").resolve()
+        run_cv_root = (run_artifact_root / "cv").resolve()
+        job_artifact_root = (run_cv_root / run_job_id).resolve()
+        if run_artifact_root.parent == artifact_root and job_artifact_root.parent == run_cv_root:
+            draft_root = job_artifact_root / "prompt-first-workflow" / "drafts"
+            if draft_root.is_dir() and not draft_root.is_symlink():
+                try:
+                    for path in sorted(draft_root.rglob("*.md")):
+                        if path.is_symlink():
+                            continue
+                        try:
+                            resolved = path.resolve(strict=True)
+                            relative = resolved.relative_to(draft_root.resolve(strict=True))
+                            if not resolved.is_file():
+                                continue
+                            parts = [re.sub(r"[^A-Za-z0-9._-]+", "-", part) for part in relative.parts]
+                            if any(part in {"", ".", ".."} for part in parts):
+                                integrity_failure = True
+                                continue
+                            content = resolved.read_bytes()
+                            if not content:
+                                integrity_failure = True
+                                continue
+                            artifacts.append((unique_name("drafts/" + "/".join(parts)), content))
+                        except (OSError, ValueError):
+                            integrity_failure = True
+                except OSError:
+                    integrity_failure = True
+
+        if integrity_failure:
             raise ApiError(
                 409,
                 "artifact_not_available",
-                "A CV artifact failed integrity verification.",
+                "A CV artifact failed integrity verification or the archive is incomplete.",
                 action="Regenerate CV or inspect Console.",
             )
         if not artifacts:

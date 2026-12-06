@@ -9,6 +9,7 @@ import {
 } from "../runs/types";
 import type { PaginationEnvelope } from "../runs/api";
 import type { RunJobsPaginationMeta } from "../runs/types";
+import { extractRequiredJobSkills } from "../runs/api";
 
 export const VISIBLE_PIPELINE_STAGES: { stage_id: RunStageId; label: string; ordinal: number }[] = [
   { stage_id: "enrichment", label: "Enrichment", ordinal: 1 },
@@ -157,60 +158,409 @@ export function mergeCvStageJobs(
       merged.push({
         ...genJob,
         stage_id: genJob.stage_id ?? "cv-generation",
-        backend_stage_ids: ["cv-generation"],
+        backend_stage_ids:
+          Array.isArray((genJob as ProjectedRunJobItem).backend_stage_ids) &&
+          (genJob as ProjectedRunJobItem).backend_stage_ids!.length > 0
+            ? (genJob as ProjectedRunJobItem).backend_stage_ids
+            : ["cv-generation"],
       });
     } else if (analysisJob) {
       merged.push({
         ...analysisJob,
         stage_id: analysisJob.stage_id ?? "cv-analysis",
-        backend_stage_ids: ["cv-analysis"],
+        backend_stage_ids:
+          Array.isArray((analysisJob as ProjectedRunJobItem).backend_stage_ids) &&
+          (analysisJob as ProjectedRunJobItem).backend_stage_ids!.length > 0
+            ? (analysisJob as ProjectedRunJobItem).backend_stage_ids
+            : ["cv-analysis"],
       });
     }
   }
   return merged;
 }
 
+export interface CvMergedQueryOptions {
+  page?: number;
+  pageSize?: number;
+  resultBucket?: string;
+  search?: string;
+  sort?: "score_desc" | "title_asc";
+  jobTitleInclude?: string[];
+  jobTitleExclude?: string[];
+  runId?: string;
+}
+
+export interface CvMergedPopulationResult {
+  population: ProjectedRunJobItem[];
+  breakdown: CvOutcomeBreakdown;
+  response: PaginationEnvelope<ProjectedRunJobItem, RunJobsPaginationMeta>;
+}
+
+type TitleAst =
+  | { operator: "term"; value: string }
+  | { operator: "and" | "or"; left: TitleAst; right: TitleAst };
+
+function isTitleOperatorAt(expr: string, idx: number, op: "AND" | "OR"): boolean {
+  const end = idx + op.length;
+  if (expr.slice(idx, end).toLowerCase() !== op.toLowerCase()) return false;
+  const before = idx > 0 ? expr[idx - 1] : "";
+  const after = end < expr.length ? expr[end] : "";
+  const isWord = (ch: string) => /[a-z0-9_]/i.test(ch);
+  return (!before || !isWord(before)) && (!after || !isWord(after));
+}
+
+function tokenizeTitleExpr(expr: string): Array<{ kind: string; value: string }> {
+  const tokens: Array<{ kind: string; value: string }> = [];
+  let buf = "";
+  const flush = () => {
+    const val = buf.trim().replace(/\s+/g, " ").toLowerCase();
+    buf = "";
+    if (val) tokens.push({ kind: "term", value: val });
+  };
+  let i = 0;
+  while (i < expr.length) {
+    const ch = expr[i];
+    if (ch === '"') {
+      flush();
+      i += 1;
+      let quoted = "";
+      while (i < expr.length) {
+        if (expr[i] === "\\" && i + 1 < expr.length) {
+          quoted += expr[i + 1];
+          i += 2;
+          continue;
+        }
+        if (expr[i] === '"') {
+          i += 1;
+          break;
+        }
+        quoted += expr[i];
+        i += 1;
+      }
+      const val = quoted.trim().replace(/\s+/g, " ").toLowerCase();
+      if (val) tokens.push({ kind: "term", value: val });
+      continue;
+    }
+    if (ch === ",") {
+      flush();
+      tokens.push({ kind: "or", value: "OR" });
+      i += 1;
+      continue;
+    }
+    if (ch === "(") {
+      flush();
+      tokens.push({ kind: "left_paren", value: ch });
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
+      flush();
+      tokens.push({ kind: "right_paren", value: ch });
+      i += 1;
+      continue;
+    }
+    if (isTitleOperatorAt(expr, i, "AND")) {
+      flush();
+      tokens.push({ kind: "and", value: "AND" });
+      i += 3;
+      continue;
+    }
+    if (isTitleOperatorAt(expr, i, "OR")) {
+      flush();
+      tokens.push({ kind: "or", value: "OR" });
+      i += 2;
+      continue;
+    }
+    buf += ch;
+    i += 1;
+  }
+  flush();
+  return tokens;
+}
+
+function parseTitleExpr(expr: string): TitleAst | null {
+  const tokens = tokenizeTitleExpr(expr);
+  if (tokens.length === 0) return null;
+  let pos = 0;
+  const peek = () => tokens[pos];
+  const parsePrimary = (): TitleAst | null => {
+    const tok = peek();
+    if (!tok) return null;
+    if (tok.kind === "term") {
+      pos += 1;
+      return { operator: "term", value: tok.value };
+    }
+    if (tok.kind !== "left_paren") return null;
+    pos += 1;
+    const inner = parseOr();
+    if (!inner || peek()?.kind !== "right_paren") return null;
+    pos += 1;
+    return inner;
+  };
+  const parseAnd = (): TitleAst | null => {
+    let left = parsePrimary();
+    while (left && peek()?.kind === "and") {
+      pos += 1;
+      const right = parsePrimary();
+      if (!right) return null;
+      left = { operator: "and", left, right };
+    }
+    return left;
+  };
+  const parseOr = (): TitleAst | null => {
+    let left = parseAnd();
+    while (left && peek()?.kind === "or") {
+      pos += 1;
+      const right = parseAnd();
+      if (!right) return null;
+      left = { operator: "or", left, right };
+    }
+    return left;
+  };
+  const ast = parseOr();
+  return ast && pos === tokens.length ? ast : null;
+}
+
+function evalTitleAst(ast: TitleAst, title: string): boolean {
+  if (ast.operator === "term") {
+    const escaped = ast.value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\\ /g, "\\s+");
+    try {
+      const re = new RegExp(`(?<!\\w)${escaped}(?!\\w)`, "i");
+      return re.test(title);
+    } catch {
+      return title.toLowerCase().includes(ast.value);
+    }
+  }
+  if (ast.operator === "and") {
+    return evalTitleAst(ast.left, title) && evalTitleAst(ast.right, title);
+  }
+  return evalTitleAst(ast.left, title) || evalTitleAst(ast.right, title);
+}
+
+function matchesTitleFilters(
+  title: unknown,
+  includeKeywords: string[] = [],
+  excludeKeywords: string[] = []
+): boolean {
+  const titleText = String(title || "").trim().replace(/\s+/g, " ");
+  for (const raw of excludeKeywords) {
+    const expr = raw.trim().replace(/\s+/g, " ").toLowerCase();
+    if (!expr) continue;
+    const ast = parseTitleExpr(expr);
+    if (ast && evalTitleAst(ast, titleText)) return false;
+  }
+  const includes = includeKeywords
+    .map((v) => v.trim().replace(/\s+/g, " ").toLowerCase())
+    .filter(Boolean);
+  if (includes.length > 0) {
+    return includes.some((expr) => {
+      const ast = parseTitleExpr(expr);
+      return Boolean(ast && evalTitleAst(ast, titleText));
+    });
+  }
+  return true;
+}
+
+function resolveJobResultBucket(job: RunJobItem): "passed" | "rejected" | "skipped" | null {
+  const explicit = normalizeStatus(job.result_bucket);
+  if (explicit === "passed" || explicit === "rejected" || explicit === "skipped") {
+    return explicit;
+  }
+  const status = normalizeStatus(job.status);
+  const genStatus = normalizeStatus(job.latest_cv_generation_status);
+  if (status === "skipped") return "skipped";
+  if (
+    status === "failed" ||
+    status === "rejected" ||
+    status === "blocked" ||
+    genStatus === "generation_failed" ||
+    genStatus === "validation_failed" ||
+    genStatus === "persistence_failed"
+  ) {
+    return "rejected";
+  }
+  if (
+    status === "review_required" ||
+    genStatus === "review_required" ||
+    normalizeStatus(job.latest_cv_review_state) === "review_required"
+  ) {
+    return resolveJobCvCapabilities(job).mdAvailable ? "passed" : "rejected";
+  }
+  if (
+    status === "generated" ||
+    genStatus === "generated" ||
+    status === "passed" ||
+    resolveJobCvCapabilities(job).mdAvailable
+  ) {
+    return "passed";
+  }
+  return null;
+}
+
+function matchesSearchQuery(job: RunJobItem, search: string): boolean {
+  const normalized = search.trim().toLowerCase();
+  if (!normalized) return true;
+  const snapshot = (job.source_snapshot || job.attributes || {}) as Record<string, unknown>;
+  const skills = extractRequiredJobSkills(job);
+  const searchable = [
+    job.title,
+    job.company,
+    job.location ?? snapshot.location ?? snapshot.city,
+    (job as any).work_mode ?? snapshot.work_mode ?? snapshot.workMode,
+    (job as any).language ?? snapshot.language,
+    (job as any).seniority ?? snapshot.seniority,
+    (job as any).role_family ?? snapshot.role_family ?? snapshot.job_family ?? snapshot.roleFamily,
+    (job as any).domain ?? snapshot.domain ?? snapshot.industry,
+    skills.join(" "),
+    (job as any).outcome_code,
+    job.reason_code,
+    job.status,
+    job.latest_cv_generation_status,
+  ]
+    .map((v) => String(v || ""))
+    .join(" ")
+    .toLowerCase();
+  return searchable.includes(normalized);
+}
+
+/**
+ * Merge full CV Analysis and CV Generation populations before filtering,
+ * sorting, and pagination. Unfiltered totals and outcome breakdown always
+ * derive from the full deduplicated union.
+ */
+export function buildMergedCvJobsPage(
+  generationJobs: RunJobItem[],
+  analysisJobs: RunJobItem[],
+  options: CvMergedQueryOptions = {}
+): CvMergedPopulationResult {
+  const population = mergeCvStageJobs(analysisJobs, generationJobs);
+  const breakdown = summarizeCvJobOutcomes(population);
+
+  const resultBucket = options.resultBucket || "all";
+  const search = options.search || "";
+  const sort = options.sort || "score_desc";
+  const pageSize = Math.max(1, Number(options.pageSize || 10));
+  const page = Math.max(1, Number(options.page || 1));
+
+  const filtered = population.filter((job) => {
+    if (!matchesSearchQuery(job, search)) return false;
+    if (!matchesTitleFilters(job.title, options.jobTitleInclude, options.jobTitleExclude)) {
+      return false;
+    }
+    if (resultBucket !== "all" && resolveJobResultBucket(job) !== resultBucket) {
+      return false;
+    }
+    return true;
+  });
+
+  const sorted = [...filtered].sort((a, b) => {
+    const titleA = String(a.title || "").toLowerCase();
+    const titleB = String(b.title || "").toLowerCase();
+    if (sort === "title_asc") {
+      if (titleA !== titleB) return titleA.localeCompare(titleB);
+      return String(a.run_job_id).localeCompare(String(b.run_job_id));
+    }
+    const scoreA = typeof a.ai_score === "number" && Number.isFinite(a.ai_score) ? a.ai_score : null;
+    const scoreB = typeof b.ai_score === "number" && Number.isFinite(b.ai_score) ? b.ai_score : null;
+    if (scoreA === null && scoreB !== null) return 1;
+    if (scoreA !== null && scoreB === null) return -1;
+    if (scoreA !== null && scoreB !== null && scoreA !== scoreB) return scoreB - scoreA;
+    if (titleA !== titleB) return titleA.localeCompare(titleB);
+    const urlA = String((a as any).source_url || (a as any).job_url || "");
+    const urlB = String((b as any).source_url || (b as any).job_url || "");
+    if (urlA !== urlB) return urlA.localeCompare(urlB);
+    return String(a.run_job_id).localeCompare(String(b.run_job_id));
+  });
+
+  const totalItems = sorted.length;
+  const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+  const offset = (page - 1) * pageSize;
+  const pageData = sorted.slice(offset, offset + pageSize);
+
+  return {
+    population,
+    breakdown,
+    response: {
+      data: pageData,
+      page,
+      page_size: pageSize,
+      total_items: totalItems,
+      total_pages: totalPages,
+      meta: {
+        run_id: options.runId || "",
+        stage: "cv-generation",
+        result_bucket: resultBucket,
+        search,
+        total_evaluated: breakdown.total,
+        passed: breakdown.passed,
+        rejected: breakdown.rejected,
+        skipped: breakdown.skipped,
+      },
+    },
+  };
+}
+
 export function mergeCvJobsResponses(
   generationRes: PaginationEnvelope<RunJobItem, RunJobsPaginationMeta>,
-  analysisRes?: PaginationEnvelope<RunJobItem, RunJobsPaginationMeta> | null
+  analysisRes?: PaginationEnvelope<RunJobItem, RunJobsPaginationMeta> | null,
+  options?: CvMergedQueryOptions
 ): PaginationEnvelope<ProjectedRunJobItem, RunJobsPaginationMeta> {
   if (!analysisRes) {
-    const deduped = mergeCvStageJobs([], generationRes.data || []);
+    const { response } = buildMergedCvJobsPage(generationRes.data || [], [], {
+      page: generationRes.page,
+      pageSize: generationRes.page_size,
+      resultBucket: options?.resultBucket ?? generationRes.meta?.result_bucket,
+      search: options?.search ?? generationRes.meta?.search,
+      sort: options?.sort,
+      jobTitleInclude: options?.jobTitleInclude,
+      jobTitleExclude: options?.jobTitleExclude,
+      runId: options?.runId ?? generationRes.meta?.run_id,
+    });
+    const allOnSinglePage = (generationRes.total_pages || 1) <= 1;
+    if (allOnSinglePage) {
+      return response;
+    }
     return {
       ...generationRes,
-      data: deduped,
+      data: mergeCvStageJobs([], generationRes.data || []),
+      meta: {
+        ...(generationRes.meta || {}),
+        stage: "cv-generation",
+      } as RunJobsPaginationMeta,
+    };
+  }
+
+  const allOnSinglePage =
+    (generationRes.total_pages || 1) <= 1 && (analysisRes.total_pages || 1) <= 1;
+
+  if (allOnSinglePage) {
+    const { response } = buildMergedCvJobsPage(
+      generationRes.data || [],
+      analysisRes.data || [],
+      {
+        page: generationRes.page || analysisRes.page || 1,
+        pageSize: generationRes.page_size || analysisRes.page_size || 10,
+        resultBucket: options?.resultBucket ?? generationRes.meta?.result_bucket ?? analysisRes.meta?.result_bucket,
+        search: options?.search ?? generationRes.meta?.search ?? analysisRes.meta?.search,
+        sort: options?.sort,
+        jobTitleInclude: options?.jobTitleInclude,
+        jobTitleExclude: options?.jobTitleExclude,
+        runId: options?.runId ?? generationRes.meta?.run_id ?? analysisRes.meta?.run_id,
+      }
+    );
+    return {
+      ...response,
+      meta: {
+        ...(analysisRes.meta || {}),
+        ...(generationRes.meta || {}),
+        ...response.meta,
+      } as RunJobsPaginationMeta,
     };
   }
 
   const mergedData = mergeCvStageJobs(analysisRes.data || [], generationRes.data || []);
   const genTotal = generationRes.total_items || 0;
   const analysisTotal = analysisRes.total_items || 0;
-
-  // When both sets fit on a single page, compute exact deduplicated totals;
-  // when paginated on the backend, avoid summing the two stage totals.
-  const allOnSinglePage =
-    (generationRes.total_pages || 1) <= 1 && (analysisRes.total_pages || 1) <= 1;
-
-  if (allOnSinglePage) {
-    const breakdown = summarizeCvJobOutcomes(mergedData);
-    return {
-      data: mergedData,
-      page: 1,
-      page_size: generationRes.page_size || analysisRes.page_size || 10,
-      total_items: mergedData.length,
-      total_pages: 1,
-      meta: {
-        ...(analysisRes.meta || {}),
-        ...(generationRes.meta || {}),
-        stage: "cv-generation",
-        total_evaluated: breakdown.total,
-        passed: breakdown.passed,
-        rejected: breakdown.rejected,
-        skipped: breakdown.skipped,
-      } as RunJobsPaginationMeta,
-    };
-  }
-
   const primaryMeta = genTotal > 0 ? generationRes.meta : analysisRes.meta;
   const primaryTotal = Math.max(genTotal, analysisTotal, mergedData.length);
   return {
@@ -237,14 +587,24 @@ function isJobPdfFailed(job: RunJobItem): boolean {
     return true;
   }
   const caps = resolveJobCvCapabilities(job);
-  return caps.mdAvailable && job.capabilities?.download_pdf === false;
+  return caps.mdAvailable && !caps.pdfAvailable;
 }
 
 export function summarizeCvJobOutcomes(jobs: RunJobItem[]): CvOutcomeBreakdown {
-  const uniqueJobs = mergeCvStageJobs(
-    jobs.filter((j) => normalizeStatus(j.stage_id ?? j.current_stage_id) === "cv-analysis"),
-    jobs.filter((j) => normalizeStatus(j.stage_id ?? j.current_stage_id) !== "cv-analysis")
-  );
+  const seenIds = new Set<string>();
+  const hasDuplicates = jobs.some((job) => {
+    if (!job?.run_job_id) return false;
+    if (seenIds.has(job.run_job_id)) return true;
+    seenIds.add(job.run_job_id);
+    return false;
+  });
+
+  const uniqueJobs = hasDuplicates
+    ? mergeCvStageJobs(
+        jobs.filter((j) => normalizeStatus(j.stage_id ?? j.current_stage_id) === "cv-analysis"),
+        jobs.filter((j) => normalizeStatus(j.stage_id ?? j.current_stage_id) !== "cv-analysis")
+      )
+    : jobs.filter((j) => Boolean(j?.run_job_id));
 
   const breakdown: CvOutcomeBreakdown = {
     total: uniqueJobs.length,
@@ -262,10 +622,23 @@ export function summarizeCvJobOutcomes(jobs: RunJobItem[]): CvOutcomeBreakdown {
   for (const job of uniqueJobs) {
     const status = normalizeStatus(job.status);
     const genStatus = normalizeStatus(job.latest_cv_generation_status);
+    const pdfStatus = normalizeStatus(job.pdf_status);
     const reviewState = normalizeStatus(job.latest_cv_review_state);
     const stageId = normalizeStatus(job.stage_id ?? job.current_stage_id);
     const caps = resolveJobCvCapabilities(job);
     const hasUsableMd = caps.mdAvailable;
+    const isReviewRequired =
+      status === "review_required" ||
+      genStatus === "review_required" ||
+      reviewState === "review_required" ||
+      job.capabilities?.review_cv === true;
+    const isFailed =
+      status === "failed" ||
+      status === "rejected" ||
+      status === "blocked" ||
+      genStatus === "generation_failed" ||
+      genStatus === "validation_failed" ||
+      genStatus === "persistence_failed";
 
     if (
       status === "running" ||
@@ -274,28 +647,17 @@ export function summarizeCvJobOutcomes(jobs: RunJobItem[]): CvOutcomeBreakdown {
       genStatus === "queued"
     ) {
       breakdown.running += 1;
-    } else if (status === "skipped") {
-      breakdown.skipped += 1;
-    } else if (
-      status === "review_required" ||
-      genStatus === "review_required" ||
-      reviewState === "review_required" ||
-      job.capabilities?.review_cv === true
-    ) {
+    } else if (genStatus === "pdf_failed" || pdfStatus === "failed") {
+      breakdown.pdf_failed += 1;
+      breakdown.passed += 1;
+    } else if (isReviewRequired) {
       breakdown.review_required += 1;
       if (hasUsableMd || job.result_bucket === "passed") {
         breakdown.passed += 1;
       } else {
         breakdown.rejected += 1;
       }
-    } else if (
-      status === "failed" ||
-      status === "rejected" ||
-      status === "blocked" ||
-      genStatus === "generation_failed" ||
-      genStatus === "validation_failed" ||
-      genStatus === "persistence_failed"
-    ) {
+    } else if (isFailed) {
       breakdown.failed += 1;
       breakdown.rejected += 1;
     } else if (isJobPdfFailed(job)) {
@@ -304,15 +666,23 @@ export function summarizeCvJobOutcomes(jobs: RunJobItem[]): CvOutcomeBreakdown {
     } else if (status === "generated" || genStatus === "generated" || hasUsableMd) {
       breakdown.accepted += 1;
       breakdown.passed += 1;
-    } else if (stageId === "cv-analysis" && status === "passed") {
+    } else if (stageId === "cv-analysis" && status !== "skipped") {
       breakdown.analysis_only += 1;
-      breakdown.passed += 1;
+      if (job.result_bucket === "rejected") {
+        breakdown.rejected += 1;
+      } else {
+        breakdown.passed += 1;
+      }
+    } else if (status === "skipped") {
+      breakdown.skipped += 1;
     } else if (job.result_bucket === "passed" || status === "passed") {
       breakdown.accepted += 1;
       breakdown.passed += 1;
     } else if (job.result_bucket === "rejected") {
       breakdown.failed += 1;
       breakdown.rejected += 1;
+    } else {
+      breakdown.running += 1;
     }
   }
 
@@ -392,14 +762,39 @@ function combineCvStages(
   );
 
   const hasQueuedOrRunningJob = Boolean(breakdown && breakdown.running > 0);
+  const hasTerminalReviewOrFailure = Boolean(
+    breakdown && (breakdown.review_required > 0 || breakdown.failed > 0)
+  );
   const analysisDone =
     analysisStatus === "succeeded" ||
     analysisStatus === "warning" ||
     analysisStatus === "partial";
   const generationPendingOrQueued = genStatus === "queued" || genStatus === "pending";
 
-  // 1. Running precedence: analysis running or generation queued/running
-  if (analysisStatus === "running" || analysisStatus === "queued") {
+  // 1. All-skipped takes precedence when every job is skipped
+  if (breakdown && breakdown.total > 0 && breakdown.skipped === breakdown.total) {
+    status = "skipped";
+    displayLabel = "Skipped";
+  } else if (
+    (analysisStatus === "running" ||
+      analysisStatus === "queued" ||
+      genStatus === "running" ||
+      genStatus === "queued" ||
+      hasQueuedOrRunningJob ||
+      (analysisDone && generationPendingOrQueued && runIsActive)) &&
+    hasTerminalReviewOrFailure
+  ) {
+    // Active/queued work coexisting with terminal review-required or failed work maps to Partial
+    status = "partial";
+    displayLabel = "Partial";
+    const parts: string[] = [];
+    if (breakdown!.running > 0) parts.push(`${breakdown!.running} active`);
+    if (breakdown!.accepted > 0) parts.push(`${breakdown!.accepted} CV ready`);
+    if (breakdown!.pdf_failed > 0) parts.push(`${breakdown!.pdf_failed} PDF unavailable`);
+    if (breakdown!.review_required > 0) parts.push(`${breakdown!.review_required} review required`);
+    if (breakdown!.failed > 0) parts.push(`${breakdown!.failed} failed`);
+    detail = parts.join(" · ");
+  } else if (analysisStatus === "running" || analysisStatus === "queued") {
     status = "running";
     displayLabel = "Running";
     detail = "CV Analysis running";
@@ -457,11 +852,15 @@ function combineCvStages(
     const hasPositiveCv = breakdown.accepted > 0 || breakdown.pdf_failed > 0;
     const hasUnresolved =
       breakdown.review_required > 0 || breakdown.failed > 0 || breakdown.analysis_only > 0;
+    const hasMixedOutcomes =
+      (hasPositiveCv && hasUnresolved) ||
+      (breakdown.review_required > 0 && breakdown.failed > 0) ||
+      ((breakdown.review_required > 0 || breakdown.failed > 0) && breakdown.analysis_only > 0);
 
     if (breakdown.skipped === breakdown.total) {
       status = "skipped";
       displayLabel = "Skipped";
-    } else if (hasPositiveCv && hasUnresolved) {
+    } else if (hasMixedOutcomes) {
       status = "partial";
       displayLabel = "Partial";
       const parts: string[] = [];
@@ -483,6 +882,15 @@ function combineCvStages(
       status = "failed";
       displayLabel = "Failed";
       detail = `${breakdown.failed} job${breakdown.failed === 1 ? "" : "s"} failed`;
+    } else if (breakdown.analysis_only > 0) {
+      analysisOnly = true;
+      hasGeneratedCv = false;
+      status =
+        analysisStatus === "partial" || analysisStatus === "warning"
+          ? (analysisStatus as RunStageStatus)
+          : "succeeded";
+      displayLabel = "Analysis Only";
+      detail = "Analysis only · no generated CV";
     } else if (breakdown.accepted > 0) {
       if (analysisStatus === "failed" || genStatus === "failed") {
         status = "partial";

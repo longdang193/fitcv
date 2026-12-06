@@ -3,12 +3,14 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
   VISIBLE_PIPELINE_STAGES,
+  buildMergedCvJobsPage,
   mergeCvJobsResponses,
   mergeCvStageJobs,
   normalizeVisibleStageId,
   projectVisibleProgress,
   projectVisibleStages,
   resolveVisibleDefaultResultsStage,
+  summarizeCvJobOutcomes,
 } from "./cv-stage-projection";
 import { StageCards } from "./components/StageCards";
 import type { PipelineRunResource, RunJobItem, RunStageResource } from "../runs/types";
@@ -266,5 +268,126 @@ describe("CV Stage Projection (CV Analysis + CV Generation -> CV Generation)", (
     expect(markup).not.toContain("CV Analysis");
     expect(markup).toContain('data-backend-stage-ids="cv-analysis,cv-generation"');
     expect(markup).toContain('aria-pressed="true"');
+  });
+
+  it("merges full populations before filtering, sorting, and pagination while keeping unfiltered totals", () => {
+    const analysisJobs = [
+      jobRow("j1", { stage_id: "cv-analysis", current_stage_id: "cv-analysis", title: "Alpha ML", ai_score: 0.91, status: "passed" }),
+      jobRow("j2", { stage_id: "cv-analysis", current_stage_id: "cv-analysis", title: "Beta Data", ai_score: 0.85, status: "passed" }),
+      jobRow("j3", { stage_id: "cv-analysis", current_stage_id: "cv-analysis", title: "Gamma Platform", ai_score: 0.72, status: "failed", result_bucket: "rejected" }),
+      jobRow("j4", { stage_id: "cv-analysis", current_stage_id: "cv-analysis", title: "Delta Legacy", ai_score: 0.65, status: "passed", result_bucket: "passed" }),
+    ];
+    const generationJobs = [
+      jobRow("j1", { title: "Alpha ML", ai_score: 0.91, status: "generated", current_cv_version_id: "v1", capabilities: { download_md: true, download_pdf: true, download_zip: true } }),
+      jobRow("j2", { title: "Beta Data", ai_score: 0.85, status: "review_required", latest_cv_generation_status: "review_required", result_bucket: "rejected" }),
+      jobRow("j5", { title: "Epsilon AI", ai_score: 0.95, status: "generated", current_cv_version_id: "v5", capabilities: { download_md: true, download_pdf: false, download_zip: true }, latest_cv_generation_status: "pdf_failed" }),
+    ];
+
+    const page1 = buildMergedCvJobsPage(generationJobs, analysisJobs, {
+      page: 1,
+      pageSize: 2,
+      sort: "score_desc",
+      resultBucket: "all",
+    });
+    expect(page1.population).toHaveLength(5);
+    expect(page1.response.data.map((j) => j.run_job_id)).toEqual(["j5", "j1"]);
+    expect(page1.response.total_items).toBe(5);
+    expect(page1.response.total_pages).toBe(3);
+    expect(page1.response.meta?.total_evaluated).toBe(5);
+    expect(page1.response.meta?.passed).toBe(3);
+    expect(page1.response.meta?.rejected).toBe(2);
+
+    const page2 = buildMergedCvJobsPage(generationJobs, analysisJobs, {
+      page: 2,
+      pageSize: 2,
+      sort: "score_desc",
+      resultBucket: "all",
+    });
+    expect(page2.response.data.map((j) => j.run_job_id)).toEqual(["j2", "j3"]);
+    expect(page2.response.data[0].backend_stage_ids).toEqual(["cv-analysis", "cv-generation"]);
+
+    // Filtered + title-sorted query keeps unfiltered full-population meta & breakdown
+    const filtered = buildMergedCvJobsPage(generationJobs, analysisJobs, {
+      page: 1,
+      pageSize: 2,
+      sort: "title_asc",
+      resultBucket: "passed",
+      jobTitleInclude: ['"Alpha ML" OR "Epsilon AI"'],
+    });
+    expect(filtered.response.data.map((j) => j.run_job_id)).toEqual(["j1", "j5"]);
+    expect(filtered.response.total_items).toBe(2);
+    expect(filtered.response.meta?.total_evaluated).toBe(5);
+    expect(filtered.response.meta?.passed).toBe(3);
+    expect(filtered.response.meta?.rejected).toBe(2);
+    expect(filtered.breakdown).toEqual({
+      total: 5,
+      passed: 3,
+      rejected: 2,
+      skipped: 0,
+      accepted: 1,
+      review_required: 1,
+      pdf_failed: 1,
+      failed: 1,
+      analysis_only: 1,
+      running: 0,
+    });
+  });
+
+  it("maps active+terminal coexistence and mixed review/failed to Partial and enforces mutually exclusive counters", () => {
+    const jobs = [
+      jobRow("j1", { status: "running", result_bucket: null }),
+      jobRow("j2", { status: "review_required", latest_cv_generation_status: "review_required", result_bucket: "rejected" }),
+      jobRow("j3", { status: "failed", result_bucket: "rejected" }),
+      jobRow("j4", { status: "skipped", result_bucket: null }),
+      jobRow("j5", { status: "generated", current_cv_version_id: "v5", capabilities: { download_md: true, download_pdf: true } }),
+      jobRow("j6", { status: "generated", current_cv_version_id: "v6", capabilities: { download_cv: true } }),
+      jobRow("j7", { stage_id: "cv-analysis", current_stage_id: "cv-analysis", status: "passed" }),
+    ];
+    const breakdown = summarizeCvJobOutcomes(jobs);
+    expect(
+      breakdown.running +
+        breakdown.accepted +
+        breakdown.pdf_failed +
+        breakdown.review_required +
+        breakdown.failed +
+        breakdown.analysis_only +
+        breakdown.skipped
+    ).toBe(breakdown.total);
+    expect(breakdown).toMatchObject({
+      total: 7,
+      running: 1,
+      accepted: 1,
+      pdf_failed: 1,
+      review_required: 1,
+      failed: 1,
+      analysis_only: 1,
+      skipped: 1,
+    });
+
+    const activeWithFailure = projectVisibleStages(
+      baseStages({ "cv-generation": { status: "running" } }),
+      {
+        run: baseRun({ backend_status: "running" }),
+        cvJobs: [
+          jobRow("a1", { status: "running", result_bucket: null }),
+          jobRow("a2", { status: "failed", result_bucket: "rejected" }),
+        ],
+      }
+    );
+    expect(activeWithFailure[4].status).toBe("partial");
+    expect(activeWithFailure[4].display_label).toBe("Partial");
+
+    const reviewAndFailed = projectVisibleStages(
+      baseStages({ "cv-generation": { status: "partial" } }),
+      {
+        run: baseRun(),
+        cvJobs: [
+          jobRow("r1", { status: "review_required", latest_cv_generation_status: "review_required", result_bucket: "rejected" }),
+          jobRow("f1", { status: "failed", result_bucket: "rejected" }),
+        ],
+      }
+    );
+    expect(reviewAndFailed[4].status).toBe("partial");
+    expect(reviewAndFailed[4].display_label).toBe("Partial");
   });
 });
