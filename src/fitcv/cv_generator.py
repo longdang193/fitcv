@@ -17,6 +17,7 @@ lifecycle:
 
 import hashlib
 from decimal import Decimal, InvalidOperation
+import html
 import json
 import os
 import re
@@ -5130,11 +5131,28 @@ def _validate_rendered_pdf_content(
 
 def _validate_markdown_rendered_pdf_content(extracted_text: str, markdown: str) -> dict[str, Any]:
     visible = _normalize_rendered_text_for_match(extracted_text)
+    dehyphenated_visible = _normalize_rendered_text_for_match(
+        re.sub(
+            r"(?<=[a-z])-(?:\r?\n)+(?=[a-z])",
+            "",
+            str(extracted_text or ""),
+            flags=re.IGNORECASE,
+        )
+    )
+    visible_candidates = (visible, dehyphenated_visible)
     expected: list[str] = []
-    for line in str(markdown or "").splitlines():
+    source = re.sub(
+        r"\A---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n|$)",
+        "",
+        str(markdown or ""),
+        count=1,
+        flags=re.DOTALL,
+    )
+    for line in source.splitlines():
+        line = re.sub(r"^(\s{0,3}#{1,6}\s+.*?)\s+\{[^{}\n]*\}\s*$", r"\1", line)
         line = re.sub(r"^\s{0,3}(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+[.)]\s+)", "", line)
         line = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", line)
-        line = re.sub(r"<[^>]+>|[*_~]", "", line).replace(chr(96), "")
+        line = html.unescape(re.sub(r"<[^>]+>|[*_~]", "", line).replace(chr(96), ""))
         line = line.strip(" |\t")
         for cell in line.split("|") if "|" in line else (line,):
             normalized = _normalize_rendered_text_for_match(cell)
@@ -5143,7 +5161,10 @@ def _validate_markdown_rendered_pdf_content(extracted_text: str, markdown: str) 
     errors = [
         f"expected Markdown text is missing from rendered PDF: {item}"
         for item in expected
-        if not re.search(rf"(?<!\w){re.escape(item)}(?!\w)", visible)
+        if not any(
+            re.search(rf"(?<!\w){re.escape(item)}(?!\w)", candidate)
+            for candidate in visible_candidates
+        )
     ]
     return {
         "status": "pass" if not errors else "fail",

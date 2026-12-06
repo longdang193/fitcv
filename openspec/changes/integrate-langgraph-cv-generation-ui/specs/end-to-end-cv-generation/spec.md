@@ -142,6 +142,12 @@ CV Generation job rows SHALL keep Bookmark and expose PDF, MD, and ZIP downloads
 - **AND** ZIP may contain Markdown only when no PDF was successfully generated/attached for that version
 - **AND** ZIP fails explicitly if a PDF expected from the retained inventory exists but is missing or fails integrity verification
 
+#### Scenario: Rendered PDF fails visibility proof
+- **WHEN** the converter produces a PDF for accepted Markdown but render visibility verification rejects the PDF
+- **THEN** the accepted Markdown remains downloadable
+- **AND** the unverified PDF is not published and a direct PDF download returns HTTP 404 with `pdf_not_found`
+- **AND** the system does not substitute a PDF from another version
+
 #### Scenario: PDF proof is stale or mismatched
 - **WHEN** the current persisted Markdown, PDF bytes, or renderer configuration differs from the existing PDF proof
 - **THEN** the PDF capability is unavailable until the existing proof contract is satisfied for those exact artifacts

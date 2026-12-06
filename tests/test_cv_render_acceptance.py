@@ -555,6 +555,43 @@ def test_markdown_native_render_proof_checks_visible_source_text() -> None:
     assert _validate_markdown_rendered_pdf_content("TRAIN", "AI")["status"] == "fail"
 
 
+def test_markdown_native_render_proof_matches_pandoc_visible_text() -> None:
+    markdown = (
+        "---\n"
+        "title: Synthetic CV\n"
+        "---\n"
+        "# Candidate {#candidate}\n\n"
+        "Research &amp; Development\n\n"
+        "Cloud&nbsp;Engineer built distributed systems.\n"
+    )
+
+    visible = _validate_markdown_rendered_pdf_content(
+        "Candidate\nResearch & Development\nCloud\u00a0Engineer built distribu-\nted systems.",
+        markdown,
+    )
+
+    assert visible["status"] == "pass"
+    assert visible["expected_text_errors"] == []
+
+
+def test_markdown_native_render_proof_still_rejects_missing_visible_text() -> None:
+    markdown = "# Candidate {#candidate}\n\nResearch &amp; Development\n"
+
+    missing = _validate_markdown_rendered_pdf_content("Candidate\n", markdown)
+
+    assert missing["status"] == "fail"
+    assert missing["expected_text_errors"]
+
+
+def test_markdown_native_render_proof_preserves_hyphenated_compounds_at_line_breaks() -> None:
+    visible = _validate_markdown_rendered_pdf_content(
+        "State-\nof-the-art systems improve reliability.",
+        "State-of-the-art systems improve reliability.\n",
+    )
+
+    assert visible["status"] == "pass"
+
+
 @pytest.mark.parametrize("visible_text, expected", [("Candidate Summary Built reliable data pipelines. SQL", "pass"), ("Candidate Summary Built reliable data pipelines.", "fail")])
 def test_markdown_native_renderer_records_content_proof(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, visible_text: str, expected: str
