@@ -1,6 +1,5 @@
 name = "xhigh"
-rank = 4
 harness = "codex"
 model = "combo-xhigh"
 effort = "xhigh"
-provider = "native"
+instructions = "Use the strongest available native reasoning, investigation, planning, and verification when the task warrants it. Use the selected runtime's native capabilities rather than reproducing those mechanisms externally."
