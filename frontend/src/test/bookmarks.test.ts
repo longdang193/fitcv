@@ -25,6 +25,7 @@ import { BookmarkItem } from "../features/bookmarks/types";
 import { apiClient } from "../lib/api-client";
 import { discoverFeatureRoutes, matchRoute } from "../app/route-registry";
 import { FilterTabs, getNextFilterTabIndex } from "../features/run-detail/components/FilterTabs";
+import { DEFAULT_PAGINATION_CONCURRENCY } from "../features/run-detail/cv-stage-projection";
 
 describe("bookmarks slice and api", () => {
   beforeEach(() => {
@@ -538,6 +539,130 @@ describe("bookmarks slice and api", () => {
     expect(resolveBookmarkActionStage("cv-generation", ["rj-hist"], items)).toBe("cv-analysis");
     expect(resolveBookmarkActionStage("cv-generation", ["rj-gen", "rj-hist"], items)).toBe("cv-analysis");
     expect(resolveBookmarkActionStage("cv-generation", ["rj-gen-only", "rj-hist"], items)).toBeUndefined();
+  });
+
+  it("surfaces partial stage failures in loadMergedCvBookmarks instead of returning incomplete data", async () => {
+    vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+      const parsed = new URL(url, "http://localhost");
+      if (parsed.searchParams.get("stage") === "cv-analysis") {
+        throw new Error("CV Analysis backend unavailable");
+      }
+      return {
+        data: {
+          data: [
+            {
+              bookmark_id: "bm-1",
+              bookmarked_at: "2026-12-05T10:00:00Z",
+              run_id: "run-1",
+              run_job_id: "rj-1",
+              title: "ML Engineer",
+              company: "Acme",
+              stage_id: "cv-generation",
+              status: "generated",
+            },
+          ],
+          page: 1,
+          page_size: 50,
+          total_items: 1,
+          total_pages: 1,
+        },
+        status: 200,
+      } as any;
+    });
+
+    await expect(
+      loadMergedCvBookmarks({
+        page: 1,
+        pageSize: 20,
+        search: "",
+        date_range: "today",
+        timezone: "UTC",
+      })
+    ).rejects.toThrow("Incomplete CV bookmarks: failed to load CV Analysis");
+
+    vi.restoreAllMocks();
+    vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+      const parsed = new URL(url, "http://localhost");
+      if (parsed.searchParams.get("stage") === "cv-generation") {
+        throw new Error("CV Generation backend unavailable");
+      }
+      return {
+        data: {
+          data: [],
+          page: 1,
+          page_size: 50,
+          total_items: 0,
+          total_pages: 1,
+        },
+        status: 200,
+      } as any;
+    });
+
+    await expect(
+      loadMergedCvBookmarks({
+        page: 1,
+        pageSize: 20,
+        search: "",
+        date_range: "today",
+        timezone: "UTC",
+      })
+    ).rejects.toThrow("Incomplete CV bookmarks: failed to load CV Generation");
+  });
+
+  it("drains CV bookmarks beyond 200 pages with bounded per-stage concurrency", async () => {
+    const activeByStage: Record<string, number> = { "cv-generation": 0, "cv-analysis": 0 };
+    const maxByStage: Record<string, number> = { "cv-generation": 0, "cv-analysis": 0 };
+    const totalPages = 203;
+
+    vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+      const parsed = new URL(url, "http://localhost");
+      const stage = parsed.searchParams.get("stage") || "cv-generation";
+      const page = Number(parsed.searchParams.get("page") || "1");
+      activeByStage[stage] += 1;
+      maxByStage[stage] = Math.max(maxByStage[stage], activeByStage[stage]);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      activeByStage[stage] -= 1;
+
+      const items: BookmarkItem[] =
+        stage === "cv-generation"
+          ? [
+              {
+                bookmark_id: `bm-${page}`,
+                bookmarked_at: `2026-12-05T10:00:${String(page % 60).padStart(2, "0")}Z`,
+                run_id: "run-large",
+                run_job_id: `rj-${page}`,
+                title: `Role ${page}`,
+                company: "Acme",
+                stage_id: "cv-generation",
+                status: "generated",
+              },
+            ]
+          : [];
+      return {
+        data: {
+          data: items,
+          page,
+          page_size: 50,
+          total_items: stage === "cv-generation" ? totalPages * 50 : 0,
+          total_pages: stage === "cv-generation" ? totalPages : 1,
+        },
+        status: 200,
+      } as any;
+    });
+
+    const result = await loadMergedCvBookmarks({
+      page: totalPages,
+      pageSize: 1,
+      search: "",
+      date_range: "all",
+      timezone: "UTC",
+    });
+
+    expect(result.total_items).toBe(totalPages);
+    expect(result.population).toHaveLength(totalPages);
+    expect(result.data).toHaveLength(1);
+    expect(maxByStage["cv-generation"]).toBeLessThanOrEqual(DEFAULT_PAGINATION_CONCURRENCY);
+    expect(maxByStage["cv-generation"]).toBeGreaterThan(1);
   });
 });
 

@@ -2,8 +2,10 @@ import { describe, it, expect } from "vitest";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
+  DEFAULT_PAGINATION_CONCURRENCY,
   VISIBLE_PIPELINE_STAGES,
   buildMergedCvJobsPage,
+  fetchAllPaginatedItems,
   mergeCvJobsResponses,
   mergeCvStageJobs,
   normalizeVisibleStageId,
@@ -119,6 +121,7 @@ describe("CV Stage Projection (CV Analysis + CV Generation -> CV Generation)", (
       ],
     });
     expect(accepted[4].status).toBe("succeeded");
+    expect(accepted[4].display_label).toBe("Completed");
 
     const reviewRequired = projectVisibleStages(
       baseStages({ "cv-generation": { status: "partial", warnings: { review_required: true } } }),
@@ -135,7 +138,7 @@ describe("CV Stage Projection (CV Analysis + CV Generation -> CV Generation)", (
       }
     );
     expect(reviewRequired[4].status).toBe("partial");
-    expect(reviewRequired[4].display_label).toBe("Review Required");
+    expect(reviewRequired[4].display_label).toBe("Review-required");
 
     const pdfFailed = projectVisibleStages(
       baseStages({ "cv-generation": { status: "warning" } }),
@@ -150,8 +153,16 @@ describe("CV Stage Projection (CV Analysis + CV Generation -> CV Generation)", (
         ],
       }
     );
-    expect(pdfFailed[4].status).toBe("warning");
-    expect(pdfFailed[4].display_label).toBe("CV Available · PDF Unavailable");
+    expect(pdfFailed[4].status).toBe("succeeded");
+    expect(pdfFailed[4].display_label).toBe("Completed");
+    expect(pdfFailed[4].detail).toBe("CV available · PDF unavailable");
+    expect(pdfFailed[4].breakdown).toMatchObject({
+      total: 1,
+      pdf_failed: 1,
+      passed: 1,
+      failed: 0,
+      review_required: 0,
+    });
   });
 
   it("handles historical analysis-only runs without inventing generated CVs", () => {
@@ -170,6 +181,8 @@ describe("CV Stage Projection (CV Analysis + CV Generation -> CV Generation)", (
     });
 
     expect(analysisOnly[4].stage_id).toBe("cv-generation");
+    expect(analysisOnly[4].status).toBe("succeeded");
+    expect(analysisOnly[4].display_label).toBe("Completed");
     expect(analysisOnly[4].backend_stage_ids).toEqual(["cv-analysis"]);
     expect(analysisOnly[4].analysis_only).toBe(true);
     expect(analysisOnly[4].has_generated_cv).toBe(false);
@@ -389,5 +402,273 @@ describe("CV Stage Projection (CV Analysis + CV Generation -> CV Generation)", (
     );
     expect(reviewAndFailed[4].status).toBe("partial");
     expect(reviewAndFailed[4].display_label).toBe("Partial");
+  });
+
+  it("projects exhaustive OpenSpec combined CV status precedence across all pure and mixed populations", () => {
+    const projectWithJobs = (
+      cvJobs: RunJobItem[],
+      stageOverrides: Partial<Record<string, Partial<RunStageResource>>> = {},
+      runOverrides: Partial<PipelineRunResource> = {}
+    ) =>
+      projectVisibleStages(baseStages(stageOverrides), {
+        run: baseRun(runOverrides),
+        cvJobs,
+      })[4];
+
+    // 1. All skipped => Skipped
+    const allSkipped = projectWithJobs(
+      [
+        jobRow("s1", { status: "skipped", result_bucket: null }),
+        jobRow("s2", { status: "skipped", result_bucket: null }),
+      ],
+      { "cv-analysis": { status: "skipped" }, "cv-generation": { status: "skipped" } }
+    );
+    expect(allSkipped.status).toBe("skipped");
+    expect(allSkipped.display_label).toBe("Skipped");
+    expect(allSkipped.backend_stage_ids).toEqual(["cv-analysis", "cv-generation"]);
+
+    // 2. All active/queued => Running
+    const allActive = projectWithJobs(
+      [
+        jobRow("r1", { status: "running", result_bucket: null }),
+        jobRow("r2", { status: "queued", result_bucket: null }),
+      ],
+      { "cv-generation": { status: "running" } },
+      { backend_status: "running" }
+    );
+    expect(allActive.status).toBe("running");
+    expect(allActive.display_label).toBe("Running");
+
+    // 3. Active + accepted => Partial
+    const activePlusAccepted = projectWithJobs(
+      [
+        jobRow("act1", { status: "queued", result_bucket: null }),
+        jobRow("acc1", {
+          status: "generated",
+          current_cv_version_id: "v1",
+          capabilities: { download_md: true, download_pdf: true, download_zip: true },
+        }),
+      ],
+      { "cv-generation": { status: "running" } },
+      { backend_status: "running" }
+    );
+    expect(activePlusAccepted.status).toBe("partial");
+    expect(activePlusAccepted.display_label).toBe("Partial");
+    expect(activePlusAccepted.breakdown).toMatchObject({ total: 2, running: 1, accepted: 1 });
+
+    // 4. All failed => Failed (preserving diagnostics & backend IDs)
+    const allFailed = projectWithJobs(
+      [
+        jobRow("f1", {
+          status: "failed",
+          result_bucket: "rejected",
+          reason_code: "validation_error",
+          failure_code: "grounding_mismatch",
+        }),
+      ],
+      { "cv-generation": { status: "failed" } },
+      { backend_status: "failed" }
+    );
+    expect(allFailed.status).toBe("failed");
+    expect(allFailed.display_label).toBe("Failed");
+    expect(allFailed.backend_stage_ids).toEqual(["cv-analysis", "cv-generation"]);
+
+    // 5. All review-required => Review-required
+    const allReviewRequired = projectWithJobs(
+      [
+        jobRow("rv1", {
+          status: "review_required",
+          latest_cv_generation_status: "review_required",
+          pdf_status: "failed",
+          result_bucket: "rejected",
+        }),
+      ],
+      { "cv-generation": { status: "partial" } }
+    );
+    expect(allReviewRequired.status).toBe("partial");
+    expect(allReviewRequired.display_label).toBe("Review-required");
+    expect(allReviewRequired.breakdown).toMatchObject({
+      total: 1,
+      review_required: 1,
+      pdf_failed: 0,
+    });
+
+    // 6. Failed + review => Partial
+    const failedPlusReview = projectWithJobs(
+      [
+        jobRow("f1", { status: "failed", result_bucket: "rejected" }),
+        jobRow("rv1", {
+          status: "review_required",
+          latest_cv_generation_status: "review_required",
+          result_bucket: "rejected",
+        }),
+      ],
+      { "cv-generation": { status: "partial" } }
+    );
+    expect(failedPlusReview.status).toBe("partial");
+    expect(failedPlusReview.display_label).toBe("Partial");
+
+    // 7. All PDF-unavailable accepted (treated as accepted MD without verified PDF, not failed/review) => Completed
+    const allPdfUnavailableAccepted = projectWithJobs(
+      [
+        jobRow("pf1", {
+          status: "generated",
+          current_cv_version_id: "v1",
+          latest_cv_generation_status: "pdf_failed",
+          capabilities: { download_md: true, download_pdf: false, download_zip: true },
+        }),
+        jobRow("pf2", {
+          status: "pdf_failed",
+          current_cv_version_id: "v2",
+          result_bucket: null,
+        }),
+      ],
+      { "cv-generation": { status: "warning" } }
+    );
+    expect(allPdfUnavailableAccepted.status).toBe("succeeded");
+    expect(allPdfUnavailableAccepted.display_label).toBe("Completed");
+    expect(allPdfUnavailableAccepted.has_generated_cv).toBe(true);
+    expect(allPdfUnavailableAccepted.breakdown).toMatchObject({
+      total: 2,
+      pdf_failed: 2,
+      failed: 0,
+      review_required: 0,
+      passed: 2,
+    });
+
+    // 8. Verified PDF + PDF-unavailable accepted => Completed
+    const mixedAccepted = projectWithJobs([
+      jobRow("a1", {
+        status: "generated",
+        current_cv_version_id: "v1",
+        capabilities: { download_md: true, download_pdf: true, download_zip: true },
+      }),
+      jobRow("pf1", {
+        status: "generated",
+        current_cv_version_id: "v2",
+        latest_cv_generation_status: "pdf_failed",
+        capabilities: { download_md: true, download_pdf: false, download_zip: true },
+      }),
+    ]);
+    expect(mixedAccepted.status).toBe("succeeded");
+    expect(mixedAccepted.display_label).toBe("Completed");
+
+    // 9. All analysis-only => Completed (retains diagnostics, never invents CV)
+    const allAnalysisOnlyStages = baseStages().filter((s) => s.stage_id !== "cv-generation");
+    const allAnalysisOnly = projectVisibleStages(allAnalysisOnlyStages, {
+      run: baseRun({ counts: { total: 2, passed: 2, rejected: 0, skipped: 0, cvs_generated: 0 } }),
+      cvJobs: [
+        jobRow("ao1", {
+          stage_id: "cv-analysis",
+          current_stage_id: "cv-analysis",
+          status: "passed",
+          current_cv_version_id: null,
+          reason_code: "analysis_completed",
+          experience_evidence_summary: { mode: "full", gaps: [] },
+        }),
+        jobRow("ao2", {
+          stage_id: "cv-analysis",
+          current_stage_id: "cv-analysis",
+          status: "passed",
+          current_cv_version_id: null,
+        }),
+      ],
+    })[4];
+    expect(allAnalysisOnly.status).toBe("succeeded");
+    expect(allAnalysisOnly.display_label).toBe("Completed");
+    expect(allAnalysisOnly.analysis_only).toBe(true);
+    expect(allAnalysisOnly.has_generated_cv).toBe(false);
+    expect(allAnalysisOnly.backend_stage_ids).toEqual(["cv-analysis"]);
+
+    // 10. Accepted + skipped => Partial
+    const acceptedPlusSkipped = projectWithJobs([
+      jobRow("a1", {
+        status: "generated",
+        current_cv_version_id: "v1",
+        capabilities: { download_md: true, download_pdf: true, download_zip: true },
+      }),
+      jobRow("s1", { status: "skipped", result_bucket: null }),
+    ]);
+    expect(acceptedPlusSkipped.status).toBe("partial");
+    expect(acceptedPlusSkipped.display_label).toBe("Partial");
+    expect(acceptedPlusSkipped.breakdown).toMatchObject({ total: 2, accepted: 1, skipped: 1 });
+
+    // 11. Accepted + analysis-only => Partial (preserves diagnostics and backend IDs)
+    const analysisDiagJob = jobRow("ao1", {
+      stage_id: "cv-analysis",
+      current_stage_id: "cv-analysis",
+      status: "passed",
+      current_cv_version_id: null,
+      reason_code: "awaiting_generation",
+      experience_evidence_summary: { mode: "strict", gaps: [{ requirement: "Kubernetes" }] },
+    });
+    const acceptedJob = jobRow("a1", {
+      stage_id: "cv-generation",
+      current_stage_id: "cv-generation",
+      status: "generated",
+      current_cv_version_id: "v1",
+      capabilities: { download_md: true, download_pdf: true, download_zip: true },
+    });
+    const mergedAcceptedAndAnalysis = mergeCvStageJobs([analysisDiagJob], [acceptedJob]);
+    expect(mergedAcceptedAndAnalysis.find((j) => j.run_job_id === "ao1")?.experience_evidence_summary?.gaps).toEqual([
+      { requirement: "Kubernetes" },
+    ]);
+    expect(mergedAcceptedAndAnalysis.find((j) => j.run_job_id === "ao1")?.reason_code).toBe("awaiting_generation");
+
+    const acceptedPlusAnalysisOnly = projectWithJobs(mergedAcceptedAndAnalysis, {
+      "cv-generation": { status: "partial" },
+    });
+    expect(acceptedPlusAnalysisOnly.status).toBe("partial");
+    expect(acceptedPlusAnalysisOnly.display_label).toBe("Partial");
+    expect(acceptedPlusAnalysisOnly.backend_stage_ids).toEqual(["cv-analysis", "cv-generation"]);
+    expect(acceptedPlusAnalysisOnly.breakdown).toMatchObject({
+      total: 2,
+      accepted: 1,
+      analysis_only: 1,
+    });
+  });
+
+  it("drains more than 200 pages with bounded concurrency and surfaces page errors", async () => {
+    let active = 0;
+    let maxActive = 0;
+    const totalPages = 205;
+
+    const items = await fetchAllPaginatedItems(
+      async (page) => {
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        active -= 1;
+        return {
+          data: [{ id: `row-${page}` }],
+          page,
+          page_size: 50,
+          total_items: totalPages * 50,
+          total_pages: totalPages,
+        };
+      },
+      { pageSize: 50 }
+    );
+
+    expect(items).toHaveLength(totalPages);
+    expect(items[0]).toEqual({ id: "row-1" });
+    expect(items[204]).toEqual({ id: "row-205" });
+    expect(maxActive).toBeLessThanOrEqual(DEFAULT_PAGINATION_CONCURRENCY);
+    expect(maxActive).toBeGreaterThan(1);
+
+    await expect(
+      fetchAllPaginatedItems(async (page) => {
+        if (page === 2) {
+          throw new Error("Page 2 failed");
+        }
+        return {
+          data: [{ id: `row-${page}` }],
+          page,
+          page_size: 50,
+          total_items: 150,
+          total_pages: 3,
+        };
+      })
+    ).rejects.toThrow("Page 2 failed");
   });
 });

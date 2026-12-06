@@ -4907,7 +4907,12 @@ def _render_config_fingerprint(config: dict[str, Any]) -> str:
 
 def _template_sha256(config: dict[str, Any]) -> str | None:
     try:
-        return hashlib.sha256(Path(_resolve_template_path(config)).read_bytes()).hexdigest()
+        path = Path(_resolve_template_path(config))
+        if not path.is_absolute() and not path.is_file():
+            bundled = _bundled_resource_root() / path
+            if bundled.is_file():
+                path = bundled
+        return hashlib.sha256(path.read_bytes()).hexdigest()
     except (OSError, TypeError, ValueError):
         return None
 

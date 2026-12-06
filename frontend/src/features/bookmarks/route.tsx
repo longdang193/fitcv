@@ -15,11 +15,14 @@ import { RunJobItem } from "../runs/types";
 import { Button, Dialog } from "../../components";
 import { notificationStore } from "../../lib/notifications";
 import { FilterTabs } from "../run-detail/components/FilterTabs";
-import { VISIBLE_PIPELINE_STAGES } from "../run-detail/cv-stage-projection";
+import {
+  DEFAULT_PAGINATION_CONCURRENCY,
+  VISIBLE_PIPELINE_STAGES,
+  fetchAllPaginatedItems,
+} from "../run-detail/cv-stage-projection";
 
 export const SEARCH_DEBOUNCE_MS = 250;
 const CV_BOOKMARK_POPULATION_PAGE_SIZE = 50;
-const MAX_CV_BOOKMARK_POPULATION_PAGES = 200;
 
 export interface BookmarksRouteState {
   dateRange: DateRange;
@@ -177,44 +180,28 @@ async function fetchAllStageBookmarks(
     signal?: AbortSignal;
   }
 ): Promise<BookmarkItem[]> {
-  const first = await fetchBookmarks({
-    page: 1,
-    page_size: CV_BOOKMARK_POPULATION_PAGE_SIZE,
-    stage,
-    search: options.search,
-    date_range: options.date_range,
-    timezone: options.timezone,
-    signal: options.signal,
-  });
-  const items: BookmarkItem[] = [...(first.data || [])];
-  const pageSizeUsed = Math.max(1, Number(first.page_size || CV_BOOKMARK_POPULATION_PAGE_SIZE));
-  const totalPages = Math.min(
-    MAX_CV_BOOKMARK_POPULATION_PAGES,
-    Math.max(
-      1,
-      Number(first.total_pages || Math.ceil((first.total_items || items.length) / pageSizeUsed) || 1)
-    )
-  );
-  if (totalPages > 1) {
-    const pages = Array.from({ length: totalPages - 1 }, (_, idx) => idx + 2);
-    const rest = await Promise.all(
-      pages.map((p) =>
-        fetchBookmarks({
-          page: p,
-          page_size: pageSizeUsed,
-          stage,
-          search: options.search,
-          date_range: options.date_range,
-          timezone: options.timezone,
-          signal: options.signal,
-        })
-      )
-    );
-    for (const pageRes of rest) {
-      items.push(...(pageRes.data || []));
+  return fetchAllPaginatedItems(
+    (page) =>
+      fetchBookmarks({
+        page,
+        page_size: CV_BOOKMARK_POPULATION_PAGE_SIZE,
+        stage,
+        search: options.search,
+        date_range: options.date_range,
+        timezone: options.timezone,
+        signal: options.signal,
+      }),
+    {
+      pageSize: CV_BOOKMARK_POPULATION_PAGE_SIZE,
+      concurrency: DEFAULT_PAGINATION_CONCURRENCY,
+      signal: options.signal,
     }
-  }
-  return items;
+  );
+}
+
+function formatStageFetchError(stageLabel: string, reason: unknown): Error {
+  const detail = reason instanceof Error ? reason.message : String(reason || "Request failed");
+  return new Error(`Incomplete CV bookmarks: failed to load ${stageLabel} (${detail}).`);
 }
 
 export async function loadMergedCvBookmarks(options: {
@@ -241,8 +228,14 @@ export async function loadMergedCvBookmarks(options: {
   if (genSettled.status === "rejected" && analysisSettled.status === "rejected") {
     throw genSettled.reason;
   }
-  const generationItems = genSettled.status === "fulfilled" ? genSettled.value : [];
-  const analysisItems = analysisSettled.status === "fulfilled" ? analysisSettled.value : [];
+  if (genSettled.status === "rejected") {
+    throw formatStageFetchError("CV Generation", genSettled.reason);
+  }
+  if (analysisSettled.status === "rejected") {
+    throw formatStageFetchError("CV Analysis", analysisSettled.reason);
+  }
+  const generationItems = genSettled.value;
+  const analysisItems = analysisSettled.value;
   const population = mergeCvStageBookmarks(analysisItems, generationItems);
   const pageSize = Math.max(1, Number(options.pageSize || 20));
   const page = Math.max(1, Number(options.page || 1));
@@ -473,6 +466,9 @@ export const BookmarksPage: React.FC = () => {
         if (!ownsRequest() || err?.name === "AbortError") {
           return false;
         }
+        cvStageMapRef.current.clear();
+        setBookmarks([]);
+        setTotal(0);
         setLoadError(err.message || "Failed to load bookmarks.");
         notificationStore.notify({
           dedupe: `req:load_bookmarks:${Date.now()}`,

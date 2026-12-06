@@ -37,10 +37,26 @@ class CvWorkflowState(TypedDict, total=False):
     error: str
 
 
+def _format_feedback_item(item: Any) -> str:
+    if isinstance(item, Mapping):
+        parts = [
+            f"{str(k).strip()}: {str(v).strip()}"
+            for k, v in item.items()
+            if str(k).strip() and v is not None and str(v).strip()
+        ]
+        return "; ".join(parts)
+    if item is None:
+        return ""
+    return str(item).strip()
+
+
 def _strings(value: Any) -> list[str]:
-    if not isinstance(value, list):
+    if isinstance(value, str):
+        text = value.strip()
+        return [text] if text else []
+    if not isinstance(value, (list, tuple)):
         return []
-    return [str(item).strip() for item in value if str(item).strip()]
+    return [formatted for item in value if (formatted := _format_feedback_item(item))]
 
 
 def build_cv_workflow(

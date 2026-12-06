@@ -179,7 +179,7 @@ SETTINGS_SCHEMA: list[dict[str, Any]] = [
     {
         "key": "pipeline.final_top_n",
         "type": "int",
-        "default": 10,
+        "default": 15,
         "label": "Final Output Count",
         "description": "Bounds how many ranked jobs reach the final output set and late CV stages.",
         "group": "retrieval",

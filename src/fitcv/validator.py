@@ -28,6 +28,7 @@ from fitcv.config import (
     MYCVS_V1_HEADINGS,
     MYCVS_V1_METADATA_LINE_RE,
     get_cv_renderer_strategy,
+    get_required_cv_section_names,
     get_required_structured_section_keys,
 )
 from fitcv.placeholder_policy import (
@@ -450,6 +451,30 @@ def _mycvs_required_section_names(
     if profile_has("skills") or has_combined_certs or _structured_section_has_content("skills", sections.get("skills")):
         required.append("Skills")
     return required
+
+
+def resolve_effective_cv_section_names(
+    config: dict[str, Any],
+    profile: dict[str, Any] | None = None,
+    structured_cv: dict[str, Any] | None = None,
+) -> list[str]:
+    """Return effective required CV headings for the active renderer and source profile."""
+    renderer_strategy = get_cv_renderer_strategy(config)
+    if renderer_strategy == "mycvs_v1":
+        return _mycvs_required_section_names(profile, structured_cv)
+    required_sections = get_required_cv_section_names(config)
+    cert_policy = certification_policy_decisions(
+        config=config,
+        profile=profile,
+        evidence_selected_certifications=[],
+    )
+    if not cert_policy.get("required"):
+        return [
+            section
+            for section in required_sections
+            if section.strip().lower() != "certifications"
+        ]
+    return list(required_sections)
 
 
 def _find_missing_required_structured_sections(
@@ -1476,23 +1501,11 @@ def run_all_validations(
     block validity.
     """
     renderer_strategy = get_cv_renderer_strategy(config)
-    required_sections: list[str] = list(config["required_cv_sections"])
-    cert_policy = certification_policy_decisions(
-        config=config,
-        profile=profile,
-        evidence_selected_certifications=[],
+    effective_required_sections = resolve_effective_cv_section_names(
+        config,
+        profile,
+        structured_cv,
     )
-    effective_required_sections = (
-        _mycvs_required_section_names(profile, structured_cv)
-        if renderer_strategy == "mycvs_v1"
-        else list(required_sections)
-    )
-    if renderer_strategy != "mycvs_v1" and not cert_policy.get("required"):
-        effective_required_sections = [
-            section
-            for section in effective_required_sections
-            if section.strip().lower() != "certifications"
-        ]
     # Read max_pages: prefer nested cv.validation.max_pages, fall back to flat cv_max_pages
     cv_cfg = config.get("cv") or {}
     max_pages: int = int(

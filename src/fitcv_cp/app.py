@@ -199,6 +199,7 @@ from fitcv_cp.run_artifact_contracts import (
     decode_json_object_or_none,
     pretty_json_string,
     pretty_json_string_or_fallback,
+    read_cv_workflow_draft_artifacts,
     run_mode_label,
 )
 from fitcv.cv_generator import final_artifact_acceptance_passes
@@ -12936,7 +12937,7 @@ def create_app(
             safe_id = re.sub(r"[^A-Za-z0-9_-]+", "-", version_id).strip("-_") or "cv"
             safe_id = re.sub(r"-+", "-", safe_id)
             try:
-                markdown = store.get_cv_download(version_id)
+                markdown = store.get_cv_archive_download(version_id)
                 if markdown is None:
                     integrity_failure = True
                 else:
@@ -12953,34 +12954,12 @@ def create_app(
                 integrity_failure = True
 
         artifact_root = Path("artifacts").resolve()
-        run_artifact_root = (artifact_root / f"live_run_{run_id}").resolve()
-        run_cv_root = (run_artifact_root / "cv").resolve()
-        job_artifact_root = (run_cv_root / run_job_id).resolve()
-        if run_artifact_root.parent == artifact_root and job_artifact_root.parent == run_cv_root:
-            draft_root = job_artifact_root / "prompt-first-workflow" / "drafts"
-            if draft_root.is_dir() and not draft_root.is_symlink():
-                try:
-                    for path in sorted(draft_root.rglob("*.md")):
-                        if path.is_symlink():
-                            continue
-                        try:
-                            resolved = path.resolve(strict=True)
-                            relative = resolved.relative_to(draft_root.resolve(strict=True))
-                            if not resolved.is_file():
-                                continue
-                            parts = [re.sub(r"[^A-Za-z0-9._-]+", "-", part) for part in relative.parts]
-                            if any(part in {"", ".", ".."} for part in parts):
-                                integrity_failure = True
-                                continue
-                            content = resolved.read_bytes()
-                            if not content:
-                                integrity_failure = True
-                                continue
-                            artifacts.append((unique_name("drafts/" + "/".join(parts)), content))
-                        except (OSError, ValueError):
-                            integrity_failure = True
-                except OSError:
-                    integrity_failure = True
+        job_artifact_root = artifact_root / f"live_run_{run_id}" / "cv" / run_job_id
+        try:
+            for filename, content in read_cv_workflow_draft_artifacts(artifact_root, job_artifact_root):
+                artifacts.append((unique_name(filename), content))
+        except (OSError, ValueError):
+            integrity_failure = True
 
         if integrity_failure:
             raise ApiError(
@@ -17301,13 +17280,16 @@ def create_app(
 
     @app.get("/admin/cvs/{version_id}/download")
     def download_cv(version_id: str):
-        content = get_cv_markdown(version_id, client=client)
-        if content is None:
+        try:
+            download = _resolve_run_store().get_cv_download(version_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail="CV artifact integrity mismatch") from exc
+        if download is None:
             raise HTTPException(status_code=404, detail="CV not found")
         return Response(
-            content=content,
+            content=bytes(download["content"]),
             media_type="text/markdown",
-            headers={"Content-Disposition": f'attachment; filename="cv_{version_id}.md"'}
+            headers={"Content-Disposition": f'attachment; filename="cv_{version_id}.md"'},
         )
 
     @app.get("/admin/runs/{run_id}/export.json")

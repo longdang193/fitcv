@@ -6,9 +6,9 @@ from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from fitcv.cv_workflow.graph import DEFAULT_MAX_ROUNDS, build_cv_workflow
+from fitcv.cv_workflow.graph import DEFAULT_MAX_ROUNDS, _strings, build_cv_workflow
 from fitcv.prompts.loader import load_prompt_template
 from fitcv.prompts.renderer import render_prompt
 
@@ -24,11 +24,27 @@ def _max_rounds(config: dict[str, Any]) -> int:
 
 
 class ValidationVerdict(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
 
     verdict: Literal["PASS", "REVISE", "REVIEW_REQUIRED"]
     corrections: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+
+    @field_validator("verdict", mode="before")
+    @classmethod
+    def normalize_verdict(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip().upper()
+        return value
+
+    @field_validator("corrections", "warnings", mode="before")
+    @classmethod
+    def normalize_feedback_list(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if not isinstance(value, (list, tuple, str)):
+            raise ValueError("feedback field must be a list or string")
+        return _strings(value)
 
     @model_validator(mode="after")
     def require_revision_corrections(self) -> "ValidationVerdict":
@@ -47,12 +63,17 @@ def _shared_cv_prompt_resources() -> dict[str, str]:
 def _prompt_values(
     state: dict[str, Any], config: dict[str, Any], prompt_resources: dict[str, str] | None = None
 ) -> dict[str, Any]:
-    from fitcv.config import get_required_cv_section_names
+    from fitcv.validator import resolve_effective_cv_section_names
 
     state_sections = state.get("required_sections")
+    candidate_profile = (
+        state.get("candidate_profile")
+        if isinstance(state.get("candidate_profile"), dict)
+        else None
+    )
     required_sections = (
         state_sections if isinstance(state_sections, list)
-        else get_required_cv_section_names(config)
+        else resolve_effective_cv_section_names(config, candidate_profile)
     )
     values = {
         "title": state.get("job_title", ""),
@@ -149,6 +170,8 @@ def _invoke_agent(
         raise CvWorkflowTechnicalError(f"{prompt_id}:{code}")
     if not isinstance(result.parsed_value, dict):
         raise CvWorkflowTechnicalError(f"{prompt_id}:invalid_parsed_output")
+    if structured:
+        return ValidationVerdict.model_validate(result.parsed_value).model_dump()
     return result.parsed_value
 
 
@@ -200,16 +223,15 @@ def _persist_stage_checkpoint(
 def _persist_round_draft(
     destination: Path, fingerprint: str, attempt_id: str, round_number: int, content: str
 ) -> Path:
-    draft_dir = destination / "drafts" / fingerprint / attempt_id
-    draft_dir.mkdir(parents=True, exist_ok=True)
-    path = draft_dir / f"round-{round_number:03d}.md"
-    try:
-        with path.open("x", encoding="utf-8", newline="\n") as draft:
-            draft.write(content)
-    except FileExistsError:
-        if path.read_text(encoding="utf-8") != content:
-            raise ValueError(f"Composer round {round_number} already contains different draft")
-    return path
+    from fitcv_cp.run_artifact_contracts import record_cv_workflow_draft
+
+    return record_cv_workflow_draft(
+        destination / "drafts" / fingerprint / attempt_id,
+        fingerprint,
+        attempt_id,
+        round_number,
+        content,
+    )
 
 def _write_json_atomic(path: Path, value: dict[str, Any]) -> None:
     temporary = path.with_suffix(path.suffix + ".tmp")
@@ -451,7 +473,7 @@ def run_cv_workflow(
         "revision_count": 0,
         "warnings": list((cached_stages.get("researcher") or {}).get("warnings") or []),
         "research_warnings": list((cached_stages.get("researcher") or {}).get("warnings") or []),
-        "required_sections": _prompt_values({}, config)["required_sections"],
+        "required_sections": _prompt_values({"candidate_profile": profile}, config)["required_sections"],
     }
     if "researcher" in cached_stages:
         state["job_review"] = cached_stages["researcher"]["content"]

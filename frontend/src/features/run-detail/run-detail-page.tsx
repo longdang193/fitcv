@@ -5,6 +5,7 @@ import {
   StatusVariant,
   LoadingState,
   EmptyState,
+  ErrorState,
   Dialog,
   Field,
 } from "../../components";
@@ -28,6 +29,7 @@ import {
   RunEventsPage,
   RunEventRecord,
   RunStageId,
+  RunStageResource,
   isRunPollingActive,
 } from "../runs/types";
 import { setJobBookmark, clearJobBookmark, setJobInterest, clearJobInterest } from "../job-evaluation/api";
@@ -43,13 +45,15 @@ import {
 import { CvReviewUncertainty } from "../cv-review/types";
 import { notificationStore } from "../../lib/notifications";
 import {
+  DEFAULT_PAGINATION_CONCURRENCY,
   VISIBLE_PIPELINE_STAGES,
   CvMergedPopulationResult,
   ProjectedRunJobItem,
-  buildMergedCvJobsPage,
+  fetchAllPaginatedItems,
   projectVisibleProgress,
   projectVisibleStages,
   resolveVisibleDefaultResultsStage,
+  summarizeCvJobOutcomes,
 } from "./cv-stage-projection";
 import { EventConsole } from "./components/EventConsole";
 import { FilterTabs } from "./components/FilterTabs";
@@ -91,57 +95,53 @@ const PAGE_SIZE_OPTIONS = [10, 20, 50];
 export const RESULTS_FILTER_DEBOUNCE_MS = 1000;
 const MAX_EVENT_PAGE_DRAIN = 100;
 const CV_POPULATION_PAGE_SIZE = 50;
-const MAX_CV_POPULATION_PAGES = 200;
+
+export function getCvStageStateKey(run: PipelineRunResource | null | undefined): string {
+  if (!run) return "";
+  const cvAnalysis = run.stages?.find((st) => st.stage_id === "cv-analysis");
+  const cvGen = run.stages?.find((st) => st.stage_id === "cv-generation");
+  const stageKey = (st?: RunStageResource) =>
+    st
+      ? `${st.status}:${st.results_available ? 1 : 0}:${st.recomputed_counts?.passed ?? ""}:${st.recomputed_counts?.rejected ?? ""}:${JSON.stringify(st.warnings || {})}`
+      : "none";
+  return `${run.run_id}|${run.backend_status}|${run.counts?.total ?? ""}|${run.counts?.cvs_generated ?? ""}|${run.counts?.passed ?? ""}|${run.counts?.rejected ?? ""}|${run.counts?.skipped ?? ""}|${stageKey(cvAnalysis)}|${stageKey(cvGen)}`;
+}
 
 async function fetchAllStageRunJobs(
   runId: string,
   stage: "cv-generation" | "cv-analysis",
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  firstPage?: Awaited<ReturnType<typeof fetchRunJobs>>
 ): Promise<RunJobItem[]> {
-  const first = await fetchRunJobs(runId, {
-    page: 1,
-    page_size: CV_POPULATION_PAGE_SIZE,
-    stage,
-    result_bucket: "all",
-    search: "",
-    sort: "score_desc",
-    signal,
-  });
-  const items: RunJobItem[] = [...(first.data || [])];
-  const pageSizeUsed = Math.max(1, Number(first.page_size || CV_POPULATION_PAGE_SIZE));
-  const totalPages = Math.min(
-    MAX_CV_POPULATION_PAGES,
-    Math.max(
-      1,
-      Number(first.total_pages || Math.ceil((first.total_items || items.length) / pageSizeUsed) || 1)
-    )
-  );
-  if (totalPages > 1) {
-    const pages = Array.from({ length: totalPages - 1 }, (_, idx) => idx + 2);
-    const rest = await Promise.all(
-      pages.map((p) =>
-        fetchRunJobs(runId, {
-          page: p,
-          page_size: pageSizeUsed,
-          stage,
-          result_bucket: "all",
-          search: "",
-          sort: "score_desc",
-          signal,
-        })
-      )
-    );
-    for (const pageRes of rest) {
-      items.push(...(pageRes.data || []));
+  return fetchAllPaginatedItems(
+    (page) =>
+      fetchRunJobs(runId, {
+        page,
+        page_size: CV_POPULATION_PAGE_SIZE,
+        stage,
+        result_bucket: "all",
+        search: "",
+        sort: "score_desc",
+        signal,
+      }),
+    {
+      pageSize: CV_POPULATION_PAGE_SIZE,
+      concurrency: DEFAULT_PAGINATION_CONCURRENCY,
+      signal,
+      firstPage,
     }
-  }
-  return items;
+  );
 }
 
+/**
+ * Load a paginated page from the backend's canonical merged `cv-generation`
+ * query (which includes `cv-analysis` fallback) and ensure the unfiltered
+ * outcome breakdown reflects the full CV population without silent row caps.
+ */
 export async function loadMergedCvJobsPage(
   runId: string,
   options: {
-    includeAnalysis: boolean;
+    includeAnalysis?: boolean;
     page: number;
     pageSize: number;
     resultBucket: string;
@@ -149,41 +149,62 @@ export async function loadMergedCvJobsPage(
     sort: "score_desc" | "title_asc";
     jobTitleInclude: string[];
     jobTitleExclude: string[];
+    cachedPopulation?: RunJobItem[] | null;
     signal?: AbortSignal;
   }
 ): Promise<CvMergedPopulationResult> {
-  if (options.includeAnalysis) {
-    const [genSettled, analysisSettled] = await Promise.allSettled([
-      fetchAllStageRunJobs(runId, "cv-generation", options.signal),
-      fetchAllStageRunJobs(runId, "cv-analysis", options.signal),
-    ]);
-    if (genSettled.status === "rejected" && analysisSettled.status === "rejected") {
-      throw genSettled.reason;
-    }
-    const generationJobs = genSettled.status === "fulfilled" ? genSettled.value : [];
-    const analysisJobs = analysisSettled.status === "fulfilled" ? analysisSettled.value : [];
-    return buildMergedCvJobsPage(generationJobs, analysisJobs, {
-      runId,
-      page: options.page,
-      pageSize: options.pageSize,
-      resultBucket: options.resultBucket,
-      search: options.search,
-      sort: options.sort,
-      jobTitleInclude: options.jobTitleInclude,
-      jobTitleExclude: options.jobTitleExclude,
-    });
-  }
-  const generationJobs = await fetchAllStageRunJobs(runId, "cv-generation", options.signal);
-  return buildMergedCvJobsPage(generationJobs, [], {
-    runId,
+  const response = await fetchRunJobs(runId, {
     page: options.page,
-    pageSize: options.pageSize,
-    resultBucket: options.resultBucket,
+    page_size: options.pageSize,
+    stage: "cv-generation",
+    result_bucket: options.resultBucket,
     search: options.search,
     sort: options.sort,
-    jobTitleInclude: options.jobTitleInclude,
-    jobTitleExclude: options.jobTitleExclude,
+    job_title_include: options.jobTitleInclude,
+    job_title_exclude: options.jobTitleExclude,
+    signal: options.signal,
   });
+
+  const isUnfiltered =
+    options.resultBucket === "all" &&
+    !options.search.trim() &&
+    options.jobTitleInclude.length === 0 &&
+    options.jobTitleExclude.length === 0;
+
+  let population: ProjectedRunJobItem[];
+  if (isUnfiltered && (response.total_pages || 1) <= 1) {
+    population = response.data || [];
+  } else if (Array.isArray(options.cachedPopulation)) {
+    population = options.cachedPopulation;
+  } else {
+    const canReuseFirstPage =
+      isUnfiltered && options.page === 1 && options.pageSize === CV_POPULATION_PAGE_SIZE;
+    population = await fetchAllStageRunJobs(
+      runId,
+      "cv-generation",
+      options.signal,
+      canReuseFirstPage ? response : undefined
+    );
+  }
+
+  const breakdown = summarizeCvJobOutcomes(population);
+  return {
+    population,
+    breakdown,
+    response: {
+      ...response,
+      meta: response.meta ?? {
+        run_id: runId,
+        stage: "cv-generation",
+        result_bucket: options.resultBucket,
+        search: options.search,
+        total_evaluated: breakdown.total,
+        passed: breakdown.passed,
+        rejected: breakdown.rejected,
+        skipped: breakdown.skipped,
+      },
+    },
+  };
 }
 
 export function isTerminalRunStatus(status: string): boolean {
@@ -221,6 +242,19 @@ export function buildRunJobsQueryKey(
   return `${runId}::${stage}::${resultBucket}::${search.trim()}::${jobTitleInclude.join(",")}::${jobTitleExclude.join(",")}::${sort}::${page}::${pageSize}`;
 }
 
+export interface RunJobsMetaCounts {
+  total_evaluated: number;
+  passed: number;
+  rejected: number;
+  skipped: number;
+}
+
+interface CvPopulationCacheState {
+  key: string;
+  jobs: ProjectedRunJobItem[];
+  authoritative: boolean;
+}
+
 export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, initialRun, initialJobs }) => {
   const [run, setRun] = useState<PipelineRunResource | null>(initialRun || null);
   const [loading, setLoading] = useState(!initialRun);
@@ -239,8 +273,10 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
   const [selectedJobIds, setSelectedJobIds] = useState<string[]>([]);
 
   const [jobs, setJobs] = useState<RunJobItem[]>(initialJobs || []);
-  const [cvPopulationJobs, setCvPopulationJobs] = useState<ProjectedRunJobItem[]>(() =>
-    resolveDefaultResultsStage(initialRun) === "cv-generation" && initialJobs ? initialJobs : []
+  const [cvPopulationState, setCvPopulationState] = useState<CvPopulationCacheState | null>(() =>
+    resolveDefaultResultsStage(initialRun) === "cv-generation" && initialJobs
+      ? { key: getCvStageStateKey(initialRun), jobs: initialJobs, authoritative: false }
+      : null
   );
   const [jobsLoading, setJobsLoading] = useState(false);
   const [jobsError, setJobsError] = useState<string | null>(null);
@@ -256,12 +292,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
   const [jobTitleExclude, setJobTitleExclude] = useState("");
   const [activeJobTitleInclude, setActiveJobTitleInclude] = useState<string[]>([]);
   const [activeJobTitleExclude, setActiveJobTitleExclude] = useState<string[]>([]);
-  const [jobsMeta, setJobsMeta] = useState<{
-    total_evaluated: number;
-    passed: number;
-    rejected: number;
-    skipped: number;
-  }>({ total_evaluated: 0, passed: 0, rejected: 0, skipped: 0 });
+  const [jobsMeta, setJobsMeta] = useState<RunJobsMetaCounts | null>(null);
 
   // Events / Console State
   const [events, setEvents] = useState<RunEventRecord[]>([]);
@@ -289,7 +320,58 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
   const stageFilterInitializedRef = useRef(Boolean(initialRun));
   const runRef = useRef(run);
   runRef.current = run;
+  const stageFilterRef = useRef(stageFilter);
+  stageFilterRef.current = stageFilter;
+  const cvPopulationStateRef = useRef(cvPopulationState);
+  cvPopulationStateRef.current = cvPopulationState;
+  const loadJobsRef = useRef<
+    (
+      pageOverride?: number,
+      overridePageSize?: number,
+      quiet?: boolean,
+      options?: { forceRefreshPopulation?: boolean }
+    ) => Promise<boolean>
+  >(async () => false);
+  const invalidateCvPopulationCache = useCallback(() => {
+    cvPopulationStateRef.current = null;
+    setCvPopulationState(null);
+  }, []);
+  const updateRunState = useCallback((nextRun: PipelineRunResource | null) => {
+    runRef.current = nextRun;
+    setRun(nextRun);
+    const nextKey = getCvStageStateKey(nextRun);
+    if (cvPopulationStateRef.current && cvPopulationStateRef.current.key !== nextKey) {
+      cvPopulationStateRef.current = null;
+      setCvPopulationState(null);
+    }
+    if (!nextRun || !isTerminalRunStatus(nextRun.backend_status)) {
+      terminalFinalizedRef.current = false;
+      finalJobsCompleteRef.current = false;
+      finalEventsCompleteRef.current = false;
+    }
+  }, []);
+  const clearStaleJobsState = useCallback(
+    (options?: { clearPopulation?: boolean; clearError?: boolean }) => {
+      setJobs([]);
+      setJobsTotal(0);
+      setJobsMeta(null);
+      setSelectedJobIds([]);
+      if (options?.clearPopulation) {
+        cvPopulationStateRef.current = null;
+        setCvPopulationState(null);
+      }
+      if (options?.clearError) {
+        setJobsError(null);
+      }
+    },
+    []
+  );
+  const cvStageStateKey = useMemo(() => getCvStageStateKey(run), [run]);
   const runReady = shouldLoadRunJobs(run);
+
+  useEffect(() => {
+    setCvPopulationState((prev) => (prev && prev.key === cvStageStateKey ? prev : null));
+  }, [cvStageStateKey]);
 
   const isTerminal = useMemo(() => {
     return Boolean(run && isTerminalRunStatus(run.backend_status));
@@ -328,7 +410,8 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
   // Load main run detail
   const loadRunDetail = useCallback(async (
     isInitial = false,
-    session = detailSessionRef.current
+    session = detailSessionRef.current,
+    options?: { skipJobsRefreshOnStageChange?: boolean }
   ) => {
     detailAbortRef.current?.abort();
     const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
@@ -341,14 +424,26 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
     );
     if (isInitial && ownsRequest()) setLoading(true);
     try {
+      const prevCvStageKey = getCvStageStateKey(runRef.current);
       const res = await fetchRun(runId, controller?.signal);
       if (!ownsRequest()) return false;
-      setRun(res);
-      if (!stageFilterInitializedRef.current) {
+      const nextCvStageKey = getCvStageStateKey(res);
+      updateRunState(res);
+      const stageDidInitialize = !stageFilterInitializedRef.current;
+      if (stageDidInitialize) {
         setStageFilter(resolveDefaultResultsStage(res));
         stageFilterInitializedRef.current = true;
       }
       setError(null);
+      if (
+        !isInitial &&
+        !stageDidInitialize &&
+        !options?.skipJobsRefreshOnStageChange &&
+        prevCvStageKey !== nextCvStageKey &&
+        stageFilterRef.current === "cv-generation"
+      ) {
+        void loadJobsRef.current(undefined, undefined, false, { forceRefreshPopulation: true });
+      }
       return true;
     } catch (err: any) {
       if (!ownsRequest() || err?.name === "AbortError") return false;
@@ -357,11 +452,16 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
     } finally {
       if (isInitial && ownsRequest()) setLoading(false);
     }
-  }, [runId]);
+  }, [runId, updateRunState]);
 
   // ponytail: guarded jobs fetcher rejecting stale responses by request identity; add response cache if switching stages is frequent.
   const loadJobs = useCallback(
-    async (pageOverride?: number, overridePageSize?: number, quiet = false) => {
+    async (
+      pageOverride?: number,
+      overridePageSize?: number,
+      quiet = false,
+      options?: { forceRefreshPopulation?: boolean }
+    ) => {
       const targetPage = pageOverride ?? jobsPage;
       const targetSize = overridePageSize ?? jobsPageSize;
       const queryKey = buildRunJobsQueryKey(
@@ -389,17 +489,19 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
 
       try {
         const currentRun = runRef.current;
-        const shouldAlsoQueryAnalysis =
-          stageFilter === "cv-generation" &&
-          (!currentRun?.stages ||
-            currentRun.stages.some((st) => st.stage_id === "cv-analysis") ||
-            currentRun.default_results_stage === "cv-analysis");
+        const queryCvStageKey = getCvStageStateKey(currentRun);
+        const cachedPopulation =
+          !quiet &&
+          !options?.forceRefreshPopulation &&
+          cvPopulationStateRef.current?.authoritative === true &&
+          cvPopulationStateRef.current?.key === queryCvStageKey
+            ? cvPopulationStateRef.current.jobs
+            : null;
 
         let res: Awaited<ReturnType<typeof fetchRunJobs>>;
         let fullCvPopulation: ProjectedRunJobItem[] | null = null;
         if (stageFilter === "cv-generation") {
           const merged = await loadMergedCvJobsPage(runId, {
-            includeAnalysis: shouldAlsoQueryAnalysis,
             page: targetPage,
             pageSize: targetSize,
             resultBucket: resultBucketFilter,
@@ -407,6 +509,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
             sort: jobSort,
             jobTitleInclude: activeJobTitleInclude,
             jobTitleExclude: activeJobTitleExclude,
+            cachedPopulation,
             signal: controller?.signal,
           });
           res = merged.response;
@@ -431,10 +534,26 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
         }
 
         if (fullCvPopulation !== null) {
-          setCvPopulationJobs(fullCvPopulation);
+          const latestCvStageKey = getCvStageStateKey(runRef.current);
+          if (latestCvStageKey === queryCvStageKey) {
+            const nextCvState: CvPopulationCacheState = {
+              key: queryCvStageKey,
+              jobs: fullCvPopulation,
+              authoritative: true,
+            };
+            cvPopulationStateRef.current = nextCvState;
+            setCvPopulationState(nextCvState);
+          } else {
+            cvPopulationStateRef.current = null;
+            setCvPopulationState(null);
+          }
         }
         setJobs(res.data || []);
         setJobsError(null);
+        if (currentRun && isTerminalRunStatus(currentRun.backend_status)) {
+          finalJobsCompleteRef.current = true;
+          setFinalRefreshError((prev) => (prev === "Final refresh failed for Jobs." ? null : prev));
+        }
         setJobsPage(res.page || targetPage);
         setJobsTotal(res.total_items || 0);
         if (res.meta) {
@@ -444,12 +563,15 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
             rejected: Number(res.meta.rejected || 0),
             skipped: Number(res.meta.skipped || 0),
           });
+        } else {
+          setJobsMeta(null);
         }
         return true;
       } catch (err: any) {
         // Background tolerance
         if (mountedRef.current && requestId === jobsRequestIdRef.current && jobsKeyRef.current === queryKey && err?.name !== "AbortError") {
-          setJobsError(err.message || "Failed to load jobs.");
+          clearStaleJobsState({ clearPopulation: true });
+          setJobsError(err?.message || "Failed to load jobs.");
         }
         return false;
       } finally {
@@ -460,6 +582,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
     },
     [runId, jobsPage, jobsPageSize, stageFilter, resultBucketFilter, activeJobSearch, jobSort, activeJobTitleInclude, activeJobTitleExclude]
   );
+  loadJobsRef.current = loadJobs;
 
   // Poll events without reloading page
   const pollEvents = useCallback(async (
@@ -564,20 +687,21 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
     eventsRequestIdRef.current += 1;
     setEvents([]);
     setFinalRefreshError(null);
-    setRun(initialRun || null);
+    updateRunState(initialRun || null);
     stageFilterInitializedRef.current = Boolean(initialRun);
     setStageFilter(resolveDefaultResultsStage(initialRun));
     setLoading(!initialRun);
     if (!initialJobs) {
-      setJobs([]);
-      setCvPopulationJobs([]);
-      setJobsTotal(0);
+      clearStaleJobsState({ clearPopulation: true, clearError: true });
       setJobsPage(1);
-      setJobsMeta({ total_evaluated: 0, passed: 0, rejected: 0, skipped: 0 });
     } else {
-      setCvPopulationJobs(
-        resolveDefaultResultsStage(initialRun) === "cv-generation" ? initialJobs : []
-      );
+      const initialCvState: CvPopulationCacheState | null =
+        resolveDefaultResultsStage(initialRun) === "cv-generation"
+          ? { key: getCvStageStateKey(initialRun), jobs: initialJobs, authoritative: false }
+          : null;
+      cvPopulationStateRef.current = initialCvState;
+      setCvPopulationState(initialCvState);
+      setJobsError(null);
     }
     setError(null);
     setActionNotice(null);
@@ -597,7 +721,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
       eventsAbortRef.current?.abort();
       jobsAbortRef.current?.abort();
     };
-  }, [runId, loadRunDetail, pollEvents]);
+  }, [runId, loadRunDetail, pollEvents, updateRunState, clearStaleJobsState]);
 
   // Jobs request owner: only this effect triggers jobs fetching on search/filter/page identity
   useEffect(() => {
@@ -634,18 +758,21 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
             clearInterval(pollTimerRef.current);
             pollTimerRef.current = null;
           }
-          setRun(updatedRun);
+          updateRunState(updatedRun);
           void finalizeTerminal();
           return;
         }
 
-        setRun(updatedRun);
+        updateRunState(updatedRun);
         if (!isRunPollingActive(updatedRun.backend_status)) {
           await refreshPausedCheckpoint();
           return;
         }
         await pollEvents(controller?.signal, eventsSessionRef.current);
         if (!mountedRef.current || pollingSession !== pollingSessionRef.current) return;
+        if (stageFilterRef.current !== "cv-generation") {
+          invalidateCvPopulationCache();
+        }
         await loadJobs(undefined, undefined, true);
       } catch {
       } finally {
@@ -666,7 +793,22 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
       pollAbortRef.current?.abort();
       pollAbortRef.current = null;
     };
-  }, [runId, isPollingActive, pollEvents, finalizeTerminal, loadJobs, refreshPausedCheckpoint]);
+  }, [runId, isPollingActive, pollEvents, finalizeTerminal, loadJobs, refreshPausedCheckpoint, updateRunState, invalidateCvPopulationCache]);
+
+  const handleRefresh = useCallback(async () => {
+    const refreshDetailRequestId = detailRequestIdRef.current + 1;
+    invalidateCvPopulationCache();
+    const eventsPromise = pollEvents();
+    await loadRunDetail(false, detailSessionRef.current, { skipJobsRefreshOnStageChange: true });
+    if (!mountedRef.current || detailRequestIdRef.current !== refreshDetailRequestId) {
+      await eventsPromise;
+      return;
+    }
+    await Promise.all([
+      eventsPromise,
+      loadJobsRef.current(undefined, undefined, false, { forceRefreshPopulation: true }),
+    ]);
+  }, [invalidateCvPopulationCache, pollEvents, loadRunDetail]);
 
   // Handlers for actions
   const handleCancel = async () => {
@@ -680,7 +822,11 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
           : "Cancellation request sent."
       );
       setConfirmAction(null);
-      await loadRunDetail(false);
+      invalidateCvPopulationCache();
+      await loadRunDetail(false, detailSessionRef.current, { skipJobsRefreshOnStageChange: true });
+      if (mountedRef.current) {
+        await loadJobsRef.current(undefined, undefined, false, { forceRefreshPopulation: true });
+      }
       await pollEvents();
     } catch (err: any) {
       setError(err.message || "Failed to cancel run.");
@@ -903,7 +1049,11 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
         message: "CV regeneration started for " + regenerateJob.title + ".",
       });
       setRegenerateJob(null);
-      loadJobs(jobsPage);
+      invalidateCvPopulationCache();
+      await loadRunDetail(false, detailSessionRef.current, { skipJobsRefreshOnStageChange: true });
+      if (mountedRef.current) {
+        await loadJobsRef.current(undefined, undefined, false, { forceRefreshPopulation: true });
+      }
     } catch (err: any) {
       notificationStore.notify({
         dedupe: "cv:regen:err:" + regenerateJob.run_job_id,
@@ -1014,13 +1164,11 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
       projectVisibleStages(run?.stages, {
         run,
         cvJobs:
-          cvPopulationJobs.length > 0
-            ? cvPopulationJobs
-            : stageFilter === "cv-generation"
-            ? jobs
+          cvPopulationState && cvPopulationState.key === cvStageStateKey
+            ? cvPopulationState.jobs
             : undefined,
       }),
-    [run, stageFilter, cvPopulationJobs, jobs]
+    [run, cvPopulationState, cvStageStateKey]
   );
   const visibleProgress = useMemo(
     () => projectVisibleProgress(run, visibleStages),
@@ -1153,9 +1301,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
             <Button
               variant="secondary"
               onClick={() => {
-                loadRunDetail(false);
-                loadJobs(jobsPage);
-                pollEvents();
+                void handleRefresh();
               }}
               disabled={actionInProgress}
             >
@@ -1392,7 +1538,11 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
                 ariaLabel="Pipeline stages"
                 panelId="run-results-panel"
                 onChange={(stageId) => {
-                  setStageFilter(stageId as RunStageId);
+                  const nextStage = stageId as RunStageId;
+                  if (nextStage !== stageFilter) {
+                    clearStaleJobsState({ clearPopulation: true, clearError: true });
+                  }
+                  setStageFilter(nextStage);
                   setResultBucketFilter("all");
                   setJobsPage(1);
                   setSelectedJobIds([]);
@@ -1457,7 +1607,14 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
                   items={["all", "passed", "rejected"].map((id) => ({
                     id,
                     label: id === "all" ? "Total Evaluated" : id === "passed" ? "Passed" : "Rejected",
-                    count: id === "all" ? jobsMeta.total_evaluated : id === "passed" ? jobsMeta.passed : jobsMeta.rejected,
+                    count:
+                      jobsError || !jobsMeta
+                        ? undefined
+                        : id === "all"
+                        ? jobsMeta.total_evaluated
+                        : id === "passed"
+                        ? jobsMeta.passed
+                        : jobsMeta.rejected,
                     countColor: id === "passed" ? "var(--success)" : id === "rejected" ? "var(--danger)" : undefined,
                     className: "summary-card",
                     dataAttribute: "data-pipeline-result",
@@ -1497,7 +1654,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
           </div>
           {/* Run Panel with Selection Banner, Table, and Pagination */}
           <div className="run-panel" id="run-results-panel" role="tabpanel" aria-label="Pipeline results">
-            {stageFilter === "cv-generation" && cvStageProjection && (
+            {stageFilter === "cv-generation" && cvStageProjection && !jobsError && !(jobsLoading && jobs.length === 0) && (
               <div
                 className="cv-stage-summary"
                 role="status"
@@ -1554,10 +1711,45 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
 
             {jobsLoading && jobs.length === 0 ? (
               <LoadingState message="Loading jobs..." />
+            ) : jobsError && jobs.length === 0 ? (
+              <ErrorState
+                title={stageFilter === "cv-generation" ? "Failed to load CV results" : "Failed to load pipeline jobs"}
+                message={jobsError}
+                actionLabel="Retry"
+                onRetry={() => {
+                  void loadJobs(jobsPage, undefined, false, { forceRefreshPopulation: true });
+                }}
+                retrying={jobsLoading}
+              />
             ) : (
               <div className="table-card" aria-busy={jobsLoading || undefined} style={{ position: "relative" }}>
                 {jobsLoading && <div style={{ position: "absolute", inset: 0, zIndex: 1, display: "grid", placeItems: "start center", paddingTop: 12, pointerEvents: "none" }}><LoadingState message="Refreshing..." /></div>}
-                {jobsError && <div className="notice error" role="alert" style={{ margin: 12 }}>{jobsError}</div>}
+                {jobsError && (
+                  <div
+                    className="notice error"
+                    role="alert"
+                    style={{
+                      margin: 12,
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <span>{jobsError}</span>
+                    <Button
+                      size="compact"
+                      variant="secondary"
+                      onClick={() => {
+                        void loadJobs(jobsPage, undefined, false, { forceRefreshPopulation: true });
+                      }}
+                      disabled={jobsLoading}
+                    >
+                      Retry
+                    </Button>
+                  </div>
+                )}
                 <div className="table-scroll" tabIndex={0} role="region" aria-label="Pipeline job results">
                   <table className="run-table jobs-table">
                     <thead>

@@ -1790,7 +1790,7 @@ def analyze_ranked_job(
         )
         if fit_classification == "skip" and (loose_experience_review or should_surface_loose):
             fit_classification = "stretch"
-        if (fit_classification == "skip" or mandatory_professional_gap) and authoritative_stage6_handoff is None and not isinstance(job.get("stage6_to_stage7_handoff"), Mapping):
+        if mandatory_professional_gap or (fit_classification == "skip" and authoritative_stage6_handoff is None and not isinstance(job.get("stage6_to_stage7_handoff"), Mapping)):
             return build_cv_analysis_record(
                 job=job,
                 status=cast(AnalysisStatus, SKIPPED_FIT_GATE_STATUS),

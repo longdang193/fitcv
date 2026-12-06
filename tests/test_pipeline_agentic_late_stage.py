@@ -2063,7 +2063,7 @@ def test_run_pipeline_routes_through_agentic_late_stage_when_enabled(
     config["cv"]["agentic_late_stage"]["enabled"] = True
     if workflow_mode == "production":
         config["cv"]["renderer"] = {"strategy": "mycvs_v1"}
-    config["cv"]["workflow"] = {"mode": workflow_mode}
+    config["cv"]["workflow"] = {"mode": workflow_mode, "max_rounds": 2}
     if replay_mode is not None:
         config["runtime_inputs"] = {"replay_context": {"replay_mode": replay_mode}}
     reporter = _Reporter()
@@ -2202,6 +2202,7 @@ def test_run_pipeline_routes_through_agentic_late_stage_when_enabled(
     mock_cv_workflow.assert_called_once()
     assert Path(mock_cv_workflow.call_args.kwargs["artifact_dir"]).name == "prompt-first-workflow"
     assert mock_cv_workflow.call_args.kwargs["job"] == ranked_job
+    assert mock_cv_workflow.call_args.kwargs["config"]["cv"]["workflow"]["max_rounds"] == 2
     assert mock_cv_workflow.call_args.kwargs["selected_evidence"] == [{"evidence_id": "exp-1"}]
     assert mock_cv_workflow.call_args.kwargs["evidence_selection_summary"] == {"selected_evidence_count": 1}
     if incumbent_selected:

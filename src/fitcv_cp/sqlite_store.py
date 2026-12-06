@@ -89,6 +89,7 @@ from fitcv_cp.run_lifecycle import (
 from fitcv_cp.run_artifact_contracts import (
     _sanitized_render_acceptance,
     build_final_cv_evidence_envelope,
+    read_cv_workflow_draft_artifacts,
 )
 
 DATE_RANGE_VALUES = {"today", "24h", "7d", "30d", "all"}
@@ -14259,6 +14260,7 @@ def _filtered_run_job_rows(
         else []
     )
     projected: list[dict[str, Any]] = []
+    totals = {"passed": 0, "rejected": 0, "skipped": 0}
     normalized_search = search.strip().casefold()
     for job_row in jobs:
         run_job_id = str(job_row["run_job_id"])
@@ -14367,6 +14369,8 @@ def _filtered_run_job_rows(
                 job_fields[field_name] = value
         outcome_code = selected_result["outcome_code"] if selected_result is not None else None
         reason_code = selected_result["reason_code"] if selected_result is not None else None
+        if selected_category in totals:
+            totals[selected_category] += 1
         searchable = " ".join(
             str(value or "")
             for value in (
@@ -14424,11 +14428,6 @@ def _filtered_run_job_rows(
                 },
             }
         )
-    totals = {
-        "passed": sum(row["result_bucket"] == "passed" for row in projected),
-        "rejected": sum(row["result_bucket"] == "rejected" for row in projected),
-        "skipped": sum(row["result_bucket"] == "skipped" for row in projected),
-    }
     filtered = (
         projected
         if result_bucket in {None, "all"}
@@ -14582,6 +14581,8 @@ def _select_run_job_ids(
                 " ".join(str(item) for item in skills), outcome_code, reason_code,
             )
         ).casefold()
+        if selected_category in totals:
+            totals[selected_category] += 1
         if normalized_search and normalized_search not in searchable:
             continue
         if not evaluate_title_filter(
@@ -14590,8 +14591,6 @@ def _select_run_job_ids(
             exclude_keywords=job_title_exclude,
         )["passed"]:
             continue
-        if selected_category in totals:
-            totals[selected_category] += 1
         if result_bucket not in {None, "all"} and selected_category != result_bucket:
             continue
         selected_ids.append(run_job_id)
@@ -15150,9 +15149,23 @@ def _cv_publication_state(conn: sqlite3.Connection, run_job_id: str) -> dict[str
             and projection.get("evidence_state") == "passed"
         )
         has_archive_artifact = has_archive_artifact or md_valid or pdf_valid
-        if accepted_version_id is None and status == "generated" and md_valid:
+        if accepted_version_id is None and status in {"generated", "pdf_failed"} and md_valid:
             accepted_version_id = str(row["version_id"])
             accepted_pdf_valid = pdf_valid
+    run_row = conn.execute(
+        "SELECT run_id FROM run_jobs WHERE run_job_id=?", (run_job_id,)
+    ).fetchone()
+    if run_row is not None:
+        artifact_root = Path("artifacts").resolve()
+        job_artifact_root = (
+            artifact_root / f"live_run_{run_row[0]}" / "cv" / run_job_id
+        )
+        try:
+            has_archive_artifact = has_archive_artifact or bool(
+                read_cv_workflow_draft_artifacts(artifact_root, job_artifact_root)
+            )
+        except (OSError, ValueError):
+            pass
     return {
         "current_cv_version_id": accepted_version_id,
         "latest_cv_generation_status": latest_status,
@@ -16336,7 +16349,11 @@ def list_requirement_resolutions(
     return result
 
 
-def get_cv_download(version_id: str, *_args: Any, **_kwargs: Any) -> dict[str, Any] | None:
+def _get_cv_download(
+    version_id: str,
+    *,
+    allowed_statuses: frozenset[str],
+) -> dict[str, Any] | None:
     with _sqlite_connection(Path(_local_sqlite_path())) as conn:
         conn.row_factory = sqlite3.Row
         row = conn.execute(
@@ -16344,7 +16361,7 @@ def get_cv_download(version_id: str, *_args: Any, **_kwargs: Any) -> dict[str, A
         ).fetchone()
     if row is None:
         return None
-    if str(row["generation_status"]) not in {"generated", "review_required", "pdf_failed"}:
+    if str(row["generation_status"]) not in allowed_statuses:
         return None
     content = bytes(row["content_blob"] or b"")
     if (
@@ -16363,6 +16380,17 @@ def get_cv_download(version_id: str, *_args: Any, **_kwargs: Any) -> dict[str, A
     }
 
 
+def get_cv_download(version_id: str, *_args: Any, **_kwargs: Any) -> dict[str, Any] | None:
+    return _get_cv_download(version_id, allowed_statuses=frozenset({"generated", "pdf_failed"}))
+
+
+def get_cv_archive_download(version_id: str, *_args: Any, **_kwargs: Any) -> dict[str, Any] | None:
+    return _get_cv_download(
+        version_id,
+        allowed_statuses=frozenset({"generated", "review_required", "pdf_failed"}),
+    )
+
+
 
 def get_cv_pdf_download(version_id: str, *_args: Any, **_kwargs: Any) -> dict[str, Any] | None:
     with _sqlite_connection(Path(_local_sqlite_path())) as conn:
@@ -16370,10 +16398,12 @@ def get_cv_pdf_download(version_id: str, *_args: Any, **_kwargs: Any) -> dict[st
         row = conn.execute(
             "SELECT * FROM cv_versions WHERE version_id=?", (version_id,)
         ).fetchone()
-        if row is None or str(row["generation_status"]) not in {"generated", "review_required"}:
+        if row is None or str(row["generation_status"]) != "generated":
             return None
         projected = _cv_projection(conn, row)
     content = bytes(row["pdf_content_blob"] or b"")
+    if not content and str(row["pdf_status"] or "pending") != "generated":
+        return None
     if (
         not content
         or int(row["pdf_content_length"] or -1) != len(content)
@@ -16433,7 +16463,7 @@ def get_cv_preview(version_id: str, *_args: Any, **_kwargs: Any) -> dict[str, An
 
 
 def get_cv_markdown(version_id: str, *_args: Any, **_kwargs: Any) -> str | None:
-    download = get_cv_download(version_id)
+    download = get_cv_archive_download(version_id)
     if download is None:
         return None
     return bytes(download["content"]).decode("utf-8")

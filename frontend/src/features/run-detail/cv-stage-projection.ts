@@ -141,7 +141,7 @@ export function mergeCvStageJobs(
         isAnalysisStageFailure(analysisJob) && isNonTerminalGenerationPlaceholder(genJob);
       const primary = preferAnalysisOutcome ? analysisJob : genJob;
       const secondary = preferAnalysisOutcome ? genJob : analysisJob;
-      merged.push({
+      const mergedItem: ProjectedRunJobItem = {
         ...secondary,
         ...primary,
         stage_id: primary.stage_id ?? (preferAnalysisOutcome ? "cv-analysis" : "cv-generation"),
@@ -153,7 +153,14 @@ export function mergeCvStageJobs(
             : analysisJob.evidence,
         stage_summaries: primary.stage_summaries ?? analysisJob.stage_summaries,
         backend_stage_ids: ["cv-analysis", "cv-generation"],
-      });
+      };
+      if (mergedItem.reason_code == null && secondary.reason_code != null) {
+        mergedItem.reason_code = secondary.reason_code;
+      }
+      if (mergedItem.failure_code == null && secondary.failure_code != null) {
+        mergedItem.failure_code = secondary.failure_code;
+      }
+      merged.push(mergedItem);
     } else if (genJob) {
       merged.push({
         ...genJob,
@@ -369,6 +376,9 @@ function resolveJobResultBucket(job: RunJobItem): "passed" | "rejected" | "skipp
   const status = normalizeStatus(job.status);
   const genStatus = normalizeStatus(job.latest_cv_generation_status);
   if (status === "skipped") return "skipped";
+  if (status === "pdf_failed" || genStatus === "pdf_failed") {
+    return "passed";
+  }
   if (
     status === "failed" ||
     status === "rejected" ||
@@ -389,6 +399,8 @@ function resolveJobResultBucket(job: RunJobItem): "passed" | "rejected" | "skipp
   if (
     status === "generated" ||
     genStatus === "generated" ||
+    status === "accepted" ||
+    genStatus === "accepted" ||
     status === "passed" ||
     resolveJobCvCapabilities(job).mdAvailable
   ) {
@@ -590,6 +602,112 @@ function isJobPdfFailed(job: RunJobItem): boolean {
   return caps.mdAvailable && !caps.pdfAvailable;
 }
 
+type CvJobOutcomeCategory =
+  | "running"
+  | "accepted"
+  | "pdf_failed"
+  | "review_required"
+  | "failed"
+  | "analysis_only"
+  | "skipped";
+
+/**
+ * Classify a single run-job into one mutually exclusive combined-stage bucket.
+ * Precedence: active/queued -> skipped -> pdf_failed (accepted MD, PDF unavailable)
+ * -> review-required -> failed -> PDF-unavailable MD -> accepted -> pending ->
+ * analysis-only -> result_bucket fallback -> running.
+ */
+function classifyCvJobOutcome(job: RunJobItem): {
+  category: CvJobOutcomeCategory;
+  bucket: "passed" | "rejected" | "none";
+} {
+  const status = normalizeStatus(job.status);
+  const genStatus = normalizeStatus(job.latest_cv_generation_status);
+  const pdfStatus = normalizeStatus(job.pdf_status);
+  const reviewState = normalizeStatus(job.latest_cv_review_state);
+  const stageId = normalizeStatus(job.stage_id ?? job.current_stage_id);
+  const caps = resolveJobCvCapabilities(job);
+  const hasUsableMd = caps.mdAvailable;
+
+  if (
+    status === "running" ||
+    status === "queued" ||
+    status === "cancelling" ||
+    genStatus === "running" ||
+    genStatus === "queued" ||
+    genStatus === "cancelling"
+  ) {
+    return { category: "running", bucket: "none" };
+  }
+
+  if (status === "skipped") {
+    return { category: "skipped", bucket: "none" };
+  }
+
+  // Treat pdf_failed as accepted Markdown without verified PDF, never failed or review-only.
+  if (status === "pdf_failed" || genStatus === "pdf_failed") {
+    return { category: "pdf_failed", bucket: "passed" };
+  }
+
+  const isReviewRequired =
+    status === "review_required" ||
+    genStatus === "review_required" ||
+    reviewState === "review_required" ||
+    job.capabilities?.review_cv === true;
+  if (isReviewRequired) {
+    return {
+      category: "review_required",
+      bucket: hasUsableMd || job.result_bucket === "passed" ? "passed" : "rejected",
+    };
+  }
+
+  const isFailed =
+    status === "failed" ||
+    status === "rejected" ||
+    status === "blocked" ||
+    genStatus === "generation_failed" ||
+    genStatus === "validation_failed" ||
+    genStatus === "persistence_failed";
+  if (isFailed) {
+    return { category: "failed", bucket: "rejected" };
+  }
+
+  if (pdfStatus === "failed" || isJobPdfFailed(job)) {
+    return { category: "pdf_failed", bucket: "passed" };
+  }
+
+  if (
+    status === "generated" ||
+    genStatus === "generated" ||
+    status === "accepted" ||
+    genStatus === "accepted" ||
+    hasUsableMd
+  ) {
+    return { category: "accepted", bucket: "passed" };
+  }
+
+  if (status === "pending") {
+    return { category: "running", bucket: "none" };
+  }
+
+  if (stageId === "cv-analysis") {
+    return {
+      category: "analysis_only",
+      bucket: job.result_bucket === "rejected" ? "rejected" : "passed",
+    };
+  }
+
+  if (job.result_bucket === "passed" || status === "passed") {
+    return { category: "accepted", bucket: "passed" };
+  }
+
+  if (job.result_bucket === "rejected") {
+    return { category: "failed", bucket: "rejected" };
+  }
+
+  return { category: "running", bucket: "none" };
+}
+
 export function summarizeCvJobOutcomes(jobs: RunJobItem[]): CvOutcomeBreakdown {
   const seenIds = new Set<string>();
   const hasDuplicates = jobs.some((job) => {
@@ -620,69 +738,12 @@ export function summarizeCvJobOutcomes(jobs: RunJobItem[]): CvOutcomeBreakdown {
   };
 
   for (const job of uniqueJobs) {
-    const status = normalizeStatus(job.status);
-    const genStatus = normalizeStatus(job.latest_cv_generation_status);
-    const pdfStatus = normalizeStatus(job.pdf_status);
-    const reviewState = normalizeStatus(job.latest_cv_review_state);
-    const stageId = normalizeStatus(job.stage_id ?? job.current_stage_id);
-    const caps = resolveJobCvCapabilities(job);
-    const hasUsableMd = caps.mdAvailable;
-    const isReviewRequired =
-      status === "review_required" ||
-      genStatus === "review_required" ||
-      reviewState === "review_required" ||
-      job.capabilities?.review_cv === true;
-    const isFailed =
-      status === "failed" ||
-      status === "rejected" ||
-      status === "blocked" ||
-      genStatus === "generation_failed" ||
-      genStatus === "validation_failed" ||
-      genStatus === "persistence_failed";
-
-    if (
-      status === "running" ||
-      status === "queued" ||
-      genStatus === "running" ||
-      genStatus === "queued"
-    ) {
-      breakdown.running += 1;
-    } else if (genStatus === "pdf_failed" || pdfStatus === "failed") {
-      breakdown.pdf_failed += 1;
+    const { category, bucket } = classifyCvJobOutcome(job);
+    breakdown[category] += 1;
+    if (bucket === "passed") {
       breakdown.passed += 1;
-    } else if (isReviewRequired) {
-      breakdown.review_required += 1;
-      if (hasUsableMd || job.result_bucket === "passed") {
-        breakdown.passed += 1;
-      } else {
-        breakdown.rejected += 1;
-      }
-    } else if (isFailed) {
-      breakdown.failed += 1;
+    } else if (bucket === "rejected") {
       breakdown.rejected += 1;
-    } else if (isJobPdfFailed(job)) {
-      breakdown.pdf_failed += 1;
-      breakdown.passed += 1;
-    } else if (status === "generated" || genStatus === "generated" || hasUsableMd) {
-      breakdown.accepted += 1;
-      breakdown.passed += 1;
-    } else if (stageId === "cv-analysis" && status !== "skipped") {
-      breakdown.analysis_only += 1;
-      if (job.result_bucket === "rejected") {
-        breakdown.rejected += 1;
-      } else {
-        breakdown.passed += 1;
-      }
-    } else if (status === "skipped") {
-      breakdown.skipped += 1;
-    } else if (job.result_bucket === "passed" || status === "passed") {
-      breakdown.accepted += 1;
-      breakdown.passed += 1;
-    } else if (job.result_bucket === "rejected") {
-      breakdown.failed += 1;
-      breakdown.rejected += 1;
-    } else {
-      breakdown.running += 1;
     }
   }
 
@@ -695,6 +756,215 @@ function hasWarningFlag(stage: RunStageResource | undefined, keys: string[]): bo
     if (stage.warnings[key]) return true;
   }
   return false;
+}
+
+function formatCvBreakdownDetail(breakdown: CvOutcomeBreakdown): string {
+  const parts: string[] = [];
+  if (breakdown.running > 0) parts.push(`${breakdown.running} active`);
+  if (breakdown.accepted > 0) parts.push(`${breakdown.accepted} CV ready`);
+  if (breakdown.pdf_failed > 0) parts.push(`${breakdown.pdf_failed} PDF unavailable`);
+  if (breakdown.review_required > 0) parts.push(`${breakdown.review_required} review required`);
+  if (breakdown.failed > 0) parts.push(`${breakdown.failed} failed`);
+  if (breakdown.analysis_only > 0) parts.push(`${breakdown.analysis_only} analysis only`);
+  if (breakdown.skipped > 0) parts.push(`${breakdown.skipped} skipped`);
+  return parts.join(" · ");
+}
+
+interface CombinedStatusProjection {
+  status: RunStageStatus;
+  displayLabel?: string;
+  detail?: string;
+  analysisOnly: boolean;
+  hasGeneratedCv: boolean;
+}
+
+function resolveCombinedStatusFromBreakdown(
+  breakdown: CvOutcomeBreakdown,
+  ctx: {
+    analysisStatus: string;
+    genStatus: string;
+    runIsActive: boolean;
+    hasGeneratedCv: boolean;
+  }
+): CombinedStatusProjection {
+  const { analysisStatus, genStatus, runIsActive, hasGeneratedCv } = ctx;
+  const total = breakdown.total;
+  const acceptedTotal = breakdown.accepted + breakdown.pdf_failed;
+  const terminalCount = total - breakdown.running;
+  const analysisDone =
+    analysisStatus === "succeeded" ||
+    analysisStatus === "warning" ||
+    analysisStatus === "partial";
+  const generationPendingOrQueued = genStatus === "queued" || genStatus === "pending";
+  const stageActive =
+    analysisStatus === "running" ||
+    analysisStatus === "queued" ||
+    genStatus === "running" ||
+    genStatus === "queued";
+  const generationQueuedAfterAnalysis = analysisDone && generationPendingOrQueued && runIsActive;
+
+  // 1. All skipped => Skipped
+  if (breakdown.skipped === total) {
+    return {
+      status: "skipped",
+      displayLabel: "Skipped",
+      analysisOnly: false,
+      hasGeneratedCv: false,
+    };
+  }
+
+  // 2. Active/queued jobs present
+  if (breakdown.running > 0) {
+    if (terminalCount > 0) {
+      return {
+        status: "partial",
+        displayLabel: "Partial",
+        detail: formatCvBreakdownDetail(breakdown),
+        analysisOnly: false,
+        hasGeneratedCv,
+      };
+    }
+    return {
+      status: "running",
+      displayLabel: "Running",
+      detail:
+        analysisStatus === "running" || analysisStatus === "queued"
+          ? "CV Analysis running"
+          : genStatus === "queued"
+          ? "CV Generation queued"
+          : "CV Generation running",
+      analysisOnly: false,
+      hasGeneratedCv,
+    };
+  }
+
+  // 3. Stage itself still active while terminal job outcomes exist => Partial
+  if (stageActive) {
+    return {
+      status: "partial",
+      displayLabel: "Partial",
+      detail: formatCvBreakdownDetail(breakdown),
+      analysisOnly: false,
+      hasGeneratedCv,
+    };
+  }
+
+  // 4. Generation queued after analysis in an active run
+  if (generationQueuedAfterAnalysis) {
+    if (
+      acceptedTotal > 0 ||
+      breakdown.failed > 0 ||
+      breakdown.review_required > 0 ||
+      breakdown.skipped > 0
+    ) {
+      return {
+        status: "partial",
+        displayLabel: "Partial",
+        detail: formatCvBreakdownDetail(breakdown),
+        analysisOnly: false,
+        hasGeneratedCv,
+      };
+    }
+    return {
+      status: "running",
+      displayLabel: "Running",
+      detail: "CV Generation queued",
+      analysisOnly: false,
+      hasGeneratedCv: false,
+    };
+  }
+
+  // 5. Without active jobs: all failed => Failed
+  if (breakdown.failed === total) {
+    return {
+      status: "failed",
+      displayLabel: "Failed",
+      detail: `${breakdown.failed} job${breakdown.failed === 1 ? "" : "s"} failed`,
+      analysisOnly: false,
+      hasGeneratedCv,
+    };
+  }
+
+  // 6. Without active jobs: all review-required => Review-required
+  if (breakdown.review_required === total) {
+    return {
+      status: "partial",
+      displayLabel: "Review-required",
+      detail: `${breakdown.review_required} job${breakdown.review_required === 1 ? "" : "s"} require review`,
+      analysisOnly: false,
+      hasGeneratedCv,
+    };
+  }
+
+  // 7. Any failed or review-required mixture with another outcome => Partial
+  if (breakdown.failed > 0 || breakdown.review_required > 0) {
+    return {
+      status: "partial",
+      displayLabel: "Partial",
+      detail: formatCvBreakdownDetail(breakdown),
+      analysisOnly: false,
+      hasGeneratedCv,
+    };
+  }
+
+  // 8. All accepted (verified PDF and/or accepted Markdown with PDF unavailable) => Completed
+  if (acceptedTotal === total) {
+    if (analysisStatus === "failed" || genStatus === "failed") {
+      return {
+        status: "partial",
+        displayLabel: "Partial",
+        detail: "Partial: generated CVs with stage failure",
+        analysisOnly: false,
+        hasGeneratedCv,
+      };
+    }
+    let detail: string | undefined;
+    if (breakdown.pdf_failed > 0 && breakdown.accepted === 0) {
+      detail = "CV available · PDF unavailable";
+    } else if (breakdown.pdf_failed > 0) {
+      detail = `${breakdown.accepted} CV ready · ${breakdown.pdf_failed} PDF unavailable`;
+    }
+    return {
+      status: "succeeded",
+      displayLabel: "Completed",
+      detail,
+      analysisOnly: false,
+      hasGeneratedCv: true,
+    };
+  }
+
+  // 9. All analysis-only => Completed (never invents a generated CV)
+  if (breakdown.analysis_only === total) {
+    if (analysisStatus === "failed") {
+      const status: RunStageStatus = breakdown.passed > 0 ? "partial" : "failed";
+      return {
+        status,
+        displayLabel: status === "failed" ? "Failed" : "Partial",
+        detail:
+          status === "failed"
+            ? "CV Analysis failed before generation"
+            : "Analysis only · stage failed",
+        analysisOnly: true,
+        hasGeneratedCv: false,
+      };
+    }
+    return {
+      status: "succeeded",
+      displayLabel: "Completed",
+      detail: "Analysis only · no generated CV",
+      analysisOnly: true,
+      hasGeneratedCv: false,
+    };
+  }
+
+  // 10. Every other mixture (e.g. accepted+skipped, accepted+analysis-only, analysis-only+skipped) => Partial
+  return {
+    status: "partial",
+    displayLabel: "Partial",
+    detail: formatCvBreakdownDetail(breakdown),
+    analysisOnly: false,
+    hasGeneratedCv,
+  };
 }
 
 function combineCvStages(
@@ -761,39 +1031,24 @@ function combineCvStages(
       (options?.run?.counts?.cvs_generated && options.run.counts.cvs_generated > 0)
   );
 
-  const hasQueuedOrRunningJob = Boolean(breakdown && breakdown.running > 0);
-  const hasTerminalReviewOrFailure = Boolean(
-    breakdown && (breakdown.review_required > 0 || breakdown.failed > 0)
-  );
   const analysisDone =
     analysisStatus === "succeeded" ||
     analysisStatus === "warning" ||
     analysisStatus === "partial";
   const generationPendingOrQueued = genStatus === "queued" || genStatus === "pending";
 
-  // 1. All-skipped takes precedence when every job is skipped
-  if (breakdown && breakdown.total > 0 && breakdown.skipped === breakdown.total) {
-    status = "skipped";
-    displayLabel = "Skipped";
-  } else if (
-    (analysisStatus === "running" ||
-      analysisStatus === "queued" ||
-      genStatus === "running" ||
-      genStatus === "queued" ||
-      hasQueuedOrRunningJob ||
-      (analysisDone && generationPendingOrQueued && runIsActive)) &&
-    hasTerminalReviewOrFailure
-  ) {
-    // Active/queued work coexisting with terminal review-required or failed work maps to Partial
-    status = "partial";
-    displayLabel = "Partial";
-    const parts: string[] = [];
-    if (breakdown!.running > 0) parts.push(`${breakdown!.running} active`);
-    if (breakdown!.accepted > 0) parts.push(`${breakdown!.accepted} CV ready`);
-    if (breakdown!.pdf_failed > 0) parts.push(`${breakdown!.pdf_failed} PDF unavailable`);
-    if (breakdown!.review_required > 0) parts.push(`${breakdown!.review_required} review required`);
-    if (breakdown!.failed > 0) parts.push(`${breakdown!.failed} failed`);
-    detail = parts.join(" · ");
+  if (breakdown && breakdown.total > 0) {
+    const projected = resolveCombinedStatusFromBreakdown(breakdown, {
+      analysisStatus,
+      genStatus,
+      runIsActive,
+      hasGeneratedCv,
+    });
+    status = projected.status;
+    displayLabel = projected.displayLabel;
+    detail = projected.detail;
+    analysisOnly = projected.analysisOnly;
+    hasGeneratedCv = projected.hasGeneratedCv;
   } else if (analysisStatus === "running" || analysisStatus === "queued") {
     status = "running";
     displayLabel = "Running";
@@ -802,17 +1057,11 @@ function combineCvStages(
     status = "running";
     displayLabel = "Running";
     detail = genStatus === "queued" ? "CV Generation queued" : "CV Generation running";
-  } else if (
-    hasQueuedOrRunningJob ||
-    (analysisDone && generationPendingOrQueued && runIsActive)
-  ) {
+  } else if (analysisDone && generationPendingOrQueued && runIsActive) {
     status = "running";
     displayLabel = "Running";
     detail = "CV Generation queued";
-  } else if (
-    (genStatus === "cancelled" || (!cvGeneration && analysisStatus === "cancelled")) &&
-    (!breakdown || (breakdown.accepted === 0 && breakdown.pdf_failed === 0 && breakdown.review_required === 0))
-  ) {
+  } else if (genStatus === "cancelled" || (!cvGeneration && analysisStatus === "cancelled")) {
     status = "cancelled";
     displayLabel = "Cancelled";
   } else if (
@@ -820,86 +1069,31 @@ function combineCvStages(
       ((genStatus === "pending" || (genStatus === "skipped" && analysisStatus !== "skipped")) &&
         !cvGeneration.results_available)) &&
     cvAnalysis &&
-    !hasGeneratedCv &&
-    (!breakdown ||
-      (breakdown.accepted === 0 &&
-        breakdown.pdf_failed === 0 &&
-        breakdown.review_required === 0))
+    !hasGeneratedCv
   ) {
-    // Analysis-only historical or early-stopped run
+    // Analysis-only historical or early-stopped run without per-job array
     analysisOnly = true;
     hasGeneratedCv = false;
     if (analysisStatus === "failed") {
-      status = breakdown && breakdown.passed > 0 ? "partial" : "failed";
-    } else if (analysisStatus === "skipped") {
-      status = "skipped";
-    } else if (analysisStatus === "partial" || analysisStatus === "warning") {
-      status = analysisStatus as RunStageStatus;
-    } else if (analysisStatus === "succeeded") {
-      status = "succeeded";
-    } else {
-      status = (cvAnalysis.status || "pending") as RunStageStatus;
-    }
-    displayLabel = status === "failed" ? "Failed" : status === "skipped" ? "Skipped" : "Analysis Only";
-    detail =
-      status === "failed"
-        ? "CV Analysis failed before generation"
-        : status === "skipped"
-        ? "CV Analysis skipped"
-        : "Analysis only · no generated CV";
-  } else if (breakdown && breakdown.total > 0) {
-    // Authoritative per-job outcomes exist
-    const hasPositiveCv = breakdown.accepted > 0 || breakdown.pdf_failed > 0;
-    const hasUnresolved =
-      breakdown.review_required > 0 || breakdown.failed > 0 || breakdown.analysis_only > 0;
-    const hasMixedOutcomes =
-      (hasPositiveCv && hasUnresolved) ||
-      (breakdown.review_required > 0 && breakdown.failed > 0) ||
-      ((breakdown.review_required > 0 || breakdown.failed > 0) && breakdown.analysis_only > 0);
-
-    if (breakdown.skipped === breakdown.total) {
-      status = "skipped";
-      displayLabel = "Skipped";
-    } else if (hasMixedOutcomes) {
-      status = "partial";
-      displayLabel = "Partial";
-      const parts: string[] = [];
-      if (breakdown.accepted > 0) parts.push(`${breakdown.accepted} CV ready`);
-      if (breakdown.pdf_failed > 0) parts.push(`${breakdown.pdf_failed} PDF unavailable`);
-      if (breakdown.review_required > 0) parts.push(`${breakdown.review_required} review required`);
-      if (breakdown.failed > 0) parts.push(`${breakdown.failed} failed`);
-      if (breakdown.analysis_only > 0) parts.push(`${breakdown.analysis_only} analysis only`);
-      detail = parts.join(" · ");
-    } else if (breakdown.review_required > 0) {
-      status = "partial";
-      displayLabel = "Review Required";
-      detail = `${breakdown.review_required} job${breakdown.review_required === 1 ? "" : "s"} require review`;
-    } else if (breakdown.pdf_failed > 0) {
-      status = analysisStatus === "failed" || genStatus === "failed" ? "partial" : "warning";
-      displayLabel = "CV Available · PDF Unavailable";
-      detail = "CV available · PDF unavailable";
-    } else if (breakdown.failed > 0) {
       status = "failed";
       displayLabel = "Failed";
-      detail = `${breakdown.failed} job${breakdown.failed === 1 ? "" : "s"} failed`;
-    } else if (breakdown.analysis_only > 0) {
-      analysisOnly = true;
-      hasGeneratedCv = false;
-      status =
-        analysisStatus === "partial" || analysisStatus === "warning"
-          ? (analysisStatus as RunStageStatus)
-          : "succeeded";
-      displayLabel = "Analysis Only";
+      detail = "CV Analysis failed before generation";
+    } else if (analysisStatus === "skipped") {
+      status = "skipped";
+      displayLabel = "Skipped";
+      detail = "CV Analysis skipped";
+    } else if (analysisStatus === "partial" || analysisStatus === "warning") {
+      status = analysisStatus as RunStageStatus;
+      displayLabel = status === "partial" ? "Partial" : "Warning";
       detail = "Analysis only · no generated CV";
-    } else if (breakdown.accepted > 0) {
-      if (analysisStatus === "failed" || genStatus === "failed") {
-        status = "partial";
-        displayLabel = "Partial";
-        detail = "Partial: generated CVs with stage failure";
-      } else {
-        status = "succeeded";
-        displayLabel = "Succeeded";
-      }
+    } else if (analysisStatus === "succeeded") {
+      status = "succeeded";
+      displayLabel = "Completed";
+      detail = "Analysis only · no generated CV";
+    } else {
+      status = (cvAnalysis.status || "pending") as RunStageStatus;
+      displayLabel = status === "pending" ? "Pending" : "Completed";
+      detail = "Analysis only · no generated CV";
     }
   } else {
     // Stage-level fallback without per-job array
@@ -929,11 +1123,11 @@ function combineCvStages(
       displayLabel = hasGeneratedCv ? "Partial" : "Failed";
     } else if (reviewWarning) {
       status = "partial";
-      displayLabel = "Review Required";
+      displayLabel = "Review-required";
       detail = "Review required";
     } else if (pdfFailureWarning) {
-      status = "warning";
-      displayLabel = "CV Available · PDF Unavailable";
+      status = "succeeded";
+      displayLabel = "Completed";
       detail = "CV available · PDF unavailable";
     } else if (genStatus === "partial" || analysisStatus === "partial") {
       status = "partial";
@@ -943,7 +1137,7 @@ function combineCvStages(
       displayLabel = "Warning";
     } else if (genStatus === "succeeded") {
       status = "succeeded";
-      displayLabel = "Succeeded";
+      displayLabel = "Completed";
     } else {
       status = (cvGeneration?.status || cvAnalysis?.status || "pending") as RunStageStatus;
     }
@@ -1010,6 +1204,64 @@ export function projectVisibleStages(
   }
 
   return result;
+}
+
+export const DEFAULT_PAGINATION_CONCURRENCY = 4;
+
+/**
+ * Drain all pages of a paginated endpoint without a silent row cap while
+ * bounding concurrent in-flight page requests.
+ */
+export async function fetchAllPaginatedItems<T, M = Record<string, unknown>>(
+  fetchPage: (page: number) => Promise<PaginationEnvelope<T, M>>,
+  options?: {
+    pageSize?: number;
+    concurrency?: number;
+    signal?: AbortSignal;
+    firstPage?: PaginationEnvelope<T, M>;
+  }
+): Promise<T[]> {
+  if (options?.signal?.aborted) {
+    const err = new Error("Aborted");
+    err.name = "AbortError";
+    throw err;
+  }
+  const defaultPageSize = Math.max(1, options?.pageSize ?? 50);
+  const concurrency = Math.max(1, options?.concurrency ?? DEFAULT_PAGINATION_CONCURRENCY);
+  const first = options?.firstPage ?? (await fetchPage(1));
+  const items: T[] = [...(first.data || [])];
+  const pageSizeUsed = Math.max(1, Number(first.page_size || defaultPageSize));
+  const totalPages = Math.max(
+    1,
+    Number(first.total_pages || Math.ceil((first.total_items || items.length) / pageSizeUsed) || 1)
+  );
+  if (totalPages <= 1) {
+    return items;
+  }
+
+  const remainingPages = Array.from({ length: totalPages - 1 }, (_, idx) => idx + 2);
+  const results = new Array<T[]>(remainingPages.length);
+  let nextIndex = 0;
+
+  async function worker(): Promise<void> {
+    while (nextIndex < remainingPages.length) {
+      if (options?.signal?.aborted) {
+        const err = new Error("Aborted");
+        err.name = "AbortError";
+        throw err;
+      }
+      const idx = nextIndex++;
+      const res = await fetchPage(remainingPages[idx]);
+      results[idx] = res.data || [];
+    }
+  }
+
+  const workerCount = Math.min(concurrency, remainingPages.length);
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  for (const pageItems of results) {
+    items.push(...pageItems);
+  }
+  return items;
 }
 
 export function projectVisibleProgress(

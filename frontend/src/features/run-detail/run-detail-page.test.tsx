@@ -1,11 +1,13 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
-import React from "react";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import React, { act } from "react";
 import { readFileSync } from "node:fs";
 import { renderToStaticMarkup } from "react-dom/server";
+import { createRoot, Root } from "react-dom/client";
 import {
   RunDetailPage,
   RESULTS_FILTER_DEBOUNCE_MS,
   buildRunJobsQueryKey,
+  getCvStageStateKey,
   getPendingCvReviewUncertainty,
   isTerminalRunStatus,
   loadMergedCvJobsPage,
@@ -56,6 +58,215 @@ function createMockJob(jobId: string, title: string): RunJobItem {
       regenerate_cv: false,
     },
   };
+}
+
+interface MiniElement {
+  nodeType: number;
+  tagName: string;
+  nodeName: string;
+  children: MiniElement[];
+  childNodes: any[];
+  attributes: Record<string, string>;
+  style: Record<string, any>;
+  _listeners: Record<string, Array<(ev: any) => void>>;
+  _textContent?: string;
+  ownerDocument: any;
+  parentNode: any;
+  type?: string;
+  value?: string;
+  defaultValue?: string;
+  selected?: boolean;
+  defaultSelected?: boolean;
+  checked?: boolean;
+  disabled?: boolean;
+  indeterminate?: boolean;
+  className?: string;
+  id?: string;
+  textContent: string;
+  readonly options: MiniElement[];
+  appendChild: (child: any) => any;
+  insertBefore: (child: any, ref: any) => any;
+  removeChild: (child: any) => any;
+  setAttribute: (k: string, v: string) => void;
+  getAttribute: (k: string) => string | null;
+  removeAttribute: (k: string) => void;
+  addEventListener: (type: string, fn: (ev: any) => void) => void;
+  removeEventListener: (type: string, fn: (ev: any) => void) => void;
+  dispatchEvent: (ev: any) => boolean;
+  contains: (el: any) => boolean;
+  querySelectorAll: (selector: string) => MiniElement[];
+  querySelector: (selector: string) => MiniElement | null;
+}
+
+function createMountedTestDom() {
+  const doc: any = {
+    nodeType: 9,
+    defaultView: globalThis,
+    _listeners: {} as Record<string, Array<(ev: any) => void>>,
+    activeElement: null,
+    visibilityState: "visible",
+    addEventListener(type: string, fn: (ev: any) => void) {
+      (this._listeners[type] ||= []).push(fn);
+    },
+    removeEventListener(type: string, fn: (ev: any) => void) {
+      this._listeners[type] = (this._listeners[type] || []).filter((f: any) => f !== fn);
+    },
+    createTextNode(t: string) {
+      return {
+        nodeType: 3,
+        nodeValue: String(t),
+        data: String(t),
+        ownerDocument: doc,
+        parentNode: null,
+      };
+    },
+    createComment(t: string) {
+      return { nodeType: 8, nodeValue: String(t), ownerDocument: doc, parentNode: null };
+    },
+    createElementNS(_ns: string, tag: string) {
+      return doc.createElement(tag);
+    },
+    createDocumentFragment() {
+      const frag = doc.createElement("#frag");
+      frag.nodeType = 11;
+      return frag;
+    },
+    createEvent() {
+      return { initEvent() {} };
+    },
+    createElement(tag: string): MiniElement {
+      const node: MiniElement = {
+        nodeType: 1,
+        tagName: tag.toUpperCase(),
+        nodeName: tag.toUpperCase(),
+        children: [],
+        childNodes: [],
+        attributes: {},
+        style: {},
+        _listeners: {},
+        ownerDocument: doc,
+        parentNode: null,
+        get options(): MiniElement[] {
+          return this.querySelectorAll("option");
+        },
+        get textContent(): string {
+          if (this.childNodes.length === 0) return this._textContent ?? "";
+          return this.childNodes
+            .map((c: any) => (c.nodeType === 3 ? c.nodeValue : c.nodeType === 1 ? c.textContent : ""))
+            .join("");
+        },
+        set textContent(val: string) {
+          this._textContent = String(val);
+          this.children = [];
+          this.childNodes = val === "" ? [] : [doc.createTextNode(String(val))];
+          if (this.childNodes[0]) this.childNodes[0].parentNode = this;
+        },
+        appendChild(child: any) {
+          if (child.nodeType === 11) {
+            for (const c of [...child.childNodes]) this.appendChild(c);
+            return child;
+          }
+          child.parentNode = this;
+          if (child.nodeType === 1) this.children.push(child);
+          this.childNodes.push(child);
+          return child;
+        },
+        insertBefore(child: any, ref: any) {
+          if (child.nodeType === 11) {
+            for (const c of [...child.childNodes]) this.insertBefore(c, ref);
+            return child;
+          }
+          const idx = ref ? this.childNodes.indexOf(ref) : -1;
+          if (idx === -1) return this.appendChild(child);
+          child.parentNode = this;
+          this.childNodes.splice(idx, 0, child);
+          this.children = this.childNodes.filter((c: any) => c.nodeType === 1);
+          return child;
+        },
+        removeChild(child: any) {
+          this.children = this.children.filter((c: any) => c !== child);
+          this.childNodes = this.childNodes.filter((c: any) => c !== child);
+          child.parentNode = null;
+          return child;
+        },
+        setAttribute(k: string, v: string) {
+          this.attributes[k] = String(v);
+          if (k === "class") this.className = String(v);
+          if (k === "id") this.id = String(v);
+          if (k === "disabled") this.disabled = true;
+        },
+        getAttribute(k: string) {
+          if (k === "class") return this.className ?? this.attributes[k] ?? null;
+          if (k === "id") return this.id ?? this.attributes[k] ?? null;
+          return k in this.attributes ? this.attributes[k] : null;
+        },
+        removeAttribute(k: string) {
+          delete this.attributes[k];
+          if (k === "disabled") this.disabled = false;
+        },
+        addEventListener(type: string, fn: (ev: any) => void) {
+          (this._listeners[type] ||= []).push(fn);
+        },
+        removeEventListener(type: string, fn: (ev: any) => void) {
+          this._listeners[type] = (this._listeners[type] || []).filter((f) => f !== fn);
+        },
+        dispatchEvent(ev: any) {
+          ev.target = ev.target || this;
+          ev.currentTarget = this;
+          ev.preventDefault = ev.preventDefault || (() => {});
+          ev.stopPropagation = ev.stopPropagation || (() => {});
+          for (const fn of this._listeners[ev.type] || []) fn(ev);
+          if (this.parentNode && ev.bubbles !== false) this.parentNode.dispatchEvent(ev);
+          return true;
+        },
+        contains(el: any) {
+          return el === this || this.children.some((c) => c.contains(el));
+        },
+        querySelectorAll(selector: string) {
+          const matches: MiniElement[] = [];
+          const matchNode = (el: MiniElement): boolean => {
+            if (selector.startsWith("[") && selector.endsWith("]")) {
+              const inner = selector.slice(1, -1);
+              const eqIdx = inner.indexOf("=");
+              if (eqIdx === -1) return el.getAttribute(inner) !== null;
+              const attr = inner.slice(0, eqIdx);
+              const val = inner.slice(eqIdx + 1).replace(/^["']|["']$/g, "");
+              return el.getAttribute(attr) === val;
+            }
+            if (selector.startsWith(".")) {
+              const cls = selector.slice(1);
+              return (el.className || "").split(/\s+/).includes(cls);
+            }
+            if (selector.startsWith("#")) {
+              return el.id === selector.slice(1);
+            }
+            return el.tagName.toLowerCase() === selector.toLowerCase();
+          };
+          const visit = (el: MiniElement) => {
+            for (const child of el.children) {
+              if (matchNode(child)) matches.push(child);
+              visit(child);
+            }
+          };
+          visit(this);
+          return matches;
+        },
+        querySelector(selector: string) {
+          return this.querySelectorAll(selector)[0] || null;
+        },
+      };
+      return node;
+    },
+  };
+  return doc;
+}
+
+async function flushMountedPromises(rounds = 4) {
+  for (let i = 0; i < rounds; i += 1) {
+    await act(async () => {
+      await Promise.resolve();
+    });
+  }
 }
 
 describe("Run Detail Request Ownership and Polling Coordination", () => {
@@ -450,54 +661,50 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
       expect(markup).toContain("1 PDF unavailable · 1 review required");
     });
 
-    it("drains multi-page CV Analysis and CV Generation populations before filtering, sorting, and pagination", async () => {
+    it("uses canonical cv-generation pagination without redundant cv-analysis fetches and computes full breakdown", async () => {
       const requestedUrls: string[] = [];
       vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
         requestedUrls.push(url);
         const parsed = new URL(url, "http://localhost");
         const stage = parsed.searchParams.get("stage");
+        const bucket = parsed.searchParams.get("result_bucket") || "all";
         const page = Number(parsed.searchParams.get("page") || "1");
-        if (stage === "cv-generation") {
-          const pages: Record<number, RunJobItem[]> = {
-            1: [
-              { ...createMockJob("j1", "Alpha Engineer"), current_stage_id: "cv-generation", ai_score: 0.9, status: "generated", current_cv_version_id: "v1", capabilities: { download_md: true, download_pdf: true, download_zip: true } },
-              { ...createMockJob("j2", "Beta Architect"), current_stage_id: "cv-generation", ai_score: 0.8, status: "review_required", latest_cv_generation_status: "review_required", result_bucket: "rejected" },
-            ],
-            2: [
-              { ...createMockJob("j3", "Gamma Scientist"), current_stage_id: "cv-generation", ai_score: 0.95, status: "generated", current_cv_version_id: "v3", capabilities: { download_md: true, download_pdf: false, download_zip: true }, latest_cv_generation_status: "pdf_failed" },
-            ],
-          };
+        expect(stage).toBe("cv-generation");
+
+        if (bucket === "passed") {
           return {
             data: {
-              data: pages[page] || [],
+              data: [
+                { ...createMockJob("j4", "Delta Analyst"), current_stage_id: "cv-analysis", stage_id: "cv-analysis", ai_score: 0.7, status: "passed" },
+              ],
               page: { number: page, size: 2, total_items: 3, total_pages: 2 },
-              meta: { run_id: "run-mp", stage: "cv-generation", result_bucket: "all", search: "", total_evaluated: 3, passed: 2, rejected: 1, skipped: 0 },
+              meta: { run_id: "run-mp", stage: "cv-generation", result_bucket: "passed", search: "", total_evaluated: 4, passed: 3, rejected: 1, skipped: 0 },
             },
             status: 200,
           } as any;
         }
-        const analysisPages: Record<number, RunJobItem[]> = {
+
+        const unfilteredPages: Record<number, RunJobItem[]> = {
           1: [
-            { ...createMockJob("j3", "Gamma Scientist"), current_stage_id: "cv-analysis", stage_id: "cv-analysis", ai_score: 0.95, status: "passed", experience_evidence_summary: { mode: "strict" } },
-            { ...createMockJob("j4", "Delta Analyst"), current_stage_id: "cv-analysis", stage_id: "cv-analysis", ai_score: 0.7, status: "passed" },
+            { ...createMockJob("j3", "Gamma Scientist"), current_stage_id: "cv-generation", stage_id: "cv-generation", ai_score: 0.95, status: "generated", current_cv_version_id: "v3", capabilities: { download_md: true, download_pdf: false, download_zip: true }, latest_cv_generation_status: "pdf_failed", experience_evidence_summary: { mode: "strict" } },
+            { ...createMockJob("j1", "Alpha Engineer"), current_stage_id: "cv-generation", stage_id: "cv-generation", ai_score: 0.9, status: "generated", current_cv_version_id: "v1", capabilities: { download_md: true, download_pdf: true, download_zip: true } },
           ],
           2: [
-            { ...createMockJob("j1", "Alpha Engineer"), current_stage_id: "cv-analysis", stage_id: "cv-analysis", ai_score: 0.9, status: "passed" },
+            { ...createMockJob("j2", "Beta Architect"), current_stage_id: "cv-generation", stage_id: "cv-generation", ai_score: 0.8, status: "review_required", latest_cv_generation_status: "review_required", result_bucket: "rejected" },
+            { ...createMockJob("j4", "Delta Analyst"), current_stage_id: "cv-analysis", stage_id: "cv-analysis", ai_score: 0.7, status: "passed" },
           ],
         };
         return {
           data: {
-            data: analysisPages[page] || [],
-            page: { number: page, size: 2, total_items: 3, total_pages: 2 },
-            meta: { run_id: "run-mp", stage: "cv-analysis", result_bucket: "all", search: "", total_evaluated: 3, passed: 3, rejected: 0, skipped: 0 },
+            data: unfilteredPages[page] || [],
+            page: { number: page, size: 50, total_items: 4, total_pages: 2 },
+            meta: { run_id: "run-mp", stage: "cv-generation", result_bucket: "all", search: "", total_evaluated: 4, passed: 3, rejected: 1, skipped: 0 },
           },
           status: 200,
         } as any;
       });
 
-      // Page 2 with bucket filter active must still report full-population counts
       const result = await loadMergedCvJobsPage("run-mp", {
-        includeAnalysis: true,
         page: 2,
         pageSize: 2,
         resultBucket: "passed",
@@ -507,15 +714,13 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
         jobTitleExclude: [],
       });
 
-      // Full population fetches used unfiltered stage queries
-      expect(requestedUrls.every((u) => !u.includes("result_bucket=passed"))).toBe(true);
+      expect(requestedUrls.some((u) => u.includes("stage=cv-analysis"))).toBe(false);
+      expect(requestedUrls.some((u) => u.includes("stage=cv-generation") && u.includes("page=2") && u.includes("result_bucket=passed"))).toBe(true);
       expect(result.population).toHaveLength(4);
-      // j3 overlapped across page 2 of cv-generation and page 1 of cv-analysis -> deduped once with strict summary retained
       const j3 = result.population.find((j) => j.run_job_id === "j3");
-      expect(j3?.backend_stage_ids).toEqual(["cv-analysis", "cv-generation"]);
       expect(j3?.experience_evidence_summary?.mode).toBe("strict");
+      expect(result.population.find((j) => j.run_job_id === "j4")?.stage_id).toBe("cv-analysis");
 
-      // Passed bucket has 3 jobs sorted by score_desc: j3 (0.95), j1 (0.9), j4 (0.7) -> page 2 size 2 has [j4]
       expect(result.response.data.map((j) => j.run_job_id)).toEqual(["j4"]);
       expect(result.response.total_items).toBe(3);
       expect(result.response.meta?.total_evaluated).toBe(4);
@@ -528,6 +733,78 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
         review_required: 1,
         analysis_only: 1,
       });
+
+      // Subsequent paginated query with cachedPopulation issues only 1 paginated request
+      const countBeforeCached = requestedUrls.length;
+      const page1Cached = await loadMergedCvJobsPage("run-mp", {
+        page: 1,
+        pageSize: 2,
+        resultBucket: "passed",
+        search: "",
+        sort: "score_desc",
+        jobTitleInclude: [],
+        jobTitleExclude: [],
+        cachedPopulation: result.population,
+      });
+      expect(requestedUrls.length - countBeforeCached).toBe(1);
+      expect(page1Cached.breakdown).toEqual(result.breakdown);
+    });
+
+    it("surfaces errors when CV Generation population retrieval fails instead of returning partial results", async () => {
+      vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+        const parsed = new URL(url, "http://localhost");
+        const page = Number(parsed.searchParams.get("page") || "1");
+        if (page === 2) {
+          throw new Error("Upstream stage failure");
+        }
+        return {
+          data: {
+            data: [createMockJob("j1", "Alpha Engineer")],
+            page: { number: 1, size: 50, total_items: 100, total_pages: 2 },
+            meta: { run_id: "run-err", stage: "cv-generation", result_bucket: "all", search: "", total_evaluated: 100, passed: 100, rejected: 0, skipped: 0 },
+          },
+          status: 200,
+        } as any;
+      });
+
+      await expect(
+        loadMergedCvJobsPage("run-err", {
+          page: 1,
+          pageSize: 50,
+          resultBucket: "all",
+          search: "",
+          sort: "score_desc",
+          jobTitleInclude: [],
+          jobTitleExclude: [],
+        })
+      ).rejects.toThrow("Upstream stage failure");
+    });
+
+    it("invalidates cached CV population key whenever backend CV stages or counts change", () => {
+      const runningRun: PipelineRunResource = {
+        ...createMockRun("run-stale-check", "running"),
+        counts: { total: 10, passed: 5, rejected: 5, skipped: 0, cvs_generated: 1 },
+        stages: [
+          { stage_id: "cv-analysis", label: "CV Analysis", ordinal: 5, status: "succeeded", results_available: true, recomputed_counts: { passed: 5, rejected: 0 } },
+          { stage_id: "cv-generation", label: "CV Generation", ordinal: 6, status: "running", results_available: true, recomputed_counts: { passed: 1, rejected: 0 } },
+        ],
+      };
+      const completedRun: PipelineRunResource = {
+        ...runningRun,
+        backend_status: "succeeded",
+        counts: { total: 10, passed: 5, rejected: 5, skipped: 0, cvs_generated: 5 },
+        stages: [
+          { stage_id: "cv-analysis", label: "CV Analysis", ordinal: 5, status: "succeeded", results_available: true, recomputed_counts: { passed: 5, rejected: 0 } },
+          { stage_id: "cv-generation", label: "CV Generation", ordinal: 6, status: "succeeded", results_available: true, recomputed_counts: { passed: 5, rejected: 0 } },
+        ],
+      };
+
+      expect(getCvStageStateKey(runningRun)).not.toBe(getCvStageStateKey(completedRun));
+
+      const source = readFileSync(new URL("./run-detail-page.tsx", import.meta.url), "utf8");
+      expect(source).toContain("cvPopulationState.key === cvStageStateKey");
+      expect(source).not.toContain("MAX_CV_POPULATION_PAGES");
+      expect(source).not.toContain("Promise.allSettled");
     });
 
   it("renders full-page LoadingState only when initial run detail is absent", () => {
@@ -550,6 +827,927 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
       expect(firstEarlyReturn).toBeGreaterThan(componentStart);
       const afterEarlyReturn = source.slice(firstEarlyReturn);
       expect(afterEarlyReturn).not.toMatch(/\buse(State|Effect|Ref|Callback|Memo)\s*\(/);
+    });
+  });
+
+  describe("Mounted CV-Stage Loader Failure and Recovery", () => {
+    const prevDoc = globalThis.document;
+    const prevWindow = globalThis.window;
+    const prevIframe = (globalThis as any).HTMLIFrameElement;
+    const prevActEnv = (globalThis as any).IS_REACT_ACT_ENVIRONMENT;
+    let root: Root | null = null;
+
+    afterEach(async () => {
+      vi.useRealTimers();
+      if (root) {
+        const mountedRoot = root;
+        root = null;
+        await act(async () => {
+          mountedRoot.unmount();
+        });
+      }
+      globalThis.document = prevDoc;
+      globalThis.window = prevWindow;
+      (globalThis as any).HTMLIFrameElement = prevIframe;
+      (globalThis as any).IS_REACT_ACT_ENVIRONMENT = prevActEnv;
+    });
+
+    function setupDom() {
+      const doc = createMountedTestDom();
+      globalThis.document = doc;
+      globalThis.window = globalThis as any;
+      (globalThis as any).HTMLIFrameElement = function HTMLIFrameElement() {};
+      (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+      return doc.createElement("div");
+    }
+
+    it("clears stale jobs, totals, meta, and CV population counters when switching to CV Generation fails and recovers on Retry", async () => {
+      const container = setupDom();
+      let failCvGeneration = true;
+
+      const runWithCvStages: PipelineRunResource = {
+        ...createMockRun("run-mounted-switch-err", "succeeded"),
+        default_results_stage: "ranking",
+        stages: [
+          { stage_id: "enrichment", label: "Enrichment", ordinal: 1, status: "succeeded" },
+          { stage_id: "screening", label: "Screening", ordinal: 2, status: "succeeded" },
+          { stage_id: "shortlisting", label: "Shortlisting", ordinal: 3, status: "succeeded" },
+          { stage_id: "ranking", label: "Ranking", ordinal: 4, status: "succeeded", results_available: true },
+          {
+            stage_id: "cv-analysis",
+            label: "CV Analysis",
+            ordinal: 5,
+            status: "succeeded",
+            results_available: true,
+            recomputed_counts: { passed: 4, rejected: 1 },
+          },
+          {
+            stage_id: "cv-generation",
+            label: "CV Generation",
+            ordinal: 6,
+            status: "succeeded",
+            results_available: true,
+            recomputed_counts: { passed: 4, rejected: 1 },
+          },
+        ],
+      };
+
+      const cvJobs: RunJobItem[] = [
+        {
+          ...createMockJob("cv-j1", "Principal CV Engineer"),
+          current_stage_id: "cv-generation",
+          stage_id: "cv-generation",
+          status: "generated",
+          current_cv_version_id: "cv-v1",
+          capabilities: { download_md: true, download_pdf: true, download_zip: true },
+        },
+        {
+          ...createMockJob("cv-j2", "Staff CV Architect"),
+          current_stage_id: "cv-generation",
+          stage_id: "cv-generation",
+          status: "generated",
+          latest_cv_generation_status: "pdf_failed",
+          current_cv_version_id: "cv-v2",
+          capabilities: { download_md: true, download_pdf: false, download_zip: true },
+        },
+      ];
+
+      vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+        if (url === "/runs/run-mounted-switch-err") {
+          return { data: { data: runWithCvStages }, status: 200 } as any;
+        }
+        if (url.startsWith("/runs/run-mounted-switch-err/events")) {
+          return { data: { data: [], meta: { next_cursor: null, total_count: 0, integrity_conflicts: 0 } }, status: 200 } as any;
+        }
+        if (url.startsWith("/runs/run-mounted-switch-err/jobs")) {
+          const parsed = new URL(url, "http://localhost");
+          const stage = parsed.searchParams.get("stage");
+          if (stage === "ranking") {
+            return {
+              data: {
+                data: [
+                  createMockJob("rank-1", "Ranking Role One"),
+                  createMockJob("rank-2", "Ranking Role Two"),
+                ],
+                page: { number: 1, size: 10, total_items: 2, total_pages: 1 },
+                meta: { run_id: "run-mounted-switch-err", stage: "ranking", result_bucket: "all", search: "", total_evaluated: 2, passed: 1, rejected: 1, skipped: 0 },
+              },
+              status: 200,
+            } as any;
+          }
+          if (stage === "cv-generation") {
+            if (failCvGeneration) {
+              throw new Error("CV stage loader failed");
+            }
+            return {
+              data: {
+                data: cvJobs,
+                page: { number: 1, size: 10, total_items: 2, total_pages: 1 },
+                meta: { run_id: "run-mounted-switch-err", stage: "cv-generation", result_bucket: "all", search: "", total_evaluated: 2, passed: 2, rejected: 0, skipped: 0 },
+              },
+              status: 200,
+            } as any;
+          }
+        }
+        throw new Error(`Unexpected GET ${url}`);
+      });
+
+      await act(async () => {
+        root = createRoot(container);
+        root.render(
+          React.createElement(RunDetailPage, {
+            runId: "run-mounted-switch-err",
+            onBack: () => {},
+            initialRun: runWithCvStages,
+          })
+        );
+      });
+      await flushMountedPromises();
+
+      // Ranking stage loaded cleanly
+      expect(container.textContent).toContain("Ranking Role One");
+      expect(container.textContent).toContain("Showing 1 to 2 of 2 results");
+      const allTabBefore = container.querySelector('[data-pipeline-result="all"]');
+      expect(allTabBefore?.textContent).toContain("2");
+
+      // Switch to CV Generation stage -> fails
+      const cvTab = container.querySelector('[data-pipeline-stage="cv-generation"]');
+      expect(cvTab).not.toBeNull();
+      await act(async () => {
+        cvTab!.dispatchEvent({ type: "click", bubbles: true });
+      });
+      await flushMountedPromises();
+
+      // Stale ranking jobs, totals, meta counts, and fallback stage counters must NOT remain
+      expect(container.textContent).not.toContain("Ranking Role One");
+      expect(container.textContent).not.toContain("Ranking Role Two");
+      expect(container.textContent).not.toContain("Showing 1 to 2 of 2 results");
+      expect(container.textContent).not.toContain("No jobs match current filters.");
+      expect(container.querySelector(".cv-stage-summary")).toBeNull();
+      expect(container.querySelector(".cv-stage-summary-counts")).toBeNull();
+
+      const allTabOnErr = container.querySelector('[data-pipeline-result="all"]');
+      const passedTabOnErr = container.querySelector('[data-pipeline-result="passed"]');
+      const rejectedTabOnErr = container.querySelector('[data-pipeline-result="rejected"]');
+      expect(allTabOnErr?.textContent).toBe("Total Evaluated");
+      expect(passedTabOnErr?.textContent).toBe("Passed");
+      expect(rejectedTabOnErr?.textContent).toBe("Rejected");
+
+      // Recoverable error with Retry is displayed
+      const errorState = container.querySelector(".error-state");
+      expect(errorState).not.toBeNull();
+      expect(errorState?.textContent).toContain("Failed to load CV results");
+      expect(errorState?.textContent).toContain("CV stage loader failed");
+
+      const retryButton = errorState?.querySelector("button");
+      expect(retryButton?.textContent).toContain("Retry");
+
+      // Retry succeeds
+      failCvGeneration = false;
+      await act(async () => {
+        retryButton!.dispatchEvent({ type: "click", bubbles: true });
+      });
+      await flushMountedPromises();
+
+      expect(container.querySelector(".error-state")).toBeNull();
+      expect(container.textContent).toContain("Principal CV Engineer");
+      expect(container.textContent).toContain("Staff CV Architect");
+      expect(container.textContent).toContain("Showing 1 to 2 of 2 results");
+      expect(container.querySelector('[data-pipeline-result="all"]')?.textContent).toContain("2");
+      expect(container.querySelector(".cv-stage-summary-counts")?.textContent).toContain("2 total");
+      expect(container.querySelector(".cv-stage-summary-counts")?.textContent).toContain("1 accepted");
+      expect(container.querySelector(".cv-stage-summary-counts")?.textContent).toContain("1 PDF unavailable");
+    });
+
+    it("clears cached CV population counters and stale jobs when a subsequent CV stage query fails and recovers on Retry", async () => {
+      const container = setupDom();
+      let failPassedBucket = true;
+
+      const cvRun: PipelineRunResource = {
+        ...createMockRun("run-mounted-cv-cache-err", "succeeded"),
+        default_results_stage: "cv-generation",
+        stages: [
+          { stage_id: "cv-analysis", label: "CV Analysis", ordinal: 5, status: "succeeded", results_available: true },
+          { stage_id: "cv-generation", label: "CV Generation", ordinal: 6, status: "succeeded", results_available: true },
+        ],
+      };
+
+      const allCvJobs: RunJobItem[] = [
+        {
+          ...createMockJob("cv-a", "Accepted CV Role"),
+          current_stage_id: "cv-generation",
+          stage_id: "cv-generation",
+          status: "generated",
+          result_bucket: "passed",
+          current_cv_version_id: "cv-a-1",
+          capabilities: { download_md: true, download_pdf: true, download_zip: true },
+        },
+        {
+          ...createMockJob("cv-b", "Review CV Role"),
+          current_stage_id: "cv-generation",
+          stage_id: "cv-generation",
+          status: "review_required",
+          latest_cv_generation_status: "review_required",
+          result_bucket: "rejected",
+          capabilities: { download_md: false, download_pdf: false, download_zip: true },
+        },
+      ];
+
+      vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+        if (url === "/runs/run-mounted-cv-cache-err") {
+          return { data: { data: cvRun }, status: 200 } as any;
+        }
+        if (url.startsWith("/runs/run-mounted-cv-cache-err/events")) {
+          return { data: { data: [], meta: { next_cursor: null, total_count: 0, integrity_conflicts: 0 } }, status: 200 } as any;
+        }
+        if (url.startsWith("/runs/run-mounted-cv-cache-err/jobs")) {
+          const parsed = new URL(url, "http://localhost");
+          const bucket = parsed.searchParams.get("result_bucket") || "all";
+          if (bucket === "passed") {
+            if (failPassedBucket) {
+              throw new Error("Filtered CV stage timeout");
+            }
+            return {
+              data: {
+                data: [allCvJobs[0]],
+                page: { number: 1, size: 10, total_items: 1, total_pages: 1 },
+                meta: { run_id: "run-mounted-cv-cache-err", stage: "cv-generation", result_bucket: "passed", search: "", total_evaluated: 2, passed: 1, rejected: 1, skipped: 0 },
+              },
+              status: 200,
+            } as any;
+          }
+          return {
+            data: {
+              data: allCvJobs,
+              page: { number: 1, size: 10, total_items: 2, total_pages: 1 },
+              meta: { run_id: "run-mounted-cv-cache-err", stage: "cv-generation", result_bucket: "all", search: "", total_evaluated: 2, passed: 1, rejected: 1, skipped: 0 },
+            },
+            status: 200,
+          } as any;
+        }
+        throw new Error(`Unexpected GET ${url}`);
+      });
+
+      await act(async () => {
+        root = createRoot(container);
+        root.render(
+          React.createElement(RunDetailPage, {
+            runId: "run-mounted-cv-cache-err",
+            onBack: () => {},
+            initialRun: cvRun,
+          })
+        );
+      });
+      await flushMountedPromises();
+
+      expect(container.textContent).toContain("Accepted CV Role");
+      expect(container.textContent).toContain("Review CV Role");
+      expect(container.querySelector(".cv-stage-summary-counts")?.textContent).toContain("2 total · 1 accepted · 1 review required");
+
+      // Filter to Passed -> fails
+      const passedTab = container.querySelector('[data-pipeline-result="passed"]');
+      await act(async () => {
+        passedTab!.dispatchEvent({ type: "click", bubbles: true });
+      });
+      await flushMountedPromises();
+
+      expect(container.textContent).not.toContain("Accepted CV Role");
+      expect(container.textContent).not.toContain("Review CV Role");
+      expect(container.textContent).not.toContain("Showing 1 to 2 of 2 results");
+      expect(container.querySelector(".cv-stage-summary-counts")).toBeNull();
+      expect(container.querySelector('[data-pipeline-result="all"]')?.textContent).toBe("Total Evaluated");
+
+      const errorState = container.querySelector(".error-state");
+      expect(errorState?.textContent).toContain("Filtered CV stage timeout");
+      const retryButton = errorState?.querySelector("button");
+      expect(retryButton?.textContent).toContain("Retry");
+
+      // Retry succeeds
+      failPassedBucket = false;
+      await act(async () => {
+        retryButton!.dispatchEvent({ type: "click", bubbles: true });
+      });
+      await flushMountedPromises();
+
+      expect(container.querySelector(".error-state")).toBeNull();
+      expect(container.textContent).toContain("Accepted CV Role");
+      expect(container.textContent).not.toContain("Review CV Role");
+      expect(container.textContent).toContain("Showing 1 to 1 of 1 results");
+      expect(container.querySelector('[data-pipeline-result="all"]')?.textContent).toContain("2");
+      expect(container.querySelector(".cv-stage-summary-counts")?.textContent).toContain("2 total · 1 accepted · 1 review required");
+    });
+
+    it("clears stale state when multi-page CV population load fails on page 2 after initial jobs and recovers on Retry", async () => {
+      const container = setupDom();
+      let failPage2 = true;
+
+      const cvRun: PipelineRunResource = {
+        ...createMockRun("run-mounted-multipage-err", "succeeded"),
+        default_results_stage: "cv-generation",
+        stages: [
+          { stage_id: "cv-analysis", label: "CV Analysis", ordinal: 5, status: "succeeded", results_available: true, recomputed_counts: { passed: 2, rejected: 0 } },
+          { stage_id: "cv-generation", label: "CV Generation", ordinal: 6, status: "succeeded", results_available: true, recomputed_counts: { passed: 2, rejected: 0 } },
+        ],
+      };
+
+      const staleInitialJob: RunJobItem = {
+        ...createMockJob("stale-cv", "Stale Initial CV Job"),
+        current_stage_id: "cv-generation",
+        stage_id: "cv-generation",
+        status: "generated",
+        current_cv_version_id: "v-stale",
+      };
+
+      const page1Job: RunJobItem = {
+        ...createMockJob("cv-p1", "Page One CV Job"),
+        current_stage_id: "cv-generation",
+        stage_id: "cv-generation",
+        status: "generated",
+        current_cv_version_id: "v-1",
+        capabilities: { download_md: true, download_pdf: true, download_zip: true },
+      };
+
+      const page2Job: RunJobItem = {
+        ...createMockJob("cv-p2", "Page Two CV Job"),
+        current_stage_id: "cv-generation",
+        stage_id: "cv-generation",
+        status: "generated",
+        latest_cv_generation_status: "pdf_failed",
+        current_cv_version_id: "v-2",
+        capabilities: { download_md: true, download_pdf: false, download_zip: true },
+      };
+
+      vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+        if (url === "/runs/run-mounted-multipage-err") {
+          return { data: { data: cvRun }, status: 200 } as any;
+        }
+        if (url.startsWith("/runs/run-mounted-multipage-err/events")) {
+          return { data: { data: [], meta: { next_cursor: null, total_count: 0, integrity_conflicts: 0 } }, status: 200 } as any;
+        }
+        if (url.startsWith("/runs/run-mounted-multipage-err/jobs")) {
+          const parsed = new URL(url, "http://localhost");
+          const page = Number(parsed.searchParams.get("page") || "1");
+          if (page === 2 && failPage2) {
+            throw new Error("CV population page 2 failed");
+          }
+          return {
+            data: {
+              data: page === 1 ? [page1Job] : [page2Job],
+              page: { number: page, size: 10, total_items: 2, total_pages: 2 },
+              meta: { run_id: "run-mounted-multipage-err", stage: "cv-generation", result_bucket: "all", search: "", total_evaluated: 2, passed: 2, rejected: 0, skipped: 0 },
+            },
+            status: 200,
+          } as any;
+        }
+        throw new Error(`Unexpected GET ${url}`);
+      });
+
+      await act(async () => {
+        root = createRoot(container);
+        root.render(
+          React.createElement(RunDetailPage, {
+            runId: "run-mounted-multipage-err",
+            onBack: () => {},
+            initialRun: cvRun,
+            initialJobs: [staleInitialJob],
+          })
+        );
+      });
+      await flushMountedPromises();
+
+      expect(container.textContent).not.toContain("Stale Initial CV Job");
+      expect(container.textContent).not.toContain("Page One CV Job");
+      expect(container.querySelector(".cv-stage-summary-counts")).toBeNull();
+      expect(container.querySelector('[data-pipeline-result="all"]')?.textContent).toBe("Total Evaluated");
+
+      const errorState = container.querySelector(".error-state");
+      expect(errorState?.textContent).toContain("CV population page 2 failed");
+      const retryButton = errorState?.querySelector("button");
+      expect(retryButton?.textContent).toContain("Retry");
+
+      failPage2 = false;
+      await act(async () => {
+        retryButton!.dispatchEvent({ type: "click", bubbles: true });
+      });
+      await flushMountedPromises();
+
+      expect(container.querySelector(".error-state")).toBeNull();
+      expect(container.textContent).not.toContain("Final refresh failed for Jobs.");
+      expect(container.textContent).toContain("Page One CV Job");
+      expect(container.textContent).toContain("Showing 1 to 2 of 2 results");
+      expect(container.querySelector('[data-pipeline-result="all"]')?.textContent).toContain("2");
+      expect(container.querySelector(".cv-stage-summary-counts")?.textContent).toContain("2 total · 1 accepted · 1 PDF unavailable");
+    });
+
+    it("refreshes full merged CV population on manual Refresh while preserving ordinary filter/page cache reuse", async () => {
+      const container = setupDom();
+      const jobRequests: Array<{ bucket: string; page: number; pageSize: number }> = [];
+      let updatedSource = false;
+
+      const cvRun: PipelineRunResource = {
+        ...createMockRun("run-mounted-refresh", "succeeded"),
+        default_results_stage: "cv-generation",
+        stages: [
+          { stage_id: "ranking", label: "Ranking", ordinal: 4, status: "succeeded", results_available: true },
+          { stage_id: "cv-analysis", label: "CV Analysis", ordinal: 5, status: "succeeded", results_available: true },
+          { stage_id: "cv-generation", label: "CV Generation", ordinal: 6, status: "succeeded", results_available: true },
+        ],
+      };
+
+      const job1Accepted: RunJobItem = {
+        ...createMockJob("cv-r1", "Alpha Accepted Role"),
+        current_stage_id: "cv-generation",
+        stage_id: "cv-generation",
+        status: "generated",
+        result_bucket: "passed",
+        current_cv_version_id: "v-r1",
+        capabilities: { download_md: true, download_pdf: true, download_zip: true },
+      };
+      const job2Review: RunJobItem = {
+        ...createMockJob("cv-r2", "Beta Review Role"),
+        current_stage_id: "cv-generation",
+        stage_id: "cv-generation",
+        status: "review_required",
+        latest_cv_generation_status: "review_required",
+        result_bucket: "rejected",
+        capabilities: { download_md: false, download_pdf: false, download_zip: true },
+      };
+      const job2Accepted: RunJobItem = {
+        ...createMockJob("cv-r2", "Beta Accepted Role"),
+        current_stage_id: "cv-generation",
+        stage_id: "cv-generation",
+        status: "generated",
+        result_bucket: "passed",
+        current_cv_version_id: "v-r2",
+        capabilities: { download_md: true, download_pdf: true, download_zip: true },
+      };
+      const job3PdfFailed: RunJobItem = {
+        ...createMockJob("cv-r3", "Gamma PDF Failed Role"),
+        current_stage_id: "cv-generation",
+        stage_id: "cv-generation",
+        status: "generated",
+        latest_cv_generation_status: "pdf_failed",
+        result_bucket: "passed",
+        current_cv_version_id: "v-r3",
+        capabilities: { download_md: true, download_pdf: false, download_zip: true },
+      };
+
+      vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+        if (url === "/runs/run-mounted-refresh") {
+          // Deliberately keep run-level cvStageStateKey unchanged to verify Refresh bypasses key-only caching
+          return { data: { data: cvRun }, status: 200 } as any;
+        }
+        if (url.startsWith("/runs/run-mounted-refresh/events")) {
+          return { data: { data: [], meta: { next_cursor: null, total_count: 0, integrity_conflicts: 0 } }, status: 200 } as any;
+        }
+        if (url.startsWith("/runs/run-mounted-refresh/jobs")) {
+          const parsed = new URL(url, "http://localhost");
+          const bucket = parsed.searchParams.get("result_bucket") || "all";
+          const page = Number(parsed.searchParams.get("page") || "1");
+          const pageSize = Number(parsed.searchParams.get("page_size") || "10");
+          jobRequests.push({ bucket, page, pageSize });
+
+          if (!updatedSource) {
+            if (bucket === "passed") {
+              return {
+                data: {
+                  data: [job1Accepted],
+                  page: { number: 1, size: pageSize, total_items: 1, total_pages: 1 },
+                  meta: { run_id: "run-mounted-refresh", stage: "cv-generation", result_bucket: "passed", search: "", total_evaluated: 2, passed: 1, rejected: 1, skipped: 0 },
+                },
+                status: 200,
+              } as any;
+            }
+            return {
+              data: {
+                data: page === 1 ? [job1Accepted] : [job2Review],
+                page: { number: page, size: pageSize, total_items: 2, total_pages: 2 },
+                meta: { run_id: "run-mounted-refresh", stage: "cv-generation", result_bucket: "all", search: "", total_evaluated: 2, passed: 1, rejected: 1, skipped: 0 },
+              },
+              status: 200,
+            } as any;
+          }
+
+          if (bucket === "passed") {
+            return {
+              data: {
+                data: [job1Accepted, job3PdfFailed, job2Accepted],
+                page: { number: 1, size: pageSize, total_items: 3, total_pages: 1 },
+                meta: { run_id: "run-mounted-refresh", stage: "cv-generation", result_bucket: "passed", search: "", total_evaluated: 3, passed: 3, rejected: 0, skipped: 0 },
+              },
+              status: 200,
+            } as any;
+          }
+          return {
+            data: {
+              data: page === 1 ? [job1Accepted, job3PdfFailed] : [job2Accepted],
+              page: { number: page, size: pageSize, total_items: 3, total_pages: 2 },
+              meta: { run_id: "run-mounted-refresh", stage: "cv-generation", result_bucket: "all", search: "", total_evaluated: 3, passed: 3, rejected: 0, skipped: 0 },
+            },
+            status: 200,
+          } as any;
+        }
+        throw new Error(`Unexpected GET ${url}`);
+      });
+
+      await act(async () => {
+        root = createRoot(container);
+        root.render(
+          React.createElement(RunDetailPage, {
+            runId: "run-mounted-refresh",
+            onBack: () => {},
+            initialRun: cvRun,
+          })
+        );
+      });
+      await flushMountedPromises();
+
+      expect(container.querySelector(".cv-stage-summary-counts")?.getAttribute("data-total-jobs")).toBe("2");
+      expect(container.querySelector(".cv-stage-summary-counts")?.textContent).toContain("2 total · 1 accepted · 1 review required");
+      expect(container.querySelector('[data-pipeline-result="all"]')?.textContent).toContain("2");
+
+      // Ordinary filter navigation reuses the authoritative cached population (no re-drain)
+      const beforeFilterReqs = jobRequests.length;
+      const passedTab = container.querySelector('[data-pipeline-result="passed"]');
+      await act(async () => {
+        passedTab!.dispatchEvent({ type: "click", bubbles: true });
+      });
+      await flushMountedPromises();
+
+      expect(jobRequests.length - beforeFilterReqs).toBe(1);
+      expect(container.textContent).toContain("Showing 1 to 1 of 1 results");
+      expect(container.querySelector(".cv-stage-summary-counts")?.textContent).toContain("2 total · 1 accepted · 1 review required");
+
+      // Source-stage population changes on backend -> manual Refresh forces full population refresh
+      updatedSource = true;
+      const beforeRefreshReqs = jobRequests.length;
+      const refreshButton = container.querySelectorAll("button").find((btn: MiniElement) => btn.textContent.trim() === "Refresh");
+      expect(refreshButton).toBeDefined();
+
+      await act(async () => {
+        refreshButton!.dispatchEvent({ type: "click", bubbles: true });
+      });
+      await flushMountedPromises();
+
+      const refreshReqs = jobRequests.slice(beforeRefreshReqs);
+      expect(refreshReqs.some((r) => r.bucket === "all" && r.page === 2)).toBe(true);
+      expect(container.querySelector(".cv-stage-summary-counts")?.getAttribute("data-total-jobs")).toBe("3");
+      expect(container.querySelector(".cv-stage-summary-counts")?.textContent).toContain("3 total · 2 accepted · 1 PDF unavailable");
+      expect(container.querySelector('[data-pipeline-result="all"]')?.textContent).toContain("3");
+      expect(container.querySelector('[data-pipeline-result="passed"]')?.textContent).toContain("3");
+      expect(container.textContent).toContain("Showing 1 to 3 of 3 results");
+      expect(container.textContent).toContain("Gamma PDF Failed Role");
+      expect(container.textContent).toContain("Beta Accepted Role");
+
+      // Subsequent ordinary navigation back to Total Evaluated reuses the refreshed population cache
+      const beforeAllTabReqs = jobRequests.length;
+      const allTab = container.querySelector('[data-pipeline-result="all"]');
+      await act(async () => {
+        allTab!.dispatchEvent({ type: "click", bubbles: true });
+      });
+      await flushMountedPromises();
+
+      expect(jobRequests.length - beforeAllTabReqs).toBe(1);
+      expect(container.querySelector(".cv-stage-summary-counts")?.textContent).toContain("3 total · 2 accepted · 1 PDF unavailable");
+    });
+
+    it("refreshes full merged CV population and counts after CV regeneration", async () => {
+      const container = setupDom();
+      let regenerated = false;
+      const postCalls: string[] = [];
+
+      const cvRun: PipelineRunResource = {
+        ...createMockRun("run-mounted-regen", "succeeded"),
+        default_results_stage: "cv-generation",
+        stages: [
+          { stage_id: "cv-analysis", label: "CV Analysis", ordinal: 5, status: "succeeded", results_available: true },
+          { stage_id: "cv-generation", label: "CV Generation", ordinal: 6, status: "succeeded", results_available: true },
+        ],
+      };
+
+      const initialPage1: RunJobItem = {
+        ...createMockJob("cv-g1", "Primary CV Role"),
+        current_stage_id: "cv-generation",
+        stage_id: "cv-generation",
+        status: "generated",
+        result_bucket: "passed",
+        current_cv_version_id: "v-g1",
+        capabilities: { download_md: true, download_pdf: true, download_zip: true, regenerate_cv: true },
+      };
+      const initialPage2: RunJobItem = {
+        ...createMockJob("cv-g2", "Secondary Review Role"),
+        current_stage_id: "cv-generation",
+        stage_id: "cv-generation",
+        status: "review_required",
+        latest_cv_generation_status: "review_required",
+        result_bucket: "rejected",
+        capabilities: { download_md: false, download_pdf: false, download_zip: true },
+      };
+      const regeneratedPage1: RunJobItem = {
+        ...initialPage1,
+        current_cv_version_id: "v-g1-new",
+        latest_cv_generation_status: "pdf_failed",
+        capabilities: { download_md: true, download_pdf: false, download_zip: true, regenerate_cv: true },
+      };
+      const regeneratedPage2: RunJobItem = {
+        ...initialPage2,
+        status: "generated",
+        latest_cv_generation_status: "generated",
+        result_bucket: "passed",
+        current_cv_version_id: "v-g2-new",
+        capabilities: { download_md: true, download_pdf: true, download_zip: true },
+      };
+
+      vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+        if (url === "/runs/run-mounted-regen") {
+          return { data: { data: cvRun }, status: 200 } as any;
+        }
+        if (url.startsWith("/runs/run-mounted-regen/events")) {
+          return { data: { data: [], meta: { next_cursor: null, total_count: 0, integrity_conflicts: 0 } }, status: 200 } as any;
+        }
+        if (url.startsWith("/runs/run-mounted-regen/jobs")) {
+          const parsed = new URL(url, "http://localhost");
+          const page = Number(parsed.searchParams.get("page") || "1");
+          const pageSize = Number(parsed.searchParams.get("page_size") || "10");
+          const row = regenerated
+            ? page === 1
+              ? regeneratedPage1
+              : regeneratedPage2
+            : page === 1
+            ? initialPage1
+            : initialPage2;
+          return {
+            data: {
+              data: [row],
+              page: { number: page, size: pageSize, total_items: 2, total_pages: 2 },
+              meta: {
+                run_id: "run-mounted-regen",
+                stage: "cv-generation",
+                result_bucket: "all",
+                search: "",
+                total_evaluated: 2,
+                passed: regenerated ? 2 : 1,
+                rejected: regenerated ? 0 : 1,
+                skipped: 0,
+              },
+            },
+            status: 200,
+          } as any;
+        }
+        throw new Error(`Unexpected GET ${url}`);
+      });
+
+      vi.spyOn(apiClient, "post").mockImplementation(async (url: string) => {
+        postCalls.push(url);
+        regenerated = true;
+        return { data: { data: { status: "queued" } }, status: 200 } as any;
+      });
+
+      await act(async () => {
+        root = createRoot(container);
+        root.render(
+          React.createElement(RunDetailPage, {
+            runId: "run-mounted-regen",
+            onBack: () => {},
+            initialRun: cvRun,
+          })
+        );
+      });
+      await flushMountedPromises();
+
+      expect(container.querySelector(".cv-stage-summary-counts")?.textContent).toContain("2 total · 1 accepted · 1 review required");
+      expect(container.querySelector('[aria-label="PDF download for Primary CV Role"]')).not.toBeNull();
+
+      // Open Regenerate CV dialog and confirm
+      const regenTrigger = container.querySelector('[aria-label="Regenerate CV for Primary CV Role"]');
+      expect(regenTrigger).not.toBeNull();
+      await act(async () => {
+        regenTrigger!.dispatchEvent({ type: "click", bubbles: true });
+      });
+      await flushMountedPromises();
+
+      const dialog = container.querySelector("dialog");
+      expect(dialog).not.toBeNull();
+      const confirmRegenBtn = dialog!.querySelectorAll("button").find((btn: MiniElement) => btn.textContent.trim() === "Regenerate CV");
+      expect(confirmRegenBtn).toBeDefined();
+
+      await act(async () => {
+        confirmRegenBtn!.dispatchEvent({ type: "click", bubbles: true });
+      });
+      await flushMountedPromises(6);
+
+      expect(postCalls).toEqual(["/runs/run-mounted-regen/jobs/cv-g1/cvs/actions/regenerate"]);
+      expect(container.querySelector('[aria-label="PDF unavailable for Primary CV Role"]')).not.toBeNull();
+      expect(container.querySelector(".cv-stage-summary-counts")?.textContent).toContain("2 total · 1 accepted · 1 PDF unavailable");
+      expect(container.querySelector('[data-pipeline-result="passed"]')?.textContent).toContain("2");
+      expect(container.querySelector('[data-pipeline-result="rejected"]')?.textContent).toContain("0");
+    });
+
+    it("does not treat initialJobs as an authoritative population cache on mount", async () => {
+      const container = setupDom();
+
+      const pausedCvRun: PipelineRunResource = {
+        ...createMockRun("run-mounted-initial-jobs", "awaiting_continue"),
+        default_results_stage: "cv-generation",
+        stages: [
+          { stage_id: "cv-analysis", label: "CV Analysis", ordinal: 5, status: "succeeded", results_available: true },
+          { stage_id: "cv-generation", label: "CV Generation", ordinal: 6, status: "succeeded", results_available: true },
+        ],
+      };
+
+      const staleInitialJob: RunJobItem = {
+        ...createMockJob("stale-init", "Stale Initial Job"),
+        current_stage_id: "cv-generation",
+        stage_id: "cv-generation",
+        status: "generated",
+        current_cv_version_id: "v-stale",
+        capabilities: { download_md: true, download_pdf: true, download_zip: true },
+      };
+
+      const freshJob1: RunJobItem = {
+        ...createMockJob("fresh-1", "Fresh Accepted Role"),
+        current_stage_id: "cv-generation",
+        stage_id: "cv-generation",
+        status: "generated",
+        current_cv_version_id: "v-fresh-1",
+        capabilities: { download_md: true, download_pdf: true, download_zip: true },
+      };
+
+      const freshJob2: RunJobItem = {
+        ...createMockJob("fresh-2", "Fresh PDF Failed Role"),
+        current_stage_id: "cv-generation",
+        stage_id: "cv-generation",
+        status: "generated",
+        latest_cv_generation_status: "pdf_failed",
+        current_cv_version_id: "v-fresh-2",
+        capabilities: { download_md: true, download_pdf: false, download_zip: true },
+      };
+
+      vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+        if (url === "/runs/run-mounted-initial-jobs") {
+          return { data: { data: pausedCvRun }, status: 200 } as any;
+        }
+        if (url.startsWith("/runs/run-mounted-initial-jobs/events")) {
+          return { data: { data: [], meta: { next_cursor: null, total_count: 0, integrity_conflicts: 0 } }, status: 200 } as any;
+        }
+        if (url.startsWith("/runs/run-mounted-initial-jobs/jobs")) {
+          const parsed = new URL(url, "http://localhost");
+          const page = Number(parsed.searchParams.get("page") || "1");
+          const pageSize = Number(parsed.searchParams.get("page_size") || "10");
+          return {
+            data: {
+              data: page === 1 ? [freshJob1] : [freshJob2],
+              page: { number: page, size: pageSize, total_items: 2, total_pages: 2 },
+              meta: { run_id: "run-mounted-initial-jobs", stage: "cv-generation", result_bucket: "all", search: "", total_evaluated: 2, passed: 2, rejected: 0, skipped: 0 },
+            },
+            status: 200,
+          } as any;
+        }
+        throw new Error(`Unexpected GET ${url}`);
+      });
+
+      await act(async () => {
+        root = createRoot(container);
+        root.render(
+          React.createElement(RunDetailPage, {
+            runId: "run-mounted-initial-jobs",
+            onBack: () => {},
+            initialRun: pausedCvRun,
+            initialJobs: [staleInitialJob],
+          })
+        );
+      });
+      await flushMountedPromises();
+
+      expect(container.textContent).not.toContain("Stale Initial Job");
+      expect(container.textContent).toContain("Fresh Accepted Role");
+      expect(container.querySelector(".cv-stage-summary-counts")?.getAttribute("data-total-jobs")).toBe("2");
+      expect(container.querySelector(".cv-stage-summary-counts")?.textContent).toContain("2 total · 1 accepted · 1 PDF unavailable");
+      expect(container.querySelector('[data-pipeline-result="all"]')?.textContent).toContain("2");
+    });
+
+    it("refreshes CV population after stage updates occur while viewing another tab", async () => {
+      vi.useFakeTimers();
+      const container = setupDom();
+      let stageUpdated = false;
+
+      const runningCvRun: PipelineRunResource = {
+        ...createMockRun("run-mounted-crosstab", "running"),
+        default_results_stage: "cv-generation",
+        counts: { total: 2, passed: 1, rejected: 0, skipped: 0, cvs_generated: 1 },
+        stages: [
+          { stage_id: "ranking", label: "Ranking", ordinal: 4, status: "succeeded", results_available: true },
+          { stage_id: "cv-analysis", label: "CV Analysis", ordinal: 5, status: "succeeded", results_available: true, recomputed_counts: { passed: 2, rejected: 0 } },
+          { stage_id: "cv-generation", label: "CV Generation", ordinal: 6, status: "running", results_available: true, recomputed_counts: { passed: 1, rejected: 0 } },
+        ],
+      };
+
+      const completedCvRun: PipelineRunResource = {
+        ...runningCvRun,
+        backend_status: "succeeded",
+        counts: { total: 2, passed: 2, rejected: 0, skipped: 0, cvs_generated: 2 },
+        stages: [
+          { stage_id: "ranking", label: "Ranking", ordinal: 4, status: "succeeded", results_available: true },
+          { stage_id: "cv-analysis", label: "CV Analysis", ordinal: 5, status: "succeeded", results_available: true, recomputed_counts: { passed: 2, rejected: 0 } },
+          { stage_id: "cv-generation", label: "CV Generation", ordinal: 6, status: "succeeded", results_available: true, recomputed_counts: { passed: 2, rejected: 0 } },
+        ],
+      };
+
+      const cv1Accepted: RunJobItem = {
+        ...createMockJob("ct-1", "First Accepted CV"),
+        current_stage_id: "cv-generation",
+        stage_id: "cv-generation",
+        status: "generated",
+        current_cv_version_id: "v-ct-1",
+        capabilities: { download_md: true, download_pdf: true, download_zip: true },
+      };
+      const cv2Running: RunJobItem = {
+        ...createMockJob("ct-2", "Second Active CV"),
+        current_stage_id: "cv-generation",
+        stage_id: "cv-generation",
+        status: "running",
+      };
+      const cv2Accepted: RunJobItem = {
+        ...createMockJob("ct-2", "Second Completed CV"),
+        current_stage_id: "cv-generation",
+        stage_id: "cv-generation",
+        status: "generated",
+        current_cv_version_id: "v-ct-2",
+        capabilities: { download_md: true, download_pdf: true, download_zip: true },
+      };
+
+      vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+        if (url === "/runs/run-mounted-crosstab") {
+          return { data: { data: stageUpdated ? completedCvRun : runningCvRun }, status: 200 } as any;
+        }
+        if (url.startsWith("/runs/run-mounted-crosstab/events")) {
+          return { data: { data: [], meta: { next_cursor: null, total_count: 0, integrity_conflicts: 0 } }, status: 200 } as any;
+        }
+        if (url.startsWith("/runs/run-mounted-crosstab/jobs")) {
+          const parsed = new URL(url, "http://localhost");
+          const stage = parsed.searchParams.get("stage");
+          if (stage === "ranking") {
+            return {
+              data: {
+                data: [createMockJob("rank-ct", "Ranking Benchmark Role")],
+                page: { number: 1, size: 10, total_items: 1, total_pages: 1 },
+                meta: { run_id: "run-mounted-crosstab", stage: "ranking", result_bucket: "all", search: "", total_evaluated: 1, passed: 1, rejected: 0, skipped: 0 },
+              },
+              status: 200,
+            } as any;
+          }
+          const jobsList = stageUpdated ? [cv1Accepted, cv2Accepted] : [cv1Accepted, cv2Running];
+          return {
+            data: {
+              data: jobsList,
+              page: { number: 1, size: 10, total_items: 2, total_pages: 1 },
+              meta: { run_id: "run-mounted-crosstab", stage: "cv-generation", result_bucket: "all", search: "", total_evaluated: 2, passed: stageUpdated ? 2 : 1, rejected: 0, skipped: 0 },
+            },
+            status: 200,
+          } as any;
+        }
+        throw new Error(`Unexpected GET ${url}`);
+      });
+
+      await act(async () => {
+        root = createRoot(container);
+        root.render(
+          React.createElement(RunDetailPage, {
+            runId: "run-mounted-crosstab",
+            onBack: () => {},
+            initialRun: runningCvRun,
+          })
+        );
+      });
+      await flushMountedPromises();
+
+      expect(container.querySelector(".cv-stage-summary-counts")?.textContent).toContain("2 total · 1 active · 1 accepted");
+
+      // Switch to Ranking tab
+      const rankingTab = container.querySelector('[data-pipeline-stage="ranking"]');
+      await act(async () => {
+        rankingTab!.dispatchEvent({ type: "click", bubbles: true });
+      });
+      await flushMountedPromises();
+      expect(container.textContent).toContain("Ranking Benchmark Role");
+
+      // Stage completes during polling while viewing Ranking
+      stageUpdated = true;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2500);
+      });
+      await flushMountedPromises();
+
+      // Switch back to CV Generation -> must display refreshed population & counts
+      const cvTab = container.querySelector('[data-pipeline-stage="cv-generation"]');
+      await act(async () => {
+        cvTab!.dispatchEvent({ type: "click", bubbles: true });
+      });
+      await flushMountedPromises();
+
+      expect(container.textContent).toContain("Second Completed CV");
+      expect(container.textContent).not.toContain("Second Active CV");
+      expect(container.querySelector(".cv-stage-summary-counts")?.textContent).toContain("2 total · 2 accepted");
     });
   });
 });

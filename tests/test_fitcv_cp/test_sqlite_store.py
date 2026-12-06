@@ -7025,12 +7025,19 @@ def test_job_query_and_export_share_exhaustive_result_predicate() -> None:
     rejected = sqlite_store.query_run_jobs(
         "run-results", stage="screening", result_bucket="rejected", page=1, page_size=10
     )
+    filtered = sqlite_store.query_run_jobs(
+        "run-results", stage="screening", search="Alpha", result_bucket="all", page=1, page_size=10,
+    )
     exported = list(
         sqlite_store.iter_run_jobs_for_export(
             "run-results", stage="screening", result_bucket="rejected"
                 )
             )
 
+    assert filtered["total"] == 1
+    assert (filtered["total_evaluated"], filtered["passed"], filtered["rejected"], filtered["skipped"]) == (
+        page["total_evaluated"], page["passed"], page["rejected"], page["skipped"],
+    )
     assert [row["title"] for row in page["items"]] == ["Alpha", "beta", "Delta"]
     assert page["total_evaluated"] == 3
     assert page["passed"] == 1 and page["rejected"] == 2
@@ -7164,6 +7171,47 @@ def test_pdf_failed_cv_keeps_markdown_available_for_review_and_download() -> Non
 
     assert version["generation_status"] == "pdf_failed"
     assert download is not None and download["content"].decode("utf-8") == markdown
+    job = sqlite_store.get_run_job("run-cv-pdf-failed", run_job_id)
+    assert job["current_cv_version_id"] == "cv-pdf-failed"
+    assert job["capabilities"]["download_md"] is True
+    assert job["capabilities"]["download_pdf"] is False
+    assert job["capabilities"]["download_zip"] is True
+
+def test_review_required_cv_without_expected_pdf_is_markdown_only() -> None:
+    run_job_id = _create_normalized_run_with_jobs(
+        "run-cv-review-markdown-only", [{"title": "Review CV"}]
+    )[0]
+    sqlite_store.insert_cv_version_row({
+        "version_id": "cv-review-markdown-only",
+        "run_job_id": run_job_id,
+        "generation_status": "review_required",
+        "cv_markdown": "# Review draft\n",
+        "pdf_status": "pending",
+    })
+
+    assert sqlite_store.get_cv_pdf_download("cv-review-markdown-only") is None
+
+def test_composer_draft_only_enables_zip_capability(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    run_id = "run-cv-draft-only"
+    run_job_id = _create_normalized_run_with_jobs(run_id, [{"title": "Draft only"}])[0]
+    from fitcv_cp.run_artifact_contracts import record_cv_workflow_draft
+
+    record_cv_workflow_draft(
+        tmp_path / "artifacts" / f"live_run_{run_id}" / "cv" / run_job_id
+        / "prompt-first-workflow" / "drafts" / "fingerprint" / "attempt-1",
+        "fingerprint",
+        "attempt-1",
+        1,
+        "# Recoverable draft\n",
+    )
+
+    job = sqlite_store.get_run_job(run_id, run_job_id)
+    assert job["current_cv_version_id"] is None
+    assert job["capabilities"]["download_md"] is False
+    assert job["capabilities"]["download_zip"] is True
 
 def test_schema_v7_migrates_cv_status_constraint_without_losing_rows() -> None:
     run_job_id = _create_normalized_run_with_jobs(
@@ -8474,3 +8522,17 @@ def test_cv_generation_provider_output_is_attempt_scoped_and_immutable(tmp_path:
             {**row, "provider_output": {"sections": {"summary": {"text": "Changed"}}}},
             database_path=database_path,
         )
+
+
+def test_legacy_cv_workflow_drafts_without_inventory_remain_archivable(tmp_path: Path) -> None:
+    from fitcv_cp.run_artifact_contracts import read_cv_workflow_draft_artifacts
+
+    artifact_root = tmp_path / "artifacts"
+    job_root = artifact_root / "live_run_run-legacy" / "cv" / "job-1"
+    attempt = job_root / "prompt-first-workflow" / "drafts" / "fingerprint" / "attempt-1"
+    attempt.mkdir(parents=True)
+    (attempt / "round-001.md").write_bytes(b"# Retained draft\n")
+
+    artifacts = read_cv_workflow_draft_artifacts(artifact_root, job_root)
+
+    assert artifacts == [("drafts/fingerprint/attempt-1/round-001.md", b"# Retained draft\n")]

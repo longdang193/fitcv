@@ -12,6 +12,7 @@ tags:
 
 import json
 import hashlib
+from pathlib import Path
 import pytest
 
 from fitcv_cp.run_artifact_contracts import (
@@ -1124,3 +1125,134 @@ def test_run_attempt_payload_v1_truncates_error_details_when_over_cap() -> None:
     assert isinstance(details, dict)
     assert details.get("truncated") is True
     assert details.get("max_chars") == 200
+
+
+def test_read_cv_workflow_draft_artifacts_rejects_toctou_symlink_swap(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import os
+    import shutil
+    from fitcv_cp.run_artifact_contracts import read_cv_workflow_draft_artifacts
+
+    artifact_root = tmp_path / "artifacts"
+    job_root = artifact_root / "live_run_run-1" / "cv" / "job-1"
+    attempt_dir = job_root / "prompt-first-workflow" / "drafts" / "fingerprint" / "attempt-1"
+    attempt_dir.mkdir(parents=True)
+    in_root_bytes = b"# In-root draft\n"
+    (attempt_dir / "round-001.md").write_bytes(in_root_bytes)
+
+    external = tmp_path / "external"
+    external.mkdir()
+    outside_bytes = b"SECRET_OUTSIDE_BYTES"
+    (external / "round-001.md").write_bytes(outside_bytes)
+
+    # Verify symlink capability before running the race hook
+    probe_link = tmp_path / "probe_link"
+    try:
+        probe_link.symlink_to(external, target_is_directory=True)
+        probe_link.unlink()
+    except OSError as exc:
+        pytest.skip(f"directory symlinks unavailable: {exc}")
+
+    swapped = False
+
+    def swap_attempt_dir() -> None:
+        nonlocal swapped
+        if swapped:
+            return
+        swapped = True
+        backup = tmp_path / "attempt_backup"
+        shutil.move(str(attempt_dir), str(backup))
+        attempt_dir.symlink_to(external, target_is_directory=True)
+
+    orig_path_open = Path.open
+    orig_os_open = os.open
+
+    def hooked_path_open(self: Path, *args: object, **kwargs: object):  # type: ignore[no-untyped-def]
+        if self.name == "round-001.md" and self.parent == attempt_dir:
+            swap_attempt_dir()
+        return orig_path_open(self, *args, **kwargs)
+
+    def hooked_os_open(path, flags, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if os.fspath(path).endswith("round-001.md"):
+            swap_attempt_dir()
+        return orig_os_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", hooked_path_open)
+    monkeypatch.setattr(os, "open", hooked_os_open)
+
+    try:
+        result = read_cv_workflow_draft_artifacts(artifact_root, job_root)
+    except ValueError:
+        assert swapped is True
+        return
+
+    # On POSIX with pinned dir_fd, the already-opened attempt_fd still reads the
+    # original unlinked-from-parent inode, never the swapped external file.
+    assert swapped is True
+    assert result == [("drafts/fingerprint/attempt-1/round-001.md", in_root_bytes)]
+    assert all(outside_bytes not in content for _, content in result)
+
+
+def test_read_cv_workflow_draft_artifacts_fails_closed_when_platform_unsupported(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import fitcv_cp.run_artifact_contracts as contracts
+
+    artifact_root = tmp_path / "artifacts"
+    job_root = artifact_root / "live_run_run-1" / "cv" / "job-1"
+    (job_root / "prompt-first-workflow" / "drafts").mkdir(parents=True)
+
+    monkeypatch.setattr(contracts, "_supports_posix_dir_fd_containment", lambda: False)
+    monkeypatch.setattr(contracts, "_supports_windows_handle_containment", lambda: False)
+
+    with pytest.raises(ValueError, match="cv_draft_safe_containment_unsupported"):
+        contracts.read_cv_workflow_draft_artifacts(artifact_root, job_root)
+
+
+def test_read_cv_workflow_draft_artifacts_rejects_root_swap_after_resolve(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import shutil
+    from fitcv_cp.run_artifact_contracts import read_cv_workflow_draft_artifacts
+
+    artifact_root = tmp_path / "artifacts"
+    job_root = artifact_root / "live_run_run-1" / "cv" / "job-1"
+    attempt_dir = job_root / "prompt-first-workflow" / "drafts" / "fingerprint" / "attempt-1"
+    attempt_dir.mkdir(parents=True)
+    (attempt_dir / "round-001.md").write_bytes(b"# In-root draft\n")
+
+    external_root = tmp_path / "external_artifacts"
+    ext_attempt = (
+        external_root / "live_run_run-1" / "cv" / "job-1"
+        / "prompt-first-workflow" / "drafts" / "fingerprint" / "attempt-1"
+    )
+    ext_attempt.mkdir(parents=True)
+    outside_bytes = b"SECRET_EXTERNAL_ROOT_BYTES"
+    (ext_attempt / "round-001.md").write_bytes(outside_bytes)
+
+    probe_link = tmp_path / "probe_link"
+    try:
+        probe_link.symlink_to(external_root, target_is_directory=True)
+        probe_link.unlink()
+    except OSError as exc:
+        pytest.skip(f"directory symlinks unavailable: {exc}")
+
+    swapped = False
+    orig_relative_to = Path.relative_to
+
+    def hooked_relative_to(self: Path, *other: Path | str) -> Path:
+        nonlocal swapped
+        result = orig_relative_to(self, *other)
+        if not swapped and self.name == "drafts":
+            swapped = True
+            backup = tmp_path / "artifacts_backup"
+            shutil.move(str(artifact_root), str(backup))
+            artifact_root.symlink_to(external_root, target_is_directory=True)
+        return result
+
+    monkeypatch.setattr(Path, "relative_to", hooked_relative_to)
+
+    with pytest.raises(ValueError, match="cv_draft_symlink_path_rejected"):
+        read_cv_workflow_draft_artifacts(artifact_root, job_root)
+    assert swapped is True

@@ -1286,7 +1286,7 @@ def test_load_config_cv_acceptance_policy_defaults_when_env_missing(tmp_path: Pa
 
 def test_cv_policy_yaml_has_single_cv_acceptance_policy_declaration() -> None:
     env_yaml = (Path(__file__).parent.parent / "config" / "policy" / "cv.yaml").read_text(encoding="utf-8")
-    assert env_yaml.count("\ncv_acceptance_policy:") == 1
+    assert sum(line == "cv_acceptance_policy:" for line in env_yaml.splitlines()) == 1
 
 def test_control_plane_config_does_not_expose_dead_cv_analysis_semantic_alignment_part() -> None:
     control_plane = load_control_plane_config()

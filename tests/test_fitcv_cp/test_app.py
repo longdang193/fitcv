@@ -5888,21 +5888,91 @@ def test_job_cv_archive_includes_only_retained_composer_markdown(monkeypatch: py
         / "prompt-first-workflow" / "drafts" / "fingerprint" / "attempt-1"
     )
     drafts.mkdir(parents=True)
-    (drafts / "round-001.md").write_text("# Round 1\n", encoding="utf-8")
-    (drafts / "round-002.md").write_text("# Round 2\n", encoding="utf-8")
+    first = b"# Round 1\n"
+    second = b"# Round 2\n"
+    (drafts / "round-001.md").write_bytes(first)
+    (drafts / "round-002.md").write_bytes(second)
+    (drafts / "inventory.json").write_text(json.dumps({
+        "schema_version": 1,
+        "input_fingerprint": "fingerprint",
+        "attempt_id": "attempt-1",
+        "rounds": [
+            {"round": 1, "filename": "round-001.md", "byte_length": len(first), "sha256": hashlib.sha256(first).hexdigest()},
+            {"round": 2, "filename": "round-002.md", "byte_length": len(second), "sha256": hashlib.sha256(second).hexdigest()},
+        ],
+    }), encoding="utf-8")
     (drafts / "terminal.json").write_text("{}", encoding="utf-8")
     (drafts.parent.parent / "workflow_stages.json").write_text("{}", encoding="utf-8")
 
     response = TestClient(app).get("/runs/run-1/jobs/job-1/cvs.zip")
 
-    assert response.status_code == 200
+    assert response.status_code == 200, response.text
     with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
         assert set(archive.namelist()) == {
             "latest.md",
             "drafts/fingerprint/attempt-1/round-001.md",
             "drafts/fingerprint/attempt-1/round-002.md",
         }
-        assert archive.read("drafts/fingerprint/attempt-1/round-001.md") == b"# Round 1\r\n"
+        assert archive.read("drafts/fingerprint/attempt-1/round-001.md") == first
+
+def test_job_cv_archive_rejects_missing_or_modified_inventory_drafts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    app = _app()
+    monkeypatch.chdir(tmp_path)
+    app.state.run_store.get_run_job_fn = lambda run_id, run_job_id: (
+        {"run_id": run_id, "run_job_id": run_job_id} if (run_id, run_job_id) == ("run-1", "job-1") else None
+    )
+    app.state.run_store.list_cv_versions_fn = lambda _run_job_id: []
+    draft_dir = (
+        tmp_path / "artifacts" / "live_run_run-1" / "cv" / "job-1"
+        / "prompt-first-workflow" / "drafts" / "fingerprint" / "attempt-1"
+    )
+    draft_dir.mkdir(parents=True)
+    draft_path = draft_dir / "round-001.md"
+    original = b"# Draft\n"
+    draft_path.write_bytes(original)
+    (draft_dir / "inventory.json").write_text(json.dumps({
+        "schema_version": 1,
+        "input_fingerprint": "fingerprint",
+        "attempt_id": "attempt-1",
+        "rounds": [{
+            "round": 1,
+            "filename": "round-001.md",
+            "byte_length": len(original),
+            "sha256": hashlib.sha256(original).hexdigest(),
+        }],
+    }), encoding="utf-8")
+    client = TestClient(app)
+
+    draft_path.unlink()
+    missing = client.get("/runs/run-1/jobs/job-1/cvs.zip")
+    draft_path.write_bytes(b"# Modified\n")
+    modified = client.get("/runs/run-1/jobs/job-1/cvs.zip")
+
+    assert missing.status_code == 409
+    assert modified.status_code == 409
+
+def test_job_cv_archive_rejects_symlinked_artifact_root(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    app = _app()
+    monkeypatch.chdir(tmp_path)
+    app.state.run_store.get_run_job_fn = lambda run_id, run_job_id: (
+        {"run_id": run_id, "run_job_id": run_job_id} if (run_id, run_job_id) == ("run-1", "job-1") else None
+    )
+    app.state.run_store.list_cv_versions_fn = lambda _run_job_id: []
+    artifacts = tmp_path / "artifacts"
+    run_root = artifacts / "live_run_run-1"
+    external = tmp_path / "external"
+    (external / "job-1" / "prompt-first-workflow" / "drafts").mkdir(parents=True)
+    try:
+        run_root.mkdir(parents=True)
+        (run_root / "cv").symlink_to(external, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"directory symlinks unavailable: {exc}")
+    response = TestClient(app).get("/runs/run-1/jobs/job-1/cvs.zip")
+    assert response.status_code == 409
 
 def test_job_cv_archive_fails_on_partial_artifact_integrity_error() -> None:
     app = _app()
@@ -11180,16 +11250,18 @@ def test_download_mapping_suggestions_requires_enrich_stage_reached() -> None:
 
 
 def test_download_cv_endpoint_200():
-    with patch("fitcv_cp.app.get_cv_markdown", return_value="# Mock CV"):
-        resp = TestClient(_app()).get("/admin/cvs/v456/download")
+    app = _app()
+    app.state.run_store.get_cv_download_fn = lambda _version_id: {"content": b"# Mock CV"}
+    resp = TestClient(app).get("/admin/cvs/v456/download")
     assert resp.status_code == 200
     assert resp.text == "# Mock CV"
     assert resp.headers["content-type"] == "text/markdown; charset=utf-8"
     assert "attachment; filename=\"cv_v456.md\"" in resp.headers["content-disposition"]
 
 def test_download_cv_endpoint_404():
-    with patch("fitcv_cp.app.get_cv_markdown", return_value=None):
-        resp = TestClient(_app()).get("/admin/cvs/missing/download")
+    app = _app()
+    app.state.run_store.get_cv_download_fn = lambda _version_id: None
+    resp = TestClient(app).get("/admin/cvs/missing/download")
     assert resp.status_code == 404
 
 
@@ -18834,3 +18906,369 @@ def test_results_export_normalizes_score_state_without_fabricating_zero() -> Non
     })
     assert valid["ai_score"] == 0.0
     assert valid["score_status"] == "valid"
+
+
+def test_job_cv_archive_uses_real_store_for_markdown_only_versions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    app = _app()
+    monkeypatch.chdir(tmp_path)
+    run = PipelineRun(
+        run_id="run-real-archive",
+        status=RunStatus.QUEUED,
+        triggered_by="admin",
+        trigger_source="ui",
+        jobs_path="jobs.json",
+        config_path=".env.yaml",
+        created_at=datetime.datetime.now(datetime.timezone.utc),
+    )
+    bundle = sqlite_store.create_run_bundle(
+        run,
+        input_resource={
+            "original_filename": "jobs.json",
+            "media_type": "application/json",
+            "jobs_snapshot_json": json.dumps([{"title": "Analyst", "job_url": "https://example.test/1"}]),
+            "jobs_manifest_json": "{}",
+        },
+        jobs=[{"title": "Analyst", "job_url": "https://example.test/1"}],
+    )
+    run_job_id = bundle["run_job_ids"][0]
+    sqlite_store.insert_cv_version_row({
+        "version_id": "cv-real-store",
+        "run_job_id": run_job_id,
+        "generation_status": "review_required",
+        "cv_markdown": "# Review draft\n",
+        "pdf_status": "pending",
+    })
+    drafts = (
+        tmp_path / "artifacts" / "live_run_run-real-archive" / "cv" / run_job_id
+        / "prompt-first-workflow" / "drafts" / "legacy-fingerprint" / "legacy-attempt"
+    )
+    drafts.mkdir(parents=True)
+    (drafts / "round-001.md").write_bytes(b"# Legacy Composer draft\n")
+
+    client = TestClient(app)
+    response = client.get(f"/runs/run-real-archive/jobs/{run_job_id}/cvs.zip")
+    markdown_response = client.get("/cv-versions/cv-real-store/download")
+    wrong_run = client.get(f"/runs/other-run/jobs/{run_job_id}/cvs.zip")
+
+    assert response.status_code == 200, response.text
+    assert markdown_response.status_code == 404
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        assert set(archive.namelist()) == {
+            "cv-real-store.md",
+            "drafts/legacy-fingerprint/legacy-attempt/round-001.md",
+        }
+        assert archive.read("cv-real-store.md") == b"# Review draft\n"
+        assert archive.read("drafts/legacy-fingerprint/legacy-attempt/round-001.md") == b"# Legacy Composer draft\n"
+    assert wrong_run.status_code == 404
+    assert client.get("/cv-versions/not-this-run/download").status_code == 404
+    assert client.get("/cv-versions/not-this-run/pdf").status_code == 404
+
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as connection:
+        connection.execute(
+            "UPDATE cv_versions SET content_blob=? WHERE version_id=?",
+            (b"tampered", "cv-real-store"),
+        )
+        connection.commit()
+    corrupt_archive = client.get(f"/runs/run-real-archive/jobs/{run_job_id}/cvs.zip")
+    assert corrupt_archive.status_code == 409
+
+    markdown = b"# Accepted with expected PDF\n"
+    pdf = b"%PDF-1.7\nverified\n%%EOF\n"
+    pdf_checksum = hashlib.sha256(pdf).hexdigest()
+    markdown_checksum = hashlib.sha256(markdown).hexdigest()
+    proof = {
+        "render_status": "pass", "renderer_status": "rendered", "page_count": 1,
+        "page_fit_status": "pass", "artifact_checksum": pdf_checksum,
+        "content_sha256": markdown_checksum, "template_sha256": "c" * 64,
+        "render_config_fingerprint": "d" * 64,
+        "renderer_contract_version": "fitcv_native_render_v1",
+        "native_page_geometry": "A4",
+        "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
+    }
+    sqlite_store.insert_cv_version_row({
+        "version_id": "cv-real-corrupt-pdf",
+        "run_job_id": run_job_id,
+        "ordinal": 2,
+        "generation_status": "generated",
+        "cv_markdown": markdown.decode("utf-8"),
+        "quality_warnings_json": json.dumps({
+            "artifact_version_id": "cv-real-corrupt-pdf",
+            "content_checksum": markdown_checksum,
+            "render_proof": proof,
+        }),
+        "pdf_filename": "cv-real-corrupt-pdf.pdf",
+        "pdf_media_type": "application/pdf",
+        "pdf_content_blob": pdf,
+        "pdf_content_length": len(pdf),
+        "pdf_content_checksum": pdf_checksum,
+    })
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as connection:
+        connection.execute(
+            "UPDATE cv_versions SET pdf_content_blob=? WHERE version_id=?",
+            (b"tampered", "cv-real-corrupt-pdf"),
+        )
+        connection.commit()
+
+    bad_pdf = client.get("/cv-versions/cv-real-corrupt-pdf/pdf")
+    incomplete_archive = client.get(f"/runs/run-real-archive/jobs/{run_job_id}/cvs.zip")
+
+    assert bad_pdf.status_code == 409
+    assert incomplete_archive.status_code == 409
+
+
+def test_direct_cv_download_rejects_review_required_and_preserves_prior_accepted_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _app()
+    monkeypatch.chdir(tmp_path)
+    run = PipelineRun(
+        run_id="run-accepted-vs-review",
+        status=RunStatus.SUCCEEDED,
+        triggered_by="admin",
+        trigger_source="ui",
+        jobs_path="jobs.json",
+        config_path=".env.yaml",
+        created_at=datetime.datetime.now(datetime.timezone.utc),
+    )
+    bundle = sqlite_store.create_run_bundle(
+        run,
+        input_resource={
+            "original_filename": "jobs.json",
+            "media_type": "application/json",
+            "jobs_snapshot_json": json.dumps([{"title": "Analyst", "job_url": "https://example.test/1"}]),
+            "jobs_manifest_json": "{}",
+        },
+        jobs=[{"title": "Analyst", "job_url": "https://example.test/1"}],
+    )
+    run_job_id = bundle["run_job_ids"][0]
+    sqlite_store.insert_cv_version_row({
+        "version_id": "cv-accepted-prior",
+        "run_job_id": run_job_id,
+        "ordinal": 1,
+        "generation_status": "pdf_failed",
+        "cv_markdown": "# Accepted prior CV\n",
+        "pdf_status": "failed",
+    })
+    sqlite_store.insert_cv_version_row({
+        "version_id": "cv-review-subsequent",
+        "run_job_id": run_job_id,
+        "ordinal": 2,
+        "generation_status": "review_required",
+        "cv_markdown": "# Review required attempt\n",
+        "pdf_status": "pending",
+    })
+    sqlite_store.insert_cv_version_row({
+        "version_id": "cv-failed-subsequent",
+        "run_job_id": run_job_id,
+        "ordinal": 3,
+        "generation_status": "validation_failed",
+        "pdf_status": "pending",
+    })
+
+    client = TestClient(app)
+    accepted_md = client.get("/cv-versions/cv-accepted-prior/download")
+    review_md = client.get("/cv-versions/cv-review-subsequent/download")
+    review_pdf = client.get("/cv-versions/cv-review-subsequent/pdf")
+    failed_md = client.get("/cv-versions/cv-failed-subsequent/download")
+    archive = client.get(f"/runs/run-accepted-vs-review/jobs/{run_job_id}/cvs.zip")
+    job_state = sqlite_store.get_run_job("run-accepted-vs-review", run_job_id)
+
+    assert accepted_md.status_code == 200
+    assert accepted_md.content == b"# Accepted prior CV\n"
+    assert review_md.status_code == 404
+    assert review_pdf.status_code == 404
+    assert failed_md.status_code == 404
+    assert job_state["current_cv_version_id"] == "cv-accepted-prior"
+    assert job_state["capabilities"]["download_md"] is True
+    assert archive.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(archive.content)) as zf:
+        assert set(zf.namelist()) == {"cv-accepted-prior.md", "cv-review-subsequent.md"}
+
+
+def test_admin_cv_download_rejects_review_required_while_artifacts_zip_retains_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _app()
+    monkeypatch.chdir(tmp_path)
+    run = PipelineRun(
+        run_id="run-admin-cv-boundary",
+        status=RunStatus.SUCCEEDED,
+        triggered_by="admin",
+        trigger_source="ui",
+        jobs_path="jobs.json",
+        config_path=".env.yaml",
+        created_at=datetime.datetime.now(datetime.timezone.utc),
+    )
+    bundle = sqlite_store.create_run_bundle(
+        run,
+        input_resource={
+            "original_filename": "jobs.json",
+            "media_type": "application/json",
+            "jobs_snapshot_json": json.dumps([{"title": "Analyst", "job_url": "https://example.test/1"}]),
+            "jobs_manifest_json": "{}",
+        },
+        jobs=[{"title": "Analyst", "job_url": "https://example.test/1"}],
+    )
+    run_job_id = bundle["run_job_ids"][0]
+    sqlite_store.insert_cv_version_row({
+        "version_id": "cv-admin-accepted",
+        "run_job_id": run_job_id,
+        "ordinal": 1,
+        "generation_status": "pdf_failed",
+        "cv_markdown": "# Accepted admin CV\n",
+        "pdf_status": "failed",
+    })
+    sqlite_store.insert_cv_version_row({
+        "version_id": "cv-admin-review",
+        "run_job_id": run_job_id,
+        "ordinal": 2,
+        "generation_status": "review_required",
+        "cv_markdown": "# Review required admin draft\n",
+        "pdf_status": "pending",
+    })
+    sqlite_store.insert_cv_version_row({
+        "version_id": "cv-admin-failed",
+        "run_job_id": run_job_id,
+        "ordinal": 3,
+        "generation_status": "validation_failed",
+        "pdf_status": "pending",
+    })
+
+    client = TestClient(app)
+    assert client.get("/admin/cvs/cv-admin-accepted/download").status_code == 200
+    assert client.get("/admin/cvs/cv-admin-review/download").status_code == 404
+    assert client.get("/admin/cvs/cv-admin-failed/download").status_code == 404
+
+    bundle_zip = client.get("/admin/runs/run-admin-cv-boundary/artifacts.zip")
+    assert bundle_zip.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(bundle_zip.content)) as archive:
+        names = set(archive.namelist())
+        assert "cv_cv-admin-accepted.md" in names
+        assert "cv_cv-admin-review.md" in names
+
+
+def test_job_cv_archive_rejects_toctou_symlink_swap_at_open_boundary(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import os
+    import shutil
+
+    app = _app()
+    monkeypatch.chdir(tmp_path)
+    app.state.run_store.get_run_job_fn = lambda run_id, run_job_id: (
+        {"run_id": run_id, "run_job_id": run_job_id} if (run_id, run_job_id) == ("run-1", "job-1") else None
+    )
+    app.state.run_store.list_cv_versions_fn = lambda _run_job_id: []
+
+    attempt_dir = (
+        tmp_path / "artifacts" / "live_run_run-1" / "cv" / "job-1"
+        / "prompt-first-workflow" / "drafts" / "fingerprint" / "attempt-1"
+    )
+    attempt_dir.mkdir(parents=True)
+    in_root_bytes = b"# In-root draft\n"
+    (attempt_dir / "round-001.md").write_bytes(in_root_bytes)
+
+    external = tmp_path / "external"
+    external.mkdir()
+    outside_bytes = b"SECRET_OUTSIDE_BYTES"
+    (external / "round-001.md").write_bytes(outside_bytes)
+
+    probe_link = tmp_path / "probe_link"
+    try:
+        probe_link.symlink_to(external, target_is_directory=True)
+        probe_link.unlink()
+    except OSError as exc:
+        pytest.skip(f"directory symlinks unavailable: {exc}")
+
+    swapped = False
+
+    def swap_attempt_dir() -> None:
+        nonlocal swapped
+        if swapped:
+            return
+        swapped = True
+        backup = tmp_path / "attempt_backup"
+        shutil.move(str(attempt_dir), str(backup))
+        attempt_dir.symlink_to(external, target_is_directory=True)
+
+    orig_path_open = Path.open
+    orig_os_open = os.open
+
+    def hooked_path_open(self: Path, *args: object, **kwargs: object):  # type: ignore[no-untyped-def]
+        if self.name == "round-001.md" and self.parent == attempt_dir:
+            swap_attempt_dir()
+        return orig_path_open(self, *args, **kwargs)
+
+    def hooked_os_open(path, flags, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if os.fspath(path).endswith("round-001.md"):
+            swap_attempt_dir()
+        return orig_os_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", hooked_path_open)
+    monkeypatch.setattr(os, "open", hooked_os_open)
+
+    response = TestClient(app).get("/runs/run-1/jobs/job-1/cvs.zip")
+
+    assert swapped is True
+    assert outside_bytes not in response.content
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "artifact_not_available"
+
+
+def test_job_cv_archive_rejects_root_swap_after_resolve(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import shutil
+
+    app = _app()
+    monkeypatch.chdir(tmp_path)
+    app.state.run_store.get_run_job_fn = lambda run_id, run_job_id: (
+        {"run_id": run_id, "run_job_id": run_job_id} if (run_id, run_job_id) == ("run-1", "job-1") else None
+    )
+    app.state.run_store.list_cv_versions_fn = lambda _run_job_id: []
+
+    artifact_root = tmp_path / "artifacts"
+    attempt_dir = (
+        artifact_root / "live_run_run-1" / "cv" / "job-1"
+        / "prompt-first-workflow" / "drafts" / "fingerprint" / "attempt-1"
+    )
+    attempt_dir.mkdir(parents=True)
+    (attempt_dir / "round-001.md").write_bytes(b"# In-root draft\n")
+
+    external_root = tmp_path / "external_artifacts"
+    ext_attempt = (
+        external_root / "live_run_run-1" / "cv" / "job-1"
+        / "prompt-first-workflow" / "drafts" / "fingerprint" / "attempt-1"
+    )
+    ext_attempt.mkdir(parents=True)
+    outside_bytes = b"SECRET_EXTERNAL_ROOT_BYTES"
+    (ext_attempt / "round-001.md").write_bytes(outside_bytes)
+
+    probe_link = tmp_path / "probe_link"
+    try:
+        probe_link.symlink_to(external_root, target_is_directory=True)
+        probe_link.unlink()
+    except OSError as exc:
+        pytest.skip(f"directory symlinks unavailable: {exc}")
+
+    swapped = False
+    orig_relative_to = Path.relative_to
+
+    def hooked_relative_to(self: Path, *other: Path | str) -> Path:
+        nonlocal swapped
+        result = orig_relative_to(self, *other)
+        if not swapped and self.name == "drafts":
+            swapped = True
+            backup = tmp_path / "artifacts_backup"
+            shutil.move(str(artifact_root), str(backup))
+            artifact_root.symlink_to(external_root, target_is_directory=True)
+        return result
+
+    monkeypatch.setattr(Path, "relative_to", hooked_relative_to)
+
+    response = TestClient(app).get("/runs/run-1/jobs/job-1/cvs.zip")
+
+    assert swapped is True
+    assert outside_bytes not in response.content
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "artifact_not_available"

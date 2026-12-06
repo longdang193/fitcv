@@ -17,11 +17,15 @@ lifecycle:
 from __future__ import annotations
 
 import datetime
+import errno
 import hashlib
 import json as _json
 import math
+import os
 import re
+import stat
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from fitcv.contracts import (
@@ -67,6 +71,440 @@ _TRACE_IDENTITY_FIELDS = (
 _LEGACY_STRONG_MATCH_FIELDS = ("run_job_id", "generation_input_fingerprint", "attempt_id")
 _LEGACY_MATCH_FIELDS = _LEGACY_STRONG_MATCH_FIELDS + ("job_url",)
 _DEFAULT_ERROR_DETAILS_MAX_CHARS = 2048
+
+def record_cv_workflow_draft(
+    attempt_dir: Path, input_fingerprint: str, attempt_id: str, round_number: int, content: str
+) -> Path:
+    if isinstance(round_number, bool) or round_number < 1:
+        raise ValueError("cv_draft_round_invalid")
+    attempt_dir.mkdir(parents=True, exist_ok=True)
+    filename = f"round-{round_number:03d}.md"
+    draft_path = attempt_dir / filename
+    content_bytes = content.encode("utf-8")
+    try:
+        with draft_path.open("xb") as draft:
+            draft.write(content_bytes)
+    except FileExistsError:
+        if draft_path.read_bytes() != content_bytes:
+            raise ValueError(f"Composer round {round_number} already contains different draft")
+
+    inventory_path = attempt_dir / "inventory.json"
+    try:
+        inventory = _json.loads(inventory_path.read_text(encoding="utf-8")) if inventory_path.exists() else {
+            "schema_version": 1,
+            "input_fingerprint": input_fingerprint,
+            "attempt_id": attempt_id,
+            "rounds": [],
+        }
+    except (OSError, ValueError) as exc:
+        raise ValueError("cv_draft_inventory_invalid") from exc
+    if (
+        not isinstance(inventory, dict)
+        or inventory.get("schema_version") != 1
+        or inventory.get("input_fingerprint") != input_fingerprint
+        or inventory.get("attempt_id") != attempt_id
+        or not isinstance(inventory.get("rounds"), list)
+    ):
+        raise ValueError("cv_draft_inventory_invalid")
+    entry = {
+        "round": round_number,
+        "filename": filename,
+        "byte_length": len(content_bytes),
+        "sha256": hashlib.sha256(content_bytes).hexdigest(),
+    }
+    if any(not isinstance(item, dict) for item in inventory["rounds"]):
+        raise ValueError("cv_draft_inventory_invalid")
+    rounds = [item for item in inventory["rounds"] if item.get("round") != round_number]
+    rounds.append(entry)
+    rounds.sort(key=lambda item: int(item["round"]))
+    inventory["rounds"] = rounds
+    temporary = inventory_path.with_suffix(".json.tmp")
+    temporary.write_text(_json.dumps(inventory, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary.replace(inventory_path)
+    return draft_path
+
+def _supports_posix_dir_fd_containment() -> bool:
+    return (
+        os.open in os.supports_dir_fd
+        and os.stat in os.supports_dir_fd
+        and os.listdir in os.supports_fd
+        and hasattr(os, "O_NOFOLLOW")
+    )
+
+
+def _supports_windows_handle_containment() -> bool:
+    return os.name == "nt"
+
+
+def _windows_final_path_from_handle(handle: int) -> str:
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    get_final_path = kernel32.GetFinalPathNameByHandleW
+    get_final_path.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_wchar_p,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+    ]
+    get_final_path.restype = ctypes.c_ulong
+
+    buf_size = 32768
+    while True:
+        buf = ctypes.create_unicode_buffer(buf_size)
+        length = get_final_path(handle, buf, buf_size, 0)
+        if length == 0:
+            raise ctypes.WinError(ctypes.get_last_error())
+        if length < buf_size:
+            return buf.value
+        buf_size = length + 1
+
+
+def _strip_windows_extended_prefix(path_str: str) -> str:
+    if path_str.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + path_str[8:]
+    if path_str.startswith("\\\\?\\"):
+        return path_str[4:]
+    return path_str
+
+
+def _windows_final_path_for_dir(path: Path) -> str:
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_void_p,
+    ]
+    create_file.restype = ctypes.c_void_p
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = [ctypes.c_void_p]
+    close_handle.restype = ctypes.c_int
+
+    invalid_handle = ctypes.c_void_p(-1).value
+    file_share_all = 0x00000001 | 0x00000002 | 0x00000004
+    open_existing = 3
+    file_flag_backup_semantics = 0x02000000
+
+    handle = create_file(
+        str(path), 0, file_share_all, None, open_existing, file_flag_backup_semantics, None
+    )
+    if handle == invalid_handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return _windows_final_path_from_handle(handle)
+    finally:
+        close_handle(handle)
+
+
+def _windows_read_contained_file_bytes(
+    file_path: Path,
+    final_root_norm: str,
+    relative_to_root: tuple[str, ...],
+    *,
+    missing_error: str,
+    symlink_error: str,
+) -> bytes:
+    import msvcrt
+
+    try:
+        fd = os.open(file_path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    except FileNotFoundError as exc:
+        raise ValueError(missing_error) from exc
+    except (IsADirectoryError, PermissionError) as exc:
+        raise ValueError(missing_error) from exc
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise ValueError(missing_error)
+        actual = os.path.normcase(
+            os.path.normpath(_windows_final_path_from_handle(msvcrt.get_osfhandle(handle.fileno())))
+        )
+        expected = os.path.normcase(
+            os.path.normpath(os.path.join(final_root_norm, *relative_to_root))
+        )
+        if actual != expected or os.path.commonpath([final_root_norm, actual]) != final_root_norm:
+            raise ValueError(symlink_error)
+        return handle.read()
+
+
+def _posix_open_dir_nofollow(
+    parent_fd: int | None,
+    name: str | Path,
+    *,
+    symlink_error: str,
+) -> int:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW
+    try:
+        fd = os.open(name, flags) if parent_fd is None else os.open(name, flags, dir_fd=parent_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(symlink_error) from exc
+        raise
+    try:
+        if not stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise NotADirectoryError(name)
+    except Exception:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _posix_read_file_from_dir_fd(
+    dir_fd: int,
+    filename: str,
+    *,
+    missing_error: str,
+    symlink_error: str,
+) -> bytes:
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    try:
+        fd = os.open(filename, flags, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(symlink_error) from exc
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.EISDIR):
+            raise ValueError(missing_error) from exc
+        raise
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise ValueError(missing_error)
+        return handle.read()
+
+
+def _validate_and_collect_attempt_drafts(
+    *,
+    fp_name: str,
+    attempt_name: str,
+    markdown_paths: set[str],
+    has_inventory: bool,
+    read_inventory_text: Any,
+    read_draft_bytes: Any,
+) -> list[tuple[str, bytes]]:
+    collected: list[tuple[str, bytes]] = []
+    if not has_inventory:
+        for filename in sorted(markdown_paths):
+            if not re.fullmatch(r"round-[0-9]{3,}\.md", filename):
+                raise ValueError("cv_draft_inventory_missing")
+            collected.append((
+                f"drafts/{fp_name}/{attempt_name}/{filename}",
+                read_draft_bytes(filename, "cv_draft_inventory_invalid", "cv_draft_inventory_invalid"),
+            ))
+        return collected
+    try:
+        inventory = _json.loads(read_inventory_text())
+    except (OSError, ValueError) as exc:
+        if isinstance(exc, ValueError) and str(exc) == "cv_draft_symlink_path_rejected":
+            raise
+        raise ValueError("cv_draft_inventory_invalid") from exc
+    if (
+        not isinstance(inventory, dict)
+        or inventory.get("schema_version") != 1
+        or inventory.get("input_fingerprint") != fp_name
+        or inventory.get("attempt_id") != attempt_name
+        or not isinstance(inventory.get("rounds"), list)
+        or not inventory["rounds"]
+    ):
+        raise ValueError("cv_draft_inventory_invalid")
+    expected_names: set[str] = set()
+    for entry in inventory["rounds"]:
+        if not isinstance(entry, dict):
+            raise ValueError("cv_draft_inventory_invalid")
+        round_number = entry.get("round")
+        if isinstance(round_number, bool) or not isinstance(round_number, int) or round_number < 1:
+            raise ValueError("cv_draft_inventory_invalid")
+        filename = f"round-{round_number:03d}.md"
+        if entry.get("filename") != filename or filename in expected_names:
+            raise ValueError("cv_draft_inventory_invalid")
+        expected_names.add(filename)
+        content = read_draft_bytes(filename, "cv_draft_artifact_missing", "cv_draft_symlink_path_rejected")
+        if (
+            entry.get("byte_length") != len(content)
+            or entry.get("sha256") != hashlib.sha256(content).hexdigest()
+        ):
+            raise ValueError("cv_draft_artifact_integrity_mismatch")
+        collected.append((f"drafts/{fp_name}/{attempt_name}/{filename}", content))
+    if markdown_paths != expected_names:
+        raise ValueError("cv_draft_inventory_mismatch")
+    return collected
+
+
+def _read_cv_workflow_drafts_posix(
+    root: Path, relative_drafts: tuple[str, ...]
+) -> list[tuple[str, bytes]]:
+    try:
+        current_fd = os.open(root.anchor or "/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except FileNotFoundError:
+        return []
+    try:
+        if not stat.S_ISDIR(os.fstat(current_fd).st_mode):
+            return []
+        for part in (*root.parts[1:], *relative_drafts):
+            try:
+                next_fd = _posix_open_dir_nofollow(
+                    current_fd, part, symlink_error="cv_draft_symlink_path_rejected"
+                )
+            except (FileNotFoundError, NotADirectoryError):
+                return []
+            finally:
+                os.close(current_fd)
+            current_fd = next_fd
+
+        artifacts: list[tuple[str, bytes]] = []
+        for fp_name in sorted(os.listdir(current_fd)):
+            fp_stat = os.lstat(fp_name, dir_fd=current_fd)
+            if stat.S_ISLNK(fp_stat.st_mode):
+                raise ValueError("cv_draft_inventory_invalid")
+            if not stat.S_ISDIR(fp_stat.st_mode):
+                if fp_name.lower().endswith(".md"):
+                    raise ValueError("cv_draft_inventory_missing")
+                continue
+            if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", fp_name):
+                raise ValueError("cv_draft_inventory_invalid")
+            fp_fd = _posix_open_dir_nofollow(
+                current_fd, fp_name, symlink_error="cv_draft_inventory_invalid"
+            )
+            try:
+                for attempt_name in sorted(os.listdir(fp_fd)):
+                    att_stat = os.lstat(attempt_name, dir_fd=fp_fd)
+                    if stat.S_ISLNK(att_stat.st_mode) or not stat.S_ISDIR(att_stat.st_mode):
+                        raise ValueError("cv_draft_inventory_invalid")
+                    if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", attempt_name):
+                        raise ValueError("cv_draft_inventory_invalid")
+                    attempt_fd = _posix_open_dir_nofollow(
+                        fp_fd, attempt_name, symlink_error="cv_draft_inventory_invalid"
+                    )
+                    try:
+                        entries = os.listdir(attempt_fd)
+                        markdown_paths = {name for name in entries if name.endswith(".md")}
+                        try:
+                            inv_stat = os.lstat("inventory.json", dir_fd=attempt_fd)
+                            if stat.S_ISLNK(inv_stat.st_mode):
+                                raise ValueError("cv_draft_inventory_invalid")
+                            has_inventory = stat.S_ISREG(inv_stat.st_mode)
+                        except FileNotFoundError:
+                            has_inventory = False
+                        artifacts.extend(
+                            _validate_and_collect_attempt_drafts(
+                                fp_name=fp_name,
+                                attempt_name=attempt_name,
+                                markdown_paths=markdown_paths,
+                                has_inventory=has_inventory,
+                                read_inventory_text=lambda: _posix_read_file_from_dir_fd(
+                                    attempt_fd,
+                                    "inventory.json",
+                                    missing_error="cv_draft_inventory_invalid",
+                                    symlink_error="cv_draft_inventory_invalid",
+                                ).decode("utf-8"),
+                                read_draft_bytes=lambda fname, miss_err, sym_err: _posix_read_file_from_dir_fd(
+                                    attempt_fd,
+                                    fname,
+                                    missing_error=miss_err,
+                                    symlink_error=sym_err,
+                                ),
+                            )
+                        )
+                    finally:
+                        os.close(attempt_fd)
+            finally:
+                os.close(fp_fd)
+        return artifacts
+    finally:
+        try:
+            os.close(current_fd)
+        except OSError:
+            pass
+
+
+def read_cv_workflow_draft_artifacts(
+    artifact_root: Path, job_artifact_root: Path
+) -> list[tuple[str, bytes]]:
+    root = artifact_root.resolve()
+    job_root = Path(os.path.abspath(job_artifact_root))
+    try:
+        relative_job = job_root.relative_to(root)
+    except ValueError as exc:
+        raise ValueError("cv_draft_path_outside_artifact_root") from exc
+
+    def reject_symlinks(relative_parts: tuple[str, ...]) -> None:
+        current = root
+        for part in relative_parts:
+            current = current / part
+            if current.is_symlink():
+                raise ValueError("cv_draft_symlink_path_rejected")
+
+    reject_symlinks(relative_job.parts)
+    draft_root = job_root / "prompt-first-workflow" / "drafts"
+    relative_drafts = draft_root.relative_to(root)
+    reject_symlinks(relative_drafts.parts)
+
+    if _supports_posix_dir_fd_containment():
+        return _read_cv_workflow_drafts_posix(root, relative_drafts.parts)
+    if not _supports_windows_handle_containment():
+        raise ValueError("cv_draft_safe_containment_unsupported")
+
+    try:
+        final_root = _windows_final_path_for_dir(root)
+    except FileNotFoundError:
+        return []
+    final_root_norm = os.path.normcase(os.path.normpath(final_root))
+    expected_root_norm = os.path.normcase(os.path.normpath(str(root)))
+    actual_root_stripped = os.path.normcase(
+        os.path.normpath(_strip_windows_extended_prefix(final_root))
+    )
+    if actual_root_stripped != expected_root_norm:
+        raise ValueError("cv_draft_symlink_path_rejected")
+    if not draft_root.is_dir():
+        return []
+
+    artifacts: list[tuple[str, bytes]] = []
+    for fingerprint_dir in sorted(draft_root.iterdir()):
+        if fingerprint_dir.is_symlink():
+            raise ValueError("cv_draft_inventory_invalid")
+        if not fingerprint_dir.is_dir():
+            if fingerprint_dir.suffix.lower() == ".md":
+                raise ValueError("cv_draft_inventory_missing")
+            continue
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", fingerprint_dir.name):
+            raise ValueError("cv_draft_inventory_invalid")
+        for attempt_dir in sorted(fingerprint_dir.iterdir()):
+            if attempt_dir.is_symlink() or not attempt_dir.is_dir():
+                raise ValueError("cv_draft_inventory_invalid")
+            if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", attempt_dir.name):
+                raise ValueError("cv_draft_inventory_invalid")
+            inventory_path = attempt_dir / "inventory.json"
+            if inventory_path.is_symlink():
+                raise ValueError("cv_draft_inventory_invalid")
+            markdown_paths = {path.name for path in attempt_dir.glob("*.md")}
+            rel_attempt = relative_drafts.parts + (fingerprint_dir.name, attempt_dir.name)
+            artifacts.extend(
+                _validate_and_collect_attempt_drafts(
+                    fp_name=fingerprint_dir.name,
+                    attempt_name=attempt_dir.name,
+                    markdown_paths=markdown_paths,
+                    has_inventory=inventory_path.is_file(),
+                    read_inventory_text=lambda: _windows_read_contained_file_bytes(
+                        inventory_path,
+                        final_root_norm,
+                        rel_attempt + ("inventory.json",),
+                        missing_error="cv_draft_inventory_invalid",
+                        symlink_error="cv_draft_inventory_invalid",
+                    ).decode("utf-8"),
+                    read_draft_bytes=lambda fname, miss_err, sym_err: _windows_read_contained_file_bytes(
+                        attempt_dir / fname,
+                        final_root_norm,
+                        rel_attempt + (fname,),
+                        missing_error=miss_err,
+                        symlink_error=sym_err,
+                    ),
+                )
+            )
+    return artifacts
 
 
 def _parse_timestamp(value: Any) -> datetime.datetime | None:

@@ -606,6 +606,8 @@ def test_runtime_archives_each_round_and_terminal_review_state(tmp_path, monkeyp
     assert sorted(path.name for path in draft_dir.glob("round-*.md")) == ["round-001.md", "round-002.md"]
     assert "Draft 1." in (draft_dir / "round-001.md").read_text(encoding="utf-8")
     assert "Draft 2." in (draft_dir / "round-002.md").read_text(encoding="utf-8")
+    inventory = __import__("json").loads((draft_dir / "inventory.json").read_text(encoding="utf-8"))
+    assert [entry["round"] for entry in inventory["rounds"]] == [1, 2]
     terminal = __import__("json").loads((draft_dir / "terminal.json").read_text(encoding="utf-8"))
     assert terminal["outcome"] == "review_required"
     assert terminal["verdict"] == "REVISE"
@@ -626,3 +628,192 @@ def test_pass_with_corrections_is_not_accepted_until_corrected() -> None:
     assert result["outcome"] == "accepted"
     assert result["revision_count"] == 2
     assert result["cv_markdown"].endswith("Verified complete draft.")
+
+
+def test_validator_normalizes_structured_correction_objects_and_case(monkeypatch) -> None:
+    from fitcv.cv_workflow import runtime
+    from fitcv.llm_runtime import LlmAdapterResponse
+
+    monkeypatch.setenv("FITCV_LLM_API_KEY", "test-key")
+
+    structured_payload = {
+        "verdict": " revise ",
+        "corrections": [
+            {
+                "section": "Experience",
+                "problem": "Missing supported scale metric",
+                "evidence": "Source lists 10k req/s",
+                "change": "Add 10k req/s to bullet 1",
+            }
+        ],
+        "warnings": [{"section": "Skills", "note": "Optional JD keyword omitted"}],
+        "summary": "One material correction required.",
+    }
+    parsed = runtime.ValidationVerdict.model_validate(structured_payload)
+    assert parsed.verdict == "REVISE"
+    assert len(parsed.corrections) == 1
+    assert "Experience" in parsed.corrections[0]
+    assert "Missing supported scale metric" in parsed.corrections[0]
+    assert len(parsed.warnings) == 1
+    assert "Skills" in parsed.warnings[0]
+
+    pass_payload = {"verdict": "pass", "corrections": None, "warnings": None}
+    parsed_pass = runtime.ValidationVerdict.model_validate(pass_payload)
+    assert parsed_pass.verdict == "PASS"
+    assert parsed_pass.corrections == []
+    assert parsed_pass.warnings == []
+
+    # Invalid verdicts and empty REVISE corrections must still fail closed.
+    with pytest.raises(Exception):
+        runtime.ValidationVerdict.model_validate({"verdict": "REVISE", "corrections": [{}], "warnings": []})
+
+    out = runtime._invoke_agent(
+        "cv_workflow.validate.v1",
+        _base_state(),
+        {
+            "cv_generation_model": "cx/gpt-6-luna",
+            "control_plane": {
+                "providers": {"openai_compatible": {"base_url": "http://127.0.0.1:20128/v1", "auth_mode": "none"}},
+                "model_routing": {"parts": {"cv_generation_structured_write": {"provider": "openai_compatible", "model": "cx/gpt-6-luna"}}},
+            },
+        },
+        structured=True,
+        adapter=lambda _req, _route, _key: LlmAdapterResponse(adapter="test", runtime_path="test", raw_text=__import__("json").dumps(structured_payload)),
+    )
+    assert out["verdict"] == "REVISE"
+    assert len(out["corrections"]) == 1
+    assert len(out["warnings"]) == 1
+
+
+def test_mycvs_workflow_derives_required_sections_from_profile(tmp_path, monkeypatch) -> None:
+    from fitcv.config import apply_cv_compatibility_projection
+    from fitcv.cv_workflow import runtime
+
+    config = apply_cv_compatibility_projection(
+        {
+            "cv": {
+                "renderer": {"strategy": "mycvs_v1"},
+                "workflow": {"max_rounds": 1},
+            }
+        }
+    )
+    seen_required: list[list[str]] = []
+
+    def invoke(prompt_id, state, cfg, **_kwargs):
+        if "research" in prompt_id:
+            return {"text": "# Job Review\n\n- Python required."}
+        if "compose" in prompt_id:
+            seen_required.append(list(state.get("required_sections") or []))
+            return {
+                "text": (
+                    "---\n---\n\n# Candidate\n\n"
+                    "## Summary\nData professional using Python.\n\n"
+                    "## Skills\n**Programming:** Python\n"
+                )
+            }
+        return {"verdict": "PASS", "corrections": [], "warnings": []}
+
+    monkeypatch.setattr(runtime, "_invoke_agent", invoke)
+    monkeypatch.setattr(
+        "fitcv.cv_generator.render_cv_native_acceptance",
+        lambda *_args, **_kwargs: {"render_status": "pass", "page_fit_status": "pass"},
+    )
+
+    no_cert_result = runtime.run_cv_workflow(
+        job={"job_id": "job-no-certs", "title": "Analyst", "description": "Use Python."},
+        profile={"name": "Candidate", "skills": ["Python"], "certifications": []},
+        config=config,
+        artifact_dir=tmp_path / "no-certs",
+    )
+    assert no_cert_result["outcome"] == "accepted"
+    assert seen_required[-1] == ["Summary", "Skills"]
+
+    with_cert_result = runtime.run_cv_workflow(
+        job={"job_id": "job-with-certs", "title": "Analyst", "description": "Use Python."},
+        profile={
+            "name": "Candidate",
+            "skills": ["Python"],
+            "certifications": [{"name": "AWS Certified Developer", "issuer": "AWS", "year": 2025}],
+        },
+        config=config,
+        artifact_dir=tmp_path / "with-certs",
+    )
+    assert with_cert_result["outcome"] == "review_required"
+    assert "Certificates" in seen_required[-1]
+    assert "missing_required_section:Certificates" in with_cert_result["check_errors"]
+
+    europass_config = {
+        "cv": {"renderer": {"strategy": "europass"}},
+        "required_cv_sections": ["Summary", "Certifications", "Skills"],
+    }
+    assert runtime._prompt_values({"candidate_profile": {"name": "Candidate"}}, europass_config)["required_sections"] == [
+        "Summary",
+        "Skills",
+    ]
+
+
+def test_mycvs_render_proof_resolves_template_sha256_outside_repository_cwd(tmp_path, monkeypatch) -> None:
+    import hashlib
+    from pathlib import Path
+
+    from fitcv.config import apply_cv_compatibility_projection
+    from fitcv.cv_workflow import runtime
+    from fitcv_cp.run_artifact_contracts import verify_render_proof
+
+    repo_root = Path(__file__).resolve().parents[1]
+    expected_template_sha256 = hashlib.sha256((repo_root / "templates" / "cv_template.md").read_bytes()).hexdigest()
+
+    monkeypatch.chdir(tmp_path)
+    config = apply_cv_compatibility_projection(
+        {
+            "cv": {
+                "preset": "mycvs",
+                "renderer": {"strategy": "mycvs_v1"},
+                "workflow": {"max_rounds": 1},
+            }
+        }
+    )
+
+    def invoke(prompt_id, _state, _cfg, **_kwargs):
+        if "research" in prompt_id:
+            return {"text": "# Job Review\n\n- Python required."}
+        if "compose" in prompt_id:
+            return {
+                "text": (
+                    "---\n---\n\n# Candidate Name\n\n"
+                    "## Summary\nData professional using Python and SQL.\n\n"
+                    "## Skills\n**Programming:** Python, SQL\n"
+                )
+            }
+        return {"verdict": "PASS", "corrections": [], "warnings": []}
+
+    monkeypatch.setattr(runtime, "_invoke_agent", invoke)
+    artifact_dir = tmp_path / "wf"
+    result = runtime.run_cv_workflow(
+        job={"job_id": "job-pdf-1", "title": "Analyst", "description": "Use Python and SQL."},
+        profile={"name": "Candidate Name", "skills": ["Python", "SQL"]},
+        config=config,
+        artifact_dir=artifact_dir,
+    )
+
+    assert result["outcome"] == "accepted"
+    assert result["pdf_status"] == "accepted"
+    render = result["render_acceptance"]
+    assert render["template_sha256"] == expected_template_sha256
+    pdf_bytes = (artifact_dir / "cv.pdf").read_bytes()
+    assert pdf_bytes.startswith(b"%PDF-")
+    proof = verify_render_proof(
+        render,
+        content_checksum=result["cv_sha256"],
+        artifact_bytes=pdf_bytes,
+    )
+    assert proof.verified is True
+
+    failed_render = {**render, "render_status": "render_failed"}
+    failed_proof = verify_render_proof(
+        failed_render,
+        content_checksum=result["cv_sha256"],
+        artifact_bytes=pdf_bytes,
+    )
+    assert failed_proof.verified is False
+    assert failed_proof.reason == "render_check_failed"
