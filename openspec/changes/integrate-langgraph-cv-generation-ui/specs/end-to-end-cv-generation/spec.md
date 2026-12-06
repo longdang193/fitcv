@@ -87,24 +87,9 @@ The frontend SHALL display Enrichment, Screening, Shortlisting, Ranking, and CV 
 - **AND** preserves all per-stage diagnostics and recovery links supported by the existing interface
 
 #### Scenario: Combined stage summarizes mixed job outcomes
-- **WHEN** some run-jobs succeed and others require review, fail, or stop before artifact generation
-- **THEN** the visible stage reflects the authoritative aggregate outcome
-- **AND** counts each run-job once
-- **AND** retains diagnostics for jobs that did not generate artifacts
-
-#### Scenario: Aggregate status and counters use all run-jobs
-- **WHEN** backend outcomes are projected to the visible CV Generation stage, including while a page or filter is active
-- **THEN** the aggregate uses all distinct run-jobs represented by either backend stage, not only displayed rows
-- **AND** every run-job contributes once to the total and exactly one outcome counter: active/queued, accepted with PDF unavailable, accepted, review-required, failed, analysis-only, or skipped
-- **AND** all-skipped maps to Skipped; otherwise active/queued work maps to Running unless terminal review-required or failed work coexists, which maps to Partial
-- **AND** without active work, mixed accepted/review-required/failed outcomes map to Partial, all review-required outcomes map to Review-required, all failed outcomes map to Failed, and remaining completed outcomes map to Completed
-- **AND** analysis-only history exposes diagnostics without claiming a generated CV
-
-#### Scenario: Merged stage pagination is stable and deduplicated
-- **WHEN** a run-job appears in both CV backend stages and results span multiple pages with filters or sorting applied
-- **THEN** the visible result set contains that run-job once, with its backend stage identities preserved
-- **AND** pagination, sorting, and filtering operate over the merged population with stable ordering
-- **AND** total-result and outcome counts remain based on the unfiltered full population
+- **WHEN** CV Analysis or CV Generation jobs have mixed outcomes
+- **THEN** the visible stage reflects the authoritative aggregate status and full-population outcome counters defined by the combined-stage requirement
+- **AND** each run-job contributes once and diagnostics remain available for jobs without generated artifacts
 
 ### Requirement: Combined CV stage aggregates and paginates run-jobs
 The combined job list SHALL be the deduplicated union of run-jobs across both CV backend stages, merged before stable sorting, filtering, and pagination, with full-population counters independent of page or filters. Combined stage and bookmark listings SHALL surface partial-source failures, refresh cached projections on stage updates, and avoid silent truncation or unbounded fan-out.
@@ -112,16 +97,15 @@ The combined job list SHALL be the deduplicated union of run-jobs across both CV
 #### Scenario: Aggregate status and counters use all run-jobs
 - **WHEN** backend outcomes are projected to the visible CV Generation stage, including while a page or filter is active
 - **THEN** the aggregate uses all distinct run-jobs represented by either backend stage, not only displayed rows
-- **AND** every run-job contributes once to the total and exactly one outcome counter: active/queued, accepted with PDF unavailable, accepted, review-required, failed, analysis-only, or skipped
-- **AND** all-skipped maps to Skipped; otherwise active/queued work maps to Running unless terminal review-required or failed work coexists, which maps to Partial
-- **AND** without active work, mixed accepted/review-required/failed outcomes map to Partial, all review-required outcomes map to Review-required, all failed outcomes map to Failed, and remaining completed outcomes map to Completed
-- **AND** analysis-only history exposes diagnostics without claiming a generated CV
+- **AND** counters are mutually exclusive: active/queued, accepted with PDF unavailable, accepted with verified PDF, review-required, failed, analysis-only, and skipped
+- **AND** status precedence is exhaustive: all-skipped is Skipped; all-active/queued is Running; active/queued mixed with any terminal outcome is Partial; with no active jobs, all-failed is Failed, all-review-required is Review-required, any mixture of failed/review-required with another outcome is Partial, all remaining jobs accepted (with or without verified PDFs) is Completed, all-analysis-only is Completed, and every other mixture is Partial
+- **AND** analysis-only jobs retain diagnostics and do not imply a generated CV
 
 #### Scenario: Merged stage pagination is stable and deduplicated
 - **WHEN** a run-job appears in both CV backend stages and results span multiple pages with filters or sorting applied
 - **THEN** the visible result set contains that run-job once, with its backend stage identities preserved
 - **AND** pagination, sorting, and filtering operate over the merged population with stable ordering
-- **AND** total-result and outcome counts remain based on the unfiltered full population
+- **AND** pagination totals describe the filtered result set, while full-population totals and outcome counters remain unfiltered
 
 #### Scenario: Partial CV stage retrieval fails
 - **WHEN** combined CV stage job or bookmark retrieval fails for one underlying backend stage
@@ -133,8 +117,10 @@ The combined job list SHALL be the deduplicated union of run-jobs across both CV
 - **THEN** cached combined-stage counts and status refresh rather than projecting stale cached population data
 
 #### Scenario: Combined CV listing spans many pages
-- **WHEN** combined CV stage jobs or bookmarks exceed a single page or large page count
-- **THEN** retrieval uses authoritative backend combined-stage pagination where available or bounded page concurrency without silently truncating records at an arbitrary cap
+- **WHEN** combined CV stage jobs or bookmarks exceed a single page, including populations beyond the former 200-page limit
+- **THEN** retrieval uses the authoritative backend combined-stage query and pagination where available, avoids redundant per-stage drains, and bounds page-request concurrency
+- **AND** full-population counters use authoritative complete-population data and never rely on truncated row retrieval
+- **AND** if row retrieval is incomplete or fails, the UI discloses incomplete results and does not present partial counters as authoritative
 
 ### Requirement: CV row actions expose scoped artifact formats
 CV Generation job rows SHALL keep Bookmark and expose PDF, MD, and ZIP downloads. They SHALL not expose Evidence, CV Review, View CV, or a generic Download CV action in those rows. Existing application-interest behavior SHALL remain unchanged.
@@ -151,10 +137,10 @@ CV Generation job rows SHALL keep Bookmark and expose PDF, MD, and ZIP downloads
 - **AND** the system does not substitute an older PDF
 
 #### Scenario: Latest Markdown exists but PDF is unavailable
-- **WHEN** the published Markdown is valid but its PDF is missing or failed integrity verification
-- **THEN** MD remains available
-- **AND** PDF is disabled or reported unavailable
-- **AND** the system does not substitute an older PDF
+- **WHEN** the published Markdown is valid and PDF rendering/attachment was never successfully completed, or the expected persisted PDF fails integrity verification
+- **THEN** MD remains available and PDF is unavailable without substituting an older PDF
+- **AND** ZIP may contain Markdown only when no PDF was successfully generated/attached for that version
+- **AND** ZIP fails explicitly if a PDF expected from the retained inventory exists but is missing or fails integrity verification
 
 #### Scenario: PDF proof is stale or mismatched
 - **WHEN** the current persisted Markdown, PDF bytes, or renderer configuration differs from the existing PDF proof
@@ -166,7 +152,8 @@ CV Generation job rows SHALL keep Bookmark and expose PDF, MD, and ZIP downloads
 - **THEN** the archive contains retained generated Markdown and PDF artifacts belonging to that run-job's generation attempts and completed rounds, and no internal workflow snapshots
 - **AND** excludes candidate source profiles, credentials, settings snapshots, raw prompts, and unrelated debug files
 - **AND** historical drafts never retained are not expected and are not reconstructed
-- **AND** versions or drafts for which PDF generation was intentionally not performed remain exportable as Markdown-only without failing archive creation
+- **AND** versions or drafts for which PDF generation was never successfully completed remain exportable as Markdown-only
+- **AND** an expected PDF that was previously generated/attached but is now missing or corrupt causes an explicit incomplete-archive error, never silent omission
 - **AND** archive assembly resolves files strictly within the canonical run-job artifact root and rejects symlinked or redirected directory components
 
 #### Scenario: Expected ZIP artifact is missing or corrupt
@@ -190,12 +177,11 @@ MD, PDF, and ZIP endpoints SHALL enforce existing run-job authorization and arti
 ### Requirement: Completed Composer drafts remain archivable
 Before a later Composer round or regeneration replaces a current draft, the system SHALL retain the completed prior Markdown output under its run-job and attempt identity with an expected round inventory and integrity metadata verifiable during archive creation. Intermediate drafts SHALL NOT trigger PDF rendering solely for archive completeness.
 
-#### Scenario: Multiple validation rounds produce drafts
-- **WHEN** Composer completes more than one round for a run-job
-- **THEN** each completed round's Markdown remains available in the scoped archive
-- **AND** canonical latest Markdown continues to resolve through existing consumers
-- **AND** retained drafts preserve round inventory and checksum metadata so missing or modified drafts fail archive integrity checks
-- **AND** ZIP availability reflects retained archivable drafts even before a canonical CV version is persisted
+#### Scenario: Completed drafts remain available before publication
+- **WHEN** Composer completes one or more rounds and the workflow is interrupted before canonical CV publication
+- **THEN** every retained completed draft remains available in the scoped archive, including when exactly one draft exists
+- **AND** ZIP availability is determined independently from MD/PDF published-version capabilities by the retained artifact inventory
+- **AND** retained drafts preserve round inventory and checksum metadata so missing or modified expected drafts fail archive integrity checks
 
 #### Scenario: Previous attempt artifacts were not retained
 - **WHEN** a historical attempt has already overwritten an earlier draft
@@ -223,12 +209,15 @@ The settings interface SHALL consolidate CV Analysis and CV Generation controls 
 ### Requirement: End-to-end activation and artifact behavior are verified
 Configured LangGraph routing SHALL be testable without changing the production default. Change the production default only after required focused and end-to-end acceptance evidence passes; verify rollback and compatible resume before declaring activation complete.
 
-#### Scenario: PDF conversion fails
-- **WHEN** Markdown generation succeeds but PDF conversion or canonical PDF attachment fails
-- **THEN** the failure is recorded against the PDF lifecycle outcome
-- **AND** valid Markdown remains available
-- **AND** ZIP includes only valid retained artifacts
+#### Scenario: PDF conversion or attachment never succeeds
+- **WHEN** accepted Markdown persists but PDF conversion or attachment never successfully creates a persisted PDF
+- **THEN** the failure is recorded against the PDF lifecycle outcome and valid Markdown remains available
+- **AND** ZIP includes the Markdown without treating the never-created PDF as missing expected content
 - **AND** the run does not report verified PDF success
+
+#### Scenario: Previously persisted PDF later fails archive integrity
+- **WHEN** the retained inventory expects a PDF that was generated or attached but the file is missing or corrupt at ZIP time
+- **THEN** ZIP fails with an explicit integrity or incomplete-archive error rather than silently omitting the PDF
 
 #### Scenario: Production activation is gated by acceptance
 - **WHEN** focused tests pass but end-to-end acceptance, PDF proof, download, recovery, or rollback evidence is missing or fails
