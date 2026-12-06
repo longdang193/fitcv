@@ -2,16 +2,16 @@
 
 ## Purpose
 
-Define the end-to-end execution and user-facing contract for generating, reviewing, rendering, and downloading job-specific CVs from ranked candidates while preserving internal workflow recovery boundaries.
+Define the end-to-end execution and user-facing contract for generating, reviewing, rendering, and downloading job-specific CVs directly from ranked candidates while preserving legacy CV Analysis history and workflow recovery boundaries.
 
 ## ADDED Requirements
 
-### Requirement: Ranked candidates flow into LangGraph CV generation
-The pipeline SHALL pass final eligible ranked run-jobs, enriched job requirements, and attributable candidate evidence into CV evidence preparation and the configured LangGraph Researcher–Composer–independent Validator workflow without dropping available context. The production workflow SHALL become authoritative only after focused functional verification and representative end-to-end acceptance succeed.
+### Requirement: Ranked candidates flow directly into LangGraph CV generation
+The pipeline SHALL pass final eligible ranked run-jobs, enriched job requirements, and attributable candidate evidence directly from Ranking into the LangGraph Researcher–Composer–independent Validator workflow without creating or waiting on a separate CV Analysis stage. Only a valid authoritative ranking handoff may admit a run-job to generation.
 
 #### Scenario: Complete ranking hands off to generation
 - **WHEN** a run produces eligible ranked jobs
-- **THEN** each eligible run-job receives its matching job context and candidate evidence in CV analysis and LangGraph generation
+- **THEN** each eligible run-job receives its matching job context and candidate evidence in LangGraph CV generation
 - **AND** the configured ranking order and output limit remain unchanged
 
 #### Scenario: Optional evidence or fit metadata is missing
@@ -20,10 +20,10 @@ The pipeline SHALL pass final eligible ranked run-jobs, enriched job requirement
 - **AND** does not block generation solely because optional context is absent
 - **AND** preserves mandatory factual-integrity gates
 
-#### Scenario: LangGraph activation is not yet proven
-- **WHEN** focused transition/recovery tests or the explicitly selected LangGraph end-to-end acceptance run has not passed
-- **THEN** the system does not silently switch production traffic to an unverified workflow
-- **AND** preserves the existing safe execution and recovery behavior
+#### Scenario: Ranking handoff is invalid
+- **WHEN** a ranked run-job has an invalid or incomplete authoritative handoff
+- **THEN** the pipeline records the admission failure and does not invoke LangGraph generation for that job
+- **AND** positive counts or stage-completion flags alone do not authorize generation
 
 #### Scenario: Upstream pipeline preserves ranking semantics
 - **WHEN** representative acceptance runs from Enrichment and Screening through CV generation
@@ -65,24 +65,63 @@ Each semantic round SHALL consist of one Composer draft, lightweight Markdown ch
 - **THEN** the latest completed draft, round/attempt identity, validation outcome, and sanitized feedback remain recoverable
 - **AND** the draft is not represented as an accepted canonical CV
 
-### Requirement: Backend CV stages retain lifecycle and recovery identity
-The system SHALL retain distinct CV Analysis and CV Generation backend stage identifiers, checkpoints, diagnostics, persisted outcomes, and resume capabilities even when the frontend combines their presentation.
-
-#### Scenario: Analysis is running
-- **WHEN** CV Analysis is running or CV Generation is queued after analysis
-- **THEN** the visible CV Generation stage reports Running
-- **AND** underlying stage identity remains available to APIs and diagnostics
+### Requirement: CV Analysis is deprecated while history remains compatible
+New runs SHALL proceed from Ranking directly to CV Generation and SHALL NOT create a separate CV Analysis stage record. Existing CV Analysis identifiers, persisted outcomes, diagnostics, artifacts, and historical reads SHALL remain compatible; a legacy checkpoint may resume with its recorded stage semantics.
 
 #### Scenario: Historical run contains only analysis output
 - **WHEN** a historical run has analysis data but no generated CV artifact
 - **THEN** the combined view exposes its analysis status and diagnostics
 - **AND** does not invent a generated CV or artifact capability
 
+### Requirement: New runs execute LangGraph directly after Ranking
+For new runs, Ranking SHALL be the immediate predecessor of LangGraph CV Generation. The executable stage sequence SHALL omit CV Analysis, and generation SHALL require a valid authoritative Ranking handoff.
+
+#### Scenario: New run records the direct transition
+- **WHEN** Ranking completes with an eligible, valid handoff
+- **THEN** the next executable stage is CV Generation and invokes LangGraph
+- **AND** the run creates no CV Analysis stage checkpoint or new-run CV Analysis stage record
+- **AND** invalid handoffs fail admission without invoking generation
+
+### Requirement: Generation replay and regeneration share the LangGraph entry path
+New-run CV Generation replay from Ranking and manual regeneration SHALL use the same validated LangGraph generation entry path as ordinary new-run execution.
+
+#### Scenario: Generation replay starts from Ranking
+- **WHEN** an authorized replay targets CV Generation from a valid new-run Ranking checkpoint
+- **THEN** replay reconstructs inputs from the validated ranking handoff and invokes the same LangGraph entry path
+- **AND** does not require `cv_analysis_results` or a completed CV Analysis checkpoint
+
+#### Scenario: Manual regeneration uses the canonical generator
+- **WHEN** a user requests regeneration for an eligible run-job
+- **THEN** the same LangGraph generation entry path and validation contract used by new pipeline runs are invoked
+- **AND** existing reservation, version lineage, idempotency, evaluation history, and per-job isolation are preserved
+
+### Requirement: Historical stage identity remains readable
+Historical CV Analysis stage identifiers, persisted records, and failure outcomes SHALL remain decodable without renumbering or rewriting them. New failures SHALL be attributed to the stage that performed the failed operation.
+
+#### Scenario: Legacy checkpoint remains resumable
+- **WHEN** a historical checkpoint includes CV Analysis state
+- **THEN** the system decodes and resumes it using the recorded legacy semantics
+- **AND** preserves its stage identity, diagnostics, artifacts, and recovery behavior
+
+### Requirement: New-run failures retain operation ownership
+For direct Ranking-to-CV Generation runs, failures SHALL be attributed to the stage that performed the failed operation, and one run-job failure SHALL NOT overwrite another run-job outcome.
+
+#### Scenario: Stage execution fails during a direct run
+- **WHEN** handoff preparation or CV generation fails for one run-job
+- **THEN** the failure is attributed to the stage responsible for the failing operation
+- **AND** other run-jobs retain their independent execution and failure outcomes
+- **AND** previously persisted legacy failures remain interpretable as recorded
+
 ### Requirement: Frontend presents one CV Generation stage
 The frontend SHALL display Enrichment, Screening, Shortlisting, Ranking, and CV Generation as its five pipeline stages. It SHALL project CV Analysis and CV Generation into one visible CV Generation stage consistently across navigation, cards, defaults, active indicators, progress, counts, and historical views.
 
-#### Scenario: Current or historical run includes both internal stages
-- **WHEN** either or both CV backend stages exist for a run
+#### Scenario: New run reaches CV generation
+- **WHEN** eligible Ranking output is handed to LangGraph generation
+- **THEN** the frontend presents the existing single CV Generation stage
+- **AND** does not require or wait for a CV Analysis stage
+
+#### Scenario: Historical run contains CV Analysis records
+- **WHEN** one or both legacy CV backend stages exist for a historical run
 - **THEN** frontend presents one CV Generation stage
 - **AND** preserves all per-stage diagnostics and recovery links supported by the existing interface
 
@@ -195,7 +234,7 @@ Before a later Composer round or regeneration replaces a current draft, the syst
 - **AND** does not claim to reconstruct missing drafts
 
 ### Requirement: CV settings reflect effective workflow configuration
-The settings interface SHALL consolidate CV Analysis and CV Generation controls under CV Generation while preserving evidence-preparation settings. It SHALL identify the effective generation workflow and communicate which workflow-specific controls apply to it; a read-only indication is sufficient when selection is controlled elsewhere. The validated `cv.workflow.max_rounds` setting SHALL default to 3 total semantic rounds. New runs SHALL snapshot effective workflow selection and round limit.
+The settings interface SHALL present direct LangGraph generation controls under CV Generation, show the effective workflow and applicable controls, omit retired CV Analysis controls from new-run settings, default validated `cv.workflow.max_rounds` to 3, and snapshot effective workflow and round limit for new runs.
 
 #### Scenario: User changes maximum rounds
 - **WHEN** the user saves a valid maximum-round value
@@ -213,7 +252,7 @@ The settings interface SHALL consolidate CV Analysis and CV Generation controls 
 - **AND** does not imply it changes final scores or shortlist outcomes
 
 ### Requirement: End-to-end activation and artifact behavior are verified
-Configured LangGraph routing SHALL be testable without changing the production default. Change the production default only after required focused and end-to-end acceptance evidence passes; verify rollback and compatible resume before declaring activation complete.
+New-run LangGraph routing SHALL be testable at the Ranking-to-generation boundary and use no separate CV Analysis stage. Verify direct transition, rollback, compatible resume, and artifact lifecycle before declaring implementation complete. Provider-backed acceptance remains a separately authorized criterion.
 
 #### Scenario: PDF conversion or attachment never succeeds
 - **WHEN** accepted Markdown persists but PDF conversion or attachment never successfully creates a persisted PDF
@@ -226,9 +265,9 @@ Configured LangGraph routing SHALL be testable without changing the production d
 - **THEN** ZIP fails with an explicit integrity or incomplete-archive error rather than silently omitting the PDF
 
 #### Scenario: Production activation is gated by acceptance
-- **WHEN** focused tests pass but end-to-end acceptance, PDF proof, download, recovery, or rollback evidence is missing or fails
-- **THEN** configured LangGraph execution remains explicitly selectable for acceptance
-- **AND** the production default remains unchanged
+- **WHEN** provider-backed acceptance, PDF proof, or download evidence is missing or fails
+- **THEN** the missing evidence remains explicitly open
+- **AND** the system does not report provider acceptance or verified PDF capability without the required proof
 
 #### Scenario: Historical run lacks current workflow or PDF proof metadata
 - **WHEN** a historical record predates workflow snapshots or current renderer proof
