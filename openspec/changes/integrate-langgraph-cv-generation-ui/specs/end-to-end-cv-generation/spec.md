@@ -107,7 +107,7 @@ The frontend SHALL display Enrichment, Screening, Shortlisting, Ranking, and CV 
 - **AND** total-result and outcome counts remain based on the unfiltered full population
 
 ### Requirement: Combined CV stage aggregates and paginates run-jobs
-The combined job list SHALL be the deduplicated union of run-jobs represented by either CV backend stage, preserving backend stage identity. Merge before stable sorting, filtering, and pagination. Run-level totals and mutually exclusive outcome counters SHALL use all unique run-jobs, independent of displayed page and filters.
+The combined job list SHALL be the deduplicated union of run-jobs across both CV backend stages, merged before stable sorting, filtering, and pagination, with full-population counters independent of page or filters. Combined stage and bookmark listings SHALL surface partial-source failures, refresh cached projections on stage updates, and avoid silent truncation or unbounded fan-out.
 
 #### Scenario: Aggregate status and counters use all run-jobs
 - **WHEN** backend outcomes are projected to the visible CV Generation stage, including while a page or filter is active
@@ -122,6 +122,19 @@ The combined job list SHALL be the deduplicated union of run-jobs represented by
 - **THEN** the visible result set contains that run-job once, with its backend stage identities preserved
 - **AND** pagination, sorting, and filtering operate over the merged population with stable ordering
 - **AND** total-result and outcome counts remain based on the unfiltered full population
+
+#### Scenario: Partial CV stage retrieval fails
+- **WHEN** combined CV stage job or bookmark retrieval fails for one underlying backend stage
+- **THEN** the UI surfaces an error or explicit incomplete-results state
+- **AND** does not silently drop records from the failing stage while presenting the population as complete
+
+#### Scenario: Backend CV stage progress changes while viewing another tab
+- **WHEN** backend CV Analysis or CV Generation state or counts change during polling or run actions
+- **THEN** cached combined-stage counts and status refresh rather than projecting stale cached population data
+
+#### Scenario: Combined CV listing spans many pages
+- **WHEN** combined CV stage jobs or bookmarks exceed a single page or large page count
+- **THEN** retrieval uses authoritative backend combined-stage pagination where available or bounded page concurrency without silently truncating records at an arbitrary cap
 
 ### Requirement: CV row actions expose scoped artifact formats
 CV Generation job rows SHALL keep Bookmark and expose PDF, MD, and ZIP downloads. They SHALL not expose Evidence, CV Review, View CV, or a generic Download CV action in those rows. Existing application-interest behavior SHALL remain unchanged.
@@ -153,6 +166,8 @@ CV Generation job rows SHALL keep Bookmark and expose PDF, MD, and ZIP downloads
 - **THEN** the archive contains retained generated Markdown and PDF artifacts belonging to that run-job's generation attempts and completed rounds, and no internal workflow snapshots
 - **AND** excludes candidate source profiles, credentials, settings snapshots, raw prompts, and unrelated debug files
 - **AND** historical drafts never retained are not expected and are not reconstructed
+- **AND** versions or drafts for which PDF generation was intentionally not performed remain exportable as Markdown-only without failing archive creation
+- **AND** archive assembly resolves files strictly within the canonical run-job artifact root and rejects symlinked or redirected directory components
 
 #### Scenario: Expected ZIP artifact is missing or corrupt
 - **WHEN** an expected retained artifact is missing or fails its applicable integrity check
@@ -165,7 +180,7 @@ CV Generation job rows SHALL keep Bookmark and expose PDF, MD, and ZIP downloads
 - **AND** other available formats and Bookmark remain usable
 
 ### Requirement: Artifact downloads enforce identity and authorization
-MD, PDF, and ZIP endpoints SHALL enforce existing run-job authorization and artifact integrity independently of frontend capability flags. A newer pending, failed, or review-required attempt SHALL NOT replace the published downloadable version.
+MD, PDF, and ZIP endpoints SHALL enforce existing run-job authorization and artifact integrity independently of frontend capability flags. ZIP archive collection SHALL enforce canonical run-job artifact-root containment and reject symlinked or redirected directory components. A newer pending, failed, or review-required attempt SHALL NOT replace the published downloadable version.
 
 #### Scenario: Direct download request is unauthorized or stale
 - **WHEN** a caller requests an artifact without valid run-job authorization or with mismatched/stale artifact identity
@@ -173,12 +188,14 @@ MD, PDF, and ZIP endpoints SHALL enforce existing run-job authorization and arti
 - **AND** an unverified PDF is never returned even if the UI advertises stale capability data
 
 ### Requirement: Completed Composer drafts remain archivable
-Before a later Composer round or regeneration replaces a current draft, the system SHALL retain the completed prior Markdown output under its run-job and attempt identity. Intermediate drafts SHALL NOT trigger PDF rendering solely for archive completeness.
+Before a later Composer round or regeneration replaces a current draft, the system SHALL retain the completed prior Markdown output under its run-job and attempt identity with an expected round inventory and integrity metadata verifiable during archive creation. Intermediate drafts SHALL NOT trigger PDF rendering solely for archive completeness.
 
 #### Scenario: Multiple validation rounds produce drafts
 - **WHEN** Composer completes more than one round for a run-job
 - **THEN** each completed round's Markdown remains available in the scoped archive
 - **AND** canonical latest Markdown continues to resolve through existing consumers
+- **AND** retained drafts preserve round inventory and checksum metadata so missing or modified drafts fail archive integrity checks
+- **AND** ZIP availability reflects retained archivable drafts even before a canonical CV version is persisted
 
 #### Scenario: Previous attempt artifacts were not retained
 - **WHEN** a historical attempt has already overwritten an earlier draft

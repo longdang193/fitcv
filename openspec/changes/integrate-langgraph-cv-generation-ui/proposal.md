@@ -70,3 +70,18 @@ Two independent static reviews at the pinned revision found specification gaps i
 | R12 finding traceability | Reconciliation / 1.1 | Pending |
 
 The mapping from these review IDs to original F01–F12 remains unverified because the original finding source was unavailable.
+
+## Direct Source Reviews (95538c9c)
+
+Two direct Codex source reviews inspected pinned commit `95538c9cc45acbeb70960054fb3e2b9d168ef0a5` (`review-output/chatgpt-web-review-3.md` reporting F01–F08; `review-output/chatgpt-web-review-2.md` reporting 2 merged-listing claims and no confirmed artifact defects). Source inspection confirms the reported gaps existed at `95538c9c`; candidate fixes exist in the uncommitted working tree, while fresh automated test execution and end-to-end acceptance evidence remain pending. All claims stay open until verified by fresh tests and acceptance evidence.
+
+| Review claim | Report(s) | Requirement / Design target | Task(s) | Disposition & evidence status |
+|---|---|---|---|---|
+| F01 accepted Markdown unavailable on `pdf_failed` | review-3 (HIGH) | Artifact format actions / Decision 3 | 1.3, 3.1, 5.2, 5.3 | Open: confirmed at `95538c9c`; uncommitted store/test edit present; pending fresh test run |
+| F02 ZIP fails on Markdown-only `review_required` PDF absence | review-3 (HIGH); review-2 (missed) | Scoped ZIP & format actions / Decision 3, 4 | 1.3, 3.2, 5.2, 5.3 | Open: confirmed at `95538c9c` (`test_app.py:5818` mock masked store error); uncommitted fix present; pending real-store ZIP & fresh tests |
+| F03 ZIP intermediate-directory symlink containment gap | review-3 (HIGH); review-2 (missed) | Artifact identity & authorization / Decision 4 | 1.3, 3.2, 5.2, 5.3 | Open: confirmed at `95538c9c` (source-confirmed, local FS precondition); uncommitted fix present; pending fresh tests |
+| F04 ZIP lacks retained Composer draft inventory/checksum check | review-3 (MEDIUM); review-2 (missed) | Archivable Composer drafts / Decision 4, 5 | 1.3, 3.2, 5.2, 5.3 | Open: confirmed at `95538c9c`; uncommitted inventory/checksum edit present; pending fresh tests & legacy-draft check |
+| F05 ZIP capability disabled when only retained drafts exist | review-3 (MEDIUM); review-2 (missed) | Scoped ZIP & archivable drafts / Decision 4 | 1.3, 3.2, 5.3 | Open: confirmed at `95538c9c`; uncommitted capability edit present; pending fresh tests |
+| F06 / #1 Partial stage fetch failure silently dropped (`[]`) | review-3 (MEDIUM); review-2 (Medium) | Combined CV stage aggregation / Decision 2 | 1.4, 4.1, 5.3 | Open: confirmed at `95538c9c` in run-detail & bookmarks; uncommitted fix present; pending fresh frontend tests |
+| F07 Cached combined CV counts/status stale across polls/tabs | review-3 (MEDIUM) | Combined CV stage aggregation / Decision 2 | 1.4, 4.1, 5.3 | Open: confirmed at `95538c9c`; uncommitted stage-key invalidation present; pending fresh frontend tests |
+| F08 / #2 Redundant `cv-analysis` drain, 10,000-row cap, unbounded `Promise.all` | review-3 (LOW); review-2 (Medium) | Combined CV stage aggregation / Decision 2 | 1.4, 4.1, 5.3 | Open: confirmed at `95538c9c`; uncommitted bounded pagination & combined-query edit present; pending fresh frontend tests |
