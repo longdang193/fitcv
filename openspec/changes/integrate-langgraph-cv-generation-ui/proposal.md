@@ -2,13 +2,13 @@
 
 ## Why
 
-At reviewed revision `a2fd0f03ab69bbed96821fa1e317b88f22eca69e`, the independent GPT-5.6-Sol specification review found the proposal directionally sound but not implementation- or production-ready: graph transitions, terminal draft retention, generation handoff/recovery, publication identity, security, acceptance ordering, and traceability remain underspecified. Verdict: proceed with a targeted OpenSpec revision, then implement only gaps confirmed against source; do not activate LangGraph as production default until ordered acceptance evidence passes. These are specification findings, not verified runtime defects.
+The LangGraph path now runs through the normal application entry point, but the latest representative run exposed incomplete PDF availability and a pending legacy CV Analysis lifecycle row. This revision closes the remaining rendering, recovery, lifecycle, and batch-settlement contracts without redesigning Ranking-to-LangGraph integration or adding another activation gate.
 
 ## What Changes
 
 - Connect requirement-aware shortlisting and holistic ranking outputs to candidate evidence preparation and LangGraph CV generation without losing enriched job context or candidate evidence.
 - Deprecate CV Analysis as an executable stage for new runs; send eligible Ranking output directly into the canonical LangGraph CV Generation workflow while keeping legacy stage records readable.
-- After focused transition/recovery tests and representative end-to-end acceptance pass, make the Researcher–Composer–independent Validator workflow the production CV generation path while retaining existing analysis/generation backend stages, identifiers, diagnostics, checkpoints, and resume behavior.
+- Keep the existing Researcher–Composer–independent Validator workflow as the normal new-run path; preserve its direct Ranking handoff and focus remaining changes on demonstrated rendering and lifecycle gaps.
 - Ensure legacy fit/retrieval gates block only when required for factual integrity; advisory evidence gaps do not unnecessarily prevent truthful CV generation.
 - Project backend CV Analysis and CV Generation into one visible frontend CV Generation stage, with combined status and non-duplicated job counts; preserve historical stage data and access.
 - Replace CV-row Evidence, CV Review, View CV, and Download CV actions with Bookmark, PDF, MD, and ZIP. Keep regeneration available as a secondary action where the current interface supports it.
@@ -17,9 +17,12 @@ At reviewed revision `a2fd0f03ab69bbed96821fa1e317b88f22eca69e`, the independent
 - Align settings navigation and ownership around one CV Generation section, expose the existing configurable maximum round setting (default 3), and represent active shortlist/ranking controls accurately without implying inactive settings affect scoring.
 - Keep PDF availability artifact-specific and bound to the same latest CV version as Markdown; conversion failure must not block Markdown or ZIP access. Surface the effective generation workflow and applicability of workflow-specific settings.
 - Keep existing final ranked output count unchanged until separately justified; do not silently adopt the review's speculative change from 15 to 30.
-- Verify backend contracts, frontend stage projection/actions/settings, per-job artifact isolation, historical compatibility, and a real end-to-end run including Markdown and PDF proof.
+- Verify backend contracts, frontend stage projection/actions/settings, per-job artifact isolation, historical compatibility, and PDF recovery from retained Markdown; do not rerun the 30-job provider pipeline to diagnose rendering.
 - Define the bounded Composer–Validator lifecycle, validated ranking handoff, immutable run workflow/settings snapshot, terminal unresolved-draft handling, and safe resume/regeneration behavior.
-- Gate production-default activation on focused tests, an explicitly selected LangGraph acceptance run, artifact/download verification, and rollback/resume checks.
+- Make Markdown-native visibility proof compatible with bundled myCVs output while retaining substantive-content, PDF-integrity, exact-version, and page-fit checks.
+- Recover rendering from already accepted persisted Markdown without rerunning Ranking, CV-generation agents, or other jobs; attach a recovered PDF only to its exact CV version.
+- Remove CV Analysis from active new-run lifecycle records and redundant execution contracts while preserving historical identifiers, labels, diagnostics, artifacts, and useful evidence-retrieval helpers.
+- Settle a batch when its jobs have reached terminal outcomes, including review-required outcomes; keep unresolved drafts distinct from accepted output and do not treat review as approval.
 
 ## Capabilities
 
@@ -272,3 +275,11 @@ Two independent read-only reviews (`chatgpt-web/gpt-6.2-sol` and `chatgpt-web/gp
 - Task 5.4 and the delta spec define the staged cutover: test the candidate canonical default through the ordinary entry point without a workflow override; require the separately authorized representative acceptance before changing the released default; then verify the ordinary no-override route after cutover. LangGraph is the intended normal new-run path, not a permanent incumbent-compatible default. Keep an explicit rollback selection and never silently fall back after a generation failure.
 
 Both reviewers' remaining provider and artifact claims are still unverified because they performed static reviews only. The exact temporary config that reportedly triggered an ownership conflict was not available, so no blanket relaxation or asserted reproduction is specified. The OpenSpec update records acceptance requirements; it does not claim that implementation, provider acceptance, cutover, or fresh tests have occurred.
+
+## PDF Rendering and Lifecycle Review (2026-12-07)
+
+The user-provided static review reports that the bundled `mycvs_v1` renderer is already the configured path and that the ordinary Ranking-to-LangGraph run is working. Its latest run evidence is recorded in `tasks.md`; the run reached CV Generation but produced PDF failures, review-required results, and a pending legacy `cv-analysis` lifecycle row. This evidence does not establish that every PDF failure is a false positive or that the physical PDF layout is sound.
+
+This revision therefore leaves the ranking handoff, LangGraph graph, and normal workflow selection intact. It adds focused implementation work for: (1) Markdown-native proof applicability and visible-text matching, including Pandoc definition lists; (2) inspection of actual failed render diagnostics and physical layout before any CSS correction; (3) render-only recovery and canonical same-version PDF attachment; (4) removal of the analysis row from new-run lifecycle creation with historical reads retained; and (5) terminal batch settlement when jobs are review-required. Renderer resource hashes remain useful provenance, but a manually stale release pin must not prevent use of trusted bundled assets; no arbitrary external executable or untrusted renderer selection is introduced.
+
+The review is not an implementation report. Exact per-job renderer causes and clipping remain unverified until the retained outputs and diagnostics are inspected. Do not weaken substantive visibility, content grounding, exact artifact identity, PDF integrity, authorization, or page-fit requirements, and do not mark a Markdown proof dimension as passing when its check did not run.

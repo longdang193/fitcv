@@ -92,12 +92,25 @@ Each semantic round SHALL consist of one Composer draft, lightweight Markdown ch
 - **AND** the draft is not represented as an accepted canonical CV
 
 ### Requirement: CV Analysis is deprecated while history remains compatible
-New runs SHALL proceed from Ranking directly to CV Generation and SHALL NOT create a separate CV Analysis stage record. Existing CV Analysis identifiers, persisted outcomes, diagnostics, artifacts, and historical reads SHALL remain compatible; a legacy checkpoint may resume with its recorded stage semantics.
+Stored CV Analysis identifiers, outcomes, diagnostics, and artifacts SHALL remain readable without rewriting. Compatible historical inputs may continue through canonical LangGraph; incompatible checkpoints SHALL stop with actionable recovery guidance rather than invoke retired CV Analysis execution.
 
 #### Scenario: Historical run contains only analysis output
 - **WHEN** a historical run has analysis data but no generated CV artifact
 - **THEN** the combined view exposes its analysis status and diagnostics
 - **AND** does not invent a generated CV or artifact capability
+
+### Requirement: New-run lifecycle contains only current stages
+New-run lifecycle records SHALL contain exactly Enrichment, Screening, Shortlisting, Ranking, and CV Generation. Historical CV Analysis identifiers SHALL be decoded and labeled through read compatibility without being registered as an active stage or created as pending work for a new run.
+
+#### Scenario: New run initializes the active lifecycle
+- **WHEN** a new run creates its backend lifecycle records
+- **THEN** the records contain Enrichment, Screening, Shortlisting, Ranking, and CV Generation
+- **AND** no pending `cv-analysis` row or analysis checkpoint is created
+
+#### Scenario: Historical stage label remains readable
+- **WHEN** a stored run contains a `cv-analysis` stage identifier
+- **THEN** its historical label, outcome, diagnostics, and artifacts remain readable
+- **AND** that compatibility mapping does not add CV Analysis to the active new-run registry
 
 ### Requirement: New runs execute LangGraph directly after Ranking
 For new runs, Ranking SHALL be the immediate predecessor of LangGraph CV Generation. The executable stage sequence SHALL omit CV Analysis, and generation SHALL require a valid authoritative Ranking handoff.
@@ -284,6 +297,37 @@ CV Generation job rows SHALL keep Bookmark and expose PDF, MD, and ZIP downloads
 - **AND** the unverified PDF is not published and a direct PDF download returns HTTP 404 with `pdf_not_found`
 - **AND** the system does not substitute a PDF from another version
 
+#### Scenario: Markdown-native proof covers prose without a structured-prose check
+- **WHEN** the configured Markdown-native visibility check validates a generated PDF and a legacy structured-prose dimension does not apply
+- **THEN** the proof contract records that dimension as inapplicable and the verifier accepts it only when the Markdown-native check covers the document's substantive visible content
+- **AND** the system never fabricates a passing result for a check that did not run
+- **AND** required text, record visibility, PDF validity, exact Markdown/PDF identity, and page-fit checks remain enforced
+
+#### Scenario: Markdown formatting is transformed by the renderer
+- **WHEN** the canonical Markdown uses supported Pandoc syntax such as definition lists and the converter changes layout, text order, wrapping, or line-break hyphenation
+- **THEN** visibility verification compares substantive rendered content without requiring Markdown punctuation or source line order to appear literally in extracted PDF text
+- **AND** genuinely missing substantive content still fails verification
+
+#### Scenario: Renderer output is physically inspected before layout changes
+- **WHEN** diagnostics indicate possible clipping or visibility failure
+- **THEN** the retained PDF is checked for extracted content, page geometry, and visual clipping before any layout adjustment is accepted
+- **AND** print-layout changes are verified against long contact fields and multi-column experience rows
+
+#### Scenario: Render-only recovery retries an accepted Markdown version
+- **WHEN** an accepted canonical Markdown version has no downloadable PDF because conversion or proof failed
+- **THEN** an authorized recovery operation may rerun rendering and proof from that exact persisted Markdown version
+- **AND** it does not rerun Ranking, CV-generation agents, or other run-jobs
+- **AND** a verified PDF is attached to the same version identity, while failure preserves Markdown and safe diagnostics
+
+### Requirement: PDF failures have actionable bounded diagnostics
+PDF rendering and proof failures SHALL retain enough sanitized evidence to distinguish conversion, resource, visibility, integrity, identity, and page-fit failures. Diagnostics MUST exclude secrets, private CV/profile content, raw tracebacks, and local paths.
+
+#### Scenario: PDF proof is rejected
+- **WHEN** a rendered artifact fails one or more PDF checks
+- **THEN** the existing workflow diagnostics identify the renderer/result phase, available page count and geometry, proof component outcomes, and stable safe rejection codes
+- **AND** the diagnostic does not collapse a visibility failure into a generic conversion error
+- **AND** it does not expose raw subprocess output, credentials, private content, or filesystem paths
+
 #### Scenario: PDF proof is stale or mismatched
 - **WHEN** the current persisted Markdown, PDF bytes, or renderer configuration differs from the existing PDF proof
 - **THEN** the PDF capability is unavailable until the existing proof contract is satisfied for those exact artifacts
@@ -337,7 +381,7 @@ Before a later Composer round or regeneration replaces a current draft, the syst
 - **AND** does not claim to reconstruct missing drafts
 
 ### Requirement: CV settings reflect effective workflow configuration
-The settings interface SHALL present direct LangGraph generation controls under CV Generation, show the effective workflow and applicable controls, omit retired CV Analysis controls from new-run settings, default validated `cv.workflow.max_rounds` to 3, and snapshot effective workflow and round limit for new runs. After the accepted cutover, LangGraph SHALL be the normal new-run default; incumbent execution SHALL require an explicit rollback selection.
+The settings interface SHALL present active generation controls under CV Generation, omit retired CV Analysis and workflow-selection controls from new-run settings, default validated `cv.workflow.max_rounds` to 3, and snapshot the effective workflow identity and round limit for recovery. New runs SHALL use the canonical LangGraph workflow without a rollback selector; historical runs retain their recorded compatible semantics.
 
 #### Scenario: User changes maximum rounds
 - **WHEN** the user saves a valid maximum-round value
@@ -346,34 +390,34 @@ The settings interface SHALL present direct LangGraph generation controls under 
 
 #### Scenario: Resume uses compatible run snapshot
 - **WHEN** a workflow resumes after settings or production defaults change
-- **THEN** it uses the compatible workflow and round-limit snapshot for that run
-- **AND** rejects incompatible checkpoints through existing recovery rules instead of silently switching execution paths
+- **THEN** it uses the canonical LangGraph workflow with the persisted compatible round-limit and artifact identity
+- **AND** it rejects incompatible checkpoints through existing recovery rules instead of silently switching execution paths or invoking retired analysis execution
 
 #### Scenario: Supported workflow configuration is consistent across control planes
 - **WHEN** a workflow setting is supported by runtime configuration
 - **THEN** the workflow key/surface/owner matrix identifies whether it belongs in canonical config, saved Settings, per-run overrides, or is internal and non-overridable
 - **AND** effective values follow the documented canonical-config, saved-settings, then explicit-run-override precedence
 - **AND** unknown, invalid, or non-overridable submitted keys fail with an actionable validation error without disabling unrelated SSOT ownership checks
-- **AND** stale saved incumbent/disabled values do not silently keep the legacy path as the new-run default after cutover
-- **AND** only an explicit, snapshotted rollback selection can route a new attempt to incumbent generation
+- **AND** stale saved incumbent/disabled values are ignored or normalized and cannot route a new run to legacy execution
 
-#### Scenario: Ordinary new runs use the cutover default
-- **WHEN** the LangGraph cutover is accepted and a user starts a run through the normal application entry point without a workflow override
+#### Scenario: Ordinary new runs use the canonical workflow
+- **WHEN** a user starts a run through the normal application entry point without a workflow override
 - **THEN** the run snapshot selects LangGraph and the new-run stage sequence proceeds directly from Ranking to CV Generation
-- **AND** an explicit rollback selection is recorded in the run snapshot and does not change the semantics of already-running or historical runs
+- **AND** no runtime workflow-selection or rollback control is required to reach CV Generation
 
-#### Scenario: Pre-snapshot legacy replay preserves historical routing
+#### Scenario: Pre-snapshot legacy replay preserves history without executing retired analysis
 - **WHEN** replay or resume targets a legacy checkpoint created before workflow snapshots existed
-- **THEN** persisted stage/checkpoint identity selects the compatible legacy route
-- **AND** an ambiguous checkpoint is stopped with actionable recovery guidance rather than routed using the current new-run default
+- **THEN** persisted Ranking and artifact identity is used to determine whether the attempt can safely continue through canonical LangGraph generation
+- **AND** an incompatible or ambiguous checkpoint stops with actionable recovery guidance
+- **AND** historical records remain readable without invoking the retired CV Analysis path
 
 #### Scenario: Settings show ranking or shortlisting controls
 - **WHEN** a setting does not affect the active scoring/admission method
 - **THEN** the UI labels it advanced/inactive or omits it from ordinary controls
 - **AND** does not imply it changes final scores or shortlist outcomes
 
-### Requirement: End-to-end activation and artifact behavior are verified
-New-run LangGraph routing SHALL be testable at the Ranking-to-generation boundary and use no separate CV Analysis stage. Verify direct transition, rollback, compatible resume, and artifact lifecycle before declaring implementation complete. Provider-backed acceptance remains a separately authorized criterion.
+### Requirement: End-to-end generation and artifact behavior are verified
+The normal Ranking-to-LangGraph path SHALL remain the canonical new-run behavior. Completion evidence SHALL verify focused route, lifecycle, persistence, rendering, recovery, and download behavior; provider-backed acceptance is evidence for exercised behavior, not a workflow activation gate.
 
 #### Scenario: PDF conversion or attachment never succeeds
 - **WHEN** accepted Markdown persists but PDF conversion or attachment never successfully creates a persisted PDF
@@ -385,12 +429,11 @@ New-run LangGraph routing SHALL be testable at the Ranking-to-generation boundar
 - **WHEN** the retained inventory expects a PDF that was generated or attached but the file is missing or corrupt at ZIP time
 - **THEN** ZIP fails with an explicit integrity or incomplete-archive error rather than silently omitting the PDF
 
-#### Scenario: Production activation is gated by acceptance
-- **WHEN** provider-backed acceptance, PDF proof, or download evidence is missing or fails
-- **THEN** the missing evidence remains explicitly open
-- **AND** the system does not report provider acceptance or verified PDF capability without the required proof
-- **AND** the released default is not cut over until representative acceptance succeeds against the candidate canonical configuration
-- **AND** after acceptance, the ordinary no-override new-run path is separately verified so a successful override-based probe cannot stand in for the product default
+#### Scenario: Missing artifact evidence does not select a different workflow
+- **WHEN** PDF proof or a format download is missing or fails
+- **THEN** the missing artifact evidence remains explicitly open and the PDF is not advertised as verified
+- **AND** the normal new-run route remains Ranking-to-LangGraph without switching to legacy generation
+- **AND** the failure is recorded against the affected artifact and job without invalidating available Markdown or unrelated jobs
 
 #### Scenario: Ranking eligibility gate skips a candidate
 - **WHEN** a candidate run-job is skipped before LangGraph admission
@@ -402,7 +445,7 @@ New-run LangGraph routing SHALL be testable at the Ranking-to-generation boundar
 - **WHEN** a historical record predates workflow snapshots or current renderer proof
 - **THEN** the record and valid historical Markdown remain readable
 - **AND** the system does not invent current workflow provenance or verified PDF capability
-- **AND** rollback does not reinterpret existing checkpoints or artifact identities
+- **AND** the current new-run default does not reinterpret existing checkpoints or artifact identities
 
 #### Scenario: Direct downloads enforce format and version identity
 - **WHEN** an authorized caller directly requests MD, PDF, or ZIP for a run-job
@@ -410,9 +453,22 @@ New-run LangGraph routing SHALL be testable at the Ranking-to-generation boundar
 - **AND** unauthorized requests or mismatched/stale artifact identities are rejected by the backend
 - **AND** PDF is never returned without matching integrity/render proof
 
-#### Scenario: Acceptance covers upstream and artifact lifecycle
-- **WHEN** the production-default change is proposed
-- **THEN** a candidate canonical configuration is exercised through the normal application entry point with no per-run workflow override, covering Enrichment, Screening, requirement-aware shortlisting, holistic ranking, valid eligible handoff, LangGraph validation, canonical Markdown, exact PDF proof/persistence, and independent PDF/MD/ZIP downloads
-- **AND** evidence records effective workflow/config provenance and proves at least one selected job passed authoritative Ranking admission
-- **AND** the post-cutover ordinary new-run route, settings propagation, historical compatibility, per-job isolation, archive scope, rollback, and compatible resume are verified
-- **AND** rollback and compatible resume have passed
+#### Scenario: Existing live-run evidence is used without broad rerun
+- **WHEN** the 30-job live probe already demonstrates the no-override path through Ranking and CV Generation but PDF artifacts fail proof
+- **THEN** PDF diagnosis and recovery use its retained diagnostics/artifacts or a focused accepted-Markdown fixture
+- **AND** the whole provider-backed batch is not rerun solely to investigate PDF rendering
+- **AND** each reported result distinguishes successful Markdown/ZIP access, PDF failure, review-required output, and lifecycle compatibility gaps
+
+### Requirement: Terminal review outcomes do not hold completed batches open
+When every job's processing has reached a terminal outcome, `review_required` SHALL remain a per-job unresolved result but SHALL NOT alone require the run to await manual continuation. The system MUST NOT promote a review-required draft or treat processing completion as human approval or submission eligibility.
+
+#### Scenario: All jobs settle with mixed terminal outcomes
+- **WHEN** each run-job has completed processing as generated, PDF-failed with available Markdown, review-required, or failed
+- **THEN** the run settles as completed with its mixed outcomes and warnings
+- **AND** review-required drafts remain clearly distinct from accepted/published CV versions
+- **AND** no unresolved job is silently approved
+
+#### Scenario: Other work remains active or resumable
+- **WHEN** any job still has active or resumable processing
+- **THEN** the run remains nonterminal according to the existing lifecycle contract
+- **AND** review-required outcomes for other jobs do not change that job's own state
