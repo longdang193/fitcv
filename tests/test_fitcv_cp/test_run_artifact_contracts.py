@@ -217,6 +217,15 @@ def test_external_render_contract_requires_complete_sha256_proof() -> None:
         }
     )
 
+    from fitcv_cp.run_artifact_contracts import _render_acceptance_is_verified
+
+    assert _render_acceptance_is_verified(proof) is False
+
+    missing_prose_visibility = {**proof, "prose_visibility_status": "pass"}
+    assert _render_acceptance_is_verified(missing_prose_visibility) is True
+    failed_prose_visibility = {**missing_prose_visibility, "prose_visibility_status": "fail"}
+    assert _render_acceptance_is_verified(failed_prose_visibility) is False
+
     assert render_proof_is_verified(proof) is False
 
     incomplete = dict(proof)
@@ -241,6 +250,8 @@ def test_external_render_contract_requires_complete_sha256_proof() -> None:
         ({**_native_render_proof(), "content_sha256": "e" * 64}, "b" * 64, b"%PDF-", "markdown_hash_mismatch"),
         (_native_render_proof(), None, b"%PDF-", "pdf_hash_mismatch"),
         ({**_native_render_proof(), "renderer_contract_version": "mycvs_external_render_v1", "external_release_status": "pass", "expected_text_status": "pass", "record_visibility_status": "fail"}, None, PDF_BYTES, "visibility_check_failed"),
+        ({**_native_render_proof(), "renderer_contract_version": "mycvs_external_render_v1", "render_status": "fail", "external_release_status": "pass", "expected_text_status": "pass", "record_visibility_status": "fail"}, None, PDF_BYTES, "visibility_check_failed"),
+        ({**_native_render_proof(), "renderer_contract_version": "mycvs_external_render_v1", "render_status": "fail", "external_release_status": "pass", "expected_text_status": "pass", "record_visibility_status": "pass", "prose_visibility_status": "fail"}, None, PDF_BYTES, "visibility_check_failed"),
         ({**_native_render_proof(), "renderer_contract_version": "mycvs_external_render_v1", "external_release_status": "pass", "expected_text_status": "fail", "record_visibility_status": "pass"}, None, PDF_BYTES, "render_check_failed"),
     ],
 )

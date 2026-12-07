@@ -100,6 +100,12 @@ DEFAULT_CV_LOCALE = "en"
 DEFAULT_SUPPORTING_EVIDENCE_PER_ROLE = 1
 LEGACY_MARKDOWN_PROMPT_ID = "cv_generation.write.v1"
 NATIVE_RENDER_CONTRACT_VERSION = "fitcv_native_render_v1"
+
+
+class MissingGroundedSummaryError(ValueError):
+    diagnostic_code = "missing_summary"
+
+
 _EDUCATION_PLACEHOLDER_TOKENS = {
     "",
     "none",
@@ -3940,7 +3946,7 @@ def _serialize_mycvs_v1_composed(structured_cv: dict[str, Any]) -> str:
 
     summary = _mycvs_line((sections.get("summary") or {}).get("text"))
     if not summary or _is_placeholder_token(summary):
-        raise ValueError("mycvs_v1 requires a grounded Summary")
+        raise MissingGroundedSummaryError("mycvs_v1 requires a grounded Summary")
     lines.extend(["", "## Summary", "", summary])
 
     def add_heading(heading: str) -> None:
@@ -4179,7 +4185,7 @@ def serialize_mycvs_v1(structured_cv: dict[str, Any]) -> str:
         )
     summary = _mycvs_line((sections.get("summary") or {}).get("text"))
     if not summary or _is_placeholder_token(summary):
-        raise ValueError("mycvs_v1 requires a grounded Summary")
+        raise MissingGroundedSummaryError("mycvs_v1 requires a grounded Summary")
     lines.extend(["", "## Summary", "", summary])
 
     def add_heading(heading: str) -> None:

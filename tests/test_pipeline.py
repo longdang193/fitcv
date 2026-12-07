@@ -17,6 +17,8 @@ tags:
 """
 
 import json
+import hashlib
+import re
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
@@ -47,6 +49,7 @@ from fitcv.pipeline import (
     _checkpoint_payload_from_state,
     _build_analysis_evidence_selection_summary,
     _build_export_results,
+    _build_cv_generation_failure_diagnostic,
     _build_stage_transition_artifacts,
     _build_cv_generation_debug_record as _project_cv_generation_debug_record,
     _collect_mapping_suggestions,
@@ -60,6 +63,72 @@ from fitcv.pipeline import (
     create_run_id,
     run_pipeline,
 )
+
+
+def test_cv_generation_failure_diagnostic_keeps_cause_and_unique_occurrence() -> None:
+    failure = {
+        "error": {
+            "stage": "generation",
+            "code": "missing_summary",
+            "source": "cv_generation",
+            "facts": {
+                "diagnostic_ref": "50b14e8bc5332a7c",
+                "detail_length": 36,
+                "exception_type": "MissingGroundedSummaryError",
+                "attempt_count": 2,
+            },
+        }
+    }
+
+    first = _build_cv_generation_failure_diagnostic(
+        generation_result=failure, cv_generation_trace=None, llm_runtime_observations=[]
+    )
+    second = _build_cv_generation_failure_diagnostic(
+        generation_result=failure, cv_generation_trace=None, llm_runtime_observations=[]
+    )
+
+    assert first["code"] == "missing_summary"
+    assert first["source"] == "cv_generation"
+    assert first["diagnostic_ref"] == "50b14e8bc5332a7c"
+    assert first["attempt_count"] == 2
+    assert first["exception_type"] == "MissingGroundedSummaryError"
+    assert first["occurrence_id"] != second["occurrence_id"]
+
+
+@pytest.mark.parametrize("occurrence_id", ["é" * 32, "A" * 32, "a" * 31, "a" * 10000])
+def test_cv_generation_failure_diagnostic_replaces_malformed_occurrence_id(occurrence_id: str) -> None:
+    failure = {"error": {"facts": {"occurrence_id": occurrence_id}}}
+
+    diagnostic = _build_cv_generation_failure_diagnostic(
+        generation_result=failure, cv_generation_trace=None, llm_runtime_observations=[]
+    )
+
+    assert re.fullmatch(r"[0-9a-f]{32}", diagnostic["occurrence_id"])
+    assert diagnostic["occurrence_id"] != occurrence_id
+    assert re.fullmatch(r"[0-9a-f]{16}", diagnostic["diagnostic_ref"])
+
+
+def test_cv_generation_failure_diagnostic_replaces_malformed_diagnostic_ref() -> None:
+    occurrence_id = "a" * 32
+    diagnostic = _build_cv_generation_failure_diagnostic(
+        generation_result={"error": {"facts": {"occurrence_id": occurrence_id, "diagnostic_ref": "G" * 100}}},
+        cv_generation_trace=None,
+        llm_runtime_observations=[],
+    )
+
+    assert diagnostic["occurrence_id"] == occurrence_id
+    assert diagnostic["diagnostic_ref"] == hashlib.sha256(occurrence_id.encode("ascii")).hexdigest()[:16]
+
+
+@pytest.mark.parametrize("source", ["unsafe source", "bad/source", "é" * 10])
+def test_cv_generation_failure_diagnostic_replaces_unsafe_source(source: str) -> None:
+    diagnostic = _build_cv_generation_failure_diagnostic(
+        generation_result={"error": {"source": source}},
+        cv_generation_trace=None,
+        llm_runtime_observations=[],
+    )
+
+    assert diagnostic["source"] == "cv_generation"
 from fitcv.rule_filter import DEFAULT_SELECTED_RULE_FILTERS
 
 
@@ -4355,6 +4424,13 @@ def test_run_pipeline_emits_cv_generation_item_observation_for_generation_failed
     failure_diagnostic = result_events[-1][3]["output_snapshot"]["failure_diagnostic"]
     assert failure_diagnostic["stage"] == "generation"
     assert failure_diagnostic["code"] == "routing_invalid"
+    assert failure_diagnostic["source"] == "cv_generation"
+    assert failure_diagnostic["attempt_count"] == 1
+    assert len(failure_diagnostic["occurrence_id"]) == 32
+    projected_failure = pipeline_result["cv_generation_debug_records"][0]["failure_diagnostic"]
+    assert projected_failure["source"] == "cv_generation"
+    assert projected_failure["occurrence_id"] == failure_diagnostic["occurrence_id"]
+    assert projected_failure["attempt_count"] == 1
     assert len(failure_diagnostic["diagnostic_ref"]) == 16
     assert failure_diagnostic["provider"]["status"] == 400
     assert failure_diagnostic["provider"]["request_id"] == "trace-http"
@@ -5384,7 +5460,12 @@ def test_run_pipeline_cv_generation_parallel_completion_preserves_deterministic_
             if generation_calls[job_url] == 1:
                 failed = _agentic_generation_result(
                     status="generation_failed",
-                    error={"stage": "parse", "code": "malformed_json", "message": "malformed JSON"},
+                    error={
+                        "stage": "parse",
+                        "failure_code": "malformed_json",
+                        "message": "malformed JSON",
+                        "facts": {"occurrence_id": "a" * 32, "attempt_count": 2},
+                    },
                     job_url=job_url,
                     job_title=str(job.get("title") or job.get("job_title") or ""),
                 )
@@ -5449,9 +5530,12 @@ def test_run_pipeline_cv_generation_parallel_completion_preserves_deterministic_
     assert failed_record["pipeline_retry_count"] == 0
     assert failed_record["failure_diagnostic"]["code"] == "malformed_json"
     assert len(failed_record["failure_diagnostic"]["diagnostic_ref"]) == 16
+    assert failed_record["failure_diagnostic"]["occurrence_id"] == "a" * 32
+    assert failed_record["failure_diagnostic"]["attempt_count"] == 2
     assert failed_record["error"]["scope"] == "item"
     assert failed_record["error"]["retryable"] is False
-    assert failed_record["error"]["facts"]["attempt_count"] == 1
+    assert failed_record["error"]["facts"]["attempt_count"] == 2
+    assert failed_record["error"]["facts"]["occurrence_id"] == "a" * 32
     assert settled_urls == [job_b["job_url"]]
     assert generation_calls == {job_a["job_url"]: 1, job_b["job_url"]: 1}
     complete_event = next(event for event in reporter.events if event[0] == "pipeline_compute_complete")

@@ -7729,7 +7729,11 @@ def test_persist_pipeline_snapshot_preserves_bounded_failure_diagnostic() -> Non
                     "failure_diagnostic": {
                         "stage": "generation",
                         "code": "adapter_http_error",
+                        "source": "cv_generation",
                         "diagnostic_ref": "a1b2c3d4e5f60708",
+                        "occurrence_id": "c" * 32,
+                        "attempt_count": 2,
+                        "exception_type": "ValueError",
                         "provider": {"status": 400, "request_id": "trace-http"},
                     },
                     "job_outcome": {
@@ -7750,7 +7754,11 @@ def test_persist_pipeline_snapshot_preserves_bounded_failure_diagnostic() -> Non
     assert hydrated["evidence"]["failure_diagnostic"] == {
         "stage": "generation",
         "code": "adapter_http_error",
+        "source": "cv_generation",
         "diagnostic_ref": "a1b2c3d4e5f60708",
+        "occurrence_id": "c" * 32,
+        "attempt_count": 2,
+        "exception_type": "ValueError",
         "provider": {"status": 400, "request_id": "trace-http"},
     }
 
@@ -8526,6 +8534,38 @@ def test_cv_generation_artifact_schema_and_metadata_only_storage(tmp_path: Path)
         columns = {row[1] for row in conn.execute("PRAGMA table_info(cv_generation_artifacts)")}
         assert "markdown_text" not in columns
         assert conn.execute("SELECT COUNT(*) FROM cv_generation_artifacts").fetchone()[0] == 1
+
+
+def test_cv_generation_artifact_preserves_prose_visibility_failure_for_proof_verifier(tmp_path: Path) -> None:
+    from fitcv_cp.run_artifact_contracts import verify_render_proof
+
+    database_path = tmp_path / "prose-visibility.sqlite3"
+    pdf_bytes = b"%PDF-1.7\nartifact fixture\n"
+    render = {
+        "renderer_contract_version": "mycvs_external_render_v1",
+        "template_sha256": "a" * 64,
+        "render_config_fingerprint": "b" * 64,
+        "artifact_checksum": hashlib.sha256(pdf_bytes).hexdigest(),
+        "content_sha256": "c" * 64,
+        "render_status": "fail",
+        "page_count": 1,
+        "page_fit_status": "pass",
+        "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
+        "external_release_status": "pass",
+        "expected_text_status": "pass",
+        "record_visibility_status": "pass",
+        "prose_visibility_status": "fail",
+    }
+    saved = sqlite_store.insert_cv_generation_artifact(
+        _cv_generation_artifact_row(tmp_path, render=render), database_path=database_path
+    )
+
+    assert saved["render"]["prose_visibility_status"] == "fail"
+    verification = verify_render_proof(
+        saved["render"], content_checksum="c" * 64, artifact_bytes=pdf_bytes
+    )
+    assert verification.verified is False
+    assert verification.reason == "visibility_check_failed"
 
 
 def test_cv_generation_artifact_idempotent_replay_and_conflict(tmp_path: Path) -> None:

@@ -4191,11 +4191,27 @@ def test_build_cv_generation_debug_payload_sanitizes_failure_diagnostics() -> No
                         "error": {
                             "stage": "cv_generation",
                             "code": "generation_failed",
+                                "source": "cv_generation",
                             "message": "provider secret and full prompt",
                             "facts": {
                                 "detail": "profile and CV content",
                                 "provider_payload": "raw provider body",
+                                "diagnostic_ref": "a1b2c3d4e5f60708",
+                                "detail_length": 36,
+                                "exception_type": "ValueError",
+                                "attempt_count": 2,
+                                "occurrence_id": "a" * 32,
                             },
+                        },
+                        "failure_diagnostic": {
+                            "stage": "generation",
+                            "code": "missing_summary",
+                            "source": "mycvs_renderer",
+                            "diagnostic_ref": "a1b2c3d4e5f60708",
+                            "occurrence_id": "b" * 32,
+                            "attempt_count": 2,
+                            "exception_type": "MissingGroundedSummaryError",
+                            "private_path": "C:/private/candidate.yaml",
                         },
                         "error_message": "provider secret and full prompt",
                         "cv_generation_trace": {
@@ -4225,16 +4241,129 @@ def test_build_cv_generation_debug_payload_sanitizes_failure_diagnostics() -> No
     record = payload["debug_records"][0]
     assert record["error"] == record["error_summary"]
     assert record["error"]["code"] == "generation_failed"
+    assert record["error"]["source"] == "cv_generation"
+    assert record["error"]["facts"] == {
+        "diagnostic_ref": "a1b2c3d4e5f60708",
+        "detail_length": 36,
+        "exception_type": "ValueError",
+        "attempt_count": 2,
+        "occurrence_id": "a" * 32,
+    }
+    assert record["failure_diagnostic"] == {
+        "stage": "generation",
+        "code": "missing_summary",
+        "source": "mycvs_renderer",
+        "diagnostic_ref": "a1b2c3d4e5f60708",
+        "occurrence_id": "b" * 32,
+        "attempt_count": 2,
+        "exception_type": "MissingGroundedSummaryError",
+    }
     serialized = json.dumps(record)
     assert "provider secret" not in serialized
     assert "full prompt" not in serialized
     assert "raw provider body" not in serialized
+    assert "private_path" not in serialized
     assert record["cv_generation_trace"]["attempts"][0]["provider_diagnostics"] == {
         "request_id": "request-1",
         "payload_fingerprint": "a" * 64,
         "status": 400,
     }
     assert "error_message" not in record["cv_generation_trace"]["attempts"][0]
+
+
+def test_build_cv_generation_debug_payload_drops_malformed_failure_diagnostic_fields() -> None:
+    from types import SimpleNamespace
+
+    from fitcv_cp.worker_job import _build_cv_generation_debug_payload
+
+    payload = json.loads(
+        _build_cv_generation_debug_payload(
+            run_id="run-debug-failure-malformed",
+            run_record=SimpleNamespace(),
+            summary={
+                "cv_generation_debug_records": [
+                    {
+                        "status": "generation_failed",
+                        "failure_diagnostic": {
+                            "stage": "s" * 500,
+                            "code": {"invalid": "type"},
+                            "source": 17,
+                            "diagnostic_ref": "d" * 500,
+                            "exception_type": "E" * 500,
+                            "occurrence_id": "a" * 32,
+                            "attempt_count": 2,
+                        },
+                    }
+                ]
+            },
+            finished_at=datetime.datetime(2026, 10, 2, 10, 0, tzinfo=datetime.timezone.utc),
+        )
+    )
+
+    assert payload["debug_records"][0]["failure_diagnostic"] == {
+        "occurrence_id": "a" * 32,
+        "attempt_count": 2,
+    }
+
+
+@pytest.mark.parametrize("source", ["x" * 65, "bad source"])
+def test_build_cv_generation_debug_payload_bounds_failure_error_source(source: str) -> None:
+    from types import SimpleNamespace
+
+    from fitcv_cp.worker_job import _build_cv_generation_debug_payload
+
+    payload = json.loads(
+        _build_cv_generation_debug_payload(
+            run_id="run-debug-failure-source",
+            run_record=SimpleNamespace(),
+            summary={"cv_generation_debug_records": [{"status": "generation_failed", "error": {"code": "timeout", "source": source}}]},
+            finished_at=datetime.datetime(2026, 10, 2, 10, 0, tzinfo=datetime.timezone.utc),
+        )
+    )
+
+    assert payload["debug_records"][0]["error"]["source"] == "cv_generation"
+
+
+def test_build_cv_generation_debug_payload_uses_failure_code_when_error_code_is_missing() -> None:
+    from types import SimpleNamespace
+
+    from fitcv_cp.worker_job import _build_cv_generation_debug_payload
+
+    payload = json.loads(
+        _build_cv_generation_debug_payload(
+            run_id="run-debug-failure-code",
+            run_record=SimpleNamespace(),
+            summary={"cv_generation_debug_records": [{"status": "generation_failed", "error": {"failure_code": "timeout"}}]},
+            finished_at=datetime.datetime(2026, 10, 2, 10, 0, tzinfo=datetime.timezone.utc),
+        )
+    )
+
+    assert payload["debug_records"][0]["error"]["code"] == "timeout"
+
+
+@pytest.mark.parametrize("diagnostic_ref", ["a" * 15, "A" * 16, "g" * 16, "a" * 100])
+def test_build_cv_generation_debug_payload_drops_malformed_diagnostic_ref(diagnostic_ref: str) -> None:
+    from types import SimpleNamespace
+
+    from fitcv_cp.worker_job import _build_cv_generation_debug_payload
+
+    payload = json.loads(
+        _build_cv_generation_debug_payload(
+            run_id="run-debug-invalid-diagnostic-ref",
+            run_record=SimpleNamespace(),
+            summary={
+                "cv_generation_debug_records": [
+                    {
+                        "status": "generation_failed",
+                        "error": {"code": "timeout", "facts": {"diagnostic_ref": diagnostic_ref}},
+                    }
+                ]
+            },
+            finished_at=datetime.datetime(2026, 10, 2, 10, 0, tzinfo=datetime.timezone.utc),
+        )
+    )
+
+    assert "diagnostic_ref" not in payload["debug_records"][0]["error"]["facts"]
 
 
 def test_build_cv_generation_debug_payload_preserves_effort_and_page_fit_telemetry() -> None:

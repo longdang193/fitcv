@@ -46,8 +46,8 @@ Desired experience follows attached visual references: five navigation stages (`
 22. **Preserve per-job failure attribution.** Keep each job's responsible stage and sanitized stable reason category in its outcome and diagnostics. Aggregate counts may summarize outcomes but must not collapse handoff rejection, generation exceptions, renderer visibility failures, and review-required validation into one opaque cause.
 23. **Reconcile persisted summaries with terminal job outcomes.** Per-job stage results and review events are the source facts; materialized run/stage summaries must count the same jobs and keep passed, failed, and review-required mutually exclusive. Never synthesize passed CV Analysis outcomes for jobs that failed direct handoff or omit review-required jobs from generation totals.
 24. **Explain download failures safely.** When a format request fails after being offered, use the existing typed API error contract to show an accessible, sanitized error. Do not expose stack traces, filesystem paths, or raw internal diagnostics.
-25. **Preserve per-event failure evidence safely.** Generation and renderer failures retain stable safe source/category codes, counts, and restricted trace correlation through persistence and run artifact projection. Do not hash only an exception class when distinct failures need attribution; never expose raw tracebacks, filesystem paths, or private content to users.
-26. **Classify visibility failures before generic render failures.** A completed render rejected by visibility proof is reported as a visibility failure, not a generic render failure. Visibility matching may normalize only demonstrated harmless formatting differences and must retain negative checks for missing substantive content.
+25. **Preserve per-event failure evidence safely.** Generation and renderer failures retain stable safe cause/source codes, per-event occurrence identity, attempt counts, and restricted trace correlation through persistence and run artifact projection, with conservative compatibility for legacy records. Do not identify distinct failures only by exception class; never expose raw tracebacks, filesystem paths, or private content to users.
+26. **Classify visibility failures before generic render failures.** A completed render rejected by visibility proof is reported as a visibility failure, not a generic render failure. Verify precedence when both `render_status=fail` and visibility status is failed. Visibility matching may normalize only demonstrated harmless formatting differences and must retain negative checks for missing substantive content.
 
 ## Risks / Trade-offs
 
@@ -65,10 +65,10 @@ Desired experience follows attached visual references: five navigation stages (`
 - **Rank-limit drift rejects eligible jobs** → derive the handoff contract's maximum from the effective run setting and test boundary ranks on every supported route.
 - **Incident totals hide distinct causes** → retain stage-specific per-job diagnostics and leave any untraced generation or renderer failures unresolved until logs and records establish their cause.
 - **Materialized stage totals disagree with job records** → build summaries from authoritative per-job outcomes and assert reconciled denominators for partial success, review-required, and failed jobs.
-- **Reviewer hypotheses overstate incident evidence** → compare both reviews with authoritative per-attempt records; keep the exact cause unresolved when raw input or physical PDF evidence is unavailable.
+- **Reviewer hypotheses overstate incident evidence** → compare both reviews with authoritative per-attempt records; report the grounded-Summary guard as the confirmed immediate ValueError cause while leaving the source Summary values and physical PDF evidence unresolved.
 - **Safe diagnostics collapse distinct failures** → persist bounded safe error categories and counts per event with restricted correlation, while excluding raw provider text and tracebacks from public projections.
 
 ## Open Questions
 
-- The run evidence does not explain the five generation `ValueError` outcomes or establish whether the five `renderer_visibility_failed` outcomes were bad PDFs or checker mismatches; task 1.8 must trace them before those causes are treated as defects or closed.
+- The run evidence identifies the immediate missing/placeholder Summary guard for the five ValueErrors but does not expose their source Summary values. The physical PDF appearance for the five visibility rejections is also unavailable, so bad output versus checker mismatch remains unresolved.
 - During implementation, confirm existing archive/storage helpers and current regeneration surface from source; preserve current behavior where they differ from review assumptions.

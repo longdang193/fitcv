@@ -471,9 +471,10 @@ def test_final_artifact_acceptance_requires_native_one_page_proof() -> None:
             "page_fit_status": "pass",
             "artifact_checksum": hashlib.sha256(pdf_bytes).hexdigest(),
             "content_sha256": "c" * 64,
-            "template_sha256": "t" * 64,
-            "render_config_fingerprint": "r" * 64,
+                "template_sha256": "a" * 64,
+                "render_config_fingerprint": "b" * 64,
             "renderer_contract_version": "fitcv_native_render_v1",
+                "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
         },
         artifact_bytes=pdf_bytes,
     )
@@ -2860,6 +2861,22 @@ def test_mycvs_v1_serializer_is_deterministic_and_validates_checksum() -> None:
     assert "mycvs_v1_audit:" in rendered
     assert "content_sha256=" in rendered
     assert validate_mycvs_v1_markdown(rendered)["handoff"] == "handoff-1"
+
+
+def test_mycvs_v1_missing_summary_has_a_safe_cause_code() -> None:
+    document = build_empty_structured_cv(
+        jd={"title": "Analyst"},
+        profile={"name": "Test Candidate"},
+        config={"cv": {"preset": "mycvs", "renderer": {"strategy": "mycvs_v1"}}},
+        fit_classification="strong",
+    )
+    document["handoff_fingerprint"] = "handoff-1"
+    document["sections"]["summary"] = {"text": ""}
+
+    with pytest.raises(ValueError) as raised:
+        serialize_mycvs_v1(document)
+
+    assert getattr(raised.value, "diagnostic_code", None) == "missing_summary"
 
 
 @pytest.mark.parametrize("composition_backed", [False, True])

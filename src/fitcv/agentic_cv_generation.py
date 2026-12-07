@@ -1692,6 +1692,7 @@ def _safe_failure_error(*, stage: str, code: str, detail: Any = None, exc_type: 
         "stage": stage,
         "code": diagnostic["code"],
         "diagnostic_code": diagnostic["diagnostic_code"],
+        "source": diagnostic["source"],
         "facts": cast(dict[str, Any], diagnostic["facts"]),
     }
 
@@ -4214,10 +4215,15 @@ def _generate_fresh_from_analysis(
             )
             failure_error = _safe_failure_error(
                 stage=str(getattr(exc, "failure_stage", None) or failure_stage),
-                code=str(runtime_code or getattr(exc, "failure_code", None) or "generation_failed"),
+                code=str(runtime_code or getattr(exc, "diagnostic_code", None) or getattr(exc, "failure_code", None) or "generation_failed"),
                 detail=exc,
                 exc_type=type(exc).__name__,
             )
+            failure_error["facts"] = {
+                **dict(failure_error.get("facts") or {}),
+                "occurrence_id": uuid.uuid4().hex,
+                "attempt_count": len(trace_payload["attempts"]),
+            }
             latest_attempt.setdefault("error_stage", failure_error["stage"])
             latest_attempt.pop("error_message", None)
             latest_attempt["error_code"] = failure_error["code"]

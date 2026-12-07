@@ -80,6 +80,12 @@ Each semantic round SHALL consist of one Composer draft, lightweight Markdown ch
 - **AND** marks the output review-required rather than accepted
 - **AND** does not replace a prior accepted downloadable version
 
+#### Scenario: Repair attempt fails after a usable draft exists
+- **WHEN** a repair retry fails after a prior Composer draft completed
+- **THEN** the most recent usable draft and its attempt identity remain recoverable with a safe failure category
+- **AND** the failed repair output is not treated as complete
+- **AND** no unvalidated draft is published as the accepted canonical CV
+
 #### Scenario: Workflow terminates after a completed unresolved draft
 - **WHEN** a technical failure, cancellation, or checkpoint boundary ends a run after a Composer draft completed but before acceptance
 - **THEN** the latest completed draft, round/attempt identity, validation outcome, and sanitized feedback remain recoverable
@@ -161,8 +167,9 @@ Generation and renderer failures SHALL retain enough safe per-event evidence to 
 
 #### Scenario: Similar exceptions occur on separate attempts
 - **WHEN** multiple generation attempts raise exceptions of the same class
-- **THEN** each persisted failure retains its safe source/category and occurrence identity
+- **THEN** each persisted failure retains its safe cause/source code, occurrence identity, and attempt count
 - **AND** diagnostics do not identify every event only by exception class or a shared class-only hash
+- **AND** legacy records lacking the new fields remain readable with conservative unknown values
 
 #### Scenario: Diagnostics are projected to run artifacts
 - **WHEN** a run failure summary is exported or presented
@@ -174,10 +181,11 @@ Generation and renderer failures SHALL retain enough safe per-event evidence to 
 A completed PDF render rejected by visibility verification SHALL retain a visibility-specific status and reason through persistence and artifact projection, distinct from conversion failure or PDF integrity failure.
 
 #### Scenario: PDF visibility verification rejects a completed render
-- **WHEN** conversion and PDF integrity checks succeed but structured visibility verification fails
+- **WHEN** structured visibility verification fails, including when `render_status=fail` is also present
 - **THEN** the outcome is classified as a visibility failure
 - **AND** its safe visibility error category remains available to operators
 - **AND** missing substantive content continues to fail verification
+- **AND** demonstrated harmless punctuation or layout differences are normalized only when they do not conceal missing content
 
 #### Scenario: Non-visibility render failure occurs
 - **WHEN** PDF conversion or integrity verification fails before visibility verification

@@ -15251,6 +15251,7 @@ _ARTIFACT_RENDER_KEYS = {
     "source_markdown_artifact_id", "source_markdown_checksum",
     "reference_layout_status", "reference_pdf_sha256", "reference_layout_fingerprint",
     "external_release_status", "expected_text_status", "record_visibility_status",
+    "prose_visibility_status",
     "source_markdown_artifact_id", "source_markdown_checksum",
 }
 

@@ -1683,30 +1683,46 @@ def _build_cv_generation_debug_payload(
         code = str(
             raw_error.get("code")
             or raw_error.get("diagnostic_code")
+            or raw_error.get("failure_code")
             or record.get("error_code")
             or record.get("status")
             or "generation_failed"
         ).strip()
         raw_facts = raw_error.get("facts") if isinstance(raw_error.get("facts"), dict) else {}
         safe_facts: dict[str, Any] = {}
-        for key in ("diagnostic_ref", "detail_length", "exception_type", "field", "expected_type", "observed_type"):
+        for key in ("diagnostic_ref", "detail_length", "exception_type", "field", "expected_type", "observed_type", "attempt_count", "occurrence_id"):
             value = raw_facts.get(key)
             if value is None:
                 continue
-            if key == "detail_length":
+            if key == "diagnostic_ref":
+                if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{16}", value):
+                    safe_facts[key] = value
+                continue
+            if key in {"detail_length", "attempt_count"}:
                 if isinstance(value, int) and not isinstance(value, bool):
                     safe_facts[key] = max(0, value)
                 continue
+            if key == "occurrence_id":
+                if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value):
+                    safe_facts[key] = value
+                continue
             safe_facts[key] = str(value)[:128]
+        raw_source = raw_error.get("source")
+        source = (
+            raw_source
+            if isinstance(raw_source, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", raw_source)
+            else "cv_generation"
+        )
         diagnostic = normalize_diagnostic(
             code=code,
-            source=str(raw_error.get("source") or "cv_generation"),
+            source=source,
             facts=safe_facts,
         )
         return {
             "stage": str(raw_error.get("stage") or "cv_generation")[:64],
             "code": diagnostic["code"],
             "diagnostic_code": diagnostic["diagnostic_code"],
+            "source": diagnostic["source"],
             "facts": diagnostic["facts"],
         }
 
@@ -1735,6 +1751,7 @@ def _build_cv_generation_debug_payload(
             "page_fit_status", "render_acceptance", "render_proof_rejection_reason",
             "ranking_fit_label", "reranker_fit_label", "error", "error_summary",
             "cv_generation_trace",
+            "failure_diagnostic",
         }
         if status == "validation_failed":
             # Validation failures retain the generated draft for operator review.
@@ -1744,6 +1761,37 @@ def _build_cv_generation_debug_payload(
         if safe_error is not None:
             sanitized["error"] = safe_error
             sanitized["error_summary"] = safe_error
+        raw_diagnostic = record.get("failure_diagnostic")
+        if isinstance(raw_diagnostic, dict):
+            safe_diagnostic: dict[str, Any] = {}
+            for key, pattern in (
+                ("stage", r"[A-Za-z0-9_.:-]{1,64}"),
+                ("code", r"[A-Za-z0-9_.-]{1,100}"),
+                ("source", r"[A-Za-z0-9_.:-]{1,64}"),
+                ("diagnostic_ref", r"[0-9a-f]{16}"),
+                ("exception_type", r"[A-Za-z_][A-Za-z0-9_.]{0,63}"),
+            ):
+                value = raw_diagnostic.get(key)
+                if isinstance(value, str) and re.fullmatch(pattern, value):
+                    safe_diagnostic[key] = value
+            occurrence_id = str(raw_diagnostic.get("occurrence_id") or "")
+            if re.fullmatch(r"[0-9a-f]{32}", occurrence_id):
+                safe_diagnostic["occurrence_id"] = occurrence_id
+            attempt_count = raw_diagnostic.get("attempt_count")
+            if isinstance(attempt_count, int) and not isinstance(attempt_count, bool):
+                safe_diagnostic["attempt_count"] = max(0, attempt_count)
+            provider = raw_diagnostic.get("provider")
+            if isinstance(provider, dict):
+                safe_provider = {
+                    key: str(provider[key])[:128]
+                    for key in ("request_id", "payload_fingerprint")
+                    if isinstance(provider.get(key), str)
+                }
+                if isinstance(provider.get("status"), int) and not isinstance(provider.get("status"), bool):
+                    safe_provider["status"] = provider["status"]
+                if safe_provider:
+                    safe_diagnostic["provider"] = safe_provider
+            sanitized["failure_diagnostic"] = safe_diagnostic
         if "render_acceptance" in sanitized:
             sanitized["render_acceptance"] = _sanitized_render_acceptance(
                 sanitized.get("render_acceptance")

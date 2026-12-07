@@ -43,7 +43,7 @@ class CVOutcomeKind(str, Enum):
 _BLOCKING_DIAGNOSTIC_CODES: Final[frozenset[str]] = frozenset({
     "provider_error", "timeout", "empty_output", "template_violation",
     "markdown_structure_violation", "grounding_failed", "validation_failed", "pdf_render_failed",
-    "unsupported_claim", "cv_persistence_failed", "persistence_failed",
+    "unsupported_claim", "cv_persistence_failed", "persistence_failed", "missing_summary",
 })
 
 _MAX_DIAGNOSTIC_TEXT_CHARS: Final[int] = 256
@@ -125,6 +125,7 @@ _DIAGNOSTIC_DEFINITIONS: tuple[DiagnosticDefinition, ...] = (
     _diagnostic_definition("unsupported_skill_claim", DiagnosticCategory.PROVENANCE, producer="validator", precedence=20),
     _diagnostic_definition("skill_projection_mismatch", DiagnosticCategory.PROJECTION, producer="validator", precedence=30),
     _diagnostic_definition("validation_failed", DiagnosticCategory.VALIDATION, producer="validator", precedence=40),
+    _diagnostic_definition("missing_summary", DiagnosticCategory.VALIDATION, producer="mycvs_renderer", precedence=39),
     _diagnostic_definition("grounding_failed", DiagnosticCategory.VALIDATION, producer="validator", precedence=41),
     _diagnostic_definition("unsupported_claim", DiagnosticCategory.PROVENANCE, producer="validator", precedence=42),
     _diagnostic_definition("page_fit_failed", DiagnosticCategory.ARTIFACT, producer="acceptance", precedence=50),

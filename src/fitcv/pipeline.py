@@ -49,6 +49,7 @@ import logging
 import hashlib
 import json
 import os
+import re
 import tempfile
 import time
 import uuid
@@ -1311,6 +1312,9 @@ def _build_export_results(
                     "failure_stage": failure_diagnostic.get("stage"),
                     "failure_code": failure_diagnostic.get("code"),
                     "failure_diagnostic_ref": failure_diagnostic.get("diagnostic_ref"),
+                    "failure_source": failure_diagnostic.get("source"),
+                    "failure_occurrence_id": failure_diagnostic.get("occurrence_id"),
+                    "failure_attempt_count": failure_diagnostic.get("attempt_count"),
                 }
                 if failure_diagnostic
                 else {}
@@ -2743,15 +2747,32 @@ def _build_cv_generation_failure_diagnostic(
     code = str(
         error_payload.get("code")
         or error_payload.get("diagnostic_code")
+        or error_payload.get("failure_code")
         or generation_result.get("status")
         or "generation_failed"
     ).strip() or "generation_failed"
     stage = "".join(char if char.isalnum() or char in "._-" else "_" for char in stage)[:64] or "generation"
     code = "".join(char if char.isalnum() or char in "._-" else "_" for char in code)[:64] or "generation_failed"
-    facts = error_payload.get("facts")
-    diagnostic_ref = str(facts.get("diagnostic_ref") or "")[:16] if isinstance(facts, Mapping) else ""
+    raw_facts = error_payload.get("facts")
+    facts = raw_facts if isinstance(raw_facts, Mapping) else {}
+    raw_occurrence_id = facts.get("occurrence_id")
+    occurrence_id = (
+        raw_occurrence_id
+        if isinstance(raw_occurrence_id, str) and re.fullmatch(r"[0-9a-f]{32}", raw_occurrence_id)
+        else uuid.uuid4().hex
+    )
+    raw_diagnostic_ref = facts.get("diagnostic_ref")
+    diagnostic_ref = (
+        raw_diagnostic_ref
+        if isinstance(raw_diagnostic_ref, str) and re.fullmatch(r"[0-9a-f]{16}", raw_diagnostic_ref)
+        else ""
+    )
     if not diagnostic_ref:
-        diagnostic_ref = hashlib.sha256(f"{stage}:{code}".encode("utf-8")).hexdigest()[:16]
+        diagnostic_ref = hashlib.sha256(occurrence_id.encode("ascii")).hexdigest()[:16]
+    trace_summary = dict(dict(cv_generation_trace or {}).get("input_summary") or {})
+    attempt_count = facts.get("attempt_count", trace_summary.get("attempt_count"))
+    if not isinstance(attempt_count, int) or isinstance(attempt_count, bool) or attempt_count < 0:
+        attempt_count = 1
 
     provider_diagnostics: dict[str, Any] = {}
     attempts = list(dict(cv_generation_trace or {}).get("attempts") or [])
@@ -2776,11 +2797,22 @@ def _build_cv_generation_failure_diagnostic(
         value = provider_diagnostics.get(key)
         if isinstance(value, str) and value.strip():
             safe_provider[key] = value.strip()[:128]
+    raw_source = error_payload.get("source")
+    source = (
+        raw_source
+        if isinstance(raw_source, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", raw_source)
+        else "cv_generation"
+    )
     diagnostic = {
         "stage": stage,
         "code": code,
+        "source": source,
         "diagnostic_ref": diagnostic_ref,
+        "occurrence_id": occurrence_id,
+        "attempt_count": attempt_count,
     }
+    if facts.get("exception_type"):
+        diagnostic["exception_type"] = str(facts["exception_type"])[:64]
     if safe_provider:
         diagnostic["provider"] = safe_provider
     return diagnostic
@@ -5496,7 +5528,9 @@ def run_pipeline(
             job_cv_generation_trace = cast(dict[str, Any] | None, state["job_cv_generation_trace"])
             generation_attempt_count = int(state.get("generation_attempt_count") or 1)
 
-            diagnostic_ref = hashlib.sha256(type(exc).__name__.encode("utf-8")).hexdigest()[:16]
+            occurrence_id = uuid.uuid4().hex
+            diagnostic_code = str(getattr(exc, "diagnostic_code", None) or "generation_failed")
+            diagnostic_ref = hashlib.sha256(occurrence_id.encode("ascii")).hexdigest()[:16]
             logger.error(
                 "[run_id=%s] CV generation failed for %s (exception_type=%s, diagnostic_ref=%s)",
                 run_id,
@@ -5526,13 +5560,15 @@ def run_pipeline(
                 "validation": validation_initial or {"valid": False, "missing_sections": []},
                 "error": {
                     "stage": "generation",
-                    "code": "generation_failed",
-                    "diagnostic_code": "generation_failed",
+                    "code": diagnostic_code,
+                    "diagnostic_code": diagnostic_code,
+                    "source": "pipeline_cv_generation",
                     "scope": "item",
                     "retryable": False,
                     "facts": {
                         "diagnostic_ref": diagnostic_ref,
                         "exception_type": type(exc).__name__,
+                        "occurrence_id": occurrence_id,
                         "attempt_count": generation_attempt_count,
                     },
                 },
@@ -5556,7 +5592,9 @@ def run_pipeline(
                     failure_error["scope"] = "item"
                     failure_error["retryable"] = False
                     failure_facts = dict(failure_error.get("facts") or {})
-                    failure_facts.update({"diagnostic_ref": diagnostic_ref, "attempt_count": generation_attempt_count})
+                    failure_facts.setdefault("diagnostic_ref", diagnostic_ref)
+                    failure_facts.setdefault("occurrence_id", occurrence_id)
+                    failure_facts.setdefault("attempt_count", generation_attempt_count)
                     failure_error["facts"] = failure_facts
                     failure_result["error"] = failure_error
             state["canonical_result"] = failure_result

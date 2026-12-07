@@ -670,6 +670,7 @@ _RENDER_ACCEPTANCE_SAFE_FIELDS = frozenset(
         "page_geometry", "native_page_geometry", "final_artifact_contract_version",
         "handoff_fingerprint", "converter_revision", "stylesheet_revision", "external_renderer_requested",
         "external_release_status", "expected_text_status", "record_visibility_status",
+        "prose_visibility_status",
         "reference_layout_status", "reference_pdf_sha256", "reference_layout_fingerprint",
         "diagnostic_code", "error_code", "render_proof_status", "render_proof_rejection_reason",
     }
@@ -762,6 +763,7 @@ def _render_acceptance_is_verified(value: Any) -> bool:
             and str(value.get("external_release_status") or "").strip().lower() == "pass"
             and str(value.get("expected_text_status") or "").strip().lower() == "pass"
             and str(value.get("record_visibility_status") or "").strip().lower() == "pass"
+            and str(value.get("prose_visibility_status") or "").strip().lower() == "pass"
         )
     return (
         bool(str(value.get("content_sha256") or "").strip())
@@ -815,8 +817,12 @@ def verify_render_proof(
         for field in ("template_sha256", "render_config_fingerprint")
     ):
         return RenderProofVerification(False, "renderer_identity_mismatch")
-    if str(value.get("render_status") or "").strip().lower() != "pass":
-        return RenderProofVerification(False, "render_check_failed")
+    if renderer_contract_version == MYCVS_EXTERNAL_RENDER_CONTRACT_VERSION:
+        if any(
+            str(value.get(field) or "").strip().lower() == "fail"
+            for field in ("external_release_status", "expected_text_status")
+        ):
+            return RenderProofVerification(False, "render_check_failed")
     try:
         raw_page_count = value.get("page_count")
         numeric_page_count = float(raw_page_count or 0)
@@ -855,18 +861,20 @@ def verify_render_proof(
         geometry_passes = False
     if not geometry_passes:
         return RenderProofVerification(False, "page_check_failed")
+    if (
+        renderer_contract_version == MYCVS_EXTERNAL_RENDER_CONTRACT_VERSION
+        and any(
+            str(value.get(field) or "").strip().lower() == "fail"
+            for field in ("record_visibility_status", "prose_visibility_status")
+        )
+    ):
+        return RenderProofVerification(False, "visibility_check_failed")
+    if str(value.get("render_status") or "").strip().lower() != "pass":
+        return RenderProofVerification(False, "render_check_failed")
     try:
         proof_complete = _render_acceptance_is_verified(value)
     except (OverflowError, TypeError, ValueError):
         return RenderProofVerification(False, "incomplete_proof")
-    if renderer_contract_version == MYCVS_EXTERNAL_RENDER_CONTRACT_VERSION:
-        if any(
-            str(value.get(field) or "").strip().lower() == "fail"
-            for field in ("external_release_status", "expected_text_status")
-        ):
-            return RenderProofVerification(False, "render_check_failed")
-        if str(value.get("record_visibility_status") or "").strip().lower() == "fail":
-            return RenderProofVerification(False, "visibility_check_failed")
     if not proof_complete:
         return RenderProofVerification(False, "incomplete_proof")
     if content_checksum is not None and str(value.get("content_sha256") or "").strip().lower() != str(content_checksum).strip().lower():

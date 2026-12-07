@@ -1382,6 +1382,7 @@ def test_generation_failure_preserves_repair_history_when_provider_retry_raises(
             },
         },
     }
+    captured_attempts = []
     with patch.object(
         generation_module,
         "_build_fallback_provider_generator",
@@ -1398,9 +1399,13 @@ def test_generation_failure_preserves_repair_history_when_provider_retry_raises(
             analysis,
             _minimal_profile(),
             {**_minimal_config(), "cv_generation_repair_arm": "local_first"},
+            artifact_capture=captured_attempts.append,
         )
 
     assert result["status"] == "generation_failed"
+    assert captured_attempts[0]["attempt_kind"] == "initial"
+    assert captured_attempts[0]["structured_cv"] == structured_cv
+    assert captured_attempts[0]["markdown"] == "# CV"
     repair_summary = result["cv_generation_trace"]["repair_summary"]
     assert repair_summary["local_repair_attempted"] is True
     assert repair_summary["local_repair_failed"] is True
@@ -1415,6 +1420,28 @@ def test_generation_failure_preserves_repair_history_when_provider_retry_raises(
     savings = result["cv_generation_trace"]["efficiency_summary"]["savings"]
     assert savings["local_repair_attempted"] is True
     assert savings["local_repair_failed"] is True
+
+
+def test_missing_grounded_summary_cause_survives_generation_failure_projection() -> None:
+    from fitcv.cv_generator import MissingGroundedSummaryError
+
+    with patch.object(
+        generation_module,
+        "_execute_generation_attempt",
+        side_effect=MissingGroundedSummaryError("mycvs_v1 requires a grounded Summary"),
+    ):
+        result = generation_module._generate_fresh_from_analysis(
+            _minimal_analysis_record(),
+            _minimal_profile(),
+            _minimal_config(),
+        )
+
+    assert result["status"] == "generation_failed"
+    assert result["error"]["code"] == "missing_summary"
+    assert result["error"]["source"] == "cv_generation"
+    assert result["error"]["facts"]["detail_length"] == 36
+    assert result["error"]["facts"]["attempt_count"] == 1
+    assert len(result["error"]["facts"]["occurrence_id"]) == 32
 
 
 def test_merge_repaired_section_preserves_unrequested_sections() -> None:
