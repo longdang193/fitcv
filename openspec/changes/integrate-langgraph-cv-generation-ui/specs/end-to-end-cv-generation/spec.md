@@ -134,18 +134,21 @@ New-run CV Generation replay from Ranking and manual regeneration SHALL use the 
 - **THEN** the same LangGraph generation entry path and validation contract used by new pipeline runs are invoked
 - **AND** existing reservation, version lineage, idempotency, evaluation history, and per-job isolation are preserved
 
-#### Scenario: Legacy replay and regeneration preserve recorded workflow
+#### Scenario: Legacy replay preserves history without retired execution
 - **WHEN** replay, resume, or regeneration targets a stored run whose recorded workflow is legacy
-- **THEN** the operation preserves compatible recorded workflow semantics and stage identity
-- **AND** switching that run to LangGraph requires an explicit new attempt with a workflow snapshot and preserved reservation, version lineage, and idempotency
+- **THEN** historical records, stage identity, and artifact lineage remain readable
+- **AND** a new continuation uses canonical LangGraph only when authoritative Ranking inputs and required provenance are compatible
+- **AND** an incompatible or ambiguous checkpoint stops with actionable recovery guidance rather than executing retired CV Analysis or incumbent generation
+- **AND** a new generation attempt preserves reservation, version lineage, and idempotency
 
 ### Requirement: Historical stage identity remains readable
 Historical CV Analysis stage identifiers, persisted records, and failure outcomes SHALL remain decodable without renumbering or rewriting them. New failures SHALL be attributed to the stage that performed the failed operation.
 
-#### Scenario: Legacy checkpoint remains resumable
+#### Scenario: Legacy checkpoint remains readable
 - **WHEN** a historical checkpoint includes CV Analysis state
-- **THEN** the system decodes and resumes it using the recorded legacy semantics
-- **AND** preserves its stage identity, diagnostics, artifacts, and recovery behavior
+- **THEN** the system decodes and preserves its stage identity, diagnostics, artifacts, and historical recovery information
+- **AND** it continues only through canonical LangGraph when compatible authoritative Ranking inputs and provenance are available
+- **AND** otherwise it stops with actionable recovery guidance without executing the retired stage
 
 ### Requirement: New-run failures retain operation ownership
 For direct Ranking-to-CV Generation runs, failures SHALL be attributed to the stage that performed the failed operation, and one run-job failure SHALL NOT overwrite another run-job outcome.
@@ -317,7 +320,15 @@ CV Generation job rows SHALL keep Bookmark and expose PDF, MD, and ZIP downloads
 - **WHEN** an accepted canonical Markdown version has no downloadable PDF because conversion or proof failed
 - **THEN** an authorized recovery operation may rerun rendering and proof from that exact persisted Markdown version
 - **AND** it does not rerun Ranking, CV-generation agents, or other run-jobs
-- **AND** a verified PDF is attached to the same version identity, while failure preserves Markdown and safe diagnostics
+- **AND** a PDF is attached to the same version identity only after source-aware content proof, PDF integrity, identity, visibility, and page-fit checks pass
+- **AND** recovery cannot bypass a failed or inapplicable proof check
+- **AND** failure preserves Markdown and safe diagnostics
+
+#### Scenario: Inapplicable structured-prose proof does not hide missing Markdown content
+- **WHEN** the structured-prose proof dimension is inapplicable and the Markdown-native proof is missing or fails a substantive content check
+- **THEN** the actual PDF proof verifier rejects the PDF and it remains unavailable
+- **AND** accepted Markdown remains independently downloadable
+- **AND** a positive case with substantive Markdown content covered by the native check may pass without fabricating a structured-prose pass
 
 ### Requirement: PDF failures have actionable bounded diagnostics
 PDF rendering and proof failures SHALL retain enough sanitized evidence to distinguish conversion, resource, visibility, integrity, identity, and page-fit failures. Diagnostics MUST exclude secrets, private CV/profile content, raw tracebacks, and local paths.
@@ -381,7 +392,7 @@ Before a later Composer round or regeneration replaces a current draft, the syst
 - **AND** does not claim to reconstruct missing drafts
 
 ### Requirement: CV settings reflect effective workflow configuration
-The settings interface SHALL present active generation controls under CV Generation, omit retired CV Analysis and workflow-selection controls from new-run settings, default validated `cv.workflow.max_rounds` to 3, and snapshot the effective workflow identity and round limit for recovery. New runs SHALL use the canonical LangGraph workflow without a rollback selector; historical runs retain their recorded compatible semantics.
+The settings interface SHALL expose active CV Generation controls, omit retired analysis/workflow selectors, and default validated `cv.workflow.max_rounds` to 3. New runs use canonical LangGraph without rollback selection. Historical continuation follows the compatibility requirements below.
 
 #### Scenario: User changes maximum rounds
 - **WHEN** the user saves a valid maximum-round value
