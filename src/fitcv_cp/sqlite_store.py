@@ -5078,41 +5078,19 @@ def reconcile_candidate_profile_attempts(
     return {"abandoned": abandoned, "purged": purged}
 
 
-def _candidate_profile_resource(conn: sqlite3.Connection, profile_id: str) -> dict[str, Any] | None:
-    conn.row_factory = sqlite3.Row
-    row = conn.execute(
-        """
-        SELECT cp.*, pr.profile_revision_id, pr.revision AS profile_revision,
-               pr.profile_json, pr.checksum AS profile_checksum, pr.schema_revision
-        FROM candidate_profiles AS cp
-        LEFT JOIN candidate_profile_revisions AS pr
-          ON pr.candidate_profile_id = cp.candidate_profile_id
-               AND pr.revision = cp.revision
-        WHERE cp.candidate_profile_id = ?
-        """,
-        (profile_id,),
-    ).fetchone()
-    if row is None:
-        return None
-    profile = json.loads(row["profile_json"]) if row["profile_json"] else None
+def _build_candidate_profile_resource_dict(
+    row: sqlite3.Row,
+    *,
+    related_run_count: int,
+    attempt_id: str | None,
+    profile: dict[str, Any] | None,
+    has_profile: bool,
+    include_detail: bool,
+) -> dict[str, Any]:
+    """Assemble a Candidate Profile resource dict from a joined SQLite row."""
     display_name = row["profile_name"] or Path(row["original_filename"]).stem or "Unnamed profile"
     succeeded = row["creation_status"] == "succeeded"
     active = row["lifecycle"] == "active"
-    related_run_count = int(
-        conn.execute(
-            """SELECT COUNT(*) FROM run_inputs WHERE candidate_profile_id=?
-               OR candidate_profile_revision_id IN (
-                   SELECT profile_revision_id FROM candidate_profile_revisions
-                   WHERE candidate_profile_id=?
-               )""",
-            (profile_id, profile_id),
-        ).fetchone()[0]
-    )
-    attempt_row = conn.execute(
-        "SELECT attempt_id FROM candidate_profile_creation_attempts WHERE profile_id=?",
-        (profile_id,),
-    ).fetchone()
-    attempt_id = str(attempt_row[0]) if attempt_row is not None else None
     return {
         "profile_id": row["candidate_profile_id"],
         "profile_name": row["profile_name"],
@@ -5140,16 +5118,20 @@ def _candidate_profile_resource(conn: sqlite3.Connection, profile_id: str) -> di
             "archive": succeeded and active,
             "restore": succeeded and not active,
             "delete": succeeded and not active and related_run_count == 0,
-            "use_for_run": succeeded and active and profile is not None,
+            "use_for_run": succeeded and active and has_profile,
         },
         "revision": row["revision"],
-        "overview": profile,
-        "input": {
-            "original_filename": row["original_filename"],
-            "checksum": row["input_checksum"],
-            "byte_length": row["byte_length"],
-            "media_type": row["media_type"],
-        },
+        "overview": profile if include_detail else None,
+        "input": (
+            {
+                "original_filename": row["original_filename"],
+                "checksum": row["input_checksum"],
+                "byte_length": row["byte_length"],
+                "media_type": row["media_type"],
+            }
+            if include_detail
+            else None
+        ),
         "profile": (
             {
                 "profile_revision_id": row["profile_revision_id"],
@@ -5158,10 +5140,76 @@ def _candidate_profile_resource(conn: sqlite3.Connection, profile_id: str) -> di
                 "schema_version": row["schema_revision"],
                 "canonical": profile,
             }
-            if profile is not None
+            if include_detail and profile is not None
             else None
         ),
     }
+
+
+def _candidate_profile_resource(
+    conn: sqlite3.Connection,
+    profile_id: str,
+    *,
+    include_detail: bool = True,
+) -> dict[str, Any] | None:
+    """Build a Candidate Profile API resource, omitting large payloads when ``include_detail`` is false."""
+    conn.row_factory = sqlite3.Row
+    revision_columns = (
+        "pr.profile_json, pr.checksum AS profile_checksum, pr.schema_revision"
+        if include_detail
+        else """
+            CASE
+                WHEN pr.profile_json IS NOT NULL
+                 AND trim(pr.profile_json) != ''
+                 AND lower(trim(pr.profile_json)) != 'null'
+                THEN 1
+                ELSE 0
+            END AS has_profile
+        """
+    )
+    row = conn.execute(
+        f"""
+        SELECT cp.*, pr.profile_revision_id, pr.revision AS profile_revision,
+               {revision_columns}
+        FROM candidate_profiles AS cp
+        LEFT JOIN candidate_profile_revisions AS pr
+          ON pr.candidate_profile_id = cp.candidate_profile_id
+               AND pr.revision = cp.revision
+        WHERE cp.candidate_profile_id = ?
+        """,
+        (profile_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    profile = (
+        (json.loads(row["profile_json"]) if row["profile_json"] else None)
+        if include_detail
+        else None
+    )
+    has_profile = profile is not None if include_detail else bool(row["has_profile"])
+    related_run_count = int(
+        conn.execute(
+            """SELECT COUNT(*) FROM run_inputs WHERE candidate_profile_id=?
+               OR candidate_profile_revision_id IN (
+                   SELECT profile_revision_id FROM candidate_profile_revisions
+                   WHERE candidate_profile_id=?
+               )""",
+            (profile_id, profile_id),
+        ).fetchone()[0]
+    )
+    attempt_row = conn.execute(
+        "SELECT attempt_id FROM candidate_profile_creation_attempts WHERE profile_id=?",
+        (profile_id,),
+    ).fetchone()
+    attempt_id = str(attempt_row[0]) if attempt_row is not None else None
+    return _build_candidate_profile_resource_dict(
+        row,
+        related_run_count=related_run_count,
+        attempt_id=attempt_id,
+        profile=profile,
+        has_profile=has_profile,
+        include_detail=include_detail,
+    )
 
 
 def create_candidate_profile_attempt(
@@ -5279,38 +5327,105 @@ def query_candidate_profiles(
     if sort != "created_desc":
         raise ValueError("profile_sort_invalid")
     path = database_path or Path(_local_sqlite_path())
-    with _sqlite_connection(path) as conn:
-        _ensure_control_plane_schema(conn)
+    current_page = max(1, page)
+    with _sqlite_connection(path, read_only=True) as conn:
+        _require_control_plane_schema(conn)
+        conn.row_factory = sqlite3.Row
         params: list[Any] = [view]
-        where = ["lifecycle = ?"]
+        where = ["cp.lifecycle = ?"]
         if status:
-            where.append("creation_status = ?")
+            where.append("cp.creation_status = ?")
             params.append(status)
         normalized_search = search.strip().casefold()
         if normalized_search:
-            where.append("lower(candidate_profile_id || ' ' || coalesce(profile_name, '') || ' ' || original_filename) LIKE ?")
+            where.append(
+                "lower(cp.candidate_profile_id || ' ' || coalesce(cp.profile_name, '') || ' ' || cp.original_filename) LIKE ?"
+            )
             params.append(f"%{normalized_search}%")
         clause = " AND ".join(where)
-        total = int(conn.execute(f"SELECT COUNT(*) FROM candidate_profiles WHERE {clause}", params).fetchone()[0])
-        ids = conn.execute(
-            f"""
-            SELECT candidate_profile_id FROM candidate_profiles
-            WHERE {clause}
-            ORDER BY created_at DESC, candidate_profile_id DESC
-            LIMIT ? OFFSET ?
-            """,
-            (*params, page_size, (max(1, page) - 1) * page_size),
-        ).fetchall()
         counts = conn.execute(
-            "SELECT SUM(lifecycle = 'active'), SUM(lifecycle = 'archived') FROM candidate_profiles"
+            f"""
+            SELECT
+                SUM(cp.lifecycle = 'active') AS active_count,
+                SUM(cp.lifecycle = 'archived') AS archived_count,
+                SUM(CASE WHEN {clause} THEN 1 ELSE 0 END) AS filtered_total
+            FROM candidate_profiles AS cp
+            """,
+            params,
         ).fetchone()
-        items = [_candidate_profile_resource(conn, str(row[0])) for row in ids]
+        rows = conn.execute(
+            f"""
+            WITH page_profiles AS (
+                SELECT cp.*
+                FROM candidate_profiles AS cp
+                WHERE {clause}
+                ORDER BY cp.created_at DESC, cp.candidate_profile_id DESC
+                LIMIT ? OFFSET ?
+            ),
+            related_run_pairs AS (
+                SELECT ri.candidate_profile_id AS profile_id, ri.run_id
+                FROM run_inputs AS ri
+                WHERE ri.candidate_profile_id IN (SELECT candidate_profile_id FROM page_profiles)
+                UNION
+                SELECT all_pr.candidate_profile_id AS profile_id, ri.run_id
+                FROM candidate_profile_revisions AS all_pr
+                JOIN run_inputs AS ri
+                  ON ri.candidate_profile_revision_id = all_pr.profile_revision_id
+                WHERE all_pr.candidate_profile_id IN (SELECT candidate_profile_id FROM page_profiles)
+            ),
+            related_runs AS (
+                SELECT profile_id, COUNT(*) AS related_run_count
+                FROM related_run_pairs
+                GROUP BY profile_id
+            ),
+            creation_attempts AS (
+                SELECT profile_id, MIN(attempt_id) AS attempt_id
+                FROM candidate_profile_creation_attempts
+                WHERE profile_id IN (SELECT candidate_profile_id FROM page_profiles)
+                GROUP BY profile_id
+            )
+            SELECT
+                page_cp.*,
+                pr.profile_revision_id,
+                pr.revision AS profile_revision,
+                CASE
+                    WHEN pr.profile_json IS NOT NULL
+                     AND trim(pr.profile_json) != ''
+                     AND lower(trim(pr.profile_json)) != 'null'
+                    THEN 1
+                    ELSE 0
+                END AS has_profile,
+                COALESCE(rr.related_run_count, 0) AS related_run_count,
+                ca.attempt_id AS attempt_id
+            FROM page_profiles AS page_cp
+            LEFT JOIN candidate_profile_revisions AS pr
+              ON pr.candidate_profile_id = page_cp.candidate_profile_id
+             AND pr.revision = page_cp.revision
+            LEFT JOIN related_runs AS rr
+              ON rr.profile_id = page_cp.candidate_profile_id
+            LEFT JOIN creation_attempts AS ca
+              ON ca.profile_id = page_cp.candidate_profile_id
+            ORDER BY page_cp.created_at DESC, page_cp.candidate_profile_id DESC
+            """,
+            (*params, page_size, (current_page - 1) * page_size),
+        ).fetchall()
+        items = [
+            _build_candidate_profile_resource_dict(
+                row,
+                related_run_count=int(row["related_run_count"] or 0),
+                attempt_id=str(row["attempt_id"]) if row["attempt_id"] is not None else None,
+                profile=None,
+                has_profile=bool(row["has_profile"]),
+                include_detail=False,
+            )
+            for row in rows
+        ]
     return {
-        "items": [item for item in items if item is not None],
-        "total": total,
-        "active_count": int(counts[0] or 0),
-        "archived_count": int(counts[1] or 0),
-        "page": max(1, page),
+        "items": items,
+        "total": int(counts["filtered_total"] or 0) if counts is not None else 0,
+        "active_count": int(counts["active_count"] or 0) if counts is not None else 0,
+        "archived_count": int(counts["archived_count"] or 0) if counts is not None else 0,
+        "page": current_page,
         "page_size": page_size,
     }
 

@@ -3720,6 +3720,276 @@ preferences: {}
         )
 
 
+def test_query_candidate_profiles_returns_compact_items_preserving_capabilities_and_detail(
+    tmp_path: Path,
+) -> None:
+    database_path = tmp_path / "profiles-compact.sqlite3"
+    skills = [f"Skill_{index}_" + ("x" * 64) for index in range(120)]
+    yaml_payload = (
+        "experiences: []\nprojects: []\nachievements: []\npreferences: {}\nskills:\n"
+        + "".join(f"  - {skill}\n" for skill in skills)
+    ).encode("utf-8")
+
+    active = sqlite_store.create_candidate_profile_attempt(
+        profile_bytes=yaml_payload,
+        original_filename="active.yaml",
+        profile_name="Active Candidate",
+        database_path=database_path,
+    )
+    archived_created = sqlite_store.create_candidate_profile_attempt(
+        profile_bytes=yaml_payload,
+        original_filename="archived.yaml",
+        profile_name="Archived Candidate",
+        database_path=database_path,
+    )
+    archived = sqlite_store.transition_candidate_profile_lifecycle(
+        archived_created["profile_id"],
+        lifecycle="archived",
+        expected_revision=archived_created["revision"],
+        database_path=database_path,
+    )
+    failed = sqlite_store.create_candidate_profile_attempt(
+        profile_bytes=b"skills: [",
+        original_filename="failed.yaml",
+        profile_name=None,
+        database_path=database_path,
+    )
+
+    active_page = sqlite_store.query_candidate_profiles(
+        view="active", page=1, page_size=50, database_path=database_path
+    )
+    assert active_page["total"] == 2
+    assert active_page["active_count"] == 2
+    assert active_page["archived_count"] == 1
+    by_id = {item["profile_id"]: item for item in active_page["items"]}
+    assert set(by_id) == {active["profile_id"], failed["profile_id"]}
+    for item in active_page["items"]:
+        assert item["overview"] is None
+        assert item["input"] is None
+        assert item["profile"] is None
+
+    active_item = by_id[active["profile_id"]]
+    assert active_item["display_name"] == "Active Candidate"
+    assert active_item["profile_name"] == "Active Candidate"
+    assert active_item["revision"] == 1
+    assert active_item["lifecycle"] == "active"
+    assert active_item["creation_status"] == "succeeded"
+    assert active_item["capabilities"] == {
+        "inspect": True,
+        "archive": True,
+        "restore": False,
+        "delete": False,
+        "use_for_run": True,
+    }
+
+    failed_item = by_id[failed["profile_id"]]
+    assert failed_item["creation_status"] == "failed"
+    assert failed_item["failure"] == {"code": "invalid_yaml", "message": "Profile YAML is invalid."}
+    assert failed_item["capabilities"]["use_for_run"] is False
+    assert failed_item["capabilities"]["archive"] is False
+
+    archived_page = sqlite_store.query_candidate_profiles(
+        view="archived", page=1, page_size=50, database_path=database_path
+    )
+    assert archived_page["total"] == 1
+    archived_item = archived_page["items"][0]
+    assert archived_item["profile_id"] == archived["profile_id"]
+    assert archived_item["overview"] is None
+    assert archived_item["input"] is None
+    assert archived_item["profile"] is None
+    assert archived_item["capabilities"] == {
+        "inspect": True,
+        "archive": False,
+        "restore": True,
+        "delete": True,
+        "use_for_run": False,
+    }
+
+    detail = sqlite_store.get_candidate_profile_detail(active["profile_id"], database_path=database_path)
+    assert detail is not None
+    assert detail["overview"] is not None
+    assert detail["input"] is not None
+    assert detail["profile"] is not None
+    assert len(detail["profile"]["canonical"]["skills"]) == 120
+    assert detail["overview"] == detail["profile"]["canonical"]
+
+
+def test_query_candidate_profiles_is_read_only_without_schema_init_or_n_plus_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database_path = tmp_path / "profiles-readonly.sqlite3"
+    monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(database_path))
+    sqlite_store.initialize_control_plane_database(
+        database_path, tmp_path / "missing-profile.yaml"
+    )
+    yaml_payload = b"experiences: []\nprojects: []\nachievements: []\npreferences: {}\nskills:\n  - Python\n"
+
+    # Create staged confirmed profile + legacy active profile + archived referenced profile
+    ready, _ = _candidate_profile_ready_to_confirm(database_path)
+    confirmation = sqlite_store.get_candidate_profile_confirmation(
+        ready["attempt_id"], database_path=database_path
+    )
+    assert confirmation is not None
+    staged = sqlite_store.confirm_candidate_profile_creation_attempt(
+        ready["attempt_id"],
+        expected_revision=ready["revision"],
+        expected_baseline_fingerprint=confirmation["approval_fingerprints"]["baseline"],
+        expected_derived_fingerprint=confirmation["approval_fingerprints"]["derived"],
+        expected_confirmation_fingerprint=confirmation["fingerprint"],
+        idempotency_key="confirm-readonly-staged",
+        database_path=database_path,
+    )
+    legacy_active = sqlite_store.create_candidate_profile_attempt(
+        profile_bytes=yaml_payload,
+        original_filename="legacy.yaml",
+        profile_name="Legacy Active",
+        database_path=database_path,
+    )
+    referenced = sqlite_store.create_candidate_profile_attempt(
+        profile_bytes=yaml_payload,
+        original_filename="referenced.yaml",
+        profile_name="Referenced Archived",
+        database_path=database_path,
+    )
+    sqlite_store.create_run_bundle(
+        _make_run("run-readonly-ref"),
+        input_resource={
+            "strict_candidate_profile": True,
+            "candidate_profile_id": referenced["profile_id"],
+            "candidate_profile_revision_id": referenced["profile_revision_id"],
+            "jobs_snapshot_json": '[{"title":"Analyst"}]',
+            "jobs_manifest_json": "{}",
+        },
+        jobs=[{"title": "Analyst"}],
+    )
+    with sqlite3.connect(database_path) as conn:
+        conn.execute(
+            "UPDATE run_inputs SET candidate_profile_id=NULL WHERE run_id=?",
+            ("run-readonly-ref",),
+        )
+        conn.commit()
+    archived_ref = sqlite_store.transition_candidate_profile_lifecycle(
+        referenced["profile_id"],
+        lifecycle="archived",
+        expected_revision=referenced["revision"],
+        database_path=database_path,
+    )
+
+    with sqlite3.connect(database_path) as conn:
+        snapshot_before = {
+            "user_version": conn.execute("PRAGMA user_version").fetchone()[0],
+            "profiles": conn.execute("SELECT COUNT(*) FROM candidate_profiles").fetchone()[0],
+            "revisions": conn.execute("SELECT COUNT(*) FROM candidate_profile_revisions").fetchone()[0],
+            "runs": conn.execute("SELECT COUNT(*) FROM pipeline_runs").fetchone()[0],
+        }
+
+    original_ensure = sqlite_store._ensure_control_plane_schema
+
+    def forbid_schema_init(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("_ensure_control_plane_schema must not run on collection reads")
+
+    statements: list[str] = []
+    connect_uris: list[object] = []
+    original_connect = sqlite_store.sqlite3.connect
+
+    def traced_connect(database: object, *args: object, **kwargs: object):
+        connect_uris.append((database, kwargs.get("uri")))
+        connection = original_connect(database, *args, **kwargs)
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(sqlite_store, "_ensure_control_plane_schema", forbid_schema_init)
+    monkeypatch.setattr(sqlite_store.sqlite3, "connect", traced_connect)
+
+    active_page = sqlite_store.query_candidate_profiles(
+        view="active", page=1, page_size=50, database_path=database_path
+    )
+    first_call_statements = list(statements)
+    statements.clear()
+
+    # Add two more active profiles (outside trace/read-only guard) and verify statement count stays constant (no N+1)
+    monkeypatch.setattr(sqlite_store, "_ensure_control_plane_schema", original_ensure)
+    monkeypatch.setattr(sqlite_store.sqlite3, "connect", original_connect)
+    for idx in range(2):
+        sqlite_store.create_candidate_profile_attempt(
+            profile_bytes=yaml_payload,
+            original_filename=f"extra-{idx}.yaml",
+            profile_name=f"Extra {idx}",
+            database_path=database_path,
+        )
+    monkeypatch.setattr(sqlite_store, "_ensure_control_plane_schema", forbid_schema_init)
+    monkeypatch.setattr(sqlite_store.sqlite3, "connect", traced_connect)
+    active_page_more = sqlite_store.query_candidate_profiles(
+        view="active", page=1, page_size=50, database_path=database_path
+    )
+    second_call_statements = list(statements)
+    statements.clear()
+
+    archived_page = sqlite_store.query_candidate_profiles(
+        view="archived", page=1, page_size=50, database_path=database_path
+    )
+    filtered_page = sqlite_store.query_candidate_profiles(
+        view="active", status="succeeded", search="Legacy", page=1, page_size=50, database_path=database_path
+    )
+
+    all_statements = first_call_statements + second_call_statements + statements
+    writes = ("BEGIN", "CREATE", "ALTER", "UPDATE", "INSERT", "DELETE", "REPLACE")
+    assert not any(stmt.lstrip().upper().startswith(writes) for stmt in all_statements)
+    assert all(isinstance(target, str) and "mode=ro" in target and uri is True for target, uri in connect_uris)
+    assert len(first_call_statements) == len(second_call_statements)
+    assert not any("profile_json" in stmt and "CASE" not in stmt for stmt in all_statements)
+
+    assert active_page["total"] == 2
+    assert active_page["active_count"] == 2
+    assert active_page["archived_count"] == 1
+    assert active_page_more["total"] == 4
+    by_id = {item["profile_id"]: item for item in active_page["items"]}
+    assert by_id[staged["profile_id"]]["creation"]["method"] == "staged-hybrid"
+    assert by_id[staged["profile_id"]]["creation"]["attempt_id"] == ready["attempt_id"]
+    assert by_id[legacy_active["profile_id"]]["creation"]["method"] == "legacy"
+
+    assert archived_page["total"] == 1
+    archived_item = archived_page["items"][0]
+    assert archived_item["profile_id"] == archived_ref["profile_id"]
+    assert archived_item["related_run_count"] == 1
+    assert archived_item["capabilities"] == {
+        "inspect": True,
+        "archive": False,
+        "restore": True,
+        "delete": False,
+        "use_for_run": False,
+    }
+    assert filtered_page["total"] == 1
+    assert filtered_page["items"][0]["profile_id"] == legacy_active["profile_id"]
+
+    with sqlite3.connect(database_path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == snapshot_before["user_version"]
+        assert conn.execute("SELECT COUNT(*) FROM candidate_profiles").fetchone()[0] == snapshot_before["profiles"] + 2
+        assert conn.execute("SELECT COUNT(*) FROM candidate_profile_revisions").fetchone()[0] == snapshot_before["revisions"] + 2
+        assert conn.execute("SELECT COUNT(*) FROM pipeline_runs").fetchone()[0] == snapshot_before["runs"]
+
+
+def test_query_candidate_profiles_rejects_incompatible_schema_without_modifying_db(
+    tmp_path: Path,
+) -> None:
+    database_path = tmp_path / "incompatible.sqlite3"
+    with sqlite3.connect(database_path) as conn:
+        conn.execute("CREATE TABLE preserved (value TEXT NOT NULL)")
+        conn.execute("INSERT INTO preserved (value) VALUES ('keep')")
+        conn.execute("PRAGMA user_version = 2")
+        conn.commit()
+    before_bytes = database_path.read_bytes()
+
+    with pytest.raises(sqlite_store.DatabaseSchemaIncompatibleError) as exc_info:
+        sqlite_store.query_candidate_profiles(database_path=database_path)
+
+    assert exc_info.value.found_version == 2
+    assert database_path.read_bytes() == before_bytes
+    with sqlite3.connect(database_path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert conn.execute("SELECT value FROM preserved").fetchone() == ("keep",)
+
+
 def test_delete_candidate_profile_removes_unreferenced_archived_profile(tmp_path: Path) -> None:
     database_path = tmp_path / "profiles.sqlite3"
     profile = sqlite_store.create_candidate_profile_attempt(
@@ -3847,7 +4117,10 @@ def test_candidate_profile_pre_admission_validation_creates_no_rows(tmp_path: Pa
                 database_path=database_path,
             )
 
-    assert sqlite_store.query_candidate_profiles(database_path=database_path)["total"] == 0
+    assert not database_path.exists()
+    with pytest.raises(FileNotFoundError):
+        sqlite_store.query_candidate_profiles(database_path=database_path)
+    assert not database_path.exists()
 
 
 def test_candidate_profile_unexpected_processing_failure_is_retained(

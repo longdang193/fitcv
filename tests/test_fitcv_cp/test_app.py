@@ -4544,6 +4544,144 @@ def test_candidate_profiles_returns_collection_envelope() -> None:
     }
 
 
+def test_candidate_profiles_collection_omits_large_payloads_while_detail_preserves_full_profile() -> None:
+    app = _app()
+    skills = [f"Skill_{index}_" + ("x" * 64) for index in range(120)]
+    yaml_payload = (
+        "experiences: []\nprojects: []\nachievements: []\npreferences: {}\nskills:\n"
+        + "".join(f"  - {skill}\n" for skill in skills)
+    ).encode("utf-8")
+
+    active = app.state.run_store.create_candidate_profile_attempt(
+        profile_bytes=yaml_payload,
+        original_filename="active.yaml",
+        profile_name="Active Candidate",
+    )
+    archived_created = app.state.run_store.create_candidate_profile_attempt(
+        profile_bytes=yaml_payload,
+        original_filename="archived.yaml",
+        profile_name="Archived Candidate",
+    )
+    archived = app.state.run_store.transition_candidate_profile_lifecycle(
+        archived_created["profile_id"],
+        lifecycle="archived",
+        expected_revision=archived_created["revision"],
+    )
+    failed = app.state.run_store.create_candidate_profile_attempt(
+        profile_bytes=b"skills: [",
+        original_filename="broken.yaml",
+        profile_name=None,
+    )
+
+    client = TestClient(app)
+    collection = client.get("/candidate-profiles?view=active&page=1&page_size=50")
+    assert collection.status_code == 200
+    body = collection.json()
+    assert body["meta"] == {
+        "view": "active",
+        "status": None,
+        "active_count": 2,
+        "archived_count": 1,
+    }
+    assert body["page"] == {
+        "number": 1,
+        "size": 50,
+        "total_items": 2,
+        "total_pages": 1,
+    }
+    items_by_id = {item["profile_id"]: item for item in body["data"]}
+    assert set(items_by_id) == {active["profile_id"], failed["profile_id"]}
+    for item in body["data"]:
+        assert item["overview"] is None
+        assert item["input"] is None
+        assert item["profile"] is None
+
+    active_item = items_by_id[active["profile_id"]]
+    assert active_item["profile_name"] == "Active Candidate"
+    assert active_item["display_name"] == "Active Candidate"
+    assert active_item["lifecycle"] == "active"
+    assert active_item["creation_status"] == "succeeded"
+    assert active_item["revision"] == 1
+    assert active_item["created_at"]
+    assert active_item["capabilities"]["use_for_run"] is True
+    assert active_item["capabilities"]["archive"] is True
+    assert items_by_id[failed["profile_id"]]["capabilities"]["use_for_run"] is False
+
+    archived_collection = client.get("/candidate-profiles?view=archived&page=1&page_size=50")
+    assert archived_collection.status_code == 200
+    archived_items = archived_collection.json()["data"]
+    assert len(archived_items) == 1
+    assert archived_items[0]["profile_id"] == archived["profile_id"]
+    assert archived_items[0]["overview"] is None
+    assert archived_items[0]["input"] is None
+    assert archived_items[0]["profile"] is None
+    assert archived_items[0]["capabilities"]["use_for_run"] is False
+    assert archived_items[0]["capabilities"]["restore"] is True
+    assert archived_items[0]["capabilities"]["delete"] is True
+
+    detail = client.get(f"/candidate-profiles/{active['profile_id']}")
+    assert detail.status_code == 200
+    detail_data = detail.json()["data"]
+    assert detail_data["capabilities"]["use_for_run"] is True
+    assert detail_data["input"]["original_filename"] == "active.yaml"
+    assert detail_data["input"]["byte_length"] == len(yaml_payload)
+    assert len(detail_data["overview"]["skills"]) == 120
+    assert detail_data["profile"]["canonical"] == detail_data["overview"]
+    assert len(collection.content) < len(detail.content)
+
+    admin_html = client.get("/admin/candidate-profiles")
+    assert admin_html.status_code == 200
+    assert active["profile_id"] in admin_html.text
+    assert "Active Candidate" in admin_html.text
+
+
+def test_candidate_profiles_api_collection_is_read_only_and_rejects_incompatible_schema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _app()
+    yaml_payload = b"experiences: []\nprojects: []\nachievements: []\npreferences: {}\nskills:\n  - Python\n"
+    created = app.state.run_store.create_candidate_profile_attempt(
+        profile_bytes=yaml_payload,
+        original_filename="read-only-api.yaml",
+        profile_name="Read Only Candidate",
+    )
+
+    monkeypatch.setattr(
+        sqlite_store,
+        "_ensure_control_plane_schema",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("_ensure_control_plane_schema must not run on GET /candidate-profiles")
+        ),
+    )
+    statements: list[str] = []
+    original_connect = sqlite_store.sqlite3.connect
+
+    def traced_connect(*args: object, **kwargs: object):
+        connection = original_connect(*args, **kwargs)
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(sqlite_store.sqlite3, "connect", traced_connect)
+    resp = TestClient(app).get("/candidate-profiles?view=active&page=1&page_size=50")
+    assert resp.status_code == 200
+    assert [item["profile_id"] for item in resp.json()["data"]] == [created["profile_id"]]
+    writes = ("BEGIN", "CREATE", "ALTER", "UPDATE", "INSERT", "DELETE", "REPLACE")
+    assert not any(stmt.lstrip().upper().startswith(writes) for stmt in statements)
+
+    monkeypatch.setattr(sqlite_store.sqlite3, "connect", original_connect)
+    incompatible_db = tmp_path / "incompatible-api.sqlite3"
+    with sqlite3.connect(incompatible_db) as conn:
+        conn.execute("CREATE TABLE legacy_only (id TEXT PRIMARY KEY)")
+        conn.execute("PRAGMA user_version = 2")
+        conn.commit()
+    before_bytes = incompatible_db.read_bytes()
+    monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(incompatible_db))
+
+    with pytest.raises(sqlite_store.DatabaseSchemaIncompatibleError):
+        TestClient(app).get("/candidate-profiles?view=active&page=1&page_size=50")
+    assert incompatible_db.read_bytes() == before_bytes
+
+
 def test_candidate_profile_update_route_forwards_cas_and_idempotency() -> None:
     app = _app()
     captured: dict[str, object] = {}
