@@ -349,6 +349,13 @@ The settings interface SHALL present direct LangGraph generation controls under 
 - **THEN** it uses the compatible workflow and round-limit snapshot for that run
 - **AND** rejects incompatible checkpoints through existing recovery rules instead of silently switching execution paths
 
+#### Scenario: Supported workflow configuration is consistent across control planes
+- **WHEN** a workflow setting is supported by runtime configuration
+- **THEN** persisted Settings and per-run overrides either expose it with the same validation or explicitly classify it as non-overridable
+- **AND** effective values follow the documented canonical-config, saved-settings, then explicit-run-override precedence
+- **AND** unknown or invalid submitted overrides fail with an actionable validation error without disabling unrelated SSOT ownership checks
+- **AND** retiring a workflow selector updates the runtime default and router in the same migration so the incumbent path cannot be selected accidentally
+
 #### Scenario: Settings show ranking or shortlisting controls
 - **WHEN** a setting does not affect the active scoring/admission method
 - **THEN** the UI labels it advanced/inactive or omits it from ordinary controls
