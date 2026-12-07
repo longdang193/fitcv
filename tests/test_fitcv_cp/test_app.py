@@ -12638,6 +12638,16 @@ def test_download_cv_generation_review_required_json_endpoint_200() -> None:
                         "review_required_reason_code": "provider_error",
                         "attempt_count": 2,
                         "failed_rule_ids": ["rule_one"],
+                        "markdown_final": "private draft content",
+                        "review_diagnostics": {
+                            "verdict": "REVIEW_REQUIRED",
+                            "reason_code": "quality_gate_failed",
+                            "check_error_count": 2,
+                            "check_error_codes": ["missing_required_section:Certificates", "private explanation"],
+                            "revision_count": 3,
+                            "correction_count": 1,
+                            "raw_error": "private validator text",
+                        },
                     }
                 ],
             }
@@ -12648,6 +12658,17 @@ def test_download_cv_generation_review_required_json_endpoint_200() -> None:
     assert resp.status_code == 200
     assert resp.json()["schema_version"] == "cv_generation_review_required_v1"
     assert len(resp.json()["rows"]) == 1
+    row = resp.json()["rows"][0]
+    assert row["review_diagnostics"] == {
+        "verdict": "REVIEW_REQUIRED",
+        "reason_code": "quality_gate_failed",
+        "check_error_count": 2,
+        "check_error_codes": ["missing_required_section:Certificates"],
+        "revision_count": 3,
+        "correction_count": 1,
+    }
+    assert "private draft content" not in resp.text
+    assert "private validator text" not in resp.text
 
 def test_download_cv_generation_review_required_json_maps_reason_and_nullable_request_id() -> None:
     from fitcv_cp.models import PipelineRun, RunStatus
@@ -14754,8 +14775,8 @@ def test_run_console_shows_bounded_render_proof_diagnostics() -> None:
     diagnostics = {
         "debug_records": [{
             "render_proof_status": "failed",
-            "render_proof_rejection_reason": "visibility_check_failed",
-            "result_phase": "visibility",
+            "render_proof_rejection_reason": "render_check_failed",
+            "result_phase": "conversion",
             "render_acceptance": {
                 "renderer_path": "native_pandoc_xelatex",
                 "renderer_strategy": "native",
@@ -14765,12 +14786,16 @@ def test_run_console_shows_bounded_render_proof_diagnostics() -> None:
                 "render_config_fingerprint": "c" * 64,
                 "template_sha256": "d" * 64,
                 "page_count": 1,
+                "renderer_stage": "converter",
+                "renderer_exit_code": 1,
+                "renderer_exception_type": "CalledProcessError",
+                "stderr": "private candidate detail and local path",
                 "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
                 "render_status": "fail",
                 "renderer_status": "rendered",
                 "page_fit_status": "pass",
                 "external_release_status": "pass",
-                "expected_text_status": "fail",
+                "expected_text_status": "not_applicable",
                 "record_visibility_status": "pass",
                 "prose_visibility_status": "pass",
                 "artifact_pdf_path": r"C:\private\candidate.pdf",
@@ -14791,10 +14816,13 @@ def test_run_console_shows_bounded_render_proof_diagnostics() -> None:
     assert "stylesheet bbbbbbbbbb" in response.text
     assert "config cccccccccc" in response.text
     assert "template dddddddddd" in response.text
-    assert "phase visibility" in response.text
-    assert "visibility_check_failed" in response.text
+    assert "phase conversion" in response.text
+    assert "render_check_failed" in response.text
+    assert "converter" in response.text
+    assert "CalledProcessError" in response.text
+    assert "exit 1" in response.text
     assert "595.28" in response.text and "841.89" in response.text
-    assert "expected_text_status&#34;:&#34;fail" in response.text or 'expected_text_status": "fail' in response.text
+    assert "expected_text_status&#34;:&#34;not_applicable" in response.text or 'expected_text_status": "not_applicable' in response.text
     assert "C:\\private\\candidate.pdf" not in response.text
     assert "private candidate detail" not in response.text
 
@@ -19670,7 +19698,7 @@ def test_canonical_cv_pdf_retry_renders_persisted_version_and_preserves_artifact
         "ordinal": 1,
         "generation_status": "pdf_failed",
         "content_blob": markdown,
-        "cv_structured_json": json.dumps({"sections": {"summary": {"text": "Accepted"}}}),
+        "cv_structured_json": None,
         "quality_warnings_json": json.dumps({
             "artifact_version_id": version_id,
             "content_checksum": markdown_checksum,
@@ -19682,10 +19710,21 @@ def test_canonical_cv_pdf_retry_renders_persisted_version_and_preserves_artifact
         "pdf_content_length": len(old_pdf),
         "pdf_content_checksum": hashlib.sha256(old_pdf).hexdigest(),
     })
+    review_version_id = "cv-pdf-retry-review"
+    sqlite_store.insert_cv_version_row({
+        "version_id": review_version_id,
+        "run_job_id": run_job_id,
+        "ordinal": 2,
+        "generation_status": "review_required",
+        "content_blob": markdown,
+        "cv_structured_json": None,
+        "quality_warnings_json": json.dumps({"content_checksum": markdown_checksum}),
+    })
     render_state = {"accepted": False}
 
-    def render(markdown_text: str, _config: dict[str, Any]) -> dict[str, Any]:
+    def render(markdown_text: str, _config: dict[str, Any], *, markdown_native: bool = False) -> dict[str, Any]:
         assert markdown_text == markdown.decode("utf-8")
+        assert markdown_native is True
         content = new_pdf
         pdf_path = tmp_path / ("retry-valid.pdf" if render_state["accepted"] else "retry-invalid.pdf")
         pdf_path.write_bytes(content)
@@ -19702,8 +19741,10 @@ def test_canonical_cv_pdf_retry_renders_persisted_version_and_preserves_artifact
         }
 
     client = TestClient(app)
+    ineligible_retry = client.post(f"/cv-versions/{review_version_id}/actions/retry-pdf")
     with (
         patch("fitcv_cp.app.build_render_proof_identity", return_value=identity),
+        patch("fitcv_cp.app.build_markdown_render_proof_identity", return_value=identity),
         patch("fitcv_cp.app.render_cv_native_acceptance", side_effect=render) as render_pdf,
     ):
         rejected = client.post(f"/cv-versions/{version_id}/actions/retry-pdf")
@@ -19717,14 +19758,17 @@ def test_canonical_cv_pdf_retry_renders_persisted_version_and_preserves_artifact
         rejected_zip = client.get(f"/runs/{run.run_id}/jobs/{run_job_id}/cvs.zip")
         assert rejected_zip.status_code == 200
         with zipfile.ZipFile(io.BytesIO(rejected_zip.content)) as archive:
-            assert archive.namelist() == [f"{version_id}.md"]
+            assert set(archive.namelist()) == {f"{version_id}.md", f"{review_version_id}.md"}
             assert archive.read(f"{version_id}.md") == markdown
+            assert archive.read(f"{review_version_id}.md") == markdown
 
         render_state["accepted"] = True
         retried = client.post(f"/cv-versions/{version_id}/actions/retry-pdf")
 
     assert rejected.status_code == 422
     assert rejected.json()["error"]["code"] == "cv_pdf_retry_rejected"
+    assert ineligible_retry.status_code == 409
+    assert ineligible_retry.json()["error"]["code"] == "cv_pdf_retry_not_allowed"
     assert retained_md.status_code == 200 and retained_md.content == markdown
     assert retried.status_code == 200
     assert retried.json()["data"]["version_id"] == version_id
@@ -19737,11 +19781,14 @@ def test_canonical_cv_pdf_retry_renders_persisted_version_and_preserves_artifact
     assert pdf_download.status_code == 200 and pdf_download.content == new_pdf
     assert archive_response.status_code == 200
     with zipfile.ZipFile(io.BytesIO(archive_response.content)) as archive:
-        assert set(archive.namelist()) == {f"{version_id}.md", f"{version_id}.pdf"}
+        assert set(archive.namelist()) == {
+            f"{version_id}.md", f"{version_id}.pdf", f"{review_version_id}.md"
+        }
         assert archive.read(f"{version_id}.md") == markdown
         assert archive.read(f"{version_id}.pdf") == new_pdf
+        assert archive.read(f"{review_version_id}.md") == markdown
     versions = sqlite_store.list_cv_versions(run_job_id)
-    assert [version["version_id"] for version in versions] == [version_id]
+    assert [version["version_id"] for version in versions] == [review_version_id, version_id]
 
 
 def test_job_cv_archive_rejects_root_swap_after_resolve(

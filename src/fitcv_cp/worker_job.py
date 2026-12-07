@@ -29,7 +29,11 @@ import yaml
 
 from fitcv.decision_feedback import build_decision_feedback_source
 from fitcv.candidate import runtime_profile_value
-from fitcv.cv_generator import build_render_proof_identity, final_artifact_acceptance_passes
+from fitcv.cv_generator import (
+    build_markdown_render_proof_identity,
+    build_render_proof_identity,
+    final_artifact_acceptance_passes,
+)
 from fitcv.enrich import build_raw_job_fingerprint
 from fitcv.evidence import (
     EXPERIENCE_EVIDENCE_POLICY_VERSION,
@@ -363,6 +367,15 @@ def _cv_review_state(
     if generation_status == "generated" and has_content:
         return "approved"
     return "none"
+
+
+def _cv_generation_renderer_identity(generation: dict[str, Any], config: dict[str, Any]) -> dict[str, Any] | None:
+    structured_cv = generation.get("structured_cv_final")
+    if isinstance(structured_cv, dict):
+        return build_render_proof_identity(structured_cv, config)
+    if generation.get("markdown_native") is True:
+        return build_markdown_render_proof_identity(str(generation.get("markdown_final") or ""), config)
+    return None
 
 
 
@@ -1064,9 +1077,7 @@ def execute_cv_regenerate_once(
             content_checksum=content_checksum,
             artifact_bytes=pdf_content,
             expected_renderer_identity=(
-                build_render_proof_identity(generation["structured_cv_final"], config)
-                if isinstance(generation.get("structured_cv_final"), dict)
-                else None
+                _cv_generation_renderer_identity(generation, config)
             ),
         )
         pdf_verified = bool(pdf_content and proof_verification.verified)
@@ -1105,9 +1116,7 @@ def execute_cv_regenerate_once(
             render_acceptance=generation.get("render_acceptance"),
             artifact_bytes=pdf_content,
             expected_renderer_identity=(
-                build_render_proof_identity(generation["structured_cv_final"], config)
-                if isinstance(generation.get("structured_cv_final"), dict)
-                else None
+                _cv_generation_renderer_identity(generation, config)
             ),
             trim_count=generation.get("trim_count", generation.get("trim_attempt_count", 0)),
         )
@@ -1811,9 +1820,7 @@ def _build_cv_generation_debug_payload(
             except Exception:
                 persisted_pdf_bytes[version_id] = None
         expected_identity = (
-            build_render_proof_identity(record["structured_cv_final"], effective_config or {})
-            if isinstance(record.get("structured_cv_final"), dict)
-            else None
+            _cv_generation_renderer_identity(record, effective_config or {})
         )
         verification = verify_render_proof(
             record.get("render_acceptance"),
@@ -1848,9 +1855,7 @@ def _build_cv_generation_debug_payload(
         artifact_bytes = persisted_pdf_bytes.get(artifact_id)
         try:
             expected_identity = (
-                build_render_proof_identity(record["structured_cv_final"], effective_config or {})
-                if isinstance(record.get("structured_cv_final"), dict)
-                else None
+                _cv_generation_renderer_identity(record, effective_config or {})
             )
             accepted = final_artifact_acceptance_passes(
                 content_acceptance=True,

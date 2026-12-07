@@ -469,12 +469,12 @@ STAGE_DOWNLOAD_LABELS: Final[dict[str, str]] = {
     for stage_id, label in PIPELINE_STAGE_DISPLAY_LABELS.items()
 }
 
-PIPELINE_BUNDLE_STAGE_IDS: Final[tuple[str, ...]] = PIPELINE_STAGE_SEQUENCE
+PIPELINE_BUNDLE_STAGE_IDS: Final[tuple[str, ...]] = (*PIPELINE_STAGE_SEQUENCE, "cv_analysis")
 PIPELINE_BUNDLE_ARTIFACT_FILENAMES: Final[tuple[str, ...]] = (
     "results.json",
     "hitl-review-audit.json",
     "stage-artifacts.json",
-    *tuple(PIPELINE_STAGE_ARTIFACT_FILENAMES[stage_id] for stage_id in PIPELINE_STAGE_SEQUENCE),
+    *tuple(PIPELINE_STAGE_ARTIFACT_FILENAMES[stage_id] for stage_id in PIPELINE_BUNDLE_STAGE_IDS),
     "settings-used.json",
     "cv-debug.json",
     "cv-generation-review-required.json",

@@ -673,7 +673,7 @@ _RENDER_ACCEPTANCE_SAFE_FIELDS = frozenset(
         "prose_visibility_status",
         "reference_layout_status", "reference_pdf_sha256", "reference_layout_fingerprint",
         "diagnostic_code", "error_code", "render_proof_status", "render_proof_rejection_reason",
-        "result_phase",
+        "result_phase", "renderer_stage", "renderer_exit_code", "renderer_exception_type",
     }
 )
 
@@ -744,6 +744,16 @@ def _sanitized_render_acceptance(value: dict[str, Any] | None) -> dict[str, Any]
         "conversion", "visibility", "integrity", "identity", "page_fit", "complete",
     }:
         sanitized.pop("result_phase", None)
+    if sanitized.get("renderer_stage") not in {
+        "converter", "pdfinfo", "pdftotext", "pandoc_visibility", "visibility",
+    }:
+        sanitized.pop("renderer_stage", None)
+    exit_code = sanitized.get("renderer_exit_code")
+    if isinstance(exit_code, bool) or not isinstance(exit_code, int) or not -255 <= exit_code <= 255:
+        sanitized.pop("renderer_exit_code", None)
+    exception_type = str(sanitized.get("renderer_exception_type") or "")
+    if exception_type and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", exception_type):
+        sanitized.pop("renderer_exception_type", None)
     return sanitized
 
 def _render_acceptance_is_verified(value: Any) -> bool:
@@ -828,6 +838,11 @@ def verify_render_proof(
             for field in ("external_release_status", "expected_text_status")
         ):
             return RenderProofVerification(False, "render_check_failed")
+    if (
+        str(value.get("render_status") or "").strip().lower() in {"render_failed", "render_unavailable"}
+        or str(value.get("renderer_status") or "").strip().lower() in {"render_failed", "render_unavailable"}
+    ):
+        return RenderProofVerification(False, "render_check_failed")
     try:
         raw_page_count = value.get("page_count")
         numeric_page_count = float(raw_page_count or 0)

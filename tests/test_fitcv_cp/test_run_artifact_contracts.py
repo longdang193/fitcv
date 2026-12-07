@@ -137,6 +137,54 @@ def test_render_proof_uses_measured_geometry_without_optional_marker() -> None:
     assert result.verified is False
     assert result.reason == "page_check_failed"
 
+
+def test_render_execution_failure_without_page_count_is_not_classified_as_page_overflow() -> None:
+    proof = {
+        **_native_render_proof(render_status="render_failed"),
+        "renderer_status": "render_failed",
+        "page_count": None,
+        "page_fit_status": "unresolved",
+        "result_phase": "conversion",
+        "renderer_stage": "converter",
+        "renderer_exit_code": 1,
+    }
+
+    result = verify_render_proof(proof, content_checksum="b" * 64, artifact_bytes=PDF_BYTES)
+
+    assert result.verified is False
+    assert result.reason == "render_check_failed"
+
+
+def test_execution_failure_diagnostics_are_bounded_in_final_artifact_evidence() -> None:
+    proof = {
+        **_native_render_proof(render_status="render_failed"),
+        "renderer_status": "render_failed",
+        "page_count": None,
+        "page_fit_status": "unresolved",
+        "result_phase": "conversion",
+        "renderer_stage": "converter",
+        "renderer_exit_code": 1,
+        "renderer_exception_type": "CalledProcessError",
+        "stderr": "private content and local path",
+    }
+
+    envelope = build_final_cv_evidence_envelope(
+        artifact_version_id="cv-1",
+        content_checksum="b" * 64,
+        stored_artifact_version_id="cv-1",
+        stored_content_checksum="b" * 64,
+        run_job_id="job-1",
+        trace_id=None,
+        render_acceptance=proof,
+    )
+
+    assert envelope["render_proof_rejection_reason"] == "render_check_failed"
+    assert envelope["result_phase"] == "conversion"
+    assert envelope["render_proof"]["renderer_stage"] == "converter"
+    assert envelope["render_proof"]["renderer_exit_code"] == 1
+    assert envelope["render_proof"]["renderer_exception_type"] == "CalledProcessError"
+    assert "stderr" not in envelope["render_proof"]
+
 def test_final_cv_evidence_envelope_normalizes_malformed_geometry_without_raising() -> None:
     proof = _native_render_proof()
     proof["page_count"] = "unknown"

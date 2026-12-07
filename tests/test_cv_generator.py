@@ -574,6 +574,10 @@ def test_native_render_records_failure_without_fabricating_pdf(
     result = render_cv_native_acceptance("# Candidate\n", {"cv": {"composition": {}}}, output_dir=tmp_path)
 
     assert result["render_status"] == "render_failed"
+    assert result["result_phase"] == "conversion"
+    assert result["renderer_stage"] == "converter"
+    assert result["renderer_exit_code"] == 1
+    assert result["renderer_exception_type"] == "CalledProcessError"
     assert result.get("artifact_pdf_path") is None
     assert (tmp_path / "cv.md").read_text(encoding="utf-8") == "# Candidate\n"
 

@@ -295,6 +295,12 @@ def test_mixed_terminal_cv_outcomes_settle_run_and_keep_review_unresolved():
     )
     assert review_record["status"] == "review_required"
     assert int(final_status_call.kwargs["summary"]["review_required_remaining"]) == 1
+    outcome_counts = final_status_call.kwargs["summary"]["stage_transition_artifacts"]["stages"]["cv_generation"]["output_counts"]
+    assert outcome_counts["accepted"] == 1
+    assert outcome_counts["pdf_failed"] == 1
+    assert outcome_counts["review_required"] == 1
+    assert outcome_counts["generation_failed"] == 1
+    assert final_status_call.kwargs["summary"]["cv_generation_debug_records"] == records
 
 def test_manual_checkpoint_continues_after_partial_ranking_with_usable_rows():
     client = MagicMock()

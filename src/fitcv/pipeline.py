@@ -72,7 +72,11 @@ from fitcv.agentic_cv_generation import (
     transition_cv_generation_persistence_failed,
 )
 from fitcv.cv_workflow import run_cv_workflow
-from fitcv.cv_generator import build_render_proof_identity, final_artifact_acceptance_passes
+from fitcv.cv_generator import (
+    build_markdown_render_proof_identity,
+    build_render_proof_identity,
+    final_artifact_acceptance_passes,
+)
 from fitcv_cp.run_artifact_contracts import render_proof_is_verified, verify_render_proof
 from fitcv.candidate import (
     canonical_candidate_checksum,
@@ -111,6 +115,7 @@ from fitcv.pipeline_contracts import (
     JOB_OUTCOME_EVENT_STAGE,
     PIPELINE_STAGE_SEQUENCE,
     PIPELINE_STAGE_SET as _PIPELINE_STAGE_SET,
+    ReviewRequiredReasonCode,
     build_job_outcome_fact,
     build_stage_dispatch_map as _build_stage_dispatch_map,
     job_outcome_event_reference,
@@ -2020,6 +2025,28 @@ def _adapt_cv_workflow_result(
         "markdown_checks_passed": not checks,
         "missing_sections": list(checks),
     }
+    review_diagnostics = None
+    if status == "review_required":
+        corrections = workflow_result.get("corrections")
+        raw_reason = str(workflow_result.get("reason") or "")
+        allowed_check_errors = {"markdown_empty", "invalid_frontmatter", "missing_document_title", "unresolved_placeholder"}
+        review_diagnostics = {
+            "verdict": verdict if verdict in {"PASS", "REVISE", "REVIEW_REQUIRED"} else "UNKNOWN",
+            "reason_code": raw_reason if raw_reason in {reason.value for reason in ReviewRequiredReasonCode} else "manual_review_other",
+            "check_error_count": len(checks),
+            "check_error_codes": [
+                str(item) for item in checks if isinstance(item, str) and (
+                    item in allowed_check_errors
+                    or item.startswith("missing_required_section:")
+                    and re.fullmatch(r"missing_required_section:[A-Za-z0-9_. -]{1,64}", item)
+                )
+            ][:10],
+            "revision_count": max(0, workflow_result.get("revision_count") or 0)
+            if isinstance(workflow_result.get("revision_count") or 0, int)
+            and not isinstance(workflow_result.get("revision_count") or 0, bool)
+            else 0,
+            "correction_count": len(corrections) if isinstance(corrections, list) else 0,
+        }
     if status in {"accepted", "pdf_failed"}:
         validation["valid"] = True
     return {
@@ -2029,6 +2056,7 @@ def _adapt_cv_workflow_result(
         "markdown_final": markdown,
         "structured_cv_final": None,
         "validation": validation,
+        "review_diagnostics": review_diagnostics,
         "evidence_used": list(selected_evidence or []),
         "gap_summary": dict(gap_summary or {}),
         "quality_warnings": list(workflow_result.get("warnings") or []),
@@ -2090,6 +2118,8 @@ def _is_persistable_cv_generation_result(
             expected_renderer_identity=(
                 build_render_proof_identity(generation_result["structured_cv_final"], config)
                 if isinstance(generation_result.get("structured_cv_final"), dict) and isinstance(config, dict)
+                else build_markdown_render_proof_identity(markdown, config)
+                if generation_result.get("markdown_native") is True and isinstance(config, dict)
                 else None
             ),
         )
@@ -2119,7 +2149,9 @@ def _is_persistable_cv_generation_result(
         artifact_bytes=pdf_content,
         expected_renderer_identity=(
             build_render_proof_identity(generation_result["structured_cv_final"], config)
-            if isinstance(config, dict)
+            if isinstance(generation_result.get("structured_cv_final"), dict) and isinstance(config, dict)
+            else build_markdown_render_proof_identity(str(generation_result.get("markdown_final") or ""), config)
+            if generation_result.get("markdown_native") is True and isinstance(config, dict)
             else None
         ),
     )

@@ -14,10 +14,12 @@ lifecycle:
 """
 
 import datetime
+import re
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from fitcv_cp.models import PipelineRun, RunStatus
+from fitcv.pipeline_contracts import ReviewRequiredReasonCode
 from fitcv_cp.review_identity import (
     ensure_review_item_id,
     is_review_resolution_pending,
@@ -34,6 +36,10 @@ GERMANY_TZ = ZoneInfo("Europe/Berlin")
 
 def _load_json_object(raw_payload: str | None) -> dict[str, Any] | None:
     return decode_json_object_or_none(raw_payload)
+
+
+def _nonnegative_count(value: Any) -> int:
+    return max(0, value) if isinstance(value, int) and not isinstance(value, bool) else 0
 
 
 def _load_run_cv_generation_debug_payload(run: PipelineRun) -> dict[str, Any] | None:
@@ -293,6 +299,22 @@ def _build_cv_generation_review_required_payload(run: PipelineRun) -> dict[str, 
             continue
         reason_code = _map_review_required_reason_code(record)
         unsupported_requirements = _extract_unsupported_requirements(record)
+        raw_diagnostics = record.get("review_diagnostics")
+        review_diagnostics = None
+        if isinstance(raw_diagnostics, dict):
+            verdict = str(raw_diagnostics.get("verdict") or "")
+            reason = str(raw_diagnostics.get("reason_code") or "")
+            review_diagnostics = {
+                "verdict": verdict if verdict in {"PASS", "REVISE", "REVIEW_REQUIRED", "UNKNOWN"} else "UNKNOWN",
+                "reason_code": reason if reason in {item.value for item in ReviewRequiredReasonCode} else "manual_review_other",
+                "check_error_count": _nonnegative_count(raw_diagnostics.get("check_error_count")),
+                "check_error_codes": [
+                    item for item in raw_diagnostics.get("check_error_codes", [])
+                    if isinstance(item, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,80}", item)
+                ][:10] if isinstance(raw_diagnostics.get("check_error_codes"), list) else [],
+                "revision_count": _nonnegative_count(raw_diagnostics.get("revision_count")),
+                "correction_count": _nonnegative_count(raw_diagnostics.get("correction_count")),
+            }
         rows.append(
             {
                 "job_url": str(record.get("job_url") or ""),
@@ -309,6 +331,7 @@ def _build_cv_generation_review_required_payload(run: PipelineRun) -> dict[str, 
                 "attempt_count": int(record.get("attempt_count") or 1),
                 "failed_rule_ids": list(record.get("failed_rule_ids") or []),
                 "first_failing_section_key": record.get("first_failing_section_key"),
+                "review_diagnostics": review_diagnostics,
                 "operator_note": record.get("operator_note"),
                 "provider_name": str(_latest_llm_runtime_provenance(record).get("provider") or ""),
                 "model_name": str(record.get("cv_generation_model") or ""),

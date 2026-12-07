@@ -63,7 +63,12 @@ from fitcv.config import (
     resolve_cv_generation_runtime_expectation,
 )
 from fitcv.evidence import EXPERIENCE_EVIDENCE_POLICY_VERSION, resolve_experience_evidence_mode
-from fitcv.cv_generator import final_artifact_acceptance_passes, render_cv_native_acceptance
+from fitcv.cv_generator import (
+    build_markdown_render_proof_identity,
+    build_render_proof_identity,
+    final_artifact_acceptance_passes,
+    render_cv_native_acceptance,
+)
 from fitcv.contracts import (
     MAPPING_SUGGESTIONS_AGGREGATE_SCHEMA_VERSION,
     STAGE_TRANSITION_ARTIFACTS_STAGE_SCHEMA_VERSION,
@@ -1592,14 +1597,14 @@ class ControlPlaneArtifactSpec:
     show_in_exports: bool = True
 
 
-def _control_plane_stage_specs() -> tuple[ControlPlaneStageSpec, ...]:
+def _control_plane_stage_specs(stage_ids: tuple[str, ...] = STAGE_SEQUENCE) -> tuple[ControlPlaneStageSpec, ...]:
     return tuple(
         ControlPlaneStageSpec(
             stage_id=stage_id,
             artifact_filename=stage_artifact_filename(stage_id),
             download_label=stage_download_label(stage_id),
         )
-        for stage_id in BUNDLE_STAGE_IDS
+        for stage_id in stage_ids
     )
 
 
@@ -1609,7 +1614,7 @@ def _control_plane_stage_ids_with_reuse_metrics() -> tuple[str, ...]:
 
 
 def _control_plane_bundle_artifact_specs() -> tuple[ControlPlaneArtifactSpec, ...]:
-    stage_specs = _control_plane_stage_specs()
+    stage_specs = _control_plane_stage_specs(BUNDLE_STAGE_IDS)
     return (
         ControlPlaneArtifactSpec("results.json", "Results JSON (Job Ledger)", "/admin/runs/{run_id}/export.json", "results"),
         ControlPlaneArtifactSpec("hitl-review-audit.json", "HITL Review Audit JSON", "/admin/runs/{run_id}/hitl-review-audit.json", "hitl_review"),
@@ -1754,11 +1759,17 @@ def _render_proof_console_diagnostics(run: PipelineRun) -> list[dict[str, Any]]:
                 "reference_layout_status",
             ) if isinstance(proof.get(key), str) and proof[key] in allowed_statuses
         }
+        renderer_failure = {
+            key: proof[key]
+            for key in ("renderer_stage", "renderer_exit_code", "renderer_exception_type")
+            if key in proof
+        }
         diagnostics.append({
             **safe_identity,
             **safe_revisions,
             "result_phase": phase,
             "rejection_code": reason,
+            **renderer_failure,
             "page_count": page_count,
             "page_geometry": geometry,
             "proof_states": proof_states,
@@ -13701,7 +13712,7 @@ def create_app(
         structured_cv = artifact.get("cv_structured")
         run = store.get_run(str(artifact.get("run_id") or ""))
         config = _load_run_effective_config_snapshot(run, fallback_to_runtime_config=False) if run else {}
-        if not isinstance(structured_cv, dict) or not config:
+        if not config:
             raise ApiError(
                 409,
                 "cv_pdf_retry_not_available",
@@ -13718,7 +13729,8 @@ def create_app(
                 action="Regenerate this CV from its run.",
             ) from exc
         try:
-            render_acceptance = render_cv_native_acceptance(markdown, config)
+            markdown_native = not isinstance(structured_cv, dict)
+            render_acceptance = render_cv_native_acceptance(markdown, config, markdown_native=markdown_native)
             render_acceptance = render_acceptance if isinstance(render_acceptance, dict) else {}
             pdf_path_value = str(render_acceptance.get("artifact_pdf_path") or "").strip()
             pdf_path = Path(pdf_path_value)
@@ -13731,7 +13743,11 @@ def create_app(
                 retryable=True,
                 action="Retry PDF rendering or inspect Console.",
             ) from exc
-        renderer_identity = build_render_proof_identity(structured_cv, config)
+        renderer_identity = (
+            build_render_proof_identity(structured_cv, config)
+            if isinstance(structured_cv, dict)
+            else build_markdown_render_proof_identity(markdown, config)
+        )
         if not pdf_content or not pdf_content.startswith(b"%PDF-") or not final_artifact_acceptance_passes(
             content_acceptance=True,
             page_fit_status=render_acceptance.get("page_fit_status"),

@@ -183,6 +183,21 @@ def build_render_proof_identity(structured_cv: dict[str, Any], config: dict[str,
     return proof
 
 
+def build_markdown_render_proof_identity(markdown: str, config: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "final_artifact_contract_version": FINAL_ARTIFACT_CONTRACT_VERSION,
+        "artifact_content_sha256": hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
+        "template_sha256": _template_sha256(config) or "",
+        "render_config_fingerprint": _render_config_fingerprint(config),
+        "renderer_contract_version": (
+            "mycvs_external_render_v1"
+            if _external_renderer_config(config).get("enabled", "").lower() in {"1", "true", "yes", "on"}
+            else _RENDER_CONTRACT_VERSION
+        ),
+        "renderer_strategy": get_cv_renderer_strategy(config),
+    }
+
+
 def _trim_item_identity(item: Any) -> str:
     if not isinstance(item, dict):
         return str(item or "").strip().casefold()
@@ -5579,7 +5594,11 @@ def render_cv_native_acceptance(
         markdown_path = work_dir / f"{artifact_name}.md"
         pdf_path = work_dir / f"{artifact_name}.pdf"
         markdown_path.write_text(str(markdown or ""), encoding="utf-8", newline="\n")
-        proof_identity = build_render_proof_identity(structured_cv, config) if structured_cv is not None else {}
+        proof_identity = (
+            build_render_proof_identity(structured_cv, config)
+            if structured_cv is not None
+            else build_markdown_render_proof_identity(markdown, config) if markdown_native else {}
+        )
         render_status = "render_unavailable" if missing_tools else "render_failed"
         result: dict[str, Any] = {
             **proof_identity,
@@ -5651,6 +5670,7 @@ def render_cv_native_acceptance(
                 }
             )
             return result
+        renderer_stage = "converter"
         try:
             if external_enabled:
                 converter_command = _external_renderer_command(external, markdown_path, pdf_path)
@@ -5675,6 +5695,7 @@ def render_cv_native_acceptance(
                 cwd=work_dir,
                 timeout=120,
             )
+            renderer_stage = "pdfinfo"
             page_info = subprocess.run(
                 ["pdfinfo", str(pdf_path)],
                 check=True,
@@ -5691,6 +5712,7 @@ def render_cv_native_acceptance(
                 return result
             page_count = int(page_match.group(1))
             page_geometry = _pdf_info_metrics(page_info)
+            renderer_stage = "pdftotext"
             extracted_text = subprocess.run(
                 ["pdftotext", str(pdf_path), "-"],
                 check=True,
@@ -5701,6 +5723,7 @@ def render_cv_native_acceptance(
                 cwd=work_dir,
                 timeout=30,
             ).stdout
+            renderer_stage = "pandoc_visibility" if markdown_native else "visibility"
             pandoc_visible_text = _pandoc_markdown_visible_text(markdown_path, work_dir) if markdown_native else None
             checksum = hashlib.sha256(pdf_path.read_bytes()).hexdigest()
             visibility = (
@@ -5751,10 +5774,15 @@ def render_cv_native_acceptance(
                     result["render_status"] = "fail"
                     result["diagnostic_code"] = "reference_layout_failed"
             return result
-        except (OSError, subprocess.SubprocessError, ValueError):
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
             result["diagnostic_code"] = "renderer_execution_failed"
             result["error_code"] = "renderer_execution_failed"
             result["error_message"] = "Configured renderer failed before verified PDF proof was produced."
+            result["result_phase"] = "conversion"
+            result["renderer_stage"] = renderer_stage
+            result["renderer_exception_type"] = type(exc).__name__
+            if isinstance(exc, subprocess.CalledProcessError):
+                result["renderer_exit_code"] = exc.returncode
             return result
         finally:
             if destination is not None and pdf_path.is_file():

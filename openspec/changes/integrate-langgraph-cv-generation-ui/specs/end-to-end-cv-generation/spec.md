@@ -112,6 +112,11 @@ New-run lifecycle records SHALL contain exactly Enrichment, Screening, Shortlist
 - **THEN** its historical label, outcome, diagnostics, and artifacts remain readable
 - **AND** that compatibility mapping does not add CV Analysis to the active new-run registry
 
+#### Scenario: Historical CV Analysis slice remains in run artifact bundles
+- **WHEN** a stored run has a `cv_analysis` stage artifact
+- **THEN** its run artifact bundle includes `cv_analysis.json`
+- **AND** bundle compatibility does not add CV Analysis to the active execution sequence or create a new lifecycle record
+
 ### Requirement: New runs execute LangGraph directly after Ranking
 For new runs, Ranking SHALL be the immediate predecessor of LangGraph CV Generation. The executable stage sequence SHALL omit CV Analysis, and generation SHALL require a valid authoritative Ranking handoff.
 
@@ -336,8 +341,15 @@ PDF rendering and proof failures SHALL retain enough sanitized evidence to disti
 #### Scenario: PDF proof is rejected
 - **WHEN** a rendered artifact fails one or more PDF checks
 - **THEN** the existing workflow diagnostics identify the renderer/result phase, available page count and geometry, proof component outcomes, and stable safe rejection codes
+- **AND** when renderer execution fails before page count is available, diagnostics identify the execution failure and available process exit status rather than claiming page-fit failure solely from the missing count
 - **AND** the diagnostic does not collapse a visibility failure into a generic conversion error
 - **AND** it does not expose raw subprocess output, credentials, private content, or filesystem paths
+
+#### Scenario: Renderer failure retains actionable safe cause
+- **WHEN** the converter exits unsuccessfully or raises during conversion
+- **THEN** the existing per-job evidence retains a sanitized failure category, renderer phase, and exit status when available
+- **AND** does not imply a specific converter cause or clipping without corresponding per-job evidence
+- **AND** excludes raw exception text, stderr, local paths, and candidate/job content
 
 #### Scenario: PDF proof is stale or mismatched
 - **WHEN** the current persisted Markdown, PDF bytes, or renderer configuration differs from the existing PDF proof
@@ -476,8 +488,24 @@ When every job's processing has reached a terminal outcome, `review_required` SH
 #### Scenario: All jobs settle with mixed terminal outcomes
 - **WHEN** each run-job has completed processing as generated, PDF-failed with available Markdown, review-required, or failed
 - **THEN** the run settles as completed with its mixed outcomes and warnings
+- **AND** run status and outcome counters make clear that terminal processing does not mean every PDF was delivered or every draft was accepted
 - **AND** review-required drafts remain clearly distinct from accepted/published CV versions
 - **AND** no unresolved job is silently approved
+
+### Requirement: Accepted Markdown-native versions support render-only recovery
+An accepted persisted Markdown version SHALL be eligible for the existing render-only retry when its structured CV representation is absent, provided its exact Markdown identity/checksum and trusted effective renderer configuration are available. Recovery SHALL attach a verified PDF only to that same version and SHALL NOT invoke Ranking, Researcher, Composer, or Validator.
+
+#### Scenario: Retry an accepted version without structured CV JSON
+- **WHEN** an accepted Markdown-native version has no structured CV JSON and its persisted Markdown passes identity/checksum checks
+- **THEN** render-only retry renders that exact Markdown using the configured trusted renderer
+- **AND** a verified PDF becomes available on the same canonical version
+- **AND** failed or rejected rendering preserves Markdown and does not attach an unverified PDF
+- **AND** no generation agent or upstream ranking/shortlisting stage runs
+
+#### Scenario: Review-required draft is not eligible for accepted-version recovery
+- **WHEN** a version is review-required rather than accepted
+- **THEN** render-only recovery does not promote or publish it
+- **AND** its retained draft remains available only through the existing review/archive behavior
 
 #### Scenario: Other work remains active or resumable
 - **WHEN** any job still has active or resumable processing
