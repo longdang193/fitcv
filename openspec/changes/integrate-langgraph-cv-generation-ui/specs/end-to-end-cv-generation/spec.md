@@ -156,6 +156,34 @@ For direct Ranking-to-CV Generation runs, failures SHALL be attributed to the st
 - **AND** Ranking owns handoff preparation failures while CV Generation owns generation failures
 - **AND** resuming generation does not repeat or rewrite a settled Ranking stage
 
+### Requirement: Generation failures retain safe per-event diagnostics
+Generation and renderer failures SHALL retain enough safe per-event evidence to distinguish source category and occurrence through persistence and run artifact projection. User-facing views SHALL NOT expose stack traces, filesystem paths, raw provider output, or private candidate content.
+
+#### Scenario: Similar exceptions occur on separate attempts
+- **WHEN** multiple generation attempts raise exceptions of the same class
+- **THEN** each persisted failure retains its safe source/category and occurrence identity
+- **AND** diagnostics do not identify every event only by exception class or a shared class-only hash
+
+#### Scenario: Diagnostics are projected to run artifacts
+- **WHEN** a run failure summary is exported or presented
+- **THEN** safe failure categories and counts remain available for diagnosis
+- **AND** restricted trace correlation is preserved where authorized
+- **AND** raw traceback, filesystem paths, provider text, and private candidate content remain excluded
+
+### Requirement: Renderer visibility failures have distinct classification
+A completed PDF render rejected by visibility verification SHALL retain a visibility-specific status and reason through persistence and artifact projection, distinct from conversion failure or PDF integrity failure.
+
+#### Scenario: PDF visibility verification rejects a completed render
+- **WHEN** conversion and PDF integrity checks succeed but structured visibility verification fails
+- **THEN** the outcome is classified as a visibility failure
+- **AND** its safe visibility error category remains available to operators
+- **AND** missing substantive content continues to fail verification
+
+#### Scenario: Non-visibility render failure occurs
+- **WHEN** PDF conversion or integrity verification fails before visibility verification
+- **THEN** the outcome retains the corresponding conversion or integrity classification
+- **AND** it is not mislabeled as a visibility failure
+
 ### Requirement: Frontend presents one CV Generation stage
 The frontend SHALL display Enrichment, Screening, Shortlisting, Ranking, and CV Generation as its five pipeline stages. It SHALL project CV Analysis and CV Generation into one visible CV Generation stage consistently across navigation, cards, defaults, active indicators, progress, counts, and historical views.
 

@@ -55,6 +55,18 @@ Two independent static reviews at the pinned revision found specification gaps i
 | Direct-download scenario duplicates activation gating | Replace it with MD/PDF/ZIP direct authorization and artifact-identity acceptance |
 | ZIP snapshot wording exceeds requested Markdown/PDF scope | Exclude internal workflow snapshots from ZIP |
 
+## CV Failure Diagnostic Reviews (097cf14e)
+
+Two independent read-only reviews examined run `b10c1846-e593-433e-b424-442d1b8096d7` against commit `097cf14e761d8335d2ee59d1b0a7a7ad3bb0d399`. Treat their findings as claims pending reconciliation with source run records; do not convert reviewer inference into a confirmed incident cause.
+
+| Review claim | Evidence stated by reviewer | Required disposition |
+|---|---|---|
+| Five generation `ValueError` events share a 36-character detail length and SHA-256 prefix `50b14e8bc5332a7c`; they may originate at the grounded-Summary length guard after an initial accepted draft and failed repair attempt. | GPT-6.2-Sol cites `cv_generator.py:3943,4182`, retry propagation at `agentic_cv_generation.py:2494–2497,2613–2639,4192–4230`, and composition before retry-output merge at `cv_generator.py:6178–6197`. | Verify per-attempt run records and exact exception path. If confirmed, preserve usable partial drafts and report a safe typed failure rather than losing the initial draft. Exact missing-versus-placeholder Summary input is unverified. |
+| Five renderer-visibility outcomes may be misclassified as generic render failures because `render_status=fail` is checked before visibility failure. | GPT-6-Sol cites `cv_generator.py:5688–5690` and `run_artifact_contracts.py:818–819,868–869`; GPT-6.2-Sol reports the PDFs passed other checks but failed structured visibility, with fragment/layout and apostrophe-normalization patterns. | Verify each persisted PDF proof and route classification. Add narrow normalization/layout-aware checks only when confirmed by real fixtures; retain negative missing-content cases. Physical PDF layout has not been inspected. |
+| Diagnostic identity and detail may be lost between pipeline exception handling, worker persistence, and run artifact export. | GPT-6-Sol cites `pipeline.py:5499–5506`, `worker_job.py:1731–1742`, and `run_artifact_contracts.py:663–683`; it reports the local run database/artifact records were unavailable for individual attribution. | Verify which records exist and preserve safe per-event source/category/count data and restricted trace correlation without exposing stack traces, paths, or private content. |
+
+The reviewers disagree on whether available incident records permit attributing the five ValueErrors and visibility results individually. Reconcile this against authoritative stored run artifacts before accepting any specific causal explanation. If those records cannot be recovered, leave incident-level causes explicitly unverified while still addressing confirmed diagnostic and classification contract gaps.
+
 | Review finding | Requirement/task | Initial verification |
 |---|---|---|
 | R01 graph transitions | LangGraph rounds / 2.5 | Verified by `pytest -q tests/test_cv_workflow.py` (28 passed). |

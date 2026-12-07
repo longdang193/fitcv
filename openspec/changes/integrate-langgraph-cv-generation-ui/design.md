@@ -46,6 +46,8 @@ Desired experience follows attached visual references: five navigation stages (`
 22. **Preserve per-job failure attribution.** Keep each job's responsible stage and sanitized stable reason category in its outcome and diagnostics. Aggregate counts may summarize outcomes but must not collapse handoff rejection, generation exceptions, renderer visibility failures, and review-required validation into one opaque cause.
 23. **Reconcile persisted summaries with terminal job outcomes.** Per-job stage results and review events are the source facts; materialized run/stage summaries must count the same jobs and keep passed, failed, and review-required mutually exclusive. Never synthesize passed CV Analysis outcomes for jobs that failed direct handoff or omit review-required jobs from generation totals.
 24. **Explain download failures safely.** When a format request fails after being offered, use the existing typed API error contract to show an accessible, sanitized error. Do not expose stack traces, filesystem paths, or raw internal diagnostics.
+25. **Preserve per-event failure evidence safely.** Generation and renderer failures retain stable safe source/category codes, counts, and restricted trace correlation through persistence and run artifact projection. Do not hash only an exception class when distinct failures need attribution; never expose raw tracebacks, filesystem paths, or private content to users.
+26. **Classify visibility failures before generic render failures.** A completed render rejected by visibility proof is reported as a visibility failure, not a generic render failure. Visibility matching may normalize only demonstrated harmless formatting differences and must retain negative checks for missing substantive content.
 
 ## Risks / Trade-offs
 
@@ -63,6 +65,8 @@ Desired experience follows attached visual references: five navigation stages (`
 - **Rank-limit drift rejects eligible jobs** → derive the handoff contract's maximum from the effective run setting and test boundary ranks on every supported route.
 - **Incident totals hide distinct causes** → retain stage-specific per-job diagnostics and leave any untraced generation or renderer failures unresolved until logs and records establish their cause.
 - **Materialized stage totals disagree with job records** → build summaries from authoritative per-job outcomes and assert reconciled denominators for partial success, review-required, and failed jobs.
+- **Reviewer hypotheses overstate incident evidence** → compare both reviews with authoritative per-attempt records; keep the exact cause unresolved when raw input or physical PDF evidence is unavailable.
+- **Safe diagnostics collapse distinct failures** → persist bounded safe error categories and counts per event with restricted correlation, while excluding raw provider text and tracebacks from public projections.
 
 ## Open Questions
 
