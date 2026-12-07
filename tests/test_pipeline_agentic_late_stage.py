@@ -2006,7 +2006,7 @@ def test_run_pipeline_routes_ranking_directly_to_langgraph_without_cv_analysis(
         )
         assert ranking_checkpoint["next_stage"] == "cv_generation"
         assert "cv_analysis" not in ranking_checkpoint["completed_stages"]
-        assert ranking_checkpoint["checkpoint_payload"]["direct_cv_generation"] is True
+        assert "direct_cv_generation" not in ranking_checkpoint["checkpoint_payload"]
         result = run_pipeline(
             "data/sample_jobs.json",
             config_path=".env.yaml",
@@ -2022,7 +2022,7 @@ def test_run_pipeline_routes_ranking_directly_to_langgraph_without_cv_analysis(
     assert result.get("cv_analysis_reached", False) is False
     assert "cv_analysis" not in stage_artifacts
     assert stage_artifacts["cv_generation"]["status"] == "completed"
-    assert result["checkpoint_payload"]["direct_cv_generation"] is True
+    assert "direct_cv_generation" not in result["checkpoint_payload"]
     assert "cv_analysis_results" not in result["checkpoint_payload"]
     assert "cv_analysis_reached" not in result["checkpoint_payload"]
     mock_rank_jobs.assert_called_once()
@@ -2052,6 +2052,93 @@ def test_direct_generation_accepts_weak_fit_without_optional_retrieval() -> None
     assert ready[0]["evidence_used"] == []
     assert failures == []
     retrieve_evidence.assert_called_once()
+
+
+def test_direct_generation_falls_back_to_canonical_profile_evidence_when_retrieval_fails() -> None:
+    job = {
+        **_minimal_job(),
+        "raw_job_fingerprint": "retrieval-outage-job",
+        "baseline_fit": 0.1,
+        "baseline_rank": 1,
+        "final_rank": 1,
+        "score_status": "valid",
+        "ranking_order_version": "order-v1",
+        "ranking_policy_version": "policy-v1",
+    }
+    profile = {
+        **_minimal_profile(),
+        "experiences": [
+            {
+                "role": "Data Engineer",
+                "company": "ACME",
+                "evidence": [
+                    {
+                        "id": "profile-evidence-1",
+                        "kind": "achievement",
+                        "title": "Built data pipelines",
+                        "text": "Built SQL and Python data pipelines for production reporting.",
+                    }
+                ],
+            }
+        ],
+    }
+
+    with patch(
+        "fitcv.pipeline.retrieve_evidence_bundle",
+        side_effect=RuntimeError("private retrieval details"),
+    ):
+        ready, failures = _build_direct_cv_generation_inputs(
+            [job], profile, _minimal_config()
+        )
+
+    assert failures == []
+    assert len(ready) == 1
+    assert ready[0]["evidence_payload"]
+    assert ready[0]["evidence_selection_summary"]["diagnostic_code"] == "optional_evidence_retrieval_failed"
+    assert "private retrieval details" not in str(ready[0]["evidence_selection_summary"])
+
+
+def test_direct_generation_rejects_unusable_candidate_profile_before_optional_retrieval() -> None:
+    job = {
+        "job_url": "https://example.com/1",
+        "raw_job_fingerprint": "unusable-job",
+        "baseline_fit": 0.1,
+        "baseline_rank": 1,
+        "final_rank": 1,
+        "score_status": "valid",
+        "ranking_order_version": "order-v1",
+        "ranking_policy_version": "policy-v1",
+    }
+
+    ready, failures = _build_direct_cv_generation_inputs(
+        [job], {}, _minimal_config()
+    )
+
+    assert ready == []
+    assert [failure["code"] for failure in failures] == ["candidate_profile_evidence_unavailable"]
+
+
+def test_direct_generation_rejects_unusable_job_description_before_optional_retrieval() -> None:
+    job = {
+        **_minimal_job(),
+        "job_title": "",
+        "required_skills": [],
+        "raw_job_fingerprint": "unusable-job-description",
+        "baseline_fit": 0.1,
+        "baseline_rank": 1,
+        "final_rank": 1,
+        "score_status": "valid",
+        "ranking_order_version": "order-v1",
+        "ranking_policy_version": "policy-v1",
+    }
+
+    ready, failures = _build_direct_cv_generation_inputs(
+        [job], _minimal_profile(), _minimal_config(),
+        evidence_projection={"items": [{"evidence_id": "candidate-evidence-1"}]},
+    )
+
+    assert ready == []
+    assert [failure["code"] for failure in failures] == ["job_description_unavailable"]
 
 
 def test_direct_generation_isolates_bad_profile_identity_from_other_ranked_jobs() -> None:

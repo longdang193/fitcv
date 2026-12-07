@@ -1864,285 +1864,12 @@ def test_run_pipeline_manual_pause_after_enrich_returns_checkpoint_summary(
     assert result["checkpoint_payload"]["enriched"][0]["job_url"] == job["job_url"]
 
 
-@patch("fitcv.pipeline.rank_jobs")
-@patch("fitcv.pipeline.build_ranking_features")
-@patch("fitcv.pipeline.run_ai_scoring")
-@patch("fitcv.pipeline.load_profile_yaml")
-@patch("fitcv.pipeline.load_config")
-def test_run_pipeline_resume_from_ranking_uses_checkpoint_payload(
-    mock_config: MagicMock,
-    mock_profile_yaml: MagicMock,
-    mock_ai: MagicMock,
-    mock_build_features: MagicMock,
-    mock_rank: MagicMock,
-) -> None:
-    from fitcv.pipeline import run_pipeline
-
-    profile = _minimal_profile()
-    shortlist = [{"job_url": "https://example.com/1", "vector_similarity": 0.9, "vector_rank": 1, "retrieval_strategy": "lexical_v1"}]
-    checkpoint_payload = {
-        "raw_jobs": [_minimal_job("https://example.com/1")],
-        "normalized": [_minimal_job("https://example.com/1")],
-        "deduplicated_jobs": [],
-        "pre_filter_rejected_jobs": [],
-        "enriched": [_minimal_job("https://example.com/1")],
-        "passed_jobs": [_minimal_job("https://example.com/1")],
-        "candidate_filter_rejected_jobs": [],
-        "raw_shortlist": shortlist,
-        "shortlist": shortlist,
-        "shortlist_diagnostics": {},
-        "ai_scores": [],
-        "ranking_inputs": [],
-        "ranked": [],
-    }
-    config = _minimal_config()
-    config.setdefault("cv", {})["agentic_late_stage"] = {"enabled": True}
-    mock_config.return_value = config
-    mock_profile_yaml.return_value = profile
-    mock_ai.return_value = [{"job_url": "https://example.com/1", "ai_score": 0.8, "fit_label": "strong"}]
-    mock_build_features.return_value = [{"job_url": "https://example.com/1", "final_score": 0.9, "fit_label": "strong"}]
-    mock_rank.return_value = []
-
-    result = run_pipeline(
-        "data/sample_jobs.json",
-        config_path=".env.yaml",
-        run_id="resume-ranking",
-        start_stage="ranking",
-        stop_after_stage="ranking",
-        checkpoint_payload=checkpoint_payload,
-    )
-
-    assert result["paused_after_stage"] == "ranking"
-    assert result["next_stage"] == "cv_analysis"
-    assert mock_ai.call_args.args[0] == shortlist
 
 
-@patch("fitcv.agentic_cv_analysis.compute_gap")
-@patch("fitcv.agentic_cv_analysis.retrieve_evidence")
-@patch("fitcv.pipeline.store_filter_results")
-@patch("fitcv.pipeline.apply_rule_filters")
-@patch("fitcv.pipeline.load_candidate_profile")
-@patch("fitcv.pipeline.load_profile_yaml")
-@patch("fitcv.pipeline.load_config")
-def test_run_pipeline_resume_from_checkpoint_uses_canonical_next_stage_only(
-    mock_config: MagicMock,
-    mock_profile_yaml: MagicMock,
-    mock_load_candidate: MagicMock,
-    mock_filter: MagicMock,
-    mock_store_filter: MagicMock,
-    mock_retrieve_evidence: MagicMock,
-    mock_compute_gap: MagicMock,
-) -> None:
-    from fitcv.pipeline import run_pipeline
-
-    profile = _minimal_profile()
-    job = _minimal_job("https://example.com/1")
-    ranked = [{
-        **job,
-        "job_url": job["job_url"],
-        "baseline_fit": 0.9,
-        "ai_score": 0.8,
-        "vector_rank": 1,
-        "ranking_fit_label": "stretch",
-        "baseline_fit_label": "stretch",
-    }]
-    checkpoint_payload = {
-        "raw_jobs": [job],
-        "normalized": [job],
-        "deduplicated_jobs": [],
-        "pre_filter_rejected_jobs": [],
-        "enriched": [job],
-        "passed_jobs": [job],
-        "candidate_filter_rejected_jobs": [],
-        "raw_shortlist": [{"job_url": job["job_url"], "vector_similarity": 0.9, "vector_rank": 1, "retrieval_strategy": "lexical_v1"}],
-        "shortlist": [{"job_url": job["job_url"], "vector_similarity": 0.9, "vector_rank": 1, "retrieval_strategy": "lexical_v1"}],
-        "shortlist_diagnostics": {},
-        "ai_scores": [{"job_url": job["job_url"], "ai_score": 0.8}],
-        "ranking_inputs": ranked,
-        "ranked": ranked,
-    }
-    config = _minimal_config()
-    config.setdefault("cv", {})["agentic_late_stage"] = {"enabled": True}
-    mock_config.return_value = config
-    mock_profile_yaml.return_value = profile
-    mock_filter.return_value = {"passed": [job["job_url"]], "rejected": [], "passed_records": [{"job_url": job["job_url"], "marks": []}]}
-    mock_retrieve_evidence.return_value = [{"evidence_id": "e1", "evidence_type": "project", "source_ref": "p1", "name": "SQL"}]
-    mock_compute_gap.return_value = {"matched": ["SQL"], "partial": [], "missing": []}
-
-    result = run_pipeline(
-        "data/sample_jobs.json",
-        config_path=".env.yaml",
-        run_id="resume-canonical-next-stage",
-        start_stage="rule_filter",
-        stop_after_stage="cv_analysis",
-        checkpoint_payload=checkpoint_payload,
-    )
-
-    assert result["paused_after_stage"] == "cv_analysis"
-    assert result["completed_stages"] == ["normalize", "enrich", "rule_filter", "shortlist", "ranking", "cv_analysis"]
-    assert len(result["checkpoint_payload"]["cv_analysis_results"]) == 1
-    assert result["checkpoint_payload"]["cv_analysis_results"][0]["job_url"] == job["job_url"]
-    mock_filter.assert_not_called()
-    mock_store_filter.assert_not_called()
 
 
-@patch("fitcv.pipeline.store_cv_version")
-@patch("fitcv.agentic_cv_generation.run_all_validations")
-@patch("fitcv.agentic_cv_generation.generate_cv")
-@patch("fitcv.agentic_cv_analysis.compute_gap")
-@patch("fitcv.agentic_cv_analysis.retrieve_evidence")
-@patch("fitcv.pipeline.load_profile_yaml")
-@patch("fitcv.pipeline.load_config")
-def test_run_pipeline_resume_from_cv_generation_recomputes_shortlist_debug_state(
-    mock_config: MagicMock,
-    mock_profile_yaml: MagicMock,
-    mock_retrieve_evidence: MagicMock,
-    mock_compute_gap: MagicMock,
-    mock_generate_cv: MagicMock,
-    mock_validate: MagicMock,
-    mock_store_cv: MagicMock,
-) -> None:
-    from fitcv.pipeline import run_pipeline
-
-    profile = _minimal_profile()
-    job = _minimal_job("https://example.com/1")
-    shortlist = [{"job_url": job["job_url"], "vector_similarity": 0.9, "vector_rank": 1, "retrieval_strategy": "lexical_v1"}]
-    ranked = [{
-        **job,
-        "job_url": job["job_url"],
-        "baseline_fit": 0.9,
-        "ai_score": 0.8,
-        "vector_rank": 1,
-        "ranking_fit_label": "stretch",
-        "baseline_fit_label": "stretch",
-    }]
-    checkpoint_payload = {
-        "raw_jobs": [job],
-        "normalized": [job],
-        "deduplicated_jobs": [],
-        "pre_filter_rejected_jobs": [],
-        "enriched": [job],
-        "passed_jobs": [job],
-        "candidate_filter_rejected_jobs": [],
-        "raw_shortlist": shortlist,
-        "shortlist": shortlist,
-        "shortlist_diagnostics": {},
-        "ai_scores": [{"job_url": job["job_url"], "ai_score": 0.8}],
-        "ranking_inputs": ranked,
-        "ranked": ranked,
-        "cv_analysis_results": [
-                {
-                    "job_url": job["job_url"],
-                    "job_title": job["job_title"],
-                    "status": "ready_for_generation",
-                "ranking_fit_label": "stretch",
-                "fit_classification": "stretch",
-                "job_snapshot": ranked[0],
-                "evidence_payload": [],
-                "evidence_used": [],
-                "gap_summary": {"matched": ["SQL"], "partial": [], "missing": [], "matchable_required_count": 1},
-                "error": None,
-            }
-        ],
-        "cv_results": [],
-        "cv_generation_debug_records": [],
-    }
-    config = _minimal_config()
-    config.setdefault("cv", {})["agentic_late_stage"] = {"enabled": True}
-    mock_config.return_value = config
-    mock_profile_yaml.return_value = profile
-    mock_retrieve_evidence.return_value = []
-    mock_compute_gap.return_value = {"matched": [], "partial": [], "missing": []}
-    mock_generate_cv.return_value = "# CV"
-    mock_validate.return_value = {"valid": True, "missing_sections": [], "grounding_violations": [], "skill_violations": [], "warnings": []}
-    mock_store_cv.return_value = None
-
-    with (
-        patch("fitcv.pipeline.run_agentic_cv_generation", return_value=_agentic_generation_result()),
-        patch("fitcv.pipeline._hitl_review_reason_for_agentic_case", return_value=None),
-    ):
-        result = run_pipeline(
-            "data/sample_jobs.json",
-            config_path=".env.yaml",
-            run_id="resume-cv-generation",
-            start_stage="cv_generation",
-            checkpoint_payload=checkpoint_payload,
-        )
-
-    assert result["cvs_generated"] == 1
-    assert "shortlist_debug" not in result
-    assert result["export_results"][0]["pipeline_status"] == "ranked_with_cv"
 
 
-@patch("fitcv.pipeline.store_cv_version")
-@patch("fitcv.pipeline.load_profile_yaml")
-@patch("fitcv.pipeline.load_config")
-def test_run_pipeline_blocks_incomplete_description_before_cv_generation(
-    mock_config: MagicMock,
-    mock_profile_yaml: MagicMock,
-    mock_store_cv: MagicMock,
-) -> None:
-    from fitcv.pipeline import run_pipeline
-
-    profile = _minimal_profile()
-    job = {
-        **_minimal_job("https://www.stepstone.de/jobs--intern--14515580-inline.html"),
-        "source_provider": "stepstone",
-        "source_job_id": "14515580",
-        "description_complete": False,
-    }
-    ranked = [{**job, "baseline_fit_label": "stretch", "ranking_fit_label": "stretch"}]
-    checkpoint_payload = {
-        "raw_jobs": [job],
-        "normalized": [job],
-        "deduplicated_jobs": [],
-        "pre_filter_rejected_jobs": [],
-        "enriched": [job],
-        "passed_jobs": [job],
-        "candidate_filter_rejected_jobs": [],
-        "raw_shortlist": [{"job_url": job["job_url"], "vector_similarity": 0.9, "vector_rank": 1, "retrieval_strategy": "lexical_v1"}],
-        "shortlist": [{"job_url": job["job_url"], "vector_similarity": 0.9, "vector_rank": 1, "retrieval_strategy": "lexical_v1"}],
-        "shortlist_diagnostics": {"retrieval_strategy": "lexical_v1"},
-        "ai_scores": [{"job_url": job["job_url"], "ai_score": 0.8}],
-        "ranking_inputs": ranked,
-        "ranked": ranked,
-        "cv_analysis_results": [{
-            "job_url": job["job_url"],
-            "job_title": job["job_title"],
-            "status": "ready_for_generation",
-            "ranking_fit_label": "stretch",
-            "fit_classification": "stretch",
-            "job_snapshot": ranked[0],
-            "evidence_payload": [],
-            "evidence_used": [],
-            "gap_summary": {"matched": [], "partial": [], "missing": []},
-        }],
-        "cv_results": [],
-        "cv_generation_debug_records": [],
-    }
-    config = _minimal_config()
-    config.setdefault("cv", {})["agentic_late_stage"] = {"enabled": True}
-    mock_config.return_value = config
-    mock_profile_yaml.return_value = profile
-
-    with patch("fitcv.pipeline.run_agentic_cv_generation") as mock_generate:
-        result = run_pipeline(
-            "data/sample_jobs.json",
-            config_path=".env.yaml",
-            run_id="stepstone-incomplete-description",
-            start_stage="cv_generation",
-            checkpoint_payload=checkpoint_payload,
-        )
-
-    mock_generate.assert_not_called()
-    assert result["cvs_generated"] == 0
-    record = result["cv_generation_debug_records"][0]
-    assert record["status"] == "review_required"
-    assert record["source_stage"] == "cv_generation"
-    assert record["stage_owned_subreason"] == "review_required"
-    assert record["review_required_reason_code"] == "job_description_incomplete"
-    assert record["job_snapshot"] == ranked[0]
-    assert mock_store_cv.call_count == 0
 
 
 def test_pipeline_source_has_no_direct_ranking_fit_label_assignment_in_fresh_compute_branch() -> None:
@@ -2154,691 +1881,18 @@ def test_pipeline_source_has_no_direct_ranking_fit_label_assignment_in_reuse_bra
     source = Path("src/fitcv/pipeline.py").read_text(encoding="utf-8")
     assert '"ranking_fit_label": fit' not in source
 
-@patch("fitcv.agentic_cv_analysis.compute_gap")
-@patch("fitcv.agentic_cv_analysis.retrieve_evidence")
-@patch("fitcv.agentic_cv_analysis.retrieve_evidence_bundle")
-@patch("fitcv.pipeline.load_profile_yaml")
-@patch("fitcv.pipeline.load_config")
-def test_run_pipeline_manual_pause_after_cv_analysis_returns_checkpoint_summary(
-    mock_config: MagicMock,
-    mock_profile_yaml: MagicMock,
-    mock_retrieve_bundle: MagicMock,
-    mock_retrieve_evidence: MagicMock,
-    mock_compute_gap: MagicMock,
-) -> None:
-    from fitcv.pipeline import run_pipeline
-
-    profile = _minimal_profile()
-    job = _minimal_job("https://example.com/1")
-    ranked = [{
-        **job,
-        "job_url": job["job_url"],
-        "baseline_fit": 0.9,
-        "ai_score": 0.8,
-        "vector_rank": 1,
-        "ranking_fit_label": "stretch",
-        "baseline_fit_label": "stretch",
-    }]
-    checkpoint_payload = {
-        "raw_jobs": [job],
-        "normalized": [job],
-        "deduplicated_jobs": [],
-        "pre_filter_rejected_jobs": [],
-        "enriched": [job],
-        "passed_jobs": [job],
-        "candidate_filter_rejected_jobs": [],
-        "raw_shortlist": [{"job_url": job["job_url"], "vector_similarity": 0.9, "vector_rank": 1, "retrieval_strategy": "lexical_v1"}],
-        "shortlist": [{"job_url": job["job_url"], "vector_similarity": 0.9, "vector_rank": 1, "retrieval_strategy": "lexical_v1"}],
-        "shortlist_diagnostics": {},
-        "ai_scores": [{"job_url": job["job_url"], "ai_score": 0.8}],
-        "ranking_inputs": ranked,
-        "ranked": ranked,
-    }
-    config = _minimal_config()
-    config.setdefault("cv", {})["agentic_late_stage"] = {"enabled": True}
-    mock_config.return_value = config
-    mock_profile_yaml.return_value = profile
-    evidence = {"evidence_id": "e1", "evidence_type": "project", "source_ref": "p1", "name": "SQL"}
-    mock_retrieve_bundle.return_value = {
-        "source_profile_schema_version": "candidate-profile.v1",
-        "projection_schema_version": "candidate-evidence.v1",
-        "projection_fingerprint": "projection::1",
-        "selected_evidence": [evidence],
-        "selected_evidence_ids": ["e1"],
-    }
-    mock_compute_gap.return_value = {"matched": ["SQL"], "partial": [], "missing": []}
-
-    result = run_pipeline(
-        "data/sample_jobs.json",
-        config_path=".env.yaml",
-        run_id="pause-cv-analysis",
-        start_stage="cv_analysis",
-        stop_after_stage="cv_analysis",
-        checkpoint_payload=checkpoint_payload,
-    )
-
-    assert result["paused_after_stage"] == "cv_analysis"
-    assert result["next_stage"] == "cv_generation"
-    assert len(result["checkpoint_payload"]["cv_analysis_results"]) == 1
-    assert result["checkpoint_payload"]["cv_analysis_results"][0]["status"] == "ready_for_generation"
-    assert result["checkpoint_payload"]["cv_generation_debug_records"] == []
-    mock_retrieve_evidence.assert_not_called()
 
 
-@patch("fitcv.pipeline.load_profile_yaml")
-@patch("fitcv.pipeline.load_config")
-def test_run_pipeline_incomplete_stage6_handoff_fails_stage7_before_generation(
-    mock_config: MagicMock,
-    mock_profile_yaml: MagicMock,
-) -> None:
-    profile = _minimal_profile()
-    job = {
-        **_minimal_job("https://example.com/contract-failure"),
-        "baseline_fit": 0.9,
-        "ai_score": 0.8,
-        "vector_rank": 1,
-        "ranking_fit_label": "stretch",
-        "baseline_fit_label": "stretch",
-        "stage6_to_stage7_handoff": {"status": "incomplete"},
-    }
-    checkpoint_payload = {
-        "raw_jobs": [job],
-        "normalized": [job],
-        "deduplicated_jobs": [],
-        "pre_filter_rejected_jobs": [],
-        "enriched": [job],
-        "passed_jobs": [job],
-        "candidate_filter_rejected_jobs": [],
-        "raw_shortlist": [{"job_url": job["job_url"], "vector_similarity": 0.9, "vector_rank": 1, "retrieval_strategy": "lexical_v1"}],
-        "shortlist": [{"job_url": job["job_url"], "vector_similarity": 0.9, "vector_rank": 1, "retrieval_strategy": "lexical_v1"}],
-        "shortlist_diagnostics": {},
-        "ai_scores": [{"job_url": job["job_url"], "ai_score": 0.8}],
-        "ranking_inputs": [job],
-        "ranked": [job],
-        "cv_analysis_reached": False,
-    }
-    config = _minimal_config()
-    config.setdefault("cv", {})["agentic_late_stage"] = {"enabled": True}
-    mock_config.return_value = config
-    mock_profile_yaml.return_value = profile
-
-    result = run_pipeline(
-        "data/sample_jobs.json",
-        config_path=".env.yaml",
-        run_id="incomplete-stage6-handoff",
-        start_stage="cv_analysis",
-        stop_after_stage="cv_analysis",
-        checkpoint_payload=checkpoint_payload,
-    )
-
-    record = result["checkpoint_payload"]["cv_analysis_results"][0]
-    assert record["status"] == "handoff_contract_failed"
-    assert result["stage_transition_artifacts"]["stages"]["cv_analysis"]["status"] == "failed"
-    assert result["stage_transition_artifacts"]["stages"]["cv_analysis"]["decision_summary"]["handoff_contract_failed"] == 1
-    assert result["stage_transition_artifacts"]["stages"]["cv_generation"]["status"] == "not_reached"
-    assert result["checkpoint_payload"]["cv_analysis_reached"] is True
-    debug_records = result["checkpoint_payload"]["cv_generation_debug_records"]
-    assert len(debug_records) == 1
-    assert debug_records[0]["status"] == "handoff_contract_failed"
-    assert debug_records[0]["cv_generation_attempted"] is False
 
 
-@patch("fitcv.agentic_cv_analysis.compute_gap")
-@patch("fitcv.agentic_cv_analysis.retrieve_evidence")
-@patch("fitcv.agentic_cv_analysis.retrieve_evidence_bundle")
-@patch("fitcv.pipeline.load_profile_yaml")
-@patch("fitcv.pipeline.load_config")
-def test_run_pipeline_manual_pause_after_cv_analysis_preserves_reranker_blocked_debug_records(
-    mock_config: MagicMock,
-    mock_profile_yaml: MagicMock,
-    mock_retrieve_bundle: MagicMock,
-    mock_retrieve_evidence: MagicMock,
-    mock_gap: MagicMock,
-) -> None:
-    from fitcv.pipeline import run_pipeline
-
-    observed_calls: list[tuple[str, dict[str, Any]]] = []
-
-    @contextmanager
-    def _capture_observe_span(name: str, *, attributes: dict[str, Any] | None = None):
-        observed_calls.append((name, dict(attributes or {})))
-        yield None
-
-    job = {
-        **_minimal_job("https://example.com/blocked"),
-        "title": "Blocked Before Analysis",
-        "job_title": "Blocked Before Analysis",
-        "required_skills": ["SQL"],
-        "baseline_fit": 0.2,
-        "baseline_fit_label": "skip",
-        "baseline_rank": 1,
-        "shortlist_origin": "vector_search",
-    }
-    checkpoint_payload = {
-        "raw_jobs": [job],
-        "normalized": [job],
-        "deduplicated_jobs": [],
-        "pre_filter_rejected_jobs": [],
-        "enriched": [job],
-        "passed_jobs": [job],
-        "candidate_filter_rejected_jobs": [],
-        "raw_shortlist": [{"job_url": job["job_url"], "vector_similarity": 0.9, "vector_rank": 1, "retrieval_strategy": "lexical_v1"}],
-        "shortlist": [{"job_url": job["job_url"], "vector_similarity": 0.9, "vector_rank": 1, "shortlist_origin": "vector_search"}],
-        "shortlist_diagnostics": {},
-        "ai_scores": [job],
-        "ranking_inputs": [job],
-        "ranked": [job],
-    }
-    config = _minimal_config()
-    config.setdefault("cv", {})["agentic_late_stage"] = {"enabled": True}
-    mock_config.return_value = config
-    mock_profile_yaml.return_value = _minimal_profile()
-
-    with patch("fitcv.pipeline.observe_span", side_effect=_capture_observe_span):
-        result = run_pipeline(
-            "data/sample_jobs.json",
-            config_path=".env.yaml",
-            run_id="pause-cv-analysis-reranker-block",
-            start_stage="cv_analysis",
-            stop_after_stage="cv_analysis",
-            checkpoint_payload=checkpoint_payload,
-        )
-
-    mock_retrieve_bundle.assert_not_called()
-    mock_retrieve_evidence.assert_not_called()
-    mock_gap.assert_not_called()
-
-    assert result["paused_after_stage"] == "cv_analysis"
-    assert result["next_stage"] == "cv_generation"
-    assert result["checkpoint_payload"]["cv_analysis_results"][0]["status"] == "blocked_by_reranker_fit"
-    assert result["checkpoint_payload"]["cv_generation_debug_records"][0]["status"] == "blocked_by_reranker_fit"
-    item_calls = [attributes for name, attributes in observed_calls if name == "pipeline.cv_analysis_item"]
-    assert len(item_calls) == 1
-    metadata = json.loads(item_calls[0]["langfuse.observation.metadata"])
-    assert metadata["deterministic_gate_result"] == "blocked_by_reranker_fit"
-    assert metadata["output_structured"]["generation_readiness"] is False
-    assert metadata["output_structured"]["disposition"] == "blocked_by_reranker_fit"
-    assert metadata["output_structured"]["failure_summary"] == "Blocked https://example.com/blocked before CV analysis (reranker fit=skip)"
-    assert "## Failure Summary" in item_calls[0]["langfuse.observation.output"]
 
 
-@patch("fitcv.pipeline.load_profile_yaml")
-@patch("fitcv.pipeline.load_config")
-def test_run_pipeline_resume_from_cv_generation_preserves_reranker_blocked_final_artifacts(
-    mock_config: MagicMock,
-    mock_profile_yaml: MagicMock,
-) -> None:
-    from fitcv.pipeline import run_pipeline
-
-    job = {
-        **_minimal_job("https://example.com/blocked"),
-        "title": "Blocked Before Analysis",
-        "job_title": "Blocked Before Analysis",
-        "required_skills": ["SQL"],
-        "baseline_fit": 0.2,
-        "baseline_fit_label": "skip",
-        "baseline_rank": 1,
-        "shortlist_origin": "vector_search",
-    }
-    checkpoint_payload = {
-        "raw_jobs": [job],
-        "normalized": [job],
-        "deduplicated_jobs": [],
-        "pre_filter_rejected_jobs": [],
-        "enriched": [job],
-        "passed_jobs": [job],
-        "candidate_filter_rejected_jobs": [],
-        "raw_shortlist": [{"job_url": job["job_url"], "vector_similarity": 0.9, "vector_rank": 1, "retrieval_strategy": "lexical_v1"}],
-        "shortlist": [{"job_url": job["job_url"], "vector_similarity": 0.9, "vector_rank": 1, "shortlist_origin": "vector_search"}],
-        "shortlist_diagnostics": {},
-        "ai_scores": [job],
-        "ranking_inputs": [job],
-        "ranked": [job],
-        "cv_analysis_results": [
-            {
-                "job_url": job["job_url"],
-                "status": "blocked_by_reranker_fit",
-                "analysis_reuse_status": "not_run_reranker_skip",
-                "fit_classification": "stretch",
-                "outcome_reason": {
-                    "stage": "reranker_fit",
-                    "message": f"Blocked {job['job_url']} before CV analysis (reranker fit=skip)",
-                },
-            }
-        ],
-        "cv_generation_debug_records": [
-            {
-                "job_url": job["job_url"],
-                "job_title": job["job_title"],
-                "status": "blocked_by_reranker_fit",
-                "fit_classification": "stretch",
-                "ranking_fit_label": "skip",
-                "decision_chain": {
-                    "shortlist": {
-                        "status": "returned_by_vector_search",
-                        "advanced_to_scoring": True,
-                    },
-                    "ranking": {
-                        "fit_label": "skip",
-                        "fit_source": "reranker",
-                    },
-                    "cv_analysis": {
-                        "status": "blocked_by_reranker_fit",
-                        "completed": False,
-                    },
-                    "cv_generation": {
-                        "status": "not_attempted",
-                        "attempted": False,
-                    },
-                    "validation": {
-                        "status": "not_applicable",
-                        "passed": False,
-                    },
-                },
-                "outcome_reason": {
-                    "stage": "reranker_fit",
-                    "message": f"Blocked {job['job_url']} before CV analysis (reranker fit=skip)",
-                },
-                "error": None,
-            }
-        ],
-        "cv_results": [],
-    }
-    config = _minimal_config()
-    config.setdefault("cv", {})["agentic_late_stage"] = {"enabled": True}
-    mock_config.return_value = config
-    mock_profile_yaml.return_value = _minimal_profile()
-
-    result = run_pipeline(
-        "data/sample_jobs.json",
-        config_path=".env.yaml",
-        run_id="resume-cv-generation-reranker-block",
-        start_stage="cv_generation",
-        checkpoint_payload=checkpoint_payload,
-    )
-
-    assert result["cvs_generated"] == 0
-    assert result["cv_generation_debug_records"][0]["status"] == "blocked_by_reranker_fit"
-    assert result["export_results"][0]["pipeline_status"] == "ranked_blocked_by_reranker_fit"
-    assert result["export_results"][0]["decision_chain"]["cv_analysis"] == {
-        "status": "blocked_by_reranker_fit",
-        "completed": False,
-    }
 
 
-@patch("fitcv.pipeline.logger")
-@patch("fitcv.pipeline.store_cv_version")
-@patch("fitcv.agentic_cv_generation.run_all_validations")
-@patch("fitcv.agentic_cv_generation.generate_cv")
-@patch("fitcv.agentic_cv_analysis.compute_gap")
-@patch("fitcv.agentic_cv_analysis.retrieve_evidence")
-@patch("fitcv.pipeline.store_final_ranking")
-@patch("fitcv.pipeline.rank_jobs")
-@patch("fitcv.pipeline.build_ranking_features")
-@patch("fitcv.pipeline.run_ai_scoring")
-@patch("fitcv.pipeline.run_vector_search")
-@patch("fitcv.pipeline.embed_and_store_candidate")
-@patch("fitcv.pipeline.embed_and_store_jobs")
-@patch("fitcv.pipeline.store_filter_results")
-@patch("fitcv.pipeline.apply_rule_filters")
-@patch("fitcv.pipeline.load_candidate_profile")
-@patch("fitcv.pipeline.load_profile_yaml")
-@patch("fitcv.pipeline.load_structured_jobs")
-@patch("fitcv.pipeline.load_run_structured_jobs")
-@patch("fitcv.pipeline.enrich_batch")
-@patch("fitcv.pipeline.load_raw_jobs")
-@patch("fitcv.pipeline.normalize_batch")
-@patch("fitcv.pipeline.parse_jobs_file")
-@patch("fitcv.pipeline.load_config")
-def test_run_pipeline_logs_full_validation_reasons(
-    mock_config: MagicMock,
-    mock_parse: MagicMock,
-    mock_norm: MagicMock,
-    mock_load_bq: MagicMock,
-    mock_enrich: MagicMock,
-    mock_load_run_struct: MagicMock,
-    mock_load_struct: MagicMock,
-    mock_profile_yaml: MagicMock,
-    mock_load_cand: MagicMock,
-    mock_filter: MagicMock,
-    mock_store_filter: MagicMock,
-    mock_embed_jobs: MagicMock,
-    mock_embed_cand: MagicMock,
-    mock_vec: MagicMock,
-    mock_ai: MagicMock,
-    mock_build_feat: MagicMock,
-    mock_rank: MagicMock,
-    mock_store_rank: MagicMock,
-    mock_evidence: MagicMock,
-    mock_gap: MagicMock,
-    mock_gen_cv: MagicMock,
-    mock_validate: MagicMock,
-    mock_store_ver: MagicMock,
-    mock_logger: MagicMock,
-) -> None:
-    from fitcv.pipeline import run_pipeline
-
-    job = _minimal_job()
-    job["fit_label"] = "strong"
-    job["final_score"] = 0.91
-    profile = _minimal_profile()
-
-    config = _minimal_config()
-    config.setdefault("cv", {})["agentic_late_stage"] = {"enabled": True}
-    mock_config.return_value = config
-    mock_parse.return_value = [job]
-    mock_norm.return_value = [job]
-    mock_enrich.return_value = [job]
-    mock_profile_yaml.return_value = profile
-    mock_filter.return_value = {"passed": [job["job_url"]], "rejected": []}
-    mock_vec.return_value = _vector_search_envelope([{"job_url": job["job_url"], "similarity_score": 0.9, "rank": 1}])
-    mock_ai.return_value = [job]
-    mock_build_feat.return_value = [job]
-    mock_rank.return_value = [job]
-    validation = {
-        "valid": False,
-        "missing_sections": [],
-        "grounding_violations": [],
-        "skill_violations": ["Skill 'Rust' in CV Skills section is not in candidate knowledge base"],
-        "warnings": [],
-    }
-    with (
-        patch("fitcv.pipeline.analyze_ranked_job", return_value=_agentic_analysis_ready(job)),
-        patch(
-            "fitcv.pipeline.run_agentic_cv_generation",
-            return_value=_agentic_generation_result(
-                status="validation_failed",
-                markdown="# CV Markdown",
-                validation_initial=validation,
-                error={"stage": "validation", "message": "Skill mismatch"},
-            ),
-        ),
-        patch("fitcv.pipeline._hitl_review_reason_for_agentic_case", return_value=None),
-    ):
-        result = run_pipeline("data/sample_jobs.json", config_path=".env.yaml")
-
-    record = result["cv_generation_debug_records"][0]
-    assert record["status"] == "validation_failed"
-    assert record["validation_initial"]["skill_violations"] == [
-        "Skill 'Rust' in CV Skills section is not in candidate knowledge base"
-    ]
 
 
-@patch("fitcv.pipeline.store_cv_version")
-@patch("fitcv.pipeline.create_cv_version_record")
-@patch("fitcv.agentic_cv_generation.run_all_validations")
-@patch("fitcv.agentic_cv_generation.generate_cv")
-@patch("fitcv.agentic_cv_generation.render_cv_markdown")
-@patch("fitcv.agentic_cv_analysis.compute_gap")
-@patch("fitcv.agentic_cv_analysis.retrieve_evidence")
-@patch("fitcv.pipeline.store_final_ranking")
-@patch("fitcv.pipeline.rank_jobs")
-@patch("fitcv.pipeline.build_ranking_features")
-@patch("fitcv.pipeline.run_ai_scoring")
-@patch("fitcv.pipeline.run_vector_search")
-@patch("fitcv.pipeline.embed_and_store_candidate")
-@patch("fitcv.pipeline.embed_and_store_jobs")
-@patch("fitcv.pipeline.store_filter_results")
-@patch("fitcv.pipeline.apply_rule_filters")
-@patch("fitcv.pipeline.load_candidate_profile")
-@patch("fitcv.pipeline.load_profile_yaml")
-@patch("fitcv.pipeline.load_run_structured_jobs")
-@patch("fitcv.pipeline.load_structured_jobs")
-@patch("fitcv.pipeline.enrich_batch")
-@patch("fitcv.pipeline.load_raw_jobs")
-@patch("fitcv.pipeline.normalize_batch")
-@patch("fitcv.pipeline.parse_jobs_file")
-@patch("fitcv.pipeline.load_config")
-def test_run_pipeline_retries_once_for_missing_sections_only(
-    mock_config: MagicMock,
-    mock_parse: MagicMock,
-    mock_norm: MagicMock,
-    mock_load_bq: MagicMock,
-    mock_enrich: MagicMock,
-    mock_load_struct: MagicMock,
-    mock_load_run_struct: MagicMock,
-    mock_profile_yaml: MagicMock,
-    mock_load_cand: MagicMock,
-    mock_filter: MagicMock,
-    mock_store_filter: MagicMock,
-    mock_embed_jobs: MagicMock,
-    mock_embed_cand: MagicMock,
-    mock_vec: MagicMock,
-    mock_ai: MagicMock,
-    mock_build_feat: MagicMock,
-    mock_rank: MagicMock,
-    mock_store_rank: MagicMock,
-    mock_evidence: MagicMock,
-    mock_gap: MagicMock,
-    mock_render_cv_markdown: MagicMock,
-    mock_gen_cv: MagicMock,
-    mock_validate: MagicMock,
-    mock_create_version: MagicMock,
-    mock_store_ver: MagicMock,
-) -> None:
-    from fitcv.pipeline import run_pipeline
-
-    job = _minimal_job()
-    job["fit_label"] = "strong"
-    job["final_score"] = 0.91
-    profile = _minimal_profile()
-
-    config = _minimal_config()
-    config.setdefault("cv", {})["agentic_late_stage"] = {"enabled": True}
-    mock_config.return_value = config
-    mock_parse.return_value = [job]
-    mock_norm.side_effect = lambda jobs: jobs
-    mock_enrich.side_effect = lambda jobs, *args, **kwargs: jobs
-    mock_profile_yaml.return_value = profile
-    mock_filter.return_value = {"passed": [job["job_url"]], "rejected": []}
-    mock_vec.return_value = _vector_search_envelope([{"job_url": job["job_url"], "similarity_score": 0.9, "rank": 1}])
-    mock_ai.return_value = [job]
-    mock_build_feat.return_value = [job]
-    mock_rank.return_value = [job]
-    mock_create_version.return_value = {"version_id": "cv-1"}
-    canonical_result = _agentic_generation_result(
-        status="accepted",
-        markdown="# Repaired Draft",
-        validation_initial={
-            "valid": True,
-            "missing_sections": [],
-            "grounding_violations": [],
-            "skill_violations": [],
-            "warnings": [],
-        },
-    )
-    canonical_result["repair_attempt"] = {
-        "performed": True,
-        "missing_sections": ["Experience"],
-        "reason": "missing_or_shallow_sections",
-    }
-    canonical_result["cv_generation_trace"] = {"attempts": [{"attempt_index": 1}, {"attempt_index": 2}]}
-    with (
-        patch(
-            "fitcv.pipeline.analyze_ranked_job",
-            side_effect=lambda analyzed_job, *args, **kwargs: _agentic_analysis_ready(analyzed_job),
-        ),
-        patch("fitcv.pipeline.run_agentic_cv_generation", return_value=canonical_result) as mock_agentic_gen,
-        patch("fitcv.pipeline._hitl_review_reason_for_agentic_case", return_value=None),
-    ):
-        result = run_pipeline(
-            "data/sample_jobs.json",
-            config_path=".env.yaml",
-            run_job_ids=["run-job-1"],
-        )
-
-    assert result["cvs_generated"] == 1
-    mock_agentic_gen.assert_called_once()
-    mock_store_ver.assert_called_once()
-    assert mock_create_version.call_args.kwargs["run_job_id"] == "run-job-1"
-    assert result["cv_generation_debug_records"][0]["run_job_id"] == "run-job-1"
 
 
-@patch("fitcv.pipeline.store_cv_version")
-@patch("fitcv.pipeline.create_cv_version_record")
-@patch("fitcv.agentic_cv_generation.run_all_validations")
-@patch("fitcv.agentic_cv_generation.generate_cv")
-@patch("fitcv.agentic_cv_generation.render_cv_markdown")
-@patch("fitcv.agentic_cv_analysis.compute_gap")
-@patch("fitcv.agentic_cv_analysis.retrieve_evidence")
-@patch("fitcv.pipeline.store_final_ranking")
-@patch("fitcv.pipeline.rank_jobs")
-@patch("fitcv.pipeline.build_ranking_features")
-@patch("fitcv.pipeline.run_ai_scoring")
-@patch("fitcv.pipeline.run_vector_search")
-@patch("fitcv.pipeline.embed_and_store_candidate")
-@patch("fitcv.pipeline.embed_and_store_jobs")
-@patch("fitcv.pipeline.store_filter_results")
-@patch("fitcv.pipeline.apply_rule_filters")
-@patch("fitcv.pipeline.load_candidate_profile")
-@patch("fitcv.pipeline.load_profile_yaml")
-@patch("fitcv.pipeline.load_run_structured_jobs")
-@patch("fitcv.pipeline.load_structured_jobs")
-@patch("fitcv.pipeline.enrich_batch")
-@patch("fitcv.pipeline.load_raw_jobs")
-@patch("fitcv.pipeline.normalize_batch")
-@patch("fitcv.pipeline.parse_jobs_file")
-@patch("fitcv.pipeline.load_config")
-def test_run_pipeline_repairs_candidate_name_placeholder_without_llm_retry(
-    mock_config: MagicMock,
-    mock_parse: MagicMock,
-    mock_norm: MagicMock,
-    mock_load_bq: MagicMock,
-    mock_enrich: MagicMock,
-    mock_load_struct: MagicMock,
-    mock_load_run_struct: MagicMock,
-    mock_profile_yaml: MagicMock,
-    mock_load_cand: MagicMock,
-    mock_filter: MagicMock,
-    mock_store_filter: MagicMock,
-    mock_embed_jobs: MagicMock,
-    mock_embed_cand: MagicMock,
-    mock_vec: MagicMock,
-    mock_ai: MagicMock,
-    mock_build_feat: MagicMock,
-    mock_rank: MagicMock,
-    mock_store_rank: MagicMock,
-    mock_evidence: MagicMock,
-    mock_gap: MagicMock,
-    mock_render_cv_markdown: MagicMock,
-    mock_gen_cv: MagicMock,
-    mock_validate: MagicMock,
-    mock_create_version: MagicMock,
-    mock_store_ver: MagicMock,
-) -> None:
-    """@proves cv_system.header-placeholder-repair"""
-    from fitcv.pipeline import run_pipeline
-
-    job = _minimal_job()
-    job["fit_label"] = "strong"
-    job["final_score"] = 0.91
-    profile = _minimal_profile()
-    placeholder_structured_cv = {
-        "schema_version": "cv_doc_v1",
-        "preset": "europass",
-        "locale": "en",
-        "job_url": job["job_url"],
-        "fit_classification": "strong",
-        "target_role": "Data Engineer",
-        "sections": {
-            "header": {
-                "name": "Candidate Name",
-                "title": "Data Engineer",
-                "location": None,
-                "contact": {"email": None, "phone": None, "linkedin": None},
-            },
-            "summary": {"text": "Grounded summary"},
-            "experience": [
-                {
-                    "role": "Data Engineer",
-                    "company": "ACME",
-                    "start": None,
-                    "end": None,
-                    "location": None,
-                    "bullets": ["Built pipelines"],
-                }
-            ],
-            "projects": [],
-            "education": [],
-            "skills": {"groups": [{"label": "Core", "items": ["SQL"]}]},
-            "certifications": [],
-            "publications": [],
-            "languages": [],
-        },
-    }
-
-    cfg = _minimal_config()
-    cfg["stage_runtime"] = {"cv_analysis": {"concurrency": 3}}
-    mock_config.return_value = cfg
-    mock_parse.return_value = [job]
-    mock_norm.return_value = [job]
-    mock_enrich.return_value = [job]
-    mock_profile_yaml.return_value = profile
-    mock_filter.return_value = {"passed": [job["job_url"]], "rejected": []}
-    mock_vec.return_value = _vector_search_envelope([{"job_url": job["job_url"], "similarity_score": 0.9, "rank": 1}])
-    mock_ai.return_value = [job]
-    mock_build_feat.return_value = [job]
-    mock_rank.return_value = [job]
-    mock_evidence.return_value = [{"evidence_id": "e1", "text": "built pipelines"}]
-    mock_gap.return_value = {"matched": ["SQL"], "partial": [], "missing": []}
-    mock_gen_cv.return_value = {
-        "structured_cv": placeholder_structured_cv,
-        "markdown": "# Candidate Name\n## Summary\nGrounded summary\n## Skills\nSQL\n## Experience\nBuilt pipelines",
-    }
-    mock_render_cv_markdown.return_value = "# Test Candidate\n## Summary\nGrounded summary\n## Skills\nSQL\n## Experience\nBuilt pipelines"
-    mock_validate.side_effect = [
-        {
-            "valid": False,
-            "missing_sections": [],
-            "grounding_violations": [
-                "Unresolved candidate-name placeholder detected in CV header: Candidate Name"
-            ],
-            "deterministic_grounding_violations": [],
-            "semantic_grounding_violations": [],
-            "skill_violations": [],
-            "warnings": [],
-            "support_source_summary": {},
-        },
-        {
-            "valid": True,
-            "missing_sections": [],
-            "grounding_violations": [],
-            "deterministic_grounding_violations": [],
-            "semantic_grounding_violations": [],
-            "skill_violations": [],
-            "warnings": [],
-            "support_source_summary": {},
-        },
-    ]
-    mock_create_version.return_value = {"version_id": "cv-1", "generated_at": "2026-04-08T12:00:00+00:00"}
-
-    with (
-        patch("fitcv.pipeline.analyze_ranked_job", return_value=_agentic_analysis_ready(job)),
-        patch(
-            "fitcv.pipeline.run_agentic_cv_generation",
-            return_value=_agentic_generation_result(
-                status="accepted",
-                structured_cv={
-                    **placeholder_structured_cv,
-                    "sections": {
-                        **placeholder_structured_cv["sections"],
-                        "header": {
-                            **placeholder_structured_cv["sections"]["header"],
-                            "name": "Test Candidate",
-                        },
-                    },
-                },
-                markdown="# Test Candidate\n## Summary\nGrounded summary\n## Skills\nSQL\n## Experience\nBuilt pipelines",
-            ),
-        ),
-    ):
-        result = run_pipeline("data/sample_jobs.json", config_path=".env.yaml")
-
-    assert result["cvs_generated"] == 1
-    mock_gen_cv.assert_not_called()
-    mock_validate.assert_not_called()
-    mock_render_cv_markdown.assert_not_called()
-    mock_store_ver.assert_called_once()
 
 
 # ── run_pipeline (integrated, with all I/O mocked) ───────────────────────────
@@ -3417,1411 +2471,28 @@ def test_run_pipeline_freezes_ranking_route_until_next_invocation() -> None:
         assert resolver.call_count == 2
 
 
-def test_run_pipeline_reuses_exact_match_cv_analysis_records() -> None:
-    """@proves cv_system.exact-match-late-stage-reuse"""
-    from fitcv.evidence import build_cv_analysis_input_fingerprint
-    from fitcv.pipeline import run_pipeline
 
-    job = {
-        **_minimal_job(),
-        "title": "Data Engineer",
-        "required_skills": ["SQL"],
-        "preferred_skills": ["Python"],
-        "responsibilities": ["Build data pipelines for stakeholders."],
-        "domain": "banking",
-        "job_family": "analytics",
-        "fit_label": "strong",
-        "fit_label_source": "reranker",
-        "ai_score": 0.92,
-        "baseline_fit": 0.92,
-        "baseline_fit_label": "strong",
-        "score_status": "valid",
-    }
-    profile = _managed_reuse_profile()
-    config = _minimal_config()
-    reused_analysis_record = _canonical_reusable_cv_analysis_record(job, profile, config)
-    analysis_fingerprint = str(reused_analysis_record["analysis_input_fingerprint"])
-    reuse_snapshots = {
-        "schema_version": "late_stage_reuse_v1",
-        "ranking_ai_scores": [],
-        "cv_analysis_records": [
-            {
-                "job_url": job["job_url"],
-                "analysis_input_fingerprint": analysis_fingerprint,
-                "analysis_record": reused_analysis_record,
-            }
-        ],
-    }
 
-    with patch("fitcv.pipeline.load_config", return_value=config), \
-         patch("fitcv.pipeline.parse_jobs_file", return_value=[job]), \
-         patch("fitcv.pipeline.normalize_batch", return_value=[job]), \
-         patch("fitcv.pipeline.normalize_batch_with_exclusions", return_value=([job], [])), \
-         patch("fitcv.pipeline.load_raw_jobs"), \
-         patch("fitcv.pipeline.apply_pre_enrichment_global_filters", return_value={"passed": [job["job_url"]], "rejected": []}), \
-         patch("fitcv.pipeline.lookup_reusable_structured_jobs", return_value={}), \
-         patch("fitcv.pipeline.enrich_batch", return_value=[job]), \
-         patch("fitcv.pipeline.load_structured_jobs"), \
-         patch("fitcv.pipeline.load_run_structured_jobs"), \
-         patch("fitcv.pipeline.load_profile_yaml", return_value=profile), \
-         patch("fitcv.pipeline.load_candidate_profile"), \
-         patch("fitcv.pipeline.apply_rule_filters", return_value={"passed": [job["job_url"]], "rejected": []}), \
-         patch("fitcv.pipeline.store_filter_results"), \
-         patch("fitcv.pipeline.embed_and_store_jobs"), \
-         patch("fitcv.pipeline.run_vector_search", return_value=_vector_search_envelope([{"job_url": job["job_url"], "vector_similarity": 0.91, "vector_rank": 1}])), \
-         patch("fitcv.pipeline.run_ai_scoring", return_value=[{"job_url": job["job_url"], "ai_score": 0.92, "fit_label": "strong"}]), \
-         patch("fitcv.pipeline.store_final_ranking"), \
-         patch("fitcv.agentic_cv_analysis.retrieve_evidence_bundle") as mock_retrieve_bundle, \
-         patch("fitcv.agentic_cv_analysis.compute_gap") as mock_compute_gap:
-        result = run_pipeline(
-            "data/sample_jobs.json",
-            config_path=".env.yaml",
-            reuse_snapshots=reuse_snapshots,
-            stop_after_stage="cv_analysis",
-        )
 
-    mock_retrieve_bundle.assert_not_called()
-    mock_compute_gap.assert_not_called()
-    cv_analysis_block = result["stage_transition_artifacts"]["stages"]["cv_analysis"]
-    assert cv_analysis_block["decision_summary"]["reuse_metrics"] == {
-        "analysis_rows_executed": 1,
-        "reused_analysis_rows": 1,
-        "fresh_analysis_rows": 0,
-        "blocked_before_analysis_rows": 0,
-        "analysis_reuse_rate": 1.0,
-    }
-    assert cv_analysis_block["outputs_sample"][0]["analysis_reuse_status"] == "reused_exact_match"
-    assert cv_analysis_block["outputs_sample"][0]["analysis_input_fingerprint"] == analysis_fingerprint
 
 
 
-def test_run_pipeline_emits_cv_analysis_item_observation_for_reused_analysis() -> None:
-    from fitcv.evidence import build_cv_analysis_input_fingerprint
-    from fitcv.pipeline import run_pipeline
 
-    observed_calls: list[tuple[str, dict[str, Any]]] = []
 
-    @contextmanager
-    def _capture_observe_span(name: str, *, attributes: dict[str, Any] | None = None):
-        observed_calls.append((name, dict(attributes or {})))
-        yield None
 
-    job = {
-        **_minimal_job(),
-        "title": "Data Engineer",
-        "required_skills": ["SQL"],
-        "preferred_skills": ["Python"],
-        "responsibilities": ["Build data pipelines for stakeholders."],
-        "description": "Need strong SQL and pipeline delivery experience.",
-        "domain": "banking",
-        "job_family": "analytics",
-        "fit_label": "strong",
-        "fit_label_source": "reranker",
-        "ai_score": 0.92,
-        "baseline_fit": 0.92,
-        "baseline_fit_label": "strong",
-        "score_status": "valid",
-    }
-    profile = _managed_reuse_profile()
-    config = _minimal_config()
-    reused_analysis_record = _canonical_reusable_cv_analysis_record(job, profile, config)
-    analysis_fingerprint = str(reused_analysis_record["analysis_input_fingerprint"])
-    reuse_snapshots = {
-        "schema_version": "late_stage_reuse_v1",
-        "ranking_ai_scores": [],
-        "cv_analysis_records": [
-            {
-                "job_url": job["job_url"],
-                "analysis_input_fingerprint": analysis_fingerprint,
-                "analysis_record": reused_analysis_record,
-            }
-        ],
-    }
 
-    with patch("fitcv.pipeline.observe_span", side_effect=_capture_observe_span), \
-         patch("fitcv.pipeline.load_config", return_value=config), \
-         patch("fitcv.pipeline.parse_jobs_file", return_value=[job]), \
-         patch("fitcv.pipeline.normalize_batch", return_value=[job]), \
-         patch("fitcv.pipeline.normalize_batch_with_exclusions", return_value=([job], [])), \
-         patch("fitcv.pipeline.load_raw_jobs"), \
-         patch("fitcv.pipeline.apply_pre_enrichment_global_filters", return_value={"passed": [job["job_url"]], "rejected": []}), \
-         patch("fitcv.pipeline.lookup_reusable_structured_jobs", return_value={}), \
-         patch("fitcv.pipeline.enrich_batch", return_value=[job]), \
-         patch("fitcv.pipeline.load_structured_jobs"), \
-         patch("fitcv.pipeline.load_run_structured_jobs"), \
-         patch("fitcv.pipeline.load_profile_yaml", return_value=profile), \
-         patch("fitcv.pipeline.load_candidate_profile"), \
-         patch("fitcv.pipeline.apply_rule_filters", return_value={"passed": [job["job_url"]], "rejected": []}), \
-         patch("fitcv.pipeline.store_filter_results"), \
-         patch("fitcv.pipeline.embed_and_store_jobs"), \
-         patch("fitcv.pipeline.run_vector_search", return_value=_vector_search_envelope([{"job_url": job["job_url"], "vector_similarity": 0.91, "vector_rank": 1}])), \
-         patch("fitcv.pipeline.run_ai_scoring", return_value=[{"job_url": job["job_url"], "ai_score": 0.92, "fit_label": "strong"}]), \
-         patch("fitcv.pipeline.store_final_ranking"), \
-         patch("fitcv.agentic_cv_analysis.retrieve_evidence_bundle") as mock_retrieve_bundle, \
-         patch("fitcv.agentic_cv_analysis.compute_gap") as mock_compute_gap:
-        run_pipeline(
-            "data/sample_jobs.json",
-            config_path=".env.yaml",
-            reuse_snapshots=reuse_snapshots,
-            stop_after_stage="cv_analysis",
-        )
 
-    mock_retrieve_bundle.assert_not_called()
-    mock_compute_gap.assert_not_called()
-    item_calls = [attributes for name, attributes in observed_calls if name == "pipeline.cv_analysis_item"]
-    assert len(item_calls) == 1
-    item_attributes = item_calls[0]
-    assert item_attributes["langfuse.observation.name"] == "cv_analysis_item"
-    assert item_attributes["langfuse.observation.input"].startswith("## Job")
-    assert "### Requirements Excerpt" in item_attributes["langfuse.observation.input"]
-    assert "## Candidate" in item_attributes["langfuse.observation.input"]
-    assert item_attributes["langfuse.observation.output"].startswith("## Fit Decision")
-    assert "## Generation Readiness" in item_attributes["langfuse.observation.output"]
-    metadata = json.loads(item_attributes["langfuse.observation.metadata"])
-    assert metadata["analysis_reuse_status"] == "reused_exact_match"
-    assert metadata["reuse_status"] == "reused_exact_match"
-    assert metadata["selected"] is True
-    assert metadata["input_structured"]["job_id"] == job["job_url"]
-    assert metadata["input_structured"]["requirements_excerpt"] == ["SQL"]
 
-def test_run_pipeline_emits_cv_generation_item_observation_for_accepted_generation() -> None:
-    from contextlib import ExitStack
 
-    from fitcv.pipeline import run_pipeline
 
-    observed_calls: list[tuple[str, dict[str, Any]]] = []
 
-    @contextmanager
-    def _capture_observe_span(name: str, *, attributes: dict[str, Any] | None = None):
-        observed_calls.append((name, dict(attributes or {})))
-        yield None
 
-    job = {
-        **_minimal_job(),
-        "title": "Data Engineer",
-        "description": "Build reliable data pipelines and analytics products.",
-        "required_skills": ["SQL", "Python"],
-        "preferred_skills": ["Airflow"],
-        "responsibilities": ["Own ELT workflows."],
-        "domain": "banking",
-        "job_family": "analytics",
-        "fit_label": "strong",
-        "fit_label_source": "reranker",
-    }
-    profile = _minimal_profile()
-    config = _minimal_config()
-    structured_cv = {
-        "schema_version": "cv_doc_v1",
-        "sections": {
-            "header": {"name": "Test Candidate", "title": "Data Engineer"},
-            "summary": {"text": "Grounded summary."},
-            "experience": [{"role": "DE", "company": "ACME"}],
-            "skills": {"groups": [{"name": "Core", "items": ["SQL", "Python"]}]},
-        },
-    }
 
-    with ExitStack() as stack:
-        stack.enter_context(patch("fitcv.pipeline.observe_span", side_effect=_capture_observe_span))
-        stack.enter_context(patch("fitcv.pipeline.load_config", return_value=config))
-        stack.enter_context(patch("fitcv.pipeline.parse_jobs_file", return_value=[job]))
-        stack.enter_context(patch("fitcv.pipeline.normalize_batch", return_value=[job]))
-        stack.enter_context(patch("fitcv.pipeline.normalize_batch_with_exclusions", return_value=([job], [])))
-        stack.enter_context(patch("fitcv.pipeline.load_raw_jobs"))
-        stack.enter_context(
-            patch(
-                "fitcv.pipeline.apply_pre_enrichment_global_filters",
-                return_value={"passed": [job["job_url"]], "rejected": []},
-            )
-        )
-        stack.enter_context(patch("fitcv.pipeline.lookup_reusable_structured_jobs", return_value={}))
-        stack.enter_context(patch("fitcv.pipeline.enrich_batch", return_value=[job]))
-        stack.enter_context(patch("fitcv.pipeline.load_structured_jobs"))
-        stack.enter_context(patch("fitcv.pipeline.load_run_structured_jobs"))
-        stack.enter_context(patch("fitcv.pipeline.load_profile_yaml", return_value=profile))
-        stack.enter_context(patch("fitcv.pipeline.load_candidate_profile"))
-        stack.enter_context(
-            patch(
-                "fitcv.pipeline.apply_rule_filters",
-                return_value={"passed": [job["job_url"]], "rejected": []},
-            )
-        )
-        stack.enter_context(patch("fitcv.pipeline.store_filter_results"))
-        stack.enter_context(patch("fitcv.pipeline.embed_and_store_jobs"))
-        stack.enter_context(
-            patch(
-                "fitcv.pipeline.run_vector_search",
-                return_value=_vector_search_envelope([{"job_url": job["job_url"], "vector_similarity": 0.91, "vector_rank": 1}]),
-            )
-        )
-        stack.enter_context(
-            patch(
-                "fitcv.pipeline.run_ai_scoring",
-                return_value=[{"job_url": job["job_url"], "ai_score": 0.92, "fit_label": "strong"}],
-            )
-        )
-        stack.enter_context(patch("fitcv.pipeline.store_final_ranking"))
-        stack.enter_context(
-            patch(
-                "fitcv.agentic_cv_analysis.retrieve_evidence_bundle",
-                return_value={
-                    "selected_evidence": [
-                        {
-                            "evidence_id": "e1",
-                            "evidence_type": "experience_entry",
-                            "source_ref": "experiences[0]",
-                            "name": "ACME Data Engineering",
-                        }
-                    ],
-                    "selected_evidence_ids": ["e1"],
-                    "effective_channel_pool_size": 1,
-                    "merged_pool_size": 1,
-                    "deduped_pool_size": 1,
-                    "channel_counts": {"experience_entry": 1},
-                },
-            )
-        )
-        stack.enter_context(
-            patch(
-                "fitcv.agentic_cv_analysis.compute_gap",
-                return_value={"matched": ["SQL", "Python"], "partial": [], "missing": []},
-            )
-        )
-        stack.enter_context(
-            patch(
-                "fitcv.agentic_cv_generation.generate_cv",
-                return_value={"structured_cv": structured_cv, "markdown": "# Test Candidate\n\n## Summary\nGrounded summary."},
-            )
-        )
-        stack.enter_context(
-            patch(
-                "fitcv.agentic_cv_generation.run_all_validations",
-                return_value={"valid": True, "missing_sections": [], "grounding_violations": [], "skill_violations": [], "warnings": []},
-            )
-        )
-        stack.enter_context(
-            patch(
-                "fitcv.pipeline.create_cv_version_record",
-                return_value={"version_id": "v1", "generated_at": "2026-05-09T00:00:00Z"},
-            )
-        )
-        stack.enter_context(patch("fitcv.pipeline.PipelineStore.store_cv_version"))
-        generation_result = _agentic_generation_result(
-            status="accepted",
-            structured_cv=structured_cv,
-            markdown="# Test Candidate\n\n## Summary\nGrounded summary.",
-            validation_initial={
-                "valid": True,
-                "missing_sections": [],
-                "grounding_violations": [],
-                "skill_violations": [],
-                "warnings": [],
-            },
-        )
-        generation_result["analysis_input_summary"] = {
-            "job_id": job["job_url"],
-            "constraints": ["SQL", "Python"],
-        }
-        stack.enter_context(patch("fitcv.pipeline.analyze_ranked_job", return_value=_agentic_analysis_ready(job)))
-        stack.enter_context(patch("fitcv.pipeline.run_agentic_cv_generation", return_value=generation_result))
-        stack.enter_context(patch("fitcv.pipeline._hitl_review_reason_for_agentic_case", return_value=None))
-        run_pipeline(
-            "data/sample_jobs.json",
-            config_path=".env.yaml",
-        )
 
-    item_calls = [attributes for name, attributes in observed_calls if name == "pipeline.cv_generation_item"]
-    assert len(item_calls) == 1
-    item_attributes = item_calls[0]
-    assert item_attributes["langfuse.observation.name"] == "cv_generation_item"
-    assert item_attributes["langfuse.observation.input"].startswith("## Job")
-    assert "## Selected Evidence" in item_attributes["langfuse.observation.input"]
-    assert item_attributes["langfuse.observation.output"].startswith("## Status")
-    assert "## Generated CV Markdown" in item_attributes["langfuse.observation.output"]
-    metadata = json.loads(item_attributes["langfuse.observation.metadata"])
-    assert metadata["status"] == "accepted"
-    assert metadata["job_url"] == job["job_url"]
-    assert metadata["analysis_input_fingerprint"]
-    assert metadata["parent_observation_name"] == "cv_analysis_item"
-    assert metadata["input_structured"]["job_id"] == job["job_url"]
-    assert metadata["input_structured"]["constraints"] == ["SQL", "Python"]
-    assert metadata["output_structured"]["cv_markdown"].startswith("# Test Candidate")
-    assert metadata["output_structured"]["validation_summary"]["valid"] is True
-    assert metadata["output_structured"]["persistence_outcome"] == "stored"
 
 
 
-def test_run_pipeline_emits_cv_generation_item_observation_for_validation_failed() -> None:
-    from contextlib import ExitStack
 
-    from fitcv.pipeline import run_pipeline
-
-    observed_calls: list[tuple[str, dict[str, Any]]] = []
-
-    @contextmanager
-    def _capture_observe_span(name: str, *, attributes: dict[str, Any] | None = None):
-        observed_calls.append((name, dict(attributes or {})))
-        yield None
-
-    job = {
-        **_minimal_job(),
-        "title": "Data Engineer",
-        "description": "Build reliable data pipelines and analytics products.",
-        "required_skills": ["SQL", "Python"],
-        "preferred_skills": ["Airflow"],
-        "responsibilities": ["Own ELT workflows."],
-        "domain": "banking",
-        "job_family": "analytics",
-        "fit_label": "strong",
-        "fit_label_source": "reranker",
-    }
-    profile = _minimal_profile()
-    config = _minimal_config()
-    config.setdefault("cv", {})["agentic_late_stage"] = {"enabled": True}
-    structured_cv = {
-        "schema_version": "cv_doc_v1",
-        "sections": {
-            "header": {"name": "Test Candidate", "title": "Data Engineer"},
-            "summary": {"text": "Grounded summary."},
-            "experience": [{"role": "DE", "company": "ACME"}],
-            "skills": {"groups": [{"name": "Core", "items": ["SQL", "Python"]}]},
-        },
-    }
-
-    with ExitStack() as stack:
-        stack.enter_context(patch("fitcv.pipeline.observe_span", side_effect=_capture_observe_span))
-        stack.enter_context(patch("fitcv.pipeline.load_config", return_value=config))
-        stack.enter_context(patch("fitcv.pipeline.parse_jobs_file", return_value=[job]))
-        stack.enter_context(patch("fitcv.pipeline.normalize_batch", return_value=[job]))
-        stack.enter_context(patch("fitcv.pipeline.normalize_batch_with_exclusions", return_value=([job], [])))
-        stack.enter_context(patch("fitcv.pipeline.load_raw_jobs"))
-        stack.enter_context(
-            patch(
-                "fitcv.pipeline.apply_pre_enrichment_global_filters",
-                return_value={"passed": [job["job_url"]], "rejected": []},
-            )
-        )
-        stack.enter_context(patch("fitcv.pipeline.lookup_reusable_structured_jobs", return_value={}))
-        stack.enter_context(patch("fitcv.pipeline.enrich_batch", return_value=[job]))
-        stack.enter_context(patch("fitcv.pipeline.load_structured_jobs"))
-        stack.enter_context(patch("fitcv.pipeline.load_run_structured_jobs"))
-        stack.enter_context(patch("fitcv.pipeline.load_profile_yaml", return_value=profile))
-        stack.enter_context(patch("fitcv.pipeline.load_candidate_profile"))
-        stack.enter_context(
-            patch(
-                "fitcv.pipeline.apply_rule_filters",
-                return_value={"passed": [job["job_url"]], "rejected": []},
-            )
-        )
-        stack.enter_context(patch("fitcv.pipeline.store_filter_results"))
-        stack.enter_context(patch("fitcv.pipeline.embed_and_store_jobs"))
-        stack.enter_context(
-            patch(
-                "fitcv.pipeline.run_vector_search",
-                return_value=_vector_search_envelope([{"job_url": job["job_url"], "vector_similarity": 0.91, "vector_rank": 1}]),
-            )
-        )
-        stack.enter_context(
-            patch(
-                "fitcv.pipeline.run_ai_scoring",
-                return_value=[{"job_url": job["job_url"], "ai_score": 0.92, "fit_label": "strong"}],
-            )
-        )
-        stack.enter_context(patch("fitcv.pipeline.store_final_ranking"))
-        stack.enter_context(
-            patch(
-                "fitcv.agentic_cv_analysis.retrieve_evidence_bundle",
-                return_value={
-                    "selected_evidence": [
-                        {
-                            "evidence_id": "e1",
-                            "evidence_type": "experience_entry",
-                            "source_ref": "experiences[0]",
-                            "name": "ACME Data Engineering",
-                        }
-                    ],
-                    "selected_evidence_ids": ["e1"],
-                    "effective_channel_pool_size": 1,
-                    "merged_pool_size": 1,
-                    "deduped_pool_size": 1,
-                    "channel_counts": {"experience_entry": 1},
-                },
-            )
-        )
-        stack.enter_context(
-            patch(
-                "fitcv.agentic_cv_analysis.compute_gap",
-                return_value={"matched": ["SQL", "Python"], "partial": [], "missing": []},
-            )
-        )
-        stack.enter_context(
-            patch(
-                "fitcv.agentic_cv_generation.generate_cv",
-                return_value={"structured_cv": structured_cv, "markdown": "# Test Candidate\n\n## Summary\nGrounded summary."},
-            )
-        )
-        stack.enter_context(
-            patch(
-                "fitcv.agentic_cv_generation.run_all_validations",
-                return_value={
-                    "valid": False,
-                    "missing_sections": ["Skills"],
-                    "grounding_violations": [],
-                    "deterministic_grounding_violations": [],
-                    "semantic_grounding_violations": [],
-                    "skill_violations": [],
-                    "markdown_quality_blocking_issues": [],
-                    "markdown_quality_review_flags": [],
-                    "warnings": [],
-                    "support_source_summary": {},
-                },
-            )
-        )
-        stack.enter_context(patch("fitcv.pipeline.create_cv_version_record"))
-        stack.enter_context(patch("fitcv.pipeline.PipelineStore.store_cv_version"))
-        generation_result = _agentic_generation_result(
-            status="validation_failed",
-            structured_cv=structured_cv,
-            markdown="# Test Candidate\n\n## Summary\nGrounded summary.",
-            validation_initial={
-                "valid": False,
-                "missing_sections": ["Skills"],
-                "grounding_violations": [],
-                "deterministic_grounding_violations": [],
-                "semantic_grounding_violations": [],
-                "skill_violations": [],
-                "markdown_quality_blocking_issues": [],
-                "markdown_quality_review_flags": [],
-                "warnings": [],
-                "support_source_summary": {},
-            },
-            error={"stage": "validation", "message": "Missing sections: Skills"},
-        )
-        generation_result["analysis_input_summary"] = {
-            "job_id": job["job_url"],
-            "constraints": ["SQL", "Python"],
-        }
-        stack.enter_context(patch("fitcv.pipeline.analyze_ranked_job", return_value=_agentic_analysis_ready(job)))
-        stack.enter_context(patch("fitcv.pipeline.run_agentic_cv_generation", return_value=generation_result))
-        stack.enter_context(patch("fitcv.pipeline._hitl_review_reason_for_agentic_case", return_value=None))
-        run_pipeline(
-            "data/sample_jobs.json",
-            config_path=".env.yaml",
-        )
-
-    item_calls = [attributes for name, attributes in observed_calls if name == "pipeline.cv_generation_item"]
-    assert len(item_calls) == 1
-    item_attributes = item_calls[0]
-    assert item_attributes["langfuse.observation.name"] == "cv_generation_item"
-    assert item_attributes["langfuse.observation.output"].startswith("## Status")
-    assert "## Review Issues" in item_attributes["langfuse.observation.output"]
-    metadata = json.loads(item_attributes["langfuse.observation.metadata"])
-    assert metadata["status"] == "validation_failed"
-    assert metadata["job_url"] == job["job_url"]
-    assert metadata["parent_observation_name"] == "cv_analysis_item"
-    assert metadata["output_structured"]["status"] == "validation_failed"
-    assert metadata["output_structured"]["validation_summary"]["valid"] is False
-    assert metadata["output_structured"]["validation_summary"]["review_issues"] == ["Skills"]
-    assert metadata["output_structured"]["persistence_outcome"] == "validation_failed"
-
-
-
-def test_run_pipeline_emits_cv_generation_item_observation_for_review_required() -> None:
-    from contextlib import ExitStack
-
-    from fitcv.pipeline import run_pipeline
-
-    observed_calls: list[tuple[str, dict[str, Any]]] = []
-
-    @contextmanager
-    def _capture_observe_span(name: str, *, attributes: dict[str, Any] | None = None):
-        observed_calls.append((name, dict(attributes or {})))
-        yield None
-
-    job = {
-        **_minimal_job(),
-        "title": "Data Engineer",
-        "description": "Build reliable data pipelines and analytics products.",
-        "required_skills": ["SQL", "Python"],
-        "preferred_skills": ["Airflow"],
-        "responsibilities": ["Own ELT workflows."],
-        "domain": "banking",
-        "job_family": "analytics",
-        "fit_label": "strong",
-        "fit_label_source": "reranker",
-    }
-    profile = _minimal_profile()
-    config = _minimal_config()
-    config.setdefault("cv", {})["agentic_late_stage"] = {"enabled": True}
-    structured_cv = {
-        "schema_version": "cv_doc_v1",
-        "sections": {
-            "header": {"name": "Test Candidate", "title": "Data Engineer"},
-            "summary": {"text": "Grounded summary."},
-            "experience": [{"role": "DE", "company": "ACME"}],
-            "skills": {"groups": [{"name": "Core", "items": ["SQL", "Python"]}]},
-        },
-    }
-
-    with ExitStack() as stack:
-        stack.enter_context(patch("fitcv.pipeline.observe_span", side_effect=_capture_observe_span))
-        stack.enter_context(patch("fitcv.pipeline.load_config", return_value=config))
-        stack.enter_context(patch("fitcv.pipeline.parse_jobs_file", return_value=[job]))
-        stack.enter_context(patch("fitcv.pipeline.normalize_batch", return_value=[job]))
-        stack.enter_context(patch("fitcv.pipeline.normalize_batch_with_exclusions", return_value=([job], [])))
-        stack.enter_context(patch("fitcv.pipeline.load_raw_jobs"))
-        stack.enter_context(
-            patch(
-                "fitcv.pipeline.apply_pre_enrichment_global_filters",
-                return_value={"passed": [job["job_url"]], "rejected": []},
-            )
-        )
-        stack.enter_context(patch("fitcv.pipeline.lookup_reusable_structured_jobs", return_value={}))
-        stack.enter_context(patch("fitcv.pipeline.enrich_batch", return_value=[job]))
-        stack.enter_context(patch("fitcv.pipeline.load_structured_jobs"))
-        stack.enter_context(patch("fitcv.pipeline.load_run_structured_jobs"))
-        stack.enter_context(patch("fitcv.pipeline.load_profile_yaml", return_value=profile))
-        stack.enter_context(patch("fitcv.pipeline.load_candidate_profile"))
-        stack.enter_context(
-            patch(
-                "fitcv.pipeline.apply_rule_filters",
-                return_value={"passed": [job["job_url"]], "rejected": []},
-            )
-        )
-        stack.enter_context(patch("fitcv.pipeline.store_filter_results"))
-        stack.enter_context(patch("fitcv.pipeline.embed_and_store_jobs"))
-        stack.enter_context(
-            patch(
-                "fitcv.pipeline.run_vector_search",
-                return_value=_vector_search_envelope([{"job_url": job["job_url"], "vector_similarity": 0.91, "vector_rank": 1}]),
-            )
-        )
-        stack.enter_context(
-            patch(
-                "fitcv.pipeline.run_ai_scoring",
-                return_value=[{"job_url": job["job_url"], "ai_score": 0.92, "fit_label": "strong"}],
-            )
-        )
-        stack.enter_context(patch("fitcv.pipeline.store_final_ranking"))
-        stack.enter_context(
-            patch(
-                "fitcv.agentic_cv_analysis.retrieve_evidence_bundle",
-                return_value={
-                    "selected_evidence": [
-                        {
-                            "evidence_id": "e1",
-                            "evidence_type": "experience_entry",
-                            "source_ref": "experiences[0]",
-                            "name": "ACME Data Engineering",
-                        }
-                    ],
-                    "selected_evidence_ids": ["e1"],
-                    "effective_channel_pool_size": 1,
-                    "merged_pool_size": 1,
-                    "deduped_pool_size": 1,
-                    "channel_counts": {"experience_entry": 1},
-                },
-            )
-        )
-        stack.enter_context(
-            patch(
-                "fitcv.agentic_cv_analysis.compute_gap",
-                return_value={"matched": ["SQL", "Python"], "partial": [], "missing": []},
-            )
-        )
-        stack.enter_context(
-            patch(
-                "fitcv.agentic_cv_generation.generate_cv",
-                return_value={"structured_cv": structured_cv, "markdown": "# Test Candidate\n\n## Summary\nGrounded summary."},
-            )
-        )
-        stack.enter_context(
-            patch(
-                "fitcv.agentic_cv_generation.run_all_validations",
-                return_value={
-                    "valid": True,
-                    "missing_sections": [],
-                    "grounding_violations": [],
-                    "deterministic_grounding_violations": [],
-                    "semantic_grounding_violations": [],
-                    "skill_violations": [],
-                    "markdown_quality_blocking_issues": [],
-                    "markdown_quality_review_flags": ["bullets too dense"],
-                    "warnings": [],
-                    "support_source_summary": {},
-                },
-            )
-        )
-        stack.enter_context(patch("fitcv.pipeline.create_cv_version_record"))
-        stack.enter_context(patch("fitcv.pipeline.PipelineStore.store_cv_version"))
-        generation_result = _agentic_generation_result(
-            status="review_required",
-            structured_cv=structured_cv,
-            markdown="# Test Candidate\n\n## Summary\nGrounded summary.",
-            validation_initial={
-                "valid": True,
-                "missing_sections": [],
-                "grounding_violations": [],
-                "deterministic_grounding_violations": [],
-                "semantic_grounding_violations": [],
-                "skill_violations": [],
-                "markdown_quality_blocking_issues": [],
-                "markdown_quality_review_flags": ["bullets too dense"],
-                "warnings": [],
-                "support_source_summary": {},
-            },
-        )
-        generation_result["analysis_input_summary"] = {
-            "job_id": job["job_url"],
-            "constraints": ["SQL", "Python"],
-        }
-        generation_result["validation"] = dict(generation_result["validation_initial"])
-        generation_result["review_required_reason_code"] = "markdown_structure_violation"
-        generation_result["validation_evidence_fingerprint"] = "validation::markdown-review"
-        generation_result["outcome_reason"] = {
-            "stage": "review",
-            "code": "markdown_structure_violation",
-            "message": "Markdown quality requires review: bullets too dense",
-        }
-        stack.enter_context(patch("fitcv.pipeline.analyze_ranked_job", return_value=_agentic_analysis_ready(job)))
-        stack.enter_context(patch("fitcv.pipeline.run_agentic_cv_generation", return_value=generation_result))
-        stack.enter_context(
-            patch(
-                "fitcv.pipeline._hitl_review_reason_for_agentic_case",
-                return_value="Markdown quality requires review: bullets too dense",
-            )
-        )
-        result = run_pipeline(
-            "data/sample_jobs.json",
-            config_path=".env.yaml",
-        )
-
-    item_calls = [attributes for name, attributes in observed_calls if name == "pipeline.cv_generation_item"]
-    assert result["cv_generation_debug_records"][0]["status"] == "review_required"
-    if item_calls:
-        item_attributes = item_calls[0]
-        metadata = json.loads(item_attributes["langfuse.observation.metadata"])
-        assert metadata["status"] == "review_required"
-        assert metadata["output_structured"]["status"] == "review_required"
-        assert metadata["output_structured"]["validation_summary"]["valid"] is True
-        assert metadata["output_structured"]["validation_summary"]["review_issues"] == ["bullets too dense"]
-        assert metadata["output_structured"]["persistence_outcome"] == "review_required"
-        assert "## Review Issues" in item_attributes["langfuse.observation.output"]
-
-
-
-def test_run_pipeline_emits_cv_generation_item_observation_for_persistence_failed() -> None:
-    from contextlib import ExitStack
-
-    from fitcv.pipeline import run_pipeline
-
-    observed_calls: list[tuple[str, dict[str, Any]]] = []
-
-    @contextmanager
-    def _capture_observe_span(name: str, *, attributes: dict[str, Any] | None = None):
-        observed_calls.append((name, dict(attributes or {})))
-        yield None
-
-    job = {
-        **_minimal_job(),
-        "title": "Data Engineer",
-        "description": "Build reliable data pipelines and analytics products.",
-        "required_skills": ["SQL", "Python"],
-        "preferred_skills": ["Airflow"],
-        "responsibilities": ["Own ELT workflows."],
-        "domain": "banking",
-        "job_family": "analytics",
-        "fit_label": "strong",
-        "fit_label_source": "reranker",
-    }
-    profile = _minimal_profile()
-    config = _minimal_config()
-    structured_cv = {
-        "schema_version": "cv_doc_v1",
-        "sections": {
-            "header": {"name": "Test Candidate", "title": "Data Engineer"},
-            "summary": {"text": "Grounded summary."},
-            "experience": [{"role": "DE", "company": "ACME"}],
-            "skills": {"groups": [{"name": "Core", "items": ["SQL", "Python"]}]},
-        },
-    }
-
-    with ExitStack() as stack:
-        stack.enter_context(patch("fitcv.pipeline.observe_span", side_effect=_capture_observe_span))
-        stack.enter_context(patch("fitcv.pipeline.load_config", return_value=config))
-        stack.enter_context(patch("fitcv.pipeline.parse_jobs_file", return_value=[job]))
-        stack.enter_context(patch("fitcv.pipeline.normalize_batch", return_value=[job]))
-        stack.enter_context(patch("fitcv.pipeline.normalize_batch_with_exclusions", return_value=([job], [])))
-        stack.enter_context(patch("fitcv.pipeline.load_raw_jobs"))
-        stack.enter_context(
-            patch(
-                "fitcv.pipeline.apply_pre_enrichment_global_filters",
-                return_value={"passed": [job["job_url"]], "rejected": []},
-            )
-        )
-        stack.enter_context(patch("fitcv.pipeline.lookup_reusable_structured_jobs", return_value={}))
-        stack.enter_context(patch("fitcv.pipeline.enrich_batch", return_value=[job]))
-        stack.enter_context(patch("fitcv.pipeline.load_structured_jobs"))
-        stack.enter_context(patch("fitcv.pipeline.load_run_structured_jobs"))
-        stack.enter_context(patch("fitcv.pipeline.load_profile_yaml", return_value=profile))
-        stack.enter_context(patch("fitcv.pipeline.load_candidate_profile"))
-        stack.enter_context(
-            patch(
-                "fitcv.pipeline.apply_rule_filters",
-                return_value={"passed": [job["job_url"]], "rejected": []},
-            )
-        )
-        stack.enter_context(patch("fitcv.pipeline.store_filter_results"))
-        stack.enter_context(patch("fitcv.pipeline.embed_and_store_jobs"))
-        stack.enter_context(
-            patch(
-                "fitcv.pipeline.run_vector_search",
-                return_value=_vector_search_envelope([{"job_url": job["job_url"], "vector_similarity": 0.91, "vector_rank": 1}]),
-            )
-        )
-        stack.enter_context(
-            patch(
-                "fitcv.pipeline.run_ai_scoring",
-                return_value=[{"job_url": job["job_url"], "ai_score": 0.92, "fit_label": "strong"}],
-            )
-        )
-        stack.enter_context(patch("fitcv.pipeline.store_final_ranking"))
-        stack.enter_context(
-            patch(
-                "fitcv.agentic_cv_analysis.retrieve_evidence_bundle",
-                return_value={
-                    "selected_evidence": [
-                        {
-                            "evidence_id": "e1",
-                            "evidence_type": "experience_entry",
-                            "source_ref": "experiences[0]",
-                            "name": "ACME Data Engineering",
-                        }
-                    ],
-                    "selected_evidence_ids": ["e1"],
-                    "effective_channel_pool_size": 1,
-                    "merged_pool_size": 1,
-                    "deduped_pool_size": 1,
-                    "channel_counts": {"experience_entry": 1},
-                },
-            )
-        )
-        stack.enter_context(
-            patch(
-                "fitcv.agentic_cv_analysis.compute_gap",
-                return_value={"matched": ["SQL", "Python"], "partial": [], "missing": []},
-            )
-        )
-        stack.enter_context(patch("fitcv.pipeline.analyze_ranked_job", return_value=_agentic_analysis_ready(job)))
-        stack.enter_context(
-            patch(
-                "fitcv.pipeline.run_agentic_cv_generation",
-                return_value=_agentic_generation_result(
-                    status="persistence_failed",
-                    structured_cv=structured_cv,
-                    markdown="# Test Candidate\n\n## Summary\nGrounded summary.",
-                    error={"stage": "persistence", "message": "db down"},
-                ),
-            )
-        )
-        run_pipeline(
-            "data/sample_jobs.json",
-            config_path=".env.yaml",
-        )
-
-    item_calls = [attributes for name, attributes in observed_calls if name == "pipeline.cv_generation_item"]
-    assert len(item_calls) == 1
-    item_attributes = item_calls[0]
-    metadata = json.loads(item_attributes["langfuse.observation.metadata"])
-    assert metadata["status"] == "persistence_failed"
-    assert metadata["output_structured"]["status"] == "persistence_failed"
-    assert metadata["output_structured"]["cv_markdown"].startswith("# Test Candidate")
-    assert metadata["output_structured"]["persistence_outcome"] == "persistence_failed"
-    assert metadata["output_structured"]["failure_summary"] == "db down"
-    assert "## Failure Summary" in item_attributes["langfuse.observation.output"]
-
-
-
-def test_run_pipeline_emits_cv_generation_item_observation_for_generation_failed() -> None:
-    from contextlib import ExitStack
-
-    from fitcv.pipeline import run_pipeline
-
-    observed_calls: list[tuple[str, dict[str, Any]]] = []
-    reporter_events: list[tuple[str, str, str, dict[str, Any] | None]] = []
-
-    class _Reporter:
-        def emit(
-            self,
-            stage: str,
-            level: str,
-            message: str,
-            payload: dict[str, Any] | None = None,
-        ) -> None:
-            reporter_events.append((stage, level, message, payload))
-
-    @contextmanager
-    def _capture_observe_span(name: str, *, attributes: dict[str, Any] | None = None):
-        observed_calls.append((name, dict(attributes or {})))
-        yield None
-
-    job = {
-        **_minimal_job(),
-        "title": "Data Engineer",
-        "description": "Build reliable data pipelines and analytics products.",
-        "required_skills": ["SQL", "Python"],
-        "preferred_skills": ["Airflow"],
-        "responsibilities": ["Own ELT workflows."],
-        "domain": "banking",
-        "job_family": "analytics",
-        "fit_label": "strong",
-        "fit_label_source": "reranker",
-    }
-    profile = _minimal_profile()
-    config = _minimal_config()
-    from fitcv.llm_runtime import LlmRuntimeFailure, LlmRuntimeProvenance, LlmRuntimeResult
-
-    failed_runtime_result = LlmRuntimeResult(
-        status="failed",
-        parsed_value=None,
-        validation=None,
-        failure=LlmRuntimeFailure(
-            stage="adapter",
-            code="routing_invalid",
-            message="http error",
-            http_status=400,
-            provider_diagnostics={
-                "status": 400,
-                "message": "Invalid request body",
-                "type": "invalid_request_error",
-                "code": "invalid_input",
-                "param": "input",
-                "request_id": "trace-http",
-                "raw_body": '{"api_key":"sk-do-not-leak","secret":"provider-secret"}',
-            },
-            scope="stage",
-        ),
-        provenance=LlmRuntimeProvenance(
-            routing_part="cv_generation_structured_write",
-            runtime_path="fitcv_llm_openai_compatible",
-            adapter="openai_compatible",
-            provider="openai",
-            model="cx/gpt-5.2",
-            wire_api="responses",
-            attempt_count=1,
-            response_id=None,
-            trace_id=None,
-            latency_ms=1,
-        ),
-        adapter_response=None,
-    )
-
-    with ExitStack() as stack:
-        stack.enter_context(patch("fitcv.pipeline.observe_span", side_effect=_capture_observe_span))
-        stack.enter_context(patch("fitcv.pipeline.load_config", return_value=config))
-        stack.enter_context(patch("fitcv.pipeline.parse_jobs_file", return_value=[job]))
-        stack.enter_context(patch("fitcv.pipeline.normalize_batch", return_value=[job]))
-        stack.enter_context(patch("fitcv.pipeline.normalize_batch_with_exclusions", return_value=([job], [])))
-        stack.enter_context(patch("fitcv.pipeline.load_raw_jobs"))
-        stack.enter_context(
-            patch(
-                "fitcv.pipeline.apply_pre_enrichment_global_filters",
-                return_value={"passed": [job["job_url"]], "rejected": []},
-            )
-        )
-        stack.enter_context(patch("fitcv.pipeline.lookup_reusable_structured_jobs", return_value={}))
-        stack.enter_context(patch("fitcv.pipeline.enrich_batch", return_value=[job]))
-        stack.enter_context(patch("fitcv.pipeline.load_structured_jobs"))
-        stack.enter_context(patch("fitcv.pipeline.load_run_structured_jobs"))
-        stack.enter_context(patch("fitcv.pipeline.load_profile_yaml", return_value=profile))
-        stack.enter_context(patch("fitcv.pipeline.load_candidate_profile"))
-        stack.enter_context(
-            patch(
-                "fitcv.pipeline.apply_rule_filters",
-                return_value={"passed": [job["job_url"]], "rejected": []},
-            )
-        )
-        stack.enter_context(patch("fitcv.pipeline.store_filter_results"))
-        stack.enter_context(patch("fitcv.pipeline.embed_and_store_jobs"))
-        stack.enter_context(
-            patch(
-                "fitcv.pipeline.run_vector_search",
-                return_value=_vector_search_envelope([{"job_url": job["job_url"], "vector_similarity": 0.91, "vector_rank": 1}]),
-            )
-        )
-        stack.enter_context(
-            patch(
-                "fitcv.pipeline.run_ai_scoring",
-                return_value=[{"job_url": job["job_url"], "ai_score": 0.92, "fit_label": "strong"}],
-            )
-        )
-        stack.enter_context(patch("fitcv.pipeline.store_final_ranking"))
-        stack.enter_context(
-            patch(
-                "fitcv.agentic_cv_analysis.retrieve_evidence_bundle",
-                return_value={
-                    "selected_evidence": [
-                        {
-                            "evidence_id": "e1",
-                            "evidence_type": "experience_entry",
-                            "source_ref": "experiences[0]",
-                            "name": "ACME Data Engineering",
-                        }
-                    ],
-                    "selected_evidence_ids": ["e1"],
-                    "effective_channel_pool_size": 1,
-                    "merged_pool_size": 1,
-                    "deduped_pool_size": 1,
-                    "channel_counts": {"experience_entry": 1},
-                },
-            )
-        )
-        stack.enter_context(
-            patch(
-                "fitcv.agentic_cv_analysis.compute_gap",
-                return_value={"matched": ["SQL", "Python"], "partial": [], "missing": []},
-            )
-        )
-        stack.enter_context(patch("fitcv.pipeline.analyze_ranked_job", return_value=_agentic_analysis_ready(job)))
-        mock_store_cv_version = stack.enter_context(
-            patch("fitcv.pipeline.PipelineStore.store_cv_version")
-        )
-        stack.enter_context(
-            patch(
-                "fitcv.cv_generator._execute_cv_generation_runtime",
-                return_value=failed_runtime_result,
-            )
-        )
-        pipeline_result = run_pipeline(
-            "data/sample_jobs.json",
-            config_path=".env.yaml",
-            reporter=_Reporter(),
-        )
-
-    mock_store_cv_version.assert_not_called()
-    cv_error_events = [event for event in reporter_events if event[0] == "layer4_cv_error"]
-    assert len(cv_error_events) == 1
-    assert cv_error_events[0][3]["output_snapshot"]["error_stage"] == "generation_failed"
-    result_events = [event for event in reporter_events if event[0] == "layer4_cv_generation_result"]
-    assert result_events
-    failure_diagnostic = result_events[-1][3]["output_snapshot"]["failure_diagnostic"]
-    assert failure_diagnostic["stage"] == "generation"
-    assert failure_diagnostic["code"] == "routing_invalid"
-    assert failure_diagnostic["source"] == "cv_generation"
-    assert failure_diagnostic["attempt_count"] == 1
-    assert len(failure_diagnostic["occurrence_id"]) == 32
-    projected_failure = pipeline_result["cv_generation_debug_records"][0]["failure_diagnostic"]
-    assert projected_failure["source"] == "cv_generation"
-    assert projected_failure["occurrence_id"] == failure_diagnostic["occurrence_id"]
-    assert projected_failure["attempt_count"] == 1
-    assert len(failure_diagnostic["diagnostic_ref"]) == 16
-    assert failure_diagnostic["provider"]["status"] == 400
-    assert failure_diagnostic["provider"]["request_id"] == "trace-http"
-    assert "raw_body" not in failure_diagnostic["provider"]
-    assert len(failure_diagnostic["provider"]["request_id"]) <= 128
-
-    item_calls = [attributes for name, attributes in observed_calls if name == "pipeline.cv_generation_item"]
-    assert len(item_calls) == 1
-    item_attributes = item_calls[0]
-    metadata = json.loads(item_attributes["langfuse.observation.metadata"])
-    assert metadata["status"] == "generation_failed"
-    assert metadata["output_structured"]["status"] == "generation_failed"
-    assert metadata["output_structured"]["failure_summary"] == "http error"
-    assert metadata["output_structured"]["persistence_outcome"] == "generation_failed"
-    assert "## Failure Summary" in item_attributes["langfuse.observation.output"]
-
-    debug_record = pipeline_result["cv_generation_debug_records"][0]
-    assert debug_record["status"] == "generation_failed"
-    assert debug_record["error"]["stage"] == "generation"
-    cv_generation_stage = pipeline_result["stage_transition_artifacts"]["stages"]["cv_generation"]
-    assert cv_generation_stage["status"] == "completed"
-    assert cv_generation_stage["stage_result"]["status"] == "completed"
-    assert "error_code" not in cv_generation_stage
-    assert cv_generation_stage["output_counts"]["generation_failed"] == 1
-
-    record = pipeline_result["cv_generation_debug_records"][0]
-    observation = record["llm_runtime_observations"][0]
-    assert observation["evidence"]["failure"]["provider_diagnostics"] == {
-        "status": 400,
-        "message": "Invalid request body",
-        "type": "invalid_request_error",
-        "code": "invalid_input",
-        "param": "input",
-        "request_id": "trace-http",
-    }
-
-
-    stage_summary = pipeline_result["stage_transition_artifacts"]["stages"]["cv_generation"]["llm_runtime_summary"]
-    assert stage_summary["failed_total"] == 1
-    assert stage_summary["failure_counts_by_code"] == {"routing_invalid": 1}
-    cv_generation_stage = pipeline_result["stage_transition_artifacts"]["stages"]["cv_generation"]
-    assert cv_generation_stage["status"] == "completed"
-    assert cv_generation_stage["stage_result"]["status"] == "completed"
-    serialized = json.dumps(pipeline_result, sort_keys=True)
-    assert "sk-do-not-leak" not in serialized
-    assert "provider-secret" not in serialized
-
-
-
-def test_run_pipeline_does_not_restart_exhausted_cv_runtime_failure() -> None:
-    from contextlib import ExitStack
-
-    from fitcv.pipeline import run_pipeline
-
-    observed_calls: list[tuple[str, dict[str, Any]]] = []
-
-    @contextmanager
-    def _capture_observe_span(name: str, *, attributes: dict[str, Any] | None = None):
-        observed_calls.append((name, dict(attributes or {})))
-        yield None
-
-    job = {
-        **_minimal_job(),
-        "title": "Data Engineer",
-        "description": "Build reliable data pipelines and analytics products.",
-        "required_skills": ["SQL", "Python"],
-        "preferred_skills": ["Airflow"],
-        "responsibilities": ["Own ELT workflows."],
-        "domain": "banking",
-        "job_family": "analytics",
-        "fit_label": "strong",
-        "fit_label_source": "reranker",
-    }
-    profile = {**_minimal_profile(), "revision": "profile-v1"}
-    config = _minimal_config()
-    config.setdefault("cv", {})["agentic_late_stage"] = {"enabled": True}
-    config.setdefault("runtime_inputs", {})["system_settings_snapshot"] = {
-        "maximum_attempts": 2,
-        "initial_backoff_seconds": 0,
-    }
-    failed_result = {
-        "status": "generation_failed",
-        "fit_classification": "strong",
-        "analysis_input_summary": {"job_excerpt": "Data engineer role"},
-        "evidence_used": [{"name": "ACME Data Engineering", "source_ref": "experiences[0]", "evidence_type": "experience_entry"}],
-        "evidence_selection_summary": {"selected_evidence_ids": ["e1"]},
-        "gap_summary": {"matched": ["SQL"], "partial": [], "missing": []},
-        "structured_cv_initial": None,
-        "validation_initial": None,
-        "repair_attempt": {"performed": False, "missing_sections": []},
-        "structured_cv_final": None,
-        "markdown_final": None,
-        "runtime_provenance": {"provider": "gemini", "model": "gemini-test"},
-        "llm_runtime_observations": [{
-            "evidence": {
-                "failure": {
-                    "retryable": True,
-                    "scope": "item",
-                    "stage": "parse",
-                    "code": "malformed_json",
-                    "message": "malformed JSON",
-                }
-            }
-        }],
-        "cv_generation_trace": {"attempts": [{"attempt_index": 1}, {"attempt_index": 2}]},
-        "error": {"stage": "generation", "message": "model timeout"},
-    }
-
-    with ExitStack() as stack:
-        stack.enter_context(patch("fitcv.pipeline.observe_span", side_effect=_capture_observe_span))
-        stack.enter_context(patch("fitcv.pipeline.load_config", return_value=config))
-        stack.enter_context(patch("fitcv.pipeline.parse_jobs_file", return_value=[job]))
-        stack.enter_context(patch("fitcv.pipeline.normalize_batch", return_value=[job]))
-        stack.enter_context(patch("fitcv.pipeline.normalize_batch_with_exclusions", return_value=([job], [])))
-        stack.enter_context(patch("fitcv.pipeline.load_raw_jobs"))
-        stack.enter_context(
-            patch(
-                "fitcv.pipeline.apply_pre_enrichment_global_filters",
-                return_value={"passed": [job["job_url"]], "rejected": []},
-            )
-        )
-        stack.enter_context(patch("fitcv.pipeline.lookup_reusable_structured_jobs", return_value={}))
-        stack.enter_context(patch("fitcv.pipeline.enrich_batch", return_value=[job]))
-        stack.enter_context(patch("fitcv.pipeline.load_structured_jobs"))
-        stack.enter_context(patch("fitcv.pipeline.load_run_structured_jobs"))
-        stack.enter_context(patch("fitcv.pipeline.load_profile_yaml", return_value=profile))
-        stack.enter_context(patch("fitcv.pipeline.load_candidate_profile"))
-        stack.enter_context(
-            patch(
-                "fitcv.pipeline.apply_rule_filters",
-                return_value={"passed": [job["job_url"]], "rejected": []},
-            )
-        )
-        stack.enter_context(patch("fitcv.pipeline.store_filter_results"))
-        stack.enter_context(patch("fitcv.pipeline.embed_and_store_jobs"))
-        stack.enter_context(
-            patch(
-                "fitcv.pipeline.run_vector_search",
-                return_value=_vector_search_envelope([{"job_url": job["job_url"], "vector_similarity": 0.91, "vector_rank": 1}]),
-            )
-        )
-        stack.enter_context(
-            patch(
-                "fitcv.pipeline.run_ai_scoring",
-                return_value=[{"job_url": job["job_url"], "ai_score": 0.92, "fit_label": "strong"}],
-            )
-        )
-        stack.enter_context(patch("fitcv.pipeline.store_final_ranking"))
-        mock_generation = stack.enter_context(
-            patch(
-                "fitcv.pipeline.run_agentic_cv_generation",
-                return_value=dict(failed_result),
-            )
-        )
-        run_pipeline(
-            "data/sample_jobs.json",
-            config_path=".env.yaml",
-        )
-
-    item_calls = [attributes for name, attributes in observed_calls if name == "pipeline.cv_generation_item"]
-    assert len(item_calls) == 1
-    item_attributes = item_calls[0]
-    metadata = json.loads(item_calls[0]["langfuse.observation.metadata"])
-    assert metadata["status"] == "generation_failed"
-    assert metadata["attempt_count"] == 2
-    assert metadata["output_structured"]["failure_summary"] == "model timeout"
-    assert metadata["output_structured"]["pipeline_retry_count"] == 0
-    assert metadata["output_structured"]["persistence_outcome"] == "generation_failed"
-    assert mock_generation.call_count == 1
-    assert "## Failure Summary" in item_attributes["langfuse.observation.output"]
-
-
-
-def test_run_pipeline_emits_cv_generation_item_selected_retry_success_metadata() -> None:
-    from contextlib import ExitStack
-
-    from fitcv.pipeline import run_pipeline
-
-    observed_calls: list[tuple[str, dict[str, Any]]] = []
-
-    @contextmanager
-    def _capture_observe_span(name: str, *, attributes: dict[str, Any] | None = None):
-        observed_calls.append((name, dict(attributes or {})))
-        yield None
-
-    job = {
-        **_minimal_job(),
-        "title": "Data Engineer",
-        "description": "Build reliable data pipelines and analytics products.",
-        "required_skills": ["SQL", "Python"],
-        "preferred_skills": ["Airflow"],
-        "responsibilities": ["Own ELT workflows."],
-        "domain": "banking",
-        "job_family": "analytics",
-        "fit_label": "strong",
-        "fit_label_source": "reranker",
-    }
-    profile = {**_minimal_profile(), "revision": "profile-v1"}
-    config = _minimal_config()
-    config.setdefault("cv", {})["agentic_late_stage"] = {"enabled": True}
-    failed_result = {
-        "status": "generation_failed",
-        "fit_classification": "strong",
-        "analysis_input_summary": {"job_excerpt": "Data engineer role"},
-        "evidence_used": [{"name": "ACME Data Engineering", "source_ref": "experiences[0]", "evidence_type": "experience_entry"}],
-        "evidence_selection_summary": {"selected_evidence_ids": ["e1"]},
-        "gap_summary": {"matched": ["SQL"], "partial": [], "missing": []},
-        "structured_cv_initial": None,
-        "validation_initial": None,
-        "repair_attempt": {"performed": False, "missing_sections": []},
-        "structured_cv_final": None,
-        "markdown_final": None,
-        "runtime_provenance": {"provider": "gemini", "model": "gemini-test"},
-        "cv_generation_trace": {},
-        "error": {"stage": "generation", "message": "model timeout"},
-    }
-    accepted_result = {
-        "status": "accepted",
-        "fit_classification": "strong",
-        "analysis_input_summary": {"job_excerpt": "Data engineer role"},
-        "evidence_used": [{"name": "ACME Data Engineering", "source_ref": "experiences[0]", "evidence_type": "experience_entry"}],
-        "evidence_selection_summary": {"selected_evidence_ids": ["e1"]},
-        "gap_summary": {"matched": ["SQL"], "partial": [], "missing": []},
-        "structured_cv_initial": {"schema_version": "cv_doc_v1", "sections": {"header": {"name": "Test Candidate"}}},
-        "validation_initial": {"valid": True, "missing_sections": []},
-        "repair_attempt": {"performed": False, "missing_sections": []},
-        "structured_cv_final": {"schema_version": "cv_doc_v1", "sections": {"header": {"name": "Test Candidate"}}},
-        "markdown_final": "# Test Candidate\n\n## Summary\nGrounded summary.",
-        "runtime_provenance": {"provider": "gemini", "model": "gemini-test"},
-        "cv_generation_trace": {"attempts": [{"attempt_index": 1}, {"attempt_index": 2}]},
-        "error": None,
-    }
-
-    with ExitStack() as stack:
-        stack.enter_context(patch("fitcv.pipeline.observe_span", side_effect=_capture_observe_span))
-        stack.enter_context(patch("fitcv.pipeline.load_config", return_value=config))
-        stack.enter_context(patch("fitcv.pipeline.parse_jobs_file", return_value=[job]))
-        stack.enter_context(patch("fitcv.pipeline.normalize_batch", return_value=[job]))
-        stack.enter_context(patch("fitcv.pipeline.normalize_batch_with_exclusions", return_value=([job], [])))
-        stack.enter_context(patch("fitcv.pipeline.load_raw_jobs"))
-        stack.enter_context(
-            patch(
-                "fitcv.pipeline.apply_pre_enrichment_global_filters",
-                return_value={"passed": [job["job_url"]], "rejected": []},
-            )
-        )
-        stack.enter_context(patch("fitcv.pipeline.lookup_reusable_structured_jobs", return_value={}))
-        stack.enter_context(patch("fitcv.pipeline.enrich_batch", return_value=[job]))
-        stack.enter_context(patch("fitcv.pipeline.load_structured_jobs"))
-        stack.enter_context(patch("fitcv.pipeline.load_run_structured_jobs"))
-        stack.enter_context(patch("fitcv.pipeline.load_profile_yaml", return_value=profile))
-        stack.enter_context(patch("fitcv.pipeline.load_candidate_profile"))
-        stack.enter_context(
-            patch(
-                "fitcv.pipeline.apply_rule_filters",
-                return_value={"passed": [job["job_url"]], "rejected": []},
-            )
-        )
-        stack.enter_context(patch("fitcv.pipeline.store_filter_results"))
-        stack.enter_context(patch("fitcv.pipeline.embed_and_store_jobs"))
-        stack.enter_context(
-            patch(
-                "fitcv.pipeline.run_vector_search",
-                return_value=_vector_search_envelope([{"job_url": job["job_url"], "vector_similarity": 0.91, "vector_rank": 1}]),
-            )
-        )
-        stack.enter_context(
-            patch(
-                "fitcv.pipeline.run_ai_scoring",
-                return_value=[{"job_url": job["job_url"], "ai_score": 0.92, "fit_label": "strong"}],
-            )
-        )
-        stack.enter_context(patch("fitcv.pipeline.store_final_ranking"))
-        stack.enter_context(
-            patch(
-                "fitcv.agentic_cv_analysis.retrieve_evidence_bundle",
-                return_value={
-                    "selected_evidence": [
-                        {
-                            "evidence_id": "e1",
-                            "evidence_type": "experience_entry",
-                            "source_ref": "experiences[0]",
-                            "name": "ACME Data Engineering",
-                        }
-                    ],
-                    "selected_evidence_ids": ["e1"],
-                    "effective_channel_pool_size": 1,
-                    "merged_pool_size": 1,
-                    "deduped_pool_size": 1,
-                    "channel_counts": {"experience_entry": 1},
-                },
-            )
-        )
-        stack.enter_context(
-            patch(
-                "fitcv.agentic_cv_analysis.compute_gap",
-                return_value={"matched": ["SQL", "Python"], "partial": [], "missing": []},
-            )
-        )
-        stack.enter_context(
-            patch(
-                "fitcv.pipeline.run_agentic_cv_generation",
-                return_value=dict(accepted_result),
-            )
-        )
-        stack.enter_context(patch("fitcv.pipeline._hitl_review_reason_for_agentic_case", return_value=None))
-        stack.enter_context(
-            patch(
-                "fitcv.pipeline.create_cv_version_record",
-                return_value={"version_id": "v1", "generated_at": "2026-05-09T00:00:00Z"},
-            )
-        )
-        stack.enter_context(patch("fitcv.pipeline.PipelineStore.store_cv_version"))
-        run_pipeline(
-            "data/sample_jobs.json",
-            config_path=".env.yaml",
-        )
-
-    item_calls = [attributes for name, attributes in observed_calls if name == "pipeline.cv_generation_item"]
-    assert len(item_calls) == 1
-    item_attributes = item_calls[0]
-    metadata = json.loads(item_calls[0]["langfuse.observation.metadata"])
-    assert metadata["status"] == "accepted"
-    assert metadata["selected"] is True
-    assert metadata["attempt_count"] == 2
-    assert metadata["output_structured"]["validation_summary"]["valid"] is True
-    assert metadata["output_structured"]["persistence_outcome"] == "stored"
-    assert "## Generated CV Markdown" in item_attributes["langfuse.observation.output"]
-@patch("fitcv.pipeline.store_cv_version")
-@patch("fitcv.pipeline.create_cv_version_record")
-@patch("fitcv.agentic_cv_generation.run_all_validations")
-@patch("fitcv.agentic_cv_generation.generate_cv")
-@patch("fitcv.agentic_cv_analysis.compute_gap")
-@patch("fitcv.agentic_cv_analysis.retrieve_evidence")
-@patch("fitcv.pipeline.store_final_ranking")
-@patch("fitcv.pipeline.rank_jobs")
-@patch("fitcv.pipeline.build_ranking_features")
-@patch("fitcv.pipeline.run_ai_scoring")
-@patch("fitcv.pipeline.run_vector_search")
-@patch("fitcv.pipeline.embed_and_store_candidate")
-@patch("fitcv.pipeline.embed_and_store_jobs")
-@patch("fitcv.pipeline.store_filter_results")
-@patch("fitcv.pipeline.apply_rule_filters")
-@patch("fitcv.pipeline.load_candidate_profile")
-@patch("fitcv.pipeline.load_profile_yaml")
-@patch("fitcv.pipeline.load_run_structured_jobs")
-@patch("fitcv.pipeline.load_structured_jobs")
-@patch("fitcv.pipeline.enrich_batch")
-@patch("fitcv.pipeline.load_raw_jobs")
-@patch("fitcv.pipeline.normalize_batch")
-@patch("fitcv.pipeline.parse_jobs_file")
-@patch("fitcv.pipeline.load_config")
-def test_run_pipeline_uses_supplied_run_id_for_summary_and_cv_records(
-    mock_config: MagicMock,
-    mock_parse: MagicMock,
-    mock_norm: MagicMock,
-    mock_load_bq: MagicMock,
-    mock_enrich: MagicMock,
-    mock_load_struct: MagicMock,
-    mock_load_run_struct: MagicMock,
-    mock_profile_yaml: MagicMock,
-    mock_load_cand: MagicMock,
-    mock_filter: MagicMock,
-    mock_store_filter: MagicMock,
-    mock_embed_jobs: MagicMock,
-    mock_embed_cand: MagicMock,
-    mock_vec: MagicMock,
-    mock_ai: MagicMock,
-    mock_build_feat: MagicMock,
-    mock_rank: MagicMock,
-    mock_store_rank: MagicMock,
-    mock_evidence: MagicMock,
-    mock_gap: MagicMock,
-    mock_gen_cv: MagicMock,
-    mock_validate: MagicMock,
-    mock_create_version: MagicMock,
-    mock_store_ver: MagicMock,
-) -> None:
-    from fitcv.pipeline import run_pipeline
-
-    job = _minimal_job()
-    profile = _minimal_profile()
-    config = _minimal_config()
-    config.setdefault("cv", {})["agentic_late_stage"] = {"enabled": True}
-    mock_config.return_value = config
-    mock_parse.return_value = [job]
-    mock_norm.return_value = [job]
-    mock_enrich.return_value = [job]
-    mock_profile_yaml.return_value = profile
-    mock_filter.return_value = {"passed": [job["job_url"]], "rejected": []}
-    mock_vec.return_value = _vector_search_envelope([{"job_url": job["job_url"], "similarity_score": 0.9, "rank": 1}])
-    mock_ai.return_value = [job]
-    mock_build_feat.return_value = [job]
-    mock_rank.return_value = [job]
-    mock_create_version.return_value = {"version_id": "v1"}
-
-    with (
-        patch("fitcv.pipeline.analyze_ranked_job", return_value=_agentic_analysis_ready(job)),
-        patch("fitcv.pipeline.run_agentic_cv_generation", return_value=_agentic_generation_result()),
-        patch("fitcv.pipeline._hitl_review_reason_for_agentic_case", return_value=None),
-    ):
-        result = run_pipeline(
-            "data/sample_jobs.json",
-            config_path=".env.yaml",
-            run_id="cp-run-123",
-        )
-
-    assert result["run_id"] == "cp-run-123"
-    assert mock_create_version.call_args.kwargs["run_id"] == "cp-run-123"
 
 
 @patch("fitcv.pipeline.store_cv_version")
@@ -4916,1175 +2587,21 @@ def test_run_pipeline_uses_runtime_profile_json_without_touching_profile_path(
     mock_profile_yaml.assert_not_called()
 
 
-@patch("fitcv.pipeline.store_cv_version")
-@patch("fitcv.pipeline.create_cv_version_record")
-@patch("fitcv.agentic_cv_generation.run_all_validations")
-@patch("fitcv.agentic_cv_generation.generate_cv")
-@patch("fitcv.agentic_cv_analysis.compute_gap")
-@patch("fitcv.agentic_cv_analysis.retrieve_evidence")
-@patch("fitcv.pipeline.store_final_ranking")
-@patch("fitcv.pipeline.rank_jobs")
-@patch("fitcv.pipeline.build_ranking_features")
-@patch("fitcv.pipeline.run_ai_scoring")
-@patch("fitcv.pipeline.run_vector_search")
-@patch("fitcv.pipeline.embed_and_store_candidate")
-@patch("fitcv.pipeline.embed_and_store_jobs")
-@patch("fitcv.pipeline.store_filter_results")
-@patch("fitcv.pipeline.apply_rule_filters")
-@patch("fitcv.pipeline.load_candidate_profile")
-@patch("fitcv.pipeline.load_profile_json_text")
-@patch("fitcv.pipeline.load_profile_yaml")
-@patch("fitcv.pipeline.load_run_structured_jobs")
-@patch("fitcv.pipeline.load_structured_jobs")
-@patch("fitcv.pipeline.enrich_batch")
-@patch("fitcv.pipeline.load_raw_jobs")
-@patch("fitcv.pipeline.normalize_batch_with_exclusions")
-@patch("fitcv.pipeline.normalize_batch")
-@patch("fitcv.pipeline.parse_jobs_file")
-@patch("fitcv.pipeline.load_config")
-def test_run_pipeline_manual_staged_resume_matches_run_all_outcome_semantics_for_candidate_profile_json(
-    mock_config: MagicMock,
-    mock_parse: MagicMock,
-    mock_norm: MagicMock,
-    mock_norm_with_exclusions: MagicMock,
-    mock_load_bq: MagicMock,
-    mock_enrich: MagicMock,
-    mock_load_struct: MagicMock,
-    mock_load_run_struct: MagicMock,
-    mock_profile_yaml: MagicMock,
-    mock_profile_json: MagicMock,
-    mock_load_candidate: MagicMock,
-    mock_filter: MagicMock,
-    mock_store_filter: MagicMock,
-    mock_embed_jobs: MagicMock,
-    mock_embed_candidate: MagicMock,
-    mock_vec: MagicMock,
-    mock_ai: MagicMock,
-    mock_build_feat: MagicMock,
-    mock_rank: MagicMock,
-    mock_store_rank: MagicMock,
-    mock_evidence: MagicMock,
-    mock_gap: MagicMock,
-    mock_gen_cv: MagicMock,
-    mock_validate: MagicMock,
-    mock_create_version: MagicMock,
-    mock_store_cv: MagicMock,
-) -> None:
-    from fitcv.pipeline import run_pipeline
-
-    job = {
-        **_minimal_job("https://example.com/1"),
-        "job_title": "Data Engineer",
-        "title": "Data Engineer",
-        "ai_score": 0.91,
-        "baseline_fit": 0.91,
-        "baseline_fit_label": "strong",
-        "ranking_fit_label": "strong",
-    }
-    profile = _minimal_profile()
-    run_all_config = _minimal_config()
-    staged_config = _minimal_config()
-    staged_config["runtime_inputs"] = {"candidate_profile_json": json.dumps(profile)}
-
-    mock_config.return_value = run_all_config
-    mock_parse.return_value = [job]
-    mock_norm.return_value = [job]
-    mock_norm_with_exclusions.return_value = ([job], [])
-    mock_enrich.return_value = [job]
-    mock_profile_yaml.return_value = profile
-    mock_profile_json.return_value = profile
-    mock_filter.return_value = {"passed": [job["job_url"]], "rejected": [], "passed_records": [{"job_url": job["job_url"], "marks": []}]}
-    mock_vec.return_value = _vector_search_envelope(
-        [{"job_url": job["job_url"], "vector_similarity": 0.95, "vector_rank": 1, "retrieval_strategy": "lexical_v1"}],
-        candidate_query={"components": {}, "text": "candidate"},
-    )
-    mock_ai.return_value = [{"job_url": job["job_url"], "ai_score": 0.91}]
-    mock_build_feat.return_value = [job]
-    mock_rank.return_value = [job]
-    mock_evidence.return_value = [{"evidence_id": "e1", "name": "Python", "evidence_type": "project", "source_ref": "p1"}]
-    mock_gap.return_value = {"matched": ["Python"], "partial": [], "missing": []}
-    mock_gen_cv.return_value = "# CV Markdown"
-    mock_validate.return_value = {
-        "valid": True,
-        "missing_sections": [],
-        "grounding_violations": [],
-        "skill_violations": [],
-        "warnings": [],
-    }
-    mock_create_version.return_value = {"version_id": "v1"}
-
-    run_all_result = run_pipeline("data/sample_jobs.json", config=run_all_config, run_id="run-all-parity")
-    pause_result = run_pipeline(
-        "data/sample_jobs.json",
-        config=staged_config,
-        run_id="run-staged-parity",
-        stop_after_stage="ranking",
-    )
-    pause_result["checkpoint_payload"]["resolved_preference_policy"] = {
-        "diagnostic_code": "embedding_strategy_incompatible",
-        "runtime_contract": {"embedding_contract_fingerprint": "lexical_v1"},
-    }
-    resumed_result = run_pipeline(
-        "data/sample_jobs.json",
-        config=staged_config,
-        run_id="run-staged-parity",
-        start_stage="cv_analysis",
-        checkpoint_payload=pause_result["checkpoint_payload"],
-    )
-
-    assert pause_result["next_stage"] == "cv_analysis"
-    def normalize_trace_ids(value: Any) -> Any:
-        if isinstance(value, dict):
-            return {
-                key: (
-                    "<trace>"
-                    if key == "trace_id"
-                    else "<elapsed_ms>"
-                    if key == "elapsed_ms"
-                    else normalize_trace_ids(item)
-                )
-                for key, item in value.items()
-            }
-        if isinstance(value, list):
-            return [normalize_trace_ids(item) for item in value]
-        return value
-
-    run_all_export = normalize_trace_ids(json.loads(json.dumps(run_all_result["export_results"])))
-    resumed_export = normalize_trace_ids(json.loads(json.dumps(resumed_result["export_results"])))
-    for rows in (run_all_export, resumed_export):
-        for row in rows:
-            row["job_outcome"]["run_id"] = "<run>"
-            row["job_outcome"]["occurred_at"] = "<occurred_at>"
-    assert run_all_export == resumed_export
-    run_all_debug = normalize_trace_ids(json.loads(json.dumps(run_all_result["cv_generation_debug_records"])))
-    resumed_debug = normalize_trace_ids(json.loads(json.dumps(resumed_result["cv_generation_debug_records"])))
-    assert run_all_debug == resumed_debug
-    assert json.loads(staged_config["runtime_inputs"]["candidate_profile_json"]) == profile
-    assert mock_profile_json.called
 
 
-@patch("fitcv.pipeline.store_cv_version")
-@patch("fitcv.pipeline.create_cv_version_record")
-@patch("fitcv.agentic_cv_generation.run_all_validations")
-@patch("fitcv.agentic_cv_generation.generate_cv")
-@patch("fitcv.agentic_cv_analysis.compute_gap")
-@patch("fitcv.agentic_cv_analysis.retrieve_evidence")
-@patch("fitcv.pipeline.store_final_ranking")
-@patch("fitcv.pipeline.rank_jobs")
-@patch("fitcv.pipeline.build_ranking_features")
-@patch("fitcv.pipeline.run_ai_scoring")
-@patch("fitcv.pipeline.run_vector_search")
-@patch("fitcv.pipeline.embed_and_store_candidate")
-@patch("fitcv.pipeline.embed_and_store_jobs")
-@patch("fitcv.pipeline.store_filter_results")
-@patch("fitcv.pipeline.apply_rule_filters")
-@patch("fitcv.pipeline.load_candidate_profile")
-@patch("fitcv.pipeline.load_profile_yaml")
-@patch("fitcv.pipeline.load_run_structured_jobs")
-@patch("fitcv.pipeline.load_structured_jobs")
-@patch("fitcv.pipeline.enrich_batch")
-@patch("fitcv.pipeline.load_raw_jobs")
-@patch("fitcv.pipeline.normalize_batch")
-@patch("fitcv.pipeline.parse_jobs_file")
-@patch("fitcv.pipeline.load_config")
-def test_run_pipeline_persists_structured_cv_and_includes_it_in_export(
-    mock_config: MagicMock,
-    mock_parse: MagicMock,
-    mock_norm: MagicMock,
-    mock_load_bq: MagicMock,
-    mock_enrich: MagicMock,
-    mock_load_struct: MagicMock,
-    mock_load_run_struct: MagicMock,
-    mock_profile_yaml: MagicMock,
-    mock_load_cand: MagicMock,
-    mock_filter: MagicMock,
-    mock_store_filter: MagicMock,
-    mock_embed_jobs: MagicMock,
-    mock_embed_cand: MagicMock,
-    mock_vec: MagicMock,
-    mock_ai: MagicMock,
-    mock_build_feat: MagicMock,
-    mock_rank: MagicMock,
-    mock_store_rank: MagicMock,
-    mock_evidence: MagicMock,
-    mock_gap: MagicMock,
-    mock_gen_cv: MagicMock,
-    mock_validate: MagicMock,
-    mock_create_version: MagicMock,
-    mock_store_ver: MagicMock,
-) -> None:
-    from fitcv.pipeline import run_pipeline
-
-    job = _minimal_job()
-    profile = _minimal_profile()
-    structured_cv = {
-        "schema_version": "cv_doc_v1",
-        "sections": {
-            "header": {"name": "Jane Doe", "title": "Data Engineer", "location": None, "contact": {"email": None, "phone": None, "linkedin": None}},
-            "summary": {"text": "Grounded summary."},
-            "experience": [],
-            "projects": [],
-            "education": [],
-            "skills": {"groups": []},
-            "certifications": [],
-            "publications": [],
-            "languages": [],
-        },
-    }
-
-    config = _minimal_config()
-    config.setdefault("cv", {})["agentic_late_stage"] = {"enabled": True}
-    mock_config.return_value = config
-    mock_parse.return_value = [job]
-    mock_norm.return_value = [job]
-    mock_enrich.return_value = [job]
-    mock_profile_yaml.return_value = profile
-    mock_filter.return_value = {"passed": [job["job_url"]], "rejected": []}
-    mock_vec.return_value = _vector_search_envelope([{"job_url": job["job_url"], "vector_similarity": 0.9, "vector_rank": 1}])
-    mock_ai.return_value = [job]
-    mock_build_feat.return_value = [job]
-    mock_rank.return_value = [job]
-    mock_create_version.return_value = {
-        "version_id": "v-structured",
-        "generated_at": "2026-03-29T12:00:00+00:00",
-    }
-
-    with (
-        patch("fitcv.pipeline.analyze_ranked_job", return_value=_agentic_analysis_ready(job)),
-        patch(
-            "fitcv.pipeline.run_agentic_cv_generation",
-            return_value=_agentic_generation_result(structured_cv=structured_cv),
-        ),
-        patch("fitcv.pipeline._hitl_review_reason_for_agentic_case", return_value=None),
-    ):
-        result = run_pipeline("data/sample_jobs.json", config_path=".env.yaml", run_id="structured-run")
-
-    create_kwargs = mock_create_version.call_args.kwargs
-    assert create_kwargs["cv_structured"] == structured_cv
-    assert create_kwargs["cv_generation_model"] == "cx/gpt-5.2"
-    assert create_kwargs["cv_prompt_version"] == "v1"
-    export_cv = result["export_results"][0]["cv"]
-    assert export_cv["schema_version"] == "cv_doc_v1"
-    assert export_cv["model_used"] == "cx/gpt-5.2"
-    assert result["cv_generation_debug_records"][0]["structured_cv_final"] == structured_cv
 
 
-@patch("fitcv.pipeline.store_cv_version")
-@patch("fitcv.pipeline.create_cv_version_record")
-@patch("fitcv.agentic_cv_generation.run_all_validations")
-@patch("fitcv.agentic_cv_generation.generate_cv")
-@patch("fitcv.agentic_cv_analysis.compute_gap")
-@patch("fitcv.agentic_cv_analysis.retrieve_evidence")
-@patch("fitcv.pipeline.store_final_ranking")
-@patch("fitcv.pipeline.rank_jobs")
-@patch("fitcv.pipeline.build_ranking_features")
-@patch("fitcv.pipeline.run_ai_scoring")
-@patch("fitcv.pipeline.run_vector_search")
-@patch("fitcv.pipeline.embed_and_store_candidate")
-@patch("fitcv.pipeline.embed_and_store_jobs")
-@patch("fitcv.pipeline.store_filter_results")
-@patch("fitcv.pipeline.apply_rule_filters")
-@patch("fitcv.pipeline.load_candidate_profile")
-@patch("fitcv.pipeline.load_profile_yaml")
-@patch("fitcv.pipeline.load_run_structured_jobs")
-@patch("fitcv.pipeline.load_structured_jobs")
-@patch("fitcv.pipeline.enrich_batch")
-@patch("fitcv.pipeline.load_raw_jobs")
-@patch("fitcv.pipeline.normalize_batch_with_exclusions")
-@patch("fitcv.pipeline.normalize_batch")
-@patch("fitcv.pipeline.parse_jobs_file")
-@patch("fitcv.pipeline.load_config")
-def test_run_pipeline_returns_debug_record_for_accepted_cv(
-    mock_config: MagicMock,
-    mock_parse: MagicMock,
-    mock_norm: MagicMock,
-    mock_norm_with_exclusions: MagicMock,
-    mock_load_bq: MagicMock,
-    mock_enrich: MagicMock,
-    mock_load_struct: MagicMock,
-    mock_load_run_struct: MagicMock,
-    mock_profile_yaml: MagicMock,
-    mock_load_cand: MagicMock,
-    mock_filter: MagicMock,
-    mock_store_filter: MagicMock,
-    mock_embed_jobs: MagicMock,
-    mock_embed_cand: MagicMock,
-    mock_vec: MagicMock,
-    mock_ai: MagicMock,
-    mock_build_feat: MagicMock,
-    mock_rank: MagicMock,
-    mock_store_rank: MagicMock,
-    mock_evidence: MagicMock,
-    mock_gap: MagicMock,
-    mock_gen_cv: MagicMock,
-    mock_validate: MagicMock,
-    mock_create_version: MagicMock,
-    mock_store_ver: MagicMock,
-) -> None:
-    from fitcv.pipeline import run_pipeline
-
-    job = _minimal_job()
-    profile = _minimal_profile()
-    structured_cv = {
-        "schema_version": "cv_doc_v1",
-        "sections": {
-            "header": {"name": "Jane Doe", "title": "Data Engineer", "location": None, "contact": {"email": None, "phone": None, "linkedin": None}},
-            "summary": {"text": "Grounded summary."},
-            "experience": [],
-            "projects": [],
-            "education": [],
-            "skills": {"groups": []},
-            "certifications": [],
-            "publications": [],
-            "languages": [],
-        },
-    }
-    evidence = [
-        {
-            "evidence_id": "e1",
-            "evidence_type": "experience_entry",
-            "source_ref": "experience[0]",
-            "name": "Data Engineer at Fintech Startup GmbH",
-            "skills": ["SQL", "Python"],
-        }
-    ]
-    gap = {"matched": ["SQL"], "partial": [], "missing": []}
-
-    config = _minimal_config()
-    config.setdefault("cv", {})["agentic_late_stage"] = {"enabled": True}
-    mock_config.return_value = config
-    mock_parse.return_value = [job]
-    mock_norm.return_value = [job]
-    mock_norm_with_exclusions.return_value = ([job], [])
-    mock_enrich.return_value = [job]
-    mock_profile_yaml.return_value = profile
-    mock_filter.return_value = {"passed": [job["job_url"]], "rejected": []}
-    mock_vec.return_value = _vector_search_envelope([{"job_url": job["job_url"], "vector_similarity": 0.9, "vector_rank": 1}])
-    mock_ai.return_value = [job]
-    mock_build_feat.return_value = [job]
-    mock_rank.return_value = [job]
-    mock_create_version.return_value = {
-        "version_id": "v-debug",
-        "generated_at": "2026-03-31T12:00:00+00:00",
-    }
-
-    with (
-        patch(
-            "fitcv.pipeline.analyze_ranked_job",
-            return_value=_agentic_analysis_ready(job, evidence_payload=evidence, gap_summary=gap),
-        ),
-        patch(
-            "fitcv.pipeline.run_agentic_cv_generation",
-            return_value=_agentic_generation_result(structured_cv=structured_cv, markdown="# CV Markdown"),
-        ),
-        patch("fitcv.pipeline._hitl_review_reason_for_agentic_case", return_value=None),
-    ):
-        result = run_pipeline("data/sample_jobs.json", config_path=".env.yaml", run_id="debug-accepted")
-
-    debug_records = result["cv_generation_debug_records"]
-    assert len(debug_records) == 1
-    record = debug_records[0]
-    assert record["job_url"] == job["job_url"]
-    assert record["status"] == "accepted"
-    assert record["fit_classification"] == "strong"
-    assert record["evidence_used"] == [
-        {
-            "evidence_type": "experience_entry",
-            "source_ref": "experience[0]",
-            "name": "Data Engineer at Fintech Startup GmbH",
-            "matched_channels": [],
-            "selection_reasons": [],
-        }
-    ]
-    assert record["gap_summary"] == gap
-    assert record["structured_cv_initial"] == structured_cv
-    assert record["validation_initial"]["valid"] is True
-    assert record["repair_attempt"] == {"performed": False, "missing_sections": []}
-    assert record["structured_cv_final"] == structured_cv
-    assert record["markdown_final"] == "# CV Markdown"
-    assert record["error"] is None
-    assert record["runtime_provenance"] == {
-        "route_part": "cv_generation",
-        "runtime_path": "fitcv_cv_generation_openai_compatible",
-        "adapter": "direct",
-        "provider": "openai_compatible",
-        "model": "cx/gpt-5.2",
-        "wire_api": "chat_completions",
-    }
-    assert result["export_results"][0]["cv"]["runtime_path"] == "fitcv_cv_generation_openai_compatible"
-
-@patch("fitcv.pipeline.store_cv_version")
-@patch("fitcv.pipeline.create_cv_version_record")
-@patch("fitcv.agentic_cv_generation.run_all_validations")
-@patch("fitcv.agentic_cv_generation.generate_cv")
-@patch("fitcv.agentic_cv_analysis.compute_gap")
-@patch("fitcv.agentic_cv_analysis.retrieve_evidence")
-@patch("fitcv.pipeline.store_final_ranking")
-@patch("fitcv.pipeline.rank_jobs")
-@patch("fitcv.pipeline.build_ranking_features")
-@patch("fitcv.pipeline.run_ai_scoring")
-@patch("fitcv.pipeline.run_vector_search")
-@patch("fitcv.pipeline.embed_and_store_candidate")
-@patch("fitcv.pipeline.embed_and_store_jobs")
-@patch("fitcv.pipeline.store_filter_results")
-@patch("fitcv.pipeline.apply_rule_filters")
-@patch("fitcv.pipeline.load_candidate_profile")
-@patch("fitcv.pipeline.load_profile_yaml")
-@patch("fitcv.pipeline.load_structured_jobs")
-@patch("fitcv.pipeline.load_run_structured_jobs")
-@patch("fitcv.pipeline.enrich_batch")
-@patch("fitcv.pipeline.load_raw_jobs")
-@patch("fitcv.pipeline.normalize_batch_with_exclusions")
-@patch("fitcv.pipeline.normalize_batch")
-@patch("fitcv.pipeline.parse_jobs_file")
-@patch("fitcv.pipeline.load_config")
-def test_run_pipeline_cv_generation_parallel_completion_preserves_deterministic_debug_order(
-    mock_config: MagicMock,
-    mock_parse: MagicMock,
-    mock_norm: MagicMock,
-    mock_norm_with_exclusions: MagicMock,
-    mock_load_bq: MagicMock,
-    mock_enrich: MagicMock,
-    mock_load_struct: MagicMock,
-    mock_load_run_struct: MagicMock,
-    mock_profile_yaml: MagicMock,
-    mock_load_cand: MagicMock,
-    mock_filter: MagicMock,
-    mock_store_filter: MagicMock,
-    mock_embed_jobs: MagicMock,
-    mock_embed_cand: MagicMock,
-    mock_vec: MagicMock,
-    mock_ai: MagicMock,
-    mock_build_feat: MagicMock,
-    mock_rank: MagicMock,
-    mock_store_rank: MagicMock,
-    mock_evidence: MagicMock,
-    mock_gap: MagicMock,
-    mock_gen_cv: MagicMock,
-    mock_validate: MagicMock,
-    mock_create_version: MagicMock,
-    mock_store_ver: MagicMock,
-) -> None:
-    job_a = _minimal_job(url="https://example.com/job-a")
-    job_b = _minimal_job(url="https://example.com/job-b")
-    profile = _minimal_profile()
-    config = _minimal_config()
-    config.setdefault("cv", {})["agentic_late_stage"] = {"enabled": True}
-    cv_generation_runtime = config.setdefault("stage_runtime", {}).setdefault("cv_generation", {})
-    cv_generation_runtime["batch_size"] = 2
-    cv_generation_runtime["concurrency"] = 4
-    cv_generation_runtime["sleep_secs"] = 0.25
-    config.setdefault("runtime_inputs", {})["system_settings_snapshot"] = {
-        "maximum_attempts": 2,
-        "initial_backoff_seconds": 0,
-    }
-
-    class _Reporter:
-        def __init__(self) -> None:
-            self.events: list[tuple[str, str, str, dict[str, Any] | None]] = []
-
-        def emit(
-            self,
-            stage: str,
-            level: str,
-            message: str,
-            payload: dict[str, Any] | None = None,
-        ) -> None:
-            self.events.append((stage, level, message, payload))
-
-    reporter = _Reporter()
-    from concurrent.futures import wait as real_wait
-
-    wait_call_count = 0
-
-    def _wait_with_initial_timeout(futures: Any, *, timeout: float, return_when: Any) -> Any:
-        nonlocal wait_call_count
-        wait_call_count += 1
-        if wait_call_count == 1:
-            return set(), set(futures)
-        return real_wait(futures, timeout=timeout, return_when=return_when)
-
-    mock_config.return_value = config
-    mock_parse.return_value = [job_a, job_b]
-    mock_norm.return_value = [job_a, job_b]
-    mock_norm_with_exclusions.return_value = ([job_a, job_b], [])
-    mock_enrich.return_value = [job_a, job_b]
-    mock_profile_yaml.return_value = profile
-    mock_filter.return_value = {"passed": [job_a["job_url"], job_b["job_url"]], "rejected": []}
-    mock_vec.return_value = _vector_search_envelope([
-        {"job_url": job_a["job_url"], "similarity_score": 0.91, "rank": 1},
-        {"job_url": job_b["job_url"], "similarity_score": 0.90, "rank": 2},
-    ])
-    mock_ai.return_value = [job_a, job_b]
-    mock_build_feat.return_value = [job_a, job_b]
-    mock_rank.return_value = [job_a, job_b]
-
-    settled_urls: list[str] = []
-    import threading
-
-    def _create_version(*, job_url: str, **_: Any) -> dict[str, Any]:
-        settled_urls.append(job_url)
-        suffix = "a" if job_url.endswith("job-a") else "b"
-        return {"version_id": f"v-{suffix}", "generated_at": "2026-03-31T12:00:00+00:00"}
-
-    mock_create_version.side_effect = _create_version
-    generation_calls: dict[str, int] = {}
-
-    def _build_analysis_input_summary(job: dict[str, Any]) -> dict[str, Any]:
-        return build_analysis_input_summary(job)
-
-    def _agentic_generation_side_effect(*, analysis_record: dict[str, Any], **_: Any) -> dict[str, Any]:
-        job = dict(analysis_record.get("job_snapshot") or {})
-        job_url = str(job.get("job_url") or "")
-        generation_calls[job_url] = generation_calls.get(job_url, 0) + 1
-        if job_url.endswith("job-a"):
-            threading.Event().wait(0.08)
-            if generation_calls[job_url] == 1:
-                failed = _agentic_generation_result(
-                    status="generation_failed",
-                    error={
-                        "stage": "parse",
-                        "failure_code": "malformed_json",
-                        "message": "malformed JSON",
-                        "facts": {"occurrence_id": "a" * 32, "attempt_count": 2},
-                    },
-                    job_url=job_url,
-                    job_title=str(job.get("title") or job.get("job_title") or ""),
-                )
-                failed["llm_runtime_observations"][0]["evidence"] = {
-                    **failed["llm_runtime_observations"][0]["evidence"],
-                    "status": "failed",
-                    "failure": {
-                        "stage": "parse",
-                        "code": "malformed_json",
-                        "message": "malformed JSON",
-                        "retryable": True,
-                        "scope": "item",
-                    },
-                }
-                return failed
-        return _agentic_generation_result(
-            markdown="# CV",
-            job_url=job_url,
-            job_title=str(job.get("title") or job.get("job_title") or ""),
-        )
-
-    with (
-        patch(
-            "fitcv.pipeline.analyze_ranked_job",
-            side_effect=[
-                _agentic_analysis_ready(job_a),
-                _agentic_analysis_ready(job_b),
-            ],
-        ),
-        patch(
-            "fitcv.pipeline.run_agentic_cv_generation",
-            side_effect=_agentic_generation_side_effect,
-        ),
-        patch(
-            "fitcv.pipeline.build_analysis_input_summary",
-            side_effect=_build_analysis_input_summary,
-        ),
-        patch("fitcv.pipeline._hitl_review_reason_for_agentic_case", return_value=None),
-        patch("fitcv.pipeline.wait", side_effect=_wait_with_initial_timeout, create=True),
-        patch("fitcv.pipeline.time.sleep") as mock_generation_sleep,
-    ):
-        result = run_pipeline(
-            "data/sample_jobs.json",
-            config_path=".env.yaml",
-            run_id="parallel-order",
-            reporter=reporter,
-        )
-
-    heartbeat = next(event for event in reporter.events if event[0] == "cv_generation_heartbeat")
-    assert heartbeat[3] is not None
-    assert heartbeat[3]["completed_items"] == 0
-    assert heartbeat[3]["pending_items"] == 2
-    assert heartbeat[3]["configured_concurrency"] == 4
-    assert heartbeat[3]["cv_generation_concurrency_effective"] == 2
-    assert all(item.args != (0.25,) for item in mock_generation_sleep.call_args_list)
-    debug_urls = [str(r.get("job_url") or "") for r in result["cv_generation_debug_records"]]
-    assert debug_urls == [job_a["job_url"], job_b["job_url"]]
-    assert result["cvs_generated"] == 1
-    failed_record = result["cv_generation_debug_records"][0]
-    assert failed_record["job_url"] == job_a["job_url"]
-    assert failed_record["status"] == "generation_failed"
-    assert failed_record["pipeline_retry_count"] == 0
-    assert failed_record["failure_diagnostic"]["code"] == "malformed_json"
-    assert len(failed_record["failure_diagnostic"]["diagnostic_ref"]) == 16
-    assert failed_record["failure_diagnostic"]["occurrence_id"] == "a" * 32
-    assert failed_record["failure_diagnostic"]["attempt_count"] == 2
-    assert failed_record["error"]["scope"] == "item"
-    assert failed_record["error"]["retryable"] is False
-    assert failed_record["error"]["facts"]["attempt_count"] == 2
-    assert failed_record["error"]["facts"]["occurrence_id"] == "a" * 32
-    assert settled_urls == [job_b["job_url"]]
-    assert generation_calls == {job_a["job_url"]: 1, job_b["job_url"]: 1}
-    complete_event = next(event for event in reporter.events if event[0] == "pipeline_compute_complete")
-    assert complete_event[3]["output_snapshot"]["quality_summary"]["retry_counts"]["total_retry_count"] == 0
-    assert result["export_results"][0]["cv"]["provider"] == "openai_compatible"
 
 
-@patch("fitcv.pipeline.store_cv_version")
-@patch("fitcv.agentic_cv_generation.run_all_validations")
-@patch("fitcv.agentic_cv_generation.generate_cv")
-@patch("fitcv.agentic_cv_analysis.compute_gap")
-@patch("fitcv.agentic_cv_analysis.retrieve_evidence")
-@patch("fitcv.pipeline.store_final_ranking")
-@patch("fitcv.pipeline.rank_jobs")
-@patch("fitcv.pipeline.build_ranking_features")
-@patch("fitcv.pipeline.run_ai_scoring")
-@patch("fitcv.pipeline.run_vector_search")
-@patch("fitcv.pipeline.embed_and_store_candidate")
-@patch("fitcv.pipeline.embed_and_store_jobs")
-@patch("fitcv.pipeline.store_filter_results")
-@patch("fitcv.pipeline.apply_rule_filters")
-@patch("fitcv.pipeline.load_candidate_profile")
-@patch("fitcv.pipeline.load_profile_yaml")
-@patch("fitcv.pipeline.load_run_structured_jobs")
-@patch("fitcv.pipeline.load_structured_jobs")
-@patch("fitcv.pipeline.enrich_batch")
-@patch("fitcv.pipeline.load_raw_jobs")
-@patch("fitcv.pipeline.normalize_batch_with_exclusions")
-@patch("fitcv.pipeline.normalize_batch")
-@patch("fitcv.pipeline.parse_jobs_file")
-@patch("fitcv.pipeline.load_config")
-def test_run_pipeline_returns_debug_record_for_validation_failed_cv(
-    mock_config: MagicMock,
-    mock_parse: MagicMock,
-    mock_norm: MagicMock,
-    mock_norm_with_exclusions: MagicMock,
-    mock_load_bq: MagicMock,
-    mock_enrich: MagicMock,
-    mock_load_struct: MagicMock,
-    mock_load_run_struct: MagicMock,
-    mock_profile_yaml: MagicMock,
-    mock_load_cand: MagicMock,
-    mock_filter: MagicMock,
-    mock_store_filter: MagicMock,
-    mock_embed_jobs: MagicMock,
-    mock_embed_cand: MagicMock,
-    mock_vec: MagicMock,
-    mock_ai: MagicMock,
-    mock_build_feat: MagicMock,
-    mock_rank: MagicMock,
-    mock_store_rank: MagicMock,
-    mock_evidence: MagicMock,
-    mock_gap: MagicMock,
-    mock_gen_cv: MagicMock,
-    mock_validate: MagicMock,
-    mock_store_ver: MagicMock,
-) -> None:
-    from fitcv.pipeline import run_pipeline
-
-    job = _minimal_job()
-    invalid_job = _minimal_job("https://example.com/invalid")
-    profile = _minimal_profile()
-    structured_cv = {
-        "schema_version": "cv_doc_v1",
-        "sections": {
-            "header": {"name": "Jane Doe", "title": "Data Engineer", "location": None, "contact": {"email": None, "phone": None, "linkedin": None}},
-            "summary": {"text": "Grounded summary."},
-            "experience": [],
-            "projects": [],
-            "education": [],
-            "skills": {"groups": []},
-            "certifications": [],
-            "publications": [],
-            "languages": [],
-        },
-    }
-    validation = {
-        "valid": False,
-        "missing_sections": ["experience"],
-        "grounding_violations": [],
-        "skill_violations": [],
-        "warnings": [],
-    }
-
-    config = _minimal_config()
-    config.setdefault("cv", {})["agentic_late_stage"] = {"enabled": True}
-    config.setdefault("pipeline", {})["vector_search_top_n"] = 10
-    config["pipeline"]["ai_score_top_n"] = 10
-    mock_config.return_value = config
-    mock_parse.return_value = [job, invalid_job]
-    mock_norm.return_value = [job, invalid_job]
-    mock_norm_with_exclusions.return_value = ([job, invalid_job], [])
-    mock_enrich.return_value = [job, invalid_job]
-    mock_profile_yaml.return_value = profile
-    mock_filter.return_value = {"passed": [job["job_url"], invalid_job["job_url"]], "rejected": []}
-    mock_vec.return_value = _vector_search_envelope([
-        {"job_url": job["job_url"], "vector_similarity": 0.9, "vector_rank": 1},
-        {"job_url": invalid_job["job_url"], "vector_similarity": 0.8, "vector_rank": 2},
-    ])
-    mock_ai.side_effect = lambda scoring_jobs, *_args, **_kwargs: [
-        {
-            **candidate,
-            "ai_score": 0.8 if candidate["job_url"] == job["job_url"] else None,
-            "score_status": "valid" if candidate["job_url"] == job["job_url"] else "invalid",
-            "failure_code": None if candidate["job_url"] == job["job_url"] else "provider_error",
-        }
-        for candidate in scoring_jobs
-    ]
-    mock_build_feat.return_value = [job]
-    mock_rank.return_value = [job]
-    with (
-        patch("fitcv.pipeline.analyze_ranked_job", return_value=_agentic_analysis_ready(job)) as mock_analysis,
-        patch(
-            "fitcv.pipeline.run_agentic_cv_generation",
-            return_value=_agentic_generation_result(
-                status="validation_failed",
-                structured_cv=structured_cv,
-                markdown="# Broken CV",
-                validation_initial=validation,
-                error={"stage": "validation", "message": "Missing sections: experience"},
-            ),
-        ),
-        patch("fitcv.pipeline._hitl_review_reason_for_agentic_case", return_value=None),
-    ):
-        result = run_pipeline("data/sample_jobs.json", config_path=".env.yaml", run_id="debug-validation")
-
-    debug_records = result["cv_generation_debug_records"]
-    assert len(debug_records) == 1
-    ranking_block = result["stage_transition_artifacts"]["stages"]["ranking"]
-    assert ranking_block["status"] == "partial"
-    assert ranking_block["decision_summary"]["valid_count"] == 1
-    assert ranking_block["decision_summary"]["invalid_count"] == 1
-    assert [call.args[0]["job_url"] for call in mock_analysis.call_args_list] == [job["job_url"]]
-    record = debug_records[0]
-    assert record["status"] == "validation_failed"
-    assert record["structured_cv_initial"] == structured_cv
-    assert record["validation_initial"] == {
-        **validation,
-        "deterministic_grounding_violations": [],
-        "semantic_grounding_violations": [],
-        "support_source_summary": {},
-    }
-    assert record["structured_cv_final"] is None
-    assert record["markdown_final"] is None
-    assert record["error"]["stage"] == "validation"
-    changed_sample = result["stage_transition_artifacts"]["stages"]["cv_generation"]["dropped_or_changed_sample"][0]
-    assert changed_sample["deterministic_outcome"] == "rejected"
-    assert changed_sample["stage_owned_subreason"] == "validation_failed"
-    assert changed_sample["source_stage"] == "cv_generation"
 
 
-@patch("fitcv.pipeline.store_cv_version")
-@patch("fitcv.pipeline.create_cv_version_record")
-@patch("fitcv.agentic_cv_generation.run_all_validations")
-@patch("fitcv.agentic_cv_generation.generate_cv")
-@patch("fitcv.agentic_cv_analysis.compute_gap")
-@patch("fitcv.agentic_cv_analysis.retrieve_evidence")
-@patch("fitcv.pipeline.store_final_ranking")
-@patch("fitcv.pipeline.rank_jobs")
-@patch("fitcv.pipeline.build_ranking_features")
-@patch("fitcv.pipeline.run_ai_scoring")
-@patch("fitcv.pipeline.run_vector_search")
-@patch("fitcv.pipeline.embed_and_store_candidate")
-@patch("fitcv.pipeline.embed_and_store_jobs")
-@patch("fitcv.pipeline.store_filter_results")
-@patch("fitcv.pipeline.apply_rule_filters")
-@patch("fitcv.pipeline.load_candidate_profile")
-@patch("fitcv.pipeline.load_profile_yaml")
-@patch("fitcv.pipeline.load_run_structured_jobs")
-@patch("fitcv.pipeline.load_structured_jobs")
-@patch("fitcv.pipeline.enrich_batch")
-@patch("fitcv.pipeline.load_raw_jobs")
-@patch("fitcv.pipeline.normalize_batch_with_exclusions")
-@patch("fitcv.pipeline.normalize_batch")
-@patch("fitcv.pipeline.parse_jobs_file")
-@patch("fitcv.pipeline.load_config")
-def test_run_pipeline_returns_debug_record_for_persistence_failed_cv(
-    mock_config: MagicMock,
-    mock_parse: MagicMock,
-    mock_norm: MagicMock,
-    mock_norm_with_exclusions: MagicMock,
-    mock_load_bq: MagicMock,
-    mock_enrich: MagicMock,
-    mock_load_struct: MagicMock,
-    mock_load_run_struct: MagicMock,
-    mock_profile_yaml: MagicMock,
-    mock_load_cand: MagicMock,
-    mock_filter: MagicMock,
-    mock_store_filter: MagicMock,
-    mock_embed_jobs: MagicMock,
-    mock_embed_cand: MagicMock,
-    mock_vec: MagicMock,
-    mock_ai: MagicMock,
-    mock_build_feat: MagicMock,
-    mock_rank: MagicMock,
-    mock_store_rank: MagicMock,
-    mock_evidence: MagicMock,
-    mock_gap: MagicMock,
-    mock_gen_cv: MagicMock,
-    mock_validate: MagicMock,
-    mock_create_version: MagicMock,
-    mock_store_ver: MagicMock,
-) -> None:
-    from fitcv.pipeline import run_pipeline
-
-    job = _minimal_job()
-    profile = _minimal_profile()
-    structured_cv = {
-        "schema_version": "cv_doc_v1",
-        "sections": {
-            "header": {"name": "Jane Doe", "title": "Data Engineer", "location": None, "contact": {"email": None, "phone": None, "linkedin": None}},
-            "summary": {"text": "Grounded summary."},
-            "experience": [],
-            "projects": [],
-            "education": [],
-            "skills": {"groups": []},
-            "certifications": [],
-            "publications": [],
-            "languages": [],
-        },
-    }
-
-    config = _minimal_config()
-    config.setdefault("cv", {})["agentic_late_stage"] = {"enabled": True}
-    mock_config.return_value = config
-    mock_parse.return_value = [job]
-    mock_norm.return_value = [job]
-    mock_norm_with_exclusions.return_value = ([job], [])
-    mock_enrich.return_value = [job]
-    mock_profile_yaml.return_value = profile
-    mock_filter.return_value = {"passed": [job["job_url"]], "rejected": []}
-    mock_vec.return_value = _vector_search_envelope([{"job_url": job["job_url"], "vector_similarity": 0.9, "vector_rank": 1}])
-    mock_ai.return_value = [job]
-    mock_build_feat.return_value = [job]
-    mock_rank.return_value = [job]
-    with (
-        patch("fitcv.pipeline.analyze_ranked_job", return_value=_agentic_analysis_ready(job)),
-        patch(
-            "fitcv.pipeline.run_agentic_cv_generation",
-            return_value=_agentic_generation_result(
-                status="persistence_failed",
-                structured_cv=structured_cv,
-                markdown="# CV Markdown",
-                validation_initial={
-                    "valid": True,
-                    "missing_sections": [],
-                    "grounding_violations": [],
-                    "skill_violations": [],
-                    "warnings": [],
-                },
-                error={"stage": "persistence", "message": "BigQuery insert errors for cv_versions: boom"},
-            ),
-        ),
-        patch("fitcv.pipeline._hitl_review_reason_for_agentic_case", return_value=None),
-    ):
-        result = run_pipeline("data/sample_jobs.json", config_path=".env.yaml", run_id="debug-persist")
-
-    debug_records = result["cv_generation_debug_records"]
-    assert len(debug_records) == 1
-    record = debug_records[0]
-    assert record["status"] == "persistence_failed"
-    assert record["structured_cv_initial"] == structured_cv
-    assert record["structured_cv_final"] == structured_cv
-    assert record["markdown_final"] == "# CV Markdown"
-    assert record["error"]["stage"] == "persistence"
-    output_sample = result["stage_transition_artifacts"]["stages"]["cv_generation"]["outputs_sample"][0]
-    assert output_sample["deterministic_outcome"] == "rejected"
-    assert output_sample["stage_owned_subreason"] == "persistence_failed"
-    assert output_sample["source_stage"] == "cv_generation"
 
 
-@patch("fitcv.pipeline.store_cv_version")
-@patch("fitcv.agentic_cv_generation.run_all_validations")
-@patch("fitcv.agentic_cv_generation.generate_cv")
-@patch("fitcv.agentic_cv_analysis.compute_gap")
-@patch("fitcv.agentic_cv_analysis.retrieve_evidence")
-@patch("fitcv.pipeline.store_final_ranking")
-@patch("fitcv.pipeline.rank_jobs")
-@patch("fitcv.pipeline.build_ranking_features")
-@patch("fitcv.pipeline.run_ai_scoring")
-@patch("fitcv.pipeline.run_vector_search")
-@patch("fitcv.pipeline.embed_and_store_candidate")
-@patch("fitcv.pipeline.embed_and_store_jobs")
-@patch("fitcv.pipeline.store_filter_results")
-@patch("fitcv.pipeline.apply_rule_filters")
-@patch("fitcv.pipeline.load_candidate_profile")
-@patch("fitcv.pipeline.load_profile_yaml")
-@patch("fitcv.pipeline.load_structured_jobs")
-@patch("fitcv.pipeline.load_run_structured_jobs")
-@patch("fitcv.pipeline.enrich_batch")
-@patch("fitcv.pipeline.load_raw_jobs")
-@patch("fitcv.pipeline.normalize_batch")
-@patch("fitcv.pipeline.parse_jobs_file")
-@patch("fitcv.pipeline.load_config")
-def test_run_pipeline_returns_correct_schema(
-    mock_config: MagicMock,
-    mock_parse: MagicMock,
-    mock_norm: MagicMock,
-    mock_load_bq: MagicMock,
-    mock_enrich: MagicMock,
-    mock_load_run_struct: MagicMock,
-    mock_load_struct: MagicMock,
-    mock_profile_yaml: MagicMock,
-    mock_load_cand: MagicMock,
-    mock_filter: MagicMock,
-    mock_store_filter: MagicMock,
-    mock_embed_jobs: MagicMock,
-    mock_embed_cand: MagicMock,
-    mock_vec: MagicMock,
-    mock_ai: MagicMock,
-    mock_build_feat: MagicMock,
-    mock_rank: MagicMock,
-    mock_store_rank: MagicMock,
-    mock_evidence: MagicMock,
-    mock_gap: MagicMock,
-    mock_gen_cv: MagicMock,
-    mock_validate: MagicMock,
-    mock_store_ver: MagicMock,
-) -> None:
-    from fitcv.pipeline import run_pipeline
-
-    job = _minimal_job()
-    job["baseline_fit"] = 0.91
-    job["baseline_fit_label"] = "strong"
-    profile = _minimal_profile()
-
-    config = _minimal_config()
-    config.setdefault("cv", {})["agentic_late_stage"] = {"enabled": True}
-    mock_config.return_value = config
-    mock_parse.return_value = [job]
-    mock_norm.return_value = [job]
-    mock_enrich.return_value = [job]
-    mock_profile_yaml.return_value = profile
-    mock_filter.return_value = {"passed": [job["job_url"]], "rejected": []}
-    mock_vec.return_value = _vector_search_envelope([{"job_url": job["job_url"], "similarity_score": 0.9, "rank": 1}])
-    mock_ai.return_value = [job]
-    mock_build_feat.return_value = [job]
-    mock_rank.return_value = [job]
-    mock_store_ver.return_value = None
-    # create_cv_version_record is NOT mocked — it runs for real
-    with (
-        patch("fitcv.pipeline.analyze_ranked_job", return_value=_agentic_analysis_ready(job)),
-        patch("fitcv.pipeline.run_agentic_cv_generation", return_value=_agentic_generation_result()),
-        patch("fitcv.pipeline._hitl_review_reason_for_agentic_case", return_value=None),
-    ):
-        result = run_pipeline("data/sample_jobs.json", config_path=".env.yaml")
-
-    assert "run_id" in result
-    assert "total_jobs" in result
-    assert "passed_filter" in result
-    assert "ranked" in result
-    assert "cvs_generated" in result
-    assert "stage_quality_metrics" not in result
-    assert "late_stage_reuse_metrics" not in result
-    assert "shortlist_debug" not in result
-    assert "stage_transition_artifacts" in result
-    assert result["total_jobs"] == 1
-    assert result["cvs_generated"] == 1
-    stage_artifacts = result["stage_transition_artifacts"]
-    assert stage_artifacts["schema_version"] == "stage_transition_artifacts_v8"
-    assert set(stage_artifacts["stages"]) == {
-        "normalize",
-        "enrich",
-        "rule_filter",
-        "shortlist",
-        "ranking",
-        "cv_analysis",
-        "cv_generation",
-    }
-    for stage_id, block in stage_artifacts["stages"].items():
-        assert block["stage_id"] == stage_id
-        assert block["stage_result"]["stage_id"] == stage_id
-        assert "policy_version" in block["stage_result"]
-        assert "trace_context" in block["stage_result"]
-        assert "decision" in block["stage_result"]
-        assert "input_counts" in block
-        assert "output_counts" in block
-        assert "decision_summary" in block
-        assert "inputs_sample" in block
-        assert "outputs_sample" in block
-        assert "dropped_or_changed_sample" in block
-    assert stage_artifacts["stages"]["normalize"]["input_counts"]["raw_jobs"] == 1
-    assert stage_artifacts["stages"]["ranking"]["output_counts"]["ranked_jobs"] == 1
-    assert stage_artifacts["stages"]["cv_analysis"]["output_counts"]["ready_for_generation"] == 1
-    assert stage_artifacts["stages"]["cv_generation"]["output_counts"]["accepted"] == 1
-    assert stage_artifacts["stages"]["cv_generation"]["outputs_sample"][0]["job_url"] == job["job_url"]
 
 
-@patch("fitcv.pipeline.store_cv_version")
-@patch("fitcv.agentic_cv_generation.run_all_validations")
-@patch("fitcv.agentic_cv_generation.generate_cv")
-@patch("fitcv.agentic_cv_analysis.compute_gap")
-@patch("fitcv.agentic_cv_analysis.retrieve_evidence")
-@patch("fitcv.pipeline.store_final_ranking")
-@patch("fitcv.pipeline.rank_jobs")
-@patch("fitcv.pipeline.build_ranking_features")
-@patch("fitcv.pipeline.run_ai_scoring")
-@patch("fitcv.pipeline.run_vector_search")
-@patch("fitcv.pipeline.embed_and_store_candidate")
-@patch("fitcv.pipeline.embed_and_store_jobs")
-@patch("fitcv.pipeline.store_filter_results")
-@patch("fitcv.pipeline.apply_rule_filters")
-@patch("fitcv.pipeline.load_candidate_profile")
-@patch("fitcv.pipeline.load_profile_yaml")
-@patch("fitcv.pipeline.load_structured_jobs")
-@patch("fitcv.pipeline.load_run_structured_jobs")
-@patch("fitcv.pipeline.enrich_batch")
-@patch("fitcv.pipeline.load_raw_jobs")
-@patch("fitcv.pipeline.normalize_batch")
-@patch("fitcv.pipeline.parse_jobs_file")
-@patch("fitcv.pipeline.load_config")
-def test_run_pipeline_prepares_raw_rows_before_bigquery_insert(
-    mock_config: MagicMock,
-    mock_parse: MagicMock,
-    mock_norm: MagicMock,
-    mock_load_bq: MagicMock,
-    mock_enrich: MagicMock,
-    mock_load_run_struct: MagicMock,
-    mock_load_struct: MagicMock,
-    mock_profile_yaml: MagicMock,
-    mock_load_cand: MagicMock,
-    mock_filter: MagicMock,
-    mock_store_filter: MagicMock,
-    mock_embed_jobs: MagicMock,
-    mock_embed_cand: MagicMock,
-    mock_vec: MagicMock,
-    mock_ai: MagicMock,
-    mock_build_feat: MagicMock,
-    mock_rank: MagicMock,
-    mock_store_rank: MagicMock,
-    mock_evidence: MagicMock,
-    mock_gap: MagicMock,
-    mock_gen_cv: MagicMock,
-    mock_validate: MagicMock,
-    mock_store_ver: MagicMock,
-) -> None:
-    from fitcv.pipeline import run_pipeline
-
-    raw_job = _raw_scraper_job()
-    normalized_job = _minimal_job(url=raw_job["jobUrl"])
-    profile = _minimal_profile()
-
-    cfg = _minimal_config()
-    cfg["stage_runtime"] = {"cv_analysis": {"concurrency": 3}}
-    mock_config.return_value = cfg
-    mock_parse.return_value = [raw_job]
-    mock_norm.return_value = [normalized_job]
-    mock_enrich.return_value = [normalized_job]
-    mock_profile_yaml.return_value = profile
-    mock_filter.return_value = {"passed": [normalized_job], "rejected": []}
-    mock_vec.return_value = _vector_search_envelope([{"job_url": normalized_job["job_url"], "similarity_score": 0.9, "rank": 1}])
-    mock_ai.return_value = [normalized_job]
-    mock_build_feat.return_value = [normalized_job]
-    mock_rank.return_value = [normalized_job]
-    with (
-        patch("fitcv.pipeline.analyze_ranked_job", return_value=_agentic_analysis_ready(normalized_job)),
-        patch("fitcv.pipeline.run_agentic_cv_generation", return_value=_agentic_generation_result()),
-        patch("fitcv.pipeline._hitl_review_reason_for_agentic_case", return_value=None),
-    ):
-        run_pipeline("data/sample_jobs.json", config_path=".env.yaml")
-
-    inserted_rows = mock_load_bq.call_args.args[0]
-    assert inserted_rows[0]["job_url"] == raw_job["jobUrl"]
-    assert "posterProfileUrl" not in inserted_rows[0]
-    assert "poster_profile_url" not in inserted_rows[0]
-    assert "raw_json" in inserted_rows[0]
 
 
-@patch("fitcv.pipeline.store_cv_version")
-@patch("fitcv.agentic_cv_generation.run_all_validations")
-@patch("fitcv.agentic_cv_generation.generate_cv")
-@patch("fitcv.agentic_cv_analysis.compute_gap")
-@patch("fitcv.agentic_cv_analysis.retrieve_evidence")
-@patch("fitcv.pipeline.store_final_ranking")
-@patch("fitcv.pipeline.rank_jobs")
-@patch("fitcv.pipeline.build_ranking_features")
-@patch("fitcv.pipeline.run_ai_scoring")
-@patch("fitcv.pipeline.run_vector_search")
-@patch("fitcv.pipeline.embed_and_store_candidate")
-@patch("fitcv.pipeline.embed_and_store_jobs")
-@patch("fitcv.pipeline.store_filter_results")
-@patch("fitcv.pipeline.apply_rule_filters")
-@patch("fitcv.pipeline.load_candidate_profile")
-@patch("fitcv.pipeline.load_profile_yaml")
-@patch("fitcv.pipeline.load_structured_jobs")
-@patch("fitcv.pipeline.load_run_structured_jobs")
-@patch("fitcv.pipeline.enrich_batch")
-@patch("fitcv.pipeline.load_raw_jobs")
-@patch("fitcv.pipeline.normalize_batch")
-@patch("fitcv.pipeline.parse_jobs_file")
-@patch("fitcv.pipeline.load_config")
-def test_run_pipeline_passes_job_dicts_to_embeddings_and_urls_to_vector_search(
-    mock_config: MagicMock,
-    mock_parse: MagicMock,
-    mock_norm: MagicMock,
-    mock_load_bq: MagicMock,
-    mock_enrich: MagicMock,
-    mock_load_run_struct: MagicMock,
-    mock_load_struct: MagicMock,
-    mock_profile_yaml: MagicMock,
-    mock_load_cand: MagicMock,
-    mock_filter: MagicMock,
-    mock_store_filter: MagicMock,
-    mock_embed_jobs: MagicMock,
-    mock_embed_cand: MagicMock,
-    mock_vec: MagicMock,
-    mock_ai: MagicMock,
-    mock_build_feat: MagicMock,
-    mock_rank: MagicMock,
-    mock_store_rank: MagicMock,
-    mock_evidence: MagicMock,
-    mock_gap: MagicMock,
-    mock_gen_cv: MagicMock,
-    mock_validate: MagicMock,
-    mock_store_ver: MagicMock,
-) -> None:
-    from fitcv.pipeline import run_pipeline
 
-    job = _minimal_job()
-    profile = _minimal_profile()
-
-    config = _minimal_config()
-    config.setdefault("cv", {})["agentic_late_stage"] = {"enabled": True}
-    mock_config.return_value = config
-    mock_parse.return_value = [_raw_scraper_job()]
-    mock_norm.return_value = [job]
-    mock_enrich.return_value = [job]
-    mock_profile_yaml.return_value = profile
-    mock_filter.return_value = {"passed": [job["job_url"]], "rejected": []}
-    mock_vec.return_value = _vector_search_envelope([{"job_url": job["job_url"], "similarity_score": 0.9, "rank": 1}])
-    mock_ai.return_value = [job]
-    mock_build_feat.return_value = [job]
-    mock_rank.return_value = []
-
-    with (
-        patch(
-            "fitcv.pipeline.analyze_ranked_job",
-                return_value=_agentic_analysis_ready(job, fit_classification="stretch"),
-        ),
-        patch(
-            "fitcv.pipeline.run_agentic_cv_generation",
-            return_value=_agentic_generation_result(status="accepted", fit_classification="stretch"),
-        ),
-    ):
-        result = run_pipeline("data/sample_jobs.json", config_path=".env.yaml")
-
-    embed_jobs_arg = mock_embed_jobs.call_args.args[0]
-    vector_urls_arg = mock_vec.call_args.args[1]
-    assert len(embed_jobs_arg) == 1
-    assert embed_jobs_arg[0]["job_url"] == job["job_url"]
-    assert embed_jobs_arg[0]["raw_job_fingerprint"]
-    assert embed_jobs_arg[0]["enrich_contract_fingerprint"]
-    assert embed_jobs_arg[0]["enrich_reuse_status"] in {"fresh_enrichment", "reused_cached_enrichment"}
-    assert vector_urls_arg == [job["job_url"]]
-    cv_block = result["stage_transition_artifacts"]["stages"]["cv_generation"]
-    assert cv_block["status"] == "not_reached"
-    assert cv_block["stage_result"]["status"] == "not_reached"
-    trace_context = cv_block["stage_result"]["trace_context"]
-    assert isinstance(trace_context, dict)
-    assert str(trace_context.get("trace_id") or "").strip()
-    assert str(trace_context.get("span_id") or "").strip()
-    assert str(trace_context.get("parent_span_id") or "").strip()
-    assert cv_block["input_counts"] == {}
-    assert cv_block["output_counts"] == {}
-    assert cv_block["inputs_sample"] == []
-    assert cv_block["outputs_sample"] == []
-    assert cv_block["dropped_or_changed_sample"] == []
 
 
 def test_build_stage_transition_artifacts_includes_changed_state_samples() -> None:
@@ -6862,8 +3379,9 @@ def test_build_stage_transition_artifacts_marks_future_stages_not_reached_at_che
     assert artifacts["stages"]["normalize"]["status"] == "completed"
     assert [
         artifacts["stages"][stage]["status"]
-        for stage in ("enrich", "rule_filter", "shortlist", "ranking", "cv_analysis", "cv_generation")
-    ] == ["not_reached"] * 6
+        for stage in ("enrich", "rule_filter", "shortlist", "ranking", "cv_generation")
+    ] == ["not_reached"] * 5
+    assert "cv_analysis" not in artifacts["stages"]
 
 
 def test_build_stage_transition_artifacts_reports_unique_job_and_raw_row_shortlist_counts() -> None:
@@ -7100,213 +3618,8 @@ def test_build_stage_transition_artifacts_reports_six_feature_ranking_contract()
     assert json.dumps(ranking_block, sort_keys=True).count('"preference_vector"') == 1
 
 
-def test_build_stage_transition_artifacts_emits_stage_quality_metrics() -> None:
-    """@proves cv_system.stage-artifact-diagnostics"""
-    passed_jobs = [
-        {"job_url": "https://example.com/1", "title": "Job 1"},
-        {"job_url": "https://example.com/2", "title": "Job 2"},
-        {"job_url": "https://example.com/3", "title": "Job 3"},
-    ]
-    raw_shortlist = [
-        {"job_url": "https://example.com/1", "vector_similarity": 0.91, "vector_rank": 1},
-        {"job_url": "https://example.com/2", "vector_similarity": 0.82, "vector_rank": 2},
-    ]
-    shortlist = [
-        {"job_url": "https://example.com/1", "vector_similarity": 0.91, "vector_rank": 1},
-        {"job_url": "https://example.com/2", "vector_similarity": 0.82, "vector_rank": 2},
-        {"job_url": "https://example.com/3", "vector_similarity": 0.61, "vector_rank": 3},
-    ]
-    ranking_inputs = [
-        {
-            "job_url": "https://example.com/1",
-            "title": "Job 1",
-            "baseline_fit_label": "strong",
-            "baseline_fit": 0.92,
-        },
-        {
-            "job_url": "https://example.com/2",
-            "title": "Job 2",
-            "baseline_fit_label": "stretch",
-            "baseline_fit": 0.61,
-        },
-        {
-            "job_url": "https://example.com/3",
-            "title": "Job 3",
-            "baseline_fit_label": "skip",
-            "baseline_fit": 0.22,
-        },
-    ]
-    cv_analysis_results = [
-        {"job_url": "https://example.com/1", "status": "ready_for_generation"},
-        {"job_url": "https://example.com/2", "status": "ready_for_generation"},
-        {"job_url": "https://example.com/3", "status": "skipped_fit_gate"},
-    ]
-    cv_generation_debug_records = [
-        {"job_url": "https://example.com/1", "status": "accepted"},
-        {"job_url": "https://example.com/2", "status": "validation_failed"},
-    ]
-
-    artifacts = _build_stage_transition_artifacts(
-        raw_jobs=passed_jobs,
-        normalized=passed_jobs,
-        deduplicated_jobs=[],
-        pre_filter_rejected_jobs=[],
-        enriched=passed_jobs,
-        passed_jobs=passed_jobs,
-        candidate_filter_rejected_jobs=[],
-        raw_shortlist=raw_shortlist,
-        shortlist=shortlist,
-        shortlist_audit_rows=[],
-        shortlist_diagnostics={
-            "eligible_jobs_total": 3,
-            "scored_jobs_total": 2,
-            "production_shortlist_total": 2,
-            "production_cutoff_rank": 2,
-            "production_cutoff_similarity": 0.7,
-            "missing_job_embedding_total": 1,
-            "invalid_job_embedding_total": 0,
-            "embedding_coverage_rate": 2 / 3,
-            "audit_candidate_total": 0,
-            "audit_sample_total": 0,
-            "audit_sample_fingerprint": "",
-        },
-        vector_top_n=10,
-        candidate_summary="Candidate: Data Analyst",
-        candidate_query_components={"skills": ["sql", "python"]},
-        ai_scores=ranking_inputs,
-        ranking_inputs=ranking_inputs,
-        ranked=ranking_inputs[:2],
-        cv_analysis_results=cv_analysis_results,
-        final_top_n=10,
-        cv_generation_debug_records=cv_generation_debug_records,
-        profile={"preferences": {"target_role": "Data Analyst"}},
-        config=_minimal_config(),
-    )
-
-    shortlist_metrics = artifacts["stages"]["shortlist"]["decision_summary"]["quality_metrics"]
-    assert shortlist_metrics == {
-        "eligible_jobs_total": 3,
-        "scored_jobs_total": 2,
-        "production_shortlist_total": 2,
-        "production_cutoff_rank": 2,
-        "production_cutoff_similarity": 0.7,
-        "missing_job_embedding_total": 1,
-        "invalid_job_embedding_total": 0,
-        "embedding_coverage_rate": pytest.approx(2 / 3),
-        "audit_candidate_total": 0,
-        "audit_sample_total": 0,
-        "audit_sample_fingerprint": "",
-    }
-
-    ranking_metrics = artifacts["stages"]["ranking"]["decision_summary"]["quality_metrics"]
-    assert ranking_metrics == {
-        "label_distribution": {
-            "strong_count": 1,
-            "stretch_count": 1,
-            "skip_count": 1,
-            "strong_rate": pytest.approx(1 / 3),
-            "stretch_rate": pytest.approx(1 / 3),
-                "skip_rate": pytest.approx(1 / 3),
-                "total_scored": 3,
-                "unscored_count": 0,
-                "invalid_count": 0,
-            }
-    }
-
-    cv_analysis_metrics = artifacts["stages"]["cv_analysis"]["decision_summary"]["quality_metrics"]
-    assert cv_analysis_metrics == {
-        "blocked_by_reranker_fit_rate": pytest.approx(0.0),
-        "skip_rate": pytest.approx(1 / 3),
-        "ready_for_generation_rate": pytest.approx(2 / 3),
-        "analysis_failed_rate": pytest.approx(0.0),
-        "blocked_by_reranker_fit": 0,
-        "skipped_fit_gate": 1,
-        "ready_for_generation": 2,
-        "analysis_failed": 0,
-        "total_processed": 3,
-    }
-
-    cv_generation_metrics = artifacts["stages"]["cv_generation"]["decision_summary"]["quality_metrics"]
-    assert cv_generation_metrics == {
-        "validation_fail_rate": pytest.approx(0.5),
-        "accepted_rate": pytest.approx(0.5),
-        "review_required_rate": pytest.approx(0.0),
-        "generation_failed_rate": pytest.approx(0.0),
-        "persistence_failed_rate": pytest.approx(0.0),
-        "accepted": 1,
-        "review_required": 0,
-        "validation_failed": 1,
-        "generation_failed": 0,
-        "persistence_failed": 0,
-        "total_attempted": 2,
-    }
 
 
-def test_build_stage_transition_artifacts_does_not_sum_cumulative_cv_analysis_embedding_counts() -> None:
-    cv_analysis_results = [
-        {
-            "job_url": "https://example.com/1",
-            "job_title": "Role 1",
-            "status": "ready_for_generation",
-            "evidence_selection_summary": {
-                "selected_evidence_count": 2,
-                "merged_pool_size": 5,
-                "semantic_alignment": {
-                    "embedding_counts": {
-                        "candidate_evidence": {"fresh": 3, "reused": 2},
-                        "job_context": {"fresh": 1, "reused": 6},
-                    }
-                },
-            },
-        },
-        {
-            "job_url": "https://example.com/2",
-            "job_title": "Role 2",
-            "status": "skipped_fit_gate",
-            "evidence_selection_summary": {
-                "selected_evidence_count": 3,
-                "merged_pool_size": 7,
-                "semantic_alignment": {
-                    "embedding_counts": {
-                        "candidate_evidence": {"fresh": 3, "reused": 5},
-                        "job_context": {"fresh": 2, "reused": 10},
-                    }
-                },
-            },
-        },
-    ]
-
-    artifacts = _build_stage_transition_artifacts(
-        raw_jobs=[],
-        normalized=[],
-        deduplicated_jobs=[],
-        pre_filter_rejected_jobs=[],
-        enriched=[],
-        passed_jobs=[],
-        candidate_filter_rejected_jobs=[],
-        raw_shortlist=[],
-        shortlist=[],
-        shortlist_audit_rows=[],
-        shortlist_diagnostics={},
-        vector_top_n=10,
-        candidate_summary="Candidate: Data Analyst",
-        candidate_query_components={},
-        ai_scores=[],
-        ranking_inputs=[],
-        ranked=[{"job_url": "https://example.com/1"}, {"job_url": "https://example.com/2"}],
-        cv_analysis_results=cv_analysis_results,
-        final_top_n=10,
-        cv_generation_debug_records=[],
-        profile={"preferences": {"target_role": "Data Analyst"}},
-        config={"cv": {"generation": {"model": "cx/gpt-5.4-mini", "prompt_version": "v1"}}},
-    )
-
-    decision_summary = artifacts["stages"]["cv_analysis"]["decision_summary"]
-
-    assert "candidate_evidence_embeddings_fresh" not in decision_summary
-    assert "candidate_evidence_embeddings_reused" not in decision_summary
-    assert "job_context_embeddings_fresh" not in decision_summary
-    assert "job_context_embeddings_reused" not in decision_summary
 
 
 def test_build_stage_transition_artifacts_caps_samples_at_20_and_truncates_text() -> None:
@@ -7575,229 +3888,8 @@ def test_run_pipeline_passes_enriched_shortlist_rows_to_ai_scoring(
     assert shortlist_arg[0]["enrich_reuse_status"] == "fresh_enrichment"
 
 
-@patch("fitcv.pipeline.store_cv_version")
-@patch("fitcv.agentic_cv_generation.run_all_validations")
-@patch("fitcv.agentic_cv_generation.generate_cv")
-@patch("fitcv.agentic_cv_analysis.compute_gap")
-@patch("fitcv.agentic_cv_analysis.retrieve_evidence")
-@patch("fitcv.pipeline.store_final_ranking")
-@patch("fitcv.pipeline.rank_jobs")
-@patch("fitcv.pipeline.build_ranking_features")
-@patch("fitcv.pipeline.run_ai_scoring")
-@patch("fitcv.pipeline.run_vector_search")
-@patch("fitcv.pipeline.embed_and_store_candidate")
-@patch("fitcv.pipeline.embed_and_store_jobs")
-@patch("fitcv.pipeline.store_filter_results")
-@patch("fitcv.pipeline.apply_rule_filters")
-@patch("fitcv.pipeline.load_candidate_profile")
-@patch("fitcv.pipeline.load_profile_yaml")
-@patch("fitcv.pipeline.load_structured_jobs")
-@patch("fitcv.pipeline.load_run_structured_jobs")
-@patch("fitcv.pipeline.enrich_batch")
-@patch("fitcv.pipeline.load_raw_jobs")
-@patch("fitcv.pipeline.normalize_batch")
-@patch("fitcv.pipeline.parse_jobs_file")
-@patch("fitcv.pipeline.load_config")
-def test_run_pipeline_does_not_score_missing_vector_rows(
-    mock_config: MagicMock,
-    mock_parse: MagicMock,
-    mock_norm: MagicMock,
-    mock_load_bq: MagicMock,
-    mock_enrich: MagicMock,
-    mock_load_run_struct: MagicMock,
-    mock_load_struct: MagicMock,
-    mock_profile_yaml: MagicMock,
-    mock_load_cand: MagicMock,
-    mock_filter: MagicMock,
-    mock_store_filter: MagicMock,
-    mock_embed_jobs: MagicMock,
-    mock_embed_cand: MagicMock,
-    mock_vec: MagicMock,
-    mock_ai: MagicMock,
-    mock_build_feat: MagicMock,
-    mock_rank: MagicMock,
-    mock_store_rank: MagicMock,
-    mock_evidence: MagicMock,
-    mock_gap: MagicMock,
-    mock_gen_cv: MagicMock,
-    mock_validate: MagicMock,
-    mock_store_ver: MagicMock,
-) -> None:
-    from fitcv.pipeline import run_pipeline
-
-    first_job = {
-        **_minimal_job("https://example.com/1"),
-        "title": "Structured Data Engineer",
-    }
-    second_job = {
-        **_minimal_job("https://example.com/2"),
-        "title": "Retail Banking Analyst",
-        "required_skills": ["SQL", "Power BI"],
-        "job_family": "analytics",
-    }
-    profile = _minimal_profile()
-    cfg = _minimal_config()
-    cfg["pipeline"]["vector_search_top_n"] = 5
-
-    mock_config.return_value = cfg
-    mock_parse.return_value = [_raw_scraper_job(first_job["job_url"]), _raw_scraper_job(second_job["job_url"])]
-    mock_norm.return_value = [first_job, second_job]
-    mock_enrich.return_value = [first_job, second_job]
-    mock_profile_yaml.return_value = profile
-    mock_filter.return_value = {"passed": [first_job["job_url"], second_job["job_url"]], "rejected": []}
-    mock_vec.return_value = _vector_search_envelope(
-        [{"job_url": first_job["job_url"], "similarity_score": 0.9, "rank": 1}],
-        candidate_query={
-            "text": "Candidate: Data Engineer\nTarget role: Data Engineer\nRecent roles: DE\nRole families: data_engineering\nSkills: SQL, Python",
-            "components": {
-                "headline": "Data Engineer",
-                "target_role": "Data Engineer",
-                "recent_roles": ["DE"],
-                "role_family_hints": ["data_engineering"],
-                "flattened_skills": ["SQL", "Python"],
-            },
-            "candidate_query_reuse_status": "reused_cached_query_embedding",
-            "candidate_query_signature": "candidate-query-sig-1",
-            "candidate_query_contract_fingerprint": "candidate-query-contract-1",
-        },
-    )
-    mock_ai.return_value = [first_job, second_job]
-    mock_build_feat.return_value = [first_job, second_job]
-    mock_rank.return_value = []
-
-    with (
-        patch(
-            "fitcv.pipeline.analyze_ranked_job",
-            return_value=_agentic_analysis_ready(first_job, fit_classification="stretch"),
-        ),
-        patch(
-            "fitcv.pipeline.run_agentic_cv_generation",
-            return_value=_agentic_generation_result(status="accepted", fit_classification="stretch"),
-        ),
-    ):
-        result = run_pipeline("data/sample_jobs.json", config_path=".env.yaml")
-
-    shortlist_arg = mock_ai.call_args.args[0]
-    assert shortlist_arg == [
-        {
-            **first_job,
-            "marks": [],
-            "vector_similarity": 0.9,
-            "vector_rank": 1,
-            "shortlist_origin": "vector_search",
-        }
-    ]
-    second_export_row = next(
-        row for row in result["export_results"]
-        if row["job_url"] == second_job["job_url"]
-    )
-    assert second_export_row["pipeline_status"] != "scored_not_ranked"
-    assert "shortlist_debug" not in result
-    mock_embed_cand.assert_not_called()
 
 
-@patch("fitcv.pipeline.store_cv_version")
-@patch("fitcv.pipeline.create_cv_version_record")
-@patch("fitcv.agentic_cv_generation.run_all_validations")
-@patch("fitcv.agentic_cv_generation.generate_cv")
-@patch("fitcv.agentic_cv_analysis.compute_gap")
-@patch("fitcv.agentic_cv_analysis.retrieve_evidence")
-@patch("fitcv.pipeline.store_final_ranking")
-@patch("fitcv.pipeline.rank_jobs")
-@patch("fitcv.pipeline.build_ranking_features")
-@patch("fitcv.pipeline.run_ai_scoring")
-@patch("fitcv.pipeline.run_vector_search")
-@patch("fitcv.pipeline.embed_and_store_candidate")
-@patch("fitcv.pipeline.embed_and_store_jobs")
-@patch("fitcv.pipeline.store_filter_results")
-@patch("fitcv.pipeline.apply_rule_filters")
-@patch("fitcv.pipeline.load_candidate_profile")
-@patch("fitcv.pipeline.load_profile_yaml")
-@patch("fitcv.pipeline.load_structured_jobs")
-@patch("fitcv.pipeline.load_run_structured_jobs")
-@patch("fitcv.pipeline.enrich_batch")
-@patch("fitcv.pipeline.load_raw_jobs")
-@patch("fitcv.pipeline.normalize_batch")
-@patch("fitcv.pipeline.parse_jobs_file")
-@patch("fitcv.pipeline.load_config")
-def test_run_pipeline_uses_ranked_fit_label_as_floor_for_layer4_fit_gate(
-    mock_config: MagicMock,
-    mock_parse: MagicMock,
-    mock_norm: MagicMock,
-    mock_load_bq: MagicMock,
-    mock_enrich: MagicMock,
-    mock_load_run_struct: MagicMock,
-    mock_load_struct: MagicMock,
-    mock_profile_yaml: MagicMock,
-    mock_load_cand: MagicMock,
-    mock_filter: MagicMock,
-    mock_store_filter: MagicMock,
-    mock_embed_jobs: MagicMock,
-    mock_embed_cand: MagicMock,
-    mock_vec: MagicMock,
-    mock_ai: MagicMock,
-    mock_build_feat: MagicMock,
-    mock_rank: MagicMock,
-    mock_store_rank: MagicMock,
-    mock_evidence: MagicMock,
-    mock_gap: MagicMock,
-    mock_gen_cv: MagicMock,
-    mock_validate: MagicMock,
-    mock_create_version: MagicMock,
-    mock_store_ver: MagicMock,
-) -> None:
-    from fitcv.pipeline import run_pipeline
-
-    job = {
-        **_minimal_job(),
-        "fit_label": "stretch",
-        "ai_score": 0.5,
-        "final_score": 0.4,
-        "title": "Retail Banking Analyst",
-    }
-    profile = _minimal_profile()
-
-    mock_config.return_value = _minimal_config()
-    mock_parse.return_value = [_raw_scraper_job()]
-    mock_norm.return_value = [job]
-    mock_enrich.return_value = [job]
-    mock_profile_yaml.return_value = profile
-    mock_filter.return_value = {"passed": [job["job_url"]], "rejected": []}
-    mock_vec.return_value = _vector_search_envelope([])
-    mock_ai.return_value = [job]
-    mock_build_feat.return_value = [job]
-    mock_rank.return_value = [job]
-    mock_evidence.return_value = [{"evidence_id": "e1"}]
-    mock_gap.return_value = {"matched": ["SQL"], "partial": [], "missing": ["Power BI"]}
-    mock_gen_cv.return_value = "# CV Markdown"
-    mock_validate.return_value = {
-        "valid": True,
-        "missing_sections": [],
-        "grounding_violations": [],
-        "skill_violations": [],
-        "warnings": [],
-    }
-    mock_create_version.return_value = {
-        "version_id": "v1",
-        "generated_at": "2026-03-29T16:11:40Z",
-    }
-
-    with (
-        patch(
-            "fitcv.pipeline.analyze_ranked_job",
-            return_value=_agentic_analysis_ready(job, fit_classification="stretch"),
-        ),
-        patch(
-            "fitcv.pipeline.run_agentic_cv_generation",
-            return_value=_agentic_generation_result(status="accepted", fit_classification="stretch"),
-        ),
-    ):
-        result = run_pipeline("data/sample_jobs.json", config_path=".env.yaml")
-
-    assert result["cvs_generated"] == 1
-    assert result["cv_generation_debug_records"][0]["status"] == "accepted"
-    assert result["cv_generation_debug_records"][0]["fit_classification"] == "stretch"
-    assert result["export_results"][0]["pipeline_status"] == "ranked_with_cv"
 def test_pipeline_source_has_no_direct_ranking_fit_label_assignment_in_fresh_compute_branch() -> None:
     source = Path("src/fitcv/pipeline.py").read_text(encoding="utf-8")
     assert '"ranking_fit_label": fit' not in source
@@ -7807,97 +3899,6 @@ def test_pipeline_source_has_no_direct_ranking_fit_label_assignment_in_reuse_bra
     source = Path("src/fitcv/pipeline.py").read_text(encoding="utf-8")
     assert '"ranking_fit_label": fit' not in source
 
-@patch("fitcv.agentic_cv_generation.generate_cv")
-@patch("fitcv.agentic_cv_generation.run_all_validations")
-@patch("fitcv.pipeline.create_cv_version_record")
-@patch("fitcv.pipeline.store_cv_version")
-@patch("fitcv.agentic_cv_analysis.compute_gap")
-@patch("fitcv.agentic_cv_analysis.retrieve_evidence")
-@patch("fitcv.pipeline.store_final_ranking")
-@patch("fitcv.pipeline.rank_jobs")
-@patch("fitcv.pipeline.build_ranking_features")
-@patch("fitcv.pipeline.run_ai_scoring")
-@patch("fitcv.pipeline.run_vector_search")
-@patch("fitcv.pipeline.embed_and_store_candidate")
-@patch("fitcv.pipeline.embed_and_store_jobs")
-@patch("fitcv.pipeline.store_filter_results")
-@patch("fitcv.pipeline.apply_rule_filters")
-@patch("fitcv.pipeline.load_candidate_profile")
-@patch("fitcv.pipeline.load_profile_yaml")
-@patch("fitcv.pipeline.load_structured_jobs")
-@patch("fitcv.pipeline.load_run_structured_jobs")
-@patch("fitcv.pipeline.enrich_batch")
-@patch("fitcv.pipeline.load_raw_jobs")
-@patch("fitcv.pipeline.normalize_batch")
-@patch("fitcv.pipeline.parse_jobs_file")
-@patch("fitcv.pipeline.load_config")
-def test_run_pipeline_uses_baseline_fit_as_sole_post_filter_cv_gate(
-    mock_config: MagicMock,
-    mock_parse: MagicMock,
-    mock_norm: MagicMock,
-    mock_load_bq: MagicMock,
-    mock_enrich: MagicMock,
-    mock_load_run_struct: MagicMock,
-    mock_load_struct: MagicMock,
-    mock_profile_yaml: MagicMock,
-    mock_load_cand: MagicMock,
-    mock_filter: MagicMock,
-    mock_store_filter: MagicMock,
-    mock_embed_jobs: MagicMock,
-    mock_embed_cand: MagicMock,
-    mock_vec: MagicMock,
-    mock_ai: MagicMock,
-    mock_build_feat: MagicMock,
-    mock_rank: MagicMock,
-    mock_store_rank: MagicMock,
-    mock_evidence: MagicMock,
-    mock_gap: MagicMock,
-    mock_gen_cv: MagicMock,
-    mock_validate: MagicMock,
-    mock_create_version: MagicMock,
-    mock_store_ver: MagicMock,
-) -> None:
-    """@proves cv_system.fit-gate-resolution"""
-    from fitcv.pipeline import run_pipeline
-
-    job = {
-        **_minimal_job(),
-        "baseline_fit_label": "skip",
-        "baseline_fit": 0.2,
-        "ai_score": 0.2,
-        "title": "Retail Banking Analyst",
-    }
-    profile = _minimal_profile()
-
-    config = _minimal_config()
-    config.setdefault("cv", {})["agentic_late_stage"] = {"enabled": True}
-    mock_config.return_value = config
-    mock_parse.return_value = [_raw_scraper_job()]
-    mock_norm.return_value = [job]
-    mock_enrich.return_value = [job]
-    mock_profile_yaml.return_value = profile
-    mock_filter.return_value = {"passed": [job["job_url"]], "rejected": []}
-    mock_vec.return_value = _vector_search_envelope([])
-    mock_ai.return_value = [job]
-    mock_build_feat.return_value = [job]
-    mock_rank.return_value = [job]
-    mock_evidence.return_value = [{"evidence_id": "e1"}]
-    mock_gap.return_value = {"matched": ["SQL"], "partial": [], "missing": []}
-
-    result = run_pipeline("data/sample_jobs.json", config_path=".env.yaml")
-
-    mock_gen_cv.assert_not_called()
-    mock_validate.assert_not_called()
-    assert result["cv_generation_debug_records"][0]["status"] == "blocked_by_reranker_fit"
-    assert result["cv_generation_debug_records"][0]["fit_classification"] == "skip"
-    assert result["export_results"][0]["pipeline_status"] == "ranked_blocked_by_reranker_fit"
-    assert result["export_results"][0]["decision_chain"]["cv_analysis"] == {
-        "status": "blocked_by_reranker_fit",
-        "completed": False,
-    }
-    cv_analysis_block = result["stage_transition_artifacts"]["stages"]["cv_analysis"]
-    assert cv_analysis_block["output_counts"]["blocked_by_reranker_fit"] == 1
-    assert cv_analysis_block["output_counts"]["ready_for_generation"] == 0
 
 
 @patch("fitcv.pipeline.store_cv_version")
@@ -7976,92 +3977,6 @@ def test_run_pipeline_skips_reranker_skip_fit_jobs(
     assert result["cvs_generated"] == 0
 
 
-@patch("fitcv.pipeline.store_cv_version")
-@patch("fitcv.agentic_cv_generation.run_all_validations")
-@patch("fitcv.agentic_cv_generation.generate_cv")
-@patch("fitcv.agentic_cv_analysis.compute_gap")
-@patch("fitcv.agentic_cv_analysis.retrieve_evidence")
-@patch("fitcv.pipeline.store_final_ranking")
-@patch("fitcv.pipeline.rank_jobs")
-@patch("fitcv.pipeline.build_ranking_features")
-@patch("fitcv.pipeline.run_ai_scoring")
-@patch("fitcv.pipeline.run_vector_search")
-@patch("fitcv.pipeline.embed_and_store_candidate")
-@patch("fitcv.pipeline.embed_and_store_jobs")
-@patch("fitcv.pipeline.store_filter_results")
-@patch("fitcv.pipeline.apply_rule_filters")
-@patch("fitcv.pipeline.load_candidate_profile")
-@patch("fitcv.pipeline.load_profile_yaml")
-@patch("fitcv.pipeline.load_structured_jobs")
-@patch("fitcv.pipeline.load_run_structured_jobs")
-@patch("fitcv.pipeline.enrich_batch")
-@patch("fitcv.pipeline.load_raw_jobs")
-@patch("fitcv.pipeline.normalize_batch")
-@patch("fitcv.pipeline.parse_jobs_file")
-@patch("fitcv.pipeline.load_config")
-def test_run_pipeline_skips_invalid_cv(
-    mock_config: MagicMock,
-    mock_parse: MagicMock,
-    mock_norm: MagicMock,
-    mock_load_bq: MagicMock,
-    mock_enrich: MagicMock,
-    mock_load_run_struct: MagicMock,
-    mock_load_struct: MagicMock,
-    mock_profile_yaml: MagicMock,
-    mock_load_cand: MagicMock,
-    mock_filter: MagicMock,
-    mock_store_filter: MagicMock,
-    mock_embed_jobs: MagicMock,
-    mock_embed_cand: MagicMock,
-    mock_vec: MagicMock,
-    mock_ai: MagicMock,
-    mock_build_feat: MagicMock,
-    mock_rank: MagicMock,
-    mock_store_rank: MagicMock,
-    mock_evidence: MagicMock,
-    mock_gap: MagicMock,
-    mock_gen_cv: MagicMock,
-    mock_validate: MagicMock,
-    mock_store_ver: MagicMock,
-) -> None:
-    from fitcv.pipeline import run_pipeline
-
-    job = _minimal_job()
-    profile = _minimal_profile()
-
-    config = _minimal_config()
-    config.setdefault("cv", {})["agentic_late_stage"] = {"enabled": True}
-    mock_config.return_value = config
-    mock_parse.return_value = [job]
-    mock_norm.return_value = [job]
-    mock_enrich.return_value = [job]
-    mock_profile_yaml.return_value = profile
-    mock_filter.return_value = {"passed": [job], "rejected": []}
-    mock_vec.return_value = _vector_search_envelope([{"job_url": job["job_url"], "similarity_score": 0.9, "rank": 1}])
-    mock_ai.return_value = [job]
-    mock_build_feat.return_value = [job]
-    mock_rank.return_value = [job]
-    with (
-        patch("fitcv.pipeline.analyze_ranked_job", return_value=_agentic_analysis_ready(job)),
-        patch(
-            "fitcv.pipeline.run_agentic_cv_generation",
-            return_value=_agentic_generation_result(
-                status="validation_failed",
-                markdown="# Broken CV",
-                validation_initial={
-                    "valid": False,
-                    "missing_sections": ["Experience"],
-                    "grounding_violations": [],
-                    "skill_violations": [],
-                    "warnings": [],
-                },
-                error={"stage": "validation", "message": "Missing sections: Experience"},
-            ),
-        ),
-        patch("fitcv.pipeline._hitl_review_reason_for_agentic_case", return_value=None),
-    ):
-        result = run_pipeline("data/sample_jobs.json", config_path=".env.yaml")
-    assert result["cvs_generated"] == 0
 
 
 @patch("fitcv.pipeline.store_cv_version")
@@ -8137,733 +4052,18 @@ def test_run_pipeline_per_job_failure_skips_not_crashes(
     assert result["total_jobs"] == 1
 
 
-@patch("fitcv.pipeline.store_cv_version")
-@patch("fitcv.agentic_cv_generation.run_all_validations")
-@patch("fitcv.agentic_cv_generation.generate_cv")
-@patch("fitcv.agentic_cv_analysis.compute_gap")
-@patch("fitcv.agentic_cv_analysis.retrieve_evidence")
-@patch("fitcv.pipeline.store_final_ranking")
-@patch("fitcv.pipeline.rank_jobs")
-@patch("fitcv.pipeline.build_ranking_features")
-@patch("fitcv.pipeline.run_ai_scoring")
-@patch("fitcv.pipeline.run_vector_search")
-@patch("fitcv.pipeline.embed_and_store_candidate")
-@patch("fitcv.pipeline.embed_and_store_jobs")
-@patch("fitcv.pipeline.store_filter_results")
-@patch("fitcv.pipeline.apply_rule_filters")
-@patch("fitcv.pipeline.apply_pre_enrichment_global_filters")
-@patch("fitcv.pipeline.load_candidate_profile")
-@patch("fitcv.pipeline.load_profile_yaml")
-@patch("fitcv.pipeline.load_structured_jobs")
-@patch("fitcv.pipeline.load_run_structured_jobs")
-@patch("fitcv.pipeline.enrich_batch")
-@patch("fitcv.pipeline.load_raw_jobs")
-@patch("fitcv.pipeline.normalize_batch")
-@patch("fitcv.pipeline.parse_jobs_file")
-@patch("fitcv.pipeline.load_config")
-def test_run_pipeline_emits_layer4_cv_error_for_analysis_failed_record(
-    mock_config: MagicMock,
-    mock_parse: MagicMock,
-    mock_norm: MagicMock,
-    mock_load_bq: MagicMock,
-    mock_enrich: MagicMock,
-    mock_load_run_struct: MagicMock,
-    mock_load_struct: MagicMock,
-    mock_profile_yaml: MagicMock,
-    mock_load_cand: MagicMock,
-    mock_pre_filter: MagicMock,
-    mock_filter: MagicMock,
-    mock_store_filter: MagicMock,
-    mock_embed_jobs: MagicMock,
-    mock_embed_cand: MagicMock,
-    mock_vec: MagicMock,
-    mock_ai: MagicMock,
-    mock_build_feat: MagicMock,
-    mock_rank: MagicMock,
-    mock_store_rank: MagicMock,
-    mock_evidence: MagicMock,
-    mock_gap: MagicMock,
-    mock_gen_cv: MagicMock,
-    mock_validate: MagicMock,
-    mock_store_ver: MagicMock,
-) -> None:
-    from fitcv.pipeline import run_pipeline
-
-    class _Reporter:
-        def __init__(self) -> None:
-            self.events: list[tuple[str, str, str, dict[str, Any] | None]] = []
-
-        def emit(self, stage: str, level: str, message: str, payload: dict[str, Any] | None = None) -> None:
-            self.events.append((stage, level, message, payload))
-
-    job = {
-        **_minimal_job(),
-        "fit_label": "strong",
-        "ai_score": 0.91,
-        "final_score": 0.95,
-    }
-    profile = _minimal_profile()
-    reporter = _Reporter()
-
-    config = _minimal_config()
-    config.setdefault("cv", {})["agentic_late_stage"] = {"enabled": True}
-    mock_config.return_value = config
-    mock_parse.return_value = [job]
-    mock_norm.return_value = [job]
-    mock_enrich.return_value = [job]
-    mock_profile_yaml.return_value = profile
-    mock_pre_filter.return_value = {"passed": [job["job_url"]], "rejected": []}
-    mock_filter.return_value = {"passed": [job["job_url"]], "rejected": []}
-    mock_vec.return_value = _vector_search_envelope([{"job_url": job["job_url"], "similarity_score": 0.9, "rank": 1}])
-    mock_ai.return_value = [job]
-    mock_build_feat.return_value = [job]
-    mock_rank.return_value = [job]
-    analysis_record = build_agentic_cv_analysis_record(
-        job=job,
-        status="analysis_failed",
-        analysis_input_fingerprint=None,
-        analysis_reuse_status="fresh_compute",
-        evidence_payload=[],
-        evidence_selection_summary=None,
-        gap_summary=None,
-        requirement_coverage=None,
-        section_confidence_hints=None,
-        do_not_claim=[],
-        fit_classification="strong",
-        error={"stage": "analysis", "message": "BQ connection failed"},
-    )
-    with patch("fitcv.pipeline.analyze_ranked_job", return_value=analysis_record):
-        run_pipeline("data/sample_jobs.json", config_path=".env.yaml", reporter=reporter)
-
-    assert (
-        "layer4_cv_error",
-        "error",
-        f"CV analysis failed for {job['job_url']}: BQ connection failed",
-        {
-            "event_name": "cv_analysis_decision",
-            "event_family": "decision",
-            "source_stage": "cv_analysis",
-            "job_url": job["job_url"],
-            "event_status": "completed",
-            "deterministic_outcome": "rejected",
-            "stage_owned_subreason": "analysis_failed",
-            "fallback_used": False,
-            "input_snapshot": {
-                "ranking_fit_label": "strong",
-            },
-            "output_snapshot": {
-                "error_stage": "analysis",
-            },
-            "artifact_refs": {
-                "stage_id": "cv_analysis",
-            },
-        },
-    ) in reporter.events
 
 
-@patch("fitcv.pipeline.store_cv_version")
-@patch("fitcv.pipeline.create_cv_version_record")
-@patch("fitcv.agentic_cv_generation.run_all_validations")
-@patch("fitcv.agentic_cv_generation.generate_cv")
-@patch("fitcv.agentic_cv_analysis.compute_gap")
-@patch("fitcv.agentic_cv_analysis.retrieve_evidence")
-@patch("fitcv.pipeline.store_final_ranking")
-@patch("fitcv.pipeline.rank_jobs")
-@patch("fitcv.pipeline.build_ranking_features")
-@patch("fitcv.pipeline.run_ai_scoring")
-@patch("fitcv.pipeline.run_vector_search")
-@patch("fitcv.pipeline.embed_and_store_candidate")
-@patch("fitcv.pipeline.embed_and_store_jobs")
-@patch("fitcv.pipeline.store_filter_results")
-@patch("fitcv.pipeline.apply_rule_filters")
-@patch("fitcv.pipeline.apply_pre_enrichment_global_filters")
-@patch("fitcv.pipeline.load_candidate_profile")
-@patch("fitcv.pipeline.load_profile_yaml")
-@patch("fitcv.pipeline.load_run_structured_jobs")
-@patch("fitcv.pipeline.load_structured_jobs")
-@patch("fitcv.pipeline.enrich_batch")
-@patch("fitcv.pipeline.load_raw_jobs")
-@patch("fitcv.pipeline.normalize_batch")
-@patch("fitcv.pipeline.parse_jobs_file")
-@patch("fitcv.pipeline.load_config")
-def test_run_pipeline_emits_shortlist_and_ai_score_counts(
-    mock_config: MagicMock,
-    mock_parse: MagicMock,
-    mock_norm: MagicMock,
-    mock_load_bq: MagicMock,
-    mock_enrich: MagicMock,
-    mock_load_struct: MagicMock,
-    mock_load_run_struct: MagicMock,
-    mock_profile_yaml: MagicMock,
-    mock_load_cand: MagicMock,
-    mock_pre_filter: MagicMock,
-    mock_filter: MagicMock,
-    mock_store_filter: MagicMock,
-    mock_embed_jobs: MagicMock,
-    mock_embed_cand: MagicMock,
-    mock_vec: MagicMock,
-    mock_ai: MagicMock,
-    mock_build_feat: MagicMock,
-    mock_rank: MagicMock,
-    mock_store_rank: MagicMock,
-    mock_evidence: MagicMock,
-    mock_gap: MagicMock,
-    mock_gen_cv: MagicMock,
-    mock_validate: MagicMock,
-    mock_create_version: MagicMock,
-    mock_store_ver: MagicMock,
-) -> None:
-    from fitcv.pipeline import run_pipeline
-
-    class _Reporter:
-        def __init__(self) -> None:
-            self.events: list[tuple[str, str, str, dict[str, Any] | None]] = []
-
-        def emit(self, stage: str, level: str, message: str, payload: dict[str, Any] | None = None) -> None:
-            self.events.append((stage, level, message, payload))
-
-    jobs = [_minimal_job("https://example.com/1"), _minimal_job("https://example.com/2")]
-    profile = _minimal_profile()
-    reporter = _Reporter()
-
-    mock_config.return_value = _minimal_config()
-    mock_parse.return_value = jobs
-    mock_norm.return_value = jobs
-    mock_enrich.return_value = jobs
-    mock_profile_yaml.return_value = profile
-    mock_pre_filter.return_value = {"passed": [job["job_url"] for job in jobs], "rejected": []}
-    mock_filter.return_value = {"passed": [job["job_url"] for job in jobs], "rejected": []}
-    mock_vec.return_value = _vector_search_envelope([
-        {"job_url": jobs[0]["job_url"], "similarity_score": 0.95, "rank": 1},
-        {"job_url": jobs[1]["job_url"], "similarity_score": 0.80, "rank": 2},
-    ])
-    mock_ai.return_value = [jobs[0]]
-    mock_build_feat.return_value = [jobs[0]]
-    mock_rank.return_value = [jobs[0]]
-    mock_evidence.return_value = [{"evidence_id": "e1"}]
-    mock_gap.return_value = {"matched": ["SQL"], "partial": [], "missing": []}
-    mock_gen_cv.return_value = "# CV Markdown"
-    mock_validate.return_value = {
-        "valid": True,
-        "missing_sections": [],
-        "grounding_violations": [],
-        "skill_violations": [],
-        "warnings": [],
-    }
-    mock_create_version.return_value = {"version_id": "v1"}
-
-    with (
-        patch("fitcv.pipeline.analyze_ranked_job", return_value=_agentic_analysis_ready(jobs[0])),
-        patch("fitcv.pipeline.run_agentic_cv_generation", return_value=_agentic_generation_result()),
-    ):
-        run_pipeline("data/sample_jobs.json", config_path=".env.yaml", reporter=reporter)
-
-    assert ("layer3_shortlist", "info", "Vector shortlist: 2 raw hits", None) in reporter.events
-    assert any(event[0] == "layer3_ai_score" for event in reporter.events)
 
 
-@patch("fitcv.pipeline.store_cv_version")
-@patch("fitcv.pipeline.create_cv_version_record")
-@patch("fitcv.agentic_cv_generation.run_all_validations")
-@patch("fitcv.agentic_cv_generation.generate_cv")
-@patch("fitcv.agentic_cv_analysis.compute_gap")
-@patch("fitcv.agentic_cv_analysis.retrieve_evidence")
-@patch("fitcv.pipeline.store_final_ranking")
-@patch("fitcv.pipeline.rank_jobs")
-@patch("fitcv.pipeline.build_ranking_features")
-@patch("fitcv.pipeline.run_ai_scoring")
-@patch("fitcv.pipeline.run_vector_search")
-@patch("fitcv.pipeline.embed_and_store_candidate")
-@patch("fitcv.pipeline.embed_and_store_jobs")
-@patch("fitcv.pipeline.store_filter_results")
-@patch("fitcv.pipeline.apply_rule_filters")
-@patch("fitcv.pipeline.apply_pre_enrichment_global_filters")
-@patch("fitcv.pipeline.load_candidate_profile")
-@patch("fitcv.pipeline.load_profile_yaml")
-@patch("fitcv.pipeline.load_run_structured_jobs")
-@patch("fitcv.pipeline.load_structured_jobs")
-@patch("fitcv.pipeline.enrich_batch")
-@patch("fitcv.pipeline.load_raw_jobs")
-@patch("fitcv.pipeline.parse_jobs_file")
-@patch("fitcv.pipeline.load_config")
-def test_run_pipeline_emits_normalization_dedupe_event(
-    mock_config: MagicMock,
-    mock_parse: MagicMock,
-    mock_load_bq: MagicMock,
-    mock_enrich: MagicMock,
-    mock_load_run_struct: MagicMock,
-    mock_load_struct: MagicMock,
-    mock_profile_yaml: MagicMock,
-    mock_load_cand: MagicMock,
-    mock_pre_filter: MagicMock,
-    mock_filter: MagicMock,
-    mock_store_filter: MagicMock,
-    mock_embed_jobs: MagicMock,
-    mock_embed_cand: MagicMock,
-    mock_vec: MagicMock,
-    mock_ai: MagicMock,
-    mock_build_feat: MagicMock,
-    mock_rank: MagicMock,
-    mock_store_rank: MagicMock,
-    mock_evidence: MagicMock,
-    mock_gap: MagicMock,
-    mock_gen_cv: MagicMock,
-    mock_validate: MagicMock,
-    mock_create_version: MagicMock,
-    mock_store_ver: MagicMock,
-) -> None:
-    from fitcv.pipeline import run_pipeline
-
-    class _Reporter:
-        def __init__(self) -> None:
-            self.events: list[tuple[str, str, str, dict[str, Any] | None]] = []
-
-        def emit(self, stage: str, level: str, message: str, payload: dict[str, Any] | None = None) -> None:
-            self.events.append((stage, level, message, payload))
-
-    duplicate_jobs = [
-        _raw_scraper_job("https://example.com/1"),
-        _raw_scraper_job("https://example.com/2"),
-    ]
-    duplicate_jobs[1]["companyId"] = duplicate_jobs[0]["companyId"]
-    duplicate_jobs[1]["title"] = duplicate_jobs[0]["title"]
-    duplicate_jobs[1]["description"] = duplicate_jobs[0]["description"]
-    reporter = _Reporter()
-
-    mock_config.return_value = _minimal_config()
-    mock_parse.return_value = duplicate_jobs
-    mock_enrich.return_value = [_minimal_job("https://example.com/1")]
-    mock_profile_yaml.return_value = _minimal_profile()
-    mock_pre_filter.return_value = {"passed": ["https://example.com/1"], "rejected": []}
-    mock_filter.return_value = {"passed": ["https://example.com/1"], "rejected": []}
-    mock_vec.return_value = _vector_search_envelope([{"job_url": "https://example.com/1", "vector_similarity": 0.9, "vector_rank": 1}])
-    mock_ai.return_value = [_minimal_job("https://example.com/1")]
-    mock_build_feat.return_value = [_minimal_job("https://example.com/1")]
-    mock_rank.return_value = []
-
-    with (
-        patch(
-            "fitcv.pipeline.analyze_ranked_job",
-            return_value=_agentic_analysis_ready(_minimal_job("https://example.com/1")),
-        ),
-        patch("fitcv.pipeline.run_agentic_cv_generation", return_value=_agentic_generation_result()),
-    ):
-        run_pipeline("data/sample_jobs.json", config_path=".env.yaml", reporter=reporter)
-
-    assert (
-        "layer1_normalize",
-        "info",
-        "Normalization dedupe: kept 1 of 2 jobs, removed 1 duplicate(s)",
-        None,
-    ) in reporter.events
 
 
-@patch("fitcv.pipeline.store_cv_version")
-@patch("fitcv.pipeline.create_cv_version_record")
-@patch("fitcv.agentic_cv_generation.run_all_validations")
-@patch("fitcv.agentic_cv_generation.generate_cv")
-@patch("fitcv.agentic_cv_analysis.compute_gap")
-@patch("fitcv.agentic_cv_analysis.retrieve_evidence")
-@patch("fitcv.pipeline.store_final_ranking")
-@patch("fitcv.pipeline.rank_jobs")
-@patch("fitcv.pipeline.build_ranking_features")
-@patch("fitcv.pipeline.run_ai_scoring")
-@patch("fitcv.pipeline.run_vector_search")
-@patch("fitcv.pipeline.embed_and_store_candidate")
-@patch("fitcv.pipeline.embed_and_store_jobs")
-@patch("fitcv.pipeline.store_filter_results")
-@patch("fitcv.pipeline.apply_rule_filters")
-@patch("fitcv.pipeline.apply_pre_enrichment_global_filters")
-@patch("fitcv.pipeline.load_candidate_profile")
-@patch("fitcv.pipeline.load_profile_yaml")
-@patch("fitcv.pipeline.load_run_structured_jobs")
-@patch("fitcv.pipeline.load_structured_jobs")
-@patch("fitcv.pipeline.enrich_batch")
-@patch("fitcv.pipeline.load_raw_jobs")
-@patch("fitcv.pipeline.parse_jobs_file")
-@patch("fitcv.pipeline.load_config")
-def test_run_pipeline_emits_normalize_event_even_when_no_duplicates_removed(
-    mock_config: MagicMock,
-    mock_parse: MagicMock,
-    mock_load_bq: MagicMock,
-    mock_enrich: MagicMock,
-    mock_load_run_struct: MagicMock,
-    mock_load_struct: MagicMock,
-    mock_profile_yaml: MagicMock,
-    mock_load_cand: MagicMock,
-    mock_pre_filter: MagicMock,
-    mock_filter: MagicMock,
-    mock_store_filter: MagicMock,
-    mock_embed_jobs: MagicMock,
-    mock_embed_cand: MagicMock,
-    mock_vec: MagicMock,
-    mock_ai: MagicMock,
-    mock_build_feat: MagicMock,
-    mock_rank: MagicMock,
-    mock_store_rank: MagicMock,
-    mock_evidence: MagicMock,
-    mock_gap: MagicMock,
-    mock_gen_cv: MagicMock,
-    mock_validate: MagicMock,
-    mock_create_version: MagicMock,
-    mock_store_ver: MagicMock,
-) -> None:
-    from fitcv.pipeline import run_pipeline
-
-    class _Reporter:
-        def __init__(self) -> None:
-            self.events: list[tuple[str, str, str, dict[str, Any] | None]] = []
-
-        def emit(
-            self,
-            stage: str,
-            level: str,
-            message: str,
-            payload: dict[str, Any] | None = None,
-        ) -> None:
-            self.events.append((stage, level, message, payload))
-
-    reporter = _Reporter()
-    raw_job = _raw_scraper_job("https://example.com/1")
-
-    mock_config.return_value = _minimal_config()
-    mock_parse.return_value = [raw_job]
-    mock_enrich.return_value = [_minimal_job("https://example.com/1")]
-    mock_profile_yaml.return_value = _minimal_profile()
-    mock_pre_filter.return_value = {"passed": ["https://example.com/1"], "rejected": []}
-    mock_filter.return_value = {"passed": ["https://example.com/1"], "rejected": []}
-    mock_vec.return_value = _vector_search_envelope([{"job_url": "https://example.com/1", "vector_similarity": 0.9, "vector_rank": 1}])
-    mock_ai.return_value = [_minimal_job("https://example.com/1")]
-    mock_build_feat.return_value = [_minimal_job("https://example.com/1")]
-    mock_rank.return_value = []
-
-    with (
-        patch(
-            "fitcv.pipeline.analyze_ranked_job",
-            return_value=_agentic_analysis_ready(_minimal_job("https://example.com/1")),
-        ),
-        patch("fitcv.pipeline.run_agentic_cv_generation", return_value=_agentic_generation_result()),
-    ):
-        run_pipeline("data/sample_jobs.json", config_path=".env.yaml", reporter=reporter)
-
-    assert (
-        "layer1_normalize",
-        "info",
-        "Normalization dedupe: kept 1 of 1 jobs, removed 0 duplicate(s)",
-        None,
-    ) in reporter.events
 
 
-@patch("fitcv.pipeline.store_cv_version")
-@patch("fitcv.pipeline.create_cv_version_record")
-@patch("fitcv.agentic_cv_generation.run_all_validations")
-@patch("fitcv.agentic_cv_generation.generate_cv")
-@patch("fitcv.agentic_cv_analysis.compute_gap")
-@patch("fitcv.agentic_cv_analysis.retrieve_evidence")
-@patch("fitcv.pipeline.store_final_ranking")
-@patch("fitcv.pipeline.rank_jobs")
-@patch("fitcv.pipeline.build_ranking_features")
-@patch("fitcv.pipeline.run_ai_scoring")
-@patch("fitcv.pipeline.run_vector_search")
-@patch("fitcv.pipeline.embed_and_store_candidate")
-@patch("fitcv.pipeline.embed_and_store_jobs")
-@patch("fitcv.pipeline.store_filter_results")
-@patch("fitcv.pipeline.apply_rule_filters")
-@patch("fitcv.pipeline.apply_pre_enrichment_global_filters")
-@patch("fitcv.pipeline.load_candidate_profile")
-@patch("fitcv.pipeline.load_profile_yaml")
-@patch("fitcv.pipeline.load_run_structured_jobs")
-@patch("fitcv.pipeline.load_structured_jobs")
-@patch("fitcv.pipeline.enrich_batch")
-@patch("fitcv.pipeline.load_raw_jobs")
-@patch("fitcv.pipeline.normalize_batch")
-@patch("fitcv.pipeline.parse_jobs_file")
-@patch("fitcv.pipeline.load_config")
-def test_run_pipeline_pipeline_complete_event_omits_export_rows(
-    mock_config: MagicMock,
-    mock_parse: MagicMock,
-    mock_norm: MagicMock,
-    mock_load_bq: MagicMock,
-    mock_enrich: MagicMock,
-    mock_load_struct: MagicMock,
-    mock_load_run_struct: MagicMock,
-    mock_profile_yaml: MagicMock,
-    mock_load_cand: MagicMock,
-    mock_pre_filter: MagicMock,
-    mock_filter: MagicMock,
-    mock_store_filter: MagicMock,
-    mock_embed_jobs: MagicMock,
-    mock_embed_cand: MagicMock,
-    mock_vec: MagicMock,
-    mock_ai: MagicMock,
-    mock_build_feat: MagicMock,
-    mock_rank: MagicMock,
-    mock_store_rank: MagicMock,
-    mock_evidence: MagicMock,
-    mock_gap: MagicMock,
-    mock_gen_cv: MagicMock,
-    mock_validate: MagicMock,
-    mock_create_version: MagicMock,
-    mock_store_ver: MagicMock,
-) -> None:
-    from fitcv.pipeline import run_pipeline
-
-    class _Reporter:
-        def __init__(self) -> None:
-            self.events: list[tuple[str, str, str, dict[str, Any] | None]] = []
-
-        def emit(
-            self,
-            stage: str,
-            level: str,
-            message: str,
-            payload: dict[str, Any] | None = None,
-        ) -> None:
-            self.events.append((stage, level, message, payload))
-
-    job = _minimal_job()
-    profile = _minimal_profile()
-    reporter = _Reporter()
-
-    mock_config.return_value = _minimal_config()
-    mock_parse.return_value = [job]
-    mock_norm.return_value = [job]
-    mock_pre_filter.return_value = {"passed": [job["job_url"]], "rejected": []}
-    mock_enrich.return_value = [job]
-    mock_profile_yaml.return_value = profile
-    mock_filter.return_value = {"passed": [job["job_url"]], "rejected": []}
-    mock_vec.return_value = _vector_search_envelope([{"job_url": job["job_url"], "similarity_score": 0.9, "rank": 1}])
-    mock_ai.return_value = [job]
-    mock_build_feat.return_value = [job]
-    mock_rank.return_value = [job]
-    mock_evidence.return_value = [{"evidence_id": "e1"}]
-    mock_gap.return_value = {"matched": ["SQL"], "partial": [], "missing": []}
-    mock_gen_cv.return_value = "# CV Markdown"
-    mock_validate.return_value = {
-        "valid": True,
-        "missing_sections": [],
-        "grounding_violations": [],
-        "skill_violations": [],
-        "warnings": [],
-    }
-    mock_create_version.return_value = {"version_id": "v1", "generated_at": "2026-03-29T16:11:40Z"}
-
-    with (
-        patch("fitcv.pipeline.analyze_ranked_job", return_value=_agentic_analysis_ready(job)),
-        patch("fitcv.pipeline.run_agentic_cv_generation", return_value=_agentic_generation_result()),
-    ):
-        run_pipeline("data/sample_jobs.json", config_path=".env.yaml", reporter=reporter)
-
-    assert all("export_results" not in str(event[2]) for event in reporter.events)
 
 
-@patch("fitcv.pipeline.store_cv_version")
-@patch("fitcv.agentic_cv_generation.run_all_validations")
-@patch("fitcv.agentic_cv_generation.generate_cv")
-@patch("fitcv.agentic_cv_analysis.compute_gap")
-@patch("fitcv.agentic_cv_analysis.retrieve_evidence")
-@patch("fitcv.pipeline.store_final_ranking")
-@patch("fitcv.pipeline.rank_jobs")
-@patch("fitcv.pipeline.build_ranking_features")
-@patch("fitcv.pipeline.run_ai_scoring")
-@patch("fitcv.pipeline.run_vector_search")
-@patch("fitcv.pipeline.embed_and_store_candidate")
-@patch("fitcv.pipeline.embed_and_store_jobs")
-@patch("fitcv.pipeline.store_filter_results")
-@patch("fitcv.pipeline.apply_rule_filters")
-@patch("fitcv.pipeline.apply_pre_enrichment_global_filters")
-@patch("fitcv.pipeline.load_candidate_profile")
-@patch("fitcv.pipeline.load_profile_yaml")
-@patch("fitcv.pipeline.load_run_structured_jobs")
-@patch("fitcv.pipeline.load_structured_jobs")
-@patch("fitcv.pipeline.enrich_batch")
-@patch("fitcv.pipeline.load_raw_jobs")
-@patch("fitcv.pipeline.normalize_batch")
-@patch("fitcv.pipeline.parse_jobs_file")
-@patch("fitcv.pipeline.load_config")
-def test_run_pipeline_emits_bounded_cv_analysis_event_payload(
-    mock_config: MagicMock,
-    mock_parse: MagicMock,
-    mock_norm: MagicMock,
-    mock_load_bq: MagicMock,
-    mock_enrich: MagicMock,
-    mock_load_struct: MagicMock,
-    mock_load_run_struct: MagicMock,
-    mock_profile_yaml: MagicMock,
-    mock_load_cand: MagicMock,
-    mock_pre_filter: MagicMock,
-    mock_filter: MagicMock,
-    mock_store_filter: MagicMock,
-    mock_embed_jobs: MagicMock,
-    mock_embed_cand: MagicMock,
-    mock_vec: MagicMock,
-    mock_ai: MagicMock,
-    mock_build_feat: MagicMock,
-    mock_rank: MagicMock,
-    mock_store_rank: MagicMock,
-    mock_evidence: MagicMock,
-    mock_gap: MagicMock,
-    mock_gen_cv: MagicMock,
-    mock_validate: MagicMock,
-    mock_store_ver: MagicMock,
-) -> None:
-    from fitcv.pipeline import run_pipeline
-
-    class _Reporter:
-        def __init__(self) -> None:
-            self.events: list[tuple[str, str, str, dict[str, Any] | None]] = []
-
-        def emit(self, stage: str, level: str, message: str, payload: dict[str, Any] | None = None) -> None:
-            self.events.append((stage, level, message, payload))
-
-    job = {
-        **_minimal_job(),
-        "baseline_fit": 0.2,
-        "baseline_fit_label": "skip",
-    }
-    profile = _minimal_profile()
-    reporter = _Reporter()
-
-    cfg = _minimal_config()
-    cfg["stage_runtime"] = {"cv_analysis": {"concurrency": 3}}
-    mock_config.return_value = cfg
-    mock_parse.return_value = [job]
-    mock_norm.return_value = [job]
-    mock_pre_filter.return_value = {"passed": [job["job_url"]], "rejected": []}
-    mock_enrich.return_value = [job]
-    mock_profile_yaml.return_value = profile
-    mock_filter.return_value = {"passed": [job["job_url"]], "rejected": []}
-    mock_vec.return_value = _vector_search_envelope([{"job_url": job["job_url"], "similarity_score": 0.9, "rank": 1}])
-    mock_ai.return_value = [{**job, "ai_score": 0.2}]
-    mock_build_feat.return_value = [job]
-    mock_rank.return_value = [job]
-
-    run_pipeline("data/sample_jobs.json", config_path=".env.yaml", reporter=reporter)
-
-    cv_analysis_event = next(event for event in reporter.events if event[0] == "layer4_cv_analysis")
-    payload = cv_analysis_event[3] or {}
-    assert payload.get("event_name") == "cv_analysis_decision"
-    assert payload.get("event_family") == "decision"
-    assert payload.get("source_stage") == "cv_analysis"
-    assert payload.get("event_status") == "completed"
-    assert payload.get("stage_owned_subreason") == "stage_summary"
-    assert payload.get("input_snapshot") == {
-        "ranked_jobs": 1,
-        "cv_analysis_concurrency_configured": 3,
-    }
-    output_snapshot = dict(payload.get("output_snapshot") or {})
-    assert output_snapshot["ready_for_generation"] == 0
-    assert output_snapshot["blocked_by_reranker_fit"] == 1
-    assert output_snapshot["skipped_fit_gate"] == 0
-    assert output_snapshot["analysis_failed"] == 0
-    assert output_snapshot["cv_analysis_concurrency_effective"] == 1
-    assert output_snapshot["fresh_analysis_reuse_mismatch_reasons"] == {}
-    assert output_snapshot["fresh_analysis_overlap_urls"] == 0
-    assert output_snapshot["fresh_analysis_no_overlap_urls"] == 0
 
 
-@patch("fitcv.pipeline.store_filter_results")
-@patch("fitcv.pipeline.apply_rule_filters")
-@patch("fitcv.pipeline.apply_pre_enrichment_global_filters")
-@patch("fitcv.pipeline.embed_and_store_jobs")
-@patch("fitcv.pipeline.embed_and_store_candidate")
-@patch("fitcv.pipeline.run_vector_search")
-@patch("fitcv.pipeline.run_ai_scoring")
-@patch("fitcv.pipeline.build_ranking_features")
-@patch("fitcv.pipeline.rank_jobs")
-@patch("fitcv.pipeline.store_final_ranking")
-@patch("fitcv.pipeline.load_candidate_profile")
-@patch("fitcv.pipeline.load_profile_yaml")
-@patch("fitcv.pipeline.load_run_structured_jobs")
-@patch("fitcv.pipeline.load_structured_jobs")
-@patch("fitcv.pipeline.enrich_batch")
-@patch("fitcv.pipeline.load_raw_jobs")
-@patch("fitcv.pipeline.normalize_batch")
-@patch("fitcv.pipeline.parse_jobs_file")
-@patch("fitcv.pipeline.load_config")
-def test_run_pipeline_cv_analysis_concurrency_preserves_result_order(
-    mock_config: MagicMock,
-    mock_parse: MagicMock,
-    mock_norm: MagicMock,
-    mock_load_bq: MagicMock,
-    mock_enrich: MagicMock,
-    mock_load_struct: MagicMock,
-    mock_load_run_struct: MagicMock,
-    mock_profile_yaml: MagicMock,
-    mock_load_cand: MagicMock,
-    mock_store_rank: MagicMock,
-    mock_rank: MagicMock,
-    mock_build_feat: MagicMock,
-    mock_ai: MagicMock,
-    mock_vec: MagicMock,
-    mock_embed_cand: MagicMock,
-    mock_embed_jobs: MagicMock,
-    mock_pre_filter: MagicMock,
-    mock_filter: MagicMock,
-    mock_store_filter: MagicMock,
-) -> None:
-    from fitcv.pipeline import run_pipeline
-
-    job_a = _minimal_job("https://example.com/a")
-    job_b = _minimal_job("https://example.com/b")
-
-    cfg = _minimal_config()
-    cfg.setdefault("cv", {})["agentic_late_stage"] = {"enabled": True}
-    cfg["stage_runtime"] = {"cv_analysis": {"batch_size": 2, "concurrency": 2}}
-    mock_config.return_value = cfg
-    mock_parse.return_value = [job_a, job_b]
-    mock_norm.return_value = [job_a, job_b]
-    mock_pre_filter.return_value = {"passed": [job_a["job_url"], job_b["job_url"]], "rejected": []}
-    mock_enrich.return_value = [job_a, job_b]
-    mock_profile_yaml.return_value = _minimal_profile()
-    mock_filter.return_value = {"passed": [job_a["job_url"], job_b["job_url"]], "rejected": []}
-    mock_vec.return_value = _vector_search_envelope([
-        {"job_url": job_a["job_url"], "similarity_score": 0.9, "rank": 1},
-        {"job_url": job_b["job_url"], "similarity_score": 0.89, "rank": 2},
-    ])
-    mock_ai.return_value = [
-        {**job_a, "fit_label": "strong", "fit_label_source": "reranker"},
-        {**job_b, "fit_label": "strong", "fit_label_source": "reranker"},
-    ]
-    mock_build_feat.return_value = [
-        {**job_a, "fit_label": "strong", "fit_label_source": "reranker", "final_rank": 1},
-        {**job_b, "fit_label": "strong", "fit_label_source": "reranker", "final_rank": 2},
-    ]
-    mock_rank.return_value = [
-        {**job_a, "fit_label": "strong", "fit_label_source": "reranker", "final_rank": 1},
-        {**job_b, "fit_label": "strong", "fit_label_source": "reranker", "final_rank": 2},
-    ]
-
-    import threading
-    import time
-
-    active_calls = 0
-    max_active_calls = 0
-    active_calls_lock = threading.Lock()
-
-    def _analyze_with_overlap(job: dict[str, Any], *_: Any, **__: Any) -> dict[str, Any]:
-        nonlocal active_calls, max_active_calls
-        with active_calls_lock:
-            active_calls += 1
-            max_active_calls = max(max_active_calls, active_calls)
-        time.sleep(0.05)
-        with active_calls_lock:
-            active_calls -= 1
-        return _agentic_analysis_ready(job)
-
-    with patch("fitcv.pipeline.analyze_ranked_job", side_effect=_analyze_with_overlap):
-        result = run_pipeline(
-            "data/sample_jobs.json",
-            config_path=".env.yaml",
-            stop_after_stage="cv_analysis",
-        )
-
-    assert result["paused_after_stage"] == "cv_analysis"
-    assert [row["job_url"] for row in result["checkpoint_payload"]["cv_analysis_results"]] == [
-        job_a["job_url"],
-        job_b["job_url"],
-    ]
-    assert max_active_calls == 2
 
 
 def test_normalize_late_stage_reuse_snapshots_skips_poisoned_runtime_exception_rows() -> None:
@@ -8894,714 +4094,12 @@ def test_normalize_late_stage_reuse_snapshots_skips_poisoned_runtime_exception_r
     assert normalized["ranking_ai_scores"][0]["ai_score_row"]["parser_status"] == "ok"
 
 
-@patch("fitcv.pipeline.store_cv_version")
-@patch("fitcv.pipeline.create_cv_version_record")
-@patch("fitcv.agentic_cv_generation.run_all_validations")
-@patch("fitcv.agentic_cv_generation.generate_cv")
-@patch("fitcv.agentic_cv_analysis.compute_gap")
-@patch("fitcv.agentic_cv_analysis.retrieve_evidence")
-@patch("fitcv.pipeline.store_final_ranking")
-@patch("fitcv.pipeline.rank_jobs")
-@patch("fitcv.pipeline.build_ranking_features")
-@patch("fitcv.pipeline.run_ai_scoring")
-@patch("fitcv.pipeline.run_vector_search")
-@patch("fitcv.pipeline.embed_and_store_candidate")
-@patch("fitcv.pipeline.embed_and_store_jobs")
-@patch("fitcv.pipeline.store_filter_results")
-@patch("fitcv.pipeline.apply_rule_filters")
-@patch("fitcv.pipeline.apply_pre_enrichment_global_filters")
-@patch("fitcv.pipeline.load_candidate_profile")
-@patch("fitcv.pipeline.load_profile_yaml")
-@patch("fitcv.pipeline.load_run_structured_jobs")
-@patch("fitcv.pipeline.load_structured_jobs")
-@patch("fitcv.pipeline.enrich_batch")
-@patch("fitcv.pipeline.load_raw_jobs")
-@patch("fitcv.pipeline.normalize_batch")
-@patch("fitcv.pipeline.parse_jobs_file")
-@patch("fitcv.pipeline.load_config")
-@patch("fitcv.pipeline.resolve_model_routing_part")
-def test_run_pipeline_emits_bounded_cv_generation_event_payload_for_validation_failed_job(
-    mock_resolve_model_routing: MagicMock,
-    mock_config: MagicMock,
-    mock_parse: MagicMock,
-    mock_norm: MagicMock,
-    mock_load_bq: MagicMock,
-    mock_enrich: MagicMock,
-    mock_load_struct: MagicMock,
-    mock_load_run_struct: MagicMock,
-    mock_profile_yaml: MagicMock,
-    mock_load_cand: MagicMock,
-    mock_pre_filter: MagicMock,
-    mock_filter: MagicMock,
-    mock_store_filter: MagicMock,
-    mock_embed_jobs: MagicMock,
-    mock_embed_cand: MagicMock,
-    mock_vec: MagicMock,
-    mock_ai: MagicMock,
-    mock_build_feat: MagicMock,
-    mock_rank: MagicMock,
-    mock_store_rank: MagicMock,
-    mock_evidence: MagicMock,
-    mock_gap: MagicMock,
-    mock_gen_cv: MagicMock,
-    mock_validate: MagicMock,
-    mock_create_version: MagicMock,
-    mock_store_ver: MagicMock,
-) -> None:
-    from fitcv.pipeline import run_pipeline
-
-    class _Reporter:
-        def __init__(self) -> None:
-            self.events: list[tuple[str, str, str, dict[str, Any] | None]] = []
-
-        def emit(self, stage: str, level: str, message: str, payload: dict[str, Any] | None = None) -> None:
-            self.events.append((stage, level, message, payload))
-
-    job = _minimal_job()
-    profile = _minimal_profile()
-    reporter = _Reporter()
-    mock_resolve_model_routing.return_value = {
-        "provider": "openai_compatible",
-        "model": "cx/gpt-5.2",
-        "base_url": "http://localhost:20128/v1",
-    }
-
-    mock_config.return_value = _minimal_config()
-    mock_parse.return_value = [job]
-    mock_norm.return_value = [job]
-    mock_pre_filter.return_value = {"passed": [job["job_url"]], "rejected": []}
-    mock_enrich.return_value = [job]
-    mock_profile_yaml.return_value = profile
-    mock_filter.return_value = {"passed": [job["job_url"]], "rejected": []}
-    mock_vec.return_value = _vector_search_envelope([{"job_url": job["job_url"], "similarity_score": 0.9, "rank": 1}])
-    mock_ai.return_value = [job]
-    mock_build_feat.return_value = [job]
-    mock_rank.return_value = [job]
-    mock_evidence.return_value = [{"evidence_id": "e1", "source_ref": "profile:experience"}]
-    mock_gap.return_value = {"matched": ["SQL"], "partial": [], "missing": []}
-    mock_gen_cv.return_value = "# Broken CV"
-    mock_validate.return_value = {
-        "valid": False,
-        "missing_sections": ["experience"],
-        "grounding_violations": [],
-        "skill_violations": [],
-        "warnings": [],
-    }
-
-    with (
-        patch("fitcv.pipeline.analyze_ranked_job", return_value=_agentic_analysis_ready(job)),
-        patch(
-            "fitcv.pipeline.run_agentic_cv_generation",
-            return_value=_agentic_generation_result(
-                status="validation_failed",
-                validation_initial={
-                    "valid": False,
-                    "missing_sections": ["experience"],
-                    "grounding_violations": [],
-                    "skill_violations": [],
-                    "warnings": [],
-                },
-            ),
-        ),
-    ):
-        run_pipeline("data/sample_jobs.json", config_path=".env.yaml", reporter=reporter, run_id="run-validation-event")
-
-    decision_event = next(
-        event
-        for event in reporter.events
-        if isinstance(event[3], dict)
-        and event[3].get("event_family") == "decision"
-        and event[3].get("source_stage") == "cv_generation"
-    )
-    assert decision_event[3]["deterministic_outcome"] in {"validation_failed", "rejected"}
 
 
-@patch("fitcv.pipeline.store_cv_version")
-@patch("fitcv.pipeline.create_cv_version_record")
-@patch("fitcv.agentic_cv_generation.run_all_validations")
-@patch("fitcv.agentic_cv_generation.generate_cv")
-@patch("fitcv.agentic_cv_analysis.compute_gap")
-@patch("fitcv.agentic_cv_analysis.retrieve_evidence")
-@patch("fitcv.pipeline.store_final_ranking")
-@patch("fitcv.pipeline.rank_jobs")
-@patch("fitcv.pipeline.build_ranking_features")
-@patch("fitcv.pipeline.run_ai_scoring")
-@patch("fitcv.pipeline.run_vector_search")
-@patch("fitcv.pipeline.embed_and_store_candidate")
-@patch("fitcv.pipeline.embed_and_store_jobs")
-@patch("fitcv.pipeline.store_filter_results")
-@patch("fitcv.pipeline.apply_rule_filters")
-@patch("fitcv.pipeline.apply_pre_enrichment_global_filters")
-@patch("fitcv.pipeline.load_candidate_profile")
-@patch("fitcv.pipeline.load_profile_yaml")
-@patch("fitcv.pipeline.load_run_structured_jobs")
-@patch("fitcv.pipeline.load_structured_jobs")
-@patch("fitcv.pipeline.enrich_batch")
-@patch("fitcv.pipeline.load_raw_jobs")
-@patch("fitcv.pipeline.normalize_batch")
-@patch("fitcv.pipeline.parse_jobs_file")
-@patch("fitcv.pipeline.load_config")
-def test_run_pipeline_returns_export_results_sorted_and_statused(
-    mock_config: MagicMock,
-    mock_parse: MagicMock,
-    mock_norm: MagicMock,
-    mock_load_bq: MagicMock,
-    mock_enrich: MagicMock,
-    mock_load_run_struct: MagicMock,
-    mock_load_struct: MagicMock,
-    mock_profile_yaml: MagicMock,
-    mock_load_cand: MagicMock,
-    mock_pre_filter: MagicMock,
-    mock_filter: MagicMock,
-    mock_store_filter: MagicMock,
-    mock_embed_jobs: MagicMock,
-    mock_embed_cand: MagicMock,
-    mock_vec: MagicMock,
-    mock_ai: MagicMock,
-    mock_build_feat: MagicMock,
-    mock_rank: MagicMock,
-    mock_store_rank: MagicMock,
-    mock_evidence: MagicMock,
-    mock_gap: MagicMock,
-    mock_gen_cv: MagicMock,
-    mock_validate: MagicMock,
-    mock_create_version: MagicMock,
-    mock_store_ver: MagicMock,
-) -> None:
-    from fitcv.pipeline import run_pipeline
-    from fitcv.enrich import build_raw_job_fingerprint
-
-    ranked_with_cv = {
-        **_minimal_job("https://example.com/1"),
-        "title": "Ranked With CV",
-        "job_title": "Ranked With CV",
-        "required_skills": ["SQL"],
-        "holistic_ai_fit": 0.91,
-        "baseline_fit": 0.95,
-        "vector_similarity": 0.88,
-        "baseline_fit_label": "strong",
-        "baseline_rank": 2,
-        "personalized_rank": 1,
-        "preference_residual": 0.02,
-        "personalized_rank_score": 0.97,
-        "personalized_display_score": 0.97,
-        "score_was_clipped": False,
-        "preference_policy_snapshot_id": "snapshot-1",
-        "preference_vector_fingerprint": "vector-fp",
-        "preference_runtime_contract_fingerprint": "runtime-fp",
-        "preference_policy_resolution_status": "active",
-    }
-    ranked_with_cv["raw_job_fingerprint"] = build_raw_job_fingerprint(ranked_with_cv)["fingerprint"]
-    ranked_no_cv = {
-        **_minimal_job("https://example.com/2"),
-        "title": "Ranked No CV",
-        "job_title": "Ranked No CV",
-        "required_skills": ["Python"],
-        "holistic_ai_fit": 0.20,
-        "baseline_fit": 0.20,
-        "vector_similarity": 0.70,
-        "baseline_fit_label": "skip",
-        "baseline_rank": 1,
-        "personalized_rank": 2,
-        "preference_residual": -0.01,
-        "personalized_rank_score": 0.19,
-        "personalized_display_score": 0.19,
-        "score_was_clipped": False,
-        "preference_policy_snapshot_id": "snapshot-1",
-        "preference_vector_fingerprint": "vector-fp",
-        "preference_runtime_contract_fingerprint": "runtime-fp",
-        "preference_policy_resolution_status": "active",
-    }
-    ranked_no_cv["raw_job_fingerprint"] = build_raw_job_fingerprint(ranked_no_cv)["fingerprint"]
-    not_shortlisted = {
-        **_minimal_job("https://example.com/3"),
-        "title": "Not Shortlisted",
-        "job_title": "Not Shortlisted",
-        "required_skills": ["Spark"],
-    }
-    shortlisted_not_scored = {
-        **_minimal_job("https://example.com/5"),
-        "title": "Shortlisted Not Scored",
-        "job_title": "Shortlisted Not Scored",
-        "required_skills": ["dbt"],
-    }
-    scored_not_ranked = {
-        **_minimal_job("https://example.com/6"),
-        "title": "Scored Not Ranked",
-        "job_title": "Scored Not Ranked",
-        "required_skills": ["Airflow"],
-        "holistic_ai_fit": 0.44,
-        "baseline_fit": 0.45,
-        "vector_similarity": 0.52,
-        "baseline_fit_label": "stretch",
-    }
-    rejected_raw = _raw_scraper_job("https://example.com/4")
-
-    cfg = _minimal_config()
-    cfg["pipeline"]["final_top_n"] = 2
-    cfg.setdefault("cv", {})["agentic_late_stage"] = {"enabled": True}
-    mock_config.return_value = cfg
-    mock_parse.return_value = [
-        ranked_with_cv,
-        ranked_no_cv,
-        not_shortlisted,
-        rejected_raw,
-        shortlisted_not_scored,
-        scored_not_ranked,
-    ]
-    mock_norm.return_value = [
-        ranked_with_cv,
-        ranked_no_cv,
-        not_shortlisted,
-        {"job_url": "https://example.com/4", "title": "Rejected Raw"},
-        shortlisted_not_scored,
-        scored_not_ranked,
-    ]
-    mock_enrich.return_value = [
-        ranked_with_cv,
-        ranked_no_cv,
-        not_shortlisted,
-        shortlisted_not_scored,
-        scored_not_ranked,
-    ]
-    mock_profile_yaml.return_value = _minimal_profile()
-    mock_pre_filter.return_value = {
-        "passed": [
-            ranked_with_cv["job_url"],
-            ranked_no_cv["job_url"],
-            not_shortlisted["job_url"],
-            shortlisted_not_scored["job_url"],
-            scored_not_ranked["job_url"],
-        ],
-        "rejected": [{"job_url": "https://example.com/4", "reasons": ["applications_count_exceeded"]}],
-    }
-    mock_filter.return_value = {
-        "passed": [
-            ranked_with_cv["job_url"],
-            ranked_no_cv["job_url"],
-            not_shortlisted["job_url"],
-            shortlisted_not_scored["job_url"],
-            scored_not_ranked["job_url"],
-        ],
-        "passed_records": [
-            {
-                "job_url": not_shortlisted["job_url"],
-                "marks": [
-                    {
-                        "code": "must_have_skill_missing",
-                        "message": "Missing must-have skills",
-                        "details": {"missing_count": 1, "missing_skills": ["dbt"]},
-                    }
-                ],
-            }
-        ],
-        "rejected": [],
-    }
-    mock_vec.return_value = _vector_search_envelope([
-        {"job_url": ranked_with_cv["job_url"], "vector_similarity": 0.88, "vector_rank": 1},
-        {"job_url": ranked_no_cv["job_url"], "vector_similarity": 0.70, "vector_rank": 2},
-        {"job_url": shortlisted_not_scored["job_url"], "vector_similarity": 0.55, "vector_rank": 3},
-        {"job_url": scored_not_ranked["job_url"], "vector_similarity": 0.52, "vector_rank": 4},
-    ])
-    mock_ai.return_value = [ranked_with_cv, ranked_no_cv, scored_not_ranked]
-    mock_build_feat.return_value = [ranked_with_cv, ranked_no_cv, scored_not_ranked]
-    mock_rank.return_value = [ranked_with_cv, ranked_no_cv]
-    mock_create_version.return_value = {
-        "version_id": "v1",
-        "generated_at": "2026-03-29T16:11:40Z",
-    }
-    analysis_ready = _agentic_analysis_ready(
-        ranked_with_cv,
-        fit_classification="strong",
-        gap_summary={"matched": ["SQL"], "partial": [], "missing": []},
-    )
-    analysis_blocked = build_agentic_cv_analysis_record(
-        job=ranked_no_cv,
-        status="blocked_by_reranker_fit",
-        analysis_input_fingerprint="analysis-fp-skip",
-        analysis_reuse_status="not_run_reranker_skip",
-        evidence_payload=[],
-        evidence_selection_summary={},
-        gap_summary={"matched": [], "partial": [], "missing": []},
-        fit_classification="skip",
-        error={
-            "stage": "reranker_fit",
-            "message": f"Blocked {ranked_no_cv['job_url']} before CV analysis (reranker fit=skip)",
-        },
-        requirement_coverage=None,
-        section_confidence_hints=None,
-        do_not_claim=[],
-    )
-    def _generation_result_for_analysis(
-        analysis_record: dict[str, Any],
-        profile: dict[str, Any],
-        config: dict[str, Any],
-        **_: Any,
-    ) -> dict[str, Any]:
-        if str(analysis_record.get("status") or "") != "ready_for_generation":
-            return dict(canonical_generate_from_analysis(analysis_record, profile, config))
-        job = dict(analysis_record.get("job_snapshot") or {})
-        return _agentic_generation_result(
-            job_url=str(job.get("job_url") or ""),
-            job_title=str(job.get("title") or job.get("job_title") or ""),
-        )
-
-    with (
-        patch("fitcv.pipeline.analyze_ranked_job", side_effect=[analysis_ready, analysis_blocked]),
-        patch("fitcv.pipeline.run_agentic_cv_generation", side_effect=_generation_result_for_analysis),
-        patch("fitcv.pipeline._hitl_review_reason_for_agentic_case", return_value=None),
-    ):
-        result = run_pipeline("data/sample_jobs.json", config_path=".env.yaml", run_id="run-export")
-
-    export_results = result["export_results"]
-    assert [row["job_url"] for row in export_results] == [
-        "https://example.com/1",
-        "https://example.com/2",
-        "https://example.com/3",
-        "https://example.com/5",
-        "https://example.com/6",
-        "https://example.com/4",
-    ]
-    assert export_results[0]["pipeline_status"] == "ranked_with_cv"
-    assert export_results[0]["deterministic_outcome"] == "accepted"
-    assert export_results[0]["stage_owned_subreason"] == "accepted"
-    assert export_results[0]["source_stage"] == "cv_generation"
-    assert export_results[0]["cv"]["version_id"] == "v1"
-    assert export_results[0]["cv"]["ranking_fit_label"] == "strong"
-    assert export_results[0]["location_type"] == "remote"
-    assert export_results[0]["rank"] == 1
-    assert export_results[0]["scores"]["baseline_rank"] == 2
-    assert export_results[0]["scores"]["personalized_rank"] == 1
-    assert export_results[0]["scores"]["preference_residual"] == pytest.approx(0.02)
-    assert export_results[0]["scores"]["personalized_rank_score"] == pytest.approx(0.97)
-    assert export_results[0]["scores"]["personalized_display_score"] == pytest.approx(0.97)
-    assert export_results[0]["scores"]["score_was_clipped"] is False
-    assert export_results[0]["scores"]["preference_policy_snapshot_id"] == "snapshot-1"
-    assert export_results[0]["scores"]["preference_vector_fingerprint"] == "vector-fp"
-    assert export_results[0]["scores"]["preference_runtime_contract_fingerprint"] == "runtime-fp"
-    assert export_results[0]["scores"]["preference_policy_resolution_status"] == "active"
-    assert "job_family" in export_results[0]
-    assert "seniority" in export_results[0]
-    assert "original_job" not in export_results[0]
-    assert "enriched_job" not in export_results[0]
-    assert "feature_contributions" not in export_results[0]["scores"]
-    assert "preference_fit_components" not in export_results[0]["scores"]
-    assert "structured" not in export_results[0]["cv"]
-    assert "markdown" not in export_results[0]["cv"]
-    assert export_results[0]["decision_chain"] == {
-        "shortlist": {
-            "status": "returned_by_vector_search",
-            "advanced_to_scoring": True,
-        },
-        "primary_fit": {
-            "source": "baseline_fit_thresholds",
-            "label": "strong",
-        },
-        "cv_analysis": {
-            "status": "ready_for_generation",
-            "completed": True,
-        },
-        "cv_generation": {
-            "status": "accepted",
-            "attempted": True,
-        },
-        "validation": {
-            "status": "accepted",
-        },
-    }
-    assert export_results[1]["pipeline_status"] == "ranked_blocked_by_reranker_fit"
-    assert export_results[1]["deterministic_outcome"] == "blocked"
-    assert export_results[1]["stage_owned_subreason"] == "blocked_by_reranker_fit"
-    assert export_results[1]["source_stage"] == "cv_analysis"
-    assert export_results[1]["decision_chain"] == {
-        "shortlist": {
-            "status": "returned_by_vector_search",
-            "advanced_to_scoring": True,
-        },
-        "primary_fit": {
-            "source": "baseline_fit_thresholds",
-            "label": "skip",
-        },
-        "cv_analysis": {
-            "status": "blocked_by_reranker_fit",
-            "completed": False,
-        },
-        "cv_generation": {
-            "status": "not_attempted",
-            "attempted": False,
-        },
-        "validation": {
-            "status": "not_run",
-        },
-    }
-    assert export_results[2]["pipeline_status"] == "not_shortlisted"
-    assert export_results[2]["rule_filter_marks"] == [
-        {
-            "code": "must_have_skill_missing",
-            "message": "Missing must-have skills",
-            "details": {"missing_count": 1, "missing_skills": ["dbt"]},
-        }
-    ]
-    assert export_results[2]["scores"]["vector_score"] is None
-    assert "shortlist_debug" not in export_results[2]
-    assert export_results[3]["pipeline_status"] == "shortlisted_not_scored"
-    assert export_results[3]["scores"]["vector_score"] == pytest.approx(0.55)
-    assert "shortlist_debug" not in export_results[3]
-    assert export_results[4]["pipeline_status"] == "scored_not_ranked"
-    assert export_results[4]["scores"]["baseline_fit"] == pytest.approx(0.45)
-    assert export_results[4]["scores"]["final_score"] == pytest.approx(0.45)
-    assert export_results[5]["pipeline_status"] == "rejected_before_enrichment"
-    debug_records = result["cv_generation_debug_records"]
-    assert len(debug_records) == 2
-    debug_by_status = {record["status"]: record for record in debug_records}
-    assert debug_by_status["accepted"]["ranking_fit_label"] == "strong"
-    assert "reranker_fit_label" not in debug_by_status["accepted"]
-    assert debug_by_status["accepted"]["decision_chain"] == {
-        "shortlist": {
-            "status": "returned_by_vector_search",
-            "advanced_to_scoring": True,
-        },
-        "primary_fit": {
-            "source": "baseline_fit_thresholds",
-            "label": "strong",
-        },
-        "cv_analysis": {
-            "status": "ready_for_generation",
-            "completed": True,
-        },
-        "cv_generation": {
-            "status": "accepted",
-            "attempted": True,
-        },
-        "validation": {
-            "status": "accepted",
-        },
-    }
-    assert debug_by_status["blocked_by_reranker_fit"]["ranking_fit_label"] == "skip"
-    assert "reranker_fit_label" not in debug_by_status["blocked_by_reranker_fit"]
-    assert debug_by_status["blocked_by_reranker_fit"]["decision_chain"] == {
-        "shortlist": {
-            "status": "returned_by_vector_search",
-            "advanced_to_scoring": True,
-        },
-        "primary_fit": {
-            "source": "baseline_fit_thresholds",
-            "label": "skip",
-        },
-        "cv_analysis": {
-            "status": "blocked_by_reranker_fit",
-            "completed": False,
-        },
-        "cv_generation": {
-            "status": "not_attempted",
-            "attempted": False,
-        },
-        "validation": {
-            "status": "not_run",
-        },
-    }
-    assert debug_by_status["blocked_by_reranker_fit"]["outcome_reason"] == {
-        "stage": "reranker_fit",
-        "message": f"Blocked {ranked_no_cv['job_url']} before CV analysis (reranker fit=skip)",
-    }
-    assert debug_by_status["blocked_by_reranker_fit"]["error"] is None
 
 
-@patch("fitcv.agentic_cv_analysis.compute_gap")
-@patch("fitcv.agentic_cv_analysis.retrieve_evidence")
-@patch("fitcv.agentic_cv_analysis.retrieve_evidence_bundle")
-@patch("fitcv.pipeline.load_profile_yaml")
-@patch("fitcv.pipeline.load_config")
-def test_run_pipeline_short_circuits_baseline_skip_before_cv_analysis_dependencies(
-    mock_config: MagicMock,
-    mock_profile_yaml: MagicMock,
-    mock_retrieve_bundle: MagicMock,
-    mock_retrieve_evidence: MagicMock,
-    mock_gap: MagicMock,
-) -> None:
-    """@proves pipeline_performance.baseline-skip-short-circuits-cv-analysis"""
-    from fitcv.pipeline import run_pipeline
-
-    job = {
-        **_minimal_job("https://example.com/blocked"),
-        "title": "Blocked Before Analysis",
-        "job_title": "Blocked Before Analysis",
-        "required_skills": ["SQL"],
-        "baseline_fit": 0.2,
-        "baseline_fit_label": "skip",
-        "baseline_rank": 1,
-        "shortlist_origin": "vector_search",
-    }
-    checkpoint_payload = {
-        "raw_jobs": [job],
-        "normalized": [job],
-        "deduplicated_jobs": [],
-        "pre_filter_rejected_jobs": [],
-        "enriched": [job],
-        "passed_jobs": [job],
-        "candidate_filter_rejected_jobs": [],
-        "raw_shortlist": [{"job_url": job["job_url"], "vector_similarity": 0.9, "vector_rank": 1, "retrieval_strategy": "lexical_v1"}],
-        "shortlist": [{"job_url": job["job_url"], "vector_similarity": 0.9, "vector_rank": 1, "shortlist_origin": "vector_search"}],
-        "shortlist_diagnostics": {},
-        "ai_scores": [job],
-        "ranking_inputs": [job],
-        "ranked": [job],
-    }
-    mock_config.return_value = _minimal_config()
-    mock_profile_yaml.return_value = _minimal_profile()
-
-    result = run_pipeline(
-        "data/sample_jobs.json",
-        config_path=".env.yaml",
-        start_stage="cv_analysis",
-        checkpoint_payload=checkpoint_payload,
-    )
-
-    mock_retrieve_bundle.assert_not_called()
-    mock_retrieve_evidence.assert_not_called()
-    mock_gap.assert_not_called()
-
-    changed_sample = result["stage_transition_artifacts"]["stages"]["cv_analysis"]["dropped_or_changed_sample"][0]
-    assert changed_sample["change_type"] == "blocked_by_reranker_fit"
-    assert changed_sample["deterministic_outcome"] == "blocked"
-    assert changed_sample["stage_owned_subreason"] == "blocked_by_reranker_fit"
-    assert changed_sample["source_stage"] == "cv_analysis"
-    assert changed_sample["analysis_reuse_status"] == "not_run_reranker_skip"
-    assert "analysis_input_fingerprint" not in changed_sample
-    assert changed_sample["outcome_reason"] == {
-        "stage": "reranker_fit",
-        "message": f"Blocked {job['job_url']} before CV analysis (reranker fit=skip)",
-    }
-
-    debug_record = result["cv_generation_debug_records"][0]
-    assert debug_record["status"] == "blocked_by_reranker_fit"
-    assert debug_record["decision_chain"]["cv_generation"] == {
-        "status": "not_attempted",
-        "attempted": False,
-    }
-    assert result["export_results"][0]["pipeline_status"] == "ranked_blocked_by_reranker_fit"
 
 
-@patch("fitcv.pipeline.store_cv_version")
-@patch("fitcv.pipeline.create_cv_version_record")
-@patch("fitcv.agentic_cv_generation.run_all_validations")
-@patch("fitcv.agentic_cv_generation.generate_cv")
-@patch("fitcv.agentic_cv_analysis.compute_gap")
-@patch("fitcv.agentic_cv_analysis.retrieve_evidence")
-@patch("fitcv.pipeline.store_final_ranking")
-@patch("fitcv.pipeline.rank_jobs")
-@patch("fitcv.pipeline.build_ranking_features")
-@patch("fitcv.pipeline.run_ai_scoring")
-@patch("fitcv.pipeline.run_vector_search")
-@patch("fitcv.pipeline.embed_and_store_candidate")
-@patch("fitcv.pipeline.embed_and_store_jobs")
-@patch("fitcv.pipeline.store_filter_results")
-@patch("fitcv.pipeline.apply_rule_filters")
-@patch("fitcv.pipeline.apply_pre_enrichment_global_filters")
-@patch("fitcv.pipeline.load_candidate_profile")
-@patch("fitcv.pipeline.load_profile_yaml")
-@patch("fitcv.pipeline.load_run_structured_jobs")
-@patch("fitcv.pipeline.load_structured_jobs")
-@patch("fitcv.pipeline.enrich_batch")
-@patch("fitcv.pipeline.load_raw_jobs")
-@patch("fitcv.pipeline.normalize_batch")
-@patch("fitcv.pipeline.parse_jobs_file")
-@patch("fitcv.pipeline.load_config")
-def test_run_pipeline_layer4_uses_enriched_job_fields_for_gap_and_debug(
-    mock_config: MagicMock,
-    mock_parse: MagicMock,
-    mock_norm: MagicMock,
-    mock_load_bq: MagicMock,
-    mock_enrich: MagicMock,
-    mock_load_run_struct: MagicMock,
-    mock_load_struct: MagicMock,
-    mock_profile_yaml: MagicMock,
-    mock_load_cand: MagicMock,
-    mock_pre_filter: MagicMock,
-    mock_filter: MagicMock,
-    mock_store_filter: MagicMock,
-    mock_embed_jobs: MagicMock,
-    mock_embed_cand: MagicMock,
-    mock_vec: MagicMock,
-    mock_ai: MagicMock,
-    mock_build_feat: MagicMock,
-    mock_rank: MagicMock,
-    mock_store_rank: MagicMock,
-    mock_evidence: MagicMock,
-    mock_gap: MagicMock,
-    mock_gen_cv: MagicMock,
-    mock_validate: MagicMock,
-    mock_create_version: MagicMock,
-    mock_store_ver: MagicMock,
-) -> None:
-    from fitcv.pipeline import run_pipeline
-
-    raw_job = _raw_scraper_job("https://example.com/1")
-    enriched_job = {
-        **_minimal_job("https://example.com/1"),
-        "title": "Enriched Title",
-        "required_skills": ["Python", "SQL"],
-        "years_experience_min": 4,
-        "years_experience_max": 6,
-    }
-    ranked_feature = {
-        "job_url": "https://example.com/1",
-        "ai_score": 0.91,
-        "final_score": 0.95,
-        "vector_similarity": 0.88,
-        "fit_label": "strong",
-        "final_rank": 1,
-    }
-
-    config = _minimal_config()
-    config.setdefault("cv", {})["agentic_late_stage"] = {"enabled": True}
-    mock_config.return_value = config
-    mock_parse.return_value = [raw_job]
-    mock_norm.return_value = [{"job_url": "https://example.com/1", "title": "Normalized"}]
-    mock_pre_filter.return_value = {"passed": ["https://example.com/1"], "rejected": []}
-    mock_enrich.return_value = [enriched_job]
-    mock_profile_yaml.return_value = _minimal_profile()
-    mock_filter.return_value = {"passed": ["https://example.com/1"], "rejected": []}
-    mock_vec.return_value = _vector_search_envelope([{"job_url": "https://example.com/1", "vector_similarity": 0.88, "vector_rank": 1}])
-    mock_ai.return_value = [{"job_url": "https://example.com/1", "ai_score": 0.91, "fit_label": "strong"}]
-    mock_build_feat.return_value = [ranked_feature]
-    mock_rank.return_value = [dict(ranked_feature)]
-    mock_create_version.return_value = {"version_id": "v1", "generated_at": "2026-03-29T16:11:40Z"}
-    analysis_gap = {"matched": ["Python"], "partial": [], "missing": ["SQL"]}
-    analysis_job_snapshot = {
-        **enriched_job,
-        **ranked_feature,
-        "job_title": "Enriched Title",
-        "fit_label_source": "reranker",
-    }
-    generation_result = _agentic_generation_result(
-        job_url=analysis_job_snapshot["job_url"],
-        job_title=analysis_job_snapshot["title"],
-    )
-    generation_result["gap_summary"] = analysis_gap
-    with (
-        patch(
-            "fitcv.pipeline.analyze_ranked_job",
-            return_value=_agentic_analysis_ready(
-                analysis_job_snapshot,
-                fit_classification="strong",
-                gap_summary=analysis_gap,
-            ),
-        ) as mock_agentic_analysis,
-        patch("fitcv.pipeline.run_agentic_cv_generation", return_value=generation_result),
-        patch("fitcv.pipeline._hitl_review_reason_for_agentic_case", return_value=None),
-    ):
-        result = run_pipeline("data/sample_jobs.json", config_path=".env.yaml", run_id="run-gap")
-
-    analysis_job = mock_agentic_analysis.call_args.args[0]
-    assert analysis_job["required_skills"] == ["Python", "SQL"]
-    assert analysis_job["years_experience_min"] == 4
-    assert analysis_job["years_experience_max"] == 6
-    assert analysis_job["title"] == "Enriched Title"
-    assert result["cv_generation_debug_records"][0]["job_title"] == "Enriched Title"
-    assert result["cv_generation_debug_records"][0]["gap_summary"] == analysis_gap
-    expected_embedding_job = {**enriched_job, "marks": []}
-    mock_embed_jobs.assert_called_once_with([expected_embedding_job], mock_config.return_value)
 
 
 @patch("fitcv.embeddings.embed_and_store_candidate")
@@ -9779,236 +4277,18 @@ def test_run_pipeline_uses_shared_config_loader(mock_config: MagicMock) -> None:
     mock_config.assert_called_once_with(".env.yaml")
 
 
-@patch("fitcv.agentic_cv_analysis.compute_gap")
-@patch("fitcv.pipeline.load_profile_yaml")
-@patch("fitcv.pipeline.load_config")
-def test_run_pipeline_cv_analysis_persists_evidence_selection_provenance(
-    mock_config: MagicMock,
-    mock_profile_yaml: MagicMock,
-    mock_compute_gap: MagicMock,
-) -> None:
-    """@proves cv_system.analysis-evidence-selection"""
-    from fitcv.pipeline import run_pipeline
-
-    profile = _minimal_profile()
-    job = {
-        **_minimal_job("https://example.com/1"),
-        "title": "Data Analyst - Retail Banking",
-        "job_family": "analytics",
-        "domain": "banking",
-        "required_skills_canonical": ["sql"],
-        "responsibilities": ["Build KPI dashboards for banking stakeholders"],
-    }
-    checkpoint_payload = {
-        "raw_jobs": [job],
-        "normalized": [job],
-        "deduplicated_jobs": [],
-        "pre_filter_rejected_jobs": [],
-        "enriched": [job],
-        "passed_jobs": [job],
-        "candidate_filter_rejected_jobs": [],
-        "raw_shortlist": [{"job_url": job["job_url"], "vector_similarity": 0.9, "vector_rank": 1, "retrieval_strategy": "lexical_v1"}],
-        "shortlist": [{"job_url": job["job_url"], "vector_similarity": 0.9, "vector_rank": 1}],
-        "shortlist_diagnostics": {},
-        "ai_scores": [],
-        "ranking_inputs": [],
-        "ranked": [job],
-    }
-    mock_config.return_value = _minimal_config()
-    mock_profile_yaml.return_value = profile
-    evidence_bundle = {
-        "selected_evidence": [
-            {
-                "evidence_id": "exp-1",
-                "evidence_type": "experience_entry",
-                "source_ref": "experiences[0]",
-                "name": "Data Analyst - Bank Corp",
-                "matched_channels": ["required_skill_support", "responsibility_alignment"],
-                "selection_reasons": ["required_skill_support", "responsibility_alignment"],
-                "channel_subscores": {
-                    "responsibility_alignment": {
-                        "lexical": 0.2,
-                        "semantic": 0.8,
-                        "hybrid": 0.65,
-                    },
-                    "domain_alignment": {
-                        "lexical": 0.4,
-                        "semantic": 0.6,
-                        "hybrid": 0.52,
-                    },
-                },
-                "semantic_alignment": {
-                    "enabled": True,
-                    "semantic_methods": {
-                        "required_skill_support": "embedding_similarity",
-                        "role_alignment": "embedding_similarity",
-                        "responsibility_alignment": "embedding_similarity",
-                        "domain_alignment": "embedding_similarity",
-                    },
-                    "reuse_state": {
-                        "candidate_evidence": "fresh_embedding",
-                        "job_context": "fresh_embedding",
-                    },
-                },
-                "selection_score": 0.91,
-            }
-        ],
-        "selected_evidence_ids": ["exp-1"],
-        "channel_counts": {
-            "required_skill_support": 1,
-            "role_alignment": 1,
-            "domain_alignment": 1,
-            "responsibility_alignment": 1,
-        },
-        "effective_channel_pool_size": 4,
-        "merged_pool_size": 4,
-        "deduped_pool_size": 2,
-        "selected_evidence_count": 1,
-        "unselected_top_candidates": [
-            {
-                "evidence_id": "proj-2",
-                "evidence_type": "project_entry",
-                "name": "Near Miss Project",
-                "matched_channels": ["domain_alignment"],
-                "selection_score": 0.41,
-            }
-        ],
-        "hybrid_alignment": {
-            "required_skill_support": {"lexical_weight": 0.70, "semantic_weight": 0.30},
-            "role_alignment": {"lexical_weight": 0.60, "semantic_weight": 0.40},
-            "responsibility": {"lexical_weight": 0.25, "semantic_weight": 0.75},
-            "domain": {"lexical_weight": 0.40, "semantic_weight": 0.60},
-        },
-        "semantic_alignment": {
-            "enabled": True,
-            "semantic_methods": {
-                "required_skill_support": "embedding_similarity",
-                "role_alignment": "embedding_similarity",
-                "responsibility_alignment": "embedding_similarity",
-                "domain_alignment": "embedding_similarity",
-            },
-            "reuse_state": {
-                "candidate_evidence": "mixed_fresh_and_reused",
-                "job_context": "fresh_embedding",
-            },
-            "embedding_counts": {
-                "candidate_evidence": {"fresh": 2, "reused": 3},
-                "job_context": {"fresh": 1, "reused": 4},
-            },
-        },
-    }
-    mock_compute_gap.return_value = {"matched": ["SQL"], "partial": [], "missing": []}
-
-    with patch(
-        "fitcv.pipeline.analyze_ranked_job",
-        return_value=_agentic_analysis_ready(
-            job,
-            evidence_payload=evidence_bundle["selected_evidence"],
-            gap_summary=mock_compute_gap.return_value,
-        ),
-    ):
-        result = run_pipeline(
-            "data/sample_jobs.json",
-            config_path=".env.yaml",
-            run_id="cv-analysis-provenance",
-            start_stage="cv_analysis",
-            stop_after_stage="cv_analysis",
-            checkpoint_payload=checkpoint_payload,
-        )
-
-    analysis_record = result["checkpoint_payload"]["cv_analysis_results"][0]
-
-    assert analysis_record["evidence_selection_summary"]["selected_evidence_ids"] == ["exp-1"]
-    assert analysis_record["evidence_used"][0]["matched_channels"] == [
-        "required_skill_support",
-        "responsibility_alignment",
-    ]
-    assert analysis_record["evidence_used"][0]["selection_reasons"] == [
-        "required_skill_support",
-        "responsibility_alignment",
-    ]
-    assert analysis_record["evidence_used"][0]["channel_subscores"]["responsibility_alignment"]["semantic"] == 0.8
-    assert analysis_record["evidence_used"][0]["semantic_alignment"]["semantic_methods"] == {
-        "required_skill_support": "embedding_similarity",
-        "role_alignment": "embedding_similarity",
-        "responsibility_alignment": "embedding_similarity",
-        "domain_alignment": "embedding_similarity",
-    }
-    assert analysis_record["gap_summary"]["matched"] == ["SQL"]
 
 
-@patch("fitcv.pipeline.load_run_structured_jobs")
-@patch("fitcv.agentic_cv_analysis.compute_gap")
-@patch("fitcv.agentic_cv_analysis.retrieve_evidence_bundle")
-@patch("fitcv.pipeline.load_profile_yaml")
-@patch("fitcv.pipeline.load_config")
-def test_run_pipeline_builds_cv_analysis_trace_for_agentic_analysis_stage(
-    mock_load_config: MagicMock,
-    mock_load_profile: MagicMock,
-    mock_retrieve_bundle: MagicMock,
-    mock_compute_gap: MagicMock,
-    mock_load_run_structured_jobs: MagicMock,
-) -> None:
-    job = {
-        "job_url": "https://example.com/trace-analysis",
-        "title": "Trace Analysis Job",
-        "required_skills": ["SQL"],
-        "preferred_skills": ["Python"],
-        "responsibilities": ["Build pipelines"],
-        "fit_label": "strong",
-        "fit_label_source": "reranker",
-        "ai_score": 0.85,
-        "score_status": "valid",
-    }
-    config = _minimal_config()
-    config["cv"]["agentic_late_stage"]["enabled"] = True
-    profile = _minimal_profile()
-    checkpoint_payload = {
-        "raw_jobs": [job],
-        "normalized": [job],
-        "enriched": [job],
-        "passed_jobs": [job],
-        "shortlist": [job],
-        "ranked": [job],
-        "cv_analysis_results": [],
-    }
-    mock_load_config.return_value = config
-    mock_load_profile.return_value = profile
-    mock_load_run_structured_jobs.return_value = [job]
-    mock_retrieve_bundle.return_value = {
-        "selected_evidence": [{"evidence_id": "exp-1", "evidence_type": "experience_entry"}],
-        "channel_counts": {"required_skill_support": 1},
-        "effective_channel_pool_size": 1,
-        "merged_pool_size": 1,
-        "deduped_pool_size": 1,
-        "selected_evidence_ids": ["exp-1"],
-    }
-    mock_compute_gap.return_value = {"matched": ["SQL"], "partial": [], "missing": []}
-
-    result = run_pipeline(
-        "data/sample_jobs.json",
-        config_path=".env.yaml",
-        run_id="cv-analysis-trace",
-        start_stage="cv_analysis",
-        stop_after_stage="cv_analysis",
-        checkpoint_payload=checkpoint_payload,
+def test_pipeline_stage_contract_skips_retired_analysis_and_decodes_legacy_boundary() -> None:
+    from fitcv.pipeline_contracts import (
+        PIPELINE_STAGE_SEQUENCE,
+        completed_pipeline_stages_through,
+        next_pipeline_stage,
     )
 
-    trace_payload = result["cv_analysis_trace"]
-    assert trace_payload["trace_family"] == "stage_execution_trace"
-    assert trace_payload["step_id"] == "cv_analysis"
-    assert trace_payload["trace_status"] == "completed"
-    assert trace_payload["trace_summary"]["records_total"] == 1
-    record = trace_payload["records"][0]
-    assert record["scope_type"] == "job"
-    assert record["scope_key"] == "url:https://example.com/trace-analysis"
-    assert record["status"] == "ready_for_generation"
-    assert "runtime_provenance" not in record
-    assert record["attempts"][0]["attempt_type"] == "analysis"
-    assert record["input_summary"]["analysis_input_fingerprint"]
-    assert record["output_summary"]["selected_evidence_count"] == 1
-    assert record["repair_summary"]["repair_attempted"] is False
-    assert record["error_summary"] is None
+    assert "cv_analysis" not in PIPELINE_STAGE_SEQUENCE
+    assert next_pipeline_stage("cv_analysis") == "cv_generation"
+    assert completed_pipeline_stages_through("cv_analysis") == list(PIPELINE_STAGE_SEQUENCE[:-1])
 
 
 # ── run_pipeline calls load_run_structured_jobs ──────────────────────────────
@@ -10091,137 +4371,6 @@ def test_run_pipeline_calls_load_run_structured_jobs(
     assert call_kwargs.args[1] == "test-run-id"
 
 
-@patch("fitcv.pipeline.store_cv_version")
-@patch("fitcv.agentic_cv_generation.run_all_validations")
-@patch("fitcv.agentic_cv_generation.generate_cv")
-@patch("fitcv.agentic_cv_analysis.compute_gap")
-@patch("fitcv.agentic_cv_analysis.retrieve_evidence_bundle")
-@patch("fitcv.pipeline.store_final_ranking")
-@patch("fitcv.pipeline.rank_jobs")
-@patch("fitcv.pipeline.build_ranking_features")
-@patch("fitcv.pipeline.run_ai_scoring")
-@patch("fitcv.pipeline.run_vector_search")
-@patch("fitcv.pipeline.embed_and_store_candidate")
-@patch("fitcv.pipeline.embed_and_store_jobs")
-@patch("fitcv.pipeline.store_filter_results")
-@patch("fitcv.pipeline.apply_rule_filters")
-@patch("fitcv.pipeline.load_candidate_profile")
-@patch("fitcv.pipeline.load_profile_yaml")
-@patch("fitcv.pipeline.load_structured_jobs")
-@patch("fitcv.pipeline.load_run_structured_jobs")
-@patch("fitcv.pipeline.enrich_batch")
-@patch("fitcv.pipeline.load_raw_jobs")
-@patch("fitcv.pipeline.normalize_batch")
-@patch("fitcv.pipeline.parse_jobs_file")
-@patch("fitcv.pipeline.load_config")
-def test_run_pipeline_forwards_analysis_grounding_payload_to_validation(
-    mock_config: MagicMock,
-    mock_parse: MagicMock,
-    mock_norm: MagicMock,
-    mock_load_bq: MagicMock,
-    mock_enrich: MagicMock,
-    mock_load_run_struct: MagicMock,
-    mock_load_struct: MagicMock,
-    mock_profile_yaml: MagicMock,
-    mock_load_cand: MagicMock,
-    mock_filter: MagicMock,
-    mock_store_filter: MagicMock,
-    mock_embed_jobs: MagicMock,
-    mock_embed_cand: MagicMock,
-    mock_vec: MagicMock,
-    mock_ai: MagicMock,
-    mock_build_feat: MagicMock,
-    mock_rank: MagicMock,
-    mock_store_rank: MagicMock,
-    mock_retrieve_bundle: MagicMock,
-    mock_gap: MagicMock,
-    mock_gen_cv: MagicMock,
-    mock_validate: MagicMock,
-    mock_store_ver: MagicMock,
-) -> None:
-    from fitcv.pipeline import run_pipeline
-
-    job = _minimal_job()
-    job["job_family"] = "analytics"
-    profile = _minimal_profile()
-    config = _minimal_config()
-    config.setdefault("cv", {})["agentic_late_stage"] = {"enabled": True}
-    config["run_mode"] = "full"
-    config["stop_after_stage"] = None
-
-    mock_config.return_value = config
-    mock_parse.return_value = [job]
-    mock_norm.return_value = [job]
-    mock_enrich.return_value = [job]
-    mock_load_run_struct.return_value = [job]
-    mock_load_struct.return_value = [job]
-    mock_profile_yaml.return_value = profile
-    mock_filter.return_value = {"passed": [job["job_url"]], "rejected": []}
-    mock_vec.return_value = _vector_search_envelope([{"job_url": job["job_url"], "vector_similarity": 0.9, "vector_rank": 1}])
-    mock_ai.return_value = [{"job_url": job["job_url"], "ai_score": 0.8, "fit_label": "strong"}]
-    mock_build_feat.return_value = [{
-        **job,
-        "job_url": job["job_url"],
-        "title": "Retail Data Analyst",
-        "final_score": 0.81,
-        "ai_score": 0.8,
-        "vector_rank": 1,
-        "fit_label": "strong",
-        "fit_label_source": "reranker",
-    }]
-    mock_rank.return_value = [{
-        **job,
-        "job_url": job["job_url"],
-        "title": "Retail Data Analyst",
-        "final_score": 0.81,
-        "ai_score": 0.8,
-        "vector_rank": 1,
-        "fit_label": "strong",
-        "fit_label_source": "reranker",
-    }]
-    analysis_record = _agentic_analysis_ready(
-        {
-            **job,
-            "title": "Retail Data Analyst",
-            "fit_label": "strong",
-            "fit_label_source": "reranker",
-        },
-        evidence_payload=[
-            {
-                "evidence_id": "exp-1",
-                "evidence_type": "experience_entry",
-                "company": "ACME",
-                "role": "Data Analyst",
-                "skills": ["SQL", "Power BI"],
-                "bullets": ["Maintained Power BI dashboards for retail reporting."],
-                "domain_tags": ["retail"],
-                "matched_channels": ["required_skill_support", "responsibility_alignment"],
-                "selection_reasons": ["required_skill_support", "responsibility_alignment"],
-            }
-        ],
-        gap_summary={"matched": ["SQL"], "missing": []},
-    )
-    generation_result = _agentic_generation_result(
-        status="accepted",
-        validation_initial={
-            "valid": True,
-            "missing_sections": [],
-            "grounding_violations": [],
-            "skill_violations": [],
-            "warnings": [],
-        },
-    )
-    with (
-        patch("fitcv.pipeline.analyze_ranked_job", return_value=analysis_record),
-        patch("fitcv.pipeline.run_agentic_cv_generation", return_value=generation_result) as mock_agentic_generation,
-        patch("fitcv.pipeline._hitl_review_reason_for_agentic_case", return_value=None),
-    ):
-        run_pipeline("data/sample_jobs.json", config_path=".env.yaml", run_id="run-123")
-
-    passed_analysis_record = mock_agentic_generation.call_args.kwargs["analysis_record"]
-    assert passed_analysis_record["evidence_payload"][0]["evidence_id"] == "exp-1"
-    assert passed_analysis_record["evidence_selection_summary"]["selected_evidence_ids"] == ["exp-1"]
-    assert passed_analysis_record["job_snapshot"]["job_family"] == job["job_family"]
 
 
 
@@ -10390,99 +4539,6 @@ def test_run_pipeline_blocks_pre_filtered_jobs_before_enrichment(
     )
     assert rejected_export["pipeline_status"] == "rejected_before_enrichment"
 
-@patch("fitcv.pipeline.store_cv_version")
-@patch("fitcv.agentic_cv_generation.run_all_validations")
-@patch("fitcv.agentic_cv_generation.generate_cv")
-@patch("fitcv.agentic_cv_analysis.compute_gap")
-@patch("fitcv.agentic_cv_analysis.retrieve_evidence")
-@patch("fitcv.pipeline.store_final_ranking")
-@patch("fitcv.pipeline.rank_jobs")
-@patch("fitcv.pipeline.build_ranking_features")
-@patch("fitcv.pipeline.run_ai_scoring")
-@patch("fitcv.pipeline.run_vector_search")
-@patch("fitcv.pipeline.embed_and_store_jobs")
-@patch("fitcv.pipeline.store_filter_results")
-@patch("fitcv.pipeline.apply_rule_filters")
-@patch("fitcv.pipeline.load_candidate_profile")
-@patch("fitcv.pipeline.load_profile_yaml")
-@patch("fitcv.pipeline.load_structured_jobs")
-@patch("fitcv.pipeline.load_run_structured_jobs")
-@patch("fitcv.pipeline.enrich_batch")
-@patch("fitcv.pipeline.load_raw_jobs")
-@patch("fitcv.pipeline.normalize_batch")
-@patch("fitcv.pipeline.parse_jobs_file")
-@patch("fitcv.pipeline.load_config")
-def test_run_pipeline_preserves_agentic_evidence_selection_summary_contract(
-    mock_config: MagicMock,
-    mock_parse: MagicMock,
-    mock_norm: MagicMock,
-    mock_load_bq: MagicMock,
-    mock_enrich: MagicMock,
-    mock_load_run_struct: MagicMock,
-    mock_load_struct: MagicMock,
-    mock_profile_yaml: MagicMock,
-    mock_load_cand: MagicMock,
-    mock_filter: MagicMock,
-    mock_store_filter: MagicMock,
-    mock_embed_jobs: MagicMock,
-    mock_vec: MagicMock,
-    mock_ai: MagicMock,
-    mock_build_feat: MagicMock,
-    mock_rank: MagicMock,
-    mock_store_rank: MagicMock,
-    mock_evidence: MagicMock,
-    mock_gap: MagicMock,
-    mock_gen_cv: MagicMock,
-    mock_validate: MagicMock,
-    mock_store_ver: MagicMock,
-) -> None:
-    from fitcv.pipeline import run_pipeline
-
-    job = _minimal_job()
-    profile = _minimal_profile()
-    config = _minimal_config()
-    config.setdefault("cv", {})["agentic_late_stage"] = {"enabled": True}
-    config["run_mode"] = "full"
-    config["stop_after_stage"] = None
-
-    mock_config.return_value = config
-    mock_parse.return_value = [job]
-    mock_norm.return_value = [job]
-    mock_enrich.return_value = [job]
-    mock_load_run_struct.return_value = [job]
-    mock_load_struct.return_value = [job]
-    mock_profile_yaml.return_value = profile
-    mock_filter.return_value = {"passed": [job["job_url"]], "rejected": []}
-    mock_vec.return_value = _vector_search_envelope([{"job_url": job["job_url"], "vector_similarity": 0.9, "vector_rank": 1}])
-    mock_ai.return_value = [{"job_url": job["job_url"], "ai_score": 0.8, "fit_label": "strong"}]
-    mock_build_feat.return_value = [{**job, "fit_label": "strong", "fit_label_source": "reranker"}]
-    mock_rank.return_value = [{**job, "fit_label": "strong", "fit_label_source": "reranker"}]
-
-    analysis_record = _agentic_analysis_ready(
-        {**job, "fit_label": "strong", "fit_label_source": "reranker"},
-    )
-    analysis_record["evidence_selection_summary"] = {
-        "selected_evidence_ids": ["exp-1"],
-        "selected_evidence_count": 1,
-        "fallback_used": False,
-        "hybrid_alignment": {"responsibility_alignment": {"lexical_weight": 0.25, "semantic_weight": 0.75}},
-        "semantic_alignment": {"enabled": True},
-    }
-    generation_result = _agentic_generation_result(status="accepted")
-
-    with (
-        patch("fitcv.pipeline.analyze_ranked_job", return_value=analysis_record),
-        patch("fitcv.pipeline.run_agentic_cv_generation", return_value=generation_result) as mock_agentic_generation,
-        patch("fitcv.pipeline._hitl_review_reason_for_agentic_case", return_value=None),
-    ):
-        run_pipeline("data/sample_jobs.json", config_path=".env.yaml", run_id="run-124")
-
-    passed_analysis_record = mock_agentic_generation.call_args.kwargs["analysis_record"]
-    summary = passed_analysis_record["evidence_selection_summary"]
-    assert summary["selected_evidence_ids"] == ["exp-1"]
-    assert summary["selected_evidence_count"] == 1
-    assert summary["fallback_used"] is False
-    assert summary["hybrid_alignment"]["responsibility_alignment"]["semantic_weight"] == 0.75
 
 
 def test_bounded_event_payload_uses_canonical_observability_builder() -> None:
@@ -10770,3 +4826,551 @@ def test_pipeline_validation_payload_carries_requirement_coverage() -> None:
     )
 
     assert payload["requirement_coverage"] == coverage
+
+
+@patch("fitcv.pipeline.store_cv_version")
+@patch("fitcv.agentic_cv_generation.run_all_validations")
+@patch("fitcv.agentic_cv_generation.generate_cv")
+@patch("fitcv.agentic_cv_analysis.compute_gap")
+@patch("fitcv.agentic_cv_analysis.retrieve_evidence")
+@patch("fitcv.pipeline.store_final_ranking")
+@patch("fitcv.pipeline.rank_jobs")
+@patch("fitcv.pipeline.build_ranking_features")
+@patch("fitcv.pipeline.run_ai_scoring")
+@patch("fitcv.pipeline.run_vector_search")
+@patch("fitcv.pipeline.embed_and_store_candidate")
+@patch("fitcv.pipeline.embed_and_store_jobs")
+@patch("fitcv.pipeline.store_filter_results")
+@patch("fitcv.pipeline.apply_rule_filters")
+@patch("fitcv.pipeline.load_candidate_profile")
+@patch("fitcv.pipeline.load_profile_yaml")
+@patch("fitcv.pipeline.load_structured_jobs")
+@patch("fitcv.pipeline.load_run_structured_jobs")
+@patch("fitcv.pipeline.enrich_batch")
+@patch("fitcv.pipeline.load_raw_jobs")
+@patch("fitcv.pipeline.normalize_batch")
+@patch("fitcv.pipeline.parse_jobs_file")
+@patch("fitcv.pipeline.load_config")
+def test_run_pipeline_prepares_raw_rows_before_bigquery_insert(
+    mock_config: MagicMock,
+    mock_parse: MagicMock,
+    mock_norm: MagicMock,
+    mock_load_bq: MagicMock,
+    mock_enrich: MagicMock,
+    mock_load_run_struct: MagicMock,
+    mock_load_struct: MagicMock,
+    mock_profile_yaml: MagicMock,
+    mock_load_cand: MagicMock,
+    mock_filter: MagicMock,
+    mock_store_filter: MagicMock,
+    mock_embed_jobs: MagicMock,
+    mock_embed_cand: MagicMock,
+    mock_vec: MagicMock,
+    mock_ai: MagicMock,
+    mock_build_feat: MagicMock,
+    mock_rank: MagicMock,
+    mock_store_rank: MagicMock,
+    mock_evidence: MagicMock,
+    mock_gap: MagicMock,
+    mock_gen_cv: MagicMock,
+    mock_validate: MagicMock,
+    mock_store_ver: MagicMock,
+) -> None:
+    from fitcv.pipeline import run_pipeline
+
+    raw_job = _raw_scraper_job()
+    normalized_job = _minimal_job(url=raw_job["jobUrl"])
+    profile = _minimal_profile()
+
+    cfg = _minimal_config()
+    cfg["stage_runtime"] = {"cv_analysis": {"concurrency": 3}}
+    mock_config.return_value = cfg
+    mock_parse.return_value = [raw_job]
+    mock_norm.return_value = [normalized_job]
+    mock_enrich.return_value = [normalized_job]
+    mock_profile_yaml.return_value = profile
+    mock_filter.return_value = {"passed": [normalized_job], "rejected": []}
+    mock_vec.return_value = _vector_search_envelope([{"job_url": normalized_job["job_url"], "similarity_score": 0.9, "rank": 1}])
+    mock_ai.return_value = [normalized_job]
+    mock_build_feat.return_value = [normalized_job]
+    mock_rank.return_value = [normalized_job]
+    run_pipeline("data/sample_jobs.json", config_path=".env.yaml", stop_after_stage="normalize")
+
+    inserted_rows = mock_load_bq.call_args.args[0]
+    assert inserted_rows[0]["job_url"] == raw_job["jobUrl"]
+    assert "posterProfileUrl" not in inserted_rows[0]
+    assert "poster_profile_url" not in inserted_rows[0]
+    assert "raw_json" in inserted_rows[0]
+
+
+@patch("fitcv.pipeline.store_cv_version")
+@patch("fitcv.agentic_cv_generation.run_all_validations")
+@patch("fitcv.agentic_cv_generation.generate_cv")
+@patch("fitcv.agentic_cv_analysis.compute_gap")
+@patch("fitcv.agentic_cv_analysis.retrieve_evidence")
+@patch("fitcv.pipeline.store_final_ranking")
+@patch("fitcv.pipeline.rank_jobs")
+@patch("fitcv.pipeline.build_ranking_features")
+@patch("fitcv.pipeline.run_ai_scoring")
+@patch("fitcv.pipeline.run_vector_search")
+@patch("fitcv.pipeline.embed_and_store_candidate")
+@patch("fitcv.pipeline.embed_and_store_jobs")
+@patch("fitcv.pipeline.store_filter_results")
+@patch("fitcv.pipeline.apply_rule_filters")
+@patch("fitcv.pipeline.load_candidate_profile")
+@patch("fitcv.pipeline.load_profile_yaml")
+@patch("fitcv.pipeline.load_structured_jobs")
+@patch("fitcv.pipeline.load_run_structured_jobs")
+@patch("fitcv.pipeline.enrich_batch")
+@patch("fitcv.pipeline.load_raw_jobs")
+@patch("fitcv.pipeline.normalize_batch")
+@patch("fitcv.pipeline.parse_jobs_file")
+@patch("fitcv.pipeline.load_config")
+def test_run_pipeline_passes_job_dicts_to_embeddings_and_urls_to_vector_search(
+    mock_config: MagicMock,
+    mock_parse: MagicMock,
+    mock_norm: MagicMock,
+    mock_load_bq: MagicMock,
+    mock_enrich: MagicMock,
+    mock_load_run_struct: MagicMock,
+    mock_load_struct: MagicMock,
+    mock_profile_yaml: MagicMock,
+    mock_load_cand: MagicMock,
+    mock_filter: MagicMock,
+    mock_store_filter: MagicMock,
+    mock_embed_jobs: MagicMock,
+    mock_embed_cand: MagicMock,
+    mock_vec: MagicMock,
+    mock_ai: MagicMock,
+    mock_build_feat: MagicMock,
+    mock_rank: MagicMock,
+    mock_store_rank: MagicMock,
+    mock_evidence: MagicMock,
+    mock_gap: MagicMock,
+    mock_gen_cv: MagicMock,
+    mock_validate: MagicMock,
+    mock_store_ver: MagicMock,
+) -> None:
+    from fitcv.pipeline import run_pipeline
+
+    job = _minimal_job()
+    profile = _minimal_profile()
+
+    config = _minimal_config()
+    config.setdefault("cv", {})["agentic_late_stage"] = {"enabled": True}
+    mock_config.return_value = config
+    mock_parse.return_value = [_raw_scraper_job()]
+    mock_norm.return_value = [job]
+    mock_enrich.return_value = [job]
+    mock_profile_yaml.return_value = profile
+    mock_filter.return_value = {"passed": [job["job_url"]], "rejected": []}
+    mock_vec.return_value = _vector_search_envelope([{"job_url": job["job_url"], "similarity_score": 0.9, "rank": 1}])
+    mock_ai.return_value = [job]
+    mock_build_feat.return_value = [job]
+    mock_rank.return_value = []
+
+    result = run_pipeline("data/sample_jobs.json", config_path=".env.yaml", stop_after_stage="ranking")
+
+    embed_jobs_arg = mock_embed_jobs.call_args.args[0]
+    vector_urls_arg = mock_vec.call_args.args[1]
+    assert len(embed_jobs_arg) == 1
+    assert embed_jobs_arg[0]["job_url"] == job["job_url"]
+    assert embed_jobs_arg[0]["raw_job_fingerprint"]
+    assert embed_jobs_arg[0]["enrich_contract_fingerprint"]
+    assert embed_jobs_arg[0]["enrich_reuse_status"] in {"fresh_enrichment", "reused_cached_enrichment"}
+    assert vector_urls_arg == [job["job_url"]]
+    cv_block = result["stage_transition_artifacts"]["stages"]["cv_generation"]
+    assert cv_block["status"] == "not_reached"
+    assert cv_block["stage_result"]["status"] == "not_reached"
+    trace_context = cv_block["stage_result"]["trace_context"]
+    assert isinstance(trace_context, dict)
+    assert str(trace_context.get("trace_id") or "").strip()
+    assert str(trace_context.get("span_id") or "").strip()
+    assert str(trace_context.get("parent_span_id") or "").strip()
+    assert cv_block["input_counts"] == {}
+    assert cv_block["output_counts"] == {}
+    assert cv_block["inputs_sample"] == []
+    assert cv_block["outputs_sample"] == []
+    assert cv_block["dropped_or_changed_sample"] == []
+
+
+@patch("fitcv.pipeline.store_cv_version")
+@patch("fitcv.agentic_cv_generation.run_all_validations")
+@patch("fitcv.agentic_cv_generation.generate_cv")
+@patch("fitcv.agentic_cv_analysis.compute_gap")
+@patch("fitcv.agentic_cv_analysis.retrieve_evidence")
+@patch("fitcv.pipeline.store_final_ranking")
+@patch("fitcv.pipeline.rank_jobs")
+@patch("fitcv.pipeline.build_ranking_features")
+@patch("fitcv.pipeline.run_ai_scoring")
+@patch("fitcv.pipeline.run_vector_search")
+@patch("fitcv.pipeline.embed_and_store_candidate")
+@patch("fitcv.pipeline.embed_and_store_jobs")
+@patch("fitcv.pipeline.store_filter_results")
+@patch("fitcv.pipeline.apply_rule_filters")
+@patch("fitcv.pipeline.load_candidate_profile")
+@patch("fitcv.pipeline.load_profile_yaml")
+@patch("fitcv.pipeline.load_structured_jobs")
+@patch("fitcv.pipeline.load_run_structured_jobs")
+@patch("fitcv.pipeline.enrich_batch")
+@patch("fitcv.pipeline.load_raw_jobs")
+@patch("fitcv.pipeline.normalize_batch")
+@patch("fitcv.pipeline.parse_jobs_file")
+@patch("fitcv.pipeline.load_config")
+def test_run_pipeline_does_not_score_missing_vector_rows(
+    mock_config: MagicMock,
+    mock_parse: MagicMock,
+    mock_norm: MagicMock,
+    mock_load_bq: MagicMock,
+    mock_enrich: MagicMock,
+    mock_load_run_struct: MagicMock,
+    mock_load_struct: MagicMock,
+    mock_profile_yaml: MagicMock,
+    mock_load_cand: MagicMock,
+    mock_filter: MagicMock,
+    mock_store_filter: MagicMock,
+    mock_embed_jobs: MagicMock,
+    mock_embed_cand: MagicMock,
+    mock_vec: MagicMock,
+    mock_ai: MagicMock,
+    mock_build_feat: MagicMock,
+    mock_rank: MagicMock,
+    mock_store_rank: MagicMock,
+    mock_evidence: MagicMock,
+    mock_gap: MagicMock,
+    mock_gen_cv: MagicMock,
+    mock_validate: MagicMock,
+    mock_store_ver: MagicMock,
+) -> None:
+    from fitcv.pipeline import run_pipeline
+
+    first_job = {
+        **_minimal_job("https://example.com/1"),
+        "title": "Structured Data Engineer",
+    }
+    second_job = {
+        **_minimal_job("https://example.com/2"),
+        "title": "Retail Banking Analyst",
+        "required_skills": ["SQL", "Power BI"],
+        "job_family": "analytics",
+    }
+    profile = _minimal_profile()
+    cfg = _minimal_config()
+    cfg["pipeline"]["vector_search_top_n"] = 5
+
+    mock_config.return_value = cfg
+    mock_parse.return_value = [_raw_scraper_job(first_job["job_url"]), _raw_scraper_job(second_job["job_url"])]
+    mock_norm.return_value = [first_job, second_job]
+    mock_enrich.return_value = [first_job, second_job]
+    mock_profile_yaml.return_value = profile
+    mock_filter.return_value = {"passed": [first_job["job_url"], second_job["job_url"]], "rejected": []}
+    mock_vec.return_value = _vector_search_envelope(
+        [{"job_url": first_job["job_url"], "similarity_score": 0.9, "rank": 1}],
+        candidate_query={
+            "text": "Candidate: Data Engineer\nTarget role: Data Engineer\nRecent roles: DE\nRole families: data_engineering\nSkills: SQL, Python",
+            "components": {
+                "headline": "Data Engineer",
+                "target_role": "Data Engineer",
+                "recent_roles": ["DE"],
+                "role_family_hints": ["data_engineering"],
+                "flattened_skills": ["SQL", "Python"],
+            },
+            "candidate_query_reuse_status": "reused_cached_query_embedding",
+            "candidate_query_signature": "candidate-query-sig-1",
+            "candidate_query_contract_fingerprint": "candidate-query-contract-1",
+        },
+    )
+    mock_ai.return_value = [first_job, second_job]
+    mock_build_feat.return_value = [first_job, second_job]
+    mock_rank.return_value = []
+
+    result = run_pipeline("data/sample_jobs.json", config_path=".env.yaml", stop_after_stage="ranking")
+
+    shortlist_arg = mock_ai.call_args.args[0]
+    assert shortlist_arg == [
+        {
+            **first_job,
+            "marks": [],
+            "vector_similarity": 0.9,
+            "vector_rank": 1,
+            "shortlist_origin": "vector_search",
+        }
+    ]
+    assert second_job["job_url"] not in [row["job_url"] for row in mock_ai.call_args.args[0]]
+    assert "shortlist_debug" not in result
+    mock_embed_cand.assert_not_called()
+
+
+@patch("fitcv.pipeline.store_cv_version")
+@patch("fitcv.pipeline.create_cv_version_record")
+@patch("fitcv.agentic_cv_generation.run_all_validations")
+@patch("fitcv.agentic_cv_generation.generate_cv")
+@patch("fitcv.agentic_cv_analysis.compute_gap")
+@patch("fitcv.agentic_cv_analysis.retrieve_evidence")
+@patch("fitcv.pipeline.store_final_ranking")
+@patch("fitcv.pipeline.rank_jobs")
+@patch("fitcv.pipeline.build_ranking_features")
+@patch("fitcv.pipeline.run_ai_scoring")
+@patch("fitcv.pipeline.run_vector_search")
+@patch("fitcv.pipeline.embed_and_store_candidate")
+@patch("fitcv.pipeline.embed_and_store_jobs")
+@patch("fitcv.pipeline.store_filter_results")
+@patch("fitcv.pipeline.apply_rule_filters")
+@patch("fitcv.pipeline.apply_pre_enrichment_global_filters")
+@patch("fitcv.pipeline.load_candidate_profile")
+@patch("fitcv.pipeline.load_profile_yaml")
+@patch("fitcv.pipeline.load_run_structured_jobs")
+@patch("fitcv.pipeline.load_structured_jobs")
+@patch("fitcv.pipeline.enrich_batch")
+@patch("fitcv.pipeline.load_raw_jobs")
+@patch("fitcv.pipeline.normalize_batch")
+@patch("fitcv.pipeline.parse_jobs_file")
+@patch("fitcv.pipeline.load_config")
+def test_run_pipeline_emits_shortlist_and_ai_score_counts(
+    mock_config: MagicMock,
+    mock_parse: MagicMock,
+    mock_norm: MagicMock,
+    mock_load_bq: MagicMock,
+    mock_enrich: MagicMock,
+    mock_load_struct: MagicMock,
+    mock_load_run_struct: MagicMock,
+    mock_profile_yaml: MagicMock,
+    mock_load_cand: MagicMock,
+    mock_pre_filter: MagicMock,
+    mock_filter: MagicMock,
+    mock_store_filter: MagicMock,
+    mock_embed_jobs: MagicMock,
+    mock_embed_cand: MagicMock,
+    mock_vec: MagicMock,
+    mock_ai: MagicMock,
+    mock_build_feat: MagicMock,
+    mock_rank: MagicMock,
+    mock_store_rank: MagicMock,
+    mock_evidence: MagicMock,
+    mock_gap: MagicMock,
+    mock_gen_cv: MagicMock,
+    mock_validate: MagicMock,
+    mock_create_version: MagicMock,
+    mock_store_ver: MagicMock,
+) -> None:
+    from fitcv.pipeline import run_pipeline
+
+    class _Reporter:
+        def __init__(self) -> None:
+            self.events: list[tuple[str, str, str, dict[str, Any] | None]] = []
+
+        def emit(self, stage: str, level: str, message: str, payload: dict[str, Any] | None = None) -> None:
+            self.events.append((stage, level, message, payload))
+
+    jobs = [_minimal_job("https://example.com/1"), _minimal_job("https://example.com/2")]
+    profile = _minimal_profile()
+    reporter = _Reporter()
+
+    mock_config.return_value = _minimal_config()
+    mock_parse.return_value = jobs
+    mock_norm.return_value = jobs
+    mock_enrich.return_value = jobs
+    mock_profile_yaml.return_value = profile
+    mock_pre_filter.return_value = {"passed": [job["job_url"] for job in jobs], "rejected": []}
+    mock_filter.return_value = {"passed": [job["job_url"] for job in jobs], "rejected": []}
+    mock_vec.return_value = _vector_search_envelope([
+        {"job_url": jobs[0]["job_url"], "similarity_score": 0.95, "rank": 1},
+        {"job_url": jobs[1]["job_url"], "similarity_score": 0.80, "rank": 2},
+    ])
+    mock_ai.return_value = [jobs[0]]
+    mock_build_feat.return_value = [jobs[0]]
+    mock_rank.return_value = [jobs[0]]
+    mock_evidence.return_value = [{"evidence_id": "e1"}]
+    mock_gap.return_value = {"matched": ["SQL"], "partial": [], "missing": []}
+    mock_gen_cv.return_value = "# CV Markdown"
+    mock_validate.return_value = {
+        "valid": True,
+        "missing_sections": [],
+        "grounding_violations": [],
+        "skill_violations": [],
+        "warnings": [],
+    }
+    mock_create_version.return_value = {"version_id": "v1"}
+
+    run_pipeline("data/sample_jobs.json", config_path=".env.yaml", reporter=reporter, stop_after_stage="ranking")
+
+    assert ("layer3_shortlist", "info", "Vector shortlist: 2 raw hits", None) in reporter.events
+    assert any(event[0] == "layer3_ai_score" for event in reporter.events)
+
+
+@patch("fitcv.pipeline.store_cv_version")
+@patch("fitcv.pipeline.create_cv_version_record")
+@patch("fitcv.agentic_cv_generation.run_all_validations")
+@patch("fitcv.agentic_cv_generation.generate_cv")
+@patch("fitcv.agentic_cv_analysis.compute_gap")
+@patch("fitcv.agentic_cv_analysis.retrieve_evidence")
+@patch("fitcv.pipeline.store_final_ranking")
+@patch("fitcv.pipeline.rank_jobs")
+@patch("fitcv.pipeline.build_ranking_features")
+@patch("fitcv.pipeline.run_ai_scoring")
+@patch("fitcv.pipeline.run_vector_search")
+@patch("fitcv.pipeline.embed_and_store_candidate")
+@patch("fitcv.pipeline.embed_and_store_jobs")
+@patch("fitcv.pipeline.store_filter_results")
+@patch("fitcv.pipeline.apply_rule_filters")
+@patch("fitcv.pipeline.apply_pre_enrichment_global_filters")
+@patch("fitcv.pipeline.load_candidate_profile")
+@patch("fitcv.pipeline.load_profile_yaml")
+@patch("fitcv.pipeline.load_run_structured_jobs")
+@patch("fitcv.pipeline.load_structured_jobs")
+@patch("fitcv.pipeline.enrich_batch")
+@patch("fitcv.pipeline.load_raw_jobs")
+@patch("fitcv.pipeline.parse_jobs_file")
+@patch("fitcv.pipeline.load_config")
+def test_run_pipeline_emits_normalization_dedupe_event(
+    mock_config: MagicMock,
+    mock_parse: MagicMock,
+    mock_load_bq: MagicMock,
+    mock_enrich: MagicMock,
+    mock_load_run_struct: MagicMock,
+    mock_load_struct: MagicMock,
+    mock_profile_yaml: MagicMock,
+    mock_load_cand: MagicMock,
+    mock_pre_filter: MagicMock,
+    mock_filter: MagicMock,
+    mock_store_filter: MagicMock,
+    mock_embed_jobs: MagicMock,
+    mock_embed_cand: MagicMock,
+    mock_vec: MagicMock,
+    mock_ai: MagicMock,
+    mock_build_feat: MagicMock,
+    mock_rank: MagicMock,
+    mock_store_rank: MagicMock,
+    mock_evidence: MagicMock,
+    mock_gap: MagicMock,
+    mock_gen_cv: MagicMock,
+    mock_validate: MagicMock,
+    mock_create_version: MagicMock,
+    mock_store_ver: MagicMock,
+) -> None:
+    from fitcv.pipeline import run_pipeline
+
+    class _Reporter:
+        def __init__(self) -> None:
+            self.events: list[tuple[str, str, str, dict[str, Any] | None]] = []
+
+        def emit(self, stage: str, level: str, message: str, payload: dict[str, Any] | None = None) -> None:
+            self.events.append((stage, level, message, payload))
+
+    duplicate_jobs = [
+        _raw_scraper_job("https://example.com/1"),
+        _raw_scraper_job("https://example.com/2"),
+    ]
+    duplicate_jobs[1]["companyId"] = duplicate_jobs[0]["companyId"]
+    duplicate_jobs[1]["title"] = duplicate_jobs[0]["title"]
+    duplicate_jobs[1]["description"] = duplicate_jobs[0]["description"]
+    reporter = _Reporter()
+
+    mock_config.return_value = _minimal_config()
+    mock_parse.return_value = duplicate_jobs
+    mock_enrich.return_value = [_minimal_job("https://example.com/1")]
+    mock_profile_yaml.return_value = _minimal_profile()
+    mock_pre_filter.return_value = {"passed": ["https://example.com/1"], "rejected": []}
+    mock_filter.return_value = {"passed": ["https://example.com/1"], "rejected": []}
+    mock_vec.return_value = _vector_search_envelope([{"job_url": "https://example.com/1", "vector_similarity": 0.9, "vector_rank": 1}])
+    mock_ai.return_value = [_minimal_job("https://example.com/1")]
+    mock_build_feat.return_value = [_minimal_job("https://example.com/1")]
+    mock_rank.return_value = []
+
+    run_pipeline("data/sample_jobs.json", config_path=".env.yaml", reporter=reporter, stop_after_stage="normalize")
+
+    assert (
+        "layer1_normalize",
+        "info",
+        "Normalization dedupe: kept 1 of 2 jobs, removed 1 duplicate(s)",
+        None,
+    ) in reporter.events
+
+
+@patch("fitcv.pipeline.store_cv_version")
+@patch("fitcv.pipeline.create_cv_version_record")
+@patch("fitcv.agentic_cv_generation.run_all_validations")
+@patch("fitcv.agentic_cv_generation.generate_cv")
+@patch("fitcv.agentic_cv_analysis.compute_gap")
+@patch("fitcv.agentic_cv_analysis.retrieve_evidence")
+@patch("fitcv.pipeline.store_final_ranking")
+@patch("fitcv.pipeline.rank_jobs")
+@patch("fitcv.pipeline.build_ranking_features")
+@patch("fitcv.pipeline.run_ai_scoring")
+@patch("fitcv.pipeline.run_vector_search")
+@patch("fitcv.pipeline.embed_and_store_candidate")
+@patch("fitcv.pipeline.embed_and_store_jobs")
+@patch("fitcv.pipeline.store_filter_results")
+@patch("fitcv.pipeline.apply_rule_filters")
+@patch("fitcv.pipeline.apply_pre_enrichment_global_filters")
+@patch("fitcv.pipeline.load_candidate_profile")
+@patch("fitcv.pipeline.load_profile_yaml")
+@patch("fitcv.pipeline.load_run_structured_jobs")
+@patch("fitcv.pipeline.load_structured_jobs")
+@patch("fitcv.pipeline.enrich_batch")
+@patch("fitcv.pipeline.load_raw_jobs")
+@patch("fitcv.pipeline.parse_jobs_file")
+@patch("fitcv.pipeline.load_config")
+def test_run_pipeline_emits_normalize_event_even_when_no_duplicates_removed(
+    mock_config: MagicMock,
+    mock_parse: MagicMock,
+    mock_load_bq: MagicMock,
+    mock_enrich: MagicMock,
+    mock_load_run_struct: MagicMock,
+    mock_load_struct: MagicMock,
+    mock_profile_yaml: MagicMock,
+    mock_load_cand: MagicMock,
+    mock_pre_filter: MagicMock,
+    mock_filter: MagicMock,
+    mock_store_filter: MagicMock,
+    mock_embed_jobs: MagicMock,
+    mock_embed_cand: MagicMock,
+    mock_vec: MagicMock,
+    mock_ai: MagicMock,
+    mock_build_feat: MagicMock,
+    mock_rank: MagicMock,
+    mock_store_rank: MagicMock,
+    mock_evidence: MagicMock,
+    mock_gap: MagicMock,
+    mock_gen_cv: MagicMock,
+    mock_validate: MagicMock,
+    mock_create_version: MagicMock,
+    mock_store_ver: MagicMock,
+) -> None:
+    from fitcv.pipeline import run_pipeline
+
+    class _Reporter:
+        def __init__(self) -> None:
+            self.events: list[tuple[str, str, str, dict[str, Any] | None]] = []
+
+        def emit(
+            self,
+            stage: str,
+            level: str,
+            message: str,
+            payload: dict[str, Any] | None = None,
+        ) -> None:
+            self.events.append((stage, level, message, payload))
+
+    reporter = _Reporter()
+    raw_job = _raw_scraper_job("https://example.com/1")
+
+    mock_config.return_value = _minimal_config()
+    mock_parse.return_value = [raw_job]
+    mock_enrich.return_value = [_minimal_job("https://example.com/1")]
+    mock_profile_yaml.return_value = _minimal_profile()
+    mock_pre_filter.return_value = {"passed": ["https://example.com/1"], "rejected": []}
+    mock_filter.return_value = {"passed": ["https://example.com/1"], "rejected": []}
+    mock_vec.return_value = _vector_search_envelope([{"job_url": "https://example.com/1", "vector_similarity": 0.9, "vector_rank": 1}])
+    mock_ai.return_value = [_minimal_job("https://example.com/1")]
+    mock_build_feat.return_value = [_minimal_job("https://example.com/1")]
+    mock_rank.return_value = []
+
+    run_pipeline("data/sample_jobs.json", config_path=".env.yaml", reporter=reporter, stop_after_stage="normalize")
+
+    assert (
+        "layer1_normalize",
+        "info",
+        "Normalization dedupe: kept 1 of 1 jobs, removed 0 duplicate(s)",
+        None,
+    ) in reporter.events

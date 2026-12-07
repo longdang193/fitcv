@@ -111,7 +111,6 @@ from fitcv.pipeline_contracts import (
     JOB_OUTCOME_EVENT_STAGE,
     PIPELINE_STAGE_SEQUENCE,
     PIPELINE_STAGE_SET as _PIPELINE_STAGE_SET,
-    DIRECT_CV_GENERATION_STAGE_SEQUENCE,
     build_job_outcome_fact,
     build_stage_dispatch_map as _build_stage_dispatch_map,
     job_outcome_event_reference,
@@ -136,7 +135,6 @@ from fitcv.pipeline_stages.common import (
     shortlist_row_sample,
     ranking_row_sample,
     analysis_record_output_sample,
-    analysis_record_changed_sample,
     debug_record_output_sample,
     debug_record_changed_sample,
 )
@@ -228,10 +226,8 @@ from fitcv.telemetry import (
 )
 from fitcv.vector_search import LEXICAL_RETRIEVAL_STRATEGY, VECTOR_RETRIEVAL_STRATEGY, run_vector_search
 from fitcv.vector_search import store_shortlist
-from fitcv.pipeline_observability import build_cv_analysis_item_observation_attributes as _build_cv_analysis_item_observation_attributes_observability
 from fitcv.pipeline_observability import build_cv_generation_item_observation_attributes as _build_cv_generation_item_observation_attributes_observability
 from fitcv.pipeline_observability import build_bounded_event_payload as _build_bounded_event_payload_observability
-from fitcv.pipeline_observability import render_cv_analysis_item_output as _render_cv_analysis_item_output_observability
 from fitcv.pipeline_observability import render_cv_generation_item_output as _render_cv_generation_item_output_observability
 from fitcv.pipeline_stage_artifacts import build_stage_block as _build_stage_block_artifacts
 from fitcv.pipeline_stage_artifacts import (
@@ -243,7 +239,6 @@ from fitcv.pipeline_stage_artifacts import build_enrich_stage_block as _build_en
 from fitcv.pipeline_stage_artifacts import build_rule_filter_stage_block as _build_rule_filter_stage_block_artifacts
 from fitcv.pipeline_stage_artifacts import build_shortlist_stage_block as _build_shortlist_stage_block_artifacts
 from fitcv.pipeline_stage_artifacts import build_ranking_stage_block as _build_ranking_stage_block_artifacts
-from fitcv.pipeline_stage_artifacts import build_cv_analysis_stage_block as _build_cv_analysis_stage_block_artifacts
 from fitcv.pipeline_stage_artifacts import build_cv_generation_stage_block as _build_cv_generation_stage_block_artifacts
 from fitcv.pipeline_stage_artifacts import sample_rows as _sample_rows_artifacts
 from fitcv.pipeline_stage_artifacts import sample_strings as _sample_strings_artifacts
@@ -1443,6 +1438,8 @@ def _validate_pipeline_stage_name(stage_name: str | None) -> str | None:
     if stage_name is None:
         return None
     normalized = str(stage_name).strip()
+    if normalized == "cv_analysis":
+        normalized = "cv_generation"
     if normalized not in _PIPELINE_STAGE_SET:
         raise ValueError(f"Unknown pipeline stage: {stage_name!r}")
     return normalized
@@ -1506,7 +1503,6 @@ def _build_late_stage_reuse_metrics(
     *,
     enriched: list[dict[str, Any]],
     ai_scores: list[dict[str, Any]],
-    cv_analysis_results: list[dict[str, Any]],
     cv_generation_debug_records: list[dict[str, Any]],
 ) -> dict[str, Any]:
     reused_enrich_rows = sum(
@@ -1524,22 +1520,6 @@ def _build_late_stage_reuse_metrics(
     fresh_ai_scores = sum(
         1 for row in ai_scores
         if str(row.get("ai_score_reuse_status") or "") == "fresh_compute"
-    )
-    executed_analysis_rows = [
-        row for row in cv_analysis_results
-        if str(row.get("status") or "") != CV_ANALYSIS_BLOCKED_BY_RERANKER_STATUS
-    ]
-    reused_analysis_rows = sum(
-        1 for row in executed_analysis_rows
-        if str(row.get("analysis_reuse_status") or "") == "reused_exact_match"
-    )
-    fresh_analysis_rows = sum(
-        1 for row in executed_analysis_rows
-        if str(row.get("analysis_reuse_status") or "") == "fresh_compute"
-    )
-    blocked_before_analysis_rows = sum(
-        1 for row in cv_analysis_results
-        if str(row.get("status") or "") == CV_ANALYSIS_BLOCKED_BY_RERANKER_STATUS
     )
     generation_attempted_rows = [
         row for row in cv_generation_debug_records
@@ -1566,13 +1546,6 @@ def _build_late_stage_reuse_metrics(
             "total_ai_scores": len(ai_scores),
             "reuse_rate": _safe_rate(reused_ai_scores, len(ai_scores)),
         },
-        "cv_analysis": {
-            "analysis_rows_executed": len(executed_analysis_rows),
-            "reused_analysis_rows": reused_analysis_rows,
-            "fresh_analysis_rows": fresh_analysis_rows,
-            "blocked_before_analysis_rows": blocked_before_analysis_rows,
-            "analysis_reuse_rate": _safe_rate(reused_analysis_rows, len(executed_analysis_rows)),
-        },
         "cv_generation": {
             "reused_rows": reused_cv_generations,
             "fresh_rows": fresh_cv_generations,
@@ -1595,22 +1568,19 @@ def _reuse_anomaly_payload(
         total = int(
             stage_metrics.get("total_rows")
             or stage_metrics.get("total_ai_scores")
-            or stage_metrics.get("analysis_rows_executed")
             or 0
         )
         reused = int(
             stage_metrics.get("reused_rows")
             or stage_metrics.get("reused_ai_scores")
-            or stage_metrics.get("reused_analysis_rows")
             or 0
         )
         fresh = int(
             stage_metrics.get("fresh_rows")
             or stage_metrics.get("fresh_ai_scores")
-            or stage_metrics.get("fresh_analysis_rows")
             or 0
         )
-        rate = float(stage_metrics.get("reuse_rate") or stage_metrics.get("analysis_reuse_rate") or 0.0)
+        rate = float(stage_metrics.get("reuse_rate") or 0.0)
         if reused <= 0 or total < min_overlap or rate >= floor:
             continue
         stages.append(
@@ -1677,7 +1647,7 @@ def _checkpoint_payload_from_state(state: dict[str, Any]) -> dict[str, Any]:
         "schema_version": int(getattr(PipelineState, "CHECKPOINT_SCHEMA_VERSION", 1)),
     }
     for key in keys:
-        if state.get("direct_cv_generation") is True and key in {
+        if key in {
             "cv_analysis_results",
             "cv_analysis_reached",
         }:
@@ -1698,11 +1668,7 @@ def _checkpoint_payload_from_state(state: dict[str, Any]) -> dict[str, Any]:
             value = str(state.get(key) or state.get("last_completed_stage") or "").strip()
             payload[key] = value or None
             continue
-        if key == "cv_analysis_reached":
-            payload[key] = bool(state.get(key))
-            continue
         payload[key] = json_safe_value(state.get(key) or [])
-    payload["direct_cv_generation"] = state.get("direct_cv_generation") is True
     return payload
 
 
@@ -1913,7 +1879,6 @@ def _build_stage_progress_summary(
         ranking_input_diagnostics_by_identity=ranking_input_diagnostics_by_identity,
         ranking_admission_manifest=ranking_admission_manifest,
         ranked=ranked,
-        cv_analysis_reached=bool(state.get("cv_analysis_reached")),
         cv_analysis_results=cv_analysis_results,
         enrich_llm_runtime_observations=enrich_llm_runtime_observations,
         ranking_llm_runtime_observations=ranking_llm_runtime_observations,
@@ -1924,25 +1889,8 @@ def _build_stage_progress_summary(
         last_completed_stage=last_completed_stage,
         resolved_preference_policy=dict(state.get("resolved_preference_policy") or {}),
     )
-    direct_cv_generation = state.get("direct_cv_generation") is True
-    stage_sequence = (
-        DIRECT_CV_GENERATION_STAGE_SEQUENCE
-        if direct_cv_generation
-        else PIPELINE_STAGE_SEQUENCE
-    )
-    if direct_cv_generation:
-        stage_transition_artifacts["stages"].pop("cv_analysis", None)
-    completed_stages = (
-        list(stage_sequence[: stage_sequence.index(last_completed_stage) + 1])
-        if last_completed_stage in stage_sequence
-        else completed_pipeline_stages_through(last_completed_stage)
-    )
-    next_stage = (
-        stage_sequence[stage_sequence.index(last_completed_stage) + 1]
-        if last_completed_stage in stage_sequence
-        and stage_sequence.index(last_completed_stage) + 1 < len(stage_sequence)
-        else None
-    )
+    completed_stages = completed_pipeline_stages_through(last_completed_stage)
+    next_stage = next_pipeline_stage(last_completed_stage)
     return {
         "run_id": run_id,
         "last_completed_stage": last_completed_stage,
@@ -1985,10 +1933,6 @@ def _build_checkpoint_summary(
     cv_analysis_results = list(state.get("cv_analysis_results") or [])
     cv_generation_debug_records = list(state.get("cv_generation_debug_records") or [])
     ranked = list(state.get("ranked") or [])
-    summary["cv_analysis_trace"] = _build_cv_analysis_trace_summary(
-        run_id=run_id,
-        cv_analysis_results=cv_analysis_results,
-    )
     summary["cv_generation_trace"] = _build_cv_generation_trace_summary(
         run_id=run_id,
         cv_generation_debug_records=cv_generation_debug_records,
@@ -2099,6 +2043,29 @@ def _adapt_cv_workflow_result(
         "llm_runtime_observations": [],
         "cv_generation_trace": None,
     }
+
+
+def _run_cv_workflow_generation(
+    *,
+    job: dict[str, Any],
+    profile: dict[str, Any],
+    config: dict[str, Any],
+    selected_evidence: list[dict[str, Any]],
+    evidence_selection_summary: dict[str, Any],
+    requirement_context: dict[str, Any],
+    artifact_dir: Path,
+    force_regenerate: bool = False,
+) -> dict[str, Any]:
+    return run_cv_workflow(
+        job=job,
+        profile=profile,
+        config=config,
+        selected_evidence=selected_evidence,
+        evidence_selection_summary=evidence_selection_summary,
+        requirement_context=requirement_context,
+        artifact_dir=artifact_dir,
+        force_regenerate=force_regenerate,
+    )
 
 
 def _is_persistable_cv_generation_result(
@@ -2273,6 +2240,24 @@ def _build_direct_cv_generation_inputs(
     for ranked_job in ranked_jobs:
         job = dict(ranked_job)
         fit = resolve_ranked_job_fit(job, config)
+        if not any(
+            profile.get(key)
+            for key in ("skills", "experiences", "education", "projects", "achievements", "certifications")
+        ):
+            failures.append({"job": job, "code": "candidate_profile_evidence_unavailable"})
+            continue
+        has_job_description = any(
+            str(job.get(key) or "").strip() for key in ("description", "job_description")
+        )
+        has_job_title = any(
+            str(job.get(key) or "").strip() for key in ("job_title", "title")
+        )
+        has_job_requirements = any(
+            job.get(key) for key in ("required_skills", "responsibilities", "requirements")
+        )
+        if not has_job_description and not (has_job_title and has_job_requirements):
+            failures.append({"job": job, "code": "job_description_unavailable"})
+            continue
         try:
             ranking_handoff = _build_ranking_cv_handoff_for_analysis(job, profile, config)
         except (TypeError, ValueError, KeyError) as exc:
@@ -2313,13 +2298,32 @@ def _build_direct_cv_generation_inputs(
             }
             if not ranking_evidence_ids.issubset(profile_evidence_ids):
                 raise ValueError("ranking_handoff_evidence_unattributable")
-            evidence_bundle = retrieve_evidence_bundle(
-                profile,
-                job,
-                top_k=top_k,
-                config=config,
-                evidence_projection=resolved_evidence_projection,
-            )
+            try:
+                evidence_bundle = retrieve_evidence_bundle(
+                    profile,
+                    job,
+                    top_k=top_k,
+                    config=config,
+                    evidence_projection=resolved_evidence_projection,
+                )
+            except Exception:
+                if not profile_evidence_ids:
+                    raise ValueError("candidate_profile_evidence_unavailable")
+                selected_evidence = select_ranking_evidence(
+                    list(resolved_evidence_projection.get("items") or []),
+                    job,
+                    limit=top_k,
+                )
+                evidence_bundle = {
+                    "selected_evidence": selected_evidence,
+                    "evidence_selection_summary": {
+                        "selected_evidence_ids": [
+                            str(item.get("evidence_id") or "") for item in selected_evidence
+                        ],
+                        "selected_evidence_count": len(selected_evidence),
+                        "diagnostic_code": "optional_evidence_retrieval_failed",
+                    },
+                }
             selected_evidence = [
                 dict(item)
                 for item in list(evidence_bundle.get("selected_evidence") or [])
@@ -2441,99 +2445,6 @@ def _build_analysis_evidence_selection_summary(
         "semantic_alignment": dict(evidence_bundle.get("semantic_alignment") or {}),
     }
     return {key: value for key, value in payload.items() if value not in ({}, [], None)}
-
-
-def _render_cv_analysis_item_input(*, profile: dict[str, Any], job: dict[str, Any]) -> str:
-    job_title = extract_job_title(job) or "Unknown job"
-    required_skills = bound_langfuse_list(
-        [str(item).strip() for item in list(job.get("required_skills") or []) if str(item).strip()],
-        max_items=8,
-        max_item_chars=300,
-    )
-    candidate_skills = bound_langfuse_list(
-        flatten_skills(profile),
-        max_items=20,
-        max_item_chars=80,
-    )
-    experience_highlights = bound_langfuse_list(
-        list(profile.get("experience_highlights") or []),
-        max_items=8,
-        max_item_chars=300,
-    )
-    sections = [
-        (
-            "## Job",
-            [f"Title: {job_title}"],
-        ),
-    ]
-    sections.append(("### Job Excerpt", [bound_langfuse_excerpt(str(job.get("description") or ""), max_chars=1500) or ""]))
-    sections.append(("### Requirements Excerpt", [f"- {item}" for item in required_skills]))
-    sections.append(("## Candidate", [f"Headline: {bound_langfuse_excerpt(str(profile.get('headline') or ''), max_chars=240) or 'Unknown candidate'}"]))
-    sections.append(("### Skills", [f"- {item}" for item in candidate_skills]))
-    sections.append(("### Experience Highlights", [f"- {item}" for item in experience_highlights]))
-    sections.append(
-        (
-            "## Instructions",
-            [
-                bound_langfuse_excerpt(
-                    str(job.get("analysis_instructions") or "Evaluate fit for generation readiness."),
-                    max_chars=2000,
-                )
-                or "Evaluate fit for generation readiness."
-            ],
-        )
-    )
-    sections.append(("## Rubric", ["- domain", "- seniority", "- stack", "- scope"]))
-    return render_langfuse_markdown_sections(sections)
-
-
-def _render_cv_analysis_item_output(analysis_record: dict[str, Any]) -> str:
-    return _render_cv_analysis_item_output_observability(
-        analysis_record,
-        bound_langfuse_list=bound_langfuse_list,
-        bound_langfuse_excerpt=bound_langfuse_excerpt,
-        render_langfuse_markdown_sections=render_langfuse_markdown_sections,
-    )
-
-
-def _build_cv_analysis_item_observation_attributes(
-    *,
-    run_id: str,
-    profile: dict[str, Any],
-    job: dict[str, Any],
-    analysis_record: dict[str, Any],
-) -> dict[str, Any]:
-    return _build_cv_analysis_item_observation_attributes_observability(
-        run_id=run_id,
-        profile=profile,
-        job=job,
-        analysis_record=analysis_record,
-        extract_job_url=extract_job_url,
-        extract_job_title=extract_job_title,
-        flatten_skills=flatten_skills,
-        bound_langfuse_list=bound_langfuse_list,
-        bound_langfuse_excerpt=bound_langfuse_excerpt,
-        build_langfuse_item_observation_attributes=build_langfuse_item_observation_attributes,
-        render_cv_analysis_item_input=_render_cv_analysis_item_input,
-        render_cv_analysis_item_output=_render_cv_analysis_item_output,
-    )
-
-
-def _emit_cv_analysis_item_observation(
-    *,
-    run_id: str,
-    profile: dict[str, Any],
-    job: dict[str, Any],
-    analysis_record: dict[str, Any],
-) -> None:
-    attributes = _build_cv_analysis_item_observation_attributes(
-        run_id=run_id,
-        profile=profile,
-        job=job,
-        analysis_record=analysis_record,
-    )
-    with observe_span("pipeline.cv_analysis_item", attributes=attributes):
-        return
 
 
 def _render_cv_generation_item_input(
@@ -3037,67 +2948,6 @@ def _build_cv_generation_trace_summary(
     }
 
 
-def _build_cv_analysis_trace_summary(
-    *,
-    run_id: str | None,
-    cv_analysis_results: list[dict[str, Any]],
-) -> dict[str, Any]:
-    trace_records: list[dict[str, Any]] = []
-    attempted_total = 0
-    for record in cv_analysis_results:
-        status = str(record.get("status") or "").strip()
-        if status != CV_ANALYSIS_BLOCKED_BY_RERANKER_STATUS:
-            attempted_total += 1
-        raw_trace = record.get("cv_analysis_trace")
-        if not isinstance(raw_trace, dict):
-            continue
-        trace_record = dict(raw_trace)
-        job_url = str(record.get("job_url") or "").strip()
-        trace_record.setdefault("record_id", job_url or str(record.get("job_title") or "").strip())
-        trace_record.setdefault("scope_type", "job")
-        trace_record.setdefault("scope_key", job_url)
-        trace_record["status"] = status
-        trace_record["decision_chain"] = dict(record.get("decision_chain") or {})
-        trace_record["artifact_refs"] = {
-            "cv_debug_artifact": "cv-debug.json",
-            "stage_artifact": "cv_analysis.json",
-        }
-        trace_records.append(trace_record)
-
-    records_total = len(cv_analysis_results)
-    present_total = len(trace_records)
-    trace_status = "completed"
-    degradation: dict[str, Any] = {}
-    if records_total == 0:
-        trace_status = "partial"
-        degradation = {"reason": "no_cv_analysis_records"}
-    elif present_total < records_total:
-        trace_status = "partial"
-        degradation = {"reason": "missing_job_trace_records"}
-    elif any(str(trace.get("trace_status") or "").strip() == "degraded" for trace in trace_records):
-        trace_status = "degraded"
-        degradation = {"reason": "analysis_or_capture_degraded"}
-
-    return {
-        "run_id": run_id,
-        "trace_schema_version": "stage_execution_trace_run_v1",
-        "trace_family": "stage_execution_trace",
-        "step_id": "cv_analysis",
-        "trace_status": trace_status,
-        "trace_summary": {
-            "records_total": records_total,
-            "present_records": present_total,
-            "attempted_analysis_jobs_total": attempted_total,
-        },
-        "records": trace_records,
-        "degradation": degradation,
-        "artifact_refs": {
-            "cv_debug_artifact": "cv-debug.json",
-            "stage_artifact": "cv_analysis.json",
-        },
-    }
-
-
 def _stage_block_not_reached(stage: str) -> dict[str, Any]:
     def _stage_result_builder(stage_id: str) -> dict[str, Any]:
         return _build_stage_result(
@@ -3211,35 +3061,6 @@ def _build_ranking_quality_metrics(ranking_inputs: list[dict[str, Any]], config:
     }
 
 
-def _build_cv_analysis_quality_metrics(cv_analysis_results: list[dict[str, Any]]) -> dict[str, Any]:
-    blocked_by_reranker_fit = 0
-    ready_for_generation = 0
-    skipped_fit_gate = 0
-    analysis_failed = 0
-    for record in cv_analysis_results:
-        status = str(record.get("status") or "").strip().lower()
-        if status == CV_ANALYSIS_READY_FOR_GENERATION_STATUS:
-            ready_for_generation += 1
-        elif status == CV_ANALYSIS_BLOCKED_BY_RERANKER_STATUS:
-            blocked_by_reranker_fit += 1
-        elif status == CV_ANALYSIS_SKIPPED_FIT_GATE_STATUS:
-            skipped_fit_gate += 1
-        elif status == CV_ANALYSIS_FAILED_STATUS:
-            analysis_failed += 1
-    total_processed = ready_for_generation + blocked_by_reranker_fit + skipped_fit_gate + analysis_failed
-    return {
-        "blocked_by_reranker_fit_rate": _safe_rate(blocked_by_reranker_fit, total_processed),
-        "skip_rate": _safe_rate(skipped_fit_gate, total_processed),
-        "ready_for_generation_rate": _safe_rate(ready_for_generation, total_processed),
-        "analysis_failed_rate": _safe_rate(analysis_failed, total_processed),
-        "blocked_by_reranker_fit": blocked_by_reranker_fit,
-        "skipped_fit_gate": skipped_fit_gate,
-        "ready_for_generation": ready_for_generation,
-        "analysis_failed": analysis_failed,
-        "total_processed": total_processed,
-    }
-
-
 def _build_cv_generation_quality_metrics(
     cv_generation_debug_records: list[dict[str, Any]],
 ) -> dict[str, Any]:
@@ -3332,13 +3153,6 @@ def _ranking_row_sample(row: dict[str, Any]) -> dict[str, Any] | None:
 
 def _analysis_record_output_sample(record: dict[str, Any]) -> dict[str, Any] | None:
     return analysis_record_output_sample(
-        record,
-        deterministic_truth_fields=_deterministic_truth_fields,
-    )
-
-
-def _analysis_record_changed_sample(record: dict[str, Any]) -> dict[str, Any] | None:
-    return analysis_record_changed_sample(
         record,
         deterministic_truth_fields=_deterministic_truth_fields,
     )
@@ -3505,7 +3319,6 @@ def _build_stage_transition_artifacts(
     candidate_query_debug: dict[str, Any] | None = None,
     shortlist_admission_manifest: dict[str, Any] | None = None,
     ranking_admission_manifest: dict[str, Any] | None = None,
-    cv_analysis_reached: bool | None = None,
     enrich_llm_runtime_observations: list[dict[str, Any]] | None = None,
     ranking_llm_runtime_observations: list[dict[str, Any]] | None = None,
     resolved_preference_policy: dict[str, Any] | None = None,
@@ -3519,8 +3332,6 @@ def _build_stage_transition_artifacts(
     ranking_cv_handoffs_by_identity = _build_ranking_cv_handoffs_by_identity(cv_analysis_results)
     shortlist_reached = len(passed_jobs) > 0
     ranking_reached = bool(ranking_admission_manifest or ai_scores or ranking_inputs or ranked)
-    if cv_analysis_reached is None:
-        cv_analysis_reached = len(ranked) > 0 or len(cv_analysis_results) > 0
     generation_execution_records = [
         record for record in cv_generation_debug_records
         if str(record.get("status") or "") in CV_GENERATION_ATTEMPTED_STATUSES
@@ -3691,30 +3502,6 @@ def _build_stage_transition_artifacts(
         ),
         "total_ai_scores": len(ai_scores),
     }
-    cv_analysis_quality_metrics = _build_cv_analysis_quality_metrics(cv_analysis_results)
-    cv_analysis_executed_rows = [
-        record for record in cv_analysis_results
-        if str(record.get("status") or "") != CV_ANALYSIS_BLOCKED_BY_RERANKER_STATUS
-    ]
-    cv_analysis_reuse_metrics: dict[str, Any] = {
-        "analysis_rows_executed": len(cv_analysis_executed_rows),
-        "reused_analysis_rows": sum(
-            1 for record in cv_analysis_executed_rows
-            if str(record.get("analysis_reuse_status") or "") == "reused_exact_match"
-        ),
-        "fresh_analysis_rows": sum(
-            1 for record in cv_analysis_executed_rows
-            if str(record.get("analysis_reuse_status") or "") == "fresh_compute"
-        ),
-        "blocked_before_analysis_rows": sum(
-            1 for record in cv_analysis_results
-            if str(record.get("status") or "") == CV_ANALYSIS_BLOCKED_BY_RERANKER_STATUS
-        ),
-    }
-    cv_analysis_reuse_metrics["analysis_reuse_rate"] = _safe_rate(
-        int(cv_analysis_reuse_metrics["reused_analysis_rows"]),
-        int(cv_analysis_reuse_metrics["analysis_rows_executed"]),
-    )
     cv_generation_quality_metrics = _build_cv_generation_quality_metrics(cv_generation_debug_records)
     cv_generation_reuse_metrics = {
         "reused_rows": sum(
@@ -3834,24 +3621,6 @@ def _build_stage_transition_artifacts(
                 effective_preferences_resolver=infer_effective_preferences,
                 llm_runtime_observations=ranking_llm_runtime_observations,
                 resolved_preference_policy=resolved_preference_policy,
-            ),
-            "cv_analysis": _build_cv_analysis_stage_block_artifacts(
-                cv_analysis_reached=bool(cv_analysis_reached),
-                ranked=ranked,
-                cv_analysis_results=cv_analysis_results,
-                cv_analysis_quality_metrics=cv_analysis_quality_metrics,
-                cv_analysis_reuse_metrics=cv_analysis_reuse_metrics,
-                config=config,
-                blocked_by_reranker_status=CV_ANALYSIS_BLOCKED_BY_RERANKER_STATUS,
-                ready_for_generation_status=CV_ANALYSIS_READY_FOR_GENERATION_STATUS,
-                skipped_fit_gate_status=CV_ANALYSIS_SKIPPED_FIT_GATE_STATUS,
-                failed_status=CV_ANALYSIS_FAILED_STATUS,
-                stage_block_builder=_stage_block,
-                stage_block_not_reached_builder=_stage_block_not_reached,
-                sample_rows_builder=_sample_rows,
-                ranking_row_sample_builder=_ranking_row_sample,
-                analysis_record_output_sample_builder=_analysis_record_output_sample,
-                analysis_record_changed_sample_builder=_analysis_record_changed_sample,
             ),
             "cv_generation": _build_cv_generation_stage_block_artifacts(
                 cv_generation_reached=cv_generation_reached,
@@ -4061,7 +3830,6 @@ def run_pipeline(
     """
     if config is None:
         config = load_config(config_path)
-    direct_generation = True
     pipeline_store = PipelineStore(
         load_raw_jobs_fn=load_raw_jobs,
         load_candidate_profile_fn=load_candidate_profile,
@@ -4082,11 +3850,7 @@ def run_pipeline(
             run_id=run_id,
             config=config,
         ) or PIPELINE_STAGE_SEQUENCE[0]
-        if direct_generation and start_stage == "cv_analysis":
-            start_stage = "cv_generation"
         stop_after_stage = _validate_pipeline_stage_name(stop_after_stage)
-        if direct_generation and stop_after_stage == "cv_analysis":
-            stop_after_stage = "cv_generation"
         if stop_after_stage is not None:
             if PIPELINE_STAGE_SEQUENCE.index(stop_after_stage) < PIPELINE_STAGE_SEQUENCE.index(start_stage):
                 raise ValueError(
@@ -4100,7 +3864,6 @@ def run_pipeline(
             checkpoint_payload=checkpoint_payload,
             config=config,
         )
-        state["direct_cv_generation"] = direct_generation
         effective_strategy = _validate_checkpoint_retrieval_strategy(state)
         checkpoint_policy = dict(state.get("resolved_preference_policy") or {})
         if effective_strategy == "lexical_v1" and checkpoint_policy.get("diagnostic_code") not in {
@@ -5567,7 +5330,7 @@ def run_pipeline(
             workflow_settings = dict(((config.get("cv") or {}).get("workflow") or {}))
             candidate_dir = artifact_dir / "prompt-first-workflow"
             try:
-                workflow_result = run_cv_workflow(
+                workflow_result = _run_cv_workflow_generation(
                     job=job,
                     profile=profile or {},
                     config=config,
@@ -6060,7 +5823,6 @@ def run_pipeline(
             }
         )
         state["cv_analysis_results"] = cv_analysis_results
-        state["cv_analysis_reached"] = bool(state.get("cv_analysis_reached"))
         state["ranking_cv_handoffs_by_identity"] = _build_ranking_cv_handoffs_by_identity(
             cv_analysis_results
         )
@@ -6088,7 +5850,6 @@ def run_pipeline(
             ranking_input_diagnostics_by_identity=ranking_input_diagnostics_by_identity,
             ranking_admission_manifest=dict(state.get("ranking_admission_manifest") or {}),
             ranked=ranked,
-            cv_analysis_reached=bool(state.get("cv_analysis_reached")),
             cv_analysis_results=cv_analysis_results,
             enrich_llm_runtime_observations=enrich_llm_runtime_observations,
             ranking_llm_runtime_observations=ranking_llm_runtime_observations,
@@ -6098,8 +5859,6 @@ def run_pipeline(
             config=config,
             resolved_preference_policy=dict(state.get("resolved_preference_policy") or {}),
         )
-        if direct_generation:
-            stage_transition_artifacts["stages"].pop("cv_analysis", None)
         late_stage_reuse_snapshots = _build_late_stage_reuse_snapshots(
             ai_scores=ai_scores,
         )
@@ -6109,10 +5868,6 @@ def run_pipeline(
             "passed_filter": len(passed_jobs),
             "ranked": len(ranked),
             "cvs_generated": len(results),
-            "cv_analysis_trace": _build_cv_analysis_trace_summary(
-                run_id=run_id,
-                cv_analysis_results=cv_analysis_results,
-            ),
             "cv_generation_trace": _build_cv_generation_trace_summary(
                 run_id=run_id,
                 cv_generation_debug_records=cv_generation_debug_records,
@@ -6143,12 +5898,10 @@ def run_pipeline(
         }
         logger.info("Pipeline run complete [run_id=%s] summary=%s", run_id, summary)
         if reporter is not None:
-            analysis_quality = _build_cv_analysis_quality_metrics(cv_analysis_results)
             generation_quality = _build_cv_generation_quality_metrics(cv_generation_debug_records)
             late_stage_reuse_metrics = _build_late_stage_reuse_metrics(
                 enriched=enriched,
                 ai_scores=ai_scores,
-                cv_analysis_results=cv_analysis_results,
                 cv_generation_debug_records=cv_generation_debug_records,
             )
             reuse_anomaly = _reuse_anomaly_payload(
@@ -6181,14 +5934,6 @@ def run_pipeline(
                             + int(generation_quality.get("generation_failed") or 0)
                             + int(generation_quality.get("persistence_failed") or 0),
                             int(generation_quality.get("total_attempted") or 0),
-                        ),
-                    },
-                    "analysis_to_generation_conversion": {
-                        "ready_for_generation": analysis_quality.get("ready_for_generation"),
-                        "generation_attempted": generation_quality.get("total_attempted"),
-                        "conversion_rate": _safe_rate(
-                            int(generation_quality.get("total_attempted") or 0),
-                            int(analysis_quality.get("ready_for_generation") or 0),
                         ),
                     },
                     "retry_counts": {

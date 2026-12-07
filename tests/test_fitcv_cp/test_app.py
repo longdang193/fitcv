@@ -208,16 +208,90 @@ def test_stage_replay_bootstrap_reuses_cv_analysis_and_excludes_target_outputs()
 
     assert bootstrap["source"] is source
     payload = bootstrap["checkpoint_payload"]
-    assert payload["completed_stage"] == "cv_analysis"
+    assert payload["completed_stage"] == "ranking"
     assert payload["cv_results"] == []
     assert payload["cv_generation_debug_records"] == []
     assert bootstrap["replay_context"]["replay_source_run_id"] == "source-run"
-    assert bootstrap["replay_context"]["reused_stages"][-1] == "cv_analysis"
+    assert bootstrap["replay_context"]["reused_stages"][-1] == "ranking"
     assert bootstrap["replay_context"]["executed_stages"] == ["cv_generation"]
     assert bootstrap["replay_context"]["checkpoint_sha256"]
     assert checkpoint["cv_results"] == [{"job_url": "stale-cv-output"}]
     assert bootstrap["replay_context"]["all_items_ineligible"] is False
     assert "job-1" in bootstrap["replay_context"]["ranking_cv_handoffs_by_identity"]
+
+
+def test_stage_replay_accepts_ranking_handoff_without_retired_analysis_checkpoint() -> None:
+    from types import SimpleNamespace
+
+    record = _stage_replay_record()
+    ranking_row = dict(record["job_snapshot"])
+    checkpoint = {
+        "completed_stage": "ranking",
+        "raw_jobs": [], "normalized": [], "ranking_inputs": [ranking_row], "ranked": [ranking_row],
+        "cv_results": [{"job_url": "stale"}],
+    }
+    source = SimpleNamespace(
+        run_id="ranking-only-source",
+        checkpoint_payload_json=json.dumps({"checkpoint_payload": checkpoint}),
+        last_completed_stage="ranking",
+        jobs_input_json="[]", jobs_input_manifest_json="{}",
+        candidate_profile_json=json.dumps(_stage_replay_profile()),
+        candidate_profile_source="upload",
+    )
+    with patch("fitcv_cp.app.get_run", return_value=source):
+        bootstrap = _prepare_stage_replay_bootstrap(
+            source_run_id=source.run_id, start_stage="cv_generation", stop_after_stage=None
+        )
+    assert bootstrap["checkpoint_payload"]["cv_analysis_results"][0]["status"] == "ready_for_generation"
+    assert bootstrap["checkpoint_payload"]["cv_results"] == []
+    assert "job-1" in bootstrap["replay_context"]["ranking_cv_handoffs_by_identity"]
+
+
+def test_stage_replay_rejects_conflicting_historical_and_ranking_handoffs() -> None:
+    from types import SimpleNamespace
+    from fitcv_cp.app import ApiError
+
+    legacy = _stage_replay_record()
+    ranking_row = dict(legacy["job_snapshot"])
+    ranking_row["ranking_cv_handoff"] = {**ranking_row["ranking_cv_handoff"], "baseline_score": 0.1}
+    checkpoint = {
+        "completed_stage": "cv_analysis", "raw_jobs": [], "normalized": [],
+        "ranking_inputs": [ranking_row], "ranked": [ranking_row],
+        "cv_analysis_results": [legacy],
+    }
+    source = SimpleNamespace(
+        run_id="conflicting-source", checkpoint_payload_json=json.dumps({"checkpoint_payload": checkpoint}),
+        last_completed_stage="cv_analysis", jobs_input_json="[]", jobs_input_manifest_json="{}",
+        candidate_profile_json=json.dumps(_stage_replay_profile()), candidate_profile_source="upload",
+    )
+    with patch("fitcv_cp.app.get_run", return_value=source), pytest.raises(ApiError) as raised:
+        _prepare_stage_replay_bootstrap(
+            source_run_id=source.run_id, start_stage="cv_generation", stop_after_stage=None
+        )
+    assert raised.value.payload["error"]["code"] == "stage_replay_predecessor_ambiguous"
+    assert "repair the checkpoint" in raised.value.payload["error"]["action"]
+
+
+def test_stage_replay_rejects_ranked_checkpoint_without_ranking_handoff() -> None:
+    from types import SimpleNamespace
+    from fitcv_cp.app import ApiError
+
+    checkpoint = {
+        "completed_stage": "ranking", "raw_jobs": [], "normalized": [],
+        "ranking_inputs": [{"canonical_job_identity": "job-1"}],
+        "ranked": [{"canonical_job_identity": "job-1"}],
+    }
+    source = SimpleNamespace(
+        run_id="missing-handoff-source", checkpoint_payload_json=json.dumps({"checkpoint_payload": checkpoint}),
+        last_completed_stage="ranking", jobs_input_json="[]", jobs_input_manifest_json="{}",
+        candidate_profile_json=json.dumps(_stage_replay_profile()), candidate_profile_source="upload",
+    )
+    with patch("fitcv_cp.app.get_run", return_value=source), pytest.raises(ApiError) as raised:
+        _prepare_stage_replay_bootstrap(
+            source_run_id=source.run_id, start_stage="cv_generation", stop_after_stage=None
+        )
+    assert raised.value.payload["error"]["code"] == "stage_replay_predecessor_missing"
+    assert "handoff records" in raised.value.payload["error"]["action"]
 
 
 def test_stage_replay_uses_effective_run_final_top_n() -> None:
@@ -6478,7 +6552,7 @@ def test_run_history_http_routes_use_canonical_sqlite_rows() -> None:
     client = TestClient(app)
     assert client.get("/runs").status_code == 200
     assert client.get(f"/runs/{run.run_id}").status_code == 200
-    assert len(client.get(f"/runs/{run.run_id}/stages").json()["data"]) == 6
+    assert len(client.get(f"/runs/{run.run_id}/stages").json()["data"]) == 5
     assert client.get(f"/runs/{run.run_id}/jobs").status_code == 200
     events = client.get(f"/runs/{run.run_id}/events").json()
     assert events["data"][0]["event_id"] == "direct-canonical-event"
@@ -6788,20 +6862,27 @@ def test_post_runs_with_config_overrides(tmp_path):
     profile_path = tmp_path / "profile.yaml"
     profile_path.write_text(_minimal_valid_profile_yaml(), encoding="utf-8")
 
-    with patch("fitcv_cp.app.load_active_settings", return_value={}), \
-         patch("fitcv_cp.app.insert_run"), \
+    with patch("fitcv_cp.app.load_active_settings", return_value={"cv.workflow.max_rounds": 2}), \
+         patch("fitcv_cp.app.insert_run") as insert_run, \
          patch("fitcv_cp.app.submit_run", return_value=RunSubmission(run_id="run-123", queue_job_id="rq-job-abc", backend_run_id="rq-job-abc", backend="default_queue")), \
          patch("fitcv_cp.app.update_run_queue_job_id"), \
          patch("fitcv_cp.app.load_config", return_value={
              "gcp_project": "p","pipeline": {"final_top_n": 10},
+             "cv": {"workflow": {"max_rounds": 1}},
              "paths": {"candidate_profile": str(profile_path)},
          }):
         resp = TestClient(_app()).post("/runs", json={
             "jobs_path": str(jobs_file),
-            "config_overrides": {"pipeline.final_top_n": 5},
+            "config_overrides": {
+                "pipeline.final_top_n": 5,
+                "cv.workflow.max_rounds": 4,
+            },
         })
     assert resp.status_code == 201, resp.text
     assert "run_id" in resp.json()
+    effective_config = json.loads(insert_run.call_args.args[0].effective_settings_json)
+    assert effective_config["cv"]["workflow"]["max_rounds"] == 4
+    assert effective_config["pipeline"]["final_top_n"] == 5
 
 
 def test_post_runs_rejects_invalid_config_overrides():
@@ -6915,6 +6996,41 @@ def test_post_runs_rejects_unknown_nested_override_key(tmp_path):
         })
     assert resp.status_code == 422
     assert "Unknown setting key" in resp.text
+
+@pytest.mark.parametrize(
+    ("key", "value", "message"),
+    [
+        ("cv_preset", "mycvs", "not overridable per run"),
+        ("cv.workflow.regenerate", True, "internal"),
+        ("cv.workflow.mode", "incumbent", "retired"),
+    ],
+)
+def test_post_runs_rejects_non_overridable_workflow_overrides(
+    tmp_path, key, value, message
+):
+    jobs_file = tmp_path / "jobs.json"
+    jobs_file.write_text(
+        json.dumps([_valid_fitcv_job(jobUrl="http://a.com", job_url="http://a.com")]),
+        encoding="utf-8",
+    )
+    profile_path = tmp_path / "profile.yaml"
+    profile_path.write_text(_minimal_valid_profile_yaml(), encoding="utf-8")
+
+    with patch("fitcv_cp.app.load_active_settings", return_value={}), patch(
+        "fitcv_cp.app.load_config",
+        return_value={
+            "gcp_project": "p",
+            "pipeline": {"final_top_n": 10},
+            "paths": {"candidate_profile": str(profile_path)},
+        },
+    ):
+        response = TestClient(_app()).post(
+            "/runs",
+            json={"jobs_path": str(jobs_file), "config_overrides": {key: value}},
+        )
+
+    assert response.status_code == 422
+    assert message in response.text
 
 def test_post_runs_rejects_missing_config_path_with_clear_error():
     def _load_config_side_effect(path: str = ".env.yaml"):
@@ -14548,6 +14664,7 @@ def _run_detail_patches(
     results_export_json=None,
     stage_transition_artifacts_json=None,
     jobs_input_json=None,
+    cv_generation_debug_json=None,
 ):
     import datetime
     from fitcv_cp.models import PipelineRun, RunStatus
@@ -14562,6 +14679,7 @@ def _run_detail_patches(
         results_export_json=results_export_json,
         stage_transition_artifacts_json=stage_transition_artifacts_json,
         jobs_input_json=jobs_input_json,
+        cv_generation_debug_json=cv_generation_debug_json,
     )
     return (
         patch("fitcv_cp.app.get_run", return_value=run),
@@ -14630,6 +14748,81 @@ def test_run_detail_uses_prototype_page_hierarchy() -> None:
     assert 'id="artifacts"' not in response.text
     assert "Synonym Configuration" not in response.text
     assert "Run Health" not in response.text
+
+
+def test_run_console_shows_bounded_render_proof_diagnostics() -> None:
+    diagnostics = {
+        "debug_records": [{
+            "render_proof_status": "failed",
+            "render_proof_rejection_reason": "visibility_check_failed",
+            "result_phase": "visibility",
+            "render_acceptance": {
+                "renderer_path": "native_pandoc_xelatex",
+                "renderer_strategy": "native",
+                "renderer_contract_version": "fitcv_native_render_v1",
+                "converter_revision": "a" * 64,
+                "stylesheet_revision": "b" * 64,
+                "render_config_fingerprint": "c" * 64,
+                "template_sha256": "d" * 64,
+                "page_count": 1,
+                "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
+                "render_status": "fail",
+                "renderer_status": "rendered",
+                "page_fit_status": "pass",
+                "external_release_status": "pass",
+                "expected_text_status": "fail",
+                "record_visibility_status": "pass",
+                "prose_visibility_status": "pass",
+                "artifact_pdf_path": r"C:\private\candidate.pdf",
+                "error_message": "private candidate detail",
+            },
+        }],
+    }
+    patches = _run_detail_patches(cv_generation_debug_json=json.dumps(diagnostics))
+    with patches[0], patches[1], patches[2], patches[3], patches[4], patch(
+        "fitcv_cp.app.get_process_events", return_value={"events": [], "total_count": 0}
+    ):
+        response = TestClient(_app()).get("/admin/runs/run-detail-test")
+
+    assert response.status_code == 200
+    assert "native_pandoc_xelatex" in response.text
+    assert "fitcv_native_render_v1" in response.text
+    assert "converter aaaaaaaaaa" in response.text
+    assert "stylesheet bbbbbbbbbb" in response.text
+    assert "config cccccccccc" in response.text
+    assert "template dddddddddd" in response.text
+    assert "phase visibility" in response.text
+    assert "visibility_check_failed" in response.text
+    assert "595.28" in response.text and "841.89" in response.text
+    assert "expected_text_status&#34;:&#34;fail" in response.text or 'expected_text_status": "fail' in response.text
+    assert "C:\\private\\candidate.pdf" not in response.text
+    assert "private candidate detail" not in response.text
+
+
+@pytest.mark.parametrize(
+    ("reason", "phase"),
+    [
+        ("render_check_failed", "conversion"),
+        ("visibility_check_failed", "visibility"),
+        ("pdf_hash_mismatch", "integrity"),
+        ("renderer_identity_mismatch", "identity"),
+        ("page_check_failed", "page_fit"),
+    ],
+)
+def test_run_console_render_rejection_codes_map_to_stable_phases(reason: str, phase: str) -> None:
+    from types import SimpleNamespace
+    from fitcv_cp.app import _render_proof_console_diagnostics
+
+    run = SimpleNamespace(cv_generation_debug_json=json.dumps({
+        "debug_records": [{
+            "render_proof_rejection_reason": reason,
+            "render_acceptance": {"renderer_path": "native_pandoc_xelatex"},
+        }],
+    }))
+
+    diagnostic = _render_proof_console_diagnostics(run)[0]
+    assert diagnostic["result_phase"] == phase
+    assert diagnostic["rejection_code"] == reason
 
 
 def test_run_detail_uses_shared_recovery_and_url_owned_result_state() -> None:
@@ -19432,6 +19625,123 @@ def test_job_cv_archive_rejects_toctou_symlink_swap_at_open_boundary(
     assert outside_bytes not in response.content
     assert response.status_code == 409
     assert response.json()["error"]["code"] == "artifact_not_available"
+
+
+def test_canonical_cv_pdf_retry_renders_persisted_version_and_preserves_artifacts_on_rejection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = _app()
+    monkeypatch.chdir(tmp_path)
+    markdown = b"# Accepted CV\n"
+    old_pdf = b"%PDF-1.7\nretained failed render\n"
+    new_pdf = b"%PDF-1.7\nverified retry\n%%EOF\n"
+    identity = {
+        "renderer_contract_version": "fitcv_native_render_v1",
+        "template_sha256": "c" * 64,
+        "render_config_fingerprint": "d" * 64,
+    }
+    run = PipelineRun(
+        run_id="run-cv-pdf-retry",
+        status=RunStatus.QUEUED,
+        triggered_by="admin",
+        trigger_source="ui",
+        jobs_path="jobs.json",
+        config_path=".env.yaml",
+        created_at=datetime.datetime.now(datetime.timezone.utc),
+        effective_settings_json=json.dumps({"cv": {"final_artifact_acceptance": {"enabled": True}}}),
+    )
+    bundle = sqlite_store.create_run_bundle(
+        run,
+        input_resource={
+            "original_filename": "jobs.json",
+            "media_type": "application/json",
+            "jobs_snapshot_json": json.dumps([{"title": "Analyst", "job_url": "https://example.test/1"}]),
+            "jobs_manifest_json": "{}",
+        },
+        jobs=[{"title": "Analyst", "job_url": "https://example.test/1"}],
+    )
+    run_job_id = bundle["run_job_ids"][0]
+    version_id = "cv-pdf-retry-1"
+    markdown_checksum = hashlib.sha256(markdown).hexdigest()
+    sqlite_store.insert_cv_version_row({
+        "version_id": version_id,
+        "run_job_id": run_job_id,
+        "ordinal": 1,
+        "generation_status": "pdf_failed",
+        "content_blob": markdown,
+        "cv_structured_json": json.dumps({"sections": {"summary": {"text": "Accepted"}}}),
+        "quality_warnings_json": json.dumps({
+            "artifact_version_id": version_id,
+            "content_checksum": markdown_checksum,
+            "renderer_identity": identity,
+        }),
+        "pdf_status": "failed",
+        "pdf_error_code": "render_failed",
+        "pdf_content_blob": old_pdf,
+        "pdf_content_length": len(old_pdf),
+        "pdf_content_checksum": hashlib.sha256(old_pdf).hexdigest(),
+    })
+    render_state = {"accepted": False}
+
+    def render(markdown_text: str, _config: dict[str, Any]) -> dict[str, Any]:
+        assert markdown_text == markdown.decode("utf-8")
+        content = new_pdf
+        pdf_path = tmp_path / ("retry-valid.pdf" if render_state["accepted"] else "retry-invalid.pdf")
+        pdf_path.write_bytes(content)
+        return {
+            **identity,
+            "render_status": "pass" if render_state["accepted"] else "failed",
+            "renderer_status": "rendered",
+            "page_count": 1,
+            "page_fit_status": "pass" if render_state["accepted"] else "unresolved",
+            "artifact_checksum": hashlib.sha256(content).hexdigest(),
+            "content_sha256": markdown_checksum,
+            "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
+            "artifact_pdf_path": str(pdf_path),
+        }
+
+    client = TestClient(app)
+    with (
+        patch("fitcv_cp.app.build_render_proof_identity", return_value=identity),
+        patch("fitcv_cp.app.render_cv_native_acceptance", side_effect=render) as render_pdf,
+    ):
+        rejected = client.post(f"/cv-versions/{version_id}/actions/retry-pdf")
+        retained_md = client.get(f"/cv-versions/{version_id}/download")
+        with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+            retained_row = conn.execute(
+                "SELECT generation_status, pdf_content_blob FROM cv_versions WHERE version_id=?",
+                (version_id,),
+            ).fetchone()
+        assert tuple(retained_row) == ("pdf_failed", old_pdf)
+        rejected_zip = client.get(f"/runs/{run.run_id}/jobs/{run_job_id}/cvs.zip")
+        assert rejected_zip.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(rejected_zip.content)) as archive:
+            assert archive.namelist() == [f"{version_id}.md"]
+            assert archive.read(f"{version_id}.md") == markdown
+
+        render_state["accepted"] = True
+        retried = client.post(f"/cv-versions/{version_id}/actions/retry-pdf")
+
+    assert rejected.status_code == 422
+    assert rejected.json()["error"]["code"] == "cv_pdf_retry_rejected"
+    assert retained_md.status_code == 200 and retained_md.content == markdown
+    assert retried.status_code == 200
+    assert retried.json()["data"]["version_id"] == version_id
+    assert retried.json()["data"]["generation_status"] == "generated"
+    assert render_pdf.call_count == 2
+    md_download = client.get(f"/cv-versions/{version_id}/download")
+    pdf_download = client.get(f"/cv-versions/{version_id}/pdf")
+    archive_response = client.get(f"/runs/{run.run_id}/jobs/{run_job_id}/cvs.zip")
+    assert md_download.status_code == 200 and md_download.content == markdown
+    assert pdf_download.status_code == 200 and pdf_download.content == new_pdf
+    assert archive_response.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(archive_response.content)) as archive:
+        assert set(archive.namelist()) == {f"{version_id}.md", f"{version_id}.pdf"}
+        assert archive.read(f"{version_id}.md") == markdown
+        assert archive.read(f"{version_id}.pdf") == new_pdf
+    versions = sqlite_store.list_cv_versions(run_job_id)
+    assert [version["version_id"] for version in versions] == [version_id]
 
 
 def test_job_cv_archive_rejects_root_swap_after_resolve(

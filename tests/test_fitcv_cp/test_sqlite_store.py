@@ -4972,7 +4972,10 @@ def test_cv_version_quality_warnings_round_trip() -> None:
     version = sqlite_store.list_cv_versions(run_job_id)[0]
     assert version["quality_warnings"]["evidence_state"] == "passed"
     assert version["quality_warnings"]["trace_id"] == envelope["trace_id"]
-    assert version["quality_warnings"]["render_proof"] == envelope["render_proof"]
+    assert version["quality_warnings"]["render_proof"] == {
+        **envelope["render_proof"],
+        "result_phase": "complete",
+    }
     assert version["quality_warnings"]["render_proof"]["page_geometry"] == envelope["render_proof"]["page_geometry"]
     assert version["quality_warnings"]["outcome"] == envelope["outcome"]
     assert version["quality_warnings"]["warnings"] == envelope["warnings"]
@@ -5043,7 +5046,7 @@ def test_insert_run_uses_normalized_pipeline_runs_without_legacy_json_table() ->
             "SELECT backend_status FROM pipeline_runs WHERE run_id = ?", (run.run_id,)
         ).fetchone() == ("queued",)
 
-def test_create_run_bundle_is_atomic_and_creates_six_stages_and_stable_jobs() -> None:
+def test_create_run_bundle_is_atomic_and_creates_five_stages_and_stable_jobs() -> None:
     run = _make_run("run-bundle")
     jobs = [
         {"title": "zeta", "company": "Z", "job_url": "https://example.com/z"},
@@ -5071,7 +5074,7 @@ def test_create_run_bundle_is_atomic_and_creates_six_stages_and_stable_jobs() ->
     assert len(result["run_job_ids"]) == 2
     assert len(set(result["run_job_ids"])) == 2
     assert [row["stage_id"] for row in sqlite_store.list_run_stages(run.run_id)] == [
-        "enrichment", "screening", "shortlisting", "ranking", "cv-analysis", "cv-generation"
+        "enrichment", "screening", "shortlisting", "ranking", "cv-generation"
     ]
     assert [row["title"] for row in sqlite_store.query_run_jobs(run.run_id)["items"]] == [
         "Alpha", "zeta"
@@ -5107,11 +5110,122 @@ def test_cv_generation_filter_includes_analysis_without_double_counting() -> Non
 
     combined = sqlite_store.query_run_jobs(run.run_id, page_size=20, stage="cv-generation")
     analysis = sqlite_store.query_run_jobs(run.run_id, page_size=20, stage="cv-analysis")
+    sqlite_store.set_bookmark(analysis_id)
+    bookmarked_generation = sqlite_store.query_bookmarks(stage="cv-generation", page_size=20)
 
     assert combined["total"] == 2
     assert {item["title"] for item in combined["items"]} == {"Analysis only", "Generated"}
     assert next(item for item in combined["items"] if item["title"] == "Generated")["stage_id"] == "cv-generation"
     assert analysis["total"] == 2
+    assert next(item for item in analysis["items"] if item["title"] == "Analysis only")["stage_summaries"][-2:] == [
+        {"stage_id": "cv-analysis", "status": "passed"},
+        {"stage_id": "cv-generation", "status": "pending"},
+    ]
+    assert bookmarked_generation["total"] == 1
+    assert bookmarked_generation["items"][0]["stage_id"] == "cv-analysis"
+    assert bookmarked_generation["items"][0]["stage_summaries"][-2:] == [
+        {"stage_id": "cv-analysis", "status": "passed"},
+        {"stage_id": "cv-generation", "status": "pending"},
+    ]
+
+
+def test_legacy_cv_analysis_history_remains_readable_and_resume_safe() -> None:
+    run = _make_run("run-legacy-cv-analysis")
+    created = sqlite_store.create_run_bundle(
+        run,
+        input_resource={"candidate_profile_name": "Profile", "candidate_profile_json": "{}"},
+        jobs=[{"title": "Legacy analyst", "job_url": "https://example.com/legacy"}],
+    )
+    run_job_id = created["run_job_ids"][0]
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+        conn.execute(
+            "UPDATE run_stage_executions SET ordinal=6 WHERE run_id=? AND stage_id='cv-generation'",
+            (run.run_id,),
+        )
+        conn.execute(
+            """INSERT OR IGNORE INTO run_stage_executions
+               (run_id, stage_id, ordinal, status, error_code)
+               VALUES (?, 'cv-analysis', 5, 'pending', NULL)""",
+            (run.run_id,),
+        )
+        conn.execute(
+            """UPDATE run_stage_executions SET status='failed', error_code='legacy_failure'
+               WHERE run_id=? AND stage_id='cv-analysis'""",
+            (run.run_id,),
+        )
+        conn.execute(
+            """INSERT INTO run_job_stage_results
+               (run_job_id, stage_id, status, outcome_code, evidence_json)
+               VALUES (?, 'cv-analysis', 'failed', 'legacy_failure', ?)""",
+            (run_job_id, json.dumps({"historical": True})),
+        )
+        conn.commit()
+
+    before = sqlite_store.get_run_detail(run.run_id)
+    assert before is not None
+    assert before["progress"]["total"] == 6
+    assert next(stage for stage in before["stages"] if stage["stage_id"] == "cv-analysis")["label"] == "CV Analysis"
+    listed = next(
+        item for item in sqlite_store.query_runs(page=1, page_size=20)["items"]
+        if item["run_id"] == run.run_id
+    )
+    assert listed["progress"]["total"] == 6
+    legacy_rows = sqlite_store.query_run_jobs(run.run_id, page_size=20, stage="cv-analysis")
+    assert legacy_rows["total"] == 1
+    assert legacy_rows["items"][0]["stage_id"] == "cv-analysis"
+
+    sqlite_store.persist_pipeline_snapshot(
+        run.run_id,
+        {
+            "total_jobs": 1,
+            "completed_stages": ["cv-analysis", "cv-generation"],
+            "stage_transition_artifacts": {
+                "stages": {
+                    "cv-analysis": {"status": "completed"},
+                    "cv-generation": {"status": "completed"},
+                }
+            },
+            "export_results": [
+                {
+                    "job_outcome": {
+                        "job_key": "input:0",
+                        "stage": "cv-analysis",
+                        "outcome": "accepted",
+                    }
+                },
+                {
+                    "job_outcome": {
+                        "job_key": "input:0",
+                        "stage": "cv-generation",
+                        "outcome": "accepted",
+                    }
+                },
+            ],
+        },
+        run_status=RunStatus.RUNNING,
+        snapshot_at=datetime.datetime(2026, 12, 7, tzinfo=datetime.timezone.utc),
+    )
+
+    stages = {row["stage_id"]: row for row in sqlite_store.list_run_stages(run.run_id)}
+    assert len(stages) == 6
+    assert stages["cv-analysis"]["status"] == "failed"
+    assert stages["cv-analysis"]["error_code"] == "legacy_failure"
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+        legacy_result = conn.execute(
+            "SELECT status, outcome_code, evidence_json FROM run_job_stage_results "
+            "WHERE run_job_id=? AND stage_id='cv-analysis'",
+            (run_job_id,),
+        ).fetchone()
+        generation_result = conn.execute(
+            "SELECT status FROM run_job_stage_results "
+            "WHERE run_job_id=? AND stage_id='cv-generation'",
+            (run_job_id,),
+        ).fetchone()
+    assert tuple(legacy_result) == ("failed", "legacy_failure", json.dumps({"historical": True}))
+    assert tuple(generation_result) == ("generated",)
+    after = sqlite_store.get_run(run.run_id)
+    assert after is not None
+    assert after.progress_total == 6
 
 def test_query_run_jobs_sorts_by_valid_score_before_pagination() -> None:
     run = _make_run("run-score-sort")
@@ -6489,8 +6603,8 @@ def test_cancel_before_snapshot_uses_stage_count_progress_units() -> None:
     detail = sqlite_store.get_run_detail(run_id)
     assert run is not None
     assert detail is not None
-    assert run.progress_total == 6
-    assert detail["progress"] == {"completed": 6, "total": 6}
+    assert run.progress_total == 5
+    assert detail["progress"] == {"completed": 5, "total": 5}
 
 
 def test_query_runs_preserves_stored_progress_without_stage_rows() -> None:
@@ -6819,7 +6933,7 @@ def test_awaiting_checkpoint_preserves_aggregate_total_without_normalized_jobs()
     }
 
 
-def test_snapshot_progress_counts_terminal_stage_rows_when_summary_list_is_empty() -> None:
+def test_new_run_progress_ignores_retired_cv_analysis_stage_block() -> None:
     run_id = "run-snapshot-progress-reconciliation"
     _create_normalized_run_with_jobs(
         run_id,
@@ -6838,7 +6952,6 @@ def test_snapshot_progress_counts_terminal_stage_rows_when_summary_list_is_empty
                         "screening",
                         "shortlisting",
                         "ranking",
-                        "cv-analysis",
                         "cv-generation",
                     )
                 }
@@ -6851,7 +6964,7 @@ def test_snapshot_progress_counts_terminal_stage_rows_when_summary_list_is_empty
     detail = sqlite_store.get_run_detail(run_id)
 
     assert detail is not None
-    assert detail["progress"] == {"completed": 6, "total": 6}
+    assert detail["progress"] == {"completed": 5, "total": 5}
 
 
 def test_run_detail_reconciles_stale_progress_from_stage_execution_states() -> None:
@@ -6863,7 +6976,7 @@ def test_run_detail_reconciles_stale_progress_from_stage_execution_states() -> N
     with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
         conn.execute(
             """UPDATE pipeline_runs
-               SET backend_status='awaiting_continue', progress_completed=0, progress_total=6
+               SET backend_status='awaiting_continue', progress_completed=0, progress_total=5
                WHERE run_id=?""",
             (run_id,),
         )
@@ -6878,7 +6991,7 @@ def test_run_detail_reconciles_stale_progress_from_stage_execution_states() -> N
     detail = sqlite_store.get_run_detail(run_id)
 
     assert detail is not None
-    assert detail["progress"] == {"completed": 6, "total": 6}
+    assert detail["progress"] == {"completed": 5, "total": 5}
 
 
 def test_run_detail_projects_input_capabilities_and_integrity_warning() -> None:
@@ -6909,7 +7022,7 @@ def test_run_detail_projects_input_capabilities_and_integrity_warning() -> None:
     assert detail["input"]["original_filename"] == "jobs.json"
     assert detail["input"]["candidate_profile_name"] == "Product Data Specialist"
     assert detail["capabilities"]["inspect"] is True
-    assert len(detail["stages"]) == 6
+    assert len(detail["stages"]) == 5
     screening = next(stage for stage in detail["stages"] if stage["stage_id"] == "screening")
     assert screening["results_available"] is True
     assert detail["default_results_stage"] == "screening"
@@ -7405,6 +7518,56 @@ def test_cv_pdf_download_rejects_missing_or_mismatched_render_proof() -> None:
     with pytest.raises(ValueError, match="pdf_render_proof_mismatch"):
         sqlite_store.get_cv_pdf_download("cv-pdf-unverified")
 
+
+def test_cv_pdf_retry_rejects_proof_for_different_persisted_markdown() -> None:
+    run_job_id = _create_normalized_run_with_jobs("run-cv-pdf-retry-proof", [{"title": "CV Job"}])[0]
+    markdown = b"# Accepted CV\n"
+    old_pdf = b"%PDF-1.7\nretained\n"
+    sqlite_store.insert_cv_version_row({
+        "version_id": "cv-pdf-retry-proof",
+        "run_job_id": run_job_id,
+        "generation_status": "pdf_failed",
+        "content_blob": markdown,
+        "pdf_status": "failed",
+        "pdf_content_blob": old_pdf,
+        "pdf_content_length": len(old_pdf),
+        "pdf_content_checksum": hashlib.sha256(old_pdf).hexdigest(),
+        "cv_structured_json": json.dumps({"sections": {}}),
+    })
+    new_pdf = b"%PDF-1.7\nnew\n"
+    identity = {
+        "renderer_contract_version": "fitcv_native_render_v1",
+        "template_sha256": "c" * 64,
+        "render_config_fingerprint": "d" * 64,
+    }
+    proof = {
+        **identity,
+        "render_status": "pass",
+        "renderer_status": "rendered",
+        "page_count": 1,
+        "page_fit_status": "pass",
+        "artifact_checksum": hashlib.sha256(new_pdf).hexdigest(),
+        "content_sha256": hashlib.sha256(b"different markdown").hexdigest(),
+        "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
+    }
+
+    with pytest.raises(ValueError, match="cv_pdf_retry_proof_rejected:markdown_hash_mismatch"):
+        sqlite_store.attach_cv_pdf_retry(
+            "cv-pdf-retry-proof",
+            content_checksum=hashlib.sha256(markdown).hexdigest(),
+            pdf_content=new_pdf,
+            render_acceptance=proof,
+            renderer_identity=identity,
+        )
+
+    assert sqlite_store.get_cv_download("cv-pdf-retry-proof")["content"] == markdown
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+        row = conn.execute(
+            "SELECT generation_status, pdf_content_blob FROM cv_versions WHERE version_id=?",
+            ("cv-pdf-retry-proof",),
+        ).fetchone()
+    assert tuple(row) == ("pdf_failed", old_pdf)
+
 def test_cv_lifecycle_persists_pdf_failure_without_losing_markdown() -> None:
     run_job_id = _create_normalized_run_with_jobs("run-cv-lifecycle", [{"title": "CV Job"}])[0]
     content = b"# Generated CV\n"
@@ -7777,7 +7940,7 @@ def test_insert_run_with_snapshot_creates_atomic_normalized_bundle() -> None:
     detail = sqlite_store.get_run_detail(run.run_id)
     assert detail is not None
     assert detail["input"]["record_count"] == 1
-    assert len(detail["stages"]) == 6
+    assert len(detail["stages"]) == 5
     assert sqlite_store.query_run_jobs(run.run_id)["total"] == 1
 
 
@@ -7921,7 +8084,6 @@ def test_persist_direct_generation_snapshot_reconciles_disjoint_job_outcomes() -
     statuses = ["accepted", "rejected", "held", "skipped"]
     summary = {
         "total_jobs": len(run_job_ids),
-        "checkpoint_payload": {"direct_cv_generation": True},
         "stage_transition_artifacts": {
             "stages": {
                 "cv_generation": {"status": "completed", "output_counts": {}}
@@ -7998,7 +8160,7 @@ def test_persist_pipeline_snapshot_projects_experience_evidence_summary() -> Non
                 },
                 "job_outcome": {
                     "job_key": "input:0",
-                    "stage": "cv-analysis",
+                    "stage": "cv-generation",
                     "outcome": "accepted",
                     "reason_code": "ready_for_generation",
                     "evidence_ref": {"artifact": "cv-analysis.json"},
@@ -8036,7 +8198,7 @@ def test_insert_run_with_snapshot_creates_atomic_normalized_bundle() -> None:
     detail = sqlite_store.get_run_detail(run.run_id)
     assert detail is not None
     assert detail["input"]["record_count"] == 1
-    assert len(detail["stages"]) == 6
+    assert len(detail["stages"]) == 5
     assert sqlite_store.query_run_jobs(run.run_id)["total"] == 1
 
 
@@ -8500,6 +8662,7 @@ def test_cv_generation_artifact_schema_and_metadata_only_storage(tmp_path: Path)
     row = _cv_generation_artifact_row(tmp_path)
     row["render"] = {
         "render_status": "pass",
+        "result_phase": "visibility",
         "renderer_status": "rendered",
         "renderer_contract_version": "fitcv_native_render_v1",
         "page_count": 1,
@@ -8525,6 +8688,7 @@ def test_cv_generation_artifact_schema_and_metadata_only_storage(tmp_path: Path)
     assert saved["render"]["record_visibility_status"] == "pass"
     assert saved["render"]["artifact_pdf_id"] == "pdf-artifact-1"
     assert saved["render"]["render_proof_rejection_reason"] == "incomplete_proof"
+    assert saved["render"]["result_phase"] == "visibility"
     assert "artifact_pdf_path" not in saved["render"]
     assert "error_message" not in saved["render"]
     assert "release_manifest" not in saved["render"]

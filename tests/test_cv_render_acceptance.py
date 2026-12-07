@@ -537,13 +537,13 @@ def test_render_acceptance_rejects_pdf_missing_expected_records(tmp_path: Path, 
 
 
 def test_markdown_native_render_proof_checks_visible_source_text() -> None:
-    markdown = "# Candidate\n\n## Summary\nBuilt **reliable** data pipelines.\n\n- SQL\n"
+    pandoc_text = "Candidate\nSummary\nBuilt reliable data pipelines.\nSQL\n"
 
     visible = _validate_markdown_rendered_pdf_content(
-        "Candidate\nSummary\nBuilt reliable data pipelines.\nSQL\n", markdown
+        "Candidate\nSummary\nBuilt reliable data pipelines.\nSQL\n", pandoc_text
     )
     missing = _validate_markdown_rendered_pdf_content(
-        "Candidate\nSummary\nBuilt reliable data pipelines.\n", markdown
+        "Candidate\nSummary\nBuilt reliable data pipelines.\n", pandoc_text
     )
 
     assert visible["status"] == "pass"
@@ -556,18 +556,9 @@ def test_markdown_native_render_proof_checks_visible_source_text() -> None:
 
 
 def test_markdown_native_render_proof_matches_pandoc_visible_text() -> None:
-    markdown = (
-        "---\n"
-        "title: Synthetic CV\n"
-        "---\n"
-        "# Candidate {#candidate}\n\n"
-        "Research &amp; Development\n\n"
-        "Cloud&nbsp;Engineer built distributed systems.\n"
-    )
-
     visible = _validate_markdown_rendered_pdf_content(
         "Candidate\nResearch & Development\nCloud\u00a0Engineer built distribu-\nted systems.",
-        markdown,
+        "Candidate\nResearch & Development\nCloud Engineer built distributed systems.",
     )
 
     assert visible["status"] == "pass"
@@ -575,9 +566,9 @@ def test_markdown_native_render_proof_matches_pandoc_visible_text() -> None:
 
 
 def test_markdown_native_render_proof_still_rejects_missing_visible_text() -> None:
-    markdown = "# Candidate {#candidate}\n\nResearch &amp; Development\n"
-
-    missing = _validate_markdown_rendered_pdf_content("Candidate\n", markdown)
+    missing = _validate_markdown_rendered_pdf_content(
+        "Candidate\n", "Candidate\nResearch & Development\n"
+    )
 
     assert missing["status"] == "fail"
     assert missing["expected_text_errors"]
@@ -592,6 +583,100 @@ def test_markdown_native_render_proof_preserves_hyphenated_compounds_at_line_bre
     assert visible["status"] == "pass"
 
 
+def test_markdown_native_render_proof_handles_definition_list_cells_and_pdf_column_order() -> None:
+    pandoc_text = (
+        "Candidate\nBrand Marketing Executive \u2014 Business Analytics\n"
+        "Long Hung ITS, Vietnam\nJun 2019 \u2013 Jun 2021\n"
+    )
+    extracted_pdf_text = (
+        "Jun 2019 \u2013 Jun 2021\nCandidate\nBrand Marketing Executive \u2014 Business\n"
+        "Analytics\nLong Hung ITS, Vietnam\n"
+    )
+
+    visible = _validate_markdown_rendered_pdf_content(extracted_pdf_text, pandoc_text)
+    missing = _validate_markdown_rendered_pdf_content(
+        "Jun 2019 \u2013 Jun 2021\nCandidate\nBrand Marketing Executive Analytics\n",
+        pandoc_text,
+    )
+    split_cell = _validate_markdown_rendered_pdf_content(
+        "Business Strategy and Analytics", "Business Analytics"
+    )
+
+    assert visible["status"] == "pass"
+    assert missing["status"] == "fail"
+    assert any("business" in error for error in missing["expected_text_errors"])
+    assert split_cell["status"] == "fail"
+
+
+@pytest.mark.skipif(shutil.which("pandoc") is None, reason="Pandoc is required for this regression")
+def test_markdown_native_render_proof_handles_pandoc_line_breaks_and_underscores(tmp_path: Path) -> None:
+    from fitcv.cv_generator import _pandoc_markdown_visible_text
+
+    source = tmp_path / "cv.md"
+    source.write_text(
+        "Company<br>and Maintained\n\nRetrieval<br>Relevant\n\n`data_pipeline`\n",
+        encoding="utf-8",
+    )
+    pandoc_text = _pandoc_markdown_visible_text(source, tmp_path)
+
+    visible = _validate_markdown_rendered_pdf_content(
+        "Company\nand Maintained\nRetrieval\nRelevant\ndata_pipeline\n", pandoc_text
+    )
+    missing_lowercase_break_text = _validate_markdown_rendered_pdf_content(
+        "Company\nMaintained\nRetrieval\nRelevant\ndata_pipeline\n", pandoc_text
+    )
+    missing_relevant = _validate_markdown_rendered_pdf_content(
+        "Company\nand Maintained\nRetrieval\ndata_pipeline\n", pandoc_text
+    )
+    missing_pipeline = _validate_markdown_rendered_pdf_content(
+        "Company\nand Maintained\nRetrieval\nRelevant\ndata\n", pandoc_text
+    )
+
+    assert [line for line in pandoc_text.splitlines() if line] == [
+        "Company", "and Maintained", "Retrieval", "Relevant", "data_pipeline"
+    ]
+    assert visible["status"] == "pass"
+    assert missing_lowercase_break_text["status"] == "fail"
+    assert missing_relevant["status"] == "fail"
+    assert missing_pipeline["status"] == "fail"
+
+
+def test_markdown_native_render_proof_rejects_empty_expected_visible_text() -> None:
+    empty = _validate_markdown_rendered_pdf_content("Any visible text", " \n---\n")
+
+    assert empty["status"] == "fail"
+    assert empty["expected_text_errors"] == ["expected Markdown visible text is empty"]
+
+
+def test_pandoc_visible_text_uses_same_definition_list_markdown_extensions(tmp_path, monkeypatch) -> None:
+    from fitcv.cv_generator import _pandoc_markdown_visible_text
+
+    source = tmp_path / "cv.md"
+    source.write_text(
+        "---\n---\n\n**Role**\n  : **Organization**\n  : **Dates**\n",
+        encoding="utf-8",
+    )
+    observed = []
+
+    def fake_run(command, **kwargs):
+        observed.append((command, kwargs))
+        if "--to=html5" in command:
+            return types.SimpleNamespace(stdout="<dl><dt>Role</dt><dd>Organization</dd><dd>Dates</dd></dl>")
+        return types.SimpleNamespace(stdout="Role\nOrganization\nDates\n")
+
+    monkeypatch.setattr("fitcv.cv_generator.subprocess.run", fake_run)
+
+    result = _pandoc_markdown_visible_text(source, tmp_path)
+
+    assert result == "Role\nOrganization\nDates\n"
+    assert "--from=markdown+definition_lists+raw_html" in observed[0][0]
+    assert "--to=html5" in observed[0][0]
+    assert "--from=html" in observed[1][0]
+    assert "--to=plain" in observed[1][0]
+    assert observed[1][1]["input"].startswith("<dl>")
+    assert all(kwargs["check"] is True for _, kwargs in observed)
+
+
 @pytest.mark.parametrize("visible_text, expected", [("Candidate Summary Built reliable data pipelines. SQL", "pass"), ("Candidate Summary Built reliable data pipelines.", "fail")])
 def test_markdown_native_renderer_records_content_proof(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, visible_text: str, expected: str
@@ -600,6 +685,10 @@ def test_markdown_native_renderer_records_content_proof(
 
     def fake_run(command, **kwargs):
         if command[0] == "pandoc":
+            if "--to=html5" in command:
+                return types.SimpleNamespace(stdout="<p>Candidate</p><p>Summary</p><p>Built reliable data pipelines.</p><ul><li>SQL</li></ul>")
+            if "--from=html" in command:
+                return types.SimpleNamespace(stdout="Candidate\nSummary\nBuilt reliable data pipelines.\nSQL\n")
             Path(command[command.index("-o") + 1]).write_bytes(b"fake-pdf")
             return types.SimpleNamespace(stdout="")
         if command[0] == "pdfinfo":
@@ -618,6 +707,7 @@ def test_markdown_native_renderer_records_content_proof(
 
     assert result["expected_text_status"] == expected
     assert result["record_visibility_status"] == expected
+    assert result["prose_visibility_status"] == "not_applicable"
     assert result["render_status"] == expected
 
 def test_native_renderer_requests_a4_geometry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

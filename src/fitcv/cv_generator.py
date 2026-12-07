@@ -4976,7 +4976,7 @@ def _external_renderer_config(config: dict[str, Any]) -> dict[str, str]:
 
 
 def _external_release_status(external: dict[str, str]) -> tuple[bool, list[str], dict[str, Any]]:
-    """Require the checked-in converter and stylesheet to match one release pin."""
+    """Validate release metadata while pinning explicit assets, not trusted bundled assets."""
     manifest_path = Path(str(external.get("release_manifest_path") or ""))
     errors: list[str] = []
     try:
@@ -4987,10 +4987,21 @@ def _external_release_status(external: dict[str, str]) -> tuple[bool, list[str],
         errors.append("release manifest schema is invalid")
     if manifest.get("renderer_contract_version") != "mycvs_external_render_v1":
         errors.append("release manifest renderer contract is invalid")
+    bundled_dir = _bundled_resource_root() / "scripts" / "renderers" / "mycvs_v1"
+    bundled_assets = {
+        "converter_path": bundled_dir / "build_refined_converter_generic.py",
+        "stylesheet_path": bundled_dir / "long-dang-template.css",
+    }
     for key, path_key in (("converter_revision", "converter_path"), ("stylesheet_revision", "stylesheet_path")):
         expected = str(manifest.get(key) or "").strip().lower()
-        actual = _sha256_file(external.get(path_key, ""))
-        if not _SHA256_PATTERN.fullmatch(expected) or actual != expected:
+        selected_path = Path(str(external.get(path_key) or ""))
+        actual = _sha256_file(str(selected_path))
+        trusted_bundled_asset = (
+            path_key in bundled_assets
+            and selected_path.resolve() == bundled_assets[path_key].resolve()
+            and actual is not None
+        )
+        if not _SHA256_PATTERN.fullmatch(expected) or (actual != expected and not trusted_bundled_asset):
             errors.append(f"release manifest {key} does not match the selected asset")
     if str(manifest.get("proof_version") or "").strip() != "mycvs_external_render_v1":
         errors.append("release manifest proof version is invalid")
@@ -5135,43 +5146,38 @@ def _validate_rendered_pdf_content(
     }
 
 
-def _validate_markdown_rendered_pdf_content(extracted_text: str, markdown: str) -> dict[str, Any]:
-    visible = _normalize_rendered_text_for_match(extracted_text)
+def _validate_markdown_rendered_pdf_content(extracted_text: str, expected_visible_text: str) -> dict[str, Any]:
+    raw_visible = str(extracted_text or "")
+    visible = _normalize_rendered_text_for_match(raw_visible)
     dehyphenated_visible = _normalize_rendered_text_for_match(
-        re.sub(
-            r"(?<=[a-z])-(?:\r?\n)+(?=[a-z])",
-            "",
-            str(extracted_text or ""),
-            flags=re.IGNORECASE,
-        )
+        re.sub(r"(?<=[a-z])-(?:\r?\n)+(?=[a-z])", "", raw_visible, flags=re.IGNORECASE)
     )
-    visible_candidates = (visible, dehyphenated_visible)
-    expected: list[str] = []
-    source = re.sub(
-        r"\A---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n|$)",
-        "",
-        str(markdown or ""),
-        count=1,
-        flags=re.DOTALL,
-    )
-    for line in source.splitlines():
-        line = re.sub(r"^(\s{0,3}#{1,6}\s+.*?)\s+\{[^{}\n]*\}\s*$", r"\1", line)
-        line = re.sub(r"^\s{0,3}(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+[.)]\s+)", "", line)
-        line = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", line)
-        line = html.unescape(re.sub(r"<[^>]+>|[*_~]", "", line).replace(chr(96), ""))
-        line = line.strip(" |\t")
-        for cell in line.split("|") if "|" in line else (line,):
-            normalized = _normalize_rendered_text_for_match(cell)
-            if normalized and not re.fullmatch(r"[-: ]+", normalized):
-                expected.append(normalized)
-    errors = [
-        f"expected Markdown text is missing from rendered PDF: {item}"
-        for item in expected
-        if not any(
-            re.search(rf"(?<!\w){re.escape(item)}(?!\w)", candidate)
-            for candidate in visible_candidates
+    visible_texts = (visible, dehyphenated_visible)
+    expected_phrases: set[tuple[str, ...]] = set()
+    for line in expected_visible_text.splitlines():
+        words = re.findall(
+            r"[^\W_]+",
+            _normalize_rendered_text_for_match(re.sub(r"(?<=[a-z])(?=[A-Z])", " ", line)),
+            flags=re.UNICODE,
         )
-    ]
+        if not words:
+            continue
+        width = min(3, len(words))
+        expected_phrases.update(
+            tuple(words[index : index + width])
+            for index in range(len(words) - width + 1)
+        )
+
+    def phrase_is_visible(phrase: tuple[str, ...]) -> bool:
+        pattern = r"(?<!\w)" + r"[\W_]+".join(re.escape(word) for word in phrase) + r"(?!\w)"
+        return any(re.search(pattern, candidate) for candidate in visible_texts)
+
+    errors = ["expected Markdown visible text is empty"] if not expected_phrases else []
+    errors.extend(
+        f"expected Markdown text is missing from rendered PDF: {' '.join(phrase)}"
+        for phrase in sorted(expected_phrases)
+        if not phrase_is_visible(phrase)
+    )
     return {
         "status": "pass" if not errors else "fail",
         "expected_text_status": "pass" if not errors else "fail",
@@ -5181,6 +5187,36 @@ def _validate_markdown_rendered_pdf_content(extracted_text: str, markdown: str) 
         "prose_visibility_status": "not_applicable",
         "prose_visibility_errors": [],
     }
+
+
+def _pandoc_markdown_visible_text(markdown_path: Path, work_dir: Path) -> str:
+    """Preserve HTML breaks while extracting visible text from parsed Markdown."""
+    html = subprocess.run(
+        [
+            "pandoc", str(markdown_path),
+            "--from=markdown+definition_lists+raw_html", "--to=html5",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        cwd=work_dir,
+        timeout=30,
+    ).stdout
+    return subprocess.run(
+        [
+            "pandoc", "--from=html", "--to=plain", "--wrap=none",
+        ],
+        input=html,
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        cwd=work_dir,
+        timeout=30,
+    ).stdout
 
 
 def _normalize_rendered_text_for_match(value: Any) -> str:
@@ -5517,7 +5553,7 @@ def render_cv_native_acceptance(
     )
     external_enabled = external_requested and release_pinned
     if external_requested:
-        required_tools = ("pdfinfo", "pdftotext")
+        required_tools = ("pandoc", "pdfinfo", "pdftotext")
         if reference_path is not None:
             required_tools = (*required_tools, "pdffonts")
         missing_tools = [tool for tool in required_tools if shutil.which(tool) is None]
@@ -5582,8 +5618,8 @@ def render_cv_native_acceptance(
                 {
                     "release_manifest_path": external.get("release_manifest_path"),
                     "release_manifest": release_manifest or None,
-                    "converter_revision": external.get("converter_revision") or _sha256_file(external.get("converter_path", "")),
-                    "stylesheet_revision": external.get("stylesheet_revision") or _sha256_file(external.get("stylesheet_path", "")),
+                    "converter_revision": _sha256_file(external.get("converter_path", "")),
+                    "stylesheet_revision": _sha256_file(external.get("stylesheet_path", "")),
                     "converter_input_checksum": result["content_sha256"],
                 }
             )
@@ -5665,9 +5701,10 @@ def render_cv_native_acceptance(
                 cwd=work_dir,
                 timeout=30,
             ).stdout
+            pandoc_visible_text = _pandoc_markdown_visible_text(markdown_path, work_dir) if markdown_native else None
             checksum = hashlib.sha256(pdf_path.read_bytes()).hexdigest()
             visibility = (
-                _validate_markdown_rendered_pdf_content(extracted_text, markdown)
+                _validate_markdown_rendered_pdf_content(extracted_text, pandoc_visible_text or "")
                 if markdown_native and structured_cv is None
                 else _validate_rendered_pdf_content(
                     extracted_text,

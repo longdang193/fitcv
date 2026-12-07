@@ -75,6 +75,7 @@ from fitcv_cp.models import (
     build_process_event,
 )
 from fitcv_cp.run_lifecycle import (
+    HISTORICAL_STAGE_LABELS,
     PROTOTYPE_STAGES,
     canonical_stage_id,
     can_archive_run,
@@ -12644,7 +12645,7 @@ def query_runs(
         }
         progress_total_by_run_id = {
             str(row["run_id"]): (
-                len(PROTOTYPE_STAGES)
+                stage_row_count_by_run_id[str(row["run_id"])]
                 if stage_row_count_by_run_id[str(row["run_id"])]
                 else int(row["progress_total"])
             )
@@ -13935,10 +13936,10 @@ def get_run_detail(run_id: str, *_args: Any, **_kwargs: Any) -> dict[str, Any] |
             rejected += int(bucket == ResultBucket.REJECTED)
         recomputed_by_stage[stage_id] = {"passed": passed, "rejected": rejected}
         stage = dict(stage_row)
-        spec = stage_spec_by_id[stage_id]
+        spec = stage_spec_by_id.get(stage_id)
         stage.update(
             {
-                "label": spec.label,
+                "label": spec.label if spec is not None else HISTORICAL_STAGE_LABELS[stage_id],
                 "warnings": _json_dict(stage.pop("warning_json", None)),
                 "results_available": bool(stage_results),
                 "recomputed_counts": {"passed": passed, "rejected": rejected},
@@ -14010,7 +14011,7 @@ def get_run_detail(run_id: str, *_args: Any, **_kwargs: Any) -> dict[str, Any] |
         },
         "progress": {
             "completed": recomputed_progress_completed if stage_rows else int(run_row["progress_completed"]),
-            "total": len(PROTOTYPE_STAGES) if stage_rows else int(run_row["progress_total"]),
+            "total": len(stage_rows) if stage_rows else int(run_row["progress_total"]),
         },
         "warnings": _json_dict(run_row["warning_json"]),
         "errors": {
@@ -14208,7 +14209,7 @@ def _filtered_run_job_rows(
     job_title_exclude: list[str] | None = None,
     database_path: Path | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    if stage not in {None, "all", *(item.stage_id for item in PROTOTYPE_STAGES)}:
+    if stage not in {None, "all", *(item.stage_id for item in PROTOTYPE_STAGES), *HISTORICAL_STAGE_LABELS}:
         raise ValueError("stage must be all or a canonical stage id")
     if result_bucket not in {None, "all", "passed", "rejected", "skipped"}:
         raise ValueError("result_bucket must be all, passed, rejected, or skipped")
@@ -14282,7 +14283,9 @@ def _filtered_run_job_rows(
         selected_category: str | None = None
         selected_evidence: dict[str, Any] = {}
         if stage not in {None, "all"}:
-            candidate_stage_ids = [stage]
+            candidate_stage_ids = (
+                [stage, "cv-analysis"] if stage == "cv-generation" else [stage]
+            )
         else:
             current_stage_id = str(job_row["current_stage_id"] or "").strip()
             candidate_stage_ids = [current_stage_id] if current_stage_id else []
@@ -14418,10 +14421,14 @@ def _filtered_run_job_rows(
                 "result_bucket": selected_category,
                 "stage_summaries": [
                     {
-                        "stage_id": item.stage_id,
-                        "status": job_results[item.stage_id]["status"] if item.stage_id in job_results else "pending",
+                        "stage_id": stage_id,
+                        "status": job_results[stage_id]["status"] if stage_id in job_results else "pending",
                     }
-                    for item in PROTOTYPE_STAGES
+                    for stage_id in (
+                        [item.stage_id for item in PROTOTYPE_STAGES[:-1]]
+                        + [stage_id for stage_id in HISTORICAL_STAGE_LABELS if stage_id in job_results]
+                        + [PROTOTYPE_STAGES[-1].stage_id]
+                    )
                 ],
                 "bookmarked": bookmark is not None,
                 "bookmark_id": bookmark["bookmark_id"] if bookmark else None,
@@ -14459,7 +14466,7 @@ def _select_run_job_ids(
     job_title_include: list[str] | None = None,
     job_title_exclude: list[str] | None = None,
 ) -> tuple[list[str], dict[str, int]]:
-    if stage not in {None, "all", *(item.stage_id for item in PROTOTYPE_STAGES)}:
+    if stage not in {None, "all", *(item.stage_id for item in PROTOTYPE_STAGES), *HISTORICAL_STAGE_LABELS}:
         raise ValueError("stage must be all or a canonical stage id")
     if result_bucket not in {None, "all", "passed", "rejected", "skipped"}:
         raise ValueError("result_bucket must be all, passed, rejected, or skipped")
@@ -14757,7 +14764,14 @@ def _hydrate_run_job_ids(
             "experience_evidence_summary": selected_evidence.get(
                 "experience_evidence_summary"
             ) or {},
-            "stage_summaries": [{"stage_id": item.stage_id, "status": job_results[item.stage_id]["status"] if item.stage_id in job_results else "pending"} for item in PROTOTYPE_STAGES],
+            "stage_summaries": [
+                {"stage_id": stage_id, "status": job_results[stage_id]["status"] if stage_id in job_results else "pending"}
+                for stage_id in (
+                    [item.stage_id for item in PROTOTYPE_STAGES[:-1]]
+                    + [stage_id for stage_id in HISTORICAL_STAGE_LABELS if stage_id in job_results]
+                    + [PROTOTYPE_STAGES[-1].stage_id]
+                )
+            ],
             "bookmarked": bookmark is not None, "bookmark_id": bookmark["bookmark_id"] if bookmark else None,
             "rating": int(interest["rating"]) if interest else None,
             "rating_contract_revision": interest["rating_contract_revision"] if interest else None,
@@ -15242,7 +15256,7 @@ _ARTIFACT_VALIDATION_KEYS = {
     "validation_execution_failed", "attempt_type", "retry_reason", "validation_outcome",
 }
 _ARTIFACT_RENDER_KEYS = {
-    "render_status", "renderer_status", "page_count", "page_fit_status", "page_geometry",
+    "render_status", "result_phase", "renderer_status", "page_count", "page_fit_status", "page_geometry",
     "native_page_geometry", "artifact_checksum", "artifact_content_sha256", "content_sha256",
     "artifact_byte_length", "template_sha256", "render_config_fingerprint",
     "renderer_contract_version", "renderer_strategy", "renderer_path", "converter_revision",
@@ -16434,6 +16448,132 @@ def get_cv_pdf_download(version_id: str, *_args: Any, **_kwargs: Any) -> dict[st
         "filename": str(row["pdf_filename"] or f"{version_id}.pdf"),
     }
 
+
+def get_cv_pdf_retry_context(version_id: str) -> dict[str, Any] | None:
+    with _sqlite_connection(Path(_local_sqlite_path())) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            "SELECT * FROM cv_versions WHERE version_id=?", (version_id,)
+        ).fetchone()
+        if (
+            row is not None
+            and str(row["generation_status"]) == "generated"
+            and _cv_projection(conn, row).get("evidence_state") == "passed"
+        ):
+            raise ValueError("cv_pdf_retry_not_needed")
+    if row is None:
+        return None
+    if str(row["generation_status"]) not in {"generated", "pdf_failed"}:
+        raise ValueError("cv_pdf_retry_not_allowed")
+    content = bytes(row["content_blob"] or b"")
+    checksum = hashlib.sha256(content).hexdigest() if content else ""
+    if (
+        not content
+        or int(row["content_length"] or -1) != len(content)
+        or str(row["content_checksum"] or "") != checksum
+    ):
+        raise ValueError("artifact_integrity_mismatch")
+    quality = _decode_json_or_none(row["quality_warnings_json"])
+    return {
+        "version_id": version_id,
+        "run_id": str(row["run_id"] or ""),
+        "run_job_id": str(row["run_job_id"] or ""),
+        "generation_status": str(row["generation_status"]),
+        "content": content,
+        "content_checksum": checksum,
+        "cv_structured": _decode_json_or_none(row["cv_structured_json"]),
+        "trace_id": quality.get("trace_id") if isinstance(quality, dict) else None,
+    }
+
+
+def attach_cv_pdf_retry(
+    version_id: str,
+    *,
+    content_checksum: str,
+    pdf_content: bytes,
+    render_acceptance: dict[str, Any],
+    renderer_identity: dict[str, Any],
+) -> dict[str, Any]:
+    pdf_bytes = bytes(pdf_content)
+    if not pdf_bytes.startswith(b"%PDF-"):
+        raise ValueError("cv_pdf_retry_pdf_invalid")
+    expected_checksum = str(content_checksum or "").strip().lower()
+    with _sqlite_connection(Path(_local_sqlite_path())) as conn:
+        conn.row_factory = sqlite3.Row
+        _ensure_control_plane_schema(conn)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM cv_versions WHERE version_id=?", (version_id,)
+            ).fetchone()
+            if row is None:
+                raise ValueError("cv_not_found")
+            if str(row["generation_status"]) not in {"generated", "pdf_failed"}:
+                raise ValueError("cv_pdf_retry_not_allowed")
+            if (
+                str(row["generation_status"]) == "generated"
+                and _cv_projection(conn, row).get("evidence_state") == "passed"
+            ):
+                raise ValueError("cv_pdf_retry_not_needed")
+            content = bytes(row["content_blob"] or b"")
+            actual_checksum = hashlib.sha256(content).hexdigest() if content else ""
+            if (
+                not content
+                or int(row["content_length"] or -1) != len(content)
+                or str(row["content_checksum"] or "") != actual_checksum
+                or actual_checksum != expected_checksum
+            ):
+                raise ValueError("cv_markdown_changed_during_pdf_retry")
+            quality = _decode_json_or_none(row["quality_warnings_json"])
+            quality = quality if isinstance(quality, dict) else {}
+            evidence = build_final_cv_evidence_envelope(
+                artifact_version_id=version_id,
+                content_checksum=actual_checksum,
+                stored_artifact_version_id=version_id,
+                stored_content_checksum=actual_checksum,
+                run_job_id=str(row["run_job_id"] or ""),
+                trace_id=quality.get("trace_id"),
+                render_acceptance=render_acceptance,
+                artifact_bytes=pdf_bytes,
+                expected_renderer_identity=renderer_identity,
+                trim_count=quality.get("trim_count", 0),
+                outcome=quality.get("outcome"),
+                warnings=quality.get("warnings"),
+            )
+            if evidence["evidence_state"] != "passed":
+                raise ValueError(
+                    f"cv_pdf_retry_proof_rejected:{evidence.get('render_proof_rejection_reason') or 'incomplete_proof'}"
+                )
+            review = conn.execute(
+                f"SELECT {_CV_REVIEW_EVENT_PROJECTION_COLUMNS} FROM cv_review_events "
+                "WHERE cv_version_id=? ORDER BY created_at DESC, review_event_id DESC LIMIT 1",
+                (version_id,),
+            ).fetchone()
+            review_state = str(review["to_state"]) if review is not None else "none"
+            conn.execute(
+                """UPDATE cv_versions SET generation_status='generated', pdf_status='generated',
+                       pdf_error_code=NULL, pdf_error_message=NULL, pdf_filename=?, pdf_media_type='application/pdf',
+                       pdf_content_length=?, pdf_content_checksum=?, pdf_content_blob=?,
+                       quality_warnings_json=?, submission_clearance=? WHERE version_id=?""",
+                (
+                    str(row["pdf_filename"] or f"fitcv-cv-{version_id}.pdf"),
+                    len(pdf_bytes),
+                    hashlib.sha256(pdf_bytes).hexdigest(),
+                    pdf_bytes,
+                    json.dumps(evidence, ensure_ascii=False, sort_keys=True),
+                    "eligible" if review_state in {"none", "approved"} else "blocked",
+                    version_id,
+                ),
+            )
+            updated = conn.execute(
+                "SELECT * FROM cv_versions WHERE version_id=?", (version_id,)
+            ).fetchone()
+            conn.commit()
+            return _cv_projection(conn, updated)
+        except Exception:
+            conn.rollback()
+            raise
+
 def get_cv_preview(version_id: str, *_args: Any, **_kwargs: Any) -> dict[str, Any] | None:
     with _sqlite_connection(Path(_local_sqlite_path())) as conn:
         conn.row_factory = sqlite3.Row
@@ -16519,17 +16659,13 @@ def persist_pipeline_snapshot(
     snapshot_at: datetime.datetime,
 ) -> dict[str, Any]:
     snapshot_iso = snapshot_at.isoformat()
+    active_stage_ids = {stage.stage_id for stage in PROTOTYPE_STAGES}
     completed_stage_ids = {
         canonical
         for raw_stage_id in list(summary.get("completed_stages") or [])
-        if (canonical := canonical_stage_id(str(raw_stage_id))) is not None
+        if (canonical := canonical_stage_id(str(raw_stage_id))) in active_stage_ids
     }
     stage_artifacts = dict(summary.get("stage_transition_artifacts") or {})
-    checkpoint_payload = summary.get("checkpoint_payload")
-    direct_cv_generation = (
-        isinstance(checkpoint_payload, dict)
-        and checkpoint_payload.get("direct_cv_generation") is True
-    )
     if isinstance(stage_artifacts.get("artifacts"), dict):
         stage_artifacts = dict(stage_artifacts["artifacts"])
     stage_blocks = dict(stage_artifacts.get("stages") or {})
@@ -16550,7 +16686,7 @@ def persist_pipeline_snapshot(
             conn.execute("BEGIN IMMEDIATE")
             for raw_stage_id, block_value in stage_blocks.items():
                 stage_id = canonical_stage_id(str(raw_stage_id))
-                if stage_id is None or not isinstance(block_value, dict):
+                if stage_id not in active_stage_ids or not isinstance(block_value, dict):
                     continue
                 block = dict(block_value)
                 stage_status = run_stage_status_from_pipeline(str(block.get("status") or ""))
@@ -16629,13 +16765,13 @@ def persist_pipeline_snapshot(
                     continue
                 run_job_id = jobs_by_index.get(source_index)
                 stage_id = canonical_stage_id(str(outcome.get("stage") or ""))
-                if run_job_id is None or stage_id is None:
+                if run_job_id is None or stage_id not in stage_ordinal:
                     continue
                 final_ordinal = stage_ordinal[stage_id]
                 for prior_stage in PROTOTYPE_STAGES:
                     if prior_stage.ordinal >= final_ordinal:
                         break
-                    if direct_cv_generation and prior_stage.stage_id == "cv-analysis":
+                    if "cv_analysis" not in stage_blocks and prior_stage.stage_id == "cv-analysis":
                         continue
                     conn.execute(
                         """INSERT OR IGNORE INTO run_job_stage_results
@@ -16766,6 +16902,12 @@ def persist_pipeline_snapshot(
                     (run_id,),
                 ).fetchone()[0]
             )
+            stage_count = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM run_stage_executions WHERE run_id=?",
+                    (run_id,),
+                ).fetchone()[0]
+            )
             _decision_status, partial_completion, status_detail = decide_terminal_run(
                 orchestration_completed=run_status == RunStatus.SUCCEEDED,
                 cancelled=run_status == RunStatus.CANCELLED,
@@ -16792,7 +16934,7 @@ def persist_pipeline_snapshot(
                     terminal_counts["rejected"],
                     int(summary.get("cvs_generated") or 0),
                     completed_stage_count,
-                    len(PROTOTYPE_STAGES),
+                    max(len(PROTOTYPE_STAGES), stage_count),
                     int(partial_completion if terminal else False),
                     status_detail if terminal else run_status.value,
                     run_id,

@@ -850,6 +850,11 @@ def test_mycvs_education_details_use_explicit_breaks_and_semantic_fields() -> No
 def test_external_mycvs_renderer_uses_bundled_assets_when_paths_are_omitted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    root = Path(__file__).parents[1]
+    manifest = json.loads((root / "config/policy/mycvs_v1_release.json").read_text(encoding="utf-8"))
+    manifest["converter_revision"] = "0" * 64
+    stale_manifest = tmp_path / "stale-release.json"
+    stale_manifest.write_text(json.dumps(manifest), encoding="utf-8")
     monkeypatch.setattr("fitcv.cv_generator.shutil.which", lambda tool: f"/fake/{tool}")
     commands: list[list[str]] = []
 
@@ -864,11 +869,18 @@ def test_external_mycvs_renderer_uses_bundled_assets_when_paths_are_omitted(
     monkeypatch.setattr("fitcv.cv_generator.subprocess.run", fake_run)
     result = render_cv_native_acceptance(
         "# Candidate\n",
-        {"cv": {"renderer": {"external": {"enabled": True}}}},
+        {"cv": {"renderer": {"external": {
+            "enabled": True,
+            "release_manifest_path": str(stale_manifest),
+        }}}},
         output_dir=tmp_path,
     )
 
     assert result["render_status"] == "pass"
+    assert result["external_release_status"] == "pass"
+    assert result["converter_revision"] == hashlib.sha256(
+        Path(commands[0][1]).read_bytes()
+    ).hexdigest()
     assert Path(commands[0][1]).name == "build_refined_converter_generic.py"
     assert Path(commands[0][3]).name == "long-dang-template.css"
     assert commands[0][5] == "--inter-regular"

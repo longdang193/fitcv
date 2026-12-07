@@ -114,6 +114,33 @@ def test_local_settings_prunes_retired_runtime_rows(tmp_path, monkeypatch):
     assert rows == []
 
 
+def test_local_settings_prunes_retired_cv_workflow_selectors(tmp_path, monkeypatch):
+    sqlite_path = tmp_path / "settings.sqlite3"
+    monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(sqlite_path))
+    ss.save_setting("cv.workflow.max_rounds", 4, updated_by="local")
+    retired_keys = ["cv.workflow.mode", "cv.workflow.enabled"]
+    with sqlite3.connect(sqlite_path) as conn:
+        conn.executemany(
+            "INSERT INTO pipeline_settings (setting_key, setting_value_json, updated_by, updated_at) VALUES (?, ?, ?, ?)",
+            [
+                (key, json.dumps(value), "legacy", "9999-01-01T00:00:00+00:00")
+                for key, value in zip(retired_keys, ("incumbent", False), strict=True)
+            ],
+        )
+        conn.commit()
+
+    active = ss.load_active_settings()
+
+    assert active["cv.workflow.max_rounds"] == 4
+    assert not set(retired_keys) & active.keys()
+    with sqlite3.connect(sqlite_path) as conn:
+        rows = conn.execute(
+            "SELECT setting_key FROM pipeline_settings WHERE setting_key IN (?, ?)",
+            retired_keys,
+        ).fetchall()
+    assert rows == []
+
+
 def test_local_settings_load_recovers_from_disk_io_error(tmp_path, monkeypatch):
     sqlite_path = tmp_path / "settings.sqlite3"
     monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(sqlite_path))

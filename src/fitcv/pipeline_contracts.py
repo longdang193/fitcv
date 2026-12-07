@@ -377,11 +377,7 @@ PIPELINE_STAGE_SEQUENCE: Final[tuple[str, ...]] = (
     "rule_filter",
     "shortlist",
     "ranking",
-    "cv_analysis",
     "cv_generation",
-)
-DIRECT_CV_GENERATION_STAGE_SEQUENCE: Final[tuple[str, ...]] = tuple(
-    stage for stage in PIPELINE_STAGE_SEQUENCE if stage != "cv_analysis"
 )
 PIPELINE_STAGE_SET: Final[frozenset[str]] = frozenset(PIPELINE_STAGE_SEQUENCE)
 
@@ -497,6 +493,8 @@ def build_stage_dispatch_map() -> dict[str, str]:
 
 def next_pipeline_stage(stage_name: str | None) -> str | None:
     normalized = str(stage_name or "").strip()
+    if normalized == "cv_analysis":
+        normalized = "ranking"
     if not normalized:
         return PIPELINE_STAGE_SEQUENCE[0]
     if normalized not in PIPELINE_STAGE_SET:
@@ -508,6 +506,8 @@ def next_pipeline_stage(stage_name: str | None) -> str | None:
 
 def completed_pipeline_stages_through(stage_name: str | None) -> list[str]:
     normalized = str(stage_name or "").strip()
+    if normalized == "cv_analysis":
+        normalized = "ranking"
     if not normalized:
         return []
     if normalized not in PIPELINE_STAGE_SET:

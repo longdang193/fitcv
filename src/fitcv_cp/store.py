@@ -166,6 +166,8 @@ class RunStore(Protocol):
     def get_cv_download(self, version_id: str) -> dict[str, Any] | None: ...
     def get_cv_archive_download(self, version_id: str) -> dict[str, Any] | None: ...
     def get_cv_pdf_download(self, version_id: str) -> dict[str, Any] | None: ...
+    def get_cv_pdf_retry_context(self, version_id: str) -> dict[str, Any] | None: ...
+    def attach_cv_pdf_retry(self, version_id: str, **kwargs: Any) -> dict[str, Any]: ...
     def get_cv_preview(self, version_id: str) -> dict[str, Any] | None: ...
     def get_cv_markdown(self, version_id: str) -> str | None: ...
     def get_debug_bundle_availability(self, run_id: str) -> dict[str, Any]: ...
@@ -320,6 +322,8 @@ class ControlPlaneStore:
     list_requirement_resolutions_fn: Any | None = None
     get_cv_download_fn: Any | None = None
     get_cv_pdf_download_fn: Any | None = None
+    get_cv_pdf_retry_context_fn: Any | None = None
+    attach_cv_pdf_retry_fn: Any | None = None
     get_cv_preview_fn: Any | None = None
     get_cv_markdown_fn: Any | None = None
     get_debug_bundle_availability_fn: Any | None = None
@@ -1291,6 +1295,20 @@ class ControlPlaneStore:
         return cast(
             dict[str, Any] | None,
             self._call(self.get_cv_pdf_download_fn, sqlite_store.get_cv_pdf_download, version_id),
+        )
+
+    def get_cv_pdf_retry_context(self, version_id: str) -> dict[str, Any] | None:
+        return cast(
+            dict[str, Any] | None,
+            self._call(self.get_cv_pdf_retry_context_fn, sqlite_store.get_cv_pdf_retry_context, version_id),
+        )
+
+    def attach_cv_pdf_retry(self, version_id: str, **kwargs: Any) -> dict[str, Any]:
+        return self._call_dict(
+            self.attach_cv_pdf_retry_fn,
+            sqlite_store.attach_cv_pdf_retry,
+            version_id,
+            **kwargs,
         )
 
     def get_cv_preview(self, version_id: str) -> dict[str, Any] | None:

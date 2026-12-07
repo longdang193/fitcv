@@ -31,6 +31,8 @@ from fitcv_cp.settings_schema import (
     decision_status_sort_key,
     SETTINGS_SECTIONS,
     SETTINGS_SCHEMA,
+    RETIRED_SETTINGS_KEYS,
+    NON_OVERRIDABLE_SETTINGS_KEYS,
     apply_settings_to_config,
     editable_agentic_settings_keys,
     editable_settings_keys,
@@ -1447,6 +1449,21 @@ def test_cv_workflow_rounds_validate_persistable_value_and_propagate_to_config()
     for invalid in (0, True, 1.5, "1.5"):
         with pytest.raises(ValidationError, match="cv.workflow.max_rounds"):
             merge_and_validate_settings({"cv.workflow.max_rounds": invalid})
+
+
+def test_langgraph_workflow_configuration_ownership_matrix():
+    schema = {entry["key"]: entry for entry in SETTINGS_SCHEMA}
+    canonical_yaml = yaml.safe_load(
+        Path("config/policy/cv.yaml").read_text(encoding="utf-8")
+    )
+    assert canonical_yaml["cv"]["workflow"] == {"max_rounds": 3}
+    assert schema["cv.workflow.max_rounds"]["config_path"] == [
+        "cv", "workflow", "max_rounds"
+    ]
+    assert "cv.workflow.max_rounds" in editable_settings_keys()
+    assert "cv.workflow.regenerate" not in schema
+    assert NON_OVERRIDABLE_SETTINGS_KEYS == {"cv.workflow.regenerate"}
+    assert {"cv.workflow.enabled", "cv.workflow.mode"} <= RETIRED_SETTINGS_KEYS
 
 
 def test_retired_cv_settings_are_ignored_when_persisted_and_rejected_when_submitted():

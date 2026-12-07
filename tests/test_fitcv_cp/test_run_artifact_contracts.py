@@ -154,6 +154,7 @@ def test_final_cv_evidence_envelope_normalizes_malformed_geometry_without_raisin
     assert envelope["evidence_state"] == "failed"
     assert envelope["render_proof_status"] == "failed"
     assert envelope["render_proof_rejection_reason"] in {"incomplete_proof", "page_check_failed"}
+    assert envelope["result_phase"] == "page_fit"
     assert envelope["page_count"] is None
 
 def test_render_proof_persistence_keeps_safe_diagnostics_and_drops_paths_and_payloads() -> None:
@@ -200,6 +201,8 @@ def test_render_proof_persistence_keeps_safe_diagnostics_and_drops_paths_and_pay
     )
     assert envelope["evidence_state"] == "passed"
     assert envelope["render_proof_status"] == "verified"
+    assert envelope["result_phase"] == "complete"
+    assert envelope["render_proof"]["renderer_path"] == "native_pandoc_xelatex"
     assert envelope["artifact_pdf_sha256"] == hashlib.sha256(PDF_BYTES).hexdigest()
     assert envelope["artifact_pdf_byte_length"] == len(PDF_BYTES)
     assert "artifact_pdf_path" not in envelope["render_proof"]
@@ -221,10 +224,22 @@ def test_external_render_contract_requires_complete_sha256_proof() -> None:
 
     assert _render_acceptance_is_verified(proof) is False
 
-    missing_prose_visibility = {**proof, "prose_visibility_status": "pass"}
-    assert _render_acceptance_is_verified(missing_prose_visibility) is True
-    failed_prose_visibility = {**missing_prose_visibility, "prose_visibility_status": "fail"}
+    native_markdown_proof = {**proof, "prose_visibility_status": "not_applicable"}
+    assert _render_acceptance_is_verified(native_markdown_proof) is True
+    failed_prose_visibility = {**native_markdown_proof, "prose_visibility_status": "fail"}
     assert _render_acceptance_is_verified(failed_prose_visibility) is False
+
+    failed_markdown_visibility = {**native_markdown_proof, "expected_text_status": "fail"}
+    assert _render_acceptance_is_verified(failed_markdown_visibility) is False
+    failed_record_visibility = {**native_markdown_proof, "record_visibility_status": "fail"}
+    assert _render_acceptance_is_verified(failed_record_visibility) is False
+
+    verification = verify_render_proof(
+        native_markdown_proof,
+        content_checksum="b" * 64,
+        artifact_bytes=PDF_BYTES,
+    )
+    assert verification.verified is True
 
     assert render_proof_is_verified(proof) is False
 

@@ -202,8 +202,9 @@ from fitcv_cp.run_artifact_contracts import (
     read_scoped_cv_artifact_bytes,
     read_cv_workflow_draft_artifacts,
     run_mode_label,
+    _sanitized_render_acceptance,
 )
-from fitcv.cv_generator import final_artifact_acceptance_passes
+from fitcv.cv_generator import build_render_proof_identity, final_artifact_acceptance_passes
 from fitcv_cp.scan_contracts import (
     ScanCreateRequest,
     ScanDeletePreviewRequest,
@@ -226,6 +227,7 @@ from fitcv_cp.settings_schema import (
     RANKING_GROUPS,
     SETTINGS_SCHEMA,
     RETIRED_SETTINGS_KEYS,
+    NON_OVERRIDABLE_SETTINGS_KEYS,
     ValidationError,
     apply_settings_to_config,
     coerce_value,
@@ -1133,39 +1135,41 @@ def _prepare_stage_replay_bootstrap(
             "stage_replay_checkpoint_invalid",
             "Source run replay checkpoint has invalid structure.",
             data={"source_run_id": source.run_id},
-            action="Use another retained run with cv_analysis predecessor state.",
+            action="Use another retained run completed through Ranking.",
         )
     completed_stage = str(
         source_checkpoint.get("completed_stage") or source.last_completed_stage or ""
     ).strip().lower()
+    if completed_stage == "cv_analysis":
+        completed_stage = "ranking"
     try:
         completed_index = STAGE_SEQUENCE.index(completed_stage)
-        required_index = STAGE_SEQUENCE.index("cv_analysis")
+        required_index = STAGE_SEQUENCE.index("ranking")
     except ValueError as exc:
         raise ApiError(
             409,
             "stage_replay_predecessor_missing",
-            "Source run checkpoint does not identify cv_analysis predecessor state.",
+            "Source run checkpoint does not identify its completed pipeline stage.",
             data={"source_run_id": source.run_id, "completed_stage": completed_stage},
-            action="Replay from a source run completed through cv_analysis.",
+            action="Replay from a source run completed through Ranking.",
         ) from exc
     if completed_index < required_index:
         raise ApiError(
             409,
             "stage_replay_predecessor_missing",
-            "Source run is not complete through cv_analysis.",
+            "Source run is not complete through Ranking.",
             data={"source_run_id": source.run_id, "completed_stage": completed_stage},
-            action="Replay from a source run completed through cv_analysis.",
+            action="Replay from a source run completed through Ranking.",
         )
-    required_keys = ("raw_jobs", "normalized", "ranking_inputs", "ranked", "cv_analysis_results")
+    required_keys = ("raw_jobs", "normalized", "ranking_inputs", "ranked")
     missing = [key for key in required_keys if not isinstance(source_checkpoint.get(key), list)]
     if missing:
         raise ApiError(
             409,
             "stage_replay_predecessor_missing",
-            "Source run checkpoint lacks required cv_generation predecessor inputs.",
+            "Source run checkpoint lacks required CV Generation predecessor inputs.",
             data={"source_run_id": source.run_id, "missing": missing},
-            action="Use a source run with a complete cv_analysis checkpoint.",
+            action="Use a source run retaining compatible Ranking inputs and handoff evidence.",
         )
     if not str(source.jobs_input_json or "").strip() or not str(source.candidate_profile_json or "").strip():
         raise ApiError(
@@ -1186,8 +1190,49 @@ def _prepare_stage_replay_bootstrap(
         if isinstance(pipeline_settings, dict)
         else 15
     )
+    # Legacy checkpoints stored generation handoffs in cv_analysis_results. New
+    # checkpoints may carry them directly on authoritative Ranking rows.
+    legacy_records = source_checkpoint.get("cv_analysis_results")
+    ranking_records = [
+        {**row, "status": "ready_for_generation", "job_snapshot": row}
+        for key in ("ranking_inputs", "ranked")
+        for row in source_checkpoint.get(key, [])
+        if isinstance(row, dict) and isinstance(row.get("ranking_cv_handoff"), dict)
+    ]
+    if isinstance(legacy_records, list) and legacy_records and ranking_records:
+        legacy_handoffs = {
+            str(item.get("canonical_job_identity") or ""): _stable_sha256_json(item)
+            for record in legacy_records
+            if isinstance(record, dict)
+            for item in [record.get("ranking_cv_handoff")]
+            if isinstance(item, dict)
+        }
+        ranking_handoffs = {
+            str(item.get("canonical_job_identity") or ""): _stable_sha256_json(item)
+            for record in ranking_records
+            for item in [record.get("ranking_cv_handoff")]
+            if isinstance(item, dict)
+        }
+        if any(identity in legacy_handoffs and legacy_handoffs[identity] != fingerprint
+               for identity, fingerprint in ranking_handoffs.items()):
+            raise ApiError(
+                409,
+                "stage_replay_predecessor_ambiguous",
+                "Source checkpoint contains conflicting legacy and Ranking handoff evidence.",
+                data={"source_run_id": source.run_id},
+                action="Use a source run with one consistent Ranking handoff per job, or repair the checkpoint before replay.",
+            )
+    records = list(legacy_records or []) if isinstance(legacy_records, list) and legacy_records else ranking_records
+    if not records and source_checkpoint.get("ranked"):
+        raise ApiError(
+            409,
+            "stage_replay_predecessor_missing",
+            "Source Ranking checkpoint has ranked jobs but no compatible CV handoff evidence.",
+            data={"source_run_id": source.run_id},
+            action="Use a source run retaining Ranking handoff records, or repair its checkpoint before replay.",
+        )
     cv_analysis_results, handoffs, item_failures = _validate_replay_predecessors(
-        records=list(source_checkpoint.get("cv_analysis_results") or []),
+        records=records,
         profile_payload=profile_payload,
         final_top_n=final_top_n,
     )
@@ -1195,7 +1240,7 @@ def _prepare_stage_replay_bootstrap(
     bootstrap["cv_analysis_results"] = cv_analysis_results
     bootstrap["cv_results"] = []
     bootstrap["cv_generation_debug_records"] = []
-    bootstrap["completed_stage"] = "cv_analysis"
+    bootstrap["completed_stage"] = "ranking"
     replay_context = {
         "replay_mode": "stage_replay",
         "replay_source_run_id": source.run_id,
@@ -1210,7 +1255,7 @@ def _prepare_stage_replay_bootstrap(
         "continuation_of_run_id": None,
         "ranking_cv_handoffs_by_identity": handoffs,
         "item_outcomes": item_failures,
-        "all_items_ineligible": bool(cv_analysis_results) and not handoffs,
+        "all_items_ineligible": bool(records) and not handoffs,
         # Stage-artifacts carries upstream handoff evidence; target outputs stay fresh.
         "artifact_lineage": {"required_files": ["stage-artifacts.json"]},
     }
@@ -1647,6 +1692,78 @@ def _persist_stage_artifacts_terminal_snapshot(
 
 def _load_json_object(raw_payload: str | None) -> dict[str, Any] | None:
     return decode_json_object_or_none(raw_payload)
+
+
+def _render_proof_console_diagnostics(run: PipelineRun) -> list[dict[str, Any]]:
+    payload = _load_json_object(getattr(run, "cv_generation_debug_json", None)) or {}
+    records = payload.get("debug_records") or payload.get("cv_generation_debug_records") or []
+    diagnostics: list[dict[str, Any]] = []
+    phases = {
+        "render_check_failed": "conversion",
+        "visibility_check_failed": "visibility",
+        "markdown_hash_mismatch": "integrity",
+        "missing_pdf_bytes": "integrity",
+        "pdf_hash_mismatch": "integrity",
+        "renderer_identity_mismatch": "identity",
+        "page_check_failed": "page_fit",
+    }
+    for record in records[:50] if isinstance(records, list) else []:
+        if not isinstance(record, dict):
+            continue
+        proof = _sanitized_render_acceptance(record.get("render_acceptance")) or {}
+        reason = record.get("render_proof_rejection_reason") or proof.get("render_proof_rejection_reason")
+        if not isinstance(reason, str) or reason not in {*phases, "missing_proof", "incomplete_proof"}:
+            reason = None
+        if not proof and reason is None:
+            continue
+        phase = record.get("result_phase") or proof.get("result_phase")
+        if not isinstance(phase, str) or phase not in {"conversion", "visibility", "integrity", "identity", "page_fit", "complete"}:
+            phase = "complete" if record.get("render_proof_status") == "verified" else phases.get(reason, "integrity")
+        page_count = proof.get("page_count")
+        if not isinstance(page_count, int) or isinstance(page_count, bool) or not 0 <= page_count <= 1000:
+            page_count = None
+        geometry = proof.get("page_geometry") or {}
+        geometry = {
+            key: value for key, value in geometry.items()
+            if key == "pages" and isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 1000
+            or key in {"width", "height"} and isinstance(value, (int, float)) and 0 <= value <= 10000
+            or key == "rotation" and isinstance(value, (int, float)) and -360 <= value <= 360
+        }
+        safe_identity = {
+            key: value for key, value in {
+                "renderer_path": proof.get("renderer_path"),
+                "renderer_strategy": proof.get("renderer_strategy"),
+                "renderer_contract_version": proof.get("renderer_contract_version"),
+            }.items()
+            if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", value)
+        }
+        safe_revisions = {
+            key: value for key, value in {
+                "converter_revision": proof.get("converter_revision"),
+                "stylesheet_revision": proof.get("stylesheet_revision"),
+                "render_config_fingerprint": proof.get("render_config_fingerprint"),
+                "template_sha256": proof.get("template_sha256"),
+            }.items()
+            if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)
+        }
+        allowed_statuses = {"pass", "fail", "rendered", "render_failed", "not_applicable", "not_requested", "unresolved"}
+        proof_states = {
+            key: proof[key] for key in (
+                "render_status", "renderer_status", "page_fit_status", "external_release_status",
+                "expected_text_status", "record_visibility_status", "prose_visibility_status",
+                "reference_layout_status",
+            ) if isinstance(proof.get(key), str) and proof[key] in allowed_statuses
+        }
+        diagnostics.append({
+            **safe_identity,
+            **safe_revisions,
+            "result_phase": phase,
+            "rejection_code": reason,
+            "page_count": page_count,
+            "page_geometry": geometry,
+            "proof_states": proof_states,
+        })
+    return diagnostics
 
 
 def _stage_artifacts_by_id(run: PipelineRun) -> dict[str, dict[str, Any]]:
@@ -9785,7 +9902,26 @@ def create_app(
             normalized_overrides = _normalize_trigger_overrides(config_overrides)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
+        overridable_keys = editable_settings_keys()
+        known_setting_keys = {str(entry["key"]) for entry in SETTINGS_SCHEMA}
         for k, v in normalized_overrides.items():
+            if k in RETIRED_SETTINGS_KEYS:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Setting {k!r} is retired and cannot be overridden for a new run.",
+                )
+            if k in NON_OVERRIDABLE_SETTINGS_KEYS:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Setting {k!r} is internal and cannot be overridden per run.",
+                )
+            if k not in known_setting_keys:
+                raise HTTPException(status_code=422, detail=f"Unknown setting key: {k!r}")
+            if k not in overridable_keys:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Setting {k!r} is not overridable per run; change it in Settings.",
+                )
             try:
                 coerced_overrides[k] = coerce_value(k, v)
             except KeyError:
@@ -13548,6 +13684,94 @@ def create_app(
             },
         )
 
+    @app.post("/cv-versions/{cv_version_id}/actions/retry-pdf")
+    def retry_canonical_cv_pdf(cv_version_id: str) -> dict[str, Any]:
+        store = _resolve_run_store()
+        try:
+            artifact = store.get_cv_pdf_retry_context(cv_version_id)
+        except ValueError as exc:
+            raise ApiError(
+                409,
+                "cv_pdf_retry_not_allowed",
+                "PDF retry is not available for this CV version.",
+                action="Refresh CV history and retry only an accepted version.",
+            ) from exc
+        if artifact is None:
+            raise ApiError(404, "cv_not_found", "CV version not found.", action="Refresh CV history.")
+        structured_cv = artifact.get("cv_structured")
+        run = store.get_run(str(artifact.get("run_id") or ""))
+        config = _load_run_effective_config_snapshot(run, fallback_to_runtime_config=False) if run else {}
+        if not isinstance(structured_cv, dict) or not config:
+            raise ApiError(
+                409,
+                "cv_pdf_retry_not_available",
+                "Stored CV render inputs are incomplete.",
+                action="Regenerate this CV from its run.",
+            )
+        try:
+            markdown = bytes(artifact["content"]).decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ApiError(
+                409,
+                "artifact_not_available",
+                "Stored CV Markdown is not valid UTF-8.",
+                action="Regenerate this CV from its run.",
+            ) from exc
+        try:
+            render_acceptance = render_cv_native_acceptance(markdown, config)
+            render_acceptance = render_acceptance if isinstance(render_acceptance, dict) else {}
+            pdf_path_value = str(render_acceptance.get("artifact_pdf_path") or "").strip()
+            pdf_path = Path(pdf_path_value)
+            pdf_content = pdf_path.read_bytes() if pdf_path_value and pdf_path.is_file() else None
+        except (OSError, TypeError, ValueError) as exc:
+            raise ApiError(
+                422,
+                "cv_pdf_retry_rejected",
+                "PDF retry did not produce a verified artifact.",
+                retryable=True,
+                action="Retry PDF rendering or inspect Console.",
+            ) from exc
+        renderer_identity = build_render_proof_identity(structured_cv, config)
+        if not pdf_content or not pdf_content.startswith(b"%PDF-") or not final_artifact_acceptance_passes(
+            content_acceptance=True,
+            page_fit_status=render_acceptance.get("page_fit_status"),
+            render_acceptance=render_acceptance,
+            content_checksum=str(artifact["content_checksum"]),
+            artifact_bytes=pdf_content,
+            expected_renderer_identity=renderer_identity,
+        ):
+            raise ApiError(
+                422,
+                "cv_pdf_retry_rejected",
+                "PDF retry did not pass the render proof checks.",
+                retryable=True,
+                action="Retry PDF rendering or inspect Console.",
+            )
+        try:
+            updated = store.attach_cv_pdf_retry(
+                cv_version_id,
+                content_checksum=str(artifact["content_checksum"]),
+                pdf_content=pdf_content,
+                render_acceptance=render_acceptance,
+                renderer_identity=renderer_identity,
+            )
+        except ValueError as exc:
+            raise ApiError(
+                409,
+                "cv_pdf_retry_conflict",
+                "The CV version changed while its PDF was being rendered.",
+                action="Refresh CV history before retrying.",
+            ) from exc
+        return _data_response(
+            {
+                "version_id": cv_version_id,
+                "generation_status": updated.get("generation_status"),
+                "pdf_status": updated.get("pdf_status"),
+                "pdf_content_checksum": updated.get("pdf_content_checksum"),
+                "evidence_state": updated.get("evidence_state"),
+            }
+        )
+
     @app.get("/cv-versions/{cv_version_id}/preview")
     def preview_canonical_cv(cv_version_id: str) -> Response:
         try:
@@ -15903,6 +16127,7 @@ def create_app(
         )
         events = get_events(run_id, client=client)
         process_console = get_process_events("pipeline", run_id, limit=timeline_limit)
+        render_proof_console_diagnostics = _render_proof_console_diagnostics(run)
         stage_artifacts_by_id = _stage_artifacts_by_id(run)
         stage_quality_metrics = _stage_quality_metrics_from_stage_artifacts(stage_artifacts_by_id)
         stage_quality_metric_rows = _build_stage_quality_metric_rows(stage_quality_metrics)
@@ -16043,6 +16268,7 @@ def create_app(
                 "candidate_profile_state": candidate_profile_state,
                 "events": timeline_events,
                 "process_console": process_console,
+                "render_proof_console_diagnostics": render_proof_console_diagnostics,
                 "timeline_has_more": len(events) > timeline_limit,
                 "timeline_next_limit": min(timeline_limit + 25, 200),
                 "cv_versions": cv_versions_with_metadata,

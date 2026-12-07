@@ -65,7 +65,6 @@ from fitcv.preference_policy import (
     resolved_preference_policy_from_snapshot,
 )
 from fitcv.pipeline_contracts import (
-    DIRECT_CV_GENERATION_STAGE_SEQUENCE,
     PIPELINE_STAGE_SEQUENCE,
     build_diagnostic_registry,
     normalize_diagnostic,
@@ -491,9 +490,6 @@ def _resolve_worker_preference_policy(
         )
 _NON_SKILL_MIN_SUPPORT_FOR_PROPOSAL = 2
 _WINDOWS_ABSOLUTE_PATH_PATTERN = re.compile(r"^[A-Za-z]:[\\/]")
-LOW_RISK_AUTO_ACCEPT_REASON_CODES = {
-    "provider_response_unusable",
-}
 
 def _builtin_synonym_triage_runtime() -> dict[str, Any]:
     snapshot = build_runtime_routing_snapshot(
@@ -586,12 +582,7 @@ def _stage_technical_failure(summary: dict[str, Any]) -> dict[str, str] | None:
         "pdf_failed",
         "persistence_failed",
     )
-    direct_cv_generation = True
-    stage_sequence = (
-        DIRECT_CV_GENERATION_STAGE_SEQUENCE
-        if direct_cv_generation
-        else PIPELINE_STAGE_SEQUENCE
-    )
+    stage_sequence = PIPELINE_STAGE_SEQUENCE
     for stage_id in stage_sequence:
         if stage_id in {"ranking", "cv_analysis"}:
             handoff_failure = _stage_handoff_failure(summary)
@@ -821,8 +812,11 @@ def _run_langgraph_regeneration(
     ranking_cv_handoff: dict[str, Any] | None,
     artifact_dir: Path,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    from fitcv.pipeline import _adapt_cv_workflow_result, _build_direct_cv_generation_inputs
-    from fitcv.cv_workflow import run_cv_workflow
+    from fitcv.pipeline import (
+        _adapt_cv_workflow_result,
+        _build_direct_cv_generation_inputs,
+        _run_cv_workflow_generation,
+    )
 
     if ranking_cv_handoff is None:
         raise ValueError("ranking_cv_handoff_missing")
@@ -865,7 +859,7 @@ def _run_langgraph_regeneration(
     supplied_handoff = dict(analysis.get("ranking_cv_handoff") or {})
     if ranking_cv_handoff_sha256(supplied_handoff) != ranking_cv_handoff_sha256(ranking_cv_handoff):
         raise ValueError("ranking_handoff_snapshot_conflict")
-    workflow_result = run_cv_workflow(
+    workflow_result = _run_cv_workflow_generation(
         job=dict(analysis.get("job_snapshot") or {}),
         profile=profile,
         config=config,
@@ -877,9 +871,10 @@ def _run_langgraph_regeneration(
             "gap_summary": dict(analysis.get("gap_summary") or {}),
         },
         artifact_dir=artifact_dir / "prompt-first-workflow",
+        force_regenerate=True,
     )
     generation = _adapt_cv_workflow_result(
-        dict(workflow_result),
+        workflow_result,
         fit_classification=str(analysis.get("fit_classification") or "skip"),
         selected_evidence=list(analysis.get("evidence_used") or []),
         gap_summary=dict(analysis.get("gap_summary") or {}),
@@ -971,16 +966,14 @@ def execute_cv_regenerate_once(
         profile = decode_json_object_or_raise(str(getattr(run, "candidate_profile_json", "") or "{}"))
         config = decode_json_object_or_raise(str(getattr(run, "effective_settings_json", "") or "{}"))
         config = dict(config)
+        replay_context = dict(dict(config.get("runtime_inputs") or {}).get("replay_context") or {})
         resolutions = _load_requirement_resolutions(run, profile)
         if resolutions:
             config["_requirement_resolutions"] = resolutions
         ranking_cv_handoff = _load_ranking_cv_handoff_for_job(
             run,
             job,
-            replay_context=_resolve_run_replay_context(
-                effective_config=config,
-                run_id=run_id,
-            ),
+            replay_context=replay_context,
         )
         input_snapshot = {"job": job, "profile": profile, "settings": config}
         normalized_key = str(idempotency_key or "").strip() or f"legacy:{run_id}:{normalized_job_url}"
@@ -1944,8 +1937,6 @@ def _build_cv_generation_debug_payload(
     }
     if isinstance(summary.get("cv_generation_trace"), dict):
         payload["cv_generation_trace"] = dict(summary["cv_generation_trace"])
-    if isinstance(summary.get("cv_analysis_trace"), dict):
-        payload["cv_analysis_trace"] = dict(summary["cv_analysis_trace"])
     require_payload_keys(
         payload,
         required_keys={"run_id", "schema_version", "created_at", "debug_records"},
@@ -3267,7 +3258,6 @@ def execute_pipeline_run(
                     run_id=run_id,
                     records=cv_debug_records,
                 )
-                auto_accept_enabled = _auto_accept_ai_action_enabled_from_run_record(run_record)
                 auto_accepted_count = 0
                 pending_review_required = 0
                 pending_review_required_missing_job_url = 0
@@ -3277,9 +3267,6 @@ def execute_pipeline_run(
                         continue
                     reason_code = _map_review_required_reason_code(record)
                     review_reason_counts[reason_code] = int(review_reason_counts.get(reason_code, 0)) + 1
-                    if run_mode == "run_all" and auto_accept_enabled and reason_code in LOW_RISK_AUTO_ACCEPT_REASON_CODES:
-                        auto_accepted_count += 1
-                        continue
                     if not is_review_resolution_pending(record.get("resolution_status")):
                         continue
                     pending_review_required += 1
@@ -3374,20 +3361,8 @@ def execute_pipeline_run(
                             client=client,
                         )
                 technical_failure = _stage_technical_failure(summary)
-                terminal_status = (
-                    RunStatus.FAILED
-                    if technical_failure is not None
-                    else (
-                        RunStatus.AWAITING_CONTINUE
-                        if pending_review_required > 0
-                        else RunStatus.SUCCEEDED
-                    )
-                )
-                finished_at = (
-                    None
-                    if terminal_status == RunStatus.AWAITING_CONTINUE
-                    else datetime.datetime.now(datetime.timezone.utc)
-                )
+                terminal_status = RunStatus.FAILED if technical_failure is not None else RunStatus.SUCCEEDED
+                finished_at = datetime.datetime.now(datetime.timezone.utc)
                 set_span_attributes(
                     {
                         "review_required_total": int(sum(review_reason_counts.values())),
@@ -3463,12 +3438,7 @@ def execute_pipeline_run(
                         }
                     )
                 update_run_status(run_id, terminal_status, **status_kwargs)
-                direct_cv_generation = True
-                stage_sequence = (
-                    DIRECT_CV_GENERATION_STAGE_SEQUENCE
-                    if direct_cv_generation
-                    else PIPELINE_STAGE_SEQUENCE
-                )
+                stage_sequence = PIPELINE_STAGE_SEQUENCE
                 if technical_failure is not None:
                     failure_stage = technical_failure["stage"]
                     failure_index = stage_sequence.index(failure_stage)

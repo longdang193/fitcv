@@ -849,6 +849,7 @@ RETIRED_SETTINGS_KEYS = {
     "stage_runtime.cv_analysis.concurrency",
     "reuse.cv_analysis.enabled",
 }
+NON_OVERRIDABLE_SETTINGS_KEYS = frozenset({"cv.workflow.regenerate"})
 _METADATA_ONLY_KEYS: frozenset[str] = frozenset(
     entry["key"]
     for entry in SETTINGS_SCHEMA
@@ -1037,7 +1038,7 @@ _GROUP_TO_APPLIES_WHEN: dict[str, str] = {
     "rule_filter": "Used when rule-filter stage decides reject vs pass marks.",
     "run_lifecycle": "Used by control-plane timeout guard for queued/running/manual-wait runs.",
     "ranking": "Used during reranking, fit labeling, and gap classification.",
-    "timing": "Used by enrich, ranking, cv_analysis, and cv_generation runtime throttling/concurrency controls.",
+    "timing": "Used by enrich, ranking, and cv_generation runtime throttling/concurrency controls.",
     "agentic": "Used by CV-analysis semantic alignment and synonym-management controls.",
     "cv_composition": "Used when CV generation decides section visibility and output composition intent.",
     "cv_validation": "Used by post-generation CV validation checks.",

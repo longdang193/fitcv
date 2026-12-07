@@ -673,6 +673,7 @@ _RENDER_ACCEPTANCE_SAFE_FIELDS = frozenset(
         "prose_visibility_status",
         "reference_layout_status", "reference_pdf_sha256", "reference_layout_fingerprint",
         "diagnostic_code", "error_code", "render_proof_status", "render_proof_rejection_reason",
+        "result_phase",
     }
 )
 
@@ -739,6 +740,10 @@ def _sanitized_render_acceptance(value: dict[str, Any] | None) -> dict[str, Any]
         "page_check_failed", "visibility_check_failed",
     }:
         sanitized.pop("render_proof_rejection_reason", None)
+    if sanitized.get("result_phase") not in {
+        "conversion", "visibility", "integrity", "identity", "page_fit", "complete",
+    }:
+        sanitized.pop("result_phase", None)
     return sanitized
 
 def _render_acceptance_is_verified(value: Any) -> bool:
@@ -763,7 +768,7 @@ def _render_acceptance_is_verified(value: Any) -> bool:
             and str(value.get("external_release_status") or "").strip().lower() == "pass"
             and str(value.get("expected_text_status") or "").strip().lower() == "pass"
             and str(value.get("record_visibility_status") or "").strip().lower() == "pass"
-            and str(value.get("prose_visibility_status") or "").strip().lower() == "pass"
+            and str(value.get("prose_visibility_status") or "").strip().lower() in {"pass", "not_applicable"}
         )
     return (
         bool(str(value.get("content_sha256") or "").strip())
@@ -936,6 +941,20 @@ def build_final_cv_evidence_envelope(
         artifact_bytes=artifact_bytes,
         expected_renderer_identity=expected_renderer_identity,
     )
+    rejection_phase = {
+        "render_check_failed": "conversion",
+        "visibility_check_failed": "visibility",
+        "markdown_hash_mismatch": "integrity",
+        "missing_pdf_bytes": "integrity",
+        "pdf_hash_mismatch": "integrity",
+        "renderer_identity_mismatch": "identity",
+        "page_check_failed": "page_fit",
+    }
+    result_phase = "complete" if proof_verification.verified else rejection_phase.get(
+        proof_verification.reason, "integrity"
+    )
+    if proof is not None:
+        proof["result_phase"] = result_phase
     proof_complete = proof_verification.verified and proof_content_matches
     warning_items = warnings if isinstance(warnings, (list, tuple)) else []
     normalized_warnings = [str(item).strip() for item in warning_items if str(item).strip()]
@@ -960,6 +979,7 @@ def build_final_cv_evidence_envelope(
         "artifact_pdf_byte_length": len(bytes(artifact_bytes)) if artifact_bytes is not None else None,
         "render_proof_status": "verified" if proof_complete else "failed",
         "render_proof_rejection_reason": proof_verification.reason,
+        "result_phase": result_phase,
         "render_proof": proof,
         "renderer_identity": dict(expected_renderer_identity or {}),
         "outcome": normalized_outcome,

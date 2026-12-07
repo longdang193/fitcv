@@ -78,6 +78,16 @@ PRINT_CSS = """
   }
 }
 
+@media print {
+  #vue-smart-pages-preview .contact-grid > div,
+  #vue-smart-pages-preview .cv-triple > div,
+  #vue-smart-pages-preview .cv-triple > div:last-child {
+    min-width:0;
+    white-space:normal;
+    overflow-wrap:anywhere;
+  }
+}
+
 @page { size: A4; margin: 15px 25px; }
 html, body { margin: 0; padding: 0; background: white; }
 body { -webkit-print-color-adjust: exact; print-color-adjust: exact; }

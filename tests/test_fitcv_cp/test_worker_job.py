@@ -341,12 +341,13 @@ def test_pipeline_worker_does_not_start_delivery_before_runtime_ready(
 
 
 @pytest.mark.parametrize(
-    ("workflow_mode", "direct_generation"),
-    [("legacy", False), ("production", True), ("production", False)],
+    "workflow_mode",
+    ["legacy", "production"],
 )
+@pytest.mark.parametrize("legacy_run", [False, True])
 def test_execute_cv_regenerate_once_preserves_workflow_and_persists_stretch(
     workflow_mode: str,
-    direct_generation: bool,
+    legacy_run: bool,
 ) -> None:
     from fitcv_cp.worker_job import execute_cv_regenerate_once
     from fitcv.ranking_contract import build_ranking_cv_handoff
@@ -372,6 +373,12 @@ def test_execute_cv_regenerate_once_preserves_workflow_and_persists_stretch(
         ranking_contract_version="ranking_score_contract_v1",
         source_provenance={"source": "test"},
     )
+    if legacy_run:
+        effective_config.setdefault("runtime_inputs", {})["replay_context"] = {
+            "ranking_cv_handoffs_by_identity": {
+                ranking_handoff["canonical_job_identity"]: ranking_handoff,
+            },
+        }
     run = PipelineRun(
         run_id="run-regen-1",
         status=RunStatus.AWAITING_CONTINUE,
@@ -382,25 +389,23 @@ def test_execute_cv_regenerate_once_preserves_workflow_and_persists_stretch(
         created_at=now,
         candidate_profile_json=json.dumps({"name": "Candidate"}),
         effective_settings_json=json.dumps(effective_config),
-        checkpoint_payload_json=(
-            json.dumps({"checkpoint_payload": {"direct_cv_generation": True}})
-            if direct_generation
-            else None
-        ),
-        stage_transition_artifacts_json=json.dumps(
-            {
-                "artifacts": {
-                    "stages": {
-                        "ranking": {
-                            "ranking_cv_handoff": {
-                                "status": "complete",
-                                "items": [ranking_handoff],
+        checkpoint_payload_json=None,
+        stage_transition_artifacts_json=(
+            None if legacy_run else json.dumps(
+                {
+                    "artifacts": {
+                        "stages": {
+                            "ranking": {
+                                "ranking_cv_handoff": {
+                                    "status": "complete",
+                                    "items": [ranking_handoff],
+                                }
                             }
                         }
                     }
-                }
-            },
-            ensure_ascii=False,
+                },
+                ensure_ascii=False,
+            )
         ),
         cv_generation_debug_json=json.dumps(
             {
@@ -548,7 +553,7 @@ def test_langgraph_regeneration_reuses_validated_ranking_handoff() -> None:
         return [prepared], []
 
     with patch("fitcv.pipeline._build_direct_cv_generation_inputs", side_effect=prepare), \
-         patch("fitcv.cv_workflow.run_cv_workflow", return_value={"status": "completed"}) as run_workflow, \
+         patch("fitcv.pipeline.run_cv_workflow", return_value={"status": "completed"}) as run_workflow, \
          patch("fitcv.pipeline._adapt_cv_workflow_result", return_value={"status": "review_required"}):
         analysis, generation = _run_langgraph_regeneration(
             run_job_id="run-job-1",
@@ -572,6 +577,7 @@ def test_langgraph_regeneration_reuses_validated_ranking_handoff() -> None:
     assert generation["status"] == "review_required"
     run_workflow.assert_called_once()
     assert run_workflow.call_args.kwargs["selected_evidence"] == prepared["evidence_used"]
+    assert run_workflow.call_args.kwargs["force_regenerate"] is True
 
 
 def test_langgraph_regeneration_rejects_mismatched_run_job_identity() -> None:
@@ -598,7 +604,7 @@ def test_langgraph_regeneration_rejects_mismatched_run_job_identity() -> None:
 
     with pytest.raises(ValueError, match="ranking_handoff_run_job_identity_conflict"), \
          patch("fitcv.pipeline._build_direct_cv_generation_inputs") as prepare, \
-         patch("fitcv.cv_workflow.run_cv_workflow") as run_workflow:
+         patch("fitcv.pipeline._run_cv_workflow_generation") as run_workflow:
         _run_langgraph_regeneration(
             run_job_id="run-job-actual",
             target_record={
@@ -1669,28 +1675,6 @@ def test_worker_persists_cv_generation_debug_json_on_success():
         "passed_filter": 3,
         "ranked": 2,
         "cvs_generated": 1,
-        "cv_analysis_trace": {
-            "run_id": "r1",
-            "trace_schema_version": "stage_execution_trace_run_v1",
-            "trace_family": "stage_execution_trace",
-            "step_id": "cv_analysis",
-            "trace_status": "completed",
-            "trace_summary": {
-                "records_total": 1,
-                "present_records": 1,
-                "attempted_analysis_jobs_total": 1,
-            },
-            "records": [
-                {
-                    "record_id": "https://example.com/1",
-                    "scope_type": "job",
-                    "scope_key": "https://example.com/1",
-                    "status": "ready_for_generation",
-                    "attempts": [{"attempt_index": 1, "attempt_type": "analysis"}],
-                }
-            ],
-            "degradation": {},
-        },
         "cv_generation_trace": {
             "run_id": "r1",
             "trace_schema_version": "stage_execution_trace_run_v1",
@@ -1751,9 +1735,7 @@ def test_worker_persists_cv_generation_debug_json_on_success():
     assert payload["ranked_jobs_total"] == 2
     assert payload["debug_records_captured"] == 1
     assert payload["snapshot_complete"] is False
-    assert payload["cv_analysis_trace"]["trace_family"] == "stage_execution_trace"
-    assert payload["cv_analysis_trace"]["step_id"] == "cv_analysis"
-    assert payload["cv_analysis_trace"]["records"][0]["status"] == "ready_for_generation"
+    assert "cv_analysis_trace" not in payload
     assert payload["cv_generation_trace"]["trace_status"] == "completed"
     assert payload["cv_generation_trace"]["trace_family"] == "stage_execution_trace"
     assert payload["cv_generation_trace"]["step_id"] == "cv_generation"
@@ -2562,14 +2544,14 @@ def test_worker_review_hold_uses_non_null_snapshot_timestamp_for_synonym_and_map
         execute_pipeline_run(run_id="r-review", jobs_path="data/sample_jobs.json", config_path=".env.yaml")
 
     final_status = mock_update.call_args_list[-1].args[1]
-    assert final_status.value == "awaiting_continue"
+    assert final_status.value == "succeeded"
     mapping_payload = json.loads(mock_mapping_update.call_args.args[1])
     synonym_payload = json.loads(mock_syn_update.call_args.args[1])
     assert isinstance(mapping_payload.get("created_at"), str) and mapping_payload["created_at"]
     assert isinstance(synonym_payload.get("created_at"), str) and synonym_payload["created_at"]
 
 
-def test_worker_run_all_auto_accepts_low_risk_review_required_when_enabled() -> None:
+def test_worker_run_all_keeps_low_risk_review_required_unresolved_when_auto_accept_enabled() -> None:
     client = MagicMock()
     client.query.return_value.result.return_value = iter([])
     mock_run = MagicMock(
@@ -2601,11 +2583,18 @@ def test_worker_run_all_auto_accepts_low_risk_review_required_when_enabled() -> 
         "stage_transition_artifacts": {"artifacts": {"stages": {"enrich": {"status": "completed"}}}},
     }), patch("fitcv_cp.worker_job._get_bq", return_value=client), \
        patch("fitcv_cp.worker_job.get_run", return_value=mock_run), \
-       patch("fitcv_cp.worker_job.update_run_status") as mock_update:
+       patch("fitcv_cp.worker_job.update_run_status") as mock_update, \
+       patch("fitcv_cp.worker_job.update_run_checkpoint") as mock_checkpoint, \
+       patch("fitcv_cp.worker_job.update_run_cv_generation_debug") as mock_debug:
         execute_pipeline_run(run_id="r-auto-accept", jobs_path="data/sample_jobs.json", config_path=".env.yaml")
 
     final_status = mock_update.call_args_list[-1].args[1]
     assert final_status.value == "succeeded"
+    assert mock_checkpoint.call_args.kwargs["checkpoint_status"] == "awaiting_review"
+    final_summary = mock_update.call_args_list[-1].kwargs["summary"]
+    assert final_summary["review_required_remaining"] == 1
+    assert final_summary["review_required_auto_accepted"] == 0
+    assert json.loads(mock_debug.call_args.args[1])["debug_records"][0]["status"] == "review_required"
 
 
 def test_worker_run_all_keeps_awaiting_review_for_high_risk_review_required() -> None:
@@ -2645,7 +2634,7 @@ def test_worker_run_all_keeps_awaiting_review_for_high_risk_review_required() ->
         execute_pipeline_run(run_id="r-high-risk-review", jobs_path="data/sample_jobs.json", config_path=".env.yaml")
 
     final_status = mock_update.call_args_list[-1].args[1]
-    assert final_status.value == "awaiting_continue"
+    assert final_status.value == "succeeded"
     assert mock_checkpoint.call_args.kwargs["checkpoint_status"] == "awaiting_review"
 
 
@@ -2690,7 +2679,7 @@ def test_worker_run_all_awaiting_review_persists_pending_review_snapshots() -> N
         execute_pipeline_run(run_id="r-awaiting-review-persist", jobs_path="data/sample_jobs.json", config_path=".env.yaml")
 
     final_status = mock_update_status.call_args_list[-1].args[1]
-    assert final_status.value == "awaiting_continue"
+    assert final_status.value == "succeeded"
     checkpoint_calls = [call for call in mock_update_checkpoint.call_args_list]
     assert checkpoint_calls
     assert checkpoint_calls[-1].kwargs["checkpoint_status"] == "awaiting_review"
@@ -2698,9 +2687,9 @@ def test_worker_run_all_awaiting_review_persists_pending_review_snapshots() -> N
     assert mock_store_settings.called
     assert mock_store_stage_artifacts.called
     stage_payload = json.loads(mock_store_stage_artifacts.call_args.args[1])
-    assert stage_payload["status"] == "awaiting_continue"
-    assert stage_payload["snapshot_complete"] is False
-    assert stage_payload["degradation_reason"] == "partial_snapshot_non_terminal_success"
+    assert stage_payload["status"] == "succeeded"
+    assert stage_payload["snapshot_complete"] is True
+    assert stage_payload["degradation_reason"] == ""
     assert isinstance(stage_payload.get("created_at"), str) and stage_payload["created_at"]
 
 def test_worker_run_all_routes_synonym_auto_accept_to_central_queue() -> None:
@@ -3322,7 +3311,10 @@ def test_worker_manual_resume_passes_checkpoint_payload_to_pipeline() -> None:
     mock_run.run_mode = "manual_staged"
     mock_run.next_stage = "ranking"
     mock_run.checkpoint_payload_json = json.dumps({
-        "checkpoint_payload": {"shortlist": [{"job_url": "https://example.com/1"}]}
+        "checkpoint_payload": {
+            "shortlist": [{"job_url": "https://example.com/1"}],
+            "cv_analysis": {"fit_classification": "fit"},
+        }
     })
     mock_run.started_at = datetime.datetime.now().astimezone()
 
@@ -3338,7 +3330,8 @@ def test_worker_manual_resume_passes_checkpoint_payload_to_pipeline() -> None:
     assert call_kwargs["start_stage"] == "ranking"
     assert call_kwargs["stop_after_stage"] == "ranking"
     assert call_kwargs["checkpoint_payload"] == {
-        "shortlist": [{"job_url": "https://example.com/1"}]
+        "shortlist": [{"job_url": "https://example.com/1"}],
+        "cv_analysis": {"fit_classification": "fit"},
     }
 
 
@@ -4036,7 +4029,7 @@ def test_worker_review_required_reason_totals_preserved_while_remaining_counts_o
     final_status = final_args[1]
     final_summary = dict(status_updates[-1].kwargs.get("summary") or {})
 
-    assert final_status.value == "awaiting_continue"
+    assert final_status.value == "succeeded"
     assert int(final_summary.get("review_required_total") or 0) == 2
     assert int(final_summary.get("review_required_remaining") or 0) == 1
     assert int(final_summary.get("review_required_remaining_missing_job_url") or 0) == 1
@@ -4825,7 +4818,6 @@ def test_direct_fit_ineligible_job_is_skipped_not_a_worker_technical_failure() -
     from fitcv_cp.worker_job import _stage_technical_failure
 
     summary = {
-        "checkpoint_payload": {"direct_cv_generation": True},
         "stage_transition_artifacts": {
             "stages": {
                 "ranking": {"status": "completed", "output_counts": {"ranked_jobs": 1}},

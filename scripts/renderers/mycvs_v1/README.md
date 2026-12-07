@@ -12,7 +12,7 @@ The converter includes HTML sanitization before Chromium rendering. Keep this be
 
 ## Synchronization
 
-After changing the renderer in `myCVs`, copy the canonical converter and any intentionally shared CSS/font assets here. This sync uses source commit `73906545e99d7ea8c1e200c407b87cdcc0381da8`; converter SHA-256 is `7f8d5f9d4e3abce5cb7d35928526f3ef18265fc42df8cb82a5d0134c1dba9331`. Compare hashes after each sync. Do not patch this copy independently; security behavior belongs in the canonical source and its tests.
+After changing the renderer in `myCVs`, copy the canonical converter and any intentionally shared CSS/font assets here. `config/policy/mycvs_v1_release.json` records the bundled converter and stylesheet SHA-256 values; refresh them after syncing. Do not patch this copy independently; security behavior belongs in the canonical source and its tests.
 
 The converter and stylesheet SHA-256 values are recorded in render proof for reproducibility.
 
