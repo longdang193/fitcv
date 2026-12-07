@@ -337,7 +337,7 @@ Before a later Composer round or regeneration replaces a current draft, the syst
 - **AND** does not claim to reconstruct missing drafts
 
 ### Requirement: CV settings reflect effective workflow configuration
-The settings interface SHALL present direct LangGraph generation controls under CV Generation, show the effective workflow and applicable controls, omit retired CV Analysis controls from new-run settings, default validated `cv.workflow.max_rounds` to 3, and snapshot effective workflow and round limit for new runs.
+The settings interface SHALL present direct LangGraph generation controls under CV Generation, show the effective workflow and applicable controls, omit retired CV Analysis controls from new-run settings, default validated `cv.workflow.max_rounds` to 3, and snapshot effective workflow and round limit for new runs. After the accepted cutover, LangGraph SHALL be the normal new-run default; incumbent execution SHALL require an explicit rollback selection.
 
 #### Scenario: User changes maximum rounds
 - **WHEN** the user saves a valid maximum-round value
@@ -351,10 +351,21 @@ The settings interface SHALL present direct LangGraph generation controls under 
 
 #### Scenario: Supported workflow configuration is consistent across control planes
 - **WHEN** a workflow setting is supported by runtime configuration
-- **THEN** persisted Settings and per-run overrides either expose it with the same validation or explicitly classify it as non-overridable
+- **THEN** the workflow key/surface/owner matrix identifies whether it belongs in canonical config, saved Settings, per-run overrides, or is internal and non-overridable
 - **AND** effective values follow the documented canonical-config, saved-settings, then explicit-run-override precedence
-- **AND** unknown or invalid submitted overrides fail with an actionable validation error without disabling unrelated SSOT ownership checks
-- **AND** retiring a workflow selector updates the runtime default and router in the same migration so the incumbent path cannot be selected accidentally
+- **AND** unknown, invalid, or non-overridable submitted keys fail with an actionable validation error without disabling unrelated SSOT ownership checks
+- **AND** stale saved incumbent/disabled values do not silently keep the legacy path as the new-run default after cutover
+- **AND** only an explicit, snapshotted rollback selection can route a new attempt to incumbent generation
+
+#### Scenario: Ordinary new runs use the cutover default
+- **WHEN** the LangGraph cutover is accepted and a user starts a run through the normal application entry point without a workflow override
+- **THEN** the run snapshot selects LangGraph and the new-run stage sequence proceeds directly from Ranking to CV Generation
+- **AND** an explicit rollback selection is recorded in the run snapshot and does not change the semantics of already-running or historical runs
+
+#### Scenario: Pre-snapshot legacy replay preserves historical routing
+- **WHEN** replay or resume targets a legacy checkpoint created before workflow snapshots existed
+- **THEN** persisted stage/checkpoint identity selects the compatible legacy route
+- **AND** an ambiguous checkpoint is stopped with actionable recovery guidance rather than routed using the current new-run default
 
 #### Scenario: Settings show ranking or shortlisting controls
 - **WHEN** a setting does not affect the active scoring/admission method
@@ -378,6 +389,14 @@ New-run LangGraph routing SHALL be testable at the Ranking-to-generation boundar
 - **WHEN** provider-backed acceptance, PDF proof, or download evidence is missing or fails
 - **THEN** the missing evidence remains explicitly open
 - **AND** the system does not report provider acceptance or verified PDF capability without the required proof
+- **AND** the released default is not cut over until representative acceptance succeeds against the candidate canonical configuration
+- **AND** after acceptance, the ordinary no-override new-run path is separately verified so a successful override-based probe cannot stand in for the product default
+
+#### Scenario: Ranking eligibility gate skips a candidate
+- **WHEN** a candidate run-job is skipped before LangGraph admission
+- **THEN** sanitized diagnostics record the effective workflow/config snapshot, authoritative Ranking outcome, fit-label presence/value, required-evidence completeness, and stable gate reason
+- **AND** the skip is not reported as a LangGraph routing or generation failure
+- **AND** provider-backed acceptance stops before further provider usage when no selected job has a valid eligible handoff
 
 #### Scenario: Historical run lacks current workflow or PDF proof metadata
 - **WHEN** a historical record predates workflow snapshots or current renderer proof
@@ -393,5 +412,7 @@ New-run LangGraph routing SHALL be testable at the Ranking-to-generation boundar
 
 #### Scenario: Acceptance covers upstream and artifact lifecycle
 - **WHEN** the production-default change is proposed
-- **THEN** evidence covers Enrichment, Screening, requirement-aware shortlisting, holistic ranking, valid handoff, LangGraph validation, canonical Markdown, exact PDF proof/persistence, per-format downloads, settings propagation, historical compatibility, per-job isolation, and archive scope
+- **THEN** a candidate canonical configuration is exercised through the normal application entry point with no per-run workflow override, covering Enrichment, Screening, requirement-aware shortlisting, holistic ranking, valid eligible handoff, LangGraph validation, canonical Markdown, exact PDF proof/persistence, and independent PDF/MD/ZIP downloads
+- **AND** evidence records effective workflow/config provenance and proves at least one selected job passed authoritative Ranking admission
+- **AND** the post-cutover ordinary new-run route, settings propagation, historical compatibility, per-job isolation, archive scope, rollback, and compatible resume are verified
 - **AND** rollback and compatible resume have passed
