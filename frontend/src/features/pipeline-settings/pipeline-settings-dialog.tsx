@@ -33,31 +33,7 @@ export function validatePipelineSettingField(field: PipelineFieldDef, value: unk
 }
 
 export function resolveEffectiveCvWorkflowLabel(data: any): string | undefined {
-  const vals = data?.values || {};
-  const rawMode =
-    data?.effective_cv_workflow ??
-    data?.cv_workflow?.mode ??
-    vals["cv.workflow.mode"];
-  if (typeof rawMode === "string" && rawMode.trim()) {
-    const mode = rawMode.trim().toLowerCase();
-    if (mode === "production" || mode === "langgraph") {
-      return "LangGraph (Researcher → Composer → Validator · Production)";
-    }
-    if (mode === "test") {
-      return "Incumbent + LangGraph shadow (Test mode)";
-    }
-    if (mode === "incumbent") {
-      return "Incumbent (Controlled by runtime configuration)";
-    }
-    return rawMode.trim();
-  }
-  const rawEnabled = data?.cv_workflow?.enabled ?? vals["cv.workflow.enabled"];
-  if (typeof rawEnabled === "boolean") {
-    return rawEnabled
-      ? "Incumbent + LangGraph shadow (Test mode)"
-      : "Incumbent (Controlled by runtime configuration)";
-  }
-  return undefined;
+  return data ? "LangGraph (Researcher → Composer → Validator)" : undefined;
 }
 
 export interface PipelineSettingsDialogProps {

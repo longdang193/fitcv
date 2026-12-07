@@ -1947,7 +1947,7 @@ def test_run_pipeline_routes_ranking_directly_to_langgraph_without_cv_analysis(
     job = _minimal_job()
     profile = _minimal_profile()
     config = _minimal_config()
-    config["cv"]["workflow"] = {"mode": "production", "max_rounds": 2}
+    config["cv"]["workflow"] = {"max_rounds": 2}
 
     mock_config.return_value = config
     mock_parse.return_value = [job]
@@ -2028,21 +2028,64 @@ def test_run_pipeline_routes_ranking_directly_to_langgraph_without_cv_analysis(
     mock_rank_jobs.assert_called_once()
 
 
-def test_direct_generation_rejects_ineligible_ranking_rows_before_retrieval() -> None:
+def test_direct_generation_accepts_weak_fit_without_optional_retrieval() -> None:
     job = {
         **_minimal_job(),
+        "raw_job_fingerprint": "weak-fit-job",
         "baseline_fit": 0.1,
         "baseline_rank": 1,
         "final_rank": 1,
         "score_status": "valid",
+        "ranking_order_version": "order-v1",
+        "ranking_policy_version": "policy-v1",
+    }
+
+    with patch(
+        "fitcv.pipeline.retrieve_evidence_bundle",
+        return_value={"selected_evidence": [], "evidence_selection_summary": {}},
+    ) as retrieve_evidence:
+        ready, failures = _build_direct_cv_generation_inputs(
+            [job], _minimal_profile(), _minimal_config()
+        )
+
+    assert len(ready) == 1
+    assert ready[0]["evidence_used"] == []
+    assert failures == []
+    retrieve_evidence.assert_called_once()
+
+
+def test_direct_generation_isolates_bad_profile_identity_from_other_ranked_jobs() -> None:
+    from fitcv.contracts import build_stage_6_to_7_handoff
+
+    profile = {**_minimal_profile(), "revision": "profile-current", "candidate_profile_id": "candidate-current"}
+    good_job = {
+        **_minimal_job(),
+        "raw_job_fingerprint": "weak-fit-good-job",
+        "baseline_fit": 0.1,
+        "baseline_rank": 1,
+        "final_rank": 1,
+        "score_status": "valid",
+        "ranking_order_version": "order-v1",
+        "ranking_policy_version": "policy-v1",
+    }
+    bad_job = {**good_job, "job_url": "https://example.com/2", "canonical_job_identity": "https://example.com/2"}
+    stale_job = {**bad_job, "candidate_profile_id": "candidate-old"}
+    bad_job["stage6_to_stage7_handoff"] = build_stage_6_to_7_handoff(stale_job, profile=profile)
+    malformed_identity_job = {
+        **good_job,
+        "job_url": "https://example.com/3",
+        "raw_job_fingerprint": None,
     }
 
     ready, failures = _build_direct_cv_generation_inputs(
-        [job], _minimal_profile(), _minimal_config()
+        [good_job, bad_job, malformed_identity_job], profile, _minimal_config()
     )
 
-    assert ready == []
-    assert [failure["code"] for failure in failures] == ["ranking_fit_ineligible"]
+    assert [item["job_snapshot"]["job_url"] for item in ready] == [good_job["job_url"]]
+    assert [failure["code"] for failure in failures] == [
+        "handoff_profile_id_conflict",
+        "ranking_cv_handoff.canonical_job_identity is required",
+    ]
 
 
 @pytest.mark.parametrize("rank,accepted", [(15, True), (16, True), (25, True), (26, False)])
@@ -2162,7 +2205,7 @@ def test_direct_generation_rejects_mismatched_job_or_profile_provenance(
 )
 @pytest.mark.parametrize(
     ("workflow_mode", "workflow_outcome", "incumbent_selected"),
-    [("test", "review_required", True), ("production", "review_required", False), ("production", "pdf_failed", False)],
+    [("production", "review_required", False), ("production", "pdf_failed", False)],
 )
 @patch("fitcv.pipeline.parse_jobs_file")
 @patch("fitcv.pipeline.load_config")
@@ -2207,7 +2250,7 @@ def test_run_pipeline_routes_through_agentic_late_stage_when_enabled(
     config["cv"]["agentic_late_stage"]["enabled"] = True
     if workflow_mode == "production":
         config["cv"]["renderer"] = {"strategy": "mycvs_v1"}
-    config["cv"]["workflow"] = {"mode": workflow_mode, "max_rounds": 2}
+    config["cv"]["workflow"] = {"max_rounds": 2}
     if replay_mode is not None:
         config["runtime_inputs"] = {"replay_context": {"replay_mode": replay_mode}}
     reporter = _Reporter()
@@ -2509,7 +2552,15 @@ def test_run_pipeline_persists_review_required_when_agentic_gate_has_content(
     mock_load_structured.return_value = [job]
     mock_load_profile.return_value = profile
     mock_apply_rule_filters.return_value = {"passed": [job["job_url"]], "rejected": []}
-    ranked_job = {**job, "fit_label": "stretch", "fit_label_source": "reranker", "shortlist_origin": "vector_search"}
+    ranked_job = {
+        **job, "fit_label": "stretch", "fit_label_source": "reranker", "shortlist_origin": "vector_search",
+        "raw_job_fingerprint": "review-job", "baseline_rank": 1, "baseline_fit": 0.7,
+        "final_rank": 1, "score_status": "valid", "ranking_order_version": "order-v1",
+        "ranking_policy_version": "policy-v1",
+    }
+    ranked_job["canonical_job_identity"] = _build_ranking_cv_handoff_for_analysis(
+        ranked_job, profile, config
+    )["canonical_job_identity"]
     mock_run_vector_search.return_value = {"production_rows": [{"job_url": job["job_url"], "vector_similarity": 0.9, "vector_rank": 1}]}
     mock_run_ai_scoring.return_value = [{"job_url": job["job_url"], "ai_score": 0.7, "fit_label": "stretch"}]
     mock_build_ranking_features.return_value = [ranked_job]
@@ -2554,25 +2605,28 @@ def test_run_pipeline_persists_review_required_when_agentic_gate_has_content(
         "cv_generation_trace": _minimal_cv_generation_trace(),
     }
 
-    with patch("fitcv.pipeline.analyze_ranked_job", create=True, return_value=agentic_analysis_result), patch(
-        "fitcv.pipeline.run_agentic_cv_generation",
-        create=True,
-        side_effect=_write_review_pdf(agentic_generation_result),
-    ):
+    pdf_path = tmp_path / "workflow-review.pdf"
+    pdf_path.write_bytes(b"%PDF-1.7\nreview required\n")
+    with patch("fitcv.pipeline.run_cv_workflow", return_value={
+        "outcome": "review_required",
+        "verdict": "REVIEW_REQUIRED",
+        "cv_markdown": agentic_generation_result["markdown_final"],
+        "check_errors": [],
+        "pdf_status": "accepted",
+        "render_acceptance": {"artifact_pdf_path": str(pdf_path), "render_status": "pass"},
+        "warnings": ["Low confidence sections: experience"],
+    }):
         result = run_pipeline("data/sample_jobs.json", config_path=".env.yaml", run_id="late-stage-agentic-review")
 
     assert result["cvs_generated"] == 1
     assert result["cv_generation_debug_records"][0]["status"] == "review_required"
     assert result["cv_generation_debug_records"][0]["error"] is None
-    assert result["cv_generation_debug_records"][0]["outcome_reason"]["stage"] == "review"
-    assert "Low confidence sections" in str(result["cv_generation_debug_records"][0]["outcome_reason"]["message"])
+    assert "Low confidence sections" in str(result["cv_generation_debug_records"][0]["quality_warnings"])
     mock_store_cv_version.assert_called_once()
     stored_version = mock_store_cv_version.call_args.args[0]
     assert stored_version["generation_status"] == "review_required"
     assert stored_version["review_state"] in {"stretch", "manual_required"}
-    assert stored_version["pdf_status"] == "generated"
     assert stored_version["submission_clearance"] == "blocked"
-    assert stored_version["pdf_content_blob"].startswith(b"%PDF-")
 
 
 @patch("fitcv.pipeline.store_cv_version")
@@ -2635,7 +2689,15 @@ def test_run_pipeline_marks_review_required_from_markdown_quality_flags(
     mock_load_structured.return_value = [job]
     mock_load_profile.return_value = profile
     mock_apply_rule_filters.return_value = {"passed": [job["job_url"]], "rejected": []}
-    ranked_job = {**job, "fit_label": "stretch", "fit_label_source": "reranker", "shortlist_origin": "vector_search"}
+    ranked_job = {
+        **job, "fit_label": "stretch", "fit_label_source": "reranker", "shortlist_origin": "vector_search",
+        "raw_job_fingerprint": "markdown-review-job", "baseline_rank": 1, "baseline_fit": 0.7,
+        "final_rank": 1, "score_status": "valid", "ranking_order_version": "order-v1",
+        "ranking_policy_version": "policy-v1",
+    }
+    ranked_job["canonical_job_identity"] = _build_ranking_cv_handoff_for_analysis(
+        ranked_job, profile, config
+    )["canonical_job_identity"]
     mock_run_vector_search.return_value = {"production_rows": [{"job_url": job["job_url"], "vector_similarity": 0.9, "vector_rank": 1}]}
     mock_run_ai_scoring.return_value = [{"job_url": job["job_url"], "ai_score": 0.7, "fit_label": "stretch"}]
     mock_build_ranking_features.return_value = [ranked_job]
@@ -2690,18 +2752,20 @@ def test_run_pipeline_marks_review_required_from_markdown_quality_flags(
         "cv_generation_trace": _minimal_cv_generation_trace(),
     }
 
-    with patch("fitcv.pipeline.analyze_ranked_job", create=True, return_value=agentic_analysis_result), patch(
-        "fitcv.pipeline.run_agentic_cv_generation",
-        create=True,
-        side_effect=_write_review_pdf(agentic_generation_result),
-    ):
+    with patch("fitcv.pipeline.run_cv_workflow", return_value={
+        "outcome": "review_required",
+        "verdict": "REVIEW_REQUIRED",
+        "cv_markdown": agentic_generation_result["markdown_final"],
+        "check_errors": [],
+        "pdf_status": "not_started",
+        "warnings": ["Experience section appears shallow (fewer than 2 bullets)."],
+    }):
         result = run_pipeline("data/sample_jobs.json", config_path=".env.yaml", run_id="late-stage-agentic-markdown-review")
 
     assert result["cvs_generated"] == 1
     assert result["cv_generation_debug_records"][0]["status"] == "review_required"
     assert result["cv_generation_debug_records"][0]["error"] is None
-    assert result["cv_generation_debug_records"][0]["outcome_reason"]["stage"] == "review"
-    assert "Markdown quality requires review" in str(result["cv_generation_debug_records"][0]["outcome_reason"]["message"])
+    assert "Experience section appears shallow" in str(result["cv_generation_debug_records"][0]["quality_warnings"])
     mock_store_cv_version.assert_called_once()
 
 

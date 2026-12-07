@@ -1279,7 +1279,10 @@ export function projectVisibleProgress(
     };
   }
   return {
-    completed: Number(run?.progress?.completed || 0),
+    completed: Math.max(0, Math.min(
+      Number(run?.progress?.completed || 0),
+      Math.min(Number(run?.progress?.total || VISIBLE_PIPELINE_STAGES.length), VISIBLE_PIPELINE_STAGES.length)
+    )),
     total: Math.min(Number(run?.progress?.total || VISIBLE_PIPELINE_STAGES.length), VISIBLE_PIPELINE_STAGES.length),
   };
 }

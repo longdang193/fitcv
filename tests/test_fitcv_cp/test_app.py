@@ -6594,7 +6594,7 @@ def test_get_pipeline_settings_discloses_effective_cv_workflow() -> None:
     response = TestClient(_app()).get("/settings/pipeline")
 
     assert response.status_code == 200
-    assert response.json()["data"]["effective_cv_workflow"] == "incumbent"
+    assert response.json()["data"]["effective_cv_workflow"] == "langgraph"
 
 def test_get_pipeline_settings_returns_repairable_invalid_state() -> None:
     with patch(
@@ -13585,14 +13585,12 @@ def _agentic_reuse_section_form(
     *,
     enrich_enabled: str = "true",
     ranking_enabled: str = "true",
-    cv_analysis_enabled: str = "true",
     cv_generation_enabled: str = "true",
     synonym_triage_enabled: str = "true",
 ) -> dict[str, str]:
     return {
         "reuse.enrich.enabled": enrich_enabled,
         "reuse.ranking.enabled": ranking_enabled,
-        "reuse.cv_analysis.enabled": cv_analysis_enabled,
         "reuse.cv_generation.enabled": cv_generation_enabled,
         "reuse.synonym_triage.enabled": synonym_triage_enabled,
     }
@@ -13624,7 +13622,6 @@ def test_post_settings_section_timing_ignores_retired_runtime_fields() -> None:
                 "llm_runtime.request_start_interval_secs": "0.4",
                 "stage_runtime.enrich.concurrency": "2",
                 "stage_runtime.ranking.concurrency": "4",
-                "stage_runtime.cv_analysis.concurrency": "2",
                 "stage_runtime.cv_generation.concurrency": "2",
                 "enrichment_sleep_secs": "0.9",
                 "rerank_sleep_secs": "0.9",
@@ -13640,7 +13637,6 @@ def test_post_settings_section_timing_ignores_retired_runtime_fields() -> None:
         "llm_runtime.request_start_interval_secs": 0.4,
         "stage_runtime.enrich.concurrency": 2,
         "stage_runtime.ranking.concurrency": 4,
-        "stage_runtime.cv_analysis.concurrency": 2,
         "stage_runtime.cv_generation.concurrency": 2,
     }
 
@@ -13658,7 +13654,6 @@ def test_post_settings_section_timing_accepts_canonical_only_payload() -> None:
                 "llm_runtime.request_start_interval_secs": "0.0",
                 "stage_runtime.enrich.concurrency": "8",
                 "stage_runtime.ranking.concurrency": "6",
-                "stage_runtime.cv_analysis.concurrency": "3",
                 "stage_runtime.cv_generation.concurrency": "3",
             },
             follow_redirects=False,

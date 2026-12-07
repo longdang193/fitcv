@@ -405,15 +405,15 @@ export const PIPELINE_SECTIONS: PipelineSectionDef[] = [
       {
         title: "Workflow Rounds",
         badge: "LangGraph · Subsequent Runs",
-        description: "Effective workflow selection is controlled by runtime configuration. Maximum Semantic Rounds applies to LangGraph Composer–Validator rounds; Included Sections and Evidence controls apply across CV generation. Subsequent runs snapshot active values.",
+        description: "CV generation uses the LangGraph workflow. Maximum Semantic Rounds applies to Composer–Validator rounds; Included Sections and Evidence controls apply across CV generation. Subsequent runs snapshot active values.",
         defaultOpen: true,
         fields: [
           {
             key: "cv.workflow.effective_workflow",
             label: "Effective Generation Workflow",
-            description: "Read-only runtime workflow selection. Maximum Semantic Rounds applies when the LangGraph workflow (Researcher → Composer → Validator) is active.",
+            description: "The active CV generation workflow.",
             type: "readonly",
-            defaultValue: "Controlled by runtime configuration (LangGraph Researcher → Composer → Validator when active)",
+            defaultValue: "LangGraph (Researcher → Composer → Validator)",
           },
           {
             key: "cv.workflow.max_rounds",
@@ -642,7 +642,6 @@ export const PIPELINE_SECTIONS: PipelineSectionDef[] = [
       "llm_runtime.request_start_interval_secs",
       "stage_runtime.enrich.concurrency",
       "stage_runtime.ranking.concurrency",
-      "stage_runtime.cv_analysis.concurrency",
       "stage_runtime.cv_generation.concurrency",
     ],
     groups: [
@@ -684,15 +683,6 @@ export const PIPELINE_SECTIONS: PipelineSectionDef[] = [
             defaultValue: 4,
           },
           {
-            key: "stage_runtime.cv_analysis.concurrency",
-            label: "CV Analysis",
-            description: "Set the maximum simultaneous local CV Analysis jobs.",
-            type: "number",
-            min: 1,
-            step: 1,
-            defaultValue: 4,
-          },
-          {
             key: "stage_runtime.cv_generation.concurrency",
             label: "CV Generation",
             description: "Set the maximum simultaneous CV Generation jobs.",
@@ -712,7 +702,6 @@ export const PIPELINE_SECTIONS: PipelineSectionDef[] = [
     ownedKeys: [
       "reuse.enrich.enabled",
       "reuse.ranking.enabled",
-      "reuse.cv_analysis.enabled",
       "reuse.cv_generation.enabled",
       "reuse.synonym_triage.enabled",
       "synonym_management.propose_enabled",
@@ -735,13 +724,6 @@ export const PIPELINE_SECTIONS: PipelineSectionDef[] = [
             key: "reuse.ranking.enabled",
             label: "Reuse Ranking Results",
             description: "Reuse matching ranking output from an earlier run.",
-            type: "boolean",
-            defaultValue: true,
-          },
-          {
-            key: "reuse.cv_analysis.enabled",
-            label: "Reuse CV Analysis Results",
-            description: "Reuse matching CV analysis output from an earlier run.",
             type: "boolean",
             defaultValue: true,
           },

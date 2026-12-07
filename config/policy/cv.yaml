@@ -16,7 +16,6 @@ cv:
     model: cx/gpt-5.6-luna
     prompt_version: v1
   workflow:
-    enabled: false
     max_rounds: 3
   composition:
     summary:

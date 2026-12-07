@@ -63,13 +63,11 @@ from typing import Any, Callable, cast
 
 from fitcv.ai_score import build_ai_score_input_fingerprint, build_ranking_job_input, run_ai_scoring
 from fitcv.agentic_cv_analysis import (
-    analyze_ranked_job,
     build_analysis_input_summary,
     resolve_ranked_job_fit,
 )
 from fitcv.agentic_cv_generation import (
     build_cv_generation_input_fingerprint,
-    generate_from_analysis as run_agentic_cv_generation,
     hitl_review_reason_for_case as _hitl_review_reason_for_agentic_case,
     transition_cv_generation_persistence_failed,
 )
@@ -1504,24 +1502,6 @@ def _index_late_stage_reuse_rows(
         indexed[fingerprint] = deepcopy(payload)
     return indexed
 
-def _index_cv_analysis_reuse_by_identity(
-    rows: list[dict[str, Any]],
-) -> dict[str, dict[str, Any]]:
-    indexed: dict[str, dict[str, Any]] = {}
-    for row in rows:
-        payload = row.get("analysis_record")
-        if not isinstance(payload, dict):
-            continue
-        identity_source = {
-            **dict(payload.get("job_snapshot") or {}),
-            **payload,
-        }
-        if not identity_source.get("job_url"):
-            identity_source["job_url"] = str(row.get("job_url") or "")
-        for identity_key in job_identity_keys(identity_source):
-            indexed.setdefault(identity_key, deepcopy(payload))
-    return indexed
-
 def _build_late_stage_reuse_metrics(
     *,
     enriched: list[dict[str, Any]],
@@ -1659,7 +1639,6 @@ def _reuse_anomaly_payload(
 def _build_late_stage_reuse_snapshots(
     *,
     ai_scores: list[dict[str, Any]],
-    cv_analysis_results: list[dict[str, Any]],
 ) -> dict[str, Any]:
     return {
         "schema_version": "late_stage_reuse_v1",
@@ -1671,15 +1650,6 @@ def _build_late_stage_reuse_snapshots(
             }
             for row in ai_scores
             if str(row.get("job_url") or "") and str(row.get("ai_score_input_fingerprint") or "")
-        ],
-        "cv_analysis_records": [
-            {
-                "job_url": str(row.get("job_url") or ""),
-                "analysis_input_fingerprint": str(row.get("analysis_input_fingerprint") or ""),
-                "analysis_record": deepcopy(row),
-            }
-            for row in cv_analysis_results
-            if str(row.get("job_url") or "") and str(row.get("analysis_input_fingerprint") or "")
         ],
     }
 
@@ -2197,9 +2167,6 @@ def _cv_generation_enabled_sections(config: dict[str, Any]) -> list[str]:
 
 
 
-def _cv_analysis_stage_concurrency(config: dict[str, Any]) -> int:
-    return get_stage_runtime_concurrency(config, stage="cv_analysis", default=1)
-
 def _enrich_stage_concurrency(config: dict[str, Any]) -> int:
     return get_stage_runtime_concurrency(config, stage="enrich", default=8)
 
@@ -2306,10 +2273,11 @@ def _build_direct_cv_generation_inputs(
     for ranked_job in ranked_jobs:
         job = dict(ranked_job)
         fit = resolve_ranked_job_fit(job, config)
-        if fit not in {"strong", "stretch"}:
-            failures.append({"job": job, "code": "ranking_fit_ineligible", "status": "skipped_fit_gate"})
+        try:
+            ranking_handoff = _build_ranking_cv_handoff_for_analysis(job, profile, config)
+        except (TypeError, ValueError, KeyError) as exc:
+            failures.append({"job": job, "code": str(exc) or "ranking_handoff_invalid"})
             continue
-        ranking_handoff = _build_ranking_cv_handoff_for_analysis(job, profile, config)
         if not isinstance(ranking_handoff, dict):
             failures.append({"job": job, "code": "ranking_handoff_unavailable"})
             continue
@@ -2323,7 +2291,11 @@ def _build_direct_cv_generation_inputs(
                 and "final_rank" not in job
             )
             if not legacy_baseline_skip:
-                job["stage6_to_stage7_handoff"] = build_stage_6_to_7_handoff(job, profile=profile)
+                try:
+                    job["stage6_to_stage7_handoff"] = build_stage_6_to_7_handoff(job, profile=profile)
+                except (TypeError, ValueError, KeyError) as exc:
+                    failures.append({"job": job, "code": str(exc) or "ranking_handoff_invalid"})
+                    continue
         try:
             validated_handoff = validate_stage_6_to_7_handoff(
                 job.get("stage6_to_stage7_handoff") or {},
@@ -4089,13 +4061,7 @@ def run_pipeline(
     """
     if config is None:
         config = load_config(config_path)
-    direct_generation = (
-        ((config.get("cv") or {}).get("workflow") or {}).get("mode") == "production"
-        and (
-            not checkpoint_payload
-            or checkpoint_payload.get("direct_cv_generation") is True
-        )
-    )
+    direct_generation = True
     pipeline_store = PipelineStore(
         load_raw_jobs_fn=load_raw_jobs,
         load_candidate_profile_fn=load_candidate_profile,
@@ -4119,6 +4085,8 @@ def run_pipeline(
         if direct_generation and start_stage == "cv_analysis":
             start_stage = "cv_generation"
         stop_after_stage = _validate_pipeline_stage_name(stop_after_stage)
+        if direct_generation and stop_after_stage == "cv_analysis":
+            stop_after_stage = "cv_generation"
         if stop_after_stage is not None:
             if PIPELINE_STAGE_SEQUENCE.index(stop_after_stage) < PIPELINE_STAGE_SEQUENCE.index(start_stage):
                 raise ValueError(
@@ -4152,9 +4120,6 @@ def run_pipeline(
             normalized_reuse_snapshots["ranking_ai_scores"],
             fingerprint_key="ai_score_input_fingerprint",
             payload_key="ai_score_row",
-        )
-        cv_analysis_reuse_by_identity = _index_cv_analysis_reuse_by_identity(
-            normalized_reuse_snapshots["cv_analysis_records"],
         )
         raw_jobs = list(state["raw_jobs"])
         normalized = list(state["normalized"])
@@ -4818,358 +4783,18 @@ def run_pipeline(
         cv_prompt_template_path_value = cv_generation_prompt_runtime["template_path"]
         cv_prompt_version_value = get_cv_generation_prompt_version(config)
         enabled_cv_sections = _cv_generation_enabled_sections(config)
-        cv_analysis_concurrency = _cv_analysis_stage_concurrency(config)
-        if not direct_generation and PIPELINE_STAGE_SEQUENCE.index(start_stage) <= PIPELINE_STAGE_SEQUENCE.index("cv_analysis"):
-            with observe_span(
-                "pipeline.cv_analysis",
-                attributes={"run_id": run_id, "ranked_jobs": len(ranked_jobs_for_cv)},
-            ):
-                cv_analysis_started_monotonic = time.monotonic()
-                cv_analysis_effective_concurrency = _effective_stage_concurrency(
-                    cv_analysis_concurrency,
-                    len(ranked_jobs_for_cv),
-                )
-                if reporter is not None:
-                    reporter.emit(
-                        "layer4_cv_analysis_invoked",
-                        "info",
-                        f"CV analysis invoked for {len(ranked_jobs_for_cv)} ranked job(s)",
-                        _bounded_event_payload(
-                            event_name="cv_analysis_invoked",
-                            event_family="invocation",
-                            source_stage="cv_analysis",
-                            event_status="started",
-                            fallback_used=False,
-                            provenance={
-                                "configured_concurrency": cv_analysis_concurrency,
-                                "cv_analysis_concurrency_effective": cv_analysis_effective_concurrency,
-                            },
-                            input_snapshot={
-                                "ranked_jobs": len(ranked_jobs_for_cv),
-                                "cv_analysis_concurrency_configured": cv_analysis_concurrency,
-                            },
-                            output_snapshot={
-                                "ranked_jobs": len(ranked_jobs_for_cv),
-                                "configured_concurrency": cv_analysis_concurrency,
-                                "cv_analysis_concurrency_effective": cv_analysis_effective_concurrency,
-                            },
-                            artifact_refs={"stage_id": "cv_analysis"},
-                        ),
-                    )  # type: ignore[union-attr]
-                if cancellation_check and cancellation_check():
-                    raise PipelineCancelled("Cancelled before CV analysis")
-
-                state["cv_analysis_reached"] = True
-                cv_analysis_results = []
-                cv_analysis_reuse_enabled = _reuse_stage_enabled(config, "cv_analysis")
-                fresh_analysis_reuse_reason_counts: dict[str, int] = {}
-                fresh_identity_overlap = 0
-                fresh_identity_no_overlap = 0
-                analysis_inputs: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
-                for job in ranked_jobs_for_cv:
-                    reusable_record = None
-                    if cv_analysis_reuse_enabled:
-                        for identity_key in job_identity_keys(job):
-                            reusable_record = cv_analysis_reuse_by_identity.get(identity_key)
-                            if reusable_record is not None:
-                                break
-                    analysis_inputs.append((job, reusable_record))
-
-                def _analyze_cv_job(
-                    analysis_input: tuple[dict[str, Any], dict[str, Any] | None],
-                ) -> dict[str, Any]:
-                    job, reusable_record = analysis_input
-                    job_for_analysis = dict(job)
-                    existing_stage6_handoff = job_for_analysis.get("stage6_to_stage7_handoff")
-                    if (
-                        isinstance(existing_stage6_handoff, Mapping)
-                        and not str(job_for_analysis.get("canonical_job_identity") or "").strip()
-                    ):
-                        stage6_identity = str(
-                            existing_stage6_handoff.get("job_identity")
-                            or existing_stage6_handoff.get("job_url")
-                            or ""
-                        ).strip()
-                        if stage6_identity:
-                            # Keep the ranking handoff on the same identity as the existing Stage 6 boundary.
-                            job_for_analysis["canonical_job_identity"] = stage6_identity
-                    ranking_cv_handoff = _build_ranking_cv_handoff_for_analysis(
-                        job_for_analysis,
-                        profile,
-                        config,
-                    )
-                    if isinstance(ranking_cv_handoff, dict):
-                        job_for_analysis["ranking_cv_handoff"] = ranking_cv_handoff
-                        if not str(job_for_analysis.get("canonical_job_identity") or "").strip():
-                            job_for_analysis["canonical_job_identity"] = str(
-                                ranking_cv_handoff.get("canonical_job_identity") or ""
-                            ).strip()
-                        handoff_profile = dict(profile)
-                        if not str(handoff_profile.get("revision") or "").strip():
-                            checksum = runtime_profile_value(handoff_profile, "checksum") or canonical_candidate_checksum(handoff_profile)
-                            if checksum:
-                                handoff_profile["revision"] = f"checksum:{checksum}"
-                        # Legacy baseline-skip checkpoints must still take the historical fit gate;
-                        # only explicit Stage 5/Final Top 15 inputs establish a Stage 6 handoff.
-                        legacy_baseline_skip = (
-                            resolve_ranked_job_fit(job, config) == "skip"
-                            and "stage5_admission" not in job
-                            and "final_rank" not in job
-                            and "stage6_to_stage7_handoff" not in job
-                        )
-                        if (
-                            not legacy_baseline_skip
-                            and not isinstance(
-                                job_for_analysis.get("stage6_to_stage7_handoff"),
-                                Mapping,
-                            )
-                        ):
-                            job_for_analysis["stage6_to_stage7_handoff"] = build_stage_6_to_7_handoff(
-                                job_for_analysis,
-                                profile=handoff_profile,
-                            )
-                    return dict(
-                        analyze_ranked_job(
-                            job_for_analysis,
-                            profile,
-                            config,
-                            reusable_record=reusable_record,
-                            evidence_projection=evidence_projection,
-                            ranking_cv_handoff=ranking_cv_handoff,
-                        )
-                    )
-
-                if cv_analysis_effective_concurrency > 1:
-                    with ThreadPoolExecutor(max_workers=cv_analysis_effective_concurrency) as executor:
-                        analyzed_records = list(executor.map(_analyze_cv_job, analysis_inputs))
-                else:
-                    analyzed_records = [_analyze_cv_job(item) for item in analysis_inputs]
-
-                for (job, reusable_record), analysis_record in zip(analysis_inputs, analyzed_records):
-                    analysis_record["run_job_id"] = str(job.get("run_job_id") or "").strip() or None
-                    cv_analysis_results.append(analysis_record)
-                    _emit_cv_analysis_item_observation(
-                        run_id=run_id,
-                        profile=profile,
-                        job=job,
-                        analysis_record=analysis_record,
-                    )
-
-                    analysis_status = str(analysis_record.get("status") or "analysis_failed")
-                    if analysis_status == CV_ANALYSIS_BLOCKED_BY_RERANKER_STATUS:
-                        logger.info(
-                            "[run_id=%s] Blocking job %s before CV analysis (reranker fit=skip)",
-                            run_id,
-                            job.get("job_url"),
-                        )
-                    if str(analysis_record.get("analysis_reuse_status") or "") == "fresh_compute":
-                        if reusable_record is None:
-                            fresh_identity_no_overlap += 1
-                        else:
-                            fresh_identity_overlap += 1
-                        reuse_reason = str(
-                            dict(analysis_record.get("reuse_decision") or {}).get("reason_code")
-                            or "unknown"
-                        )
-                        fresh_analysis_reuse_reason_counts[reuse_reason] = int(
-                            fresh_analysis_reuse_reason_counts.get(reuse_reason) or 0
-                        ) + 1
-                    if analysis_status != CV_ANALYSIS_READY_FOR_GENERATION_STATUS:
-                        cv_generation_debug_records.append(
-                            _build_non_generating_cv_debug_record(analysis_record)
-                        )
-                    if reporter is not None and analysis_status == CV_ANALYSIS_FAILED_STATUS:
-                        analysis_error = dict(analysis_record.get("error") or {})
-                        reporter.emit(
-                            "layer4_cv_error",
-                            "error",
-                            f"CV analysis failed for {job.get('job_url')}: {analysis_error.get('message')}",
-                            _bounded_event_payload(
-                                event_name="cv_analysis_decision",
-                                event_family="decision",
-                                source_stage="cv_analysis",
-                                event_status="completed",
-                                job_url=str(job.get("job_url") or ""),
-                                deterministic_outcome="rejected",
-                                stage_owned_subreason=CV_ANALYSIS_FAILED_STATUS,
-                                input_snapshot={
-                                    "ranking_fit_label": analysis_record.get("ranking_fit_label"),
-                                },
-                                output_snapshot={
-                                    "error_stage": str(analysis_error.get("stage") or ""),
-                                },
-                                artifact_refs={"stage_id": "cv_analysis"},
-                            ),
-                        )  # type: ignore[union-attr]
-
-                if reporter is not None:
-                    blocked_by_reranker_diagnostics = [
-                        {
-                            "job_url": str(record.get("job_url") or ""),
-                            "ranking_fit_label": str(record.get("ranking_fit_label") or ""),
-                            "fit_classification": str(record.get("fit_classification") or ""),
-                            "ai_score": (record.get("job_snapshot") or {}).get("ai_score"),
-                            "fit_label_source": str(
-                                ((record.get("job_snapshot") or {}).get("fit_label_source")) or ""
-                            ),
-                        }
-                        for record in cv_analysis_results
-                        if str(record.get("status") or "")
-                        == CV_ANALYSIS_BLOCKED_BY_RERANKER_STATUS
-                    ][:10]
-                    reporter.emit(
-                        "layer4_cv_analysis",
-                        "info",
-                        (
-                            "CV analysis complete: "
-                            f"{sum(1 for record in cv_analysis_results if str(record.get('status') or '') == CV_ANALYSIS_READY_FOR_GENERATION_STATUS)} ready, "
-                            f"{sum(1 for record in cv_analysis_results if str(record.get('status') or '') == CV_ANALYSIS_BLOCKED_BY_RERANKER_STATUS)} blocked by reranker, "
-                            f"{sum(1 for record in cv_analysis_results if str(record.get('status') or '') == CV_ANALYSIS_SKIPPED_FIT_GATE_STATUS)} skipped, "
-                            f"{sum(1 for record in cv_analysis_results if str(record.get('status') or '') == CV_ANALYSIS_FAILED_STATUS)} failed"
-                        ),
-                        _bounded_event_payload(
-                            event_name="cv_analysis_decision",
-                            event_family="decision",
-                            source_stage="cv_analysis",
-                            event_status="completed",
-                            deterministic_outcome=None,
-                            stage_owned_subreason="stage_summary",
-                            input_snapshot={
-                                "ranked_jobs": len(ranked),
-                                "cv_analysis_concurrency_configured": cv_analysis_concurrency,
-                            },
-                            output_snapshot={
-                                "reused_analysis_rows": sum(
-                                    1
-                                    for record in cv_analysis_results
-                                    if str(record.get("analysis_reuse_status") or "")
-                                    == "reused_exact_match"
-                                ),
-                                "fresh_analysis_rows": sum(
-                                    1
-                                    for record in cv_analysis_results
-                                    if str(record.get("analysis_reuse_status") or "")
-                                    == "fresh_compute"
-                                ),
-                                "ready_for_generation": sum(
-                                    1
-                                    for record in cv_analysis_results
-                                    if str(record.get("status") or "")
-                                    == CV_ANALYSIS_READY_FOR_GENERATION_STATUS
-                                ),
-                                "blocked_by_reranker_fit": sum(
-                                    1
-                                    for record in cv_analysis_results
-                                    if str(record.get("status") or "")
-                                    == CV_ANALYSIS_BLOCKED_BY_RERANKER_STATUS
-                                ),
-                                "skipped_fit_gate": sum(
-                                    1
-                                    for record in cv_analysis_results
-                                    if str(record.get("status") or "")
-                                    == CV_ANALYSIS_SKIPPED_FIT_GATE_STATUS
-                                ),
-                                "analysis_failed": sum(
-                                    1
-                                    for record in cv_analysis_results
-                                    if str(record.get("status") or "")
-                                    == CV_ANALYSIS_FAILED_STATUS
-                                ),
-                                "fresh_analysis_reuse_mismatch_reasons": dict(
-                                    fresh_analysis_reuse_reason_counts
-                                ),
-                                "fresh_analysis_overlap_urls": fresh_identity_overlap,
-                                "fresh_analysis_no_overlap_urls": fresh_identity_no_overlap,
-                                "configured_concurrency": cv_analysis_concurrency,
-                                "cv_analysis_concurrency_effective": cv_analysis_effective_concurrency,
-                            },
-                            artifact_refs={"stage_id": "cv_analysis"},
-                            latency_ms=int(
-                                (time.monotonic() - cv_analysis_started_monotonic) * 1000
-                            ),
-                        ),
-                    )  # type: ignore[union-attr]
-                    if blocked_by_reranker_diagnostics:
-                        reporter.emit(
-                            "layer4_cv_analysis_blocked_details",
-                            "info",
-                            f"Blocked by reranker diagnostics: {len(blocked_by_reranker_diagnostics)} job(s)",
-                            _bounded_event_payload(
-                                event_name="cv_analysis_blocked_diagnostics",
-                                event_family="debug",
-                                source_stage="cv_analysis",
-                                event_status="completed",
-                                deterministic_outcome="rejected",
-                                stage_owned_subreason=CV_ANALYSIS_BLOCKED_BY_RERANKER_STATUS,
-                                input_snapshot={
-                                    "fit_label_thresholds": dict(
-                                        (config.get("ranking_policy") or {}).get(
-                                            "fit_label_thresholds"
-                                        )
-                                        or {}
-                                    ),
-                                },
-                                output_snapshot={
-                                    "blocked_jobs": blocked_by_reranker_diagnostics,
-                                },
-                                artifact_refs={"stage_id": "cv_analysis"},
-                            ),
-                        )  # type: ignore[union-attr]
-                set_span_attributes(
-                    {
-                        "cv_analysis_records": len(cv_analysis_results),
-                        "cv_analysis_ready": sum(
-                            1
-                            for record in cv_analysis_results
-                            if str(record.get("status") or "")
-                            == CV_ANALYSIS_READY_FOR_GENERATION_STATUS
-                        ),
-                        "cv_analysis_failed": sum(
-                            1
-                            for record in cv_analysis_results
-                            if str(record.get("status") or "") == CV_ANALYSIS_FAILED_STATUS
-                        ),
-                        "cv_analysis_concurrency_effective": cv_analysis_effective_concurrency,
-                    }
-                )
-                state["cv_analysis_results"] = cv_analysis_results
-                state["cv_analysis_reached"] = True
-                state["ranking_cv_handoffs_by_identity"] = _build_ranking_cv_handoffs_by_identity(
-                    cv_analysis_results
-                )
-                state["cv_generation_debug_records"] = cv_generation_debug_records
-                stage_boundary_result = _handle_stage_boundary(
-                    run_id=run_id,
-                    last_completed_stage="cv_analysis",
-                    stop_after_stage=stop_after_stage,
-                    state=state,
-                    profile=profile,
-                    config=config,
-                    vector_top_n=vector_top_n,
-                    candidate_summary=candidate_summary,
-                    candidate_query_components=candidate_query_components,
-                    candidate_query_debug=candidate_query_debug,
-                    final_top_n=final_top_n,
-                    stage_progress_callback=stage_progress_callback,
-                )
-                if stage_boundary_result is not None:
-                    return stage_boundary_result
-
-        cv_analysis_results = list(state["cv_analysis_results"])
-        generation_inputs = cv_analysis_results
-        if direct_generation:
-            generation_inputs, handoff_failures = _build_direct_cv_generation_inputs(
-                ranked_jobs_for_cv, profile or {}, config,
-                evidence_projection=evidence_projection,
-            )
-            cv_generation_debug_records.extend(
-                {
-                    **failure["job"],
-                    "status": str(failure.get("status") or "generation_failed"),
-                    "error": {"code": failure["code"], "stage": "ranking"},
-                }
-                for failure in handoff_failures
-            )
+        generation_inputs, handoff_failures = _build_direct_cv_generation_inputs(
+            ranked_jobs_for_cv, profile or {}, config,
+            evidence_projection=evidence_projection,
+        )
+        cv_generation_debug_records.extend(
+            {
+                **failure["job"],
+                "status": str(failure.get("status") or "generation_failed"),
+                "error": {"code": failure["code"], "stage": "ranking"},
+            }
+            for failure in handoff_failures
+        )
         if cancellation_check and cancellation_check():
             raise PipelineCancelled("Cancelled before CV generation")
         existing_incomplete_description_keys = {
@@ -5940,63 +5565,40 @@ def run_pipeline(
             artifact_dir = Path("artifacts") / f"live_run_{run_id}" / "cv" / run_job_id
             artifact_dir.mkdir(parents=True, exist_ok=True)
             workflow_settings = dict(((config.get("cv") or {}).get("workflow") or {}))
-            workflow_mode = str(
-                workflow_settings.get("mode") or ("test" if workflow_settings.get("enabled") is True else "incumbent")
-            )
-            workflow_result: dict[str, Any] | None = None
-            if workflow_mode in {"test", "production"}:
-                candidate_dir = artifact_dir / "prompt-first-workflow"
-                try:
-                    workflow_result = run_cv_workflow(
-                        job=job,
-                        profile=profile or {},
-                        config=config,
-                        selected_evidence=list(generation_state.get("evidence_used") or []),
-                        evidence_selection_summary=dict(generation_state.get("evidence_selection_summary") or {}),
-                        requirement_context={
-                            "analysis_input_summary": dict(generation_state.get("analysis_input_summary") or {}),
-                            "analysis_grounding": generation_state.get("analysis_grounding"),
-                            "gap_summary": generation_state.get("gap"),
-                        },
-                        artifact_dir=candidate_dir,
-                        force_regenerate=workflow_settings.get("regenerate") is True,
-                    )
-                except Exception as exc:
-                    workflow_result = {"outcome": "technical_failure", "reason": type(exc).__name__}
-                generation_state["cv_workflow"] = {
-                    "outcome": str(workflow_result.get("outcome") or "unknown"),
-                    "artifact_dir": str(candidate_dir),
-                }
-                logger.info(
-                    "[run_id=%s] Prompt-first CV workflow for %s (%s): %s",
-                    run_id,
-                    job.get("job_url"),
-                    workflow_mode,
-                    generation_state["cv_workflow"]["outcome"],
-                )
-            if workflow_mode == "production":
-                generation_result = _adapt_cv_workflow_result(
-                    workflow_result or {},
-                    fit_classification=str(analysis_record.get("fit_classification") or "skip"),
-                    selected_evidence=list(generation_state.get("evidence_used") or []),
-                    gap_summary=dict(generation_state.get("gap") or {}),
-                )
-            else:
-                generation_result = run_agentic_cv_generation(
-                    analysis_record=analysis_record,
-                    profile=profile,
+            candidate_dir = artifact_dir / "prompt-first-workflow"
+            try:
+                workflow_result = run_cv_workflow(
+                    job=job,
+                    profile=profile or {},
                     config=config,
-                    reusable_record=reusable_record,
-                    artifact_dir=artifact_dir,
-                    artifact_context={
-                        "run_id": run_id,
-                        "run_job_id": run_job_id,
-                        "job_url": job.get("job_url"),
-                        "replay_only": str(
-                            (config.get("runtime_inputs") or {}).get("replay_context", {}).get("replay_mode") or ""
-                        ).strip().lower() == "stage_replay",
+                    selected_evidence=list(generation_state.get("evidence_used") or []),
+                    evidence_selection_summary=dict(generation_state.get("evidence_selection_summary") or {}),
+                    requirement_context={
+                        "analysis_input_summary": dict(generation_state.get("analysis_input_summary") or {}),
+                        "analysis_grounding": generation_state.get("analysis_grounding"),
+                        "gap_summary": generation_state.get("gap"),
                     },
+                    artifact_dir=candidate_dir,
+                    force_regenerate=workflow_settings.get("regenerate") is True,
                 )
+            except Exception as exc:
+                workflow_result = {"outcome": "technical_failure", "reason": type(exc).__name__}
+            generation_state["cv_workflow"] = {
+                "outcome": str(workflow_result.get("outcome") or "unknown"),
+                "artifact_dir": str(candidate_dir),
+            }
+            logger.info(
+                "[run_id=%s] LangGraph CV workflow for %s: %s",
+                run_id,
+                job.get("job_url"),
+                generation_state["cv_workflow"]["outcome"],
+            )
+            generation_result = _adapt_cv_workflow_result(
+                workflow_result,
+                fit_classification=str(analysis_record.get("fit_classification") or "skip"),
+                selected_evidence=list(generation_state.get("evidence_used") or []),
+                gap_summary=dict(generation_state.get("gap") or {}),
+            )
             render_acceptance = dict(generation_result.get("render_acceptance") or {})
             pdf_path = str(render_acceptance.get("artifact_pdf_path") or "").strip()
             if pdf_path and os.path.isfile(pdf_path):
@@ -6500,7 +6102,6 @@ def run_pipeline(
             stage_transition_artifacts["stages"].pop("cv_analysis", None)
         late_stage_reuse_snapshots = _build_late_stage_reuse_snapshots(
             ai_scores=ai_scores,
-            cv_analysis_results=cv_analysis_results,
         )
         summary: dict[str, Any] = {
             "run_id": run_id,

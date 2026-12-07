@@ -99,13 +99,13 @@ describe("Pipeline Settings Dialog & Feature Suite", () => {
       expect(runtimeSection.ownedKeys).toContain("llm_runtime.request_start_interval_secs");
       expect(runtimeSection.ownedKeys).toContain("stage_runtime.enrich.concurrency");
       expect(runtimeSection.ownedKeys).toContain("stage_runtime.ranking.concurrency");
-      expect(runtimeSection.ownedKeys).toContain("stage_runtime.cv_analysis.concurrency");
+      expect(runtimeSection.ownedKeys).not.toContain("stage_runtime.cv_analysis.concurrency");
       expect(runtimeSection.ownedKeys).toContain("stage_runtime.cv_generation.concurrency");
 
       const autoReuseSection = PIPELINE_SECTIONS.find((s) => s.id === "automation-reuse")!;
       expect(autoReuseSection.ownedKeys).toContain("reuse.enrich.enabled");
       expect(autoReuseSection.ownedKeys).toContain("reuse.ranking.enabled");
-      expect(autoReuseSection.ownedKeys).toContain("reuse.cv_analysis.enabled");
+      expect(autoReuseSection.ownedKeys).not.toContain("reuse.cv_analysis.enabled");
       expect(autoReuseSection.ownedKeys).toContain("reuse.cv_generation.enabled");
       expect(autoReuseSection.ownedKeys).toContain("reuse.synonym_triage.enabled");
       expect(autoReuseSection.ownedKeys).toContain("synonym_management.propose_enabled");
@@ -207,7 +207,7 @@ describe("Pipeline Settings Dialog & Feature Suite", () => {
       expect(markup).toContain("Workflow Rounds");
       expect(markup).toContain("Effective Generation Workflow");
       expect(markup).toContain('id="pipeline-setting-cv-workflow-effective_workflow"');
-      expect(markup).toContain("Controlled by runtime configuration");
+      expect(markup).toContain("LangGraph (Researcher → Composer → Validator)");
       expect(markup).toContain("Maximum Semantic Rounds");
       expect(markup).toContain('id="pipeline-setting-cv-workflow-max_rounds"');
       expect(markup).toContain('value="3"');
@@ -635,11 +635,10 @@ describe("Pipeline Settings Dialog & Feature Suite", () => {
     const cvGenSection = PIPELINE_SECTIONS.find((s) => s.id === "cv-generation")!;
     expect(cvGenSection.ownedKeys).not.toContain("cv.workflow.effective_workflow");
 
-    expect(resolveEffectiveCvWorkflowLabel({ effective_cv_workflow: "production" })).toContain("LangGraph");
-    expect(resolveEffectiveCvWorkflowLabel({ cv_workflow: { mode: "test" } })).toContain("Test mode");
-    expect(resolveEffectiveCvWorkflowLabel({ values: { "cv.workflow.mode": "incumbent" } })).toContain("Incumbent");
-    expect(resolveEffectiveCvWorkflowLabel({ values: { "cv.workflow.enabled": true } })).toContain("Test mode");
-    expect(resolveEffectiveCvWorkflowLabel({ values: {} })).toBeUndefined();
+    expect(resolveEffectiveCvWorkflowLabel({ effective_cv_workflow: "langgraph" })).toContain("LangGraph");
+    expect(resolveEffectiveCvWorkflowLabel({ values: { "cv.workflow.mode": "incumbent" } })).toContain("LangGraph");
+    expect(resolveEffectiveCvWorkflowLabel({ values: { "cv.workflow.enabled": true } })).toContain("LangGraph");
+    expect(resolveEffectiveCvWorkflowLabel({ values: {} })).toContain("LangGraph");
 
     const base = buildFallbackDefaults();
     const dirty = getDirtyChanges(base, {

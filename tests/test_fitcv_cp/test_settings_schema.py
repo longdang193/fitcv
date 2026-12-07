@@ -75,7 +75,7 @@ def test_all_expected_keys_present():
     assert "llm_runtime.request_start_interval_secs" in keys
     assert "stage_runtime.enrich.concurrency" in keys
     assert "stage_runtime.ranking.concurrency" in keys
-    assert "stage_runtime.cv_analysis.concurrency" in keys
+    assert "stage_runtime.cv_analysis.concurrency" not in keys
     assert "stage_runtime.cv_generation.concurrency" in keys
     assert not {
         "stage_runtime.enrich.sleep_secs",
@@ -93,7 +93,7 @@ def test_all_expected_keys_present():
     } & keys
     assert "reuse.enrich.enabled" in keys
     assert "reuse.ranking.enabled" in keys
-    assert "reuse.cv_analysis.enabled" in keys
+    assert "reuse.cv_analysis.enabled" not in keys
     assert "reuse.cv_generation.enabled" in keys
     assert "reuse.synonym_triage.enabled" in keys
     assert "synonym_management.triage_recommendation_reuse_enabled" not in keys
@@ -184,7 +184,6 @@ def test_settings_ia_contract_canonical_timing_keys_are_throughput_runtime_used(
         "llm_runtime.request_start_interval_secs",
         "stage_runtime.enrich.concurrency",
         "stage_runtime.ranking.concurrency",
-        "stage_runtime.cv_analysis.concurrency",
         "stage_runtime.cv_generation.concurrency",
     ]:
         contract = settings_ia_contract_for_key(key)
@@ -440,14 +439,12 @@ def test_agentic_settings_section_ownership_is_explicit() -> None:
         "synonym_management.apply_approved_enabled",
         "reuse.enrich.enabled",
         "reuse.ranking.enabled",
-        "reuse.cv_analysis.enabled",
         "reuse.cv_generation.enabled",
         "reuse.synonym_triage.enabled",
     ]
     assert AGENTIC_SETTINGS_SECTIONS["agentic-reuse"] == [
         "reuse.enrich.enabled",
         "reuse.ranking.enabled",
-        "reuse.cv_analysis.enabled",
         "reuse.cv_generation.enabled",
         "reuse.synonym_triage.enabled",
     ]
@@ -480,7 +477,6 @@ def test_agentic_settings_mutability_distinguishes_editable_metadata_only_and_ex
         "synonym_management.apply_approved_enabled",
         "reuse.enrich.enabled",
         "reuse.ranking.enabled",
-        "reuse.cv_analysis.enabled",
         "reuse.cv_generation.enabled",
         "reuse.synonym_triage.enabled",
         "synonym_management.auto_triage_recommendation_enabled",
@@ -510,14 +506,12 @@ def test_apply_settings_to_config_reuse_nested_paths() -> None:
         {
             "reuse.enrich.enabled": False,
             "reuse.ranking.enabled": True,
-            "reuse.cv_analysis.enabled": False,
             "reuse.cv_generation.enabled": True,
             "reuse.synonym_triage.enabled": False,
         },
     )
     assert config["reuse"]["enrich"]["enabled"] is False
     assert config["reuse"]["ranking"]["enabled"] is True
-    assert config["reuse"]["cv_analysis"]["enabled"] is False
     assert config["reuse"]["cv_generation"]["enabled"] is True
     assert config["reuse"]["synonym_triage"]["enabled"] is False
 
@@ -668,7 +662,6 @@ def test_runtime_defaults_are_one_pacing_value_and_four_concurrency_values() -> 
     assert schema_by_key["llm_runtime.request_start_interval_secs"]["default"] == 0.0
     assert schema_by_key["stage_runtime.enrich.concurrency"]["default"] == 8
     assert schema_by_key["stage_runtime.ranking.concurrency"]["default"] == 4
-    assert schema_by_key["stage_runtime.cv_analysis.concurrency"]["default"] == 4
     assert schema_by_key["stage_runtime.cv_generation.concurrency"]["default"] == 4
 
 def test_request_start_interval_requires_finite_nonnegative_value() -> None:
@@ -760,7 +753,6 @@ def test_experience_evidence_mode_applies_to_nested_config_and_defaults_to_full(
         "screening",
         "shortlisting",
         "ranking",
-        "cv-analysis",
         "cv-generation",
         "runtime-limits",
         "automation-reuse",
@@ -784,7 +776,6 @@ def test_experience_evidence_mode_applies_to_nested_config_and_defaults_to_full(
     ]
     assert runtime_groups["runtime-enrichment"] == ["stage_runtime.enrich.concurrency"]
     assert runtime_groups["runtime-ranking"] == ["stage_runtime.ranking.concurrency"]
-    assert runtime_groups["runtime-cv-analysis"] == ["stage_runtime.cv_analysis.concurrency"]
     assert runtime_groups["runtime-cv-generation"] == ["stage_runtime.cv_generation.concurrency"]
 
     ranking_rows = {
@@ -851,8 +842,8 @@ def test_apply_settings_to_config_request_pacing_path():
 
 def test_apply_settings_to_config_stage_runtime_nested_path() -> None:
     config: dict[str, object] = {}
-    apply_settings_to_config(config, {"stage_runtime.cv_analysis.concurrency": 2})
-    assert config["stage_runtime"] == {"cv_analysis": {"concurrency": 2}}
+    apply_settings_to_config(config, {"stage_runtime.cv_generation.concurrency": 2})
+    assert config["stage_runtime"] == {"cv_generation": {"concurrency": 2}}
 
 @pytest.mark.parametrize(
     "retired_key",
@@ -1343,7 +1334,7 @@ def test_runtime_concurrency_keys_registered():
     keys = {s["key"] for s in SETTINGS_SCHEMA}
     assert "stage_runtime.enrich.concurrency" in keys
     assert "stage_runtime.ranking.concurrency" in keys
-    assert "stage_runtime.cv_analysis.concurrency" in keys
+    assert "stage_runtime.cv_analysis.concurrency" not in keys
     assert "stage_runtime.cv_generation.concurrency" in keys
 
 
@@ -1351,7 +1342,6 @@ def test_runtime_concurrency_defaults():
     schema_by_key = {s["key"]: s for s in SETTINGS_SCHEMA}
     assert schema_by_key["stage_runtime.enrich.concurrency"]["default"] == 8
     assert schema_by_key["stage_runtime.ranking.concurrency"]["default"] == 4
-    assert schema_by_key["stage_runtime.cv_analysis.concurrency"]["default"] == 4
     assert schema_by_key["stage_runtime.cv_generation.concurrency"]["default"] == 4
 
 
@@ -1397,32 +1387,30 @@ def test_runtime_controls_in_settings_sections_timing():
         "llm_runtime.request_start_interval_secs",
         "stage_runtime.enrich.concurrency",
         "stage_runtime.ranking.concurrency",
-        "stage_runtime.cv_analysis.concurrency",
         "stage_runtime.cv_generation.concurrency",
     ]
 
 
-def test_runtime_limits_page_spec_uses_shared_pacing_and_concurrency_only() -> None:
+def test_cv_generation_page_owns_workflow_rounds_and_runtime_page_owns_pacing_and_concurrency() -> None:
     from fitcv_cp.settings_schema import pipeline_settings_projection
 
-    page = next(item for item in pipeline_settings_projection({})["pages"] if item["id"] == "runtime-limits")
-    rows = page["sections"][0]["rows"]
+    pages = {item["id"]: item for item in pipeline_settings_projection({})["pages"]}
+    cv_rows = [row for section in pages["cv-generation"]["sections"] for row in section["rows"]]
+    rounds = next(row for row in cv_rows if row.get("key") == "cv.workflow.max_rounds")
+    assert rounds["default"] == 3
 
+    rows = pages["runtime-limits"]["sections"][0]["rows"]
     assert rows[0]["key"] == "llm_runtime.request_start_interval_secs"
-    assert rows[1]["key"] == "cv.workflow.max_rounds"
-    assert rows[1]["default"] == 3
-    assert [row["id"] for row in rows[2:]] == [
+    assert [row["id"] for row in rows[1:]] == [
         "runtime-enrichment",
         "runtime-ranking",
-        "runtime-cv-analysis",
         "runtime-cv-generation",
     ]
     assert all(row["keys"] == [f"stage_runtime.{stage}.concurrency"] for row, stage in zip(
-        rows[2:],
-        ("enrich", "ranking", "cv_analysis", "cv_generation"),
+        rows[1:],
+        ("enrich", "ranking", "cv_generation"),
         strict=True,
     ))
-    assert "local CV Analysis" in rows[4]["description"]
 
 
 # ── CV settings schema ────────────────────────────────────────────────────────
@@ -1459,6 +1447,20 @@ def test_cv_workflow_rounds_validate_persistable_value_and_propagate_to_config()
     for invalid in (0, True, 1.5, "1.5"):
         with pytest.raises(ValidationError, match="cv.workflow.max_rounds"):
             merge_and_validate_settings({"cv.workflow.max_rounds": invalid})
+
+
+def test_retired_cv_settings_are_ignored_when_persisted_and_rejected_when_submitted():
+    retired = {
+        "cv.workflow.mode": "incumbent",
+        "cv.workflow.enabled": False,
+        "stage_runtime.cv_analysis.concurrency": 3,
+        "reuse.cv_analysis.enabled": False,
+    }
+    effective = merge_and_validate_settings({}, current_settings=retired)
+    assert "cv.workflow.max_rounds" in effective
+    for key, value in retired.items():
+        with pytest.raises(ValidationError, match="Unknown setting key"):
+            merge_and_validate_settings({key: value})
 
 
 def test_cv_settings_types():

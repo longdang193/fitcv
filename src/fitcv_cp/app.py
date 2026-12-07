@@ -225,6 +225,7 @@ from fitcv_cp.settings_schema import (
     DECISION_STATUS_RECOMMENDED,
     RANKING_GROUPS,
     SETTINGS_SCHEMA,
+    RETIRED_SETTINGS_KEYS,
     ValidationError,
     apply_settings_to_config,
     coerce_value,
@@ -8800,6 +8801,8 @@ def create_app(
             }
             for raw_key, raw_value in active.items():
                 key = canonical_settings_key(raw_key)
+                if key in RETIRED_SETTINGS_KEYS:
+                    continue
                 if key not in effective:
                     validation_errors.append(f"Unknown setting key: '{raw_key}'")
                     continue
@@ -8813,11 +8816,6 @@ def create_app(
             if str(entry["key"]) in pipeline_owned_keys
         }
         values = {key: effective[key] for key in pipeline_owned_keys}
-        cv_workflow = dict((baseline_config.get("cv") or {}).get("workflow") or {})
-        effective_cv_workflow = str(
-            cv_workflow.get("mode")
-            or ("test" if cv_workflow.get("enabled") is True else "incumbent")
-        )
         return {
             "revision": settings_revision(active),
             "schema": pipeline_projection,
@@ -8827,7 +8825,7 @@ def create_app(
                 key: "override" if key in active else "default"
                 for key in pipeline_owned_keys
             },
-            "effective_cv_workflow": effective_cv_workflow,
+            "effective_cv_workflow": "langgraph",
             "disabled_reasons": settings_disabled_reasons(effective),
             "warnings": derive_settings_warnings(effective),
             "validation_errors": validation_errors,

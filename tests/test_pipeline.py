@@ -2912,24 +2912,6 @@ def _minimal_job(url: str = "https://example.com/1") -> dict:
     }
 
 
-def test_cv_analysis_stage_concurrency_defaults_to_one() -> None:
-    from fitcv.pipeline import _cv_analysis_stage_concurrency
-
-    assert _cv_analysis_stage_concurrency({}) == 1
-    assert _cv_analysis_stage_concurrency({"stage_runtime": {}}) == 1
-    assert _cv_analysis_stage_concurrency({"stage_runtime": {"cv_analysis": {}}}) == 1
-
-
-def test_cv_analysis_stage_concurrency_coerces_and_clamps() -> None:
-    from fitcv.pipeline import _cv_analysis_stage_concurrency
-
-    assert _cv_analysis_stage_concurrency({"stage_runtime": {"cv_analysis": {"concurrency": 4}}}) == 4
-    assert _cv_analysis_stage_concurrency({"stage_runtime": {"cv_analysis": {"concurrency": "3"}}}) == 3
-    assert _cv_analysis_stage_concurrency({"stage_runtime": {"cv_analysis": {"concurrency": 0}}}) == 1
-    assert _cv_analysis_stage_concurrency({"stage_runtime": {"cv_analysis": {"concurrency": -2}}}) == 1
-    assert _cv_analysis_stage_concurrency({"stage_runtime": {"cv_analysis": {"concurrency": "bad"}}}) == 1
-
-
 def test_effective_stage_concurrency_caps_to_work_items() -> None:
     import fitcv.pipeline as pipeline
 

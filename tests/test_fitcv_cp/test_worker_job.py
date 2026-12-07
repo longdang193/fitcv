@@ -479,8 +479,6 @@ def test_execute_cv_regenerate_once_preserves_workflow_and_persists_stretch(
          patch("fitcv_cp.worker_job.insert_cv_evaluation_row") as insert_evaluation, \
          patch("fitcv_cp.worker_job.update_cv_evaluation") as update_evaluation, \
          patch("fitcv_cp.worker_job.insert_cv_review_event") as insert_review, \
-         patch("fitcv_cp.worker_job.analyze_ranked_job", return_value=analysis) as analyze_job, \
-         patch("fitcv_cp.worker_job.generate_from_analysis", side_effect=generate_with_pdf) as generate_cv, \
          patch("fitcv_cp.worker_job._run_langgraph_regeneration", side_effect=regenerate_with_langgraph) as regenerate_cv, \
          patch("fitcv_cp.worker_job.append_event") as mock_append:
         execute_cv_regenerate_once(
@@ -492,21 +490,9 @@ def test_execute_cv_regenerate_once_preserves_workflow_and_persists_stretch(
         )
 
     reserve_version.assert_called_once()
-    if direct_generation:
-        analyze_job.assert_not_called()
-        generate_cv.assert_not_called()
-        regenerate_cv.assert_called_once()
-        assert regenerate_cv.call_args.kwargs["ranking_cv_handoff"] == ranking_handoff
-        artifact_dir = Path(regenerate_cv.call_args.kwargs["artifact_dir"])
-    else:
-        analyze_job.assert_called_once()
-        assert analyze_job.call_args.args[0]["baseline_fit_label"] == "stretch"
-        assert "fit_classification_override" not in analyze_job.call_args.kwargs
-        assert analyze_job.call_args.kwargs["ranking_cv_handoff"] == ranking_handoff
-        generate_cv.assert_called_once()
-        regenerate_cv.assert_not_called()
-        assert generate_cv.call_args.args == (analysis, {"name": "Candidate"}, effective_config)
-        artifact_dir = Path(generate_cv.call_args.kwargs["artifact_dir"])
+    regenerate_cv.assert_called_once()
+    assert regenerate_cv.call_args.kwargs["ranking_cv_handoff"] == ranking_handoff
+    artifact_dir = Path(regenerate_cv.call_args.kwargs["artifact_dir"])
     assert artifact_dir.parts[-3:] == ("live_run_run-regen-1", "cv", "run-job-1")
     assert update_version.call_args_list[-1].kwargs["generation_status"] == "review_required"
     assert update_version.call_args_list[-1].kwargs["content"] == b"# Fresh generated CV"
@@ -667,10 +653,10 @@ def test_execute_cv_regenerate_once_fails_closed_when_fit_classification_is_miss
          patch("fitcv_cp.worker_job.update_cv_version", return_value={}) as update_version, \
          patch("fitcv_cp.worker_job.insert_cv_evaluation_row"), \
          patch("fitcv_cp.worker_job.update_cv_evaluation") as update_evaluation, \
-         patch("fitcv_cp.worker_job.analyze_ranked_job", return_value={"status": "ready_for_generation"}), \
-         patch("fitcv_cp.worker_job.generate_from_analysis", return_value={
-             "status": "review_required", "markdown_final": "# Fresh generated CV"
-         }), \
+         patch("fitcv_cp.worker_job._run_langgraph_regeneration", return_value=(
+             {"status": "ready_for_generation"},
+             {"status": "review_required", "markdown_final": "# Fresh generated CV"},
+         )), \
          patch("fitcv_cp.worker_job.append_event"):
         with pytest.raises(ValueError, match="fit_classification_missing"):
             execute_cv_regenerate_once(
@@ -789,8 +775,7 @@ def test_requirement_resolution_refresh_loads_answer_and_closes_review_queue() -
          patch.object(worker_job, "insert_cv_evaluation_row"), \
          patch.object(worker_job, "update_cv_evaluation"), \
          patch.object(worker_job, "insert_cv_review_event"), \
-         patch.object(worker_job, "analyze_ranked_job", return_value=analysis) as analyze_job, \
-         patch.object(worker_job, "generate_from_analysis", return_value=generation) as generate_cv, \
+         patch.object(worker_job, "_run_langgraph_regeneration", return_value=(analysis, generation)) as regenerate_cv, \
          patch.object(worker_job, "update_run_cv_generation_debug") as update_debug, \
          patch.object(worker_job, "append_event"):
         worker_job.execute_cv_regenerate_once(
@@ -808,9 +793,8 @@ def test_requirement_resolution_refresh_loads_answer_and_closes_review_queue() -
             action_id="resolution-1",
         )
 
-    analyze_job.assert_called_once()
-    generate_cv.assert_called_once()
-    generated_resolutions = generate_cv.call_args.args[2]["_requirement_resolutions"]
+    regenerate_cv.assert_called_once()
+    generated_resolutions = regenerate_cv.call_args.kwargs["config"]["_requirement_resolutions"]
     assert len(generated_resolutions) == 1
     assert {
         key: generated_resolutions[0][key]
@@ -892,8 +876,7 @@ def test_requirement_resolution_refresh_failure_keeps_review_queue_open() -> Non
          )), \
          patch.object(worker_job, "insert_cv_evaluation_row"), \
          patch.object(worker_job, "update_cv_evaluation"), \
-         patch.object(worker_job, "analyze_ranked_job", side_effect=ValueError("malformed resolution")), \
-         patch.object(worker_job, "generate_from_analysis") as generate_cv, \
+         patch.object(worker_job, "_run_langgraph_regeneration", side_effect=ValueError("malformed resolution")), \
          patch.object(worker_job, "update_run_cv_generation_debug") as update_debug, \
          patch.object(worker_job, "append_event") as append_event:
         with pytest.raises(ValueError, match="malformed resolution"):
@@ -906,7 +889,6 @@ def test_requirement_resolution_refresh_failure_keeps_review_queue_open() -> Non
             )
 
     assert [item[1]["generation_status"] for item in update_versions] == ["running", "generation_failed"]
-    generate_cv.assert_not_called()
     update_debug.assert_not_called()
     assert json.loads(run.cv_generation_debug_json)["debug_records"][0]["status"] == "review_required"
     assert [call.args[0].stage for call in append_event.call_args_list] == [
@@ -1067,10 +1049,7 @@ def test_execute_cv_regenerate_once_persists_provider_failure() -> None:
          patch("fitcv_cp.worker_job.update_cv_version", return_value={}) as update_version, \
          patch("fitcv_cp.worker_job.insert_cv_evaluation_row"), \
          patch("fitcv_cp.worker_job.update_cv_evaluation") as update_evaluation, \
-         patch("fitcv_cp.worker_job.analyze_ranked_job", return_value={
-             "status": "ready_for_generation", "fit_classification": "strong"
-         }), \
-         patch("fitcv_cp.worker_job.generate_from_analysis", side_effect=RuntimeError("provider down")), \
+         patch("fitcv_cp.worker_job._run_langgraph_regeneration", side_effect=RuntimeError("provider down")), \
          patch("fitcv_cp.worker_job.append_event"):
         with pytest.raises(RuntimeError, match="provider down"):
             execute_cv_regenerate_once(run_id="run-regen-failed", job_url="https://example.com/job-1")
@@ -2121,12 +2100,10 @@ def test_execute_cv_regenerate_once_loads_dotenv_defaults_before_work(monkeypatc
          patch("fitcv_cp.worker_job.insert_cv_evaluation_row"), \
          patch("fitcv_cp.worker_job.update_cv_evaluation"), \
          patch("fitcv_cp.worker_job.insert_cv_review_event"), \
-         patch("fitcv_cp.worker_job.analyze_ranked_job", return_value={
-             "status": "ready_for_generation", "fit_classification": "strong"
-         }), \
-         patch("fitcv_cp.worker_job.generate_from_analysis", return_value={
-             "status": "accepted", "fit_classification": "strong", "markdown_final": "# CV"
-         }), \
+         patch("fitcv_cp.worker_job._run_langgraph_regeneration", return_value=(
+             {"status": "ready_for_generation", "fit_classification": "strong"},
+             {"status": "accepted", "fit_classification": "strong", "markdown_final": "# CV"},
+         )), \
          patch("fitcv_cp.worker_job.append_event"), \
          patch("fitcv_cp.worker_job.load_dotenv_defaults", wraps=_real_load_dotenv_defaults) as mock_load_dotenv_defaults:
         execute_cv_regenerate_once(
@@ -2165,7 +2142,7 @@ def test_stage_transition_payload_marks_failed_partial_snapshot_with_reason() ->
     assert payload["degradation_reason"] == "partial_snapshot"
 
 
-def test_worker_preserves_cv_analysis_failure_checkpoint_without_later_stage_completion():
+def test_worker_records_cv_generation_failure_after_ranking():
     client = MagicMock()
     client.query.return_value.result.return_value = iter([])
     mock_run = MagicMock(effective_settings_json=None)
@@ -2184,7 +2161,7 @@ def test_worker_preserves_cv_analysis_failure_checkpoint_without_later_stage_com
             "schema_version": "stage_transition_artifacts_v6",
             "stages": {
                 "ranking": {"status": "completed"},
-                "cv_analysis": {
+                "cv_generation": {
                     "status": "failed",
                     "error_code": "handoff_contract_failed",
                     "error_message": "incomplete_stage6_handoff",
@@ -2193,7 +2170,6 @@ def test_worker_preserves_cv_analysis_failure_checkpoint_without_later_stage_com
                         "failure_code": "incomplete_stage6_handoff",
                     },
                 },
-                "cv_generation": {"status": "not_reached"},
             },
         },
     }
@@ -2210,11 +2186,11 @@ def test_worker_preserves_cv_analysis_failure_checkpoint_without_later_stage_com
         call for call in mock_update_status.call_args_list
         if len(call.args) >= 2 and call.args[1] == RunStatus.FAILED
     ][-1]
-    assert failure_call.kwargs["error_stage"] == "cv_analysis"
+    assert failure_call.kwargs["error_stage"] == "cv_generation"
     assert failure_call.kwargs["error_message"] == "incomplete_stage6_handoff"
     checkpoint = mock_update_checkpoint.call_args.kwargs
     assert checkpoint["checkpoint_status"] == "failed"
-    assert checkpoint["next_stage"] == "cv_analysis"
+    assert checkpoint["next_stage"] == "cv_generation"
     assert checkpoint["last_completed_stage"] == "ranking"
     assert checkpoint["completed_stages"] == [
         "normalize", "enrich", "rule_filter", "shortlist", "ranking"
@@ -2333,7 +2309,6 @@ def test_worker_settings_used_export_canonicalizes_legacy_compatibility_keys():
     assert payload["effective_settings"]["stage_runtime"] == {
         "enrich": {"concurrency": 8},
         "ranking": {"concurrency": 4},
-        "cv_analysis": {"concurrency": 4},
         "cv_generation": {"concurrency": 4},
     }
     assert payload["effective_settings"]["runtime_inputs"]["system_settings_snapshot"] == {

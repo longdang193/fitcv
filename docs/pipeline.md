@@ -14,10 +14,9 @@ explains:
 
 # Pipeline
 
-Stage order depends on the run's recorded workflow:
-
-- Legacy/non-direct runs: `normalize -> enrich -> rule_filter -> shortlist -> ranking -> cv_analysis -> cv_generation`
-- New direct LangGraph runs: `normalize -> enrich -> rule_filter -> shortlist -> ranking -> cv_generation`
+Current runs use one workflow: `normalize -> enrich -> rule_filter -> shortlist -> ranking -> cv_generation`.
+Historical CV Analysis artifacts remain readable and are not rewritten; continuation
+from an older checkpoint uses the current workflow.
 
 This page is a cross-cutting summary of runtime behavior and ownership.
 
@@ -30,8 +29,7 @@ Input jobs contract and normalization: [job-data-input.md](job-data-input.md).
 - `rule_filter`: evaluate symmetric location/language factors, project policy modes, and apply deterministic gating before expensive steps
 - `shortlist`: strategy-controlled admission; `legacy_retrieval_v1` keeps retrieval admission, while `core_pareto_evidence_v1` assesses job-specific requirement coverage, builds core Pareto fronts, and applies deterministic evidence tie-breaking
 - `ranking`: authoritative fit scoring and decision labels
-- `cv_analysis`: the legacy per-job analyzer owns evidence selection, gap, fit-gate, reuse validity, and generation readiness; legacy records and checkpoints remain readable
-- `cv_generation`: direct LangGraph runs validate Ranking handoffs and prepare evidence at the generation boundary; legacy runs retain `generate_from_analysis`; the pipeline persists accepted results only
+- `cv_generation`: consumes authoritative Ranking handoffs, prepares optional evidence, and runs the LangGraph Researcher → Composer → Validator workflow; fit labels and optional evidence are advisory, while identity, provenance, and evidence attribution remain validated
 
 ### Experience Evidence Strictness
 
@@ -41,7 +39,7 @@ for professional context; it does not change hard eligibility filters or the
 authority of `requirement_coverage`.
 
 - `loose` can route a concrete project capability into CV analysis as a
-  `stretch` recommendation when a professional qualifier is not proven.
+  advisory fit recommendation when a professional qualifier is not proven.
 - `full` preserves the baseline behavior: a project can directly support the
   requirement it demonstrates, while commercial, production, duration, or
   ownership claims remain unverified unless evidenced.
@@ -152,9 +150,9 @@ broader reviewed labels.
 - targeted repair replaces only requested structured section keys, then renders and validates the complete merged CV once; unknown section keys fail closed.
 - requirement support is annotated once per retrieval bundle and reused by channel selection, recovery, export, and diagnostics.
 
-### CV-analysis Retrieval Diagnostics
+### CV Evidence Retrieval Diagnostics
 
-- `cv_analysis.semantic_alignment.enabled` controls CV-analysis channel scoring only; it does not change shortlist embedding behavior
+- `cv_analysis.semantic_alignment.enabled` controls optional evidence channel scoring only; it does not change shortlist embedding behavior or create a CV Analysis stage
 - when enabled, diagnostics identify actual backend, model revision, preprocessing version, dimension, and contract fingerprint
 - shortlist retrieval defaults to `sqlite_deterministic_local`; multilingual `sentence_transformers` is optional and benchmark-only unless separately configured
 - embedding cache identity includes backend contract, model revision, preprocessing version, and dimension; changed contracts invalidate SQLite reuse

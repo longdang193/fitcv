@@ -126,14 +126,16 @@ def test_get_cv_acceptance_policy_uses_defaults_for_explicit_null_thresholds() -
 
 
 
-def test_cv_workflow_mode_accepts_explicit_routes_and_rejects_unknown_mode() -> None:
+def test_cv_workflow_ignores_retired_selectors_and_validates_rounds() -> None:
     base = load_config(Path(__file__).parent.parent / ".env.yaml")
-    for mode in ("incumbent", "test", "production"):
-        config = {**base, "cv": {**base["cv"], "workflow": {"mode": mode}}}
+    for mode in ("incumbent", "test", "production", "shadow"):
+        config = {**base, "cv": {**base["cv"], "workflow": {"mode": mode, "enabled": "legacy"}}}
         config_module._validate_nested_cv_config(config)
+        assert "mode" not in config["cv"]["workflow"]
+        assert "enabled" not in config["cv"]["workflow"]
 
-    invalid = {**base, "cv": {**base["cv"], "workflow": {"mode": "shadow"}}}
-    with pytest.raises(ValueError, match="cv.workflow.mode"):
+    invalid = {**base, "cv": {**base["cv"], "workflow": {"max_rounds": 0}}}
+    with pytest.raises(ValueError, match="max_rounds"):
         config_module._validate_nested_cv_config(invalid)
 
 def test_load_config_returns_dict() -> None:

@@ -46,6 +46,15 @@ function baseRun(overrides: Partial<PipelineRunResource> = {}): PipelineRunResou
   };
 }
 
+describe("visible run progress", () => {
+  it("clamps legacy progress to the visible stage count when stage details are absent", () => {
+    expect(projectVisibleProgress(baseRun({ stages: [], progress: { completed: 8, total: 8 } }))).toEqual({
+      completed: 5,
+      total: 5,
+    });
+  });
+});
+
 function jobRow(id: string, overrides: Partial<RunJobItem> = {}): RunJobItem {
   return {
     run_job_id: id,
