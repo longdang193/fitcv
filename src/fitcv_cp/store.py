@@ -154,6 +154,7 @@ class RunStore(Protocol):
     def preview_delete_archived_runs(self, run_ids: list[str]) -> dict[str, Any]: ...
     def list_cvs_for_run(self, run_id: str) -> list[dict[str, Any]]: ...
     def list_cv_versions(self, run_job_id: str) -> list[dict[str, Any]]: ...
+    def list_cv_generation_artifacts(self, *, run_id: str, run_job_id: str) -> list[dict[str, Any]]: ...
     def reserve_cv_regeneration(self, run_job_id: str, **kwargs: Any) -> dict[str, Any]: ...
     def update_cv_version(self, version_id: str, **kwargs: Any) -> dict[str, Any]: ...
     def update_cv_evaluation(self, evaluation_id: str, **kwargs: Any) -> dict[str, Any]: ...
@@ -308,6 +309,7 @@ class ControlPlaneStore:
     preview_delete_archived_runs_fn: Any | None = None
     list_cvs_for_run_fn: Any | None = None
     list_cv_versions_fn: Any | None = None
+    list_cv_generation_artifacts_fn: Any | None = None
     reserve_cv_regeneration_fn: Any | None = None
     update_cv_version_fn: Any | None = None
     update_cv_evaluation_fn: Any | None = None
@@ -1196,6 +1198,16 @@ class ControlPlaneStore:
             self.list_cv_versions_fn,
             sqlite_store.list_cv_versions,
             run_job_id,
+        )
+
+    def list_cv_generation_artifacts(
+        self, *, run_id: str, run_job_id: str
+    ) -> list[dict[str, Any]]:
+        return self._call_list(
+            self.list_cv_generation_artifacts_fn,
+            sqlite_store.list_cv_generation_artifacts,
+            run_id=run_id,
+            run_job_id=run_job_id,
         )
 
     def reserve_cv_regeneration(self, run_job_id: str, **kwargs: Any) -> dict[str, Any]:

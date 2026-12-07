@@ -195,6 +195,7 @@ def validate_stage_6_to_7_handoff(
     job: Mapping[str, Any] | None = None,
     profile: Mapping[str, Any] | None = None,
     require_fingerprint: bool = True,
+    final_top_n: int | None = None,
 ) -> dict[str, Any]:
     """Validate the Stage 6 admission boundary without applying fit policy."""
     handoff = deserialize_stage_6_to_7_handoff(payload, allow_legacy=True)
@@ -208,7 +209,15 @@ def validate_stage_6_to_7_handoff(
     if score is None or not isinstance(score, (int, float)) or isinstance(score, bool) or not math.isfinite(float(score)):
         raise ValueError("handoff_score_invalid")
     rank = handoff.get("final_rank")
-    if isinstance(rank, bool) or not isinstance(rank, int) or not 1 <= rank <= 15:
+    rank_limit = 15 if final_top_n is None else final_top_n
+    if (
+        isinstance(rank_limit, bool)
+        or not isinstance(rank_limit, int)
+        or rank_limit < 1
+        or isinstance(rank, bool)
+        or not isinstance(rank, int)
+        or not 1 <= rank <= rank_limit
+    ):
         raise ValueError("handoff_final_rank_invalid")
     admission = handoff.get("stage5_admission")
     if not isinstance(admission, Mapping) or (admission.get("admitted") is not True and str(admission.get("status") or "") not in {"admitted", "passed"}):

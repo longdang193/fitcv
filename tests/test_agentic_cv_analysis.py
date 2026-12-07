@@ -101,6 +101,15 @@ def test_valid_stage6_handoff_allows_final_top15_job_into_generation() -> None:
     assert result["candidate_profile_revision"] == "7"
 
 
+def test_out_of_range_legacy_rank_without_handoff_is_not_generation_eligible() -> None:
+    job = {**_job(), "final_rank": 16}
+
+    result = analyze_ranked_job(job, _profile(), _config())
+
+    assert result["status"] == "handoff_contract_failed"
+    assert result["error"]["failure_code"] == "handoff_missing"
+
+
 def test_valid_stage6_handoff_does_not_bypass_mandatory_professional_gap() -> None:
     job, profile = _stage6_handoff_job()
     job["required_skills"] = ["Power BI commercial experience"]

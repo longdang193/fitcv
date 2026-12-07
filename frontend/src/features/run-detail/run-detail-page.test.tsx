@@ -17,7 +17,8 @@ import {
 } from "./run-detail-page";
 import { parsePipelineResultTitleFilters } from "./title-filters";
 import { isRunPollingActive, PipelineRunResource, RunJobItem } from "../runs/types";
-import { apiClient } from "../../lib/api-client";
+import { apiClient, ApiClientError } from "../../lib/api-client";
+import { notificationStore } from "../../lib/notifications";
 
 function createMockRun(runId: string, status: string = "running"): PipelineRunResource {
   return {
@@ -1751,6 +1752,94 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
       expect(container.textContent).not.toContain("Second Active CV");
       expect(container.querySelector(".cv-stage-summary-counts")?.textContent).toContain("2 total · 2 accepted");
     });
+
+    it("surfaces structured server download errors in notifications instead of discarding them", async () => {
+      const container = setupDom();
+      const notifySpy = vi.spyOn(notificationStore, "notify");
+
+      const job: RunJobItem = {
+        ...createMockJob("job-dl-err", "Download Error Role"),
+        status: "generated",
+        latest_cv_generation_status: "generated",
+        current_cv_version_id: "cv-dl-1",
+        cv_versions_count: 1,
+        result_bucket: "passed",
+        capabilities: {
+          bookmark: true,
+          rate: true,
+          download_md: true,
+          download_pdf: true,
+          download_zip: true,
+          regenerate_cv: false,
+        },
+      };
+
+      const cvRun: PipelineRunResource = {
+        ...createMockRun("run-dl-err", "succeeded"),
+        default_results_stage: "cv-generation",
+        stages: [
+          { stage_id: "enrichment", label: "Enrichment", ordinal: 1, status: "succeeded", results_available: true },
+          { stage_id: "screening", label: "Screening", ordinal: 2, status: "succeeded", results_available: true },
+          { stage_id: "shortlisting", label: "Shortlisting", ordinal: 3, status: "succeeded", results_available: true },
+          { stage_id: "ranking", label: "Ranking", ordinal: 4, status: "succeeded", results_available: true },
+          { stage_id: "cv-generation", label: "CV Generation", ordinal: 5, status: "succeeded", results_available: true },
+        ],
+      };
+
+      vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+        if (url.includes("/jobs")) {
+          return {
+            data: {
+              data: [job],
+              page: { number: 1, size: 10, total_items: 1, total_pages: 1 },
+              meta: { run_id: "run-dl-err", stage: "cv-generation", result_bucket: "all", search: "", total_evaluated: 1, passed: 1, rejected: 0, skipped: 0 },
+            },
+            status: 200,
+          } as any;
+        }
+        if (url.includes("/events")) {
+          return { data: { data: [] }, status: 200 } as any;
+        }
+        return { data: { data: cvRun }, status: 200 } as any;
+      });
+
+      vi.spyOn(apiClient, "download").mockRejectedValueOnce(
+        new ApiClientError(
+          404,
+          "pdf_not_found",
+          "No verified PDF is available for this CV version.",
+          "Download Markdown or ZIP instead."
+        )
+      );
+
+      await act(async () => {
+        root = createRoot(container);
+        root.render(
+          React.createElement(RunDetailPage, {
+            runId: "run-dl-err",
+            onBack: () => {},
+            initialRun: cvRun,
+          })
+        );
+      });
+      await flushMountedPromises();
+
+      const pdfBtn = container.querySelector('[aria-label="PDF download for Download Error Role"]');
+      expect(pdfBtn).not.toBeNull();
+
+      await act(async () => {
+        pdfBtn!.dispatchEvent({ type: "click", bubbles: true });
+      });
+      await flushMountedPromises();
+
+      expect(notifySpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: "error",
+          title: "PDF download failed",
+          message: "No verified PDF is available for this CV version. Download Markdown or ZIP instead.",
+        })
+      );
+    });
   });
 
   describe("Task 4.4 new-run and legacy-history projection parity", () => {
@@ -2068,6 +2157,79 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
       expect(partialDualMarkup).toContain('aria-label="ZIP archive for Review Draft Partial"');
       expect(partialDualMarkup).toContain('aria-label="MD unavailable for Review Draft Partial"');
       expect(partialDualMarkup).toContain('aria-label="ZIP unavailable for Analysis Only Partial"');
+    });
+
+    it("renders accessible unavailable explanations for review-required jobs with and without a prior accepted version", () => {
+      const reviewDraftOnlyJob: RunJobItem = {
+        ...createMockJob("job-rr-draft", "Draft Only Role"),
+        status: "review_required",
+        latest_cv_generation_status: "review_required",
+        current_cv_version_id: null,
+        cv_versions_count: 1,
+        result_bucket: "rejected",
+        bookmarked: false,
+        rating: 3,
+        capabilities: {
+          bookmark: true,
+          rate: true,
+          download_md: false,
+          download_pdf: false,
+          download_zip: true,
+          regenerate_cv: false,
+        },
+      };
+      const reviewAcceptedMdOnlyJob: RunJobItem = {
+        ...createMockJob("job-rr-accepted", "Accepted Prior Role"),
+        status: "review_required",
+        latest_cv_generation_status: "review_required",
+        current_cv_version_id: "cv-accepted-1",
+        cv_versions_count: 2,
+        result_bucket: "passed",
+        bookmarked: true,
+        rating: 5,
+        capabilities: {
+          bookmark: true,
+          rate: true,
+          download_md: true,
+          download_pdf: false,
+          download_zip: true,
+          regenerate_cv: true,
+        },
+      };
+
+      const markup = renderToStaticMarkup(
+        React.createElement(RunDetailPage, {
+          runId: "run-rr-ui",
+          onBack: () => {},
+          initialRun: {
+            ...createMockRun("run-rr-ui", "partial"),
+            default_results_stage: "cv-generation",
+          },
+          initialJobs: [reviewDraftOnlyJob, reviewAcceptedMdOnlyJob],
+        })
+      );
+
+      // Draft-only review_required: MD and PDF disabled with visible & aria-describedby unavailable explanation; ZIP enabled
+      expect(markup).toContain('aria-label="MD unavailable for Draft Only Role"');
+      expect(markup).toContain('aria-label="PDF unavailable for Draft Only Role"');
+      expect(markup).toContain('aria-label="ZIP archive for Draft Only Role"');
+      expect(markup).toContain('aria-describedby="cv-unavailable-job-rr-draft"');
+      expect(markup).toContain('id="cv-unavailable-job-rr-draft"');
+      expect(markup).toContain("MD, PDF unavailable");
+
+      // Prior accepted version review_required: MD and ZIP enabled, only PDF disabled with visible explanation
+      expect(markup).toContain('aria-label="MD download for Accepted Prior Role"');
+      expect(markup).toContain('aria-label="ZIP archive for Accepted Prior Role"');
+      expect(markup).toContain('aria-label="PDF unavailable for Accepted Prior Role"');
+      expect(markup).toContain('aria-describedby="cv-unavailable-job-rr-accepted"');
+      expect(markup).toContain('id="cv-unavailable-job-rr-accepted"');
+      expect(markup).toContain("PDF unavailable");
+
+      // Bookmark and interest controls remain intact
+      expect(markup).toContain('aria-label="Bookmark Draft Only Role"');
+      expect(markup).toContain('aria-label="Bookmarked — remove Accepted Prior Role"');
+      expect(markup).toContain("Application Interest for Draft Only Role");
+      expect(markup).toContain("Application Interest for Accepted Prior Role");
     });
   });
 });

@@ -175,7 +175,13 @@ export function resolveJobCvCapabilities(job: RunJobItem): ResolvedJobCvCapabili
   const versionsCount = typeof job.cv_versions_count === "number" ? job.cv_versions_count : 0;
   const hasAnyArtifacts = hasVersion || versionsCount > 0;
   const caps = job.capabilities || {};
+  const jobStatus = String(job.status || "").trim().toLowerCase();
   const genStatus = String(job.latest_cv_generation_status || "").trim().toLowerCase();
+  const reviewState = String(job.latest_cv_review_state || "").trim().toLowerCase();
+  const isReviewRequired =
+    genStatus === "review_required" ||
+    jobStatus === "review_required" ||
+    reviewState === "review_required";
 
   const mdCapability =
     typeof caps.download_md === "boolean"
@@ -220,11 +226,15 @@ export function resolveJobCvCapabilities(job: RunJobItem): ResolvedJobCvCapabili
     regenerateAvailable,
     mdUnavailableReason: mdAvailable
       ? undefined
+      : !hasVersion && isReviewRequired
+      ? "Markdown is unavailable because this draft requires review and no accepted version is published."
       : "Markdown CV is not available for this job.",
     pdfUnavailableReason: pdfAvailable
       ? undefined
       : !hasVersion
-      ? "PDF is unavailable because no CV version is published."
+      ? isReviewRequired
+        ? "PDF is unavailable because this draft requires review and no accepted version is published."
+        : "PDF is unavailable because no CV version is published."
       : "PDF is unavailable or failed render verification for the latest CV version.",
     zipUnavailableReason: zipAvailable
       ? undefined

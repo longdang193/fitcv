@@ -6,6 +6,7 @@ from fitcv.contracts import (
     build_stage_6_to_7_failure,
     build_stage_6_to_7_handoff,
     deserialize_stage_6_to_7_handoff,
+    stage_6_to_7_handoff_sha256,
     validate_coverage_fingerprints,
     validate_stage_6_to_7_handoff,
 )
@@ -50,6 +51,35 @@ def test_stage6_handoff_rejects_missing_and_conflicting_fields():
             job=_job(),
             profile=profile,
         )
+
+
+@pytest.mark.parametrize("rank,accepted", [(15, True), (16, True), (25, True), (26, False)])
+def test_stage6_handoff_rank_uses_effective_final_top_n(rank, accepted):
+    profile = {"candidate_profile_id": "candidate-1", "revision": "r1"}
+    payload = build_stage_6_to_7_handoff({**_job(), "final_rank": rank}, profile=profile)
+    payload["final_rank"] = rank
+    payload["handoff_fingerprint"] = stage_6_to_7_handoff_sha256(payload)
+
+    if accepted:
+        assert validate_stage_6_to_7_handoff(
+            payload, job={**_job(), "final_rank": rank}, profile=profile, final_top_n=25
+        )["final_rank"] == rank
+    else:
+        with pytest.raises(ValueError, match="handoff_final_rank_invalid"):
+            validate_stage_6_to_7_handoff(
+                payload, job={**_job(), "final_rank": rank}, profile=profile, final_top_n=25
+            )
+
+
+def test_stage6_handoff_legacy_validation_keeps_default_rank_limit():
+    profile = {"candidate_profile_id": "candidate-1", "revision": "r1"}
+    job = {**_job(), "final_rank": 16}
+    payload = build_stage_6_to_7_handoff(job, profile=profile)
+    payload["final_rank"] = 16
+    payload["handoff_fingerprint"] = stage_6_to_7_handoff_sha256(payload)
+
+    with pytest.raises(ValueError, match="handoff_final_rank_invalid"):
+        validate_stage_6_to_7_handoff(payload, job=job, profile=profile)
 
 
 def test_stage6_technical_failure_round_trips_and_corrected_handoff_validates():

@@ -2018,6 +2018,35 @@ def test_direct_generation_rejects_ineligible_ranking_rows_before_retrieval() ->
     assert [failure["code"] for failure in failures] == ["ranking_fit_ineligible"]
 
 
+@pytest.mark.parametrize("rank,accepted", [(15, True), (16, True), (25, True), (26, False)])
+def test_direct_generation_uses_effective_final_top_n_for_handoff_rank(
+    rank: int, accepted: bool
+) -> None:
+    config = _minimal_config()
+    config["pipeline"]["final_top_n"] = 25
+    job = {
+        **_minimal_job(),
+        "canonical_job_identity": "https://example.com/1",
+        "baseline_fit": 0.8,
+        "baseline_rank": rank,
+        "final_rank": rank,
+        "score_status": "valid",
+        "ranking_order_version": "ranking-order-v1",
+        "ranking_policy_version": "ranking-v2",
+    }
+
+    ready, failures = _build_direct_cv_generation_inputs(
+        [job], _minimal_profile(), config
+    )
+
+    if accepted:
+        assert [item["job_snapshot"]["final_rank"] for item in ready] == [rank]
+        assert failures == []
+    else:
+        assert ready == []
+        assert [item["code"] for item in failures] == ["handoff_final_rank_invalid"]
+
+
 def test_direct_generation_rejects_ranking_evidence_not_in_candidate_profile() -> None:
     profile = {**_minimal_profile(), "revision": "profile-v1", "candidate_profile_id": "candidate-1"}
     job = {

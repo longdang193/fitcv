@@ -998,6 +998,8 @@ def _ensure_control_plane_schema(
         progress_total INTEGER NOT NULL DEFAULT 0 CHECK (progress_total >= 0),
         passed_count INTEGER NOT NULL DEFAULT 0 CHECK (passed_count >= 0),
         rejected_count INTEGER NOT NULL DEFAULT 0 CHECK (rejected_count >= 0),
+        review_required_count INTEGER NOT NULL DEFAULT 0 CHECK (review_required_count >= 0),
+        skipped_count INTEGER NOT NULL DEFAULT 0 CHECK (skipped_count >= 0),
         started_at TEXT,
         finished_at TEXT,
         duration_ms INTEGER CHECK (duration_ms IS NULL OR duration_ms >= 0),
@@ -1464,6 +1466,16 @@ def _ensure_control_plane_schema(
         for statement in schema.split(";"):
             if statement.strip():
                 conn.execute(statement)
+        stage_execution_columns = {
+            str(row[1] or "")
+            for row in conn.execute("PRAGMA table_info(run_stage_executions)").fetchall()
+        }
+        for column in ("review_required_count", "skipped_count"):
+            if column not in stage_execution_columns:
+                conn.execute(
+                    f"ALTER TABLE run_stage_executions ADD COLUMN {column} "
+                    "INTEGER NOT NULL DEFAULT 0 CHECK (" + column + " >= 0)"
+                )
         pipeline_run_columns = {
             str(row[1] or "")
             for row in conn.execute("PRAGMA table_info(pipeline_runs)").fetchall()
@@ -16512,6 +16524,11 @@ def persist_pipeline_snapshot(
         if (canonical := canonical_stage_id(str(raw_stage_id))) is not None
     }
     stage_artifacts = dict(summary.get("stage_transition_artifacts") or {})
+    checkpoint_payload = summary.get("checkpoint_payload")
+    direct_cv_generation = (
+        isinstance(checkpoint_payload, dict)
+        and checkpoint_payload.get("direct_cv_generation") is True
+    )
     if isinstance(stage_artifacts.get("artifacts"), dict):
         stage_artifacts = dict(stage_artifacts["artifacts"])
     stage_blocks = dict(stage_artifacts.get("stages") or {})
@@ -16617,6 +16634,8 @@ def persist_pipeline_snapshot(
                 for prior_stage in PROTOTYPE_STAGES:
                     if prior_stage.ordinal >= final_ordinal:
                         break
+                    if direct_cv_generation and prior_stage.stage_id == "cv-analysis":
+                        continue
                     conn.execute(
                         """INSERT OR IGNORE INTO run_job_stage_results
                            (run_job_id, stage_id, status, outcome_code, reason_code,
@@ -16678,6 +16697,8 @@ def persist_pipeline_snapshot(
                     """SELECT
                          SUM(r.status IN ('passed','generated')),
                          SUM(r.status IN ('rejected','blocked','failed')),
+                         SUM(r.status = 'review_required'),
+                         SUM(r.status = 'skipped'),
                          COUNT(*)
                        FROM run_job_stage_results r
                        JOIN run_jobs j ON j.run_job_id=r.run_job_id
@@ -16686,12 +16707,15 @@ def persist_pipeline_snapshot(
                 ).fetchone()
                 conn.execute(
                     """UPDATE run_stage_executions SET passed_count=?, rejected_count=?,
+                       review_required_count=?, skipped_count=?,
                        progress_completed=MAX(progress_completed, ?), row_revision=row_revision+1
                        WHERE run_id=? AND stage_id=?""",
                     (
                         int(counts[0] or 0),
                         int(counts[1] or 0),
                         int(counts[2] or 0),
+                        int(counts[3] or 0),
+                        int(counts[4] or 0),
                         run_id,
                         stage.stage_id,
                     ),

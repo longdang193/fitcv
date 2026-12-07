@@ -125,18 +125,20 @@ def _stage_replay_profile() -> dict[str, object]:
         },
     }
 
-def _stage_replay_record(*, valid: bool = True, profile_revision: str = "7") -> dict[str, object]:
+def _stage_replay_record(
+    *, valid: bool = True, profile_revision: str = "7", final_rank: int = 1
+) -> dict[str, object]:
     profile = _stage_replay_profile()
     row = {
         "job_url": "https://example.com/job/1",
         "canonical_job_identity": "job-1",
         "job_qualifiers": {},
-        "baseline_rank": 1,
+        "baseline_rank": final_rank,
         "baseline_score": 0.9,
         "baseline_fit": 0.9,
         "ai_score": 0.9,
         "score_status": "valid",
-        "final_rank": 1,
+        "final_rank": final_rank,
         "stage5_admission": {"admitted": True, "status": "admitted"},
         "candidate_profile_id": "candidate-1",
         "candidate_profile_revision": profile_revision,
@@ -216,6 +218,38 @@ def test_stage_replay_bootstrap_reuses_cv_analysis_and_excludes_target_outputs()
     assert checkpoint["cv_results"] == [{"job_url": "stale-cv-output"}]
     assert bootstrap["replay_context"]["all_items_ineligible"] is False
     assert "job-1" in bootstrap["replay_context"]["ranking_cv_handoffs_by_identity"]
+
+
+def test_stage_replay_uses_effective_run_final_top_n() -> None:
+    from types import SimpleNamespace
+
+    checkpoint = {
+        "completed_stage": "cv_analysis",
+        "raw_jobs": [],
+        "normalized": [],
+        "ranking_inputs": [],
+        "ranked": [],
+        "cv_analysis_results": [_stage_replay_record(final_rank=25)],
+    }
+    source = SimpleNamespace(
+        run_id="source-run-rank-25",
+        checkpoint_payload_json=json.dumps({"checkpoint_payload": checkpoint}),
+        last_completed_stage="cv_analysis",
+        jobs_input_json="[{\"title\":\"Data Engineer\"}]",
+        jobs_input_manifest_json="{}",
+        candidate_profile_json=json.dumps(_stage_replay_profile()),
+        candidate_profile_source="upload",
+        effective_settings_json=json.dumps({"pipeline": {"final_top_n": 25}}),
+    )
+
+    with patch("fitcv_cp.app.get_run", return_value=source):
+        bootstrap = _prepare_stage_replay_bootstrap(
+            source_run_id=source.run_id, start_stage="cv_generation", stop_after_stage=None
+        )
+
+    assert bootstrap["checkpoint_payload"]["cv_analysis_results"][0]["final_rank"] == 25
+    assert "job-1" in bootstrap["replay_context"]["ranking_cv_handoffs_by_identity"]
+    assert bootstrap["replay_context"]["item_outcomes"] == []
 
 def test_stage_replay_quarantines_invalid_item_and_keeps_valid_sibling() -> None:
     from types import SimpleNamespace
@@ -19016,6 +19050,164 @@ def test_job_cv_archive_uses_real_store_for_markdown_only_versions(tmp_path: Pat
     assert incomplete_archive.status_code == 409
 
 
+def _create_real_cv_archive_job(app, *, run_id: str) -> str:
+    run = PipelineRun(
+        run_id=run_id,
+        status=RunStatus.QUEUED,
+        triggered_by="admin",
+        trigger_source="ui",
+        jobs_path="jobs.json",
+        config_path=".env.yaml",
+        created_at=datetime.datetime.now(datetime.timezone.utc),
+    )
+    bundle = sqlite_store.create_run_bundle(
+        run,
+        input_resource={
+            "original_filename": "jobs.json",
+            "media_type": "application/json",
+            "jobs_snapshot_json": json.dumps([{"title": "Analyst", "job_url": "https://example.test/1"}]),
+            "jobs_manifest_json": "{}",
+        },
+        jobs=[{"title": "Analyst", "job_url": "https://example.test/1"}],
+    )
+    return bundle["run_job_ids"][0]
+
+
+def _insert_cv_archive_ledger_artifact(
+    *, run_id: str, run_job_id: str, artifact_id: str, artifact_type: str,
+    artifact_path: Path, content: bytes,
+) -> None:
+    sqlite_store.insert_cv_generation_artifact({
+        "artifact_id": artifact_id,
+        "run_id": run_id,
+        "run_job_id": run_job_id,
+        "attempt_id": f"{artifact_id}-attempt",
+        "attempt_number": 1,
+        "attempt_kind": "initial",
+        "artifact_type": artifact_type,
+        "artifact_status": "produced",
+        "artifact_path": str(artifact_path),
+        "byte_length": len(content),
+        "content_checksum": hashlib.sha256(content).hexdigest(),
+        "idempotency_key": f"{artifact_id}-key",
+    })
+
+
+def test_job_cv_archive_includes_retained_ledger_artifacts_without_cv_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _app()
+    monkeypatch.chdir(tmp_path)
+    run_id = "run-ledger-only"
+    run_job_id = _create_real_cv_archive_job(app, run_id=run_id)
+    root = tmp_path / "artifacts" / f"live_run_{run_id}" / "cv" / run_job_id
+    markdown, pdf = b"# Retained attempt\n", b"%PDF retained\n"
+    markdown_path, pdf_path = root / "attempt-001.md", root / "attempt-001.pdf"
+    root.mkdir(parents=True)
+    markdown_path.write_bytes(markdown)
+    pdf_path.write_bytes(pdf)
+    _insert_cv_archive_ledger_artifact(
+        run_id=run_id, run_job_id=run_job_id, artifact_id="ledger-md",
+        artifact_type="markdown", artifact_path=markdown_path, content=markdown,
+    )
+    _insert_cv_archive_ledger_artifact(
+        run_id=run_id, run_job_id=run_job_id, artifact_id="ledger-pdf",
+        artifact_type="pdf", artifact_path=pdf_path, content=pdf,
+    )
+
+    response = TestClient(app).get(f"/runs/{run_id}/jobs/{run_job_id}/cvs.zip")
+
+    assert response.status_code == 200, response.text
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        assert {name.rsplit(".", 1)[-1] for name in archive.namelist()} == {"md", "pdf"}
+        assert sorted(archive.read(name) for name in archive.namelist()) == sorted([markdown, pdf])
+
+
+def test_job_cv_archive_reads_review_required_pdf_from_retained_inventory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _app()
+    monkeypatch.chdir(tmp_path)
+    run_id = "run-review-ledger"
+    run_job_id = _create_real_cv_archive_job(app, run_id=run_id)
+    markdown, pdf = b"# Review draft\n", b"%PDF review draft\n"
+    sqlite_store.insert_cv_version_row({
+        "version_id": "cv-review-ledger",
+        "run_job_id": run_job_id,
+        "generation_status": "review_required",
+        "cv_markdown": markdown.decode("utf-8"),
+        "pdf_status": "generated",
+    })
+    pdf_path = tmp_path / "artifacts" / f"live_run_{run_id}" / "cv" / run_job_id / "attempt-001.pdf"
+    pdf_path.parent.mkdir(parents=True)
+    pdf_path.write_bytes(pdf)
+    _insert_cv_archive_ledger_artifact(
+        run_id=run_id, run_job_id=run_job_id, artifact_id="review-pdf",
+        artifact_type="pdf", artifact_path=pdf_path, content=pdf,
+    )
+
+    response = TestClient(app).get(f"/runs/{run_id}/jobs/{run_job_id}/cvs.zip")
+
+    assert response.status_code == 200, response.text
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        assert len(archive.namelist()) == 2
+        assert markdown in [archive.read(name) for name in archive.namelist()]
+        assert pdf in [archive.read(name) for name in archive.namelist()]
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_job_cv_archive_rejects_missing_or_corrupt_expected_ledger_artifact(
+    corrupt: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _app()
+    monkeypatch.chdir(tmp_path)
+    run_id = "run-missing-ledger"
+    run_job_id = _create_real_cv_archive_job(app, run_id=run_id)
+    missing_path = tmp_path / "artifacts" / f"live_run_{run_id}" / "cv" / run_job_id / "missing.md"
+    if corrupt:
+        missing_path.parent.mkdir(parents=True)
+        missing_path.write_bytes(b"# Modified\n")
+    _insert_cv_archive_ledger_artifact(
+        run_id=run_id, run_job_id=run_job_id, artifact_id="missing-md",
+        artifact_type="markdown", artifact_path=missing_path,
+        content=b"# Missing\n" if corrupt else b"# Expected but absent\n",
+    )
+
+    response = TestClient(app).get(f"/runs/{run_id}/jobs/{run_job_id}/cvs.zip")
+
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "artifact_not_available"
+
+
+def test_job_cv_archive_rejects_ledger_artifact_under_symlinked_job_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _app()
+    monkeypatch.chdir(tmp_path)
+    run_id = "run-symlinked-ledger"
+    run_job_id = _create_real_cv_archive_job(app, run_id=run_id)
+    job_root = tmp_path / "artifacts" / f"live_run_{run_id}" / "cv" / run_job_id
+    job_root.parent.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    content = b"# Outside private artifact\n"
+    (outside / "private.md").write_bytes(content)
+    try:
+        job_root.symlink_to(outside, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"directory symlinks unavailable: {exc}")
+    _insert_cv_archive_ledger_artifact(
+        run_id=run_id, run_job_id=run_job_id, artifact_id="outside-md",
+        artifact_type="markdown", artifact_path=job_root / "private.md", content=content,
+    )
+
+    response = TestClient(app).get(f"/runs/{run_id}/jobs/{run_job_id}/cvs.zip")
+
+    assert response.status_code == 409
+    assert b"Outside private artifact" not in response.content
+
+
 def test_direct_cv_download_rejects_review_required_and_preserves_prior_accepted_version(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -19041,13 +19233,39 @@ def test_direct_cv_download_rejects_review_required_and_preserves_prior_accepted
         jobs=[{"title": "Analyst", "job_url": "https://example.test/1"}],
     )
     run_job_id = bundle["run_job_ids"][0]
+    accepted_markdown = b"# Accepted prior CV\n"
+    accepted_pdf = b"%PDF-1.7\naccepted\n%%EOF\n"
+    accepted_markdown_checksum = hashlib.sha256(accepted_markdown).hexdigest()
+    accepted_pdf_checksum = hashlib.sha256(accepted_pdf).hexdigest()
     sqlite_store.insert_cv_version_row({
         "version_id": "cv-accepted-prior",
         "run_job_id": run_job_id,
         "ordinal": 1,
-        "generation_status": "pdf_failed",
-        "cv_markdown": "# Accepted prior CV\n",
-        "pdf_status": "failed",
+        "generation_status": "generated",
+        "cv_markdown": accepted_markdown.decode("utf-8"),
+        "pdf_status": "generated",
+        "quality_warnings_json": json.dumps({
+            "artifact_version_id": "cv-accepted-prior",
+            "content_checksum": accepted_markdown_checksum,
+            "render_proof": {
+                "render_status": "pass",
+                "renderer_status": "rendered",
+                "page_count": 1,
+                "page_fit_status": "pass",
+                "artifact_checksum": accepted_pdf_checksum,
+                "content_sha256": accepted_markdown_checksum,
+                "template_sha256": "c" * 64,
+                "render_config_fingerprint": "d" * 64,
+                "renderer_contract_version": "fitcv_native_render_v1",
+                "native_page_geometry": "A4",
+                "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
+            },
+        }),
+        "pdf_filename": "cv-accepted-prior.pdf",
+        "pdf_media_type": "application/pdf",
+        "pdf_content_blob": accepted_pdf,
+        "pdf_content_length": len(accepted_pdf),
+        "pdf_content_checksum": accepted_pdf_checksum,
     })
     sqlite_store.insert_cv_version_row({
         "version_id": "cv-review-subsequent",
@@ -19067,6 +19285,7 @@ def test_direct_cv_download_rejects_review_required_and_preserves_prior_accepted
 
     client = TestClient(app)
     accepted_md = client.get("/cv-versions/cv-accepted-prior/download")
+    accepted_pdf_response = client.get("/cv-versions/cv-accepted-prior/pdf")
     review_md = client.get("/cv-versions/cv-review-subsequent/download")
     review_pdf = client.get("/cv-versions/cv-review-subsequent/pdf")
     failed_md = client.get("/cv-versions/cv-failed-subsequent/download")
@@ -19075,14 +19294,19 @@ def test_direct_cv_download_rejects_review_required_and_preserves_prior_accepted
 
     assert accepted_md.status_code == 200
     assert accepted_md.content == b"# Accepted prior CV\n"
+    assert accepted_pdf_response.status_code == 200
+    assert accepted_pdf_response.content == accepted_pdf
     assert review_md.status_code == 404
     assert review_pdf.status_code == 404
     assert failed_md.status_code == 404
     assert job_state["current_cv_version_id"] == "cv-accepted-prior"
     assert job_state["capabilities"]["download_md"] is True
+    assert job_state["capabilities"]["download_pdf"] is True
     assert archive.status_code == 200
     with zipfile.ZipFile(io.BytesIO(archive.content)) as zf:
-        assert set(zf.namelist()) == {"cv-accepted-prior.md", "cv-review-subsequent.md"}
+        assert set(zf.namelist()) == {
+            "cv-accepted-prior.md", "cv-accepted-prior.pdf", "cv-review-subsequent.md"
+        }
 
 
 def test_admin_cv_download_rejects_review_required_while_artifacts_zip_retains_it(

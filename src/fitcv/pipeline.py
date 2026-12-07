@@ -2325,6 +2325,7 @@ def _build_direct_cv_generation_inputs(
                 job.get("stage6_to_stage7_handoff") or {},
                 job=job,
                 profile=profile,
+                final_top_n=int((config.get("pipeline") or {}).get("final_top_n", 15)),
             )
             profile_id = str(runtime_profile_value(profile, "candidate_profile_id") or "").strip()
             if profile_id and str(validated_handoff.get("candidate_profile_id") or "").strip() != profile_id:

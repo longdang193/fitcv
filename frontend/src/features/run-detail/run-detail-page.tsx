@@ -41,9 +41,11 @@ import {
   downloadJobCvArchive,
   regenerateCvVersion,
   resolveJobCvCapabilities,
+  ResolvedJobCvCapabilities,
 } from "../cv-review/api";
 import { CvReviewUncertainty } from "../cv-review/types";
 import { notificationStore } from "../../lib/notifications";
+import { getApiErrorMessage } from "../../lib/api-client";
 import {
   DEFAULT_PAGINATION_CONCURRENCY,
   VISIBLE_PIPELINE_STAGES,
@@ -253,6 +255,51 @@ interface CvPopulationCacheState {
   key: string;
   jobs: ProjectedRunJobItem[];
   authoritative: boolean;
+}
+
+/**
+ * Build a concise visible/accessible explanation when one or more CV download formats are unavailable.
+ */
+function formatUnavailableCvFormatsNote(
+  job: RunJobItem,
+  caps: ResolvedJobCvCapabilities
+): string | null {
+  const unavailable: string[] = [];
+  if (!caps.mdAvailable) unavailable.push("MD");
+  if (!caps.pdfAvailable) unavailable.push("PDF");
+  if (!caps.zipAvailable) unavailable.push("ZIP");
+  if (unavailable.length === 0) return null;
+
+  const status = String(job.status || "").trim().toLowerCase();
+  const genStatus = String(job.latest_cv_generation_status || "").trim().toLowerCase();
+  const reviewState = String(job.latest_cv_review_state || "").trim().toLowerCase();
+  const isReviewRequired =
+    status === "review_required" ||
+    genStatus === "review_required" ||
+    reviewState === "review_required";
+
+  if (!caps.mdAvailable && !caps.pdfAvailable) {
+    if (isReviewRequired) {
+      return caps.zipAvailable
+        ? "MD, PDF unavailable (review required; no accepted version published)."
+        : "MD, PDF, ZIP unavailable (review required; no accepted version or retained artifacts).";
+    }
+    return caps.zipAvailable
+      ? "MD, PDF unavailable (no accepted version published)."
+      : "MD, PDF, ZIP unavailable (no published CV version or retained artifacts).";
+  }
+
+  if (!caps.pdfAvailable && caps.mdAvailable) {
+    return caps.zipAvailable
+      ? "PDF unavailable (no verified PDF for published version)."
+      : "PDF, ZIP unavailable (no verified PDF or retained archive).";
+  }
+
+  if (!caps.zipAvailable) {
+    return `${unavailable.join(", ")} unavailable (no retained artifacts for archive).`;
+  }
+
+  return `${unavailable.join(", ")} unavailable.`;
 }
 
 export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, initialRun, initialJobs }) => {
@@ -980,7 +1027,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
         dedupe: "cv:dl:err:" + versionId,
         type: "error",
         title: "Download failed",
-        message: err.message || "Could not download CV.",
+        message: getApiErrorMessage(err, "Could not download CV."),
       });
     } finally {
       setDownloadingKey((curr) => (curr === key ? null : curr));
@@ -1000,7 +1047,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
         dedupe: "cv:pdf:err:" + versionId,
         type: "error",
         title: "PDF download failed",
-        message: err.message || "PDF is not available for this CV.",
+        message: getApiErrorMessage(err, "PDF is not available for this CV."),
       });
     } finally {
       setDownloadingKey((curr) => (curr === key ? null : curr));
@@ -1019,7 +1066,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
         dedupe: "cv:zip:err:" + job.run_job_id,
         type: "error",
         title: "CV archive download failed",
-        message: err.message || "Could not download CV archive.",
+        message: getApiErrorMessage(err, "Could not download CV archive."),
       });
     } finally {
       setDownloadingKey((curr) => (curr === key ? null : curr));
@@ -1797,6 +1844,10 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
                           const pdfBusy = downloadingKey === `${item.run_job_id}:pdf`;
                           const mdBusy = downloadingKey === `${item.run_job_id}:md`;
                           const zipBusy = downloadingKey === `${item.run_job_id}:zip`;
+                          const unavailableNote = formatUnavailableCvFormatsNote(item, cvCaps);
+                          const unavailableNoteId = unavailableNote
+                            ? `cv-unavailable-${item.run_job_id}`
+                            : undefined;
 
                           return (
                             <tr key={item.run_job_id} className={isSelected ? "is-selected" : undefined}>
@@ -1852,60 +1903,70 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
 
                                   {/* CV Actions */}
                                   {showCvRowActions && (
-                                    <div className="job-action-row" role="group" aria-label={`CV actions for ${jobTitle}`}>
-                                      <button
-                                        type="button"
-                                        className="small-action"
-                                        onClick={() => handleDownloadCvPdf(item)}
-                                        disabled={!cvCaps.pdfAvailable || pdfBusy}
-                                        title={cvCaps.pdfUnavailableReason}
-                                        aria-label={
-                                          cvCaps.pdfAvailable
-                                            ? `PDF download for ${jobTitle}`
-                                            : `PDF unavailable for ${jobTitle}`
-                                        }
-                                      >
-                                        PDF
-                                      </button>
-                                      <button
-                                        type="button"
-                                        className="small-action"
-                                        onClick={() => handleDownloadCv(item)}
-                                        disabled={!cvCaps.mdAvailable || mdBusy}
-                                        title={cvCaps.mdUnavailableReason}
-                                        aria-label={
-                                          cvCaps.mdAvailable
-                                            ? `MD download for ${jobTitle}`
-                                            : `MD unavailable for ${jobTitle}`
-                                        }
-                                      >
-                                        MD
-                                      </button>
-                                      <button
-                                        type="button"
-                                        className="small-action"
-                                        onClick={() => handleDownloadCvArchive(item)}
-                                        disabled={!cvCaps.zipAvailable || zipBusy}
-                                        title={cvCaps.zipUnavailableReason}
-                                        aria-label={
-                                          cvCaps.zipAvailable
-                                            ? `ZIP archive for ${jobTitle}`
-                                            : `ZIP unavailable for ${jobTitle}`
-                                        }
-                                      >
-                                        ZIP
-                                      </button>
-                                      {cvCaps.regenerateAvailable && (
+                                    <>
+                                      <div className="job-action-row" role="group" aria-label={`CV actions for ${jobTitle}`}>
                                         <button
                                           type="button"
-                                          className="small-action small-action-secondary"
-                                          onClick={() => handleOpenRegenerate(item)}
-                                          aria-label={`Regenerate CV for ${jobTitle}`}
+                                          className="small-action"
+                                          onClick={() => handleDownloadCvPdf(item)}
+                                          disabled={!cvCaps.pdfAvailable || pdfBusy}
+                                          title={cvCaps.pdfUnavailableReason}
+                                          aria-describedby={!cvCaps.pdfAvailable ? unavailableNoteId : undefined}
+                                          aria-label={
+                                            cvCaps.pdfAvailable
+                                              ? `PDF download for ${jobTitle}`
+                                              : `PDF unavailable for ${jobTitle}`
+                                          }
                                         >
-                                          Regenerate CV
+                                          PDF
                                         </button>
+                                        <button
+                                          type="button"
+                                          className="small-action"
+                                          onClick={() => handleDownloadCv(item)}
+                                          disabled={!cvCaps.mdAvailable || mdBusy}
+                                          title={cvCaps.mdUnavailableReason}
+                                          aria-describedby={!cvCaps.mdAvailable ? unavailableNoteId : undefined}
+                                          aria-label={
+                                            cvCaps.mdAvailable
+                                              ? `MD download for ${jobTitle}`
+                                              : `MD unavailable for ${jobTitle}`
+                                          }
+                                        >
+                                          MD
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className="small-action"
+                                          onClick={() => handleDownloadCvArchive(item)}
+                                          disabled={!cvCaps.zipAvailable || zipBusy}
+                                          title={cvCaps.zipUnavailableReason}
+                                          aria-describedby={!cvCaps.zipAvailable ? unavailableNoteId : undefined}
+                                          aria-label={
+                                            cvCaps.zipAvailable
+                                              ? `ZIP archive for ${jobTitle}`
+                                              : `ZIP unavailable for ${jobTitle}`
+                                          }
+                                        >
+                                          ZIP
+                                        </button>
+                                        {cvCaps.regenerateAvailable && (
+                                          <button
+                                            type="button"
+                                            className="small-action small-action-secondary"
+                                            onClick={() => handleOpenRegenerate(item)}
+                                            aria-label={`Regenerate CV for ${jobTitle}`}
+                                          >
+                                            Regenerate CV
+                                          </button>
+                                        )}
+                                      </div>
+                                      {unavailableNote && (
+                                        <div id={unavailableNoteId} className="job-action-unavailable-note">
+                                          {unavailableNote}
+                                        </div>
                                       )}
-                                    </div>
+                                    </>
                                   )}
                                 </div>
                               </td>

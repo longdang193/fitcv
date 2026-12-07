@@ -7901,6 +7901,72 @@ def test_persist_pipeline_snapshot_maps_stage_aliases_and_job_outcomes() -> None
     assert ("ranking", "skipped") in rows
 
 
+def test_persist_direct_generation_snapshot_reconciles_disjoint_job_outcomes() -> None:
+    run_id = "run-direct-generation-outcomes"
+    run_job_ids = _create_normalized_run_with_jobs(
+        run_id,
+        [
+            {"title": f"Analyst {index}", "job_url": f"https://example.com/direct/{index}"}
+            for index in range(4)
+        ],
+    )
+    statuses = ["accepted", "rejected", "held", "skipped"]
+    summary = {
+        "total_jobs": len(run_job_ids),
+        "checkpoint_payload": {"direct_cv_generation": True},
+        "stage_transition_artifacts": {
+            "stages": {
+                "cv_generation": {"status": "completed", "output_counts": {}}
+            }
+        },
+        "export_results": [
+            {
+                "job_outcome": {
+                    "job_key": f"input:{index}",
+                    "stage": "cv-generation",
+                    "outcome": status,
+                    "reason_code": status,
+                }
+            }
+            for index, status in enumerate(statuses)
+        ],
+    }
+
+    sqlite_store.persist_pipeline_snapshot(
+        run_id,
+        summary,
+        run_status=RunStatus.SUCCEEDED,
+        snapshot_at=datetime.datetime(2026, 12, 1, tzinfo=datetime.timezone.utc),
+    )
+
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+        counters = conn.execute(
+            "SELECT passed_count, rejected_count, review_required_count, skipped_count "
+            "FROM run_stage_executions WHERE run_id=? AND stage_id='cv-generation'",
+            (run_id,),
+        ).fetchone()
+        analysis_rows = conn.execute(
+            "SELECT COUNT(*) FROM run_job_stage_results WHERE run_job_id IN "
+            "(SELECT run_job_id FROM run_jobs WHERE run_id=?) AND stage_id='cv-analysis'",
+            (run_id,),
+        ).fetchone()[0]
+        outcomes = conn.execute(
+            "SELECT status, COUNT(*) FROM run_job_stage_results WHERE run_job_id IN "
+            "(SELECT run_job_id FROM run_jobs WHERE run_id=?) AND stage_id='cv-generation' "
+            "GROUP BY status",
+            (run_id,),
+        ).fetchall()
+
+    assert tuple(counters) == (1, 1, 1, 1)
+    assert analysis_rows == 0
+    assert {status: count for status, count in outcomes} == {
+        "generated": 1,
+        "rejected": 1,
+        "review_required": 1,
+        "skipped": 1,
+    }
+
+
 def test_persist_pipeline_snapshot_projects_experience_evidence_summary() -> None:
     run_job_id = _create_normalized_run_with_jobs(
         "run-experience-summary",

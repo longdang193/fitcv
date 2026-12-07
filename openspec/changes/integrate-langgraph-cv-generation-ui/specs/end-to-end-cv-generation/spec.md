@@ -45,6 +45,12 @@ The pipeline SHALL pass final eligible ranked run-jobs, enriched job requirement
 - **AND** only a valid authoritative ranking handoff can admit a run-job to CV generation
 - **AND** counts or stage-completion flags alone cannot authorize continuation
 
+#### Scenario: Handoff validation honors the effective ranking limit
+- **WHEN** the run's effective `final_top_n` is greater than 15
+- **THEN** handoff validation accepts eligible positions through that configured limit, including positions 16 and `final_top_n`
+- **AND** rejects positions outside the authoritative ranked result
+- **AND** ordinary generation, replay, and compatible legacy callers use the same rank bound
+
 ### Requirement: LangGraph rounds and terminal outcomes are deterministic
 Each semantic round SHALL consist of one Composer draft, lightweight Markdown checks, and independent Validator review. Technical retries SHALL NOT consume semantic rounds. A valid PASS SHALL terminate revision immediately; unresolved terminal output SHALL remain distinct from accepted canonical output.
 
@@ -131,6 +137,19 @@ For direct Ranking-to-CV Generation runs, failures SHALL be attributed to the st
 - **AND** other run-jobs retain their independent execution and failure outcomes
 - **AND** previously persisted legacy failures remain interpretable as recorded
 
+#### Scenario: Multi-job failures retain distinct causes
+- **WHEN** a run contains handoff-contract rejection, generation exceptions, renderer-visibility failures, or review-required outcomes across different jobs
+- **THEN** every job retains its responsible stage and sanitized stable reason category
+- **AND** aggregate counts summarize the separate job outcomes without replacing or conflating their diagnostics
+- **AND** an untraced exception or renderer failure remains unresolved until its job record and logs establish the cause
+
+#### Scenario: Materialized run and stage totals reconcile with job outcomes
+- **WHEN** a run finalizes with direct-handoff failures, generation failures, and review-required jobs
+- **THEN** run and stage summaries count the same terminal run-jobs recorded in authoritative per-job results
+- **AND** failed, review-required, passed, and skipped outcomes remain mutually exclusive
+- **AND** a handoff or generation failure is not materialized as a passed CV Analysis result for a new direct run
+- **AND** review-required jobs are not counted as failed/rejected or omitted from totals
+
 #### Scenario: Direct-route settlement covers empty, partial, retry, and resumed outcomes
 - **WHEN** direct-route work settles with zero eligible jobs, ineligible jobs, partial generation failures, a retry, or interruption and resume
 - **THEN** the responsible worker records each job's terminal or resumable outcome and the run's terminal state using existing status contracts
@@ -210,6 +229,19 @@ CV Generation job rows SHALL keep Bookmark and expose PDF, MD, and ZIP downloads
 - **AND** ZIP may contain Markdown only when no PDF was successfully generated/attached for that version
 - **AND** ZIP fails explicitly if a PDF expected from the retained inventory exists but is missing or fails integrity verification
 
+#### Scenario: Review-required drafts are archived independently of publication
+- **WHEN** the latest generation attempt is review-required and has retained Composer Markdown but no accepted published version
+- **THEN** direct MD/PDF capabilities do not present that draft as a published version, and the UI clearly shows those formats as unavailable
+- **AND** ZIP capability and archive membership are derived from retained artifact inventory, independently of published MD/PDF capabilities
+- **AND** ZIP does not require the review-required draft to pass the published-PDF lookup
+- **AND** ZIP reports an incomplete-archive conflict only when an expected retained artifact is missing or fails integrity verification
+
+#### Scenario: Direct-generation artifacts remain archivable without a CV version
+- **WHEN** a run-job has retained generated Markdown or PDF in the generation-artifact ledger but no canonical published CV version
+- **THEN** an authorized ZIP request includes those ledger artifacts when their inventory and integrity checks pass
+- **AND** the request does not fail as `cv_not_found` solely because no canonical CV version exists
+- **AND** it does not include unrelated files or internal workflow snapshots
+
 #### Scenario: Rendered PDF fails visibility proof
 - **WHEN** the converter produces a PDF for accepted Markdown but render visibility verification rejects the PDF
 - **THEN** the accepted Markdown remains downloadable
@@ -239,6 +271,12 @@ CV Generation job rows SHALL keep Bookmark and expose PDF, MD, and ZIP downloads
 - **WHEN** a requested artifact format is unavailable
 - **THEN** only that format is unavailable
 - **AND** other available formats and Bookmark remain usable
+
+#### Scenario: Download failure presents a safe actionable error
+- **WHEN** a PDF, MD, or ZIP request is offered but the backend rejects or cannot complete it
+- **THEN** the UI displays an accessible message using the existing sanitized API error contract
+- **AND** it does not discard an available safe error code/message or expose stack traces, filesystem paths, or raw internal diagnostics
+- **AND** failure of one format does not disable other formats whose capabilities remain available
 
 ### Requirement: Artifact downloads enforce identity and authorization
 MD, PDF, and ZIP endpoints SHALL enforce existing run-job authorization and artifact integrity independently of frontend capability flags. ZIP archive collection SHALL enforce canonical run-job artifact-root containment and reject symlinked or redirected directory components. A newer pending, failed, or review-required attempt SHALL NOT replace the published downloadable version.

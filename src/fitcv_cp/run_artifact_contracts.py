@@ -421,6 +421,58 @@ def _read_cv_workflow_drafts_posix(
             pass
 
 
+def read_scoped_cv_artifact_bytes(
+    artifact_root: Path, job_artifact_root: Path, artifact_path: str | Path
+) -> bytes:
+    """Read an inventory artifact without following path components outside its run job."""
+    root = artifact_root.resolve()
+    job_root = Path(os.path.abspath(job_artifact_root))
+    path = Path(artifact_path)
+    if not path.is_absolute():
+        path = Path(os.path.abspath(path))
+    try:
+        job_root.relative_to(root)
+        path.relative_to(job_root)
+        relative_to_root = path.relative_to(root)
+    except ValueError as exc:
+        raise ValueError("cv_artifact_path_outside_job") from exc
+    if not relative_to_root.parts:
+        raise ValueError("cv_artifact_path_invalid")
+
+    if _supports_posix_dir_fd_containment():
+        current_fd = os.open(root.anchor or "/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            for part in (*root.parts[1:], *relative_to_root.parts[:-1]):
+                next_fd = _posix_open_dir_nofollow(
+                    current_fd, part, symlink_error="cv_artifact_path_invalid"
+                )
+                os.close(current_fd)
+                current_fd = next_fd
+            return _posix_read_file_from_dir_fd(
+                current_fd,
+                relative_to_root.parts[-1],
+                missing_error="cv_artifact_missing",
+                symlink_error="cv_artifact_path_invalid",
+            )
+        finally:
+            os.close(current_fd)
+
+    if not _supports_windows_handle_containment():
+        raise ValueError("cv_artifact_safe_containment_unsupported")
+    final_root = _windows_final_path_for_dir(root)
+    actual_root = os.path.normcase(os.path.normpath(_strip_windows_extended_prefix(final_root)))
+    expected_root = os.path.normcase(os.path.normpath(str(root)))
+    if actual_root != expected_root:
+        raise ValueError("cv_artifact_path_invalid")
+    return _windows_read_contained_file_bytes(
+        path,
+        os.path.normcase(os.path.normpath(final_root)),
+        relative_to_root.parts,
+        missing_error="cv_artifact_missing",
+        symlink_error="cv_artifact_path_invalid",
+    )
+
+
 def read_cv_workflow_draft_artifacts(
     artifact_root: Path, job_artifact_root: Path
 ) -> list[tuple[str, bytes]]:

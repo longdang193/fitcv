@@ -367,7 +367,7 @@ strategy.
 
 Phase 3 uses one path for every admissible scored job:
 
-`holistic AI scalar -> baseline_fit -> baseline_fit_label -> global baseline_rank -> Final Top 15`
+`holistic AI scalar -> baseline_fit -> baseline_fit_label -> global baseline_rank -> configured Final Top N (default 15)`
 
 - `config/policy/ranking.yaml` owns one exact, versioned policy; production accepts only `holistic_ai_only`
 - AI scoring emits `ai_score` plus diagnostics; model-authored labels have no ranking authority

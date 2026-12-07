@@ -1649,6 +1649,12 @@ dialog.native-dialog::backdrop {
   gap: 6px;
   margin-top: 2px;
 }
+.job-action-unavailable-note {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--muted);
+  margin-top: 2px;
+}
 .job-attributes {
   display: grid;
   grid-template-columns: repeat(2, minmax(110px, 1fr));

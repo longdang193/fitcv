@@ -199,6 +199,7 @@ from fitcv_cp.run_artifact_contracts import (
     decode_json_object_or_none,
     pretty_json_string,
     pretty_json_string_or_fallback,
+    read_scoped_cv_artifact_bytes,
     read_cv_workflow_draft_artifacts,
     run_mode_label,
 )
@@ -928,6 +929,7 @@ def _validate_replay_predecessors(
     *,
     records: list[Any],
     profile_payload: dict[str, Any],
+    final_top_n: int = 15,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], list[dict[str, Any]]]:
     """Keep valid CV-analysis items runnable; quarantine only invalid siblings."""
     prepared: list[dict[str, Any]] = []
@@ -980,6 +982,7 @@ def _validate_replay_predecessors(
                 job=job,
                 profile=profile_payload,
                 require_fingerprint=True,
+                final_top_n=final_top_n,
             )
             if not identity:
                 identity = str(canonical.get("canonical_job_identity") or "").strip()
@@ -1173,9 +1176,19 @@ def _prepare_stage_replay_bootstrap(
         )
 
     profile_payload = _load_json_object(source.candidate_profile_json) or {}
+    effective_settings = decode_json_object_or_none(
+        getattr(source, "effective_settings_json", None)
+    ) or {}
+    pipeline_settings = effective_settings.get("pipeline")
+    final_top_n = int(
+        pipeline_settings.get("final_top_n", 15)
+        if isinstance(pipeline_settings, dict)
+        else 15
+    )
     cv_analysis_results, handoffs, item_failures = _validate_replay_predecessors(
         records=list(source_checkpoint.get("cv_analysis_results") or []),
         profile_payload=profile_payload,
+        final_top_n=final_top_n,
     )
     bootstrap = _json.loads(_json.dumps(source_checkpoint, ensure_ascii=False))
     bootstrap["cv_analysis_results"] = cv_analysis_results
@@ -12918,6 +12931,9 @@ def create_app(
         used_names: set[str] = set()
         integrity_failure = False
 
+        def append_artifact(filename: str, content: bytes) -> None:
+            artifacts.append((unique_name(filename), content))
+
         def unique_name(filename: str) -> str:
             stem, extension = filename.rsplit(".", 1)
             candidate = filename
@@ -12941,23 +12957,51 @@ def create_app(
                 if markdown is None:
                     integrity_failure = True
                 else:
-                    artifacts.append((unique_name(f"{safe_id}.md"), bytes(markdown["content"])))
+                    append_artifact(f"{safe_id}.md", bytes(markdown["content"]))
             except (KeyError, TypeError, ValueError):
                 integrity_failure = True
-            try:
-                pdf = store.get_cv_pdf_download(version_id)
-                if pdf is not None:
-                    artifacts.append((unique_name(f"{safe_id}.pdf"), bytes(pdf["content"])))
-                elif version.get("pdf_status") == "generated":
+            if version.get("generation_status") == "generated":
+                try:
+                    pdf = store.get_cv_pdf_download(version_id)
+                    if pdf is not None:
+                        append_artifact(f"{safe_id}.pdf", bytes(pdf["content"]))
+                    elif version.get("pdf_status") == "generated":
+                        integrity_failure = True
+                except (KeyError, TypeError, ValueError):
                     integrity_failure = True
-            except (KeyError, TypeError, ValueError):
-                integrity_failure = True
 
         artifact_root = Path("artifacts").resolve()
         job_artifact_root = artifact_root / f"live_run_{run_id}" / "cv" / run_job_id
         try:
+            scoped_artifacts = store.list_cv_generation_artifacts(
+                run_id=run_id, run_job_id=run_job_id
+            )
+        except (OSError, RuntimeError, TypeError, ValueError):
+            scoped_artifacts = []
+            integrity_failure = True
+        for item in scoped_artifacts:
+            if str(item.get("artifact_status") or "") != "produced":
+                continue
+            try:
+                artifact_type = str(item["artifact_type"])
+                extension = {"markdown": "md", "pdf": "pdf"}[artifact_type]
+                if str(item.get("run_id") or "") != run_id or str(item.get("run_job_id") or "") != run_job_id:
+                    raise ValueError("artifact_scope_mismatch")
+                content = read_scoped_cv_artifact_bytes(
+                    artifact_root, job_artifact_root, str(item["artifact_path"])
+                )
+                if (
+                    len(content) != int(item["byte_length"])
+                    or hashlib.sha256(content).hexdigest() != str(item["content_checksum"] or "")
+                ):
+                    raise ValueError("artifact_integrity_mismatch")
+                artifact_id = re.sub(r"[^A-Za-z0-9_-]+", "-", str(item.get("artifact_id") or "artifact")).strip("-_") or "artifact"
+                append_artifact(f"{artifact_id}.{extension}", content)
+            except (KeyError, OSError, TypeError, ValueError):
+                integrity_failure = True
+        try:
             for filename, content in read_cv_workflow_draft_artifacts(artifact_root, job_artifact_root):
-                artifacts.append((unique_name(filename), content))
+                append_artifact(filename, content)
         except (OSError, ValueError):
             integrity_failure = True
 

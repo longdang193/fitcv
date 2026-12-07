@@ -297,4 +297,143 @@ describe("CV Review route and contracts", () => {
       regenerateAvailable: false,
     });
   });
+
+  it("resolves review-required capabilities with and without a previously accepted version", () => {
+    const baseReviewJob: RunJobItem = {
+      run_job_id: "job-rr",
+      job_id: "job-rr",
+      job_url: "https://example.com/job/rr",
+      title: "Staff Engineer",
+      company: "Example",
+      current_stage_id: "cv-generation",
+      status: "review_required",
+      latest_cv_generation_status: "review_required",
+      result_bucket: "rejected",
+      cv_versions_count: 1,
+    };
+
+    // Without a previously accepted version: MD/PDF unavailable with review-required reason; ZIP independent
+    const draftOnly = resolveJobCvCapabilities({
+      ...baseReviewJob,
+      current_cv_version_id: null,
+      capabilities: { download_md: false, download_pdf: false, download_zip: true, regenerate_cv: false },
+    });
+    expect(draftOnly).toMatchObject({
+      mdAvailable: false,
+      pdfAvailable: false,
+      zipAvailable: true,
+    });
+    expect(draftOnly.mdUnavailableReason).toMatch(/review|accepted/i);
+    expect(draftOnly.pdfUnavailableReason).toMatch(/review|accepted/i);
+
+    // Without retained inventory either: all three unavailable
+    const noArtifacts = resolveJobCvCapabilities({
+      ...baseReviewJob,
+      current_cv_version_id: null,
+      cv_versions_count: 0,
+      capabilities: { download_md: false, download_pdf: false, download_zip: false, regenerate_cv: false },
+    });
+    expect(noArtifacts).toMatchObject({
+      mdAvailable: false,
+      pdfAvailable: false,
+      zipAvailable: false,
+    });
+    expect(noArtifacts.zipUnavailableReason).toBeTruthy();
+
+    // With a previously accepted version: MD/PDF reflect the published version; ZIP remains independent
+    const withAcceptedVersion = resolveJobCvCapabilities({
+      ...baseReviewJob,
+      current_cv_version_id: "cv-accepted-1",
+      cv_versions_count: 2,
+      result_bucket: "passed",
+      capabilities: { download_md: true, download_pdf: true, download_zip: true, regenerate_cv: true },
+    });
+    expect(withAcceptedVersion).toMatchObject({
+      mdAvailable: true,
+      pdfAvailable: true,
+      zipAvailable: true,
+      regenerateAvailable: true,
+    });
+
+    // With accepted version whose PDF failed verification, and independent ZIP disabled
+    const withAcceptedMdOnly = resolveJobCvCapabilities({
+      ...baseReviewJob,
+      current_cv_version_id: "cv-accepted-1",
+      cv_versions_count: 2,
+      result_bucket: "passed",
+      capabilities: { download_md: true, download_pdf: false, download_zip: false, regenerate_cv: false },
+    });
+    expect(withAcceptedMdOnly).toMatchObject({
+      mdAvailable: true,
+      pdfAvailable: false,
+      zipAvailable: false,
+    });
+    expect(withAcceptedMdOnly.pdfUnavailableReason).toBeTruthy();
+  });
+
+  it("preserves structured server error payloads on failed downloads", async () => {
+    const jsonErrorResponse = (status: number, statusText: string, body: unknown) =>
+      new Response(JSON.stringify(body), {
+        status,
+        statusText,
+        headers: { "Content-Type": "application/json" },
+      });
+
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        jsonErrorResponse(404, "Not Found", {
+          error: {
+            code: "pdf_not_found",
+            message: "No verified PDF is available for this CV version.",
+            action: "Download Markdown or ZIP instead.",
+            retryable: false,
+          },
+        })
+      )
+      .mockResolvedValueOnce(
+        jsonErrorResponse(409, "Conflict", {
+          error: {
+            code: "archive_integrity_error",
+            message: "Retained artifact checksum mismatch.",
+            action: "Regenerate the CV to rebuild retained artifacts.",
+            retryable: false,
+          },
+        })
+      );
+
+    await expect(downloadCvPdf("cv-1")).rejects.toMatchObject({
+      name: "ApiClientError",
+      status: 404,
+      code: "pdf_not_found",
+      message: "No verified PDF is available for this CV version.",
+      action: "Download Markdown or ZIP instead.",
+      retryable: false,
+    });
+
+    await expect(downloadJobCvArchive("run-1", "job-1")).rejects.toMatchObject({
+      name: "ApiClientError",
+      status: 409,
+      code: "archive_integrity_error",
+      message: "Retained artifact checksum mismatch.",
+      action: "Regenerate the CV to rebuild retained artifacts.",
+      retryable: false,
+    });
+  });
+
+  it("uses generic status fallback instead of raw non-JSON text on failed downloads", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response("Traceback (most recent call last): internal path /var/data/secret", {
+        status: 500,
+        statusText: "Internal Server Error",
+        headers: { "Content-Type": "text/plain" },
+      })
+    );
+
+    await expect(downloadCvVersion("cv-1")).rejects.toMatchObject({
+      name: "ApiClientError",
+      status: 500,
+      code: "download_failed",
+      message: "Failed to download file: Internal Server Error",
+    });
+  });
 });
