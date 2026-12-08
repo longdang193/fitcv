@@ -8,12 +8,17 @@ Keep the latest usable CV document available while reporting content quality, de
 
 ### Requirement: Markdown is the canonical finalized CV
 
-The system SHALL treat the latest usable finalized Markdown as the canonical CV version. A Validator PASS, PDF conversion, or one-page proof SHALL NOT be a prerequisite for persisting or downloading usable Markdown.
+The system SHALL treat the latest usable finalized Markdown as the canonical CV version and persist it before PDF conversion. A Validator PASS, successful rendering, or one-page proof SHALL NOT be a prerequisite for persisting or downloading usable Markdown.
 
 #### Scenario: Validator passes
 
 - **WHEN** the Validator returns PASS
 - **THEN** the system immediately terminates editorial iteration and finalizes the current usable Markdown with validated quality status
+
+#### Scenario: PDF conversion fails after Markdown finalization
+
+- **WHEN** a usable Markdown version is finalized and PDF conversion fails or is interrupted
+- **THEN** the finalized Markdown and checksum remain persisted and downloadable, with PDF status reported independently
 
 ### Requirement: Editorial and technical retry budgets remain distinct
 
@@ -70,7 +75,7 @@ The system SHALL append available final Validator feedback as a safely escaped H
 
 ### Requirement: PDF is a derived artifact independent of content verdict
 
-The system SHALL render finalized Markdown regardless of Validator verdict and associate a technically valid PDF with that same CV version. PDF availability SHALL require successful conversion, basic readability, checksum, and version association; one-page A4 is the normal layout target, with non-critical deviations advisory.
+The system SHALL render the exact persisted Markdown regardless of Validator verdict and associate a readable, checksum-verified PDF with that same CV version. PDF availability SHALL depend on the PDF bytes and their association with the canonical Markdown, not on Validator agreement or generation status alone. One-page A4 is the normal layout target; readable multipage output and non-critical layout deviations remain available.
 
 #### Scenario: Review-required document renders successfully
 
@@ -85,11 +90,41 @@ The system SHALL render finalized Markdown regardless of Validator verdict and a
 #### Scenario: PDF-only recovery runs
 
 - **WHEN** a persisted Markdown version lacks a usable PDF and recovery is requested
-- **THEN** the renderer retries that exact Markdown and attaches a successful PDF to the same version without invoking Researcher, Composer, Validator, Ranking, or Shortlisting; content-equivalence and visibility heuristics do not gate availability
+- **THEN** the renderer retries that exact Markdown using an output location whose PDF bytes remain accessible through attachment, then attaches a successful PDF to the same version without invoking Researcher, Composer, Validator, Ranking, or Shortlisting
+
+#### Scenario: Historical render configuration is missing
+
+- **WHEN** persisted Markdown is available for PDF recovery but its historical render configuration snapshot is unavailable
+- **THEN** recovery uses the currently configured compatible myCVs renderer and records the renderer configuration actually used without regenerating the Markdown
+
+#### Scenario: Production artifact paths are relative
+
+- **WHEN** the pipeline supplies a relative artifact directory and the renderer produces a PDF there
+- **THEN** the PDF is located once, its bytes and checksum are retained, and it is attached to the same canonical Markdown version without duplicating the directory path
+
+#### Scenario: PDF bytes exist under a failed generation status
+
+- **WHEN** a version has `generation_status=pdf_failed` but its PDF status, bytes, checksum, readability, and Markdown-version association verify successfully
+- **THEN** the PDF remains downloadable and the reported quality and PDF statuses reflect their independent facts
+
+#### Scenario: One-page layout cannot be achieved
+
+- **WHEN** a readable PDF requires more than one A4 page
+- **THEN** the PDF remains available and page-count deviation is advisory rather than a conversion failure
+
+#### Scenario: Optional visibility or reference checks are unavailable
+
+- **WHEN** PDF conversion succeeds but optional text-extraction, content-visibility, content-equivalence, or reference-layout checks are unavailable or fail
+- **THEN** those checks do not change successful conversion or artifact availability
+
+#### Scenario: Renderer conversion fails
+
+- **WHEN** the converter fails before producing a usable PDF
+- **THEN** Markdown remains available and existing diagnostics record a bounded, sanitized cause when the converter provides one
 
 ### Requirement: Artifact downloads reflect available bytes and quality status
 
-The system SHALL offer MD, PDF, and ZIP downloads when the corresponding artifact bytes exist and pass basic integrity checks, independently of Validator agreement. Filenames and UI SHALL distinguish validated, review-required, not-validated, PDF-failed, and generation-failed outcomes. ZIP SHALL contain only retained artifacts for the associated CV version.
+The system SHALL offer MD, PDF, and ZIP downloads when the corresponding artifact bytes exist and pass basic integrity and version-association checks, independently of Validator agreement or a stale generation-status value. Filenames and UI SHALL distinguish validated, review-required, not-validated, PDF-failed, and generation-failed outcomes. ZIP SHALL contain only retained artifacts for the associated CV version.
 
 #### Scenario: Review-required or unvalidated artifacts are available
 
@@ -100,6 +135,11 @@ The system SHALL offer MD, PDF, and ZIP downloads when the corresponding artifac
 
 - **WHEN** bytes are absent, corrupt, or associated with another Markdown version
 - **THEN** that artifact is not offered as available for this version
+
+#### Scenario: Stored PDF status conflicts with generation status
+
+- **WHEN** a stored PDF passes byte-integrity and version-association checks but legacy generation status says `pdf_failed`
+- **THEN** the PDF endpoint and capability projection agree that the PDF is available, without changing the CV's actual content-quality status
 
 ### Requirement: Independent CV outcomes settle the run
 
