@@ -1763,8 +1763,6 @@ def initialize_control_plane_database(
         conn.execute("BEGIN IMMEDIATE")
         _seed_synonym_policy_bundle(conn, policies)
         conn.commit()
-
-
 def ensure_control_plane_database(
     database_path: Path,
     candidate_profile_path: Path,
@@ -1777,10 +1775,12 @@ def ensure_control_plane_database(
             candidate_profile_path,
             synonym_paths=synonym_paths,
         )
+        recover_all_process_event_journals()
         return
     with _sqlite_connection(database_path) as conn:
         _ensure_control_plane_schema(conn)
         _ensure_process_event_tables(conn)
+    recover_all_process_event_journals()
 
 def _synonym_policy_resource(conn: sqlite3.Connection, synonym_type: str) -> dict[str, Any]:
     conn.row_factory = sqlite3.Row
@@ -9959,6 +9959,80 @@ def _read_process_event_journal(
     return events, conflicts
 
 
+def recover_process_event_journal(process_type: str, process_id: str) -> dict[str, Any]:
+    db_path = Path(_local_sqlite_path())
+    journal_events, conflicts = _read_process_event_journal(process_type, process_id)
+    journal_dir = _process_event_journal_dir(process_type, process_id)
+    pending_count = sum(1 for _ in journal_dir.glob("*.json")) if journal_dir.exists() else 0
+    diagnostics = [
+        {"conflict_id": conflict.conflict_id, "reason": conflict.reason}
+        for conflict in conflicts
+    ]
+    if not journal_events or not db_path.exists():
+        return {"recovered": 0, "pending": pending_count, "diagnostics": diagnostics}
+    replayed: list[Path] = []
+    with _sqlite_connection(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        _ensure_process_event_tables(conn)
+        conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+        for event, path in journal_events:
+            try:
+                disposition = _insert_process_event(conn, event)
+                if disposition in {"inserted", "equal"}:
+                    replayed.append(path)
+                else:
+                    diagnostics.append({"event_id": event.event_id, "reason": "fingerprint_conflict"})
+            except Exception as exc:
+                logger.warning(
+                    "process event journal recovery failed for process_type=%s process_id=%s event_id=%s: %s",
+                    process_type,
+                    process_id,
+                    event.event_id,
+                    exc,
+                )
+                diagnostics.append({"event_id": event.event_id, "reason": type(exc).__name__})
+                continue
+        conn.commit()
+    for path in replayed:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning(
+                "process event journal cleanup deferred for process_type=%s process_id=%s file=%s: %s",
+                process_type,
+                process_id,
+                path.name,
+                exc,
+            )
+            diagnostics.append({"event_id": path.stem, "reason": type(exc).__name__})
+    return {
+        "recovered": len(replayed),
+        "pending": sum(1 for _ in journal_dir.glob("*.json")) if journal_dir.exists() else 0,
+        "diagnostics": diagnostics,
+    }
+
+
+def recover_all_process_event_journals() -> dict[str, int]:
+    root = _local_event_history_dir()
+    recovered = pending = 0
+    if not root.exists():
+        return {"recovered": 0, "pending": 0}
+    for path in root.glob("*/*.json"):
+        try:
+            event = _process_event_from_record(json.loads(path.read_text(encoding="utf-8")))
+        except Exception:
+            pending += 1
+            continue
+        if path.parent.name != _process_event_journal_dir(event.process_type, event.process_id).name:
+            pending += 1
+            continue
+        result = recover_process_event_journal(event.process_type, event.process_id)
+        recovered += result["recovered"]
+        pending += result["pending"]
+    return {"recovered": recovered, "pending": pending}
+
+
 def append_process_event(
     event: ProcessEvent,
     *,
@@ -9988,11 +10062,6 @@ def append_process_event(
                 raise_on_conflict=raise_on_conflict,
             )
             local_conn.commit()
-        return {
-            "persistence_status": "persisted" if disposition != "conflict" else "failed",
-            "degradation_reason": "none" if disposition != "conflict" else "event_fingerprint_conflict",
-            "persistence_backend": "sqlite",
-        }
     except Exception as exc:
         logger.warning(
             "process event sqlite persistence degraded for process_type=%s process_id=%s: %s",
@@ -10019,6 +10088,20 @@ def append_process_event(
                 "degradation_reason": "event_insert_failed_no_local_fallback",
                 "persistence_backend": "none",
             }
+    try:
+        recover_process_event_journal(event.process_type, event.process_id)
+    except Exception as exc:
+        logger.warning(
+            "process event journal recovery deferred for process_type=%s process_id=%s: %s",
+            event.process_type,
+            event.process_id,
+            exc,
+        )
+    return {
+        "persistence_status": "persisted" if disposition != "conflict" else "failed",
+        "degradation_reason": "none" if disposition != "conflict" else "event_fingerprint_conflict",
+        "persistence_backend": "sqlite",
+    }
 
 
 def record_process_event_delivery(
@@ -10192,97 +10275,16 @@ def get_process_events(
     *,
     limit: int = 200,
     cursor: str | None = None,
+    direction: str = "after",
 ) -> dict[str, Any]:
     normalized_limit = max(1, min(int(limit), 500))
-    sqlite_events: list[ProcessEvent] = []
-    sqlite_conflicts: list[ProcessEventIntegrityConflict] = []
-    deliveries: list[dict[str, Any]] = []
+    if direction not in {"after", "before"}:
+        raise ValueError("invalid_direction")
     db_path = Path(_local_sqlite_path())
-    if db_path.exists():
-        with _sqlite_connection(db_path) as conn:
-            conn.row_factory = sqlite3.Row
-            _ensure_process_event_tables(conn)
-            rows = conn.execute(
-                """
-                SELECT * FROM process_events
-                WHERE process_type = ? AND process_id = ?
-                ORDER BY recorded_at, event_id
-                """,
-                (process_type, process_id),
-            ).fetchall()
-            sqlite_events = [_process_event_from_record(dict(row)) for row in rows]
-            conflict_rows = conn.execute(
-                """
-                SELECT * FROM process_event_integrity_conflicts
-                WHERE process_type = ? AND process_id = ?
-                ORDER BY recorded_at, conflict_id
-                """,
-                (process_type, process_id),
-            ).fetchall()
-            sqlite_conflicts = [
-                ProcessEventIntegrityConflict(
-                    conflict_id=str(row["conflict_id"]),
-                    process_type=str(row["process_type"]),
-                    process_id=str(row["process_id"]),
-                    event_id=row["event_id"],
-                    reason=str(row["reason"]),
-                    evidence_json=str(row["evidence_json"]),
-                    recorded_at=datetime.datetime.fromisoformat(str(row["recorded_at"])),
-                )
-                for row in conflict_rows
-            ]
-            deliveries = [dict(row) for row in conn.execute(
-                """
-                SELECT d.* FROM process_event_deliveries d
-                JOIN process_events e ON e.event_id = d.event_id
-                WHERE e.process_type = ? AND e.process_id = ?
-                ORDER BY d.event_id, d.sink
-                """,
-                (process_type, process_id),
-            ).fetchall()]
-            journal_events, journal_conflicts = _read_process_event_journal(process_type, process_id)
-            replayed_paths: list[Path] = []
-            for journal_event, journal_path in journal_events:
-                try:
-                    disposition = _insert_process_event(conn, journal_event)
-                    if disposition in {"inserted", "equal"}:
-                        replayed_paths.append(journal_path)
-                except Exception:
-                    continue
-            if replayed_paths:
-                conn.commit()
-                for replayed_path in replayed_paths:
-                    replayed_path.unlink(missing_ok=True)
-                rows = conn.execute(
-                    """
-                    SELECT * FROM process_events
-                    WHERE process_type = ? AND process_id = ?
-                    ORDER BY recorded_at, event_id
-                    """,
-                    (process_type, process_id),
-                ).fetchall()
-                sqlite_events = [_process_event_from_record(dict(row)) for row in rows]
-    else:
-        journal_events, journal_conflicts = _read_process_event_journal(process_type, process_id)
-    by_id = {event.event_id: event for event in sqlite_events}
-    for event, _path in journal_events:
-        existing = by_id.get(event.event_id)
-        if existing is None:
-            by_id[event.event_id] = event
-        elif existing.event_fingerprint != event.event_fingerprint:
-            journal_conflicts.append(ProcessEventIntegrityConflict(
-                conflict_id=f"merge:{event.event_id}:{event.event_fingerprint}",
-                process_type=process_type,
-                process_id=process_id,
-                event_id=event.event_id,
-                reason="fingerprint_mismatch",
-                evidence_json=json.dumps({
-                    "sqlite_fingerprint": existing.event_fingerprint,
-                    "journal_fingerprint": event.event_fingerprint,
-                }, sort_keys=True),
-                recorded_at=datetime.datetime.now(datetime.timezone.utc),
-            ))
-    ordered = sorted(by_id.values(), key=lambda item: (item.recorded_at, item.event_id))
+    if not db_path.exists():
+        return {"events": [], "integrity_conflicts": [], "deliveries": [], "total_count": 0,
+                "next_cursor": None, "before_cursor": None, "after_cursor": None,
+                "pending_recovery_count": 0}
     cursor_key: tuple[datetime.datetime, str] | None = None
     if cursor:
         try:
@@ -10302,35 +10304,88 @@ def get_process_events(
             )
         except (KeyError, TypeError, ValueError, UnicodeError) as exc:
             raise ValueError("invalid_cursor") from exc
-    remaining = [
-        event for event in ordered
-        if cursor_key is None or (event.recorded_at, event.event_id) > cursor_key
-    ]
-    page_events = remaining[:normalized_limit]
-    next_cursor = None
-    if len(remaining) > normalized_limit and page_events:
-        last = page_events[-1]
-        payload = json.dumps(
-            {
-                "v": 1,
-                "process_type": process_type,
-                "process_id": process_id,
-                "recorded_at": last.recorded_at.isoformat(),
-                "event_id": last.event_id,
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
-        next_cursor = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+    def encode_cursor(row: sqlite3.Row) -> str:
+        payload = json.dumps({"v": 1, "process_type": process_type, "process_id": process_id,
+                              "recorded_at": str(row["recorded_at"]), "event_id": str(row["event_id"])},
+                             sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+
+    with _sqlite_connection(db_path, read_only=True) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("BEGIN")
+        total_count = int(conn.execute(
+            "SELECT COUNT(*) FROM process_events WHERE process_type=? AND process_id=?",
+            (process_type, process_id),
+        ).fetchone()[0])
+        conflicts = [ProcessEventIntegrityConflict(
+            conflict_id=str(row["conflict_id"]), process_type=process_type, process_id=process_id,
+            event_id=row["event_id"], reason=str(row["reason"]), evidence_json=str(row["evidence_json"]),
+            recorded_at=datetime.datetime.fromisoformat(str(row["recorded_at"])),
+        ) for row in conn.execute(
+            "SELECT * FROM process_event_integrity_conflicts WHERE process_type=? AND process_id=? ORDER BY recorded_at, conflict_id",
+            (process_type, process_id),
+        ).fetchall()]
+        deliveries = [dict(row) for row in conn.execute(
+            "SELECT d.* FROM process_event_deliveries d JOIN process_events e ON e.event_id=d.event_id "
+            "WHERE e.process_type=? AND e.process_id=? ORDER BY d.event_id, d.sink",
+            (process_type, process_id),
+        ).fetchall()]
+        clause = ""
+        params: list[Any] = [process_type, process_id]
+        if cursor_key is not None:
+            operator = "<" if direction == "before" else ">"
+            clause = f" AND (recorded_at {operator} ? OR (recorded_at=? AND event_id {operator} ?))"
+            params.extend((cursor_key[0].isoformat(), cursor_key[0].isoformat(), cursor_key[1]))
+        order = "DESC" if direction == "before" else "ASC"
+        page_rows = conn.execute(
+            f"SELECT * FROM process_events WHERE process_type=? AND process_id=?{clause} "
+            f"ORDER BY recorded_at {order}, event_id {order} LIMIT ?",
+            (*params, normalized_limit + 1),
+        ).fetchall()
+    journal_events, journal_conflicts = _read_process_event_journal(process_type, process_id)
+    journal_ids = list(dict.fromkeys(event.event_id for event, _path in journal_events))
+    persisted_journal_ids: set[str] = set()
+    for offset in range(0, len(journal_ids), 500):
+        batch = journal_ids[offset:offset + 500]
+        placeholders = ",".join("?" for _ in batch)
+        with _sqlite_connection(db_path, read_only=True) as conn:
+            persisted_journal_ids.update(
+                str(row[0]) for row in conn.execute(
+                    f"SELECT event_id FROM process_events WHERE event_id IN ({placeholders})", batch
+                ).fetchall()
+            )
+    total_count += sum(event_id not in persisted_journal_ids for event_id in journal_ids)
+    with _sqlite_connection(db_path, read_only=True) as conn:
+        persisted_conflict_ids = {
+            str(row[0]) for row in conn.execute(
+                "SELECT conflict_id FROM process_event_integrity_conflicts WHERE process_type=? AND process_id=?",
+                (process_type, process_id),
+            ).fetchall()
+        }
+    conflicts.extend(
+        conflict for conflict in journal_conflicts if conflict.conflict_id not in persisted_conflict_ids
+    )
+    has_more = len(page_rows) > normalized_limit
+    bounded_rows = page_rows[:normalized_limit]
+    if direction == "before":
+        bounded_rows.reverse()
+    page_events = [_process_event_from_record(dict(row)) for row in bounded_rows]
+    after_cursor = encode_cursor(bounded_rows[-1]) if bounded_rows else None
+    next_cursor = encode_cursor(bounded_rows[-1]) if direction == "after" and has_more and bounded_rows else None
+    before_cursor = encode_cursor(bounded_rows[0]) if direction == "before" and has_more and bounded_rows else None
+    journal_dir = _process_event_journal_dir(process_type, process_id)
+    pending_count = sum(1 for _ in journal_dir.glob("*.json")) if journal_dir.exists() else 0
     return {
         "events": page_events,
-        "integrity_conflicts": sorted(
-            [*sqlite_conflicts, *journal_conflicts],
-            key=lambda item: (item.recorded_at, item.conflict_id),
-        ),
+        "integrity_conflicts": sorted(conflicts, key=lambda item: (item.recorded_at, item.conflict_id)),
         "deliveries": deliveries,
-        "total_count": len(ordered),
+        "total_count": total_count,
         "next_cursor": next_cursor,
+        "before_cursor": before_cursor,
+        "after_cursor": after_cursor,
+        "has_more_before": bool(direction == "before" and has_more),
+        "has_more_after": bool(direction == "after" and has_more),
+        "pending_recovery_count": pending_count,
     }
 
 
@@ -11321,7 +11376,7 @@ def get_run(run_id: str, *_compat_args: Any, **_compat_kwargs: Any) -> Optional[
     path = Path(_local_sqlite_path())
     if not path.exists():
         return None
-    with _sqlite_connection(path) as conn:
+    with _sqlite_connection(path, read_only=True) as conn:
         conn.row_factory = sqlite3.Row
         _require_control_plane_schema(conn)
         row = conn.execute("SELECT * FROM pipeline_runs WHERE run_id = ?", (run_id,)).fetchone()
@@ -11332,7 +11387,7 @@ def run_exists(run_id: str, *_compat_args: Any, **_compat_kwargs: Any) -> bool:
     path = Path(_local_sqlite_path())
     if not path.exists():
         return False
-    with _sqlite_connection(path) as conn:
+    with _sqlite_connection(path, read_only=True) as conn:
         _require_control_plane_schema(conn)
         return conn.execute(
             "SELECT 1 FROM pipeline_runs WHERE run_id = ? LIMIT 1", (run_id,)
@@ -11517,7 +11572,9 @@ def update_run_status(
             )
         _write_normalized_run(conn, updated, insert=False)
         conn.commit()
-        return _persistence_result("persisted")
+    if status in {RunStatus.SUCCEEDED, RunStatus.FAILED, RunStatus.CANCELLED}:
+        recover_process_event_journal("pipeline", run_id)
+    return _persistence_result("persisted")
 
 
 def update_run_checkpoint(run_id: str, *_compat_args: Any, **kwargs: Any) -> PersistenceResult:
@@ -13793,18 +13850,27 @@ def _run_capabilities(run: PipelineRun) -> dict[str, bool]:
     }
 
 
-def _usable_cv_job_ids(conn: sqlite3.Connection, run_id: str) -> set[str]:
+def _usable_cv_job_ids(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    metadata_only: bool = False,
+) -> set[str]:
+    artifact_clause = (
+        "AND v.content_length > 0 AND v.content_checksum IS NOT NULL"
+        if metadata_only
+        else "AND v.content_blob IS NOT NULL AND v.content_length = length(v.content_blob) "
+             "AND v.content_checksum IS NOT NULL"
+    )
     return {
         str(row[0])
         for row in conn.execute(
-            """SELECT DISTINCT v.run_job_id
+            f"""SELECT DISTINCT v.run_job_id
                FROM cv_versions v
                JOIN run_jobs j ON j.run_job_id = v.run_job_id
                WHERE j.run_id = ?
                  AND v.generation_status IN ('generated', 'review_required', 'pdf_failed')
-                 AND v.content_blob IS NOT NULL
-                 AND v.content_length = length(v.content_blob)
-                 AND v.content_checksum IS NOT NULL""",
+                 {artifact_clause}""",
             (run_id,),
         ).fetchall()
         if row[0]
@@ -13983,8 +14049,9 @@ def get_run_detail(run_id: str, *_args: Any, **_kwargs: Any) -> dict[str, Any] |
     path = Path(_local_sqlite_path())
     if not path.exists():
         return None
-    with _sqlite_connection(path) as conn:
+    with _sqlite_connection(path, read_only=True) as conn:
         conn.row_factory = sqlite3.Row
+        conn.execute("BEGIN")
         _require_control_plane_schema(conn)
         run_row = conn.execute(
             "SELECT * FROM pipeline_runs WHERE run_id=?", (run_id,)
@@ -14139,7 +14206,7 @@ def get_run_detail(run_id: str, *_args: Any, **_kwargs: Any) -> dict[str, Any] |
         "default_results_stage": default_results_stage,
         "capabilities": _run_capabilities(run),
         "integrity_warnings": integrity_warnings,
-        "debug_bundle": get_debug_bundle_availability(run_id),
+        "debug_bundle": _debug_bundle_projection(run),
         "links": {},
     }
 
@@ -14580,7 +14647,8 @@ def _select_run_job_ids(
     sort: str,
     job_title_include: list[str] | None = None,
     job_title_exclude: list[str] | None = None,
-) -> tuple[list[str], dict[str, int]]:
+    selection_context: dict[str, Any] | None = None,
+) -> tuple[list[str], dict[str, Any]]:
     if stage not in {None, "all", *(item.stage_id for item in PROTOTYPE_STAGES), *HISTORICAL_STAGE_LABELS}:
         raise ValueError("stage must be all or a canonical stage id")
     if result_bucket not in {None, "all", "passed", "rejected", "skipped"}:
@@ -14608,12 +14676,29 @@ def _select_run_job_ids(
     export_by_identity = _identity_payload_index(
         export_payload.get("results", []) if isinstance(export_payload, dict) else []
     )
-    usable_cv_job_ids = _usable_cv_job_ids(conn, run_id)
+    usable_cv_job_ids = _usable_cv_job_ids(conn, run_id, metadata_only=True)
     results_by_job: dict[str, dict[str, sqlite3.Row]] = {}
     for result_row in result_rows:
         results_by_job.setdefault(str(result_row["run_job_id"]), {})[
             str(result_row["stage_id"])
         ] = result_row
+    if selection_context is not None:
+        selection_context.update({
+            "run_id": run_id,
+            "jobs_by_id": {str(row["run_job_id"]): row for row in jobs},
+            "results_by_job": results_by_job,
+            "structured_by_identity": structured_by_identity,
+            "export_by_identity": export_by_identity,
+            "usable_cv_job_ids": usable_cv_job_ids,
+            "run_payload": export_payload,
+        })
+    cv_outcomes = _cv_outcome_totals(
+        conn,
+        run_id,
+        jobs,
+        results_by_job,
+        usable_cv_job_ids,
+    )
     normalized_search = search.strip().casefold()
     selected_ids: list[str] = []
     sort_fields: dict[str, tuple[float | None, str, str]] = {}
@@ -14742,7 +14827,105 @@ def _select_run_job_ids(
                 sort_fields[job_id][2],
             )
         )
+    totals["cv_outcomes"] = cv_outcomes
     return selected_ids, totals
+
+
+def _cv_outcome_totals(
+    conn: sqlite3.Connection,
+    run_id: str,
+    jobs: list[sqlite3.Row],
+    results_by_job: dict[str, dict[str, sqlite3.Row]],
+    usable_cv_job_ids: set[str],
+) -> dict[str, int]:
+    outcomes = {
+        key: 0
+        for key in (
+            "total", "passed", "rejected", "skipped", "accepted", "review_required",
+            "pdf_failed", "failed", "analysis_only", "running",
+        )
+    }
+    if not jobs:
+        return outcomes
+    job_ids = [str(row["run_job_id"]) for row in jobs]
+    placeholders = ",".join("?" for _ in job_ids)
+    latest_cv = {
+        str(row["run_job_id"]): row
+        for row in conn.execute(
+            f"""SELECT v.run_job_id, v.generation_status, v.pdf_status
+                FROM cv_versions v
+                WHERE v.run_job_id IN ({placeholders}) AND v.version_id=(
+                    SELECT latest.version_id FROM cv_versions latest
+                    WHERE latest.run_job_id=v.run_job_id
+                    ORDER BY latest.ordinal DESC, latest.created_at DESC, latest.version_id DESC LIMIT 1
+                )""",
+            job_ids,
+        ).fetchall()
+    }
+    outcomes["total"] = len(jobs)
+    for job in jobs:
+        job_id = str(job["run_job_id"])
+        stages = results_by_job.get(job_id, {})
+        generation = stages.get("cv-generation")
+        analysis = stages.get("cv-analysis")
+        selected = generation
+        if selected is None or (
+            str(selected["status"]) == JobStageStatus.PENDING.value
+            and analysis is not None
+        ):
+            selected = analysis or selected
+        result_status = str(selected["status"] or "pending") if selected is not None else "pending"
+        evidence = _json_dict(selected["evidence_json"]) if selected is not None else {}
+        result_bucket = _job_result_bucket(
+            result_status,
+            run_job_id=job_id,
+            evidence=evidence,
+            usable_cv_job_ids=usable_cv_job_ids,
+        )
+        cv_not_reached = generation is None and analysis is None and any(
+            stage_id in {"shortlisting", "ranking"}
+            and str(stage_row["status"]) == JobStageStatus.SKIPPED.value
+            for stage_id, stage_row in stages.items()
+        )
+        cv_row = latest_cv.get(job_id)
+        generation_status = str(cv_row["generation_status"] or "") if cv_row is not None else ""
+        pdf_status = str(cv_row["pdf_status"] or "") if cv_row is not None else ""
+        review_required = result_status == JobStageStatus.REVIEW_REQUIRED.value or generation_status == "review_required"
+        is_failed = result_status in {"failed", "rejected", "blocked"} or generation_status in {
+            "generation_failed", "validation_failed", "persistence_failed",
+        }
+        if result_status in {"running", "queued", "cancelling"} or generation_status in {"running", "queued", "cancelling"}:
+            category, bucket = "running", None
+        elif result_status == "skipped":
+            category, bucket = "skipped", None
+        elif cv_not_reached:
+            category, bucket = "skipped", None
+        elif result_status == "pdf_failed" or generation_status == "pdf_failed":
+            category, bucket = "pdf_failed", "passed"
+        elif review_required:
+            category = "review_required"
+            bucket = "passed" if job_id in usable_cv_job_ids or result_bucket is ResultBucket.PASSED else "rejected"
+        elif is_failed:
+            category, bucket = "failed", "rejected"
+        elif pdf_status == "failed":
+            category, bucket = "pdf_failed", "passed"
+        elif result_status in {"generated", "accepted"} or generation_status == "generated" or job_id in usable_cv_job_ids:
+            category, bucket = "accepted", "passed"
+        elif result_status == "pending":
+            category, bucket = "running", None
+        elif selected is not None and str(selected["stage_id"]) == "cv-analysis":
+            category = "analysis_only"
+            bucket = "rejected" if result_bucket is ResultBucket.REJECTED else "passed"
+        elif result_bucket is ResultBucket.PASSED or result_status == "passed":
+            category, bucket = "accepted", "passed"
+        elif result_bucket is ResultBucket.REJECTED:
+            category, bucket = "failed", "rejected"
+        else:
+            category, bucket = "running", None
+        outcomes[category] += 1
+        if bucket in {"passed", "rejected"}:
+            outcomes[bucket] += 1
+    return outcomes
 
 
 def _hydrate_run_job_ids(
@@ -14751,18 +14934,25 @@ def _hydrate_run_job_ids(
     run_job_ids: list[str],
     *,
     stage: str | None = None,
+    selection_context: dict[str, Any] | None = None,
+    legacy_draft_fallback: bool = False,
 ) -> list[dict[str, Any]]:
     if not run_job_ids:
         return []
     placeholders = ",".join("?" for _ in run_job_ids)
-    jobs = conn.execute(
-        f"SELECT * FROM run_jobs WHERE run_id=? AND run_job_id IN ({placeholders})",
-        (run_id, *run_job_ids),
-    ).fetchall()
-    result_rows = conn.execute(
-        f"SELECT r.* FROM run_job_stage_results r WHERE r.run_job_id IN ({placeholders})",
-        run_job_ids,
-    ).fetchall()
+    selected_context = (
+        selection_context
+        if selection_context is not None and selection_context.get("run_id") == run_id
+        else None
+    )
+    jobs = (
+        [selected_context["jobs_by_id"][job_id] for job_id in run_job_ids if job_id in selected_context["jobs_by_id"]]
+        if selected_context is not None
+        else conn.execute(
+            f"SELECT * FROM run_jobs WHERE run_id=? AND run_job_id IN ({placeholders})",
+            (run_id, *run_job_ids),
+        ).fetchall()
+    )
     bookmark_rows = conn.execute(
         f"SELECT * FROM bookmarks WHERE run_id=? AND run_job_id IN ({placeholders})",
         (run_id, *run_job_ids),
@@ -14771,22 +14961,43 @@ def _hydrate_run_job_ids(
         f"SELECT * FROM run_job_interest WHERE run_job_id IN ({placeholders})",
         run_job_ids,
     ).fetchall()
-    run_row = conn.execute(
+    run_row = None if selected_context is not None else conn.execute(
         "SELECT compatibility_json FROM pipeline_runs WHERE run_id=?", (run_id,)
     ).fetchone()
-    structured_by_identity = _run_structured_payloads(conn, run_id)
-    usable_cv_job_ids = _usable_cv_job_ids(conn, run_id)
-    results_by_job: dict[str, dict[str, sqlite3.Row]] = {}
-    for result_row in result_rows:
-        results_by_job.setdefault(str(result_row["run_job_id"]), {})[str(result_row["stage_id"])] = result_row
+    structured_by_identity = (
+        selected_context["structured_by_identity"]
+        if selected_context is not None else _run_structured_payloads(conn, run_id)
+    )
+    usable_cv_job_ids = (
+        selected_context["usable_cv_job_ids"]
+        if selected_context is not None else _usable_cv_job_ids(conn, run_id, metadata_only=True)
+    )
+    if selected_context is not None:
+        results_by_job = {
+            job_id: selected_context["results_by_job"].get(job_id, {})
+            for job_id in run_job_ids
+        }
+    else:
+        result_rows = conn.execute(
+            f"SELECT r.* FROM run_job_stage_results r WHERE r.run_job_id IN ({placeholders})",
+            run_job_ids,
+        ).fetchall()
+        results_by_job: dict[str, dict[str, sqlite3.Row]] = {}
+        for result_row in result_rows:
+            results_by_job.setdefault(str(result_row["run_job_id"]), {})[
+                str(result_row["stage_id"])
+            ] = result_row
     bookmarks = {str(row["run_job_id"]): dict(row) for row in bookmark_rows}
     interests = {str(row["run_job_id"]): dict(row) for row in interest_rows}
-    run_compatibility = _decode_json_or_none(run_row["compatibility_json"]) if run_row else None
-    run_payload = _decode_json_or_none(
-        run_compatibility.get("results_export_json")
-        if isinstance(run_compatibility, dict)
-        else None
-    )
+    if selected_context is not None:
+        run_payload = selected_context["run_payload"]
+    else:
+        run_compatibility = _decode_json_or_none(run_row["compatibility_json"]) if run_row else None
+        run_payload = _decode_json_or_none(
+            run_compatibility.get("results_export_json")
+            if isinstance(run_compatibility, dict)
+            else None
+        )
     export_by_identity = _identity_payload_index(
         run_payload.get("results", []) if isinstance(run_payload, dict) else []
     )
@@ -14808,7 +15019,6 @@ def _hydrate_run_job_ids(
         job_row = jobs_by_id.get(run_job_id)
         if job_row is None:
             continue
-        cv_state = _cv_publication_state(conn, run_job_id)
         job_results = results_by_job.get(run_job_id, {})
         selected_result = None
         selected_category = None
@@ -14831,6 +15041,14 @@ def _hydrate_run_job_ids(
             selected_result, selected_evidence = result_row, evidence
             selected_category = "skipped" if str(result_row["status"]) == JobStageStatus.SKIPPED.value and bucket is None else bucket.value if bucket is not None else None
             break
+        cv_state = _cv_publication_state(
+            conn,
+            run_job_id,
+            legacy_draft_fallback=(legacy_draft_fallback or (
+                str(selected_result["status"] if selected_result is not None else "")
+                == JobStageStatus.REVIEW_REQUIRED.value
+            )),
+        )
         skills = _normalise_job_skill_values(json.loads(str(job_row["skills_json"] or "[]")))
         source_snapshot = json.loads(str(job_row["source_snapshot_json"]))
         job_identity = _run_job_identity(job_row, source_snapshot)
@@ -14930,6 +15148,7 @@ def query_run_jobs(
         conn.row_factory = sqlite3.Row
         _require_control_plane_schema(conn)
         conn.execute("BEGIN")
+        selection_context: dict[str, Any] = {}
         matching_ids, totals = _select_run_job_ids(
             conn,
             run_id,
@@ -14939,13 +15158,21 @@ def query_run_jobs(
             sort=sort,
             job_title_include=job_title_include,
             job_title_exclude=job_title_exclude,
+            selection_context=selection_context,
         )
         offset = (page_number - 1) * page_size
         page_ids = matching_ids[offset:offset + page_size]
-        rows = _hydrate_run_job_ids(conn, run_id, page_ids, stage=stage)
+        rows = _hydrate_run_job_ids(
+            conn,
+            run_id,
+            page_ids,
+            stage=stage,
+            selection_context=selection_context,
+        )
     return {
         "items": rows,
         "total": len(matching_ids),
+        "cv_outcomes": totals["cv_outcomes"],
         "total_evaluated": totals["passed"] + totals["rejected"] + totals["skipped"],
         "passed": totals["passed"],
         "rejected": totals["rejected"],
@@ -14963,7 +15190,10 @@ def get_run_job(run_id: str, run_job_id: str) -> dict[str, Any] | None:
             "SELECT 1 FROM run_jobs WHERE run_id=? AND run_job_id=?",
             (run_id, run_job_id),
         ).fetchone()
-        return _hydrate_run_job_ids(conn, run_id, [run_job_id])[0] if row else None
+        # Bound the legacy draft-artifact inventory check to this single-job lookup.
+        return _hydrate_run_job_ids(
+            conn, run_id, [run_job_id], legacy_draft_fallback=True
+        )[0] if row else None
 
 
 _RUN_JOB_EXPORT_HYDRATION_BATCH_SIZE = 200
@@ -15262,40 +15492,67 @@ def _cv_projection(
     return item
 
 
-def _cv_publication_state(conn: sqlite3.Connection, run_job_id: str) -> dict[str, Any]:
+def _cv_publication_state(
+    conn: sqlite3.Connection,
+    run_job_id: str,
+    *,
+    legacy_draft_fallback: bool = False,
+) -> dict[str, Any]:
     rows = conn.execute(
-        f"SELECT {_CV_VERSION_PROJECTION_COLUMNS}, content_blob FROM cv_versions "
+        "SELECT version_id, ordinal, generation_status, created_at, content_length, "
+        "content_checksum, quality_warnings_json, pdf_status, pdf_content_length, "
+        "pdf_content_checksum FROM cv_versions "
         "WHERE run_job_id=? ORDER BY ordinal DESC, created_at DESC, version_id DESC",
         (run_job_id,),
     ).fetchall()
     accepted_version_id = None
     latest_status = str(rows[0]["generation_status"] or "") if rows else None
-    has_archive_artifact = False
+    has_archive_artifact = any(
+        (int(row["content_length"] or 0) > 0 and bool(row["content_checksum"]))
+        or (int(row["pdf_content_length"] or 0) > 0 and bool(row["pdf_content_checksum"]))
+        for row in rows
+    )
     accepted_pdf_valid = False
     for row in rows:
         status = str(row["generation_status"] or "")
-        markdown = bytes(row["content_blob"] or b"")
-        md_valid = (
+        md_available = (
             status in {"generated", "review_required", "pdf_failed"}
-            and bool(markdown)
-            and int(row["content_length"] or -1) == len(markdown)
-            and str(row["content_checksum"] or "") == hashlib.sha256(markdown).hexdigest()
+            and int(row["content_length"] or 0) > 0
+            and bool(row["content_checksum"])
         )
-        projection = _cv_projection(conn, row, load_related=False)
-        pdf = bytes(row["pdf_content_blob"] or b"")
-        pdf_valid = (
-            bool(pdf)
-            and int(row["pdf_content_length"] or -1) == len(pdf)
-            and str(row["pdf_content_checksum"] or "") == hashlib.sha256(pdf).hexdigest()
-            and projection.get("evidence_state") == "passed"
+        quality = _decode_json_or_none(row["quality_warnings_json"])
+        render_proof = quality.get("render_proof") if isinstance(quality, dict) else None
+        renderer_identity = quality.get("renderer_identity") if isinstance(quality, dict) else None
+        if not isinstance(renderer_identity, dict) and isinstance(render_proof, dict):
+            renderer_identity = {
+                "template_sha256": render_proof.get("template_sha256"),
+                "render_config_fingerprint": render_proof.get("render_config_fingerprint"),
+                "renderer_contract_version": render_proof.get("renderer_contract_version"),
+            }
+        pdf_available = (
+            int(row["pdf_content_length"] or 0) > 0
+            and bool(row["pdf_content_checksum"])
+            and isinstance(render_proof, dict)
+            and isinstance(renderer_identity, dict)
+            and render_proof.get("render_status") == "pass"
+            and render_proof.get("renderer_status") == "rendered"
+            and render_proof.get("page_count") == 1
+            and render_proof.get("page_fit_status") == "pass"
+            and render_proof.get("artifact_checksum") == row["pdf_content_checksum"]
+            and render_proof.get("content_sha256") == row["content_checksum"]
+            and render_proof.get("template_sha256") == renderer_identity.get("template_sha256")
+            and render_proof.get("render_config_fingerprint") == renderer_identity.get("render_config_fingerprint")
+            and render_proof.get("renderer_contract_version") == renderer_identity.get("renderer_contract_version")
         )
-        has_archive_artifact = has_archive_artifact or md_valid or pdf_valid
-        if accepted_version_id is None and status in {"generated", "pdf_failed"} and md_valid:
+        if accepted_version_id is None and status in {"generated", "pdf_failed"} and md_available:
             accepted_version_id = str(row["version_id"])
-            accepted_pdf_valid = pdf_valid
-    run_row = conn.execute(
-        "SELECT run_id FROM run_jobs WHERE run_job_id=?", (run_job_id,)
-    ).fetchone()
+            accepted_pdf_valid = pdf_available
+    if not rows and legacy_draft_fallback:
+        run_row = conn.execute(
+            "SELECT run_id FROM run_jobs WHERE run_job_id=?", (run_job_id,)
+        ).fetchone()
+    else:
+        run_row = None
     if run_row is not None:
         artifact_root = Path("artifacts").resolve()
         job_artifact_root = (

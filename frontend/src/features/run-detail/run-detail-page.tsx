@@ -16,6 +16,8 @@ import {
   fetchRunJobs,
   extractRequiredJobSkills,
   fetchRunEvents,
+  reconcileRun,
+  recoverRunEvents,
   cancelRun,
   archiveRun,
   unarchiveRun,
@@ -50,8 +52,10 @@ import {
   DEFAULT_PAGINATION_CONCURRENCY,
   VISIBLE_PIPELINE_STAGES,
   CvMergedPopulationResult,
+  CvOutcomeBreakdown,
   ProjectedRunJobItem,
   fetchAllPaginatedItems,
+  parseCvOutcomeBreakdown,
   projectVisibleProgress,
   projectVisibleStages,
   resolveVisibleDefaultResultsStage,
@@ -95,8 +99,65 @@ const statusMap: Record<string, { variant: StatusVariant; label: string }> = {
 
 const PAGE_SIZE_OPTIONS = [10, 20, 50];
 export const RESULTS_FILTER_DEBOUNCE_MS = 1000;
-const MAX_EVENT_PAGE_DRAIN = 100;
 const CV_POPULATION_PAGE_SIZE = 50;
+const RECONCILE_THROTTLE_MS = 30_000;
+const RECOVER_EVENTS_COOLDOWN_MS = 30_000;
+const QUEUED_ORPHAN_ELIGIBLE_MS = 10_000;
+const RUNNING_ORPHAN_ELIGIBLE_MS = 300_000;
+
+export function isRunOrphanReconcileEligible(
+  run: PipelineRunResource | null | undefined,
+  nowMs = Date.now()
+): boolean {
+  if (!run) return false;
+  if (run.backend_status !== "queued" && run.backend_status !== "running") {
+    return false;
+  }
+  const anchorRaw =
+    run.backend_status === "running"
+      ? run.started_at || run.created_at
+      : run.created_at;
+  if (!anchorRaw) return false;
+  const anchorMs = Date.parse(anchorRaw);
+  if (!Number.isFinite(anchorMs)) return false;
+  const eligibleAfterMs =
+    run.backend_status === "running"
+      ? RUNNING_ORPHAN_ELIGIBLE_MS
+      : QUEUED_ORPHAN_ELIGIBLE_MS;
+  return nowMs - anchorMs >= eligibleAfterMs;
+}
+
+export function mergeRunEvents(
+  existing: RunEventRecord[],
+  incoming: RunEventRecord[]
+): RunEventRecord[] {
+  const byId = new Map<string, RunEventRecord>();
+  for (const ev of existing) {
+    if (ev?.event_id) {
+      byId.set(ev.event_id, ev);
+    }
+  }
+  for (const ev of incoming) {
+    if (ev?.event_id) {
+      byId.set(ev.event_id, ev);
+    }
+  }
+  const merged = Array.from(byId.values());
+  merged.sort((a, b) => {
+    const rawA = String(a.time || (a as any).recorded_at || "");
+    const rawB = String(b.time || (b as any).recorded_at || "");
+    const msA = Date.parse(rawA);
+    const msB = Date.parse(rawB);
+    if (Number.isFinite(msA) && Number.isFinite(msB)) {
+      if (msA !== msB) return msA - msB;
+    } else if (rawA !== rawB) {
+      return rawA < rawB ? -1 : 1;
+    }
+    if (a.event_id === b.event_id) return 0;
+    return a.event_id < b.event_id ? -1 : 1;
+  });
+  return merged;
+}
 
 export function getCvStageStateKey(run: PipelineRunResource | null | undefined): string {
   if (!run) return "";
@@ -167,6 +228,29 @@ export async function loadMergedCvJobsPage(
     signal: options.signal,
   });
 
+  const serverBreakdown = parseCvOutcomeBreakdown(response.meta?.cv_outcomes);
+  if (serverBreakdown !== null) {
+    return {
+      population: response.data || [],
+      breakdown: serverBreakdown,
+      response: {
+        ...response,
+        meta: response.meta ?? {
+          run_id: runId,
+          stage: "cv-generation",
+          result_bucket: options.resultBucket,
+          search: options.search,
+          total_evaluated: serverBreakdown.total,
+          cv_outcomes: serverBreakdown,
+          passed: serverBreakdown.passed,
+          rejected: serverBreakdown.rejected,
+          skipped: serverBreakdown.skipped,
+        },
+      },
+      fromMetaOutcomes: true,
+    };
+  }
+
   const isUnfiltered =
     options.resultBucket === "all" &&
     !options.search.trim() &&
@@ -206,6 +290,7 @@ export async function loadMergedCvJobsPage(
         skipped: breakdown.skipped,
       },
     },
+    fromMetaOutcomes: false,
   };
 }
 
@@ -325,6 +410,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
       ? { key: getCvStageStateKey(initialRun), jobs: initialJobs, authoritative: false }
       : null
   );
+  const [cvBreakdown, setCvBreakdown] = useState<CvOutcomeBreakdown | null>(null);
   const [jobsLoading, setJobsLoading] = useState(false);
   const [jobsError, setJobsError] = useState<string | null>(null);
   const [jobsPage, setJobsPage] = useState(1);
@@ -343,8 +429,34 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
 
   // Events / Console State
   const [events, setEvents] = useState<RunEventRecord[]>([]);
+  const [eventsLoading, setEventsLoading] = useState(true);
+  const [eventsHasLoaded, setEventsHasLoaded] = useState(false);
+  const [eventsRefreshing, setEventsRefreshing] = useState(false);
+  const [eventsError, setEventsError] = useState<string | null>(null);
+  const [hasMoreBefore, setHasMoreBefore] = useState(false);
+  const [loadingOlderEvents, setLoadingOlderEvents] = useState(false);
+  const [olderEventsError, setOlderEventsError] = useState<string | null>(null);
+  const [eventsTotalCount, setEventsTotalCount] = useState<number | undefined>(undefined);
+  const [pendingRecoveryCount, setPendingRecoveryCount] = useState(0);
+  const [integrityConflictsCount, setIntegrityConflictsCount] = useState(0);
+  const [recoveringEvents, setRecoveringEvents] = useState(false);
   const [finalRefreshError, setFinalRefreshError] = useState<string | null>(null);
-  const eventCursorRef = useRef<string | null>(null);
+
+  const afterCursorRef = useRef<string | null>(null);
+  const beforeCursorRef = useRef<string | null>(null);
+  const hasMoreBeforeRef = useRef(false);
+  const olderLoadedRef = useRef(false);
+  const eventsRef = useRef<RunEventRecord[]>([]);
+  eventsRef.current = events;
+  const eventsHasLoadedRef = useRef(false);
+  const eventsLoadingRef = useRef(false);
+  const lastEventTotalCountRef = useRef<number | null>(null);
+  const lastPendingRecoveryCountRef = useRef(0);
+  const lastRecoveryAttemptAtRef = useRef(0);
+  const recoveryInFlightRef = useRef(false);
+  const lastReconcileAtRef = useRef(0);
+  const wasNonTerminalRef = useRef(Boolean(initialRun && !isTerminalRunStatus(initialRun.backend_status)));
+  const loadedJobsQueryKeyRef = useRef<string | null>(null);
   const pollTimerRef = useRef<number | null>(null);
   const searchDebounceRef = useRef<number | null>(null);
   const detailRequestIdRef = useRef(0);
@@ -354,6 +466,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
   const jobsAbortRef = useRef<AbortController | null>(null);
   const eventsRequestIdRef = useRef(0);
   const eventsSessionRef = useRef(0);
+  const olderEventsAbortRef = useRef<AbortController | null>(null);
   const pollInFlightRef = useRef(false);
   const mountedRef = useRef(true);
   const eventsAbortRef = useRef<AbortController | null>(null);
@@ -391,6 +504,9 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
       cvPopulationStateRef.current = null;
       setCvPopulationState(null);
     }
+    if (nextRun && !isTerminalRunStatus(nextRun.backend_status)) {
+      wasNonTerminalRef.current = true;
+    }
     if (!nextRun || !isTerminalRunStatus(nextRun.backend_status)) {
       terminalFinalizedRef.current = false;
       finalJobsCompleteRef.current = false;
@@ -398,11 +514,14 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
     }
   }, []);
   const clearStaleJobsState = useCallback(
-    (options?: { clearPopulation?: boolean; clearError?: boolean }) => {
+    (options?: { clearPopulation?: boolean; clearError?: boolean; clearBreakdown?: boolean }) => {
       setJobs([]);
       setJobsTotal(0);
       setJobsMeta(null);
       setSelectedJobIds([]);
+      if (options?.clearBreakdown) {
+        setCvBreakdown(null);
+      }
       if (options?.clearPopulation) {
         cvPopulationStateRef.current = null;
         setCvPopulationState(null);
@@ -414,6 +533,21 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
     []
   );
   const cvStageStateKey = useMemo(() => getCvStageStateKey(run), [run]);
+  const currentJobsQueryKey = useMemo(
+    () =>
+      buildRunJobsQueryKey(
+        runId,
+        stageFilter,
+        resultBucketFilter,
+        activeJobSearch,
+        jobSort,
+        jobsPage,
+        jobsPageSize,
+        activeJobTitleInclude,
+        activeJobTitleExclude
+      ),
+    [runId, stageFilter, resultBucketFilter, activeJobSearch, jobSort, jobsPage, jobsPageSize, activeJobTitleInclude, activeJobTitleExclude]
+  );
   const runReady = shouldLoadRunJobs(run);
 
   useEffect(() => {
@@ -434,25 +568,52 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
       detailAbortRef.current?.abort();
       jobsAbortRef.current?.abort();
       eventsAbortRef.current?.abort();
+      olderEventsAbortRef.current?.abort();
       pollAbortRef.current?.abort();
     };
   }, []);
 
-  // Debounce search input and reset page to 1
+  // Debounce search input and reset page to 1 only when active filter values change
   useEffect(() => {
     if (searchDebounceRef.current) {
       clearTimeout(searchDebounceRef.current);
     }
     searchDebounceRef.current = window.setTimeout(() => {
-      setActiveJobSearch(jobSearch.trim());
-      setActiveJobTitleInclude(parsePipelineResultTitleFilters(jobTitleInclude));
-      setActiveJobTitleExclude(parsePipelineResultTitleFilters(jobTitleExclude));
-      setJobsPage(1);
+      const nextSearch = jobSearch.trim();
+      const nextInclude = parsePipelineResultTitleFilters(jobTitleInclude);
+      const nextExclude = parsePipelineResultTitleFilters(jobTitleExclude);
+      let changed = false;
+      setActiveJobSearch((prev) => {
+        if (prev === nextSearch) return prev;
+        changed = true;
+        return nextSearch;
+      });
+      setActiveJobTitleInclude((prev) => {
+        if (prev.length === nextInclude.length && prev.every((v, i) => v === nextInclude[i])) {
+          return prev;
+        }
+        changed = true;
+        return nextInclude;
+      });
+      setActiveJobTitleExclude((prev) => {
+        if (prev.length === nextExclude.length && prev.every((v, i) => v === nextExclude[i])) {
+          return prev;
+        }
+        changed = true;
+        return nextExclude;
+      });
+      if (changed) {
+        setJobsPage(1);
+      }
     }, RESULTS_FILTER_DEBOUNCE_MS);
     return () => {
       if (searchDebounceRef.current) clearTimeout(searchDebounceRef.current);
     };
   }, [jobSearch, jobTitleInclude, jobTitleExclude]);
+
+  const loadRecentEventsRef = useRef<
+    (options?: { isInitial?: boolean; session?: number; signal?: AbortSignal }) => Promise<RunEventsPage | null>
+  >(async () => null);
 
   // Load main run detail
   const loadRunDetail = useCallback(async (
@@ -482,6 +643,9 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
         stageFilterInitializedRef.current = true;
       }
       setError(null);
+      if (isInitial && !eventsHasLoadedRef.current && !eventsLoadingRef.current) {
+        void loadRecentEventsRef.current({ isInitial: true, session: eventsSessionRef.current });
+      }
       if (
         !isInitial &&
         !stageDidInitialize &&
@@ -494,7 +658,12 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
       return true;
     } catch (err: any) {
       if (!ownsRequest() || err?.name === "AbortError") return false;
-      setError(err.message || "Failed to load run details.");
+      setError(
+        getApiErrorMessage(
+          err,
+          isInitial ? "Failed to load run details." : "Failed to refresh run details."
+        )
+      );
       return false;
     } finally {
       if (isInitial && ownsRequest()) setLoading(false);
@@ -522,6 +691,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
         activeJobTitleInclude,
         activeJobTitleExclude
       );
+      const isSameQueryRefresh = loadedJobsQueryKeyRef.current === queryKey;
 
       if (jobsAbortRef.current) {
         jobsAbortRef.current.abort();
@@ -531,6 +701,9 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
 
       const requestId = ++jobsRequestIdRef.current;
       jobsKeyRef.current = queryKey;
+      if (!isSameQueryRefresh) {
+        clearStaleJobsState({ clearBreakdown: stageFilter !== "cv-generation" });
+      }
       if (!quiet) setJobsLoading(true);
       if (!quiet) setJobsError(null);
 
@@ -547,6 +720,8 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
 
         let res: Awaited<ReturnType<typeof fetchRunJobs>>;
         let fullCvPopulation: ProjectedRunJobItem[] | null = null;
+        let usedMetaOutcomes = false;
+        let resolvedCvBreakdown: CvOutcomeBreakdown | null = null;
         if (stageFilter === "cv-generation") {
           const merged = await loadMergedCvJobsPage(runId, {
             page: targetPage,
@@ -561,6 +736,8 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
           });
           res = merged.response;
           fullCvPopulation = merged.population;
+          usedMetaOutcomes = Boolean(merged.fromMetaOutcomes);
+          resolvedCvBreakdown = merged.breakdown;
         } else {
           res = await fetchRunJobs(runId, {
             page: targetPage,
@@ -573,6 +750,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
             job_title_exclude: activeJobTitleExclude,
             signal: controller?.signal,
           });
+          resolvedCvBreakdown = parseCvOutcomeBreakdown(res.meta?.cv_outcomes);
         }
 
         // Stale response rejection: only latest request identity may update jobs state
@@ -580,19 +758,30 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
           return false;
         }
 
-        if (fullCvPopulation !== null) {
-          const latestCvStageKey = getCvStageStateKey(runRef.current);
-          if (latestCvStageKey === queryCvStageKey) {
-            const nextCvState: CvPopulationCacheState = {
-              key: queryCvStageKey,
-              jobs: fullCvPopulation,
-              authoritative: true,
-            };
-            cvPopulationStateRef.current = nextCvState;
-            setCvPopulationState(nextCvState);
-          } else {
+        loadedJobsQueryKeyRef.current = queryKey;
+        if (resolvedCvBreakdown !== null) {
+          setCvBreakdown(resolvedCvBreakdown);
+        } else if (stageFilter === "cv-generation") {
+          setCvBreakdown(null);
+        }
+        if (stageFilter === "cv-generation") {
+          if (usedMetaOutcomes) {
             cvPopulationStateRef.current = null;
             setCvPopulationState(null);
+          } else if (fullCvPopulation !== null) {
+            const latestCvStageKey = getCvStageStateKey(runRef.current);
+            if (latestCvStageKey === queryCvStageKey) {
+              const nextCvState: CvPopulationCacheState = {
+                key: queryCvStageKey,
+                jobs: fullCvPopulation,
+                authoritative: true,
+              };
+              cvPopulationStateRef.current = nextCvState;
+              setCvPopulationState(nextCvState);
+            } else {
+              cvPopulationStateRef.current = null;
+              setCvPopulationState(null);
+            }
           }
         }
         setJobs(res.data || []);
@@ -615,10 +804,16 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
         }
         return true;
       } catch (err: any) {
-        // Background tolerance
         if (mountedRef.current && requestId === jobsRequestIdRef.current && jobsKeyRef.current === queryKey && err?.name !== "AbortError") {
-          clearStaleJobsState({ clearPopulation: true });
-          setJobsError(err?.message || "Failed to load jobs.");
+          if (!isSameQueryRefresh) {
+            clearStaleJobsState({ clearPopulation: true, clearBreakdown: true });
+          }
+          setJobsError(
+            getApiErrorMessage(
+              err,
+              isSameQueryRefresh ? "Failed to refresh jobs." : "Failed to load jobs."
+            )
+          );
         }
         return false;
       } finally {
@@ -627,66 +822,226 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
         }
       }
     },
-    [runId, jobsPage, jobsPageSize, stageFilter, resultBucketFilter, activeJobSearch, jobSort, activeJobTitleInclude, activeJobTitleExclude]
+    [runId, jobsPage, jobsPageSize, stageFilter, resultBucketFilter, activeJobSearch, jobSort, activeJobTitleInclude, activeJobTitleExclude, clearStaleJobsState]
   );
   loadJobsRef.current = loadJobs;
 
-  // Poll events without reloading page
-  const pollEvents = useCallback(async (
-    signal?: AbortSignal,
-    session = eventsSessionRef.current
-  ): Promise<RunEventsPage | null> => {
+  const recoverPendingEvents = useCallback(async (
+    session = eventsSessionRef.current,
+    options?: { force?: boolean }
+  ): Promise<boolean> => {
+    if (recoveryInFlightRef.current) return false;
+    const now = Date.now();
+    if (!options?.force && now - lastRecoveryAttemptAtRef.current < RECOVER_EVENTS_COOLDOWN_MS) {
+      return false;
+    }
+    recoveryInFlightRef.current = true;
+    lastRecoveryAttemptAtRef.current = now;
+    setRecoveringEvents(true);
+    try {
+      const prevPending = lastPendingRecoveryCountRef.current;
+      const recoveryRes = await recoverRunEvents(runId);
+      if (!mountedRef.current || session !== eventsSessionRef.current) return false;
+      lastPendingRecoveryCountRef.current = recoveryRes.pending;
+      setPendingRecoveryCount(recoveryRes.pending);
+      if (recoveryRes.recovered > 0 || recoveryRes.pending < prevPending) {
+        await loadRecentEventsRef.current({ isInitial: false, session });
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    } finally {
+      recoveryInFlightRef.current = false;
+      if (mountedRef.current) {
+        setRecoveringEvents(false);
+      }
+    }
+  }, [runId]);
+
+  const applyEventResponseMetadata = useCallback((
+    eventsRes: RunEventsPage,
+    options: { updateBeforeCursor: boolean }
+  ): { freshCount: number; lateReplayDetected: boolean } => {
+    const existingIds = new Set(eventsRef.current.map((e) => e.event_id));
+    const incoming = eventsRes.events || [];
+    const freshCount = incoming.filter((e) => !existingIds.has(e.event_id)).length;
+    if (incoming.length > 0 || !eventsHasLoadedRef.current) {
+      setEvents((prev) => mergeRunEvents(prev, incoming));
+    }
+
+    if (options.updateBeforeCursor) {
+      const nextBefore = eventsRes.before_cursor ?? null;
+      const nextHasMoreBefore = Boolean(eventsRes.has_more_before && nextBefore);
+      beforeCursorRef.current = nextBefore;
+      hasMoreBeforeRef.current = nextHasMoreBefore;
+      setHasMoreBefore(nextHasMoreBefore);
+    }
+
+    afterCursorRef.current = retainEventCursor(
+      afterCursorRef.current,
+      eventsRes.after_cursor ?? eventsRes.next_cursor
+    );
+
+    const prevTotal = lastEventTotalCountRef.current;
+    const prevPending = lastPendingRecoveryCountRef.current;
+    const currPending = eventsRes.pending_recovery_count ?? 0;
+    const lateReplayDetected =
+      (prevTotal !== null && eventsRes.total_count > prevTotal + freshCount) ||
+      (prevPending > 0 && currPending < prevPending);
+
+    lastEventTotalCountRef.current = eventsRes.total_count;
+    lastPendingRecoveryCountRef.current = currPending;
+    eventsHasLoadedRef.current = true;
+    setEventsHasLoaded(true);
+    setEventsTotalCount(eventsRes.total_count);
+    setPendingRecoveryCount(currPending);
+    setIntegrityConflictsCount(eventsRes.integrity_conflicts);
+    setEventsError(null);
+
+    return { freshCount, lateReplayDetected };
+  }, []);
+
+  const loadRecentEvents = useCallback(async (options?: {
+    isInitial?: boolean;
+    session?: number;
+    signal?: AbortSignal;
+  }): Promise<RunEventsPage | null> => {
+    const isInitial = Boolean(options?.isInitial);
+    const session = options?.session ?? eventsSessionRef.current;
     const requestId = ++eventsRequestIdRef.current;
-    const requestCursor = eventCursorRef.current;
     const ownsRequest = () => (
       mountedRef.current &&
       session === eventsSessionRef.current &&
       requestId === eventsRequestIdRef.current
     );
     if (!ownsRequest()) return null;
-    try {
-      const eventsRes = await fetchRunEvents(runId, requestCursor, 100, signal);
-      if (!ownsRequest()) return null;
-      if (eventsRes.events && eventsRes.events.length > 0) {
-        setEvents((prev) => {
-          const existingIds = new Set(prev.map((e) => e.event_id));
-          const fresh = eventsRes.events.filter((e) => !existingIds.has(e.event_id));
-          return [...prev, ...fresh];
-        });
-      }
-      eventCursorRef.current = retainEventCursor(requestCursor, eventsRes.next_cursor);
-      return eventsRes;
-    } catch {
-      // Background poll failure tolerated
-      return null;
+    if (isInitial) {
+      eventsLoadingRef.current = true;
+      setEventsLoading(true);
+    } else {
+      setEventsRefreshing(true);
     }
-  }, [runId]);
+    try {
+      const eventsRes = await fetchRunEvents(
+        runId,
+        { direction: "before", limit: 100 },
+        100,
+        options?.signal
+      );
+      if (!ownsRequest()) return null;
+      applyEventResponseMetadata(eventsRes, {
+        updateBeforeCursor: isInitial || !olderLoadedRef.current,
+      });
+      if ((eventsRes.pending_recovery_count ?? 0) > 0) {
+        void recoverPendingEvents(session);
+      }
+      return eventsRes;
+    } catch (err: any) {
+      if (!ownsRequest() || err?.name === "AbortError") return null;
+      setEventsError(
+        getApiErrorMessage(
+          err,
+          eventsHasLoadedRef.current
+            ? "Failed to refresh console events."
+            : "Failed to load console events."
+        )
+      );
+      return null;
+    } finally {
+      if (isInitial) {
+        eventsLoadingRef.current = false;
+      }
+      if (ownsRequest()) {
+        setEventsLoading(false);
+        setEventsRefreshing(false);
+      }
+    }
+  }, [runId, applyEventResponseMetadata, recoverPendingEvents]);
+  loadRecentEventsRef.current = loadRecentEvents;
 
-  const drainEvents = useCallback(async (
-    signal: AbortSignal | undefined,
+  // Poll new events incrementally using the default after cursor when available,
+  // or refresh the recent window when exceeding the initial page without an after cursor.
+  const pollEvents = useCallback(async (
+    signal?: AbortSignal,
     session = eventsSessionRef.current
-  ) => {
-    let eventsRes = await pollEvents(signal, session);
-    let pagesDrained = 0;
-    while (
-      eventsRes &&
-      eventsRes.next_cursor != null &&
+  ): Promise<RunEventsPage | null> => {
+    if (!eventsHasLoadedRef.current) {
+      return loadRecentEvents({ isInitial: true, session, signal });
+    }
+    const requestId = ++eventsRequestIdRef.current;
+    const requestCursor = afterCursorRef.current;
+    const useBeforeFallback = requestCursor === null && hasMoreBeforeRef.current;
+    const ownsRequest = () => (
       mountedRef.current &&
       session === eventsSessionRef.current &&
-      pagesDrained < MAX_EVENT_PAGE_DRAIN
-    ) {
-      pagesDrained += 1;
-      eventsRes = await pollEvents(signal, session);
+      requestId === eventsRequestIdRef.current
+    );
+    if (!ownsRequest()) return null;
+    setEventsRefreshing(true);
+    try {
+      const eventsRes = useBeforeFallback
+        ? await fetchRunEvents(runId, { direction: "before", limit: 100 }, 100, signal)
+        : await fetchRunEvents(runId, requestCursor, 100, signal);
+      if (!ownsRequest()) return null;
+      const { lateReplayDetected } = applyEventResponseMetadata(eventsRes, {
+        updateBeforeCursor: useBeforeFallback && !olderLoadedRef.current,
+      });
+      if ((eventsRes.pending_recovery_count ?? 0) > 0) {
+        void recoverPendingEvents(session);
+      } else if (lateReplayDetected && !useBeforeFallback) {
+        await loadRecentEvents({ isInitial: false, session, signal });
+      }
+      return eventsRes;
+    } catch (err: any) {
+      if (!ownsRequest() || err?.name === "AbortError") return null;
+      setEventsError(getApiErrorMessage(err, "Failed to refresh console events."));
+      return null;
+    } finally {
+      if (ownsRequest()) {
+        setEventsRefreshing(false);
+      }
     }
-    return Boolean(eventsRes && eventsRes.next_cursor == null);
-  }, [pollEvents]);
+  }, [runId, loadRecentEvents, applyEventResponseMetadata, recoverPendingEvents]);
+
+  const loadOlderEvents = useCallback(async () => {
+    const cursor = beforeCursorRef.current;
+    if (!cursor || loadingOlderEvents) return;
+    const session = eventsSessionRef.current;
+    olderEventsAbortRef.current?.abort();
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    olderEventsAbortRef.current = controller;
+    setLoadingOlderEvents(true);
+    setOlderEventsError(null);
+    try {
+      const eventsRes = await fetchRunEvents(
+        runId,
+        { cursor, limit: 100, direction: "before" },
+        100,
+        controller?.signal
+      );
+      if (!mountedRef.current || session !== eventsSessionRef.current) return;
+      olderLoadedRef.current = true;
+      applyEventResponseMetadata(eventsRes, { updateBeforeCursor: true });
+      if ((eventsRes.pending_recovery_count ?? 0) > 0) {
+        void recoverPendingEvents(session);
+      }
+    } catch (err: any) {
+      if (!mountedRef.current || session !== eventsSessionRef.current || err?.name === "AbortError") return;
+      setOlderEventsError(getApiErrorMessage(err, "Failed to load older console events."));
+    } finally {
+      if (mountedRef.current && session === eventsSessionRef.current) {
+        setLoadingOlderEvents(false);
+      }
+    }
+  }, [runId, loadingOlderEvents, applyEventResponseMetadata, recoverPendingEvents]);
 
   const refreshPausedCheckpoint = useCallback(async () => {
     await Promise.all([
-      drainEvents(undefined, eventsSessionRef.current),
+      pollEvents(undefined, eventsSessionRef.current),
       loadJobs(undefined, undefined, true),
     ]);
-  }, [drainEvents, loadJobs]);
+  }, [pollEvents, loadJobs]);
 
   const finalizeTerminal = useCallback(async (session = finalizationSessionRef.current) => {
     if (!mountedRef.current || session !== finalizationSessionRef.current || terminalFinalizedRef.current) return;
@@ -705,11 +1060,11 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
 
     if (!finalEventsCompleteRef.current) {
       if (mountedRef.current && session === finalizationSessionRef.current) {
-        let complete = await drainEvents(undefined, eventsSessionRef.current);
-        if (!complete && mountedRef.current && session === finalizationSessionRef.current) {
-          complete = await drainEvents(undefined, eventsSessionRef.current);
+        let eventsRes = await pollEvents(undefined, eventsSessionRef.current);
+        if (!eventsRes && mountedRef.current && session === finalizationSessionRef.current) {
+          eventsRes = await pollEvents(undefined, eventsSessionRef.current);
         }
-        if (complete) finalEventsCompleteRef.current = true;
+        if (eventsRes) finalEventsCompleteRef.current = true;
         else failures.push("Events");
       }
     }
@@ -717,29 +1072,54 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
     if (mountedRef.current && session === finalizationSessionRef.current && failures.length > 0) {
       setFinalRefreshError(`Final refresh failed for ${failures.join(" and ")}.`);
     }
-  }, [drainEvents, loadJobs]);
+  }, [pollEvents, loadJobs]);
 
-  // Initial load: detail and initial events only (depends only on runId)
+  // Initial load: detail and initial newest bounded Console page only (depends only on runId)
   useEffect(() => {
     const detailSession = ++detailSessionRef.current;
     const eventsSession = ++eventsSessionRef.current;
     ++finalizationSessionRef.current;
     eventsAbortRef.current?.abort();
+    olderEventsAbortRef.current?.abort();
     const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
     eventsAbortRef.current = controller;
     terminalFinalizedRef.current = false;
     finalJobsCompleteRef.current = false;
     finalEventsCompleteRef.current = false;
-    eventCursorRef.current = null;
+    wasNonTerminalRef.current = Boolean(initialRun && !isTerminalRunStatus(initialRun.backend_status));
+    loadedJobsQueryKeyRef.current = null;
+    afterCursorRef.current = null;
+    beforeCursorRef.current = null;
+    hasMoreBeforeRef.current = false;
+    olderLoadedRef.current = false;
+    eventsHasLoadedRef.current = false;
+    eventsLoadingRef.current = true;
+    lastEventTotalCountRef.current = null;
+    lastPendingRecoveryCountRef.current = 0;
+    lastRecoveryAttemptAtRef.current = 0;
+    recoveryInFlightRef.current = false;
+    lastReconcileAtRef.current = 0;
     eventsRequestIdRef.current += 1;
     setEvents([]);
+    setEventsLoading(true);
+    setEventsHasLoaded(false);
+    setEventsRefreshing(false);
+    setEventsError(null);
+    setHasMoreBefore(false);
+    setLoadingOlderEvents(false);
+    setOlderEventsError(null);
+    setEventsTotalCount(undefined);
+    setPendingRecoveryCount(0);
+    setIntegrityConflictsCount(0);
+    setRecoveringEvents(false);
     setFinalRefreshError(null);
+    setCvBreakdown(null);
     updateRunState(initialRun || null);
     stageFilterInitializedRef.current = Boolean(initialRun);
     setStageFilter(resolveDefaultResultsStage(initialRun));
     setLoading(!initialRun);
     if (!initialJobs) {
-      clearStaleJobsState({ clearPopulation: true, clearError: true });
+      clearStaleJobsState({ clearPopulation: true, clearError: true, clearBreakdown: true });
       setJobsPage(1);
     } else {
       const initialCvState: CvPopulationCacheState | null =
@@ -754,7 +1134,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
     setActionNotice(null);
 
     void loadRunDetail(!initialRun, detailSession);
-    void pollEvents(controller?.signal, eventsSession);
+    void loadRecentEvents({ isInitial: true, session: eventsSession, signal: controller?.signal });
 
     return () => {
       detailSessionRef.current += 1;
@@ -766,9 +1146,10 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
       controller?.abort();
       detailAbortRef.current?.abort();
       eventsAbortRef.current?.abort();
+      olderEventsAbortRef.current?.abort();
       jobsAbortRef.current?.abort();
     };
-  }, [runId, loadRunDetail, pollEvents, updateRunState, clearStaleJobsState]);
+  }, [runId, loadRunDetail, loadRecentEvents, updateRunState, clearStaleJobsState]);
 
   // Jobs request owner: only this effect triggers jobs fetching on search/filter/page identity
   useEffect(() => {
@@ -777,10 +1158,12 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
   }, [loadJobs, runReady]);
 
   useEffect(() => {
-    if (run && isTerminal) void finalizeTerminal();
+    if (run && isTerminal && wasNonTerminalRef.current) {
+      void finalizeTerminal();
+    }
   }, [run, isTerminal, finalizeTerminal]);
 
-  // Single-flight polling loop for active runs; stops on terminal status or unmount
+  // Single-flight polling loop for active runs; stops on terminal/paused status or unmount
   useEffect(() => {
     const pollingSession = ++pollingSessionRef.current;
     if (pollTimerRef.current) {
@@ -798,8 +1181,21 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
       const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
       pollAbortRef.current = controller;
       try {
-        const updatedRun = await fetchRun(runId, controller?.signal);
+        const currentRun = runRef.current;
+        const now = Date.now();
+        const shouldReconcile =
+          isRunOrphanReconcileEligible(currentRun, now) &&
+          now - lastReconcileAtRef.current >= RECONCILE_THROTTLE_MS;
+        let updatedRun: PipelineRunResource;
+        if (shouldReconcile) {
+          lastReconcileAtRef.current = now;
+          const rec = await reconcileRun(runId, controller?.signal);
+          updatedRun = rec.run;
+        } else {
+          updatedRun = await fetchRun(runId, controller?.signal);
+        }
         if (!mountedRef.current || pollingSession !== pollingSessionRef.current) return;
+        setError(null);
         if (isTerminalRunStatus(updatedRun.backend_status)) {
           if (pollTimerRef.current) {
             clearInterval(pollTimerRef.current);
@@ -821,7 +1217,14 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
           invalidateCvPopulationCache();
         }
         await loadJobs(undefined, undefined, true);
-      } catch {
+      } catch (err: any) {
+        if (
+          mountedRef.current &&
+          pollingSession === pollingSessionRef.current &&
+          err?.name !== "AbortError"
+        ) {
+          setError(getApiErrorMessage(err, "Failed to refresh run details."));
+        }
       } finally {
         if (pollingSession === pollingSessionRef.current) {
           pollInFlightRef.current = false;
@@ -845,7 +1248,9 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
   const handleRefresh = useCallback(async () => {
     const refreshDetailRequestId = detailRequestIdRef.current + 1;
     invalidateCvPopulationCache();
-    const eventsPromise = pollEvents();
+    const eventsPromise = eventsHasLoadedRef.current
+      ? pollEvents(undefined, eventsSessionRef.current)
+      : loadRecentEvents({ isInitial: true, session: eventsSessionRef.current });
     await loadRunDetail(false, detailSessionRef.current, { skipJobsRefreshOnStageChange: true });
     if (!mountedRef.current || detailRequestIdRef.current !== refreshDetailRequestId) {
       await eventsPromise;
@@ -855,7 +1260,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
       eventsPromise,
       loadJobsRef.current(undefined, undefined, false, { forceRefreshPopulation: true }),
     ]);
-  }, [invalidateCvPopulationCache, pollEvents, loadRunDetail]);
+  }, [invalidateCvPopulationCache, pollEvents, loadRecentEvents, loadRunDetail]);
 
   // Handlers for actions
   const handleCancel = async () => {
@@ -1210,12 +1615,16 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
     () =>
       projectVisibleStages(run?.stages, {
         run,
+        cvBreakdown:
+          cvBreakdown && !(jobsError && loadedJobsQueryKeyRef.current !== currentJobsQueryKey)
+            ? cvBreakdown
+            : undefined,
         cvJobs:
           cvPopulationState && cvPopulationState.key === cvStageStateKey
             ? cvPopulationState.jobs
             : undefined,
       }),
-    [run, cvPopulationState, cvStageStateKey]
+    [run, cvBreakdown, jobsError, currentJobsQueryKey, cvPopulationState, cvStageStateKey]
   );
   const visibleProgress = useMemo(
     () => projectVisibleProgress(run, visibleStages),
@@ -1225,6 +1634,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
     () => visibleStages.find((st) => st.stage_id === "cv-generation") || null,
     [visibleStages]
   );
+  const hasLoadedCurrentQuery = loadedJobsQueryKeyRef.current === currentJobsQueryKey;
 
   if (loading) {
     return <LoadingState message="Loading run details..." />;
@@ -1236,9 +1646,15 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
         <Button variant="secondary" onClick={onBack} style={{ alignSelf: "flex-start" }}>
           ← Back to Runs
         </Button>
-        <div className="notice error" role="alert">
-          {error}
-        </div>
+        <ErrorState
+          title="Failed to load run details"
+          message={error}
+          actionLabel="Retry"
+          onRetry={() => {
+            void loadRunDetail(true, detailSessionRef.current);
+          }}
+          retrying={loading}
+        />
       </div>
     );
   }
@@ -1405,8 +1821,28 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
       )}
 
       {error && (
-        <div className="notice error" role="alert">
-          {error}
+        <div
+          className="notice error"
+          role="alert"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+            flexWrap: "wrap",
+          }}
+        >
+          <span>{error}</span>
+          <Button
+            size="compact"
+            variant="secondary"
+            onClick={() => {
+              void handleRefresh();
+            }}
+            disabled={actionInProgress}
+          >
+            Retry
+          </Button>
         </div>
       )}
 
@@ -1655,7 +2091,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
                     id,
                     label: id === "all" ? "Total Evaluated" : id === "passed" ? "Passed" : "Rejected",
                     count:
-                      jobsError || !jobsMeta
+                      (jobsError && !hasLoadedCurrentQuery) || !jobsMeta
                         ? undefined
                         : id === "all"
                         ? jobsMeta.total_evaluated
@@ -1701,7 +2137,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
           </div>
           {/* Run Panel with Selection Banner, Table, and Pagination */}
           <div className="run-panel" id="run-results-panel" role="tabpanel" aria-label="Pipeline results">
-            {stageFilter === "cv-generation" && cvStageProjection && !jobsError && !(jobsLoading && jobs.length === 0) && (
+            {stageFilter === "cv-generation" && cvStageProjection && !(jobsError && !hasLoadedCurrentQuery) && !(jobsLoading && !hasLoadedCurrentQuery) && (
               <div
                 className="cv-stage-summary"
                 role="status"
@@ -1756,9 +2192,9 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
               </div>
             )}
 
-            {jobsLoading && jobs.length === 0 ? (
+            {jobsLoading && !hasLoadedCurrentQuery ? (
               <LoadingState message="Loading jobs..." />
-            ) : jobsError && jobs.length === 0 ? (
+            ) : jobsError && !hasLoadedCurrentQuery ? (
               <ErrorState
                 title={stageFilter === "cv-generation" ? "Failed to load CV results" : "Failed to load pipeline jobs"}
                 message={jobsError}
@@ -2080,9 +2516,35 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
           <EventConsole
             events={events}
             isLive={isPollingActive}
-            onRefresh={pollEvents}
+            onRefresh={() => {
+              void pollEvents(undefined, eventsSessionRef.current);
+            }}
             runId={run.run_id}
             onDownloadDebugBundle={run.debug_bundle?.status === "available" ? handleDownloadDebugBundle : undefined}
+            loading={eventsLoading}
+            hasLoaded={eventsHasLoaded}
+            error={eventsError}
+            refreshing={eventsRefreshing}
+            onRetry={() => {
+              if (eventsHasLoadedRef.current) {
+                void pollEvents(undefined, eventsSessionRef.current);
+              } else {
+                void loadRecentEvents({ isInitial: true, session: eventsSessionRef.current });
+              }
+            }}
+            hasMoreBefore={hasMoreBefore}
+            loadingOlder={loadingOlderEvents}
+            olderError={olderEventsError}
+            onLoadOlder={() => {
+              void loadOlderEvents();
+            }}
+            totalCount={eventsTotalCount}
+            pendingRecoveryCount={pendingRecoveryCount}
+            integrityConflicts={integrityConflictsCount}
+            recoveringEvents={recoveringEvents}
+            onRecoverEvents={() => {
+              void recoverPendingEvents(eventsSessionRef.current, { force: true });
+            }}
           />
         </div>
       </details>

@@ -3225,7 +3225,7 @@ def test_post_runs_persists_backend_binding_from_submission(tmp_path):
     assert kwargs["orchestration_run_id"] == "flow-run-xyz"
 
 
-def test_get_run_detail_reconciles_orphaned_running_run_when_queue_job_missing() -> None:
+def test_get_run_detail_does_not_reconcile_or_reconstruct_run() -> None:
     from fitcv_cp.models import PipelineRun
     from datetime import datetime, timezone
 
@@ -3241,39 +3241,23 @@ def test_get_run_detail_reconciles_orphaned_running_run_when_queue_job_missing()
         queue_job_id="rq-missing-1",
         run_mode="run_all",
     )
-    failed = PipelineRun(
-        run_id="run-orphaned-1",
-        status=RunStatus.FAILED,
-        triggered_by="admin",
-        trigger_source="web",
-        jobs_path="data/sample_jobs.json",
-        config_path=".env.yaml",
-        created_at=running.created_at,
-        started_at=running.started_at,
-        finished_at=datetime.now(timezone.utc),
-        error_message="Queue job rq-missing-1 missing while run remained RUNNING",
-        run_mode="run_all",
-    )
-
     app = _app()
-    canonical_runs = iter([running, failed])
-    app.state.run_store.get_run_fn = lambda _run_id: next(canonical_runs)
-    canonical_details = iter([
-        {"run_id": running.run_id, "status": "running", "backend_status": "running", "queue_job_id": running.queue_job_id},
-        {"run_id": failed.run_id, "status": "failed", "backend_status": "failed"},
-    ])
-    app.state.run_store.get_run_detail_fn = lambda _run_id: next(canonical_details)
+    app.state.run_store.get_run_detail_fn = lambda _run_id: {
+        "run_id": running.run_id, "status": "running", "backend_status": "running"
+    }
+    app.state.run_store.get_run_fn = MagicMock(side_effect=AssertionError("GET must reuse detail row"))
     with patch("fitcv_cp.app.update_run_status") as mock_update_status, \
-         patch("fitcv_cp.app.append_event"), \
-         patch("fitcv_cp.app.get_queue_job_status", return_value="missing"):
+         patch("fitcv_cp.app.get_queue_job_status") as mock_queue_status:
         resp = TestClient(app).get("/runs/run-orphaned-1")
 
     assert resp.status_code == 200
-    assert resp.json()["data"]["status"] == "failed"
-    assert mock_update_status.called
+    assert resp.json()["data"]["status"] == "running"
+    app.state.run_store.get_run_fn.assert_not_called()
+    mock_update_status.assert_not_called()
+    mock_queue_status.assert_not_called()
 
 
-def test_get_run_detail_reconciles_orphaned_running_direct_store_detail() -> None:
+def test_get_run_detail_keeps_persisted_status_when_queue_is_unavailable() -> None:
     from datetime import datetime, timezone
 
     running = PipelineRun(
@@ -3288,36 +3272,20 @@ def test_get_run_detail_reconciles_orphaned_running_direct_store_detail() -> Non
         queue_job_id="rq-direct-store-missing-1",
         run_mode="run_all",
     )
-    failed = PipelineRun(
-        run_id=running.run_id,
-        status=RunStatus.FAILED,
-        triggered_by="admin",
-        trigger_source="web",
-        jobs_path=running.jobs_path,
-        config_path=running.config_path,
-        created_at=running.created_at,
-        started_at=running.started_at,
-        finished_at=datetime.now(timezone.utc),
-        error_message="Queue job rq-direct-store-missing-1 missing while run remained RUNNING",
-        run_mode="run_all",
-    )
     app = _app()
-    canonical_runs = iter([running, failed])
-    app.state.run_store.get_run_fn = lambda _run_id: next(canonical_runs)
-    canonical_details = iter([
-        {"run_id": running.run_id, "status": "running", "backend_status": "running", "queue_job_id": running.queue_job_id},
-        {"run_id": failed.run_id, "status": "failed", "backend_status": "failed"},
-    ])
-    app.state.run_store.get_run_detail_fn = lambda _run_id: next(canonical_details)
+    app.state.run_store.get_run_detail_fn = lambda _run_id: {
+        "run_id": running.run_id, "status": "running", "backend_status": "running"
+    }
 
     with patch("fitcv_cp.app.update_run_status") as mock_update_status, \
          patch("fitcv_cp.app.append_event"), \
-         patch("fitcv_cp.app.get_queue_job_status", return_value="missing"):
+         patch("fitcv_cp.app.get_queue_job_status") as mock_queue_status:
         response = TestClient(app).get(f"/runs/{running.run_id}")
 
     assert response.status_code == 200
-    assert response.json()["data"]["status"] == "failed"
-    assert mock_update_status.called
+    assert response.json()["data"]["status"] == "running"
+    mock_update_status.assert_not_called()
+    mock_queue_status.assert_not_called()
 
 
 def test_run_detail_poll_reads_canonical_data_envelope() -> None:
@@ -3431,7 +3399,7 @@ def test_get_run_detail_keeps_running_for_inline_missing_job_status() -> None:
     assert not mock_update_status.called
     assert not mock_append_event.called
 
-def test_get_run_detail_reconciles_orphaned_queued_run_when_queue_job_ended() -> None:
+def test_get_run_detail_leaves_queued_reconciliation_to_explicit_action() -> None:
     from fitcv_cp.models import PipelineRun
     from datetime import datetime, timedelta, timezone
 
@@ -3447,36 +3415,101 @@ def test_get_run_detail_reconciles_orphaned_queued_run_when_queue_job_ended() ->
         queue_job_id="rq-ended-1",
         run_mode="run_all",
     )
-    failed = PipelineRun(
-        run_id="run-orphaned-queued-1",
-        status=RunStatus.FAILED,
-        triggered_by="admin",
-        trigger_source="web",
-        jobs_path="data/sample_jobs.json",
-        config_path=".env.yaml",
-        created_at=created_at,
-        finished_at=datetime.now(timezone.utc),
-        error_message="stub",
-        queue_job_id="rq-ended-1",
-        run_mode="run_all",
-    )
-
     app = _app()
-    canonical_runs = iter([queued, failed])
-    app.state.run_store.get_run_fn = lambda _run_id: next(canonical_runs)
-    canonical_details = iter([
-        {"run_id": queued.run_id, "status": "queued", "backend_status": "queued", "queue_job_id": queued.queue_job_id},
-        {"run_id": failed.run_id, "status": "failed", "backend_status": "failed"},
-    ])
-    app.state.run_store.get_run_detail_fn = lambda _run_id: next(canonical_details)
+    app.state.run_store.get_run_detail_fn = lambda _run_id: {
+        "run_id": queued.run_id, "status": "queued", "backend_status": "queued"
+    }
     with patch("fitcv_cp.app.update_run_status") as mock_update_status, \
          patch("fitcv_cp.app.append_event"), \
-         patch("fitcv_cp.app.get_queue_job_status", return_value="finished"):
+         patch("fitcv_cp.app.get_queue_job_status") as mock_queue_status:
         resp = TestClient(app).get("/runs/run-orphaned-queued-1")
 
     assert resp.status_code == 200
-    assert resp.json()["data"]["status"] == "failed"
-    assert mock_update_status.called
+    assert resp.json()["data"]["status"] == "queued"
+    mock_update_status.assert_not_called()
+    mock_queue_status.assert_not_called()
+
+
+def test_targeted_reconciliation_retries_after_provider_failure_and_is_throttled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime, timedelta, timezone
+    from fitcv_cp.models import PipelineRun
+
+    run_id = "run-targeted-reconcile"
+    started_at = datetime.now(timezone.utc) - timedelta(seconds=330)
+    status = {"value": RunStatus.RUNNING}
+    run = PipelineRun(
+        run_id=run_id,
+        status=RunStatus.RUNNING,
+        triggered_by="admin",
+        trigger_source="web",
+        jobs_path="jobs.json",
+        config_path="config",
+        created_at=started_at,
+        started_at=started_at,
+        queue_job_id="rq-reconcile",
+        completed_stages=["screening"],
+    )
+    app = _app()
+    app.state.run_store.get_run_fn = lambda _run_id: __import__("dataclasses").replace(
+        run, status=status["value"]
+    )
+    app.state.run_store.get_run_detail_fn = lambda _run_id: {
+        "run_id": run_id, "status": status["value"].value
+    }
+    app.state.run_store.update_run_status_fn = lambda _run_id, next_status, **_kwargs: (
+        status.__setitem__("value", next_status) or {"persistence_status": "persisted"}
+    )
+    monkeypatch.setattr("fitcv_cp.app._RUN_RECONCILIATION_LAST_CHECK", __import__("collections").OrderedDict())
+    monkeypatch.setattr("fitcv_cp.app.time.monotonic", lambda: 10.0)
+    with patch("fitcv_cp.app.get_queue_job_status", side_effect=[RuntimeError("provider down"), "missing"]) as queue_status, \
+         patch("fitcv_cp.app.get_events", return_value=[]), \
+         patch("fitcv_cp.app.append_event"):
+        client = TestClient(app)
+        first = client.post(f"/runs/{run_id}/reconcile")
+        again = client.post(f"/runs/{run_id}/reconcile")
+        monkeypatch.setattr("fitcv_cp.app.time.monotonic", lambda: 41.0)
+        recovered = client.post(f"/runs/{run_id}/reconcile")
+
+    assert first.status_code == again.status_code == recovered.status_code == 200
+    assert first.json()["data"]["status"] == "running"
+    assert first.json()["meta"]["reconciliation"] == "checked"
+    assert again.json()["meta"]["reconciliation"] == "throttled"
+    assert recovered.json()["data"]["status"] == "failed"
+    assert recovered.json()["meta"]["reconciliation"] == "checked"
+    assert queue_status.call_count == 2
+
+
+def test_targeted_reconciliation_uses_created_at_when_running_started_at_is_missing() -> None:
+    from datetime import datetime, timedelta, timezone
+
+    run_id = "run-reconcile-missing-started-at"
+    run = PipelineRun(
+        run_id=run_id,
+        status=RunStatus.RUNNING,
+        triggered_by="admin",
+        trigger_source="web",
+        jobs_path="jobs.json",
+        config_path="config",
+        created_at=datetime.now(timezone.utc) - timedelta(minutes=6),
+        started_at=None,
+        completed_stages=["enrichment"],
+    )
+    app = _app()
+    app.state.run_store.get_run_fn = lambda _run_id: run
+    app.state.run_store.get_run_detail_fn = lambda _run_id: {
+        "run_id": run_id,
+        "status": "running",
+        "backend_status": "running",
+    }
+
+    with TestClient(app) as client:
+        response = client.post(f"/runs/{run_id}/reconcile")
+
+    assert response.status_code == 200
+    assert response.json()["meta"]["reconciliation"] == "checked"
+    assert response.json()["data"]["backend_status"] == "running"
 
 def test_get_runs_list_reconciles_orphaned_running_run_when_queue_job_missing() -> None:
     from fitcv_cp.models import PipelineRun
@@ -4423,7 +4456,8 @@ def test_run_events_reads_canonical_pipeline_process_events() -> None:
         }
 
     app.state.run_store.get_process_events_fn = fake_get_process_events
-    response = TestClient(app).get("/runs/run-process-events/events")
+    with patch("fitcv_cp.app.sqlite_store_module.run_exists", return_value=True):
+        response = TestClient(app).get("/runs/run-process-events/events")
 
     assert response.status_code == 200
     assert calls == ["pipeline"]
@@ -5544,6 +5578,7 @@ def test_run_stages_and_jobs_use_canonical_envelopes(monkeypatch: pytest.MonkeyP
         "items": [{"run_job_id": "job-1", "run_id": run_id, "title": "Analyst"}],
         "total": 1,
         "total_evaluated": 1,
+        "cv_outcomes": {"total": 5, "accepted": 2},
         "passed": 1,
         "rejected": 0,
         "page": kwargs["page"],
@@ -5572,6 +5607,7 @@ def test_run_stages_and_jobs_use_canonical_envelopes(monkeypatch: pytest.MonkeyP
         "search": "",
         "sort": "title_asc",
         "total_evaluated": 1,
+        "cv_outcomes": {"total": 5, "accepted": 2},
         "passed": 1,
         "rejected": 0,
         "skipped": 0,
@@ -6486,7 +6522,8 @@ def test_events_and_debug_bundle_not_ready_contract() -> None:
         "action": "wait",
     }
 
-    events = TestClient(app).get("/runs/run-1/events?limit=100")
+    with patch("fitcv_cp.app.sqlite_store_module.run_exists", return_value=True):
+        events = TestClient(app).get("/runs/run-1/events?limit=100")
     bundle = TestClient(app).get("/runs/run-1/debug-bundle")
 
     assert events.status_code == 200
@@ -6503,8 +6540,9 @@ def test_run_events_rejects_invalid_cursor_and_limit() -> None:
         ValueError("invalid_cursor")
     )
 
-    cursor = TestClient(app).get("/runs/run-1/events?cursor=not-a-cursor")
-    limit = TestClient(app).get("/runs/run-1/events?limit=501")
+    with patch("fitcv_cp.app.sqlite_store_module.run_exists", return_value=True):
+        cursor = TestClient(app).get("/runs/run-1/events?cursor=not-a-cursor")
+        limit = TestClient(app).get("/runs/run-1/events?limit=501")
 
     assert cursor.status_code == 422
     assert cursor.json()["error"]["field_errors"][0]["field"] == "cursor"
@@ -6563,7 +6601,8 @@ def test_get_run_events():
         "total_count": 1,
         "next_cursor": None,
     }
-    resp = TestClient(app).get("/runs/some-id/events")
+    with patch("fitcv_cp.app.sqlite_store_module.run_exists", return_value=True):
+        resp = TestClient(app).get("/runs/some-id/events")
     assert resp.status_code == 200
     body = resp.json()["data"]
     assert len(body) == 1
@@ -6602,7 +6641,8 @@ def test_get_run_events_preserves_langfuse_rich_payload_json() -> None:
         "total_count": 1,
         "next_cursor": None,
     }
-    resp = TestClient(app).get("/runs/some-id/events")
+    with patch("fitcv_cp.app.sqlite_store_module.run_exists", return_value=True):
+        resp = TestClient(app).get("/runs/some-id/events")
     assert resp.status_code == 200
     body = resp.json()["data"]
     assert len(body) == 1
@@ -6629,11 +6669,13 @@ def test_get_run_events_returns_cursor_envelope_without_page_metadata() -> None:
     app.state.run_store.get_process_events_fn = lambda *args, **kwargs: {
         "events": [event],
         "next_cursor": "opaque-next",
+        "after_cursor": "opaque-after",
         "total_count": 3,
         "integrity_conflicts": [],
     }
 
-    response = TestClient(app).get("/runs/run-canonical/events?limit=1")
+    with patch("fitcv_cp.app.sqlite_store_module.run_exists", return_value=True):
+        response = TestClient(app).get("/runs/run-canonical/events?limit=1")
 
     assert response.status_code == 200
     payload = response.json()
@@ -6643,6 +6685,11 @@ def test_get_run_events_returns_cursor_envelope_without_page_metadata() -> None:
         "limit": 1,
         "cursor": None,
         "next_cursor": "opaque-next",
+        "before_cursor": None,
+        "after_cursor": "opaque-after",
+        "has_more_before": False,
+        "has_more_after": False,
+        "pending_recovery_count": 0,
         "total_count": 3,
         "integrity_conflicts": 0,
     }
@@ -6651,14 +6698,48 @@ def test_get_run_events_returns_cursor_envelope_without_page_metadata() -> None:
 
 def test_get_run_events_does_not_fallback_to_legacy_run_store() -> None:
     app = _app()
-    app.state.run_store.get_run_detail_fn = lambda run_id: None
+    app.state.run_store.get_run_detail_fn = MagicMock(return_value=None)
 
     with patch("fitcv_cp.app.get_run") as legacy_get_run:
         response = TestClient(app).get("/runs/missing/events")
 
     assert response.status_code == 404
     assert response.json()["error"]["code"] == "run_not_found"
+    app.state.run_store.get_run_detail_fn.assert_not_called()
     legacy_get_run.assert_not_called()
+
+
+def test_run_events_recovery_endpoint_uses_targeted_idempotent_storage_retry() -> None:
+    app = _app()
+    with patch("fitcv_cp.app.sqlite_store_module.run_exists", return_value=True), patch(
+        "fitcv_cp.app.sqlite_store_module.recover_process_event_journal",
+        return_value={"recovered": 2, "pending": 0, "diagnostics": []},
+    ) as recover:
+        response = TestClient(app).post("/runs/run-recover/events/recover")
+
+    assert response.status_code == 200
+    assert response.json()["data"] == {"recovered": 2, "pending": 0, "diagnostics": []}
+    recover.assert_called_once_with("pipeline", "run-recover")
+
+
+def test_run_events_before_direction_forwards_page_cursor_and_diagnostics() -> None:
+    app = _app()
+    captured: dict[str, object] = {}
+    app.state.run_store.get_process_events_fn = lambda *_args, **kwargs: (
+        captured.update(kwargs)
+        or {
+            "events": [], "next_cursor": None, "before_cursor": "older-cursor",
+            "has_more_before": True, "has_more_after": False, "pending_recovery_count": 2,
+            "total_count": 20, "integrity_conflicts": [],
+        }
+    )
+    with patch("fitcv_cp.app.sqlite_store_module.run_exists", return_value=True):
+        response = TestClient(app).get("/runs/run-before/events?direction=before&cursor=current&limit=5")
+
+    assert response.status_code == 200
+    assert captured == {"limit": 5, "cursor": "current", "direction": "before"}
+    assert response.json()["meta"]["before_cursor"] == "older-cursor"
+    assert response.json()["meta"]["pending_recovery_count"] == 2
 
 
 def test_run_history_http_routes_use_canonical_sqlite_rows() -> None:

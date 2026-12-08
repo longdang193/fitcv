@@ -201,6 +201,47 @@ export interface CvMergedPopulationResult {
   population: ProjectedRunJobItem[];
   breakdown: CvOutcomeBreakdown;
   response: PaginationEnvelope<ProjectedRunJobItem, RunJobsPaginationMeta>;
+  fromMetaOutcomes?: boolean;
+}
+
+const CV_OUTCOME_KEYS: Array<keyof CvOutcomeBreakdown> = [
+  "total",
+  "passed",
+  "rejected",
+  "skipped",
+  "accepted",
+  "review_required",
+  "pdf_failed",
+  "failed",
+  "analysis_only",
+  "running",
+];
+
+/**
+ * Parse backend `meta.cv_outcomes` into a complete `CvOutcomeBreakdown` when all
+ * outcome fields are present as finite non-negative integers.
+ */
+export function parseCvOutcomeBreakdown(raw: unknown): CvOutcomeBreakdown | null {
+  if (!raw || typeof raw !== "object") return null;
+  const record = raw as Record<string, unknown>;
+  for (const key of CV_OUTCOME_KEYS) {
+    const val = record[key];
+    if (typeof val !== "number" || !Number.isFinite(val) || val < 0) {
+      return null;
+    }
+  }
+  return {
+    total: Number(record.total),
+    passed: Number(record.passed),
+    rejected: Number(record.rejected),
+    skipped: Number(record.skipped),
+    accepted: Number(record.accepted),
+    review_required: Number(record.review_required),
+    pdf_failed: Number(record.pdf_failed),
+    failed: Number(record.failed),
+    analysis_only: Number(record.analysis_only),
+    running: Number(record.running),
+  };
 }
 
 type TitleAst =
@@ -970,10 +1011,11 @@ function resolveCombinedStatusFromBreakdown(
 function combineCvStages(
   cvAnalysis: RunStageResource | undefined,
   cvGeneration: RunStageResource | undefined,
-  options?: { run?: PipelineRunResource | null; cvJobs?: RunJobItem[] }
+  options?: { run?: PipelineRunResource | null; cvJobs?: RunJobItem[]; cvBreakdown?: CvOutcomeBreakdown | null }
 ): ProjectedRunStageResource | null {
   const cvJobs = options?.cvJobs;
-  if (!cvAnalysis && !cvGeneration && (!cvJobs || cvJobs.length === 0)) {
+  const cvBreakdown = options?.cvBreakdown;
+  if (!cvAnalysis && !cvGeneration && !cvBreakdown && (!cvJobs || cvJobs.length === 0)) {
     return null;
   }
 
@@ -992,7 +1034,9 @@ function combineCvStages(
   const genStatus = normalizeStatus(cvGeneration?.status);
   const runStatus = normalizeStatus(options?.run?.backend_status);
   const runIsActive = ACTIVE_RUN_STATUSES.has(runStatus);
-  const breakdown = cvJobs && cvJobs.length > 0 ? summarizeCvJobOutcomes(cvJobs) : undefined;
+  const breakdown =
+    cvBreakdown ??
+    (cvJobs && cvJobs.length > 0 ? summarizeCvJobOutcomes(cvJobs) : undefined);
 
   const mergedWarnings: Record<string, unknown> = {
     ...(cvAnalysis?.warnings || {}),
@@ -1002,6 +1046,7 @@ function combineCvStages(
   const resultsAvailable = Boolean(
     cvGeneration?.results_available ||
       cvAnalysis?.results_available ||
+      (breakdown && breakdown.total > 0) ||
       (cvJobs && cvJobs.length > 0)
   );
 
@@ -1167,7 +1212,7 @@ function combineCvStages(
  */
 export function projectVisibleStages(
   stages: RunStageResource[] | undefined | null,
-  options?: { run?: PipelineRunResource | null; cvJobs?: RunJobItem[] }
+  options?: { run?: PipelineRunResource | null; cvJobs?: RunJobItem[]; cvBreakdown?: CvOutcomeBreakdown | null }
 ): ProjectedRunStageResource[] {
   const stageList = Array.isArray(stages) ? stages : [];
   const byId = new Map<string, RunStageResource>();

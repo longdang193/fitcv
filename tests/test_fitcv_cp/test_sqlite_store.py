@@ -6565,6 +6565,7 @@ def test_process_event_ledger_merges_sqlite_and_atomic_journal(
         event_id="event-2",
     )
 
+    original_insert = sqlite_store._insert_process_event
     sqlite_store.append_process_event(first)
     monkeypatch.setattr(
         sqlite_store,
@@ -6578,8 +6579,243 @@ def test_process_event_ledger_merges_sqlite_and_atomic_journal(
 
     assert result["persistence_backend"] == "journal"
     assert [event.event_id for event in page["events"]] == ["event-1"]
-    assert [event.event_id for event in other_page["events"]] == ["event-2"]
+    assert other_page["events"] == []
+    journal_file = next(sqlite_store._process_event_journal_dir("pipeline", "a:b").glob("*.json"))
+    assert other_page["pending_recovery_count"] == 1
+    assert journal_file.exists()
     assert sqlite_store._process_event_journal_dir("pipeline", "a/b") != sqlite_store._process_event_journal_dir("pipeline", "a:b")
+    monkeypatch.setattr(sqlite_store, "_insert_process_event", original_insert)
+    recovered = sqlite_store.recover_process_event_journal("pipeline", "a:b")
+    assert recovered["recovered"] == 1
+    assert recovered["pending"] == 0
+    assert not journal_file.exists()
+    assert [event.event_id for event in sqlite_store.get_process_events("pipeline", "a:b")["events"]] == ["event-2"]
+
+
+def test_process_event_pages_keep_v1_after_and_add_latest_older_pages() -> None:
+    from fitcv_cp.models import build_process_event
+
+    timestamp = datetime.datetime(2026, 12, 1, tzinfo=datetime.timezone.utc)
+    for event_id in ("event-0", "event-1", "event-2", "event-3"):
+        sqlite_store.append_process_event(build_process_event(
+            process_type="pipeline", process_id="cursor-pages", operation="step",
+            state="progress", level="info", message=event_id, event_id=event_id,
+            recorded_at=timestamp,
+        ))
+
+    latest = sqlite_store.get_process_events("pipeline", "cursor-pages", limit=2, direction="before")
+    assert [event.event_id for event in latest["events"]] == ["event-2", "event-3"]
+    assert latest["has_more_before"] is True
+    assert latest["after_cursor"]
+    older = sqlite_store.get_process_events(
+        "pipeline", "cursor-pages", limit=2, cursor=latest["before_cursor"], direction="before"
+    )
+    assert [event.event_id for event in older["events"]] == ["event-0", "event-1"]
+    assert older["before_cursor"] is None
+    forward_first = sqlite_store.get_process_events("pipeline", "cursor-pages", limit=2)
+    forward_next = sqlite_store.get_process_events(
+        "pipeline", "cursor-pages", limit=2, cursor=forward_first["next_cursor"]
+    )
+    assert [event.event_id for event in forward_first["events"]] == ["event-0", "event-1"]
+    assert [event.event_id for event in forward_next["events"]] == ["event-2", "event-3"]
+    assert forward_next["next_cursor"] is None
+
+
+def test_process_event_reads_do_not_initialize_or_replay_journals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fitcv_cp.models import build_process_event
+
+    event = build_process_event(
+        process_type="pipeline", process_id="read-only-journal", operation="step",
+        state="progress", level="info", message="pending", event_id="read-only-event",
+    )
+    original_insert = sqlite_store._insert_process_event
+    monkeypatch.setattr(
+        sqlite_store,
+        "_insert_process_event",
+        lambda *args, **kwargs: (_ for _ in ()).throw(sqlite3.OperationalError("disk I/O error")),
+    )
+    sqlite_store.append_process_event(event)
+    monkeypatch.setattr(sqlite_store, "_insert_process_event", original_insert)
+    journal_file = next(sqlite_store._process_event_journal_dir("pipeline", "read-only-journal").glob("*.json"))
+    monkeypatch.setattr(
+        sqlite_store,
+        "_ensure_process_event_tables",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("GET must remain read-only")),
+    )
+
+    page = sqlite_store.get_process_events("pipeline", "read-only-journal")
+
+    assert page["events"] == []
+    assert page["pending_recovery_count"] == 1
+    assert page["total_count"] == 1
+    assert journal_file.exists()
+
+
+def test_process_event_retry_runs_on_subsequent_append_and_startup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from fitcv_cp.models import build_process_event
+
+    monkeypatch.setenv("FITCV_CP_LOCAL_EVENT_HISTORY_DIR", str(tmp_path / "events"))
+    sqlite_store.initialize_control_plane_database(
+        Path(sqlite_store._local_sqlite_path()), tmp_path / "missing-profile.yaml"
+    )
+    first = build_process_event(
+        process_type="pipeline", process_id="append-recovery", operation="step",
+        state="progress", level="info", message="journaled", event_id="journaled-event",
+    )
+    second = build_process_event(
+        process_type="pipeline", process_id="append-recovery", operation="step",
+        state="progress", level="info", message="appended", event_id="appended-event",
+    )
+    original_insert = sqlite_store._insert_process_event
+    monkeypatch.setattr(
+        sqlite_store,
+        "_insert_process_event",
+        lambda *args, **kwargs: (_ for _ in ()).throw(sqlite3.OperationalError("disk I/O error")),
+    )
+    sqlite_store.append_process_event(first)
+    monkeypatch.setattr(sqlite_store, "_insert_process_event", original_insert)
+    sqlite_store.append_process_event(second)
+
+    journal_dir = sqlite_store._process_event_journal_dir("pipeline", "append-recovery")
+    assert list(journal_dir.glob("*.json")) == []
+    assert [event.event_id for event in sqlite_store.get_process_events(
+        "pipeline", "append-recovery"
+    )["events"]] == ["journaled-event", "appended-event"]
+
+    startup_event = build_process_event(
+        process_type="pipeline", process_id="startup-recovery", operation="step",
+        state="progress", level="info", message="journaled", event_id="startup-event",
+    )
+    monkeypatch.setattr(
+        sqlite_store,
+        "_insert_process_event",
+        lambda *args, **kwargs: (_ for _ in ()).throw(sqlite3.OperationalError("disk I/O error")),
+    )
+    sqlite_store.append_process_event(startup_event)
+    monkeypatch.setattr(sqlite_store, "_insert_process_event", original_insert)
+    sqlite_store.ensure_control_plane_database(
+        Path(sqlite_store._local_sqlite_path()), tmp_path / "missing-profile.yaml"
+    )
+    assert list(sqlite_store._process_event_journal_dir("pipeline", "startup-recovery").glob("*.json")) == []
+
+
+def test_terminal_run_settlement_retries_pending_process_event_journal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from fitcv_cp.models import build_process_event
+
+    monkeypatch.setenv("FITCV_CP_LOCAL_EVENT_HISTORY_DIR", str(tmp_path / "events"))
+    run_id = "run-settlement-recovery"
+    _create_normalized_run_with_jobs(run_id, [{"title": "Settlement"}])
+    event = build_process_event(
+        process_type="pipeline", process_id=run_id, operation="finish",
+        state="failed", level="error", message="terminal", event_id="terminal-journal-event",
+    )
+    original_insert = sqlite_store._insert_process_event
+    monkeypatch.setattr(
+        sqlite_store,
+        "_insert_process_event",
+        lambda *args, **kwargs: (_ for _ in ()).throw(sqlite3.OperationalError("disk I/O error")),
+    )
+    sqlite_store.append_process_event(event)
+    monkeypatch.setattr(sqlite_store, "_insert_process_event", original_insert)
+
+    sqlite_store.update_run_status(
+        run_id,
+        RunStatus.FAILED,
+        finished_at=datetime.datetime.now(datetime.timezone.utc),
+    )
+
+    assert list(sqlite_store._process_event_journal_dir("pipeline", run_id).glob("*.json")) == []
+    assert [event.event_id for event in sqlite_store.get_process_events("pipeline", run_id)["events"]] == [
+        "terminal-journal-event"
+    ]
+
+
+def test_run_job_pages_return_unfiltered_full_population_cv_outcomes() -> None:
+    run_id = "run-cv-outcome-totals"
+    job_ids = _create_normalized_run_with_jobs(
+        run_id, [{"title": f"Job {index}"} for index in range(9)]
+    )
+    cv_versions = (
+        (0, "accepted", "generated"),
+        (1, "pdf-failed", "pdf_failed"),
+        (2, "review-required", "review_required"),
+    )
+    for index, version_id, generation_status in cv_versions:
+        sqlite_store.insert_cv_version_row({
+            "version_id": version_id,
+            "run_job_id": job_ids[index],
+            "generation_status": generation_status,
+            "cv_markdown": f"# {version_id}\n",
+        })
+    result_rows = (
+        (0, "cv-generation", "generated"),
+        (1, "cv-generation", "generated"),
+        (2, "cv-generation", "review_required"),
+        (3, "cv-generation", "failed"),
+        (4, "cv-analysis", "passed"),
+        (5, "cv-generation", "skipped"),
+        (6, "cv-generation", "pending"),
+        (7, "shortlisting", "skipped"),
+        (8, "ranking", "skipped"),
+    )
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+        conn.executemany(
+            "INSERT INTO run_job_stage_results(run_job_id, stage_id, status, evidence_json) "
+            "VALUES (?, ?, ?, '{}')",
+            [(job_ids[index], stage_id, status) for index, stage_id, status in result_rows],
+        )
+        conn.commit()
+
+    expected = {
+        "total": 9,
+        "passed": 4,
+        "rejected": 1,
+        "skipped": 3,
+        "accepted": 1,
+        "review_required": 1,
+        "pdf_failed": 1,
+        "failed": 1,
+        "analysis_only": 1,
+        "running": 1,
+    }
+    unfiltered = sqlite_store.query_run_jobs(run_id, page_size=10)
+    filtered = sqlite_store.query_run_jobs(
+        run_id, page_size=10, search="no matching job", stage="ranking", result_bucket="rejected"
+    )
+
+    assert unfiltered["cv_outcomes"] == expected
+    assert filtered["items"] == []
+    assert filtered["cv_outcomes"] == expected
+
+
+def test_paged_job_listing_uses_cv_hints_without_draft_inventory_scan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run_id = "run-cv-list-hints"
+    run_job_id = _create_normalized_run_with_jobs(run_id, [{"title": "Accepted CV"}])[0]
+    sqlite_store.insert_cv_version_row({
+        "version_id": "listed-cv",
+        "run_job_id": run_job_id,
+        "generation_status": "generated",
+        "cv_markdown": "# Listed CV\n",
+    })
+    monkeypatch.setattr(
+        sqlite_store,
+        "read_cv_workflow_draft_artifacts",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("paged rows must not inspect drafts")),
+    )
+
+    job = sqlite_store.query_run_jobs(run_id)["items"][0]
+
+    assert job["current_cv_version_id"] == "listed-cv"
+    assert job["capabilities"]["download_md"] is True
+    assert job["capabilities"]["download_zip"] is True
 
 
 def test_process_event_contract_freezes_sanitizer_and_fingerprint() -> None:

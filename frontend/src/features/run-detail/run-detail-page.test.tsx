@@ -9,14 +9,16 @@ import {
   buildRunJobsQueryKey,
   getCvStageStateKey,
   getPendingCvReviewUncertainty,
+  isRunOrphanReconcileEligible,
   isTerminalRunStatus,
   loadMergedCvJobsPage,
+  mergeRunEvents,
   resolveDefaultResultsStage,
   retainEventCursor,
   shouldLoadRunJobs,
 } from "./run-detail-page";
 import { parsePipelineResultTitleFilters } from "./title-filters";
-import { isRunPollingActive, PipelineRunResource, RunJobItem } from "../runs/types";
+import { isRunPollingActive, PipelineRunResource, RunEventRecord, RunJobItem } from "../runs/types";
 import { apiClient, ApiClientError } from "../../lib/api-client";
 import { notificationStore } from "../../lib/notifications";
 
@@ -2230,6 +2232,997 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
       expect(markup).toContain('aria-label="Bookmarked — remove Accepted Prior Role"');
       expect(markup).toContain("Application Interest for Draft Only Role");
       expect(markup).toContain("Application Interest for Accepted Prior Role");
+    });
+  });
+
+  describe("Optimize Run Details Loading Regressions (Tasks 4.1-4.3)", () => {
+    const prevDoc = globalThis.document;
+    const prevWindow = globalThis.window;
+    const prevIframe = (globalThis as any).HTMLIFrameElement;
+    const prevActEnv = (globalThis as any).IS_REACT_ACT_ENVIRONMENT;
+    let root: Root | null = null;
+
+    afterEach(async () => {
+      vi.useRealTimers();
+      if (root) {
+        const mountedRoot = root;
+        root = null;
+        await act(async () => {
+          mountedRoot.unmount();
+        });
+      }
+      globalThis.document = prevDoc;
+      globalThis.window = prevWindow;
+      (globalThis as any).HTMLIFrameElement = prevIframe;
+      (globalThis as any).IS_REACT_ACT_ENVIRONMENT = prevActEnv;
+    });
+
+    function setupDom() {
+      const doc = createMountedTestDom();
+      globalThis.document = doc;
+      globalThis.window = globalThis as any;
+      (globalThis as any).HTMLIFrameElement = function HTMLIFrameElement() {};
+      (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+      return doc.createElement("div");
+    }
+
+    it("uses meta.cv_outcomes for full-population CV totals without draining pages", async () => {
+      const container = setupDom();
+      const jobPageRequests: number[] = [];
+
+      const cvOutcomes = {
+        total: 40,
+        passed: 25,
+        rejected: 10,
+        skipped: 5,
+        accepted: 18,
+        review_required: 6,
+        pdf_failed: 7,
+        failed: 4,
+        analysis_only: 0,
+        running: 0,
+      };
+
+      vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+        if (url.startsWith("/runs/run-cv-meta/jobs")) {
+          const parsed = new URL(url, "http://localhost");
+          const page = Number(parsed.searchParams.get("page") || "1");
+          jobPageRequests.push(page);
+          return {
+            data: {
+              data: [
+                {
+                  ...createMockJob("meta-j1", "Meta Outcomes Role"),
+                  stage_id: "cv-generation",
+                  current_stage_id: "cv-generation",
+                  status: "generated",
+                  current_cv_version_id: "cv-meta-1",
+                  capabilities: { download_md: true, download_pdf: true, download_zip: true },
+                },
+              ],
+              page: { number: page, size: 10, total_items: 40, total_pages: 4 },
+              meta: {
+                run_id: "run-cv-meta",
+                stage: "cv-generation",
+                result_bucket: "all",
+                search: "",
+                total_evaluated: 35,
+                cv_outcomes: cvOutcomes,
+                passed: 25,
+                rejected: 10,
+                skipped: 5,
+              },
+            },
+            status: 200,
+          } as any;
+        }
+        if (url.startsWith("/runs/run-cv-meta/events")) {
+          return {
+            data: {
+              data: [],
+              meta: {
+                next_cursor: null,
+                before_cursor: null,
+                has_more_before: false,
+                has_more_after: false,
+                pending_recovery_count: 0,
+                total_count: 0,
+                integrity_conflicts: 0,
+              },
+            },
+            status: 200,
+          } as any;
+        }
+        throw new Error(`Unexpected GET ${url}`);
+      });
+
+      const merged = await loadMergedCvJobsPage("run-cv-meta", {
+        page: 1,
+        pageSize: 10,
+        resultBucket: "passed",
+        search: "",
+        sort: "score_desc",
+        jobTitleInclude: [],
+        jobTitleExclude: [],
+      });
+      expect(jobPageRequests).toEqual([1]);
+      expect(merged.breakdown).toEqual(cvOutcomes);
+
+      jobPageRequests.length = 0;
+      const settledCvRun: PipelineRunResource = {
+        ...createMockRun("run-cv-meta", "succeeded"),
+        default_results_stage: "cv-generation",
+        stages: [
+          { stage_id: "ranking", label: "Ranking", ordinal: 4, status: "succeeded", results_available: true },
+          { stage_id: "cv-generation", label: "CV Generation", ordinal: 5, status: "partial", results_available: true },
+        ],
+      };
+
+      await act(async () => {
+        root = createRoot(container);
+        root.render(
+          React.createElement(RunDetailPage, {
+            runId: "run-cv-meta",
+            onBack: () => {},
+            initialRun: settledCvRun,
+          })
+        );
+      });
+      await flushMountedPromises();
+
+      expect(jobPageRequests).toEqual([1]);
+      const countsText = container.querySelector(".cv-stage-summary-counts")?.textContent || "";
+      expect(countsText).toContain("40 total");
+      expect(countsText).toContain("18 accepted");
+      expect(countsText).toContain("7 PDF unavailable");
+      expect(countsText).toContain("6 review required");
+      expect(countsText).toContain("4 failed");
+      expect(countsText).toContain("5 skipped");
+    });
+
+    it("refreshes job rows on same-count result changes during active polling", async () => {
+      vi.useFakeTimers();
+      const container = setupDom();
+      let upgradedToPdfReady = false;
+
+      const recentTime = new Date().toISOString();
+      const activeRun: PipelineRunResource = {
+        ...createMockRun("run-same-count", "running"),
+        created_at: recentTime,
+        started_at: recentTime,
+        default_results_stage: "cv-generation",
+        counts: { total: 2, passed: 2, rejected: 0, skipped: 0, cvs_generated: 2 },
+        stages: [
+          { stage_id: "cv-generation", label: "CV Generation", ordinal: 5, status: "running", results_available: true, recomputed_counts: { passed: 2, rejected: 0 } },
+        ],
+      };
+
+      vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+        if (url === "/runs/run-same-count") {
+          return { data: { data: activeRun }, status: 200 } as any;
+        }
+        if (url.startsWith("/runs/run-same-count/events")) {
+          return {
+            data: {
+              data: [],
+              meta: { next_cursor: null, before_cursor: null, has_more_before: false, has_more_after: false, pending_recovery_count: 0, total_count: 0, integrity_conflicts: 0 },
+            },
+            status: 200,
+          } as any;
+        }
+        if (url.startsWith("/runs/run-same-count/jobs")) {
+          return {
+            data: {
+              data: [
+                {
+                  ...createMockJob("sc-1", "Same Count Role"),
+                  stage_id: "cv-generation",
+                  current_stage_id: "cv-generation",
+                  status: "generated",
+                  latest_cv_generation_status: upgradedToPdfReady ? "generated" : "pdf_failed",
+                  current_cv_version_id: upgradedToPdfReady ? "v-sc-2" : "v-sc-1",
+                  capabilities: { download_md: true, download_pdf: upgradedToPdfReady, download_zip: true },
+                },
+              ],
+              page: { number: 1, size: 10, total_items: 2, total_pages: 1 },
+              meta: {
+                run_id: "run-same-count",
+                stage: "cv-generation",
+                result_bucket: "all",
+                search: "",
+                total_evaluated: 2,
+                passed: 2,
+                rejected: 0,
+                skipped: 0,
+                cv_outcomes: {
+                  total: 2,
+                  passed: 2,
+                  rejected: 0,
+                  skipped: 0,
+                  accepted: upgradedToPdfReady ? 2 : 1,
+                  review_required: 0,
+                  pdf_failed: upgradedToPdfReady ? 0 : 1,
+                  failed: 0,
+                  analysis_only: 0,
+                  running: 0,
+                },
+              },
+            },
+            status: 200,
+          } as any;
+        }
+        throw new Error(`Unexpected GET ${url}`);
+      });
+
+      await act(async () => {
+        root = createRoot(container);
+        root.render(
+          React.createElement(RunDetailPage, {
+            runId: "run-same-count",
+            onBack: () => {},
+            initialRun: activeRun,
+          })
+        );
+      });
+      await flushMountedPromises();
+
+      expect(container.querySelector('[aria-label="PDF unavailable for Same Count Role"]')).not.toBeNull();
+      expect(container.querySelector(".cv-stage-summary-counts")?.textContent).toContain("1 accepted · 1 PDF unavailable");
+
+      // Backend fixes PDF without changing run-level passed/rejected/total counts
+      upgradedToPdfReady = true;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2500);
+      });
+      await flushMountedPromises();
+
+      expect(container.querySelector('[aria-label="PDF download for Same Count Role"]')).not.toBeNull();
+      expect(container.querySelector(".cv-stage-summary-counts")?.textContent).toContain("2 total · 2 accepted");
+    });
+
+    it("merges and deduplicates events chronologically and detects orphan eligibility accurately", () => {
+      const ev = (id: string, time: string, message: string): RunEventRecord => ({
+        event_id: id,
+        time,
+        stage_id: "ranking",
+        level: "info",
+        operation: "ranking",
+        state: "progress",
+        message,
+      });
+
+      const merged = mergeRunEvents(
+        [ev("ev-2", "2026-12-01T10:00:02Z", "old-2"), ev("ev-4", "2026-12-01T10:00:04Z", "m4")],
+        [
+          ev("ev-1", "2026-12-01T10:00:01Z", "m1"),
+          ev("ev-2", "2026-12-01T10:00:02Z", "updated-2"),
+          ev("ev-3", "2026-12-01T10:00:02Z", "m3-tie"),
+        ]
+      );
+      expect(merged.map((e) => [e.event_id, e.message])).toEqual([
+        ["ev-1", "m1"],
+        ["ev-2", "updated-2"],
+        ["ev-3", "m3-tie"],
+        ["ev-4", "m4"],
+      ]);
+
+      const now = Date.parse("2026-12-01T10:10:00Z");
+      expect(
+        isRunOrphanReconcileEligible(
+          { ...createMockRun("q-fresh", "queued"), created_at: "2026-12-01T10:09:55Z" },
+          now
+        )
+      ).toBe(false);
+      expect(
+        isRunOrphanReconcileEligible(
+          { ...createMockRun("q-old", "queued"), created_at: "2026-12-01T10:09:45Z" },
+          now
+        )
+      ).toBe(true);
+      expect(
+        isRunOrphanReconcileEligible(
+          { ...createMockRun("r-fresh", "running"), started_at: "2026-12-01T10:06:00Z" },
+          now
+        )
+      ).toBe(false);
+      expect(
+        isRunOrphanReconcileEligible(
+          { ...createMockRun("r-old", "running"), started_at: "2026-12-01T10:04:50Z" },
+          now
+        )
+      ).toBe(true);
+      expect(isRunOrphanReconcileEligible(createMockRun("s-done", "succeeded"), now)).toBe(false);
+    });
+
+    it("loads newest Console with direction=before, loads older pages to exact tail, polls after arrivals, and recovers late replay", async () => {
+      vi.useFakeTimers();
+      const container = setupDom();
+      const eventUrls: string[] = [];
+      const recoverPosts: string[] = [];
+      let pollTick = 0;
+
+      const activeRun: PipelineRunResource = {
+        ...createMockRun("run-console-flow", "running"),
+        created_at: new Date(Date.now() - 5000).toISOString(),
+        started_at: new Date(Date.now() - 5000).toISOString(),
+      };
+
+      const mkEv = (id: string, sec: number, msg: string): RunEventRecord => ({
+        event_id: id,
+        time: `2026-12-01T10:00:${String(sec).padStart(2, "0")}Z`,
+        stage_id: "screening",
+        level: "info",
+        operation: "screening",
+        state: "progress",
+        message: msg,
+      });
+
+      vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+        if (url === "/runs/run-console-flow") {
+          return { data: { data: activeRun }, status: 200 } as any;
+        }
+        if (url.startsWith("/runs/run-console-flow/jobs")) {
+          return {
+            data: {
+              data: [createMockJob("job-c1", "Console Test Role")],
+              page: { number: 1, size: 10, total_items: 1, total_pages: 1 },
+              meta: { run_id: "run-console-flow", stage: "ranking", result_bucket: "all", search: "", total_evaluated: 1, passed: 1, rejected: 0, skipped: 0 },
+            },
+            status: 200,
+          } as any;
+        }
+        if (url.startsWith("/runs/run-console-flow/events")) {
+          eventUrls.push(url);
+          const parsed = new URL(url, "http://localhost");
+          const direction = parsed.searchParams.get("direction") || "after";
+          const cursor = parsed.searchParams.get("cursor");
+
+          if (direction === "before" && !cursor) {
+            if (pollTick === 0) {
+              return {
+                data: {
+                  data: [mkEv("ev-3", 3, "Event Three"), mkEv("ev-4", 4, "Event Four")],
+                  meta: {
+                    next_cursor: null,
+                    after_cursor: "after-ev-4",
+                    before_cursor: "before-ev-3",
+                    has_more_before: true,
+                    has_more_after: false,
+                    pending_recovery_count: 0,
+                    total_count: 4,
+                    integrity_conflicts: 0,
+                  },
+                },
+                status: 200,
+              } as any;
+            }
+            // Recent-window refresh after late replay includes delayed ev-3b at earlier timestamp + duplicates
+            return {
+              data: {
+                data: [
+                  mkEv("ev-3", 3, "Event Three"),
+                  mkEv("ev-3b", 3, "Late Recovered Event"),
+                  mkEv("ev-4", 4, "Event Four"),
+                  mkEv("ev-5", 5, "Event Five"),
+                ],
+                meta: {
+                  next_cursor: null,
+                  after_cursor: "after-ev-5",
+                  before_cursor: "before-ev-3",
+                  has_more_before: true,
+                  has_more_after: false,
+                  pending_recovery_count: 0,
+                  total_count: 6,
+                  integrity_conflicts: 0,
+                },
+              },
+              status: 200,
+            } as any;
+          }
+
+          if (direction === "before" && cursor === "before-ev-3") {
+            return {
+              data: {
+                data: [mkEv("ev-1", 1, "Event One"), mkEv("ev-2", 2, "Event Two")],
+                meta: {
+                  next_cursor: null,
+                  before_cursor: null,
+                  has_more_before: false,
+                  has_more_after: false,
+                  pending_recovery_count: 0,
+                  total_count: 4,
+                  integrity_conflicts: 0,
+                },
+              },
+              status: 200,
+            } as any;
+          }
+
+          if (direction === "after" && cursor === "after-ev-4") {
+            if (pollTick === 1) {
+              return {
+                data: {
+                  data: [mkEv("ev-5", 5, "Event Five")],
+                  meta: {
+                    next_cursor: "after-ev-5",
+                    before_cursor: null,
+                    has_more_before: false,
+                    has_more_after: false,
+                    pending_recovery_count: 0,
+                    total_count: 5,
+                    integrity_conflicts: 0,
+                  },
+                },
+                status: 200,
+              } as any;
+            }
+          }
+
+          if (direction === "after" && cursor === "after-ev-5") {
+            // Simulate pending journal recovery reported on active poll
+            return {
+              data: {
+                data: [],
+                meta: {
+                  next_cursor: null,
+                  before_cursor: null,
+                  has_more_before: false,
+                  has_more_after: false,
+                  pending_recovery_count: 1,
+                  total_count: 6,
+                  integrity_conflicts: 0,
+                },
+              },
+              status: 200,
+            } as any;
+          }
+        }
+        throw new Error(`Unexpected GET ${url}`);
+      });
+
+      vi.spyOn(apiClient, "post").mockImplementation(async (url: string) => {
+        if (url === "/runs/run-console-flow/events/recover") {
+          recoverPosts.push(url);
+          return { data: { data: { recovered: 1, pending: 0, diagnostics: [] } }, status: 200 } as any;
+        }
+        throw new Error(`Unexpected POST ${url}`);
+      });
+
+      await act(async () => {
+        root = createRoot(container);
+        root.render(
+          React.createElement(RunDetailPage, {
+            runId: "run-console-flow",
+            onBack: () => {},
+            initialRun: activeRun,
+          })
+        );
+      });
+      await flushMountedPromises();
+
+      // Initial load used direction=before without cursor
+      expect(eventUrls[0]).toBe("/runs/run-console-flow/events?limit=100&direction=before");
+      expect(container.textContent).toContain("Event Three");
+      expect(container.textContent).toContain("Event Four");
+      expect(container.textContent).not.toContain("Event One");
+
+      // Load Older Events fetches direction=before&cursor=before-ev-3 and stops at exact-limit tail
+      const loadOlderBtn = container
+        .querySelectorAll("button")
+        .find((b: MiniElement) => b.textContent.includes("Load Older Events"));
+      expect(loadOlderBtn).toBeDefined();
+
+      await act(async () => {
+        loadOlderBtn!.dispatchEvent({ type: "click", bubbles: true });
+      });
+      await flushMountedPromises();
+
+      expect(eventUrls).toContain("/runs/run-console-flow/events?cursor=before-ev-3&limit=100&direction=before");
+      expect(container.textContent).toContain("Event One");
+      expect(container.textContent).toContain("Event Two");
+      expect(
+        container.querySelectorAll("button").find((b: MiniElement) => b.textContent.includes("Load Older Events"))
+      ).toBeUndefined();
+
+      // Poll tick 1: default direction=after with after-ev-4 appends Event Five without duplicates
+      pollTick = 1;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2500);
+      });
+      await flushMountedPromises();
+
+      expect(eventUrls).toContain("/runs/run-console-flow/events?cursor=after-ev-4&limit=100");
+      expect(container.textContent).toContain("Event Five");
+
+      // Poll tick 2: pending_recovery_count=1 triggers POST /events/recover + recent window refresh
+      pollTick = 2;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2500);
+      });
+      await flushMountedPromises();
+
+      expect(recoverPosts).toEqual(["/runs/run-console-flow/events/recover"]);
+      expect(container.textContent).toContain("Late Recovered Event");
+
+      // Verify chronological order and zero duplicate event lines
+      const messages = container
+        .querySelectorAll(".console-line")
+        .map((line: MiniElement) => line.querySelector(".console-message")?.textContent || "");
+      expect(messages).toEqual([
+        "Event One",
+        "Event Two",
+        "Event Three",
+        "Late Recovered Event",
+        "Event Four",
+        "Event Five",
+      ]);
+    });
+
+    it("stops polling when settled or paused, avoids eager drains on settled runs, and reconciles orphaned runs after provider recovery", async () => {
+      vi.useFakeTimers();
+      const container = setupDom();
+      const getUrls: string[] = [];
+      const postUrls: string[] = [];
+      let reconcileAttempt = 0;
+
+      const oldAnchor = new Date(Date.now() - 400_000).toISOString();
+      const orphanedRun: PipelineRunResource = {
+        ...createMockRun("run-orphan-rec", "running"),
+        created_at: oldAnchor,
+        started_at: oldAnchor,
+      };
+      const failedRun: PipelineRunResource = {
+        ...orphanedRun,
+        backend_status: "failed",
+        display_status: "Failed",
+        errors: { code: "ORPHANED", message: "Queue job missing" },
+      };
+
+      vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+        getUrls.push(url);
+        if (url === "/runs/run-orphan-rec") {
+          return { data: { data: reconcileAttempt >= 2 ? failedRun : orphanedRun }, status: 200 } as any;
+        }
+        if (url.startsWith("/runs/run-orphan-rec/events")) {
+          return {
+            data: {
+              data: [],
+              meta: { next_cursor: null, before_cursor: null, has_more_before: false, has_more_after: false, pending_recovery_count: 0, total_count: 0, integrity_conflicts: 0 },
+            },
+            status: 200,
+          } as any;
+        }
+        if (url.startsWith("/runs/run-orphan-rec/jobs")) {
+          return {
+            data: {
+              data: [createMockJob("j-rec", "Reconcile Role")],
+              page: { number: 1, size: 10, total_items: 1, total_pages: 1 },
+              meta: { run_id: "run-orphan-rec", stage: "ranking", result_bucket: "all", search: "", total_evaluated: 1, passed: 1, rejected: 0, skipped: 0 },
+            },
+            status: 200,
+          } as any;
+        }
+        throw new Error(`Unexpected GET ${url}`);
+      });
+
+      vi.spyOn(apiClient, "post").mockImplementation(async (url: string) => {
+        postUrls.push(url);
+        if (url === "/runs/run-orphan-rec/reconcile") {
+          reconcileAttempt += 1;
+          if (reconcileAttempt === 1) {
+            // Queue provider unavailable: stored status remains running
+            return { data: { data: orphanedRun }, meta: { reconciliation: "checked" }, status: 200 } as any;
+          }
+          return { data: { data: failedRun }, meta: { reconciliation: "checked" }, status: 200 } as any;
+        }
+        throw new Error(`Unexpected POST ${url}`);
+      });
+
+      await act(async () => {
+        root = createRoot(container);
+        root.render(
+          React.createElement(RunDetailPage, {
+            runId: "run-orphan-rec",
+            onBack: () => {},
+            initialRun: orphanedRun,
+          })
+        );
+      });
+      await flushMountedPromises();
+
+      // First tick triggers POST /reconcile; provider down keeps run running
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2500);
+      });
+      await flushMountedPromises();
+      expect(postUrls).toEqual(["/runs/run-orphan-rec/reconcile"]);
+      expect(container.textContent).not.toContain("Run Failed or Interrupted");
+
+      // Within 30s throttle, subsequent poll ticks use GET /runs/run-orphan-rec, not POST /reconcile
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2500);
+      });
+      await flushMountedPromises();
+      expect(postUrls).toHaveLength(1);
+
+      // After 30s throttle passes, next tick retries POST /reconcile, recovers failed status, and stops polling
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30000);
+      });
+      await flushMountedPromises();
+      expect(postUrls).toEqual(["/runs/run-orphan-rec/reconcile", "/runs/run-orphan-rec/reconcile"]);
+      expect(container.textContent).toContain("Run Failed or Interrupted");
+      expect(container.textContent).toContain("Queue job missing");
+
+      // Advance timers further: settled run MUST NOT poll
+      const getCountAfterSettled = getUrls.length;
+      const postCountAfterSettled = postUrls.length;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10000);
+      });
+      await flushMountedPromises();
+      expect(getUrls.length).toBe(getCountAfterSettled);
+      expect(postUrls.length).toBe(postCountAfterSettled);
+    });
+
+    it("handles paused awaiting_continue checkpoint and settled initial mount without continuous polling or eager drains", async () => {
+      vi.useFakeTimers();
+      const container = setupDom();
+      const getUrls: string[] = [];
+      let pausedNow = false;
+
+      const recentNow = new Date().toISOString();
+      const runningRun: PipelineRunResource = {
+        ...createMockRun("run-pause-settled", "running"),
+        created_at: recentNow,
+        started_at: recentNow,
+      };
+      const pausedRun: PipelineRunResource = {
+        ...createMockRun("run-pause-settled", "awaiting_continue"),
+        created_at: recentNow,
+        started_at: recentNow,
+      };
+
+      vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+        getUrls.push(url);
+        if (url === "/runs/run-pause-settled") {
+          return { data: { data: pausedNow ? pausedRun : runningRun }, status: 200 } as any;
+        }
+        if (url.startsWith("/runs/run-pause-settled/events")) {
+          return {
+            data: {
+              data: [],
+              meta: { next_cursor: null, before_cursor: null, has_more_before: false, has_more_after: false, pending_recovery_count: 0, total_count: 0, integrity_conflicts: 0 },
+            },
+            status: 200,
+          } as any;
+        }
+        if (url.startsWith("/runs/run-pause-settled/jobs")) {
+          return {
+            data: {
+              data: [createMockJob("j-p", pausedNow ? "Paused Job Row" : "Running Job Row")],
+              page: { number: 1, size: 10, total_items: 1, total_pages: 1 },
+              meta: { run_id: "run-pause-settled", stage: "ranking", result_bucket: "all", search: "", total_evaluated: 1, passed: 1, rejected: 0, skipped: 0 },
+            },
+            status: 200,
+          } as any;
+        }
+        throw new Error(`Unexpected GET ${url}`);
+      });
+
+      await act(async () => {
+        root = createRoot(container);
+        root.render(
+          React.createElement(RunDetailPage, {
+            runId: "run-pause-settled",
+            onBack: () => {},
+            initialRun: runningRun,
+          })
+        );
+      });
+      await flushMountedPromises();
+      expect(container.textContent).toContain("Running Job Row");
+
+      // Transition to awaiting_continue -> performs paused checkpoint refresh and stops polling
+      pausedNow = true;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2500);
+      });
+      await flushMountedPromises();
+      expect(container.textContent).toContain("Paused Job Row");
+
+      const urlsWhenPaused = getUrls.length;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10000);
+      });
+      await flushMountedPromises();
+      expect(getUrls.length).toBe(urlsWhenPaused);
+
+      // Unmount and mount a settled run directly -> 1 recent Console call, 1 jobs call, zero polling
+      const firstRoot = root!;
+      root = null;
+      await act(async () => {
+        firstRoot.unmount();
+      });
+
+      const settledContainer = setupDom();
+      const settledUrls: string[] = [];
+      const settledRun = createMockRun("run-settled-direct", "succeeded");
+      vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+        settledUrls.push(url);
+        if (url === "/runs/run-settled-direct") {
+          return { data: { data: settledRun }, status: 200 } as any;
+        }
+        if (url.startsWith("/runs/run-settled-direct/events")) {
+          return {
+            data: {
+              data: [],
+              meta: { next_cursor: null, before_cursor: null, has_more_before: false, has_more_after: false, pending_recovery_count: 0, total_count: 0, integrity_conflicts: 0 },
+            },
+            status: 200,
+          } as any;
+        }
+        if (url.startsWith("/runs/run-settled-direct/jobs")) {
+          return {
+            data: {
+              data: [createMockJob("j-settled", "Settled Job Row")],
+              page: { number: 1, size: 10, total_items: 1, total_pages: 1 },
+              meta: { run_id: "run-settled-direct", stage: "ranking", result_bucket: "all", search: "", total_evaluated: 1, passed: 1, rejected: 0, skipped: 0 },
+            },
+            status: 200,
+          } as any;
+        }
+        throw new Error(`Unexpected GET ${url}`);
+      });
+
+      await act(async () => {
+        root = createRoot(settledContainer);
+        root.render(
+          React.createElement(RunDetailPage, {
+            runId: "run-settled-direct",
+            onBack: () => {},
+            initialRun: settledRun,
+          })
+        );
+      });
+      await flushMountedPromises();
+      expect(settledUrls).toEqual([
+        "/runs/run-settled-direct",
+        "/runs/run-settled-direct/events?limit=100&direction=before",
+        "/runs/run-settled-direct/jobs?page=1&page_size=10&stage=ranking&sort=score_desc",
+      ]);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10000);
+      });
+      await flushMountedPromises();
+      expect(settledUrls).toHaveLength(3);
+    });
+
+    it("shows actionable initial errors with retry, preserves same-query data on background failure, and clears prior rows on changed-query failure", async () => {
+      vi.useFakeTimers();
+      const container = setupDom();
+      let failDetail = true;
+      let failEvents = true;
+      let failJobsBackground = false;
+      let failPassedFilter = false;
+
+      const recentTime = new Date().toISOString();
+      const activeRun: PipelineRunResource = {
+        ...createMockRun("run-resilience", "running"),
+        created_at: recentTime,
+        started_at: recentTime,
+      };
+
+      vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+        if (url === "/runs/run-resilience") {
+          if (failDetail) {
+            throw new ApiClientError(503, "service_unavailable", "Database busy", "Retry in a moment.");
+          }
+          return { data: { data: activeRun }, status: 200 } as any;
+        }
+        if (url.startsWith("/runs/run-resilience/events")) {
+          if (failEvents) {
+            throw new Error("Console read failed");
+          }
+          return {
+            data: {
+              data: [
+                {
+                  event_id: "ev-res-1",
+                  time: "2026-12-01T10:00:00Z",
+                  stage_id: "ranking",
+                  level: "info",
+                  operation: "ranking",
+                  state: "progress",
+                  message: "Loaded console event",
+                },
+              ],
+              meta: { next_cursor: null, before_cursor: null, has_more_before: false, has_more_after: false, pending_recovery_count: 0, total_count: 1, integrity_conflicts: 0 },
+            },
+            status: 200,
+          } as any;
+        }
+        if (url.startsWith("/runs/run-resilience/jobs")) {
+          const parsed = new URL(url, "http://localhost");
+          const bucket = parsed.searchParams.get("result_bucket") || "all";
+          if (bucket === "passed" && failPassedFilter) {
+            throw new Error("Changed query failed");
+          }
+          if (bucket === "all" && failJobsBackground) {
+            throw new Error("Background jobs refresh failed");
+          }
+          return {
+            data: {
+              data: [createMockJob("j-res-1", "Retained Query Role")],
+              page: { number: 1, size: 10, total_items: 1, total_pages: 1 },
+              meta: { run_id: "run-resilience", stage: "ranking", result_bucket: bucket, search: "", total_evaluated: 1, passed: 1, rejected: 0, skipped: 0 },
+            },
+            status: 200,
+          } as any;
+        }
+        throw new Error(`Unexpected GET ${url}`);
+      });
+
+      await act(async () => {
+        root = createRoot(container);
+        root.render(
+          React.createElement(RunDetailPage, {
+            runId: "run-resilience",
+            onBack: () => {},
+          })
+        );
+      });
+      await flushMountedPromises();
+
+      // 1. Initial Run Details error renders ErrorState with Retry
+      const initialErr = container.querySelector(".error-state");
+      expect(initialErr).not.toBeNull();
+      expect(initialErr?.textContent).toContain("Failed to load run details");
+      expect(initialErr?.textContent).toContain("Database busy. Retry in a moment.");
+      const detailRetryBtn = initialErr?.querySelector("button");
+      expect(detailRetryBtn?.textContent).toContain("Retry");
+
+      // Retry Run Details succeeds while Console initial load still fails -> Console shows its own ErrorState + Retry
+      failDetail = false;
+      await act(async () => {
+        detailRetryBtn!.dispatchEvent({ type: "click", bubbles: true });
+      });
+      await flushMountedPromises();
+
+      expect(container.textContent).toContain("Retained Query Role");
+      expect(container.textContent).toContain("Failed to load console events");
+      expect(container.textContent).toContain("Console read failed");
+      expect(container.textContent).not.toContain("No console events in current view.");
+
+      const consoleRetryBtn = container
+        .querySelector(".error-state")
+        ?.querySelectorAll("button")
+        .find((b: MiniElement) => b.textContent.includes("Retry"));
+      expect(consoleRetryBtn).toBeDefined();
+
+      // Retry Console succeeds
+      failEvents = false;
+      await act(async () => {
+        consoleRetryBtn!.dispatchEvent({ type: "click", bubbles: true });
+      });
+      await flushMountedPromises();
+      expect(container.textContent).toContain("Loaded console event");
+
+      // 2. Same-query background failure retains loaded jobs & console events and indicates refresh failure
+      failJobsBackground = true;
+      failEvents = true;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2500);
+      });
+      await flushMountedPromises();
+
+      expect(container.textContent).toContain("Retained Query Role");
+      expect(container.textContent).toContain("Background jobs refresh failed");
+      expect(container.textContent).toContain("Loaded console event");
+      expect(container.textContent).toContain("Console read failed");
+
+      // 3. Changed-query failure (switching bucket to passed) MUST NOT show prior-query rows
+      failJobsBackground = false;
+      failEvents = false;
+      failPassedFilter = true;
+      const passedTab = container.querySelector('[data-pipeline-result="passed"]');
+      await act(async () => {
+        passedTab!.dispatchEvent({ type: "click", bubbles: true });
+      });
+      await flushMountedPromises();
+
+      expect(container.textContent).not.toContain("Retained Query Role");
+      expect(container.textContent).toContain("Failed to load pipeline jobs");
+      expect(container.textContent).toContain("Changed query failed");
+    });
+
+    it("supports run cancellation and cancels in-flight requests cleanly on unmount", async () => {
+      const container = setupDom();
+      let cancelled = false;
+      const postCalls: string[] = [];
+      let capturedSignal: AbortSignal | undefined;
+
+      const runningRun = createMockRun("run-cancel-ui", "running");
+      const cancelledRun = createMockRun("run-cancel-ui", "cancelled");
+
+      vi.spyOn(apiClient, "get").mockImplementation(async (url: string, opts?: any) => {
+        if (url === "/runs/run-cancel-ui") {
+          capturedSignal = opts?.signal;
+          return { data: { data: cancelled ? cancelledRun : runningRun }, status: 200 } as any;
+        }
+        if (url.startsWith("/runs/run-cancel-ui/events")) {
+          return {
+            data: {
+              data: [],
+              meta: { next_cursor: null, before_cursor: null, has_more_before: false, has_more_after: false, pending_recovery_count: 0, total_count: 0, integrity_conflicts: 0 },
+            },
+            status: 200,
+          } as any;
+        }
+        if (url.startsWith("/runs/run-cancel-ui/jobs")) {
+          return {
+            data: {
+              data: [createMockJob("j-c", "Cancelable Role")],
+              page: { number: 1, size: 10, total_items: 1, total_pages: 1 },
+              meta: { run_id: "run-cancel-ui", stage: "ranking", result_bucket: "all", search: "", total_evaluated: 1, passed: 1, rejected: 0, skipped: 0 },
+            },
+            status: 200,
+          } as any;
+        }
+        throw new Error(`Unexpected GET ${url}`);
+      });
+
+      vi.spyOn(apiClient, "post").mockImplementation(async (url: string) => {
+        postCalls.push(url);
+        cancelled = true;
+        return { data: { data: cancelledRun }, status: 200 } as any;
+      });
+
+      await act(async () => {
+        root = createRoot(container);
+        root.render(
+          React.createElement(RunDetailPage, {
+            runId: "run-cancel-ui",
+            onBack: () => {},
+          })
+        );
+      });
+      await flushMountedPromises();
+      expect(capturedSignal?.aborted).toBe(false);
+
+      const cancelTrigger = container
+        .querySelectorAll("button")
+        .find((b: MiniElement) => b.textContent.trim() === "Cancel Run");
+      expect(cancelTrigger).toBeDefined();
+
+      await act(async () => {
+        cancelTrigger!.dispatchEvent({ type: "click", bubbles: true });
+      });
+      await flushMountedPromises();
+
+      const confirmBtn = container
+        .querySelector("dialog")
+        ?.querySelectorAll("button")
+        .find((b: MiniElement) => b.textContent.trim() === "Confirm");
+      expect(confirmBtn).toBeDefined();
+
+      await act(async () => {
+        confirmBtn!.dispatchEvent({ type: "click", bubbles: true });
+      });
+      await flushMountedPromises(6);
+
+      expect(postCalls).toEqual(["/runs/run-cancel-ui/actions/cancel"]);
+      expect(container.textContent).toContain("Run cancelled.");
+      expect(container.textContent).toContain("Run Cancelled");
+
+      // Unmounting aborts controllers cleanly
+      const mountedRoot = root!;
+      root = null;
+      await act(async () => {
+        mountedRoot.unmount();
+      });
+      expect(capturedSignal?.aborted).toBe(true);
     });
   });
 });

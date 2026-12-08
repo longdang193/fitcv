@@ -9,6 +9,7 @@ import {
   mergeCvJobsResponses,
   mergeCvStageJobs,
   normalizeVisibleStageId,
+  parseCvOutcomeBreakdown,
   projectVisibleProgress,
   projectVisibleStages,
   resolveVisibleDefaultResultsStage,
@@ -915,5 +916,49 @@ describe("CV Stage Projection (CV Analysis + CV Generation -> CV Generation)", (
       analysis_only: 1,
       running: 0,
     });
+  });
+
+  it("parses complete backend meta.cv_outcomes and projects CV stage without per-job array draining", () => {
+    expect(parseCvOutcomeBreakdown({})).toBeNull();
+    expect(parseCvOutcomeBreakdown({ total: 5, accepted: 2 })).toBeNull();
+
+    const parsed = parseCvOutcomeBreakdown({
+      total: 120,
+      passed: 95,
+      rejected: 15,
+      skipped: 5,
+      accepted: 80,
+      review_required: 10,
+      pdf_failed: 10,
+      failed: 5,
+      analysis_only: 5,
+      running: 5,
+    });
+    expect(parsed).toEqual({
+      total: 120,
+      passed: 95,
+      rejected: 15,
+      skipped: 5,
+      accepted: 80,
+      review_required: 10,
+      pdf_failed: 10,
+      failed: 5,
+      analysis_only: 5,
+      running: 5,
+    });
+
+    const projected = projectVisibleStages(
+      baseStages({
+        "cv-analysis": { status: "succeeded", results_available: true },
+        "cv-generation": { status: "running", results_available: true },
+      }),
+      {
+        run: baseRun({ backend_status: "running" }),
+        cvBreakdown: parsed,
+      }
+    );
+    expect(projected[4].breakdown).toEqual(parsed);
+    expect(projected[4].status).toBe("partial");
+    expect(projected[4].recomputed_counts).toEqual({ passed: 95, rejected: 15 });
   });
 });

@@ -139,7 +139,7 @@ class RunStore(Protocol):
         archived_only: bool = False,
     ) -> list[PipelineRun]: ...
     def get_events(self, run_id: str) -> list[RunEvent]: ...
-    def get_process_events(self, process_type: str, process_id: str, *, limit: int = 200, cursor: str | None = None) -> dict[str, Any]: ...
+    def get_process_events(self, process_type: str, process_id: str, *, limit: int = 200, cursor: str | None = None, direction: str = "after") -> dict[str, Any]: ...
     def update_run_status(self, run_id: str, status: Any, **kwargs: Any) -> dict[str, str]: ...
     def update_run_checkpoint(self, run_id: str, **kwargs: Any) -> dict[str, str]: ...
     def request_run_cancel(
@@ -1099,14 +1099,17 @@ class ControlPlaneStore:
         *,
         limit: int = 200,
         cursor: str | None = None,
+        direction: str = "after",
     ) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {"limit": limit, "cursor": cursor}
+        if direction != "after":
+            kwargs["direction"] = direction
         return self._call_dict(
             self.get_process_events_fn,
             sqlite_store.get_process_events,
             process_type,
             process_id,
-            limit=limit,
-            cursor=cursor,
+            **kwargs,
         )
 
     def update_run_status(self, run_id: str, status: Any, **kwargs: Any) -> dict[str, str]:

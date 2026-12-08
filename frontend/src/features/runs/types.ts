@@ -247,8 +247,24 @@ export interface RunEventRecord {
 export interface RunEventsPage {
   events: RunEventRecord[];
   next_cursor?: string | null;
+  before_cursor?: string | null;
+  after_cursor?: string | null;
+  has_more_before?: boolean;
+  has_more_after?: boolean;
+  pending_recovery_count?: number;
   integrity_conflicts: number;
   total_count: number;
+}
+
+export interface RunReconcileResult {
+  run: PipelineRunResource;
+  reconciliation: "checked" | "throttled" | "not_eligible" | string;
+}
+
+export interface RunEventRecoveryResult {
+  recovered: number;
+  pending: number;
+  diagnostics?: Array<{ conflict_id?: string; reason?: string }>;
 }
 
 export interface DeleteArchivedRunsPreview {
@@ -268,13 +284,30 @@ export interface RunsPaginationMeta {
   server_time: string;
 }
 
+export interface CvOutcomeTotals {
+  total: number;
+  passed: number;
+  rejected: number;
+  skipped: number;
+  accepted: number;
+  review_required: number;
+  pdf_failed: number;
+  failed: number;
+  analysis_only: number;
+  running: number;
+}
+
 export interface RunJobsPaginationMeta {
   run_id: string;
   stage: string;
   result_bucket: string;
   search: string;
+  sort?: string;
   total_evaluated: number;
+  cv_outcomes?: Partial<CvOutcomeTotals> | null;
   passed: number;
   rejected: number;
   skipped: number;
+  job_title_include?: string[];
+  job_title_exclude?: string[];
 }

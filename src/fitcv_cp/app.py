@@ -345,6 +345,8 @@ ORCHESTRATION_ADAPTER = get_orchestration_adapter()
 _RUN_SUBMISSION_CACHE_TTL_SECS = float(os.environ.get("FITCV_CP_SUBMISSION_CACHE_TTL_SECS") or 15 * 60)
 _RUN_SUBMISSION_CACHE_MAX = int(os.environ.get("FITCV_CP_SUBMISSION_CACHE_MAX") or 256)
 _RUN_SUBMISSION_CACHE: "OrderedDict[str, tuple[float, RunSubmission]]" = OrderedDict()
+_RUN_RECONCILIATION_THROTTLE_SECS = 30.0
+_RUN_RECONCILIATION_LAST_CHECK: "OrderedDict[str, float]" = OrderedDict()
 
 
 def _prune_run_submission_cache(now: float) -> None:
@@ -12551,13 +12553,35 @@ def create_app(
                 "Run not found.",
                 action="Return to Runs and select an existing Run.",
             )
-        canonical_run = store.get_run(run_id)
-        if canonical_run is not None:
-            pre_reconciliation_status = canonical_run.status
-            reconciled_run = _reconcile_orphaned_run(canonical_run)
-            if reconciled_run.status != pre_reconciliation_status:
-                detail = store.get_run_detail(run_id) or detail
         return _data_response(detail)
+
+    @app.post("/runs/{run_id}/reconcile")
+    def reconcile_run(run_id: str) -> dict[str, Any]:
+        store = _resolve_run_store()
+        run = store.get_run(run_id)
+        if run is None:
+            raise ApiError(404, "run_not_found", "Run not found.", action="Return to Runs.")
+        now = datetime.datetime.now(datetime.timezone.utc)
+        anchor = (run.started_at or run.created_at) if run.status == RunStatus.RUNNING else run.created_at
+        age = max(0.0, (now - (anchor.replace(tzinfo=datetime.timezone.utc) if anchor.tzinfo is None else anchor.astimezone(datetime.timezone.utc))).total_seconds())
+        eligible_after = 300 if run.status == RunStatus.RUNNING else 10
+        reconciliation = "not_eligible"
+        if run.status in {RunStatus.QUEUED, RunStatus.RUNNING} and age >= eligible_after:
+            checked_at = time.monotonic()
+            previous = _RUN_RECONCILIATION_LAST_CHECK.get(run_id)
+            if previous is not None and checked_at - previous < _RUN_RECONCILIATION_THROTTLE_SECS:
+                reconciliation = "throttled"
+            else:
+                _RUN_RECONCILIATION_LAST_CHECK[run_id] = checked_at
+                _RUN_RECONCILIATION_LAST_CHECK.move_to_end(run_id)
+                while len(_RUN_RECONCILIATION_LAST_CHECK) > 256:
+                    _RUN_RECONCILIATION_LAST_CHECK.popitem(last=False)
+                _reconcile_orphaned_run(run)
+                reconciliation = "checked"
+        detail = store.get_run_detail(run_id)
+        if detail is None:
+            raise ApiError(404, "run_not_found", "Run not found.", action="Return to Runs.")
+        return {"data": detail, "meta": {"reconciliation": reconciliation}}
 
     @app.get("/runs/{run_id}/stages")
     def get_run_stages(run_id: str) -> dict[str, Any]:
@@ -12635,6 +12659,7 @@ def create_app(
                 "search": search,
                 "sort": sort,
                 "total_evaluated": int(result.get("total_evaluated") or 0),
+                "cv_outcomes": dict(result.get("cv_outcomes") or {}),
                 "passed": int(result.get("passed") or 0),
                 "rejected": int(result.get("rejected") or 0),
                 "skipped": int(result.get("skipped") or 0),
@@ -13939,10 +13964,13 @@ def create_app(
         run_id: str,
         cursor: str | None = None,
         limit: int = 100,
+        direction: str = "after",
     ) -> dict[str, Any]:
         store = _resolve_run_store()
-        if store.get_run_detail(run_id) is None:
+        if not sqlite_store_module.run_exists(run_id):
             raise ApiError(404, "run_not_found", "Run not found.", action="Refresh Runs.")
+        if direction not in {"after", "before"}:
+            raise ApiError(422, "validation_failed", "Event direction is invalid.")
         if limit < 1 or limit > 500:
             raise ApiError(
                 422,
@@ -13954,7 +13982,9 @@ def create_app(
                 action="Fix highlighted fields and retry.",
             )
         try:
-            result = store.get_process_events("pipeline", run_id, limit=limit, cursor=cursor)
+            result = store.get_process_events(
+                "pipeline", run_id, limit=limit, cursor=cursor, direction=direction
+            )
         except ValueError as exc:
             raise ApiError(
                 422,
@@ -13984,10 +14014,22 @@ def create_app(
                 "limit": limit,
                 "cursor": cursor,
                 "next_cursor": result.get("next_cursor"),
+                "before_cursor": result.get("before_cursor"),
+                "after_cursor": result.get("after_cursor"),
+                "has_more_before": bool(result.get("has_more_before")),
+                "has_more_after": bool(result.get("has_more_after")),
+                "pending_recovery_count": int(result.get("pending_recovery_count") or 0),
                 "total_count": int(result.get("total_count") or 0),
                 "integrity_conflicts": len(result.get("integrity_conflicts") or []),
             },
         }
+
+    @app.post("/runs/{run_id}/events/recover")
+    def recover_run_events(run_id: str) -> dict[str, Any]:
+        if not sqlite_store_module.run_exists(run_id):
+            raise ApiError(404, "run_not_found", "Run not found.", action="Refresh Runs.")
+        result = sqlite_store_module.recover_process_event_journal("pipeline", run_id)
+        return _data_response(result)
 
     @app.get("/runs/{run_id}/debug-bundle")
     def download_canonical_debug_bundle(run_id: str) -> Response:
