@@ -13114,10 +13114,27 @@ def create_app(
             used_names.add(candidate.casefold())
             return candidate
 
-        for version in store.list_cv_versions(run_job_id):
+        artifact_root = Path("artifacts").resolve()
+        job_artifact_root = artifact_root / f"live_run_{run_id}" / "cv" / run_job_id
+        try:
+            scoped_artifacts = store.list_cv_generation_artifacts(
+                run_id=run_id, run_job_id=run_job_id
+            )
+        except (OSError, RuntimeError, TypeError, ValueError):
+            scoped_artifacts = []
+            integrity_failure = True
+        has_scoped_pdf = any(
+            str(item.get("artifact_type") or "") == "pdf"
+            and str(item.get("artifact_status") or "") == "produced"
+            for item in scoped_artifacts
+        )
+
+        versions = list(store.list_cv_versions(run_job_id) or [])
+        for version in versions:
             version_id = str(version.get("version_id") or "").strip()
-            if not version_id or version.get("generation_status") not in {
-                "generated", "review_required", "pdf_failed"
+            gen_status = str(version.get("generation_status") or "").strip()
+            if not version_id or gen_status not in {
+                "generated", "review_required", "not_validated", "pdf_failed"
             }:
                 continue
             safe_id = re.sub(r"[^A-Za-z0-9_-]+", "-", version_id).strip("-_") or "cv"
@@ -13130,7 +13147,12 @@ def create_app(
                     append_artifact(f"{safe_id}.md", bytes(markdown["content"]))
             except (KeyError, TypeError, ValueError):
                 integrity_failure = True
-            if version.get("generation_status") == "generated":
+            should_fetch_pdf = gen_status == "generated" or (
+                gen_status in {"review_required", "not_validated"}
+                and str(version.get("pdf_status") or "") == "generated"
+                and (version.get("pdf_content_length") is not None or not has_scoped_pdf)
+            )
+            if should_fetch_pdf:
                 try:
                     pdf = store.get_cv_pdf_download(version_id)
                     if pdf is not None:
@@ -13140,15 +13162,6 @@ def create_app(
                 except (KeyError, TypeError, ValueError):
                     integrity_failure = True
 
-        artifact_root = Path("artifacts").resolve()
-        job_artifact_root = artifact_root / f"live_run_{run_id}" / "cv" / run_job_id
-        try:
-            scoped_artifacts = store.list_cv_generation_artifacts(
-                run_id=run_id, run_job_id=run_job_id
-            )
-        except (OSError, RuntimeError, TypeError, ValueError):
-            scoped_artifacts = []
-            integrity_failure = True
         for item in scoped_artifacts:
             if str(item.get("artifact_status") or "") != "produced":
                 continue
@@ -13189,10 +13202,22 @@ def create_app(
             for filename, content in artifacts:
                 archive.writestr(filename, content)
         safe_job_id = re.sub(r"[^A-Za-z0-9._-]+", "-", run_job_id)
+        usable_statuses = [
+            str(v.get("generation_status") or "").strip()
+            for v in versions
+            if str(v.get("generation_status") or "").strip() in {"generated", "review_required", "not_validated", "pdf_failed"}
+        ]
+        zip_tag = ""
+        if usable_statuses and "generated" not in usable_statuses:
+            zip_tag = {
+                "review_required": "-review-required",
+                "not_validated": "-not-validated",
+                "pdf_failed": "-pdf-failed",
+            }.get(usable_statuses[0], "")
         return Response(
             content=buffer.getvalue(),
             media_type="application/zip",
-            headers={"Content-Disposition": f'attachment; filename="fitcv-job-{safe_job_id}-cvs.zip"'},
+            headers={"Content-Disposition": f'attachment; filename="fitcv-job-{safe_job_id}{zip_tag}-cvs.zip"'},
         )
 
     def _canonical_cv_review_resource(run_id: str, run_job_id: str) -> dict[str, Any]:
@@ -13754,8 +13779,7 @@ def create_app(
                 action="Regenerate this CV from its run.",
             ) from exc
         try:
-            markdown_native = not isinstance(structured_cv, dict)
-            render_acceptance = render_cv_native_acceptance(markdown, config, markdown_native=markdown_native)
+            render_acceptance = render_cv_native_acceptance(markdown, config, markdown_native=True)
             render_acceptance = render_acceptance if isinstance(render_acceptance, dict) else {}
             pdf_path_value = str(render_acceptance.get("artifact_pdf_path") or "").strip()
             pdf_path = Path(pdf_path_value)
@@ -13768,11 +13792,7 @@ def create_app(
                 retryable=True,
                 action="Retry PDF rendering or inspect Console.",
             ) from exc
-        renderer_identity = (
-            build_render_proof_identity(structured_cv, config)
-            if isinstance(structured_cv, dict)
-            else build_markdown_render_proof_identity(markdown, config)
-        )
+        renderer_identity = build_markdown_render_proof_identity(markdown, config)
         if not pdf_content or not pdf_content.startswith(b"%PDF-") or not final_artifact_acceptance_passes(
             content_acceptance=True,
             page_fit_status=render_acceptance.get("page_fit_status"),
@@ -17612,10 +17632,15 @@ def create_app(
             raise HTTPException(status_code=409, detail="CV artifact integrity mismatch") from exc
         if download is None:
             raise HTTPException(status_code=404, detail="CV not found")
+        admin_tag = {
+            "review_required": "-review-required",
+            "not_validated": "-not-validated",
+            "pdf_failed": "-pdf-failed",
+        }.get(str(download.get("generation_status") or "").strip(), "")
         return Response(
             content=bytes(download["content"]),
             media_type="text/markdown",
-            headers={"Content-Disposition": f'attachment; filename="cv_{version_id}.md"'},
+            headers={"Content-Disposition": f'attachment; filename="cv_{version_id}{admin_tag}.md"'},
         )
 
     @app.get("/admin/runs/{run_id}/export.json")

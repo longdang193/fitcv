@@ -41,6 +41,8 @@ export type JobStageStatus =
   | "skipped"
   | "failed"
   | "review_required"
+  | "not_validated"
+  | "pdf_failed"
   | "generated"
   | string;
 
@@ -188,8 +190,31 @@ export interface RunJobItem {
   current_cv_version_id?: string | null;
   cv_versions_count?: number;
   latest_cv_generation_status?: string | null;
+  current_cv_generation_status?: string | null;
+  preserved_cv_generation_status?: string | null;
   latest_cv_review_state?: string | null;
+  content_quality?: string | null;
+  quality_status?: string | null;
+  termination_reason?: string | null;
+  termination_context?: {
+    reason?: string | null;
+    verdict?: string | null;
+    rounds_completed?: number | null;
+    revision_count?: number | null;
+    max_rounds?: number | null;
+    revision_budget?: number | null;
+    detail?: string | null;
+    last_attempt_error?: string | null;
+  } | null;
+  last_attempt_error?: string | null;
+  review_required_reason_code?: string | null;
+  verdict?: string | null;
+  revision_count?: number | null;
+  revision_budget?: number | null;
+  max_rounds?: number | null;
   pdf_status?: string | null;
+  pdf_error_code?: string | null;
+  pdf_error_message?: string | null;
   final_artifact_evidence?: Record<string, unknown> | null;
   stage_summaries?: Array<{ stage_id: RunStageId; status: string }>;
   ai_score?: number | null;
@@ -206,6 +231,7 @@ export interface RunJobItem {
     download_md?: boolean;
     download_pdf?: boolean;
     download_zip?: boolean;
+    retry_pdf?: boolean;
     regenerate_cv?: boolean;
     regenerate?: boolean;
     review_cv?: boolean;
@@ -291,6 +317,7 @@ export interface CvOutcomeTotals {
   skipped: number;
   accepted: number;
   review_required: number;
+  not_validated?: number;
   pdf_failed: number;
   failed: number;
   analysis_only: number;

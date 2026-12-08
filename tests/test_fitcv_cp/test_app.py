@@ -19420,7 +19420,9 @@ def test_job_cv_archive_uses_real_store_for_markdown_only_versions(tmp_path: Pat
     wrong_run = client.get(f"/runs/other-run/jobs/{run_job_id}/cvs.zip")
 
     assert response.status_code == 200, response.text
-    assert markdown_response.status_code == 404
+    assert markdown_response.status_code == 200
+    assert markdown_response.content == b"# Review draft\n"
+    assert 'filename="cv-real-store-review-required.md"' in markdown_response.headers["content-disposition"]
     with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
         assert set(archive.namelist()) == {
             "cv-real-store.md",
@@ -19731,12 +19733,14 @@ def test_direct_cv_download_rejects_review_required_and_preserves_prior_accepted
     assert accepted_md.content == b"# Accepted prior CV\n"
     assert accepted_pdf_response.status_code == 200
     assert accepted_pdf_response.content == accepted_pdf
-    assert review_md.status_code == 404
+    assert review_md.status_code == 200
+    assert review_md.content == b"# Review required attempt\n"
+    assert 'filename="cv-review-subsequent-review-required.md"' in review_md.headers["content-disposition"]
     assert review_pdf.status_code == 404
     assert failed_md.status_code == 404
-    assert job_state["current_cv_version_id"] == "cv-accepted-prior"
+    assert job_state["current_cv_version_id"] == "cv-review-subsequent"
     assert job_state["capabilities"]["download_md"] is True
-    assert job_state["capabilities"]["download_pdf"] is True
+    assert job_state["capabilities"]["download_pdf"] is False
     assert archive.status_code == 200
     with zipfile.ZipFile(io.BytesIO(archive.content)) as zf:
         assert set(zf.namelist()) == {
@@ -19795,7 +19799,9 @@ def test_admin_cv_download_rejects_review_required_while_artifacts_zip_retains_i
 
     client = TestClient(app)
     assert client.get("/admin/cvs/cv-admin-accepted/download").status_code == 200
-    assert client.get("/admin/cvs/cv-admin-review/download").status_code == 404
+    review_admin = client.get("/admin/cvs/cv-admin-review/download")
+    assert review_admin.status_code == 200
+    assert 'filename="cv_cv-admin-review-review-required.md"' in review_admin.headers["content-disposition"]
     assert client.get("/admin/cvs/cv-admin-failed/download").status_code == 404
 
     bundle_zip = client.get("/admin/runs/run-admin-cv-boundary/artifacts.zip")
@@ -19929,11 +19935,20 @@ def test_canonical_cv_pdf_retry_renders_persisted_version_and_preserves_artifact
         "pdf_content_length": len(old_pdf),
         "pdf_content_checksum": hashlib.sha256(old_pdf).hexdigest(),
     })
+    failed_version_id = "cv-pdf-retry-failed"
+    sqlite_store.insert_cv_version_row({
+        "version_id": failed_version_id,
+        "run_job_id": run_job_id,
+        "ordinal": 2,
+        "generation_status": "generation_failed",
+        "cv_structured_json": None,
+        "quality_warnings_json": json.dumps({"content_checksum": markdown_checksum}),
+    })
     review_version_id = "cv-pdf-retry-review"
     sqlite_store.insert_cv_version_row({
         "version_id": review_version_id,
         "run_job_id": run_job_id,
-        "ordinal": 2,
+        "ordinal": 3,
         "generation_status": "review_required",
         "content_blob": markdown,
         "cv_structured_json": None,
@@ -19960,7 +19975,7 @@ def test_canonical_cv_pdf_retry_renders_persisted_version_and_preserves_artifact
         }
 
     client = TestClient(app)
-    ineligible_retry = client.post(f"/cv-versions/{review_version_id}/actions/retry-pdf")
+    ineligible_retry = client.post(f"/cv-versions/{failed_version_id}/actions/retry-pdf")
     with (
         patch("fitcv_cp.app.build_render_proof_identity", return_value=identity),
         patch("fitcv_cp.app.build_markdown_render_proof_identity", return_value=identity),
@@ -19983,6 +19998,7 @@ def test_canonical_cv_pdf_retry_renders_persisted_version_and_preserves_artifact
 
         render_state["accepted"] = True
         retried = client.post(f"/cv-versions/{version_id}/actions/retry-pdf")
+        retried_review = client.post(f"/cv-versions/{review_version_id}/actions/retry-pdf")
 
     assert rejected.status_code == 422
     assert rejected.json()["error"]["code"] == "cv_pdf_retry_rejected"
@@ -19992,22 +20008,30 @@ def test_canonical_cv_pdf_retry_renders_persisted_version_and_preserves_artifact
     assert retried.status_code == 200
     assert retried.json()["data"]["version_id"] == version_id
     assert retried.json()["data"]["generation_status"] == "generated"
-    assert render_pdf.call_count == 2
+    assert retried_review.status_code == 200
+    assert retried_review.json()["data"]["version_id"] == review_version_id
+    assert retried_review.json()["data"]["generation_status"] == "review_required"
+    assert retried_review.json()["data"]["pdf_status"] == "generated"
+    assert render_pdf.call_count == 3
     md_download = client.get(f"/cv-versions/{version_id}/download")
     pdf_download = client.get(f"/cv-versions/{version_id}/pdf")
+    review_pdf_download = client.get(f"/cv-versions/{review_version_id}/pdf")
     archive_response = client.get(f"/runs/{run.run_id}/jobs/{run_job_id}/cvs.zip")
     assert md_download.status_code == 200 and md_download.content == markdown
     assert pdf_download.status_code == 200 and pdf_download.content == new_pdf
+    assert review_pdf_download.status_code == 200 and review_pdf_download.content == new_pdf
+    assert 'filename="fitcv-cv-cv-pdf-retry-review-review-required.pdf"' in review_pdf_download.headers["content-disposition"]
     assert archive_response.status_code == 200
     with zipfile.ZipFile(io.BytesIO(archive_response.content)) as archive:
         assert set(archive.namelist()) == {
-            f"{version_id}.md", f"{version_id}.pdf", f"{review_version_id}.md"
+            f"{version_id}.md", f"{version_id}.pdf", f"{review_version_id}.md", f"{review_version_id}.pdf"
         }
         assert archive.read(f"{version_id}.md") == markdown
         assert archive.read(f"{version_id}.pdf") == new_pdf
         assert archive.read(f"{review_version_id}.md") == markdown
+        assert archive.read(f"{review_version_id}.pdf") == new_pdf
     versions = sqlite_store.list_cv_versions(run_job_id)
-    assert [version["version_id"] for version in versions] == [review_version_id, version_id]
+    assert [version["version_id"] for version in versions] == [review_version_id, failed_version_id, version_id]
 
 
 def test_job_cv_archive_rejects_root_swap_after_resolve(
@@ -20067,3 +20091,149 @@ def test_job_cv_archive_rejects_root_swap_after_resolve(
     assert outside_bytes not in response.content
     assert response.status_code == 409
     assert response.json()["error"]["code"] == "artifact_not_available"
+
+
+def test_cv_artifact_downloads_and_zip_across_all_quality_states(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _app()
+    monkeypatch.chdir(tmp_path)
+    run = PipelineRun(
+        run_id="run-quality-matrix",
+        status=RunStatus.SUCCEEDED,
+        triggered_by="admin",
+        trigger_source="ui",
+        jobs_path="jobs.json",
+        config_path=".env.yaml",
+        created_at=datetime.datetime.now(datetime.timezone.utc),
+    )
+    bundle = sqlite_store.create_run_bundle(
+        run,
+        input_resource={
+            "original_filename": "jobs.json",
+            "media_type": "application/json",
+            "jobs_snapshot_json": json.dumps([
+                {"title": f"Role {idx}", "job_url": f"https://example.test/{idx}"}
+                for idx in range(5)
+            ]),
+            "jobs_manifest_json": "{}",
+        },
+        jobs=[
+            {"title": f"Role {idx}", "job_url": f"https://example.test/{idx}"}
+            for idx in range(5)
+        ],
+    )
+    job_ids = bundle["run_job_ids"]
+    identity = {
+        "renderer_contract_version": "mycvs_external_render_v1",
+        "template_sha256": "c" * 64,
+        "render_config_fingerprint": "d" * 64,
+    }
+
+    def insert_usable(job_id: str, version_id: str, status: str, with_pdf: bool, pdf_failed: bool = False) -> tuple[bytes, bytes]:
+        md = f"# {version_id}\n\n## Summary\nGrounded.\n".encode("utf-8")
+        md_sha = hashlib.sha256(md).hexdigest()
+        pdf = f"%PDF-1.7\n{version_id}\n%%EOF\n".encode("utf-8")
+        pdf_sha = hashlib.sha256(pdf).hexdigest()
+        proof = {
+            **identity,
+            "render_status": "pass",
+            "renderer_status": "rendered",
+            "page_count": 1,
+            "page_fit_status": "pass",
+            "artifact_checksum": pdf_sha,
+            "content_sha256": md_sha,
+            "external_release_status": "pass",
+            "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
+        }
+        row: dict[str, Any] = {
+            "version_id": version_id,
+            "run_job_id": job_id,
+            "generation_status": status,
+            "content_blob": md,
+            "pdf_status": "generated" if with_pdf else ("failed" if pdf_failed else "pending"),
+            "quality_warnings_json": json.dumps({
+                "artifact_version_id": version_id,
+                "content_checksum": md_sha,
+                "renderer_identity": identity,
+                **({"render_proof": proof} if with_pdf else {}),
+            }),
+        }
+        if with_pdf:
+            row.update({
+                "pdf_filename": f"{version_id}.pdf",
+                "pdf_media_type": "application/pdf",
+                "pdf_content_blob": pdf,
+                "pdf_content_length": len(pdf),
+                "pdf_content_checksum": pdf_sha,
+            })
+        sqlite_store.insert_cv_version_row(row)
+        return md, pdf
+
+    validated_md, validated_pdf = insert_usable(job_ids[0], "cv-val-1", "generated", with_pdf=True)
+    review_md, review_pdf = insert_usable(job_ids[1], "cv-rev-1", "review_required", with_pdf=True)
+    unval_md, unval_pdf = insert_usable(job_ids[2], "cv-unval-1", "not_validated", with_pdf=True)
+    pdffail_md, _ = insert_usable(job_ids[3], "cv-pdffail-1", "pdf_failed", with_pdf=False, pdf_failed=True)
+    sqlite_store.insert_cv_version_row({
+        "version_id": "cv-genfail-1",
+        "run_job_id": job_ids[4],
+        "generation_status": "generation_failed",
+    })
+
+    # Mismatched PDF version association must be rejected instead of serving another version's bytes.
+    insert_usable(job_ids[2], "cv-unval-mismatch", "not_validated", with_pdf=True)
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+        wrong_sha = hashlib.sha256(b"# other markdown\n").hexdigest()
+        bad_quality = json.dumps({
+            "artifact_version_id": "cv-unval-mismatch",
+            "content_checksum": hashlib.sha256(unval_md).hexdigest(),
+            "renderer_identity": identity,
+            "render_proof": {
+                **identity,
+                "render_status": "pass",
+                "renderer_status": "rendered",
+                "page_count": 1,
+                "page_fit_status": "pass",
+                "artifact_checksum": hashlib.sha256(unval_pdf).hexdigest(),
+                "content_sha256": wrong_sha,
+                "external_release_status": "pass",
+                "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
+            },
+        })
+        conn.execute(
+            "UPDATE cv_versions SET quality_warnings_json=? WHERE version_id='cv-unval-mismatch'",
+            (bad_quality,),
+        )
+        conn.commit()
+
+    client = TestClient(app)
+
+    assert 'filename="cv-val-1.md"' in client.get("/cv-versions/cv-val-1/download").headers["content-disposition"]
+    assert client.get("/cv-versions/cv-val-1/pdf").content == validated_pdf
+    assert 'filename="cv-rev-1-review-required.md"' in client.get("/cv-versions/cv-rev-1/download").headers["content-disposition"]
+    assert 'filename="cv-rev-1-review-required.pdf"' in client.get("/cv-versions/cv-rev-1/pdf").headers["content-disposition"]
+    assert client.get("/cv-versions/cv-rev-1/pdf").content == review_pdf
+    assert 'filename="cv-unval-1-not-validated.md"' in client.get("/cv-versions/cv-unval-1/download").headers["content-disposition"]
+    assert 'filename="cv-unval-1-not-validated.pdf"' in client.get("/cv-versions/cv-unval-1/pdf").headers["content-disposition"]
+    assert client.get("/cv-versions/cv-unval-1/pdf").content == unval_pdf
+    assert 'filename="cv-pdffail-1-pdf-failed.md"' in client.get("/cv-versions/cv-pdffail-1/download").headers["content-disposition"]
+    assert client.get("/cv-versions/cv-pdffail-1/pdf").status_code == 404
+    assert client.get("/cv-versions/cv-genfail-1/download").status_code == 404
+    assert client.get("/cv-versions/cv-genfail-1/pdf").status_code == 404
+    assert client.get("/cv-versions/cv-unval-mismatch/pdf").status_code == 409
+
+    for idx, expected_tag, expected_files in (
+        (0, "cvs.zip", {"cv-val-1.md": validated_md, "cv-val-1.pdf": validated_pdf}),
+        (1, "-review-required-cvs.zip", {"cv-rev-1.md": review_md, "cv-rev-1.pdf": review_pdf}),
+        (3, "-pdf-failed-cvs.zip", {"cv-pdffail-1.md": pdffail_md}),
+    ):
+        resp = client.get(f"/runs/run-quality-matrix/jobs/{job_ids[idx]}/cvs.zip")
+        assert resp.status_code == 200
+        assert expected_tag in resp.headers["content-disposition"]
+        with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+            assert set(zf.namelist()) == set(expected_files)
+            for name, expected_bytes in expected_files.items():
+                assert zf.read(name) == expected_bytes
+
+    assert client.get(f"/runs/run-quality-matrix/jobs/{job_ids[2]}/cvs.zip").status_code == 409
+    assert client.get(f"/runs/run-quality-matrix/jobs/{job_ids[4]}/cvs.zip").status_code == 404

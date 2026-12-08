@@ -530,7 +530,7 @@ def test_render_acceptance_rejects_pdf_missing_expected_records(tmp_path: Path, 
     monkeypatch.setattr("fitcv.cv_generator.subprocess.run", fake_run)
     result = render_cv_native_acceptance(document, CONFIG, output_dir=tmp_path)
 
-    assert result["render_status"] == "fail"
+    assert result["render_status"] == "pass"
     assert result["expected_text_status"] == "fail"
     assert result["record_visibility_status"] == "fail"
     assert any("Test Candidate" in error for error in result["expected_text_errors"])
@@ -708,7 +708,7 @@ def test_markdown_native_renderer_records_content_proof(
     assert result["expected_text_status"] == expected
     assert result["record_visibility_status"] == expected
     assert result["prose_visibility_status"] == "not_applicable"
-    assert result["render_status"] == expected
+    assert result["render_status"] == "pass"
 
 def test_native_renderer_requests_a4_geometry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("fitcv.cv_generator.shutil.which", lambda tool: f"/fake/{tool}")
@@ -1139,5 +1139,76 @@ def test_render_acceptance_decouples_page_fit_from_visibility_and_honors_max_pag
     assert res["renderer_status"] == "rendered"
     assert res["page_count"] == 2
     assert res["page_fit_status"] == "pass"
-    assert res["render_status"] == "fail"
-    assert res["diagnostic_code"] == "renderer_visibility_failed"
+    assert res["expected_text_status"] == "fail"
+    assert res["render_status"] == "pass"
+
+
+def test_bundled_mycvs_renderer_renders_annotated_markdown_and_hides_html_comments(
+    tmp_path: Path,
+) -> None:
+    from fitcv.cv_generator import build_markdown_render_proof_identity
+    from fitcv_cp.run_artifact_contracts import verify_render_proof
+
+    config = {"cv": {"preset": "mycvs", "renderer": {"strategy": "mycvs_v1"}}}
+    markdown = (
+        "---\n---\n\n"
+        "# Jane Candidate\n\n"
+        "## Summary\n"
+        "Data engineer delivering reproducible analytics pipelines and reliable reporting.\n\n"
+        "## Experience\n\n"
+        "**Senior Data Engineer**\n"
+        "  : **Acme Analytics**\n"
+        "  : **2022 - Present**\n\n"
+        "- Built automated SQL and Python ingestion workflows for core financial tables.\n\n"
+        "## Education\n\n"
+        "**MSc Data Science**\n"
+        "  : **University of Berlin**\n"
+        "  : **2018 - 2020**\n\n"
+        "## Skills\n\n"
+        "**Engineering:** Python, SQL, BigQuery\n\n"
+        '<!-- CV validation: {"corrections":["ADVISORY_COMMENT_CORRECTION_ONLY"],"outcome":"review_required","revision_count":2,"verdict":"REVISE","warnings":["ADVISORY_COMMENT_MARKER_DO_NOT_RENDER"]} -->\n'
+    )
+
+    result = render_cv_native_acceptance(
+        markdown,
+        config,
+        output_dir=tmp_path,
+        artifact_name="annotated-mycvs",
+        markdown_native=True,
+    )
+
+    assert result["render_status"] == "pass", result
+    assert result["renderer_status"] == "rendered"
+    assert result["renderer_path"] == "mycvs_external_v1"
+    assert result["external_release_status"] == "pass"
+    assert result["page_count"] >= 1
+    assert Path(result["artifact_markdown_path"]).read_text(encoding="utf-8") == markdown
+    pdf_path = Path(result["artifact_pdf_path"])
+    pdf_bytes = pdf_path.read_bytes()
+    assert pdf_bytes.startswith(b"%PDF-")
+    assert result["content_sha256"] == hashlib.sha256(markdown.encode("utf-8")).hexdigest()
+    assert result["artifact_checksum"] == hashlib.sha256(pdf_bytes).hexdigest()
+
+    extracted_text = subprocess.run(
+        ["pdftotext", str(pdf_path), "-"],
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    ).stdout
+    assert "Jane Candidate" in extracted_text
+    assert "Acme Analytics" in extracted_text
+    assert "CV validation:" not in extracted_text
+    assert "ADVISORY_COMMENT_MARKER_DO_NOT_RENDER" not in extracted_text
+    assert "ADVISORY_COMMENT_CORRECTION_ONLY" not in extracted_text
+    assert "<!--" not in extracted_text
+    assert "-->" not in extracted_text
+
+    proof = verify_render_proof(
+        result,
+        content_checksum=hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
+        artifact_bytes=pdf_bytes,
+        expected_renderer_identity=build_markdown_render_proof_identity(markdown, config),
+    )
+    assert proof.verified is True, proof

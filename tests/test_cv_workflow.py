@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from typing import Any
 
 import pytest
@@ -355,10 +356,14 @@ def test_technical_failure_resumes_from_persisted_agent_outputs(tmp_path, monkey
     }
 
     failed = runtime.run_cv_workflow(**kwargs)
-    assert failed["outcome"] == "technical_failure"
+    assert failed["outcome"] == "not_validated"
     assert failed["attempt_id"]
     assert (tmp_path / "job_review.md").exists()
     assert (tmp_path / "cv.md").exists()
+    finalized_markdown = (tmp_path / "cv.md").read_text(encoding="utf-8")
+    assert "Status: NOT VALIDATED" in finalized_markdown
+    assert "Validator verdict:" not in finalized_markdown
+    assert failed["cv_sha256"] == hashlib.sha256(finalized_markdown.encode("utf-8")).hexdigest()
     archived_draft = tmp_path / "drafts" / failed["input_fingerprint"] / failed["attempt_id"] / "round-001.md"
     assert archived_draft.read_text(encoding="utf-8").startswith("# Candidate")
     assert calls == ["research", "compose", "validate"]
@@ -370,8 +375,87 @@ def test_technical_failure_resumes_from_persisted_agent_outputs(tmp_path, monkey
     assert calls == ["research", "compose", "validate", "validate"]
 
 
+def test_validator_technical_failure_on_last_configured_round_is_not_validated(tmp_path, monkeypatch) -> None:
+    from fitcv.cv_workflow import runtime
+
+    calls: list[str] = []
+
+    def invoke(prompt_id, _state, _config, **_kwargs):
+        stage = prompt_id.rsplit(".", 2)[1]
+        calls.append(stage)
+        if stage == "validate":
+            if calls.count("validate") == 1:
+                return {"verdict": "REVISE", "corrections": ["Add supported scope."], "warnings": []}
+            raise runtime.CvWorkflowTechnicalError("validator:retry_exhausted")
+        return {"text": "# Candidate\n\n## Summary\nGrounded."}
+
+    monkeypatch.setattr(runtime, "_invoke_agent", invoke)
+    result = runtime.run_cv_workflow(
+        job={"job_id": "last-round-validator-failure", "title": "Analyst", "description": "Build reports."},
+        profile={}, config={"cv": {"workflow": {"max_rounds": 2}}}, artifact_dir=tmp_path,
+    )
+
+    assert result["outcome"] == "not_validated"
+    assert result["revision_count"] == 2
+    assert result["revision_budget"] == 2
+    assert result["termination_reason"] == "validator_technical_failure"
+    assert "Status: NOT VALIDATED" in result["cv_markdown"]
+    assert "Generation rounds: 2/2" in result["cv_markdown"]
+    assert result["cv_sha256"] == hashlib.sha256(result["cv_markdown"].encode("utf-8")).hexdigest()
+    assert calls == ["research", "compose", "validate", "compose", "validate"]
+    assert result["cv_markdown"].strip()
+
+
+def test_failed_regeneration_preserves_prior_terminal_markdown_status(tmp_path, monkeypatch) -> None:
+    from fitcv.cv_workflow import runtime
+
+    fail_compose = False
+
+    def invoke(prompt_id, _state, _config, **_kwargs):
+        if prompt_id.endswith("validate.v1"):
+            return {"verdict": "REVIEW_REQUIRED", "corrections": ["Check source."], "warnings": []}
+        if prompt_id.endswith("compose.v1") and fail_compose:
+            raise runtime.CvWorkflowTechnicalError("compose:temporarily_unavailable")
+        return {"text": "# Candidate\n\n## Summary\nGrounded."}
+
+    monkeypatch.setattr(runtime, "_invoke_agent", invoke)
+    kwargs = {
+        "job": {"job_id": "preserve-prior", "title": "Analyst", "description": "Build reports."},
+        "profile": {"name": "Candidate"},
+        "config": {},
+        "artifact_dir": tmp_path,
+    }
+    first = runtime.run_cv_workflow(**kwargs)
+    fail_compose = True
+    second = runtime.run_cv_workflow(**kwargs, force_regenerate=True)
+
+    assert first["outcome"] == second["outcome"] == "review_required"
+    assert second["cv_markdown"] == first["cv_markdown"]
+    assert second["last_attempt_error"] == "cv_workflow.compose.v1:agent_failed" or "compose" in second["last_attempt_error"]
+
+
+def test_failure_without_usable_markdown_retains_diagnostic(tmp_path, monkeypatch) -> None:
+    from fitcv.cv_workflow import runtime
+
+    def invoke(prompt_id, _state, _config, **_kwargs):
+        if prompt_id.endswith("compose.v1"):
+            raise runtime.CvWorkflowTechnicalError("compose:provider_unavailable")
+        return {"text": "# Review\n\nSupplied job description."}
+
+    monkeypatch.setattr(runtime, "_invoke_agent", invoke)
+    result = runtime.run_cv_workflow(
+        job={"job_id": "no-draft", "title": "Analyst", "description": "Build reports."},
+        profile={}, config={}, artifact_dir=tmp_path,
+    )
+
+    assert result["outcome"] == "generation_failed"
+    assert "compose" in result["error"]
+    assert not (tmp_path / "cv.md").exists()
+
+
 
 def test_terminal_artifact_reuse_checks_identity_and_markdown_integrity(tmp_path, monkeypatch) -> None:
+    import hashlib
     from fitcv.cv_workflow import runtime
 
     calls: list[str] = []
@@ -388,6 +472,7 @@ def test_terminal_artifact_reuse_checks_identity_and_markdown_integrity(tmp_path
 
     first = runtime.run_cv_workflow(**common, selected_evidence=[{"id": "e1"}])
     assert first["outcome"] == "review_required"
+    assert hashlib.sha256(first["cv_markdown"].encode("utf-8")).hexdigest() == first["cv_sha256"]
     first_call_count = len(calls)
     second = runtime.run_cv_workflow(**common, selected_evidence=[{"id": "e1"}])
     assert second["reused"] is True
@@ -481,6 +566,52 @@ def test_workflow_uses_configured_total_round_budget_and_stops_on_acceptance() -
     assert result["revision_count"] == composer_calls == validator_calls == 3
 
 
+def test_runtime_pass_with_feedback_terminates_without_an_editorial_round(monkeypatch) -> None:
+    from fitcv.cv_workflow import runtime
+
+    calls: list[str] = []
+
+    def invoke(prompt_id, _state, _config, **_kwargs):
+        stage = prompt_id.rsplit(".", 2)[1]
+        calls.append(stage)
+        if stage == "validate":
+            return {"verdict": "PASS", "corrections": ["Optional note"], "warnings": []}
+        return {"text": "# Candidate\n\n## Summary\nGrounded."}
+
+    monkeypatch.setattr(runtime, "_invoke_agent", invoke)
+    result = runtime.build_runtime_workflow({}).invoke({**_base_state(), "revision_budget": 3})
+
+    assert result["outcome"] == "accepted"
+    assert result["revision_count"] == 1
+    assert calls == ["research", "compose", "validate"]
+
+
+def test_validator_feedback_comment_is_escaped_and_deterministic() -> None:
+    import hashlib
+    from fitcv.cv_workflow.runtime import _append_validator_feedback
+
+    markdown = "# Candidate\n\n## Summary\nGrounded."
+    result = {
+        "verdict": "REVISE",
+        "outcome": "review_required",
+        "revision_count": 3,
+        "revision_budget": 3,
+        "corrections": ["Literal <!-- hidden --> marker"],
+        "warnings": [],
+    }
+
+    finalized = _append_validator_feedback(markdown, result)
+    assert finalized == _append_validator_feedback(markdown, result)
+    assert "&lt;!&#45;&#45;" in finalized and "&#45;&#45;&gt;" in finalized
+    assert "Status: REVIEW REQUIRED" in finalized
+    assert "Validator verdict: REVISE" in finalized
+    assert "Generation rounds: 3/3" in finalized
+    assert "Termination reason: budget exhausted" in finalized
+    assert "Suggested corrections:" in finalized
+    assert hashlib.sha256(finalized.encode("utf-8")).hexdigest() != hashlib.sha256(markdown.encode("utf-8")).hexdigest()
+    assert _append_validator_feedback(markdown, {}) == markdown
+
+
 def test_workflow_max_rounds_must_be_positive_integer() -> None:
     from fitcv.cv_workflow.runtime import _max_rounds
 
@@ -529,7 +660,7 @@ def test_explicit_regeneration_reuses_research_but_bypasses_terminal_draft(tmp_p
     assert first["outcome"] == "review_required"
     result = runtime.run_cv_workflow(**kwargs, force_regenerate=True)
     assert result["outcome"] == "review_required"
-    assert result["cv_markdown"].endswith("Improved grounded draft.")
+    assert "Improved grounded draft." in result["cv_markdown"]
     assert result["attempt_id"] != first["attempt_id"]
     assert (tmp_path / "drafts" / first["input_fingerprint"] / first["attempt_id"] / "round-001.md").exists()
     assert (tmp_path / "drafts" / result["input_fingerprint"] / result["attempt_id"] / "round-001.md").exists()
@@ -817,3 +948,87 @@ def test_mycvs_render_proof_resolves_template_sha256_outside_repository_cwd(tmp_
     )
     assert failed_proof.verified is False
     assert failed_proof.reason == "render_check_failed"
+
+
+def test_review_required_and_not_validated_render_pdf_and_preserve_markdown_on_pdf_failure(
+    tmp_path, monkeypatch
+) -> None:
+    import hashlib
+    from pathlib import Path
+    from fitcv.cv_workflow import runtime
+
+    agent_calls: list[str] = []
+    mode = {"verdict": "REVIEW_REQUIRED", "fail_pdf": False}
+
+    def invoke(prompt_id, _state, _config, **_kwargs):
+        agent_calls.append(prompt_id)
+        if "validate" in prompt_id:
+            if mode["verdict"] == "TECH_FAIL":
+                raise runtime.CvWorkflowTechnicalError("validator:retry_exhausted")
+            return {"verdict": "REVIEW_REQUIRED", "corrections": ["Verify claim."], "warnings": ["Needs review"]}
+        return {"text": "# Candidate\n\n## Summary\nGrounded." if "compose" in prompt_id else "# Review\n\nJD."}
+
+    def render(markdown, _config, *, output_dir, artifact_name, markdown_native=False):
+        assert markdown_native is True
+        if mode["fail_pdf"]:
+            return {"render_status": "render_failed", "renderer_status": "render_failed"}
+        pdf_path = Path(output_dir) / f"{artifact_name}.pdf"
+        pdf_bytes = b"%PDF-1.7\nreview-pdf"
+        pdf_path.write_bytes(pdf_bytes)
+        return {
+            "render_status": "pass",
+            "renderer_status": "rendered",
+            "page_count": 2,
+            "page_fit_status": "fail",
+            "artifact_pdf_path": str(pdf_path),
+            "artifact_checksum": hashlib.sha256(pdf_bytes).hexdigest(),
+            "content_sha256": hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
+            "template_sha256": "a" * 64,
+            "render_config_fingerprint": "b" * 64,
+            "renderer_contract_version": "fitcv_native_render_v1",
+            "page_geometry": {"pages": 2, "width": 595.28, "height": 841.89, "rotation": 0},
+        }
+
+    monkeypatch.setattr(runtime, "_invoke_agent", invoke)
+    monkeypatch.setattr("fitcv.cv_generator.render_cv_native_acceptance", render)
+
+    # 1) review_required with failed PDF preserves canonical Markdown, then PDF-only reuse retries with 0 agent calls.
+    mode["fail_pdf"] = True
+    dir_rev = tmp_path / "rev"
+    first = runtime.run_cv_workflow(
+        job={"job_id": "rev-1", "title": "Analyst", "description": "Build reports."},
+        profile={"name": "Candidate"},
+        config={},
+        artifact_dir=dir_rev,
+    )
+    assert first["outcome"] == "review_required"
+    assert first["pdf_status"] == "failed"
+    expected_sha = first["cv_sha256"]
+    assert (dir_rev / "cv.md").read_text(encoding="utf-8") == first["cv_markdown"]
+    calls_before_retry = len(agent_calls)
+
+    mode["fail_pdf"] = False
+    retried = runtime.run_cv_workflow(
+        job={"job_id": "rev-1", "title": "Analyst", "description": "Build reports."},
+        profile={"name": "Candidate"},
+        config={},
+        artifact_dir=dir_rev,
+    )
+    assert retried["reused"] is True
+    assert retried["outcome"] == "review_required"
+    assert retried["pdf_status"] == "accepted"
+    assert retried["cv_sha256"] == expected_sha
+    assert len(agent_calls) == calls_before_retry
+
+    # 2) not_validated with successful non-one-page PDF persists both MD and PDF proof.
+    mode["verdict"] = "TECH_FAIL"
+    dir_unval = tmp_path / "unval"
+    unval = runtime.run_cv_workflow(
+        job={"job_id": "unval-1", "title": "Analyst", "description": "Build reports."},
+        profile={"name": "Candidate"},
+        config={},
+        artifact_dir=dir_unval,
+    )
+    assert unval["outcome"] == "not_validated"
+    assert unval["pdf_status"] == "accepted"
+    assert unval["cv_sha256"] == hashlib.sha256((dir_unval / "cv.md").read_text(encoding="utf-8").encode("utf-8")).hexdigest()

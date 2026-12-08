@@ -1,4 +1,6 @@
-import { resolveJobCvCapabilities } from "../cv-review/api";
+import { resolveJobCvCapabilities, resolveQualityDownloadTag } from "../cv-review/api";
+import { formatOutcomeReason } from "../../lib/format";
+import type { StatusVariant } from "../../components/status";
 import {
   PipelineRunResource,
   RunJobItem,
@@ -37,6 +39,7 @@ export interface CvOutcomeBreakdown {
   skipped: number;
   accepted: number;
   review_required: number;
+  not_validated?: number;
   pdf_failed: number;
   failed: number;
   analysis_only: number;
@@ -230,7 +233,7 @@ export function parseCvOutcomeBreakdown(raw: unknown): CvOutcomeBreakdown | null
       return null;
     }
   }
-  return {
+  const parsed: CvOutcomeBreakdown = {
     total: Number(record.total),
     passed: Number(record.passed),
     rejected: Number(record.rejected),
@@ -242,6 +245,14 @@ export function parseCvOutcomeBreakdown(raw: unknown): CvOutcomeBreakdown | null
     analysis_only: Number(record.analysis_only),
     running: Number(record.running),
   };
+  if (
+    typeof record.not_validated === "number" &&
+    Number.isFinite(record.not_validated) &&
+    record.not_validated >= 0
+  ) {
+    parsed.not_validated = Number(record.not_validated);
+  }
+  return parsed;
 }
 
 type TitleAst =
@@ -416,7 +427,9 @@ function resolveJobResultBucket(job: RunJobItem): "passed" | "rejected" | "skipp
   }
   const status = normalizeStatus(job.status);
   const genStatus = normalizeStatus(job.latest_cv_generation_status);
-  if (status === "skipped") return "skipped";
+  const hasUsableMd = resolveJobCvCapabilities(job).mdAvailable;
+  if (status === "skipped" && !hasUsableMd) return "skipped";
+  if (hasUsableMd) return "passed";
   if (status === "pdf_failed" || genStatus === "pdf_failed") {
     return "passed";
   }
@@ -431,19 +444,25 @@ function resolveJobResultBucket(job: RunJobItem): "passed" | "rejected" | "skipp
     return "rejected";
   }
   if (
+    status === "not_validated" ||
+    genStatus === "not_validated" ||
+    normalizeStatus(job.content_quality ?? job.quality_status) === "not_validated"
+  ) {
+    return hasUsableMd ? "passed" : "rejected";
+  }
+  if (
     status === "review_required" ||
     genStatus === "review_required" ||
     normalizeStatus(job.latest_cv_review_state) === "review_required"
   ) {
-    return resolveJobCvCapabilities(job).mdAvailable ? "passed" : "rejected";
+    return hasUsableMd ? "passed" : "rejected";
   }
   if (
     status === "generated" ||
     genStatus === "generated" ||
     status === "accepted" ||
     genStatus === "accepted" ||
-    status === "passed" ||
-    resolveJobCvCapabilities(job).mdAvailable
+    status === "passed"
   ) {
     return "passed";
   }
@@ -633,6 +652,470 @@ export function mergeCvJobsResponses(
   };
 }
 
+export type CvContentQuality =
+  | "validated"
+  | "review_required"
+  | "not_validated"
+  | "generation_failed"
+  | "analysis_only"
+  | "skipped"
+  | "running"
+  | "queued"
+  | "pending";
+
+export type CvLifecycleOutcome = "running" | "queued" | "cancelling" | "later_attempt_failed";
+
+export type CvPdfOutcome = "ready" | "failed" | "unavailable" | "none";
+
+export interface ResolvedJobCvOutcome {
+  contentQuality: CvContentQuality;
+  qualityLabel: string;
+  qualityVariant: StatusVariant;
+  terminationContext: string | null;
+  lifecycleOutcome: CvLifecycleOutcome | null;
+  lifecycleLabel: string | null;
+  lifecycleVariant: StatusVariant;
+  lifecycleContext: string | null;
+  pdfOutcome: CvPdfOutcome;
+  pdfLabel: string | null;
+  pdfVariant: StatusVariant;
+  pdfDetail: string | null;
+  downloadQualityTag: "review-required" | "not-validated" | null;
+}
+
+const USABLE_EXPLICIT_QUALITIES = new Set([
+  "validated",
+  "accepted",
+  "generated",
+  "review_required",
+  "not_validated",
+]);
+
+const ACTIVE_JOB_LIFECYCLE_STATUSES = new Set(["running", "queued", "cancelling"]);
+
+const FAILED_JOB_LIFECYCLE_STATUSES = new Set([
+  "failed",
+  "rejected",
+  "blocked",
+  "generation_failed",
+  "validation_failed",
+  "persistence_failed",
+]);
+
+const PRESERVED_PREVIOUS_REASONS = new Set([
+  "later_attempt_failed_preserved_previous",
+  "provider_retry_failed_preserved_previous",
+  "regeneration_failed_preserved_previous",
+]);
+
+function extractExplicitContentQuality(job: RunJobItem): string {
+  const finalEvidence =
+    job.final_artifact_evidence && typeof job.final_artifact_evidence === "object"
+      ? (job.final_artifact_evidence as Record<string, unknown>)
+      : null;
+  return normalizeStatus(
+    job.content_quality ??
+      job.quality_status ??
+      job.current_cv_generation_status ??
+      job.preserved_cv_generation_status ??
+      finalEvidence?.quality_status ??
+      finalEvidence?.content_quality
+  );
+}
+
+function resolveUsableVersionQuality(
+  job: RunJobItem,
+  options?: { isRunOrAttemptFailed?: boolean }
+): "validated" | "review_required" | "not_validated" {
+  const explicitQuality = extractExplicitContentQuality(job);
+  if (explicitQuality === "not_validated") return "not_validated";
+  if (explicitQuality === "review_required") return "review_required";
+  if (
+    explicitQuality === "validated" ||
+    explicitQuality === "accepted" ||
+    explicitQuality === "generated"
+  ) {
+    return "validated";
+  }
+  const status = normalizeStatus(job.status);
+  const genStatus = normalizeStatus(job.latest_cv_generation_status);
+  const reviewState = normalizeStatus(job.latest_cv_review_state);
+  const terminationReason = normalizeStatus(
+    job.termination_reason ??
+      job.termination_context?.reason ??
+      (job.evidence as any)?.termination_reason
+  );
+  if (status === "not_validated" || genStatus === "not_validated") {
+    return "not_validated";
+  }
+  if (
+    !options?.isRunOrAttemptFailed &&
+    terminationReason &&
+    ["validator_retries_exhausted", "technical_retries_exhausted", "validator_technical_failure"].includes(
+      terminationReason
+    )
+  ) {
+    return "not_validated";
+  }
+  if (
+    status === "review_required" ||
+    genStatus === "review_required" ||
+    reviewState === "review_required" ||
+    job.capabilities?.review_cv === true
+  ) {
+    return "review_required";
+  }
+  return "validated";
+}
+
+function toFiniteNonNegInt(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return null;
+  return Math.trunc(value);
+}
+
+function formatTerminationContext(
+  job: RunJobItem,
+  contentQuality: CvContentQuality,
+  options?: { isLaterAttemptFailed?: boolean }
+): string | null {
+  const evidence = (job.evidence && typeof job.evidence === "object" ? job.evidence : {}) as Record<string, any>;
+  const outcome = ((job as any).outcome && typeof (job as any).outcome === "object" ? (job as any).outcome : {}) as Record<string, any>;
+  const termCtx = (job.termination_context && typeof job.termination_context === "object" ? job.termination_context : {}) as Record<string, any>;
+
+  const rawReasonSource =
+    job.termination_reason ??
+    termCtx.reason ??
+    evidence.termination_reason ??
+    outcome.termination_reason ??
+    job.review_required_reason_code ??
+    (options?.isLaterAttemptFailed ? "" : job.reason_code ?? evidence.reason_code ?? "");
+  const rawReason = String(rawReasonSource || "").trim();
+  const reasonLower = rawReason.toLowerCase();
+  const isPreservedReason = PRESERVED_PREVIOUS_REASONS.has(reasonLower);
+  const effectiveReason = isPreservedReason ? "" : rawReason;
+  const effectiveReasonLower = isPreservedReason ? "" : reasonLower;
+  const rawVerdict = String(
+    job.verdict ?? termCtx.verdict ?? evidence.verdict ?? outcome.verdict ?? ""
+  )
+    .trim()
+    .toUpperCase();
+
+  const rounds = toFiniteNonNegInt(
+    job.revision_count ??
+      (job as any).rounds_completed ??
+      termCtx.rounds_completed ??
+      termCtx.revision_count ??
+      evidence.revision_count ??
+      outcome.revision_count
+  );
+  const budget = toFiniteNonNegInt(
+    job.revision_budget ??
+      job.max_rounds ??
+      termCtx.max_rounds ??
+      termCtx.revision_budget ??
+      evidence.revision_budget ??
+      outcome.revision_budget
+  );
+  const roundSuffix =
+    rounds !== null && budget !== null && budget > 0
+      ? ` (${rounds}/${budget} rounds)`
+      : rounds !== null && rounds > 0
+      ? ` (${rounds} round${rounds === 1 ? "" : "s"})`
+      : "";
+
+  const rawDetail = String(
+    termCtx.detail ??
+      (job as any).stage_outcome_reason ??
+      evidence.stage_outcome_reason ??
+      outcome.detail ??
+      evidence.detail ??
+      (job as any).reason_detail ??
+      (job as any).error_message ??
+      ""
+  ).trim();
+
+  if (contentQuality === "review_required") {
+    if (
+      [
+        "budget_exhausted",
+        "editorial_budget_exhausted",
+        "max_rounds_exhausted",
+        "revise_budget_exhausted",
+        "round_budget_exhausted",
+      ].includes(effectiveReasonLower) ||
+      (rawVerdict === "REVISE" && (!effectiveReasonLower || effectiveReasonLower === "review_required"))
+    ) {
+      return `Editorial budget exhausted${rawVerdict === "REVISE" ? " after REVISE" : ""}${roundSuffix}`;
+    }
+    if (
+      ["validator_review_required", "explicit_review_required", "manual_review_required"].includes(
+        effectiveReasonLower
+      ) ||
+      (rawVerdict === "REVIEW_REQUIRED" && (!effectiveReasonLower || effectiveReasonLower === "review_required"))
+    ) {
+      return `Validator requested manual review${roundSuffix}`;
+    }
+    if (
+      rawDetail &&
+      !["review_required", "review required"].includes(rawDetail.toLowerCase())
+    ) {
+      return `${formatOutcomeReason(rawDetail)}${roundSuffix}`;
+    }
+    if (effectiveReason && effectiveReasonLower !== "review_required") {
+      return `${formatOutcomeReason(effectiveReason)}${roundSuffix}`;
+    }
+    return `Manual review required${roundSuffix}`;
+  }
+
+  if (contentQuality === "not_validated") {
+    if (
+      [
+        "validator_retries_exhausted",
+        "technical_retries_exhausted",
+        "validator_technical_failure",
+      ].includes(effectiveReasonLower)
+    ) {
+      return `Validator technical retries exhausted${roundSuffix}`;
+    }
+    if (
+      rawDetail &&
+      !["not_validated", "not validated"].includes(rawDetail.toLowerCase())
+    ) {
+      return `${formatOutcomeReason(rawDetail)}${roundSuffix}`;
+    }
+    if (effectiveReason && effectiveReasonLower !== "not_validated") {
+      return `${formatOutcomeReason(effectiveReason)}${roundSuffix}`;
+    }
+    return `Validation did not complete${roundSuffix}`;
+  }
+
+  if (contentQuality === "generation_failed") {
+    if (rawDetail) return formatOutcomeReason(rawDetail);
+    if (job.failure_code) return formatOutcomeReason(String(job.failure_code));
+    if (effectiveReason) return formatOutcomeReason(effectiveReason);
+    return null;
+  }
+
+  return null;
+}
+
+/**
+ * Resolve independent CV content quality, termination context, run/attempt lifecycle
+ * context, and PDF status for a single CV Generation job row.
+ */
+export function resolveJobCvOutcome(job: RunJobItem): ResolvedJobCvOutcome {
+  const status = normalizeStatus(job.status);
+  const genStatus = normalizeStatus(job.latest_cv_generation_status);
+  const pdfStatus = normalizeStatus(job.pdf_status);
+  const reviewState = normalizeStatus(job.latest_cv_review_state);
+  const explicitQuality = extractExplicitContentQuality(job);
+  const stageId = normalizeStatus(job.stage_id ?? job.current_stage_id);
+  const evidence = (job.evidence && typeof job.evidence === "object" ? job.evidence : {}) as Record<string, any>;
+  const termCtx = (job.termination_context && typeof job.termination_context === "object" ? job.termination_context : {}) as Record<string, any>;
+  const terminationReason = normalizeStatus(
+    job.termination_reason ??
+      termCtx.reason ??
+      evidence.termination_reason
+  );
+  const lastAttemptError = String(
+    termCtx.last_attempt_error ??
+      job.last_attempt_error ??
+      evidence.last_attempt_error ??
+      ""
+  ).trim();
+  const caps = resolveJobCvCapabilities(job);
+  const hasUsableMd = caps.mdAvailable;
+  const isRunOrAttemptActive =
+    ACTIVE_JOB_LIFECYCLE_STATUSES.has(status) || ACTIVE_JOB_LIFECYCLE_STATUSES.has(genStatus);
+  const isRunOrAttemptFailed =
+    FAILED_JOB_LIFECYCLE_STATUSES.has(status) || FAILED_JOB_LIFECYCLE_STATUSES.has(genStatus);
+  const preservedPreviousSignal =
+    Boolean(lastAttemptError) || PRESERVED_PREVIOUS_REASONS.has(terminationReason);
+  const hasKnownUsableQuality =
+    hasUsableMd ||
+    (USABLE_EXPLICIT_QUALITIES.has(explicitQuality) && job.capabilities?.download_md !== false);
+
+  let contentQuality: CvContentQuality;
+  if (hasKnownUsableQuality) {
+    contentQuality = resolveUsableVersionQuality(job, { isRunOrAttemptFailed });
+  } else if (isRunOrAttemptActive) {
+    contentQuality = status === "queued" || genStatus === "queued" ? "queued" : "running";
+  } else if (status === "skipped") {
+    contentQuality = "skipped";
+  } else if (
+    explicitQuality === "not_validated" ||
+    status === "not_validated" ||
+    genStatus === "not_validated"
+  ) {
+    contentQuality = "not_validated";
+  } else if (
+    explicitQuality === "review_required" ||
+    status === "review_required" ||
+    genStatus === "review_required" ||
+    reviewState === "review_required" ||
+    job.capabilities?.review_cv === true
+  ) {
+    contentQuality = "review_required";
+  } else if (explicitQuality === "generation_failed" || isRunOrAttemptFailed) {
+    contentQuality =
+      stageId === "cv-analysis" && !caps.hasAnyArtifacts && !genStatus && status !== "failed"
+        ? "analysis_only"
+        : "generation_failed";
+  } else if (status === "generated" || status === "accepted" || status === "pdf_failed" || genStatus === "generated" || genStatus === "accepted" || genStatus === "pdf_failed") {
+    contentQuality = "validated";
+  } else if (status === "pending") {
+    contentQuality = "pending";
+  } else if (stageId === "cv-analysis") {
+    contentQuality = "analysis_only";
+  } else if (job.result_bucket === "passed" || status === "passed") {
+    contentQuality = "validated";
+  } else if (job.result_bucket === "rejected") {
+    contentQuality = "generation_failed";
+  } else {
+    contentQuality = "pending";
+  }
+
+  const qualityDisplay: Record<CvContentQuality, { label: string; variant: StatusVariant }> = {
+    validated: { label: "Validated", variant: "success" },
+    review_required: { label: "Review required", variant: "warn" },
+    not_validated: { label: "Not validated", variant: "warn" },
+    generation_failed: { label: "Generation failed", variant: "danger" },
+    analysis_only: {
+      label: job.result_bucket === "rejected" ? "Rejected" : "Analysis only",
+      variant: job.result_bucket === "rejected" ? "danger" : "neutral",
+    },
+    skipped: { label: "Skipped", variant: "neutral" },
+    running: { label: "Running", variant: "info" },
+    queued: { label: "Queued", variant: "neutral" },
+    pending: { label: "Pending", variant: "neutral" },
+  };
+
+  let lifecycleOutcome: CvLifecycleOutcome | null = null;
+  let lifecycleLabel: string | null = null;
+  let lifecycleVariant: StatusVariant = "neutral";
+  let lifecycleContext: string | null = null;
+
+  const isUsableContentQuality =
+    contentQuality === "validated" ||
+    contentQuality === "review_required" ||
+    contentQuality === "not_validated";
+
+  if (isUsableContentQuality && isRunOrAttemptActive) {
+    const activeState: "running" | "queued" | "cancelling" =
+      status === "cancelling" || genStatus === "cancelling"
+        ? "cancelling"
+        : status === "queued" || genStatus === "queued"
+        ? "queued"
+        : "running";
+    const qualityNoun =
+      contentQuality === "review_required"
+        ? "review-required"
+        : contentQuality === "not_validated"
+        ? "not-validated"
+        : "validated";
+    lifecycleOutcome = activeState;
+    lifecycleLabel =
+      activeState === "cancelling"
+        ? "Run cancelling"
+        : activeState === "queued"
+        ? "Attempt queued"
+        : genStatus === "running"
+        ? "Attempt running"
+        : "Run active";
+    lifecycleVariant = activeState === "queued" ? "neutral" : "info";
+    lifecycleContext =
+      activeState === "cancelling"
+        ? `Cancelling run; preserved prior ${qualityNoun} version`
+        : activeState === "queued"
+        ? `Later attempt queued; preserved prior ${qualityNoun} version`
+        : `Run active; preserved prior ${qualityNoun} version`;
+  } else if (isUsableContentQuality && (isRunOrAttemptFailed || preservedPreviousSignal)) {
+    const qualityNoun =
+      contentQuality === "review_required"
+        ? "review-required"
+        : contentQuality === "not_validated"
+        ? "not-validated"
+        : "validated";
+    const rawFailureDetail =
+      lastAttemptError ||
+      (isRunOrAttemptFailed
+        ? String(
+            job.failure_code ||
+              (job.reason_code && !PRESERVED_PREVIOUS_REASONS.has(normalizeStatus(job.reason_code))
+                ? job.reason_code
+                : "")
+          ).trim()
+        : "");
+    const formattedDetail = rawFailureDetail ? formatOutcomeReason(rawFailureDetail) : "";
+    lifecycleOutcome = "later_attempt_failed";
+    lifecycleLabel = "Later attempt failed";
+    lifecycleVariant = "danger";
+    lifecycleContext = formattedDetail
+      ? `Later attempt failed (${formattedDetail}); preserved prior ${qualityNoun} version`
+      : `Later attempt failed; preserved prior ${qualityNoun} version`;
+  }
+
+  let pdfOutcome: CvPdfOutcome = "none";
+  if (
+    contentQuality === "validated" ||
+    contentQuality === "review_required" ||
+    contentQuality === "not_validated" ||
+    contentQuality === "generation_failed"
+  ) {
+    if (caps.pdfAvailable) {
+      pdfOutcome = "ready";
+    } else if (
+      pdfStatus === "failed" ||
+      genStatus === "pdf_failed" ||
+      status === "pdf_failed" ||
+      Boolean(job.pdf_error_code) ||
+      Boolean(job.pdf_error_message)
+    ) {
+      pdfOutcome = "failed";
+    } else {
+      pdfOutcome = "unavailable";
+    }
+  }
+
+  const pdfDisplay: Record<CvPdfOutcome, { label: string | null; variant: StatusVariant }> = {
+    ready: { label: "PDF ready", variant: "success" },
+    failed: { label: "PDF failed", variant: "danger" },
+    unavailable: { label: "PDF unavailable", variant: "neutral" },
+    none: { label: null, variant: "neutral" },
+  };
+
+  const pdfDetail =
+    pdfOutcome === "failed"
+      ? String(job.pdf_error_message || "").trim() ||
+        (job.pdf_error_code ? formatOutcomeReason(String(job.pdf_error_code)) : null)
+      : null;
+
+  const downloadQualityTag =
+    contentQuality === "review_required"
+      ? "review-required"
+      : contentQuality === "not_validated"
+      ? "not-validated"
+      : resolveQualityDownloadTag(job.content_quality ?? job.quality_status);
+
+  return {
+    contentQuality,
+    qualityLabel: qualityDisplay[contentQuality].label,
+    qualityVariant: qualityDisplay[contentQuality].variant,
+    terminationContext: formatTerminationContext(job, contentQuality, {
+      isLaterAttemptFailed: lifecycleOutcome === "later_attempt_failed",
+    }),
+    lifecycleOutcome,
+    lifecycleLabel,
+    lifecycleVariant,
+    lifecycleContext,
+    pdfOutcome,
+    pdfLabel: pdfDisplay[pdfOutcome].label,
+    pdfVariant: pdfDisplay[pdfOutcome].variant,
+    pdfDetail,
+    downloadQualityTag,
+  };
+}
+
 function isJobPdfFailed(job: RunJobItem): boolean {
   const genStatus = normalizeStatus(job.latest_cv_generation_status);
   const pdfStatus = normalizeStatus(job.pdf_status);
@@ -648,15 +1131,15 @@ type CvJobOutcomeCategory =
   | "accepted"
   | "pdf_failed"
   | "review_required"
+  | "not_validated"
   | "failed"
   | "analysis_only"
   | "skipped";
 
 /**
  * Classify a single run-job into one mutually exclusive combined-stage bucket.
- * Precedence: active/queued -> skipped -> pdf_failed (accepted MD, PDF unavailable)
- * -> review-required -> failed -> PDF-unavailable MD -> accepted -> pending ->
- * analysis-only -> result_bucket fallback -> running.
+ * Precedence: active/queued -> skipped -> not_validated -> review_required
+ * -> failed -> pdf_failed -> accepted -> pending -> analysis-only -> fallback.
  */
 function classifyCvJobOutcome(job: RunJobItem): {
   category: CvJobOutcomeCategory;
@@ -666,31 +1149,52 @@ function classifyCvJobOutcome(job: RunJobItem): {
   const genStatus = normalizeStatus(job.latest_cv_generation_status);
   const pdfStatus = normalizeStatus(job.pdf_status);
   const reviewState = normalizeStatus(job.latest_cv_review_state);
+  const explicitQuality = extractExplicitContentQuality(job);
   const stageId = normalizeStatus(job.stage_id ?? job.current_stage_id);
   const caps = resolveJobCvCapabilities(job);
   const hasUsableMd = caps.mdAvailable;
 
   if (
-    status === "running" ||
-    status === "queued" ||
-    status === "cancelling" ||
-    genStatus === "running" ||
-    genStatus === "queued" ||
-    genStatus === "cancelling"
+    ACTIVE_JOB_LIFECYCLE_STATUSES.has(status) ||
+    ACTIVE_JOB_LIFECYCLE_STATUSES.has(genStatus)
   ) {
     return { category: "running", bucket: "none" };
   }
 
-  if (status === "skipped") {
+  if (status === "skipped" && !hasUsableMd) {
     return { category: "skipped", bucket: "none" };
   }
 
-  // Treat pdf_failed as accepted Markdown without verified PDF, never failed or review-only.
-  if (status === "pdf_failed" || genStatus === "pdf_failed") {
-    return { category: "pdf_failed", bucket: "passed" };
+  const isFailed = FAILED_JOB_LIFECYCLE_STATUSES.has(status) || FAILED_JOB_LIFECYCLE_STATUSES.has(genStatus);
+  if (hasUsableMd) {
+    const preservedQuality = resolveUsableVersionQuality(job, {
+      isRunOrAttemptFailed: isFailed,
+    });
+    if (preservedQuality === "not_validated") {
+      return { category: "not_validated", bucket: "passed" };
+    }
+    if (preservedQuality === "review_required") {
+      return { category: "review_required", bucket: "passed" };
+    }
+    if (status === "pdf_failed" || genStatus === "pdf_failed" || pdfStatus === "failed" || isJobPdfFailed(job)) {
+      return { category: "pdf_failed", bucket: "passed" };
+    }
+    return { category: "accepted", bucket: "passed" };
+  }
+
+  const isNotValidated =
+    explicitQuality === "not_validated" ||
+    status === "not_validated" ||
+    genStatus === "not_validated";
+  if (isNotValidated) {
+    return {
+      category: "not_validated",
+      bucket: job.result_bucket === "passed" ? "passed" : "rejected",
+    };
   }
 
   const isReviewRequired =
+    explicitQuality === "review_required" ||
     status === "review_required" ||
     genStatus === "review_required" ||
     reviewState === "review_required" ||
@@ -698,22 +1202,20 @@ function classifyCvJobOutcome(job: RunJobItem): {
   if (isReviewRequired) {
     return {
       category: "review_required",
-      bucket: hasUsableMd || job.result_bucket === "passed" ? "passed" : "rejected",
+      bucket: job.result_bucket === "passed" ? "passed" : "rejected",
     };
   }
 
-  const isFailed =
-    status === "failed" ||
-    status === "rejected" ||
-    status === "blocked" ||
-    genStatus === "generation_failed" ||
-    genStatus === "validation_failed" ||
-    genStatus === "persistence_failed";
-  if (isFailed) {
+  // Treat pdf_failed as accepted Markdown without verified PDF, never failed or review-only.
+  if (status === "pdf_failed" || genStatus === "pdf_failed") {
+    return { category: "pdf_failed", bucket: "passed" };
+  }
+
+  if (isFailed || explicitQuality === "generation_failed") {
     return { category: "failed", bucket: "rejected" };
   }
 
-  if (pdfStatus === "failed" || isJobPdfFailed(job)) {
+  if (pdfStatus === "failed") {
     return { category: "pdf_failed", bucket: "passed" };
   }
 
@@ -721,8 +1223,7 @@ function classifyCvJobOutcome(job: RunJobItem): {
     status === "generated" ||
     genStatus === "generated" ||
     status === "accepted" ||
-    genStatus === "accepted" ||
-    hasUsableMd
+    genStatus === "accepted"
   ) {
     return { category: "accepted", bucket: "passed" };
   }
@@ -777,15 +1278,23 @@ export function summarizeCvJobOutcomes(jobs: RunJobItem[]): CvOutcomeBreakdown {
     analysis_only: 0,
     running: 0,
   };
+  let notValidatedCount = 0;
 
   for (const job of uniqueJobs) {
     const { category, bucket } = classifyCvJobOutcome(job);
-    breakdown[category] += 1;
+    if (category === "not_validated") {
+      notValidatedCount += 1;
+    } else {
+      breakdown[category] += 1;
+    }
     if (bucket === "passed") {
       breakdown.passed += 1;
     } else if (bucket === "rejected") {
       breakdown.rejected += 1;
     }
+  }
+  if (notValidatedCount > 0) {
+    breakdown.not_validated = notValidatedCount;
   }
 
   return breakdown;
@@ -805,6 +1314,7 @@ function formatCvBreakdownDetail(breakdown: CvOutcomeBreakdown): string {
   if (breakdown.accepted > 0) parts.push(`${breakdown.accepted} CV ready`);
   if (breakdown.pdf_failed > 0) parts.push(`${breakdown.pdf_failed} PDF unavailable`);
   if (breakdown.review_required > 0) parts.push(`${breakdown.review_required} review required`);
+  if ((breakdown.not_validated ?? 0) > 0) parts.push(`${breakdown.not_validated} not validated`);
   if (breakdown.failed > 0) parts.push(`${breakdown.failed} failed`);
   if (breakdown.analysis_only > 0) parts.push(`${breakdown.analysis_only} analysis only`);
   if (breakdown.skipped > 0) parts.push(`${breakdown.skipped} skipped`);
@@ -880,7 +1390,7 @@ function resolveCombinedStatusFromBreakdown(
   }
 
   // 3. Stage itself still active while terminal job outcomes exist => Partial
-  if (stageActive) {
+  if (stageActive && runIsActive) {
     return {
       status: "partial",
       displayLabel: "Partial",
@@ -896,6 +1406,7 @@ function resolveCombinedStatusFromBreakdown(
       acceptedTotal > 0 ||
       breakdown.failed > 0 ||
       breakdown.review_required > 0 ||
+      (breakdown.not_validated ?? 0) > 0 ||
       breakdown.skipped > 0
     ) {
       return {
@@ -937,8 +1448,20 @@ function resolveCombinedStatusFromBreakdown(
     };
   }
 
-  // 7. Any failed or review-required mixture with another outcome => Partial
-  if (breakdown.failed > 0 || breakdown.review_required > 0) {
+  // 6b. Without active jobs: all not-validated => Not validated
+  if ((breakdown.not_validated ?? 0) === total) {
+    const count = breakdown.not_validated ?? 0;
+    return {
+      status: "partial",
+      displayLabel: "Not validated",
+      detail: `${count} job${count === 1 ? "" : "s"} not validated`,
+      analysisOnly: false,
+      hasGeneratedCv,
+    };
+  }
+
+  // 7. Any failed, review-required, or not-validated mixture with another outcome => Partial
+  if (breakdown.failed > 0 || breakdown.review_required > 0 || (breakdown.not_validated ?? 0) > 0) {
     return {
       status: "partial",
       displayLabel: "Partial",
@@ -1072,7 +1595,8 @@ function combineCvStages(
   let detail: string | undefined;
   let analysisOnly = false;
   let hasGeneratedCv = Boolean(
-    (breakdown && (breakdown.accepted > 0 || breakdown.pdf_failed > 0)) ||
+    (breakdown && (breakdown.accepted > 0 || breakdown.pdf_failed > 0 || (breakdown.not_validated ?? 0) > 0)) ||
+      (cvJobs && cvJobs.some((job) => resolveJobCvCapabilities(job).mdAvailable)) ||
       (options?.run?.counts?.cvs_generated && options.run.counts.cvs_generated > 0)
   );
 

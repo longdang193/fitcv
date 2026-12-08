@@ -1,6 +1,8 @@
 import React from "react";
 import { StatusBadge, StatusVariant } from "../../../components/status";
 import { formatOutcomeCode, formatOutcomeReason } from "../../../lib/format";
+import { resolveJobCvOutcome } from "../../run-detail/cv-stage-projection";
+import type { RunJobItem } from "../../runs/types";
 
 export interface PipelineOutcomeProps {
   item: {
@@ -16,11 +18,17 @@ export interface PipelineOutcomeProps {
     experience_evidence_summary?: any;
     latest_cv_review_state?: string | null;
     cv_review_state?: string | null;
+    [key: string]: unknown;
   };
   showReviewTag?: boolean;
+  mode?: "default" | "cv-generation";
 }
 
-export const PipelineOutcome: React.FC<PipelineOutcomeProps> = ({ item, showReviewTag = false }) => {
+export const PipelineOutcome: React.FC<PipelineOutcomeProps> = ({
+  item,
+  showReviewTag = false,
+  mode = "default",
+}) => {
   const isPassed = item.result_bucket === "passed" || item.status === "passed";
   const isRejected = item.result_bucket === "rejected" || item.status === "rejected";
   const isSkipped = item.result_bucket === "skipped" || item.status === "skipped";
@@ -66,6 +74,41 @@ export const PipelineOutcome: React.FC<PipelineOutcomeProps> = ({ item, showRevi
     showReviewTag &&
       (item.latest_cv_review_state === "stretch" || (item as any).cv_review_state === "stretch")
   );
+
+  if (mode === "cv-generation") {
+    const cvOutcome = resolveJobCvOutcome(item as RunJobItem);
+    if (cvOutcome.contentQuality !== "analysis_only") {
+      return (
+        <div className="pipeline-outcome cv-generation-outcome">
+          <div className="cv-outcome-axis" data-cv-quality={cvOutcome.contentQuality}>
+            <StatusBadge status={cvOutcome.qualityVariant} label={cvOutcome.qualityLabel} />
+            {cvOutcome.terminationContext && (
+              <span className="cv-termination-context">{cvOutcome.terminationContext}</span>
+            )}
+          </div>
+          {cvOutcome.pdfLabel && (
+            <div className="cv-outcome-axis" data-cv-pdf={cvOutcome.pdfOutcome}>
+              <StatusBadge status={cvOutcome.pdfVariant} label={cvOutcome.pdfLabel} />
+              {cvOutcome.pdfDetail && (
+                <span className="cv-pdf-detail">{cvOutcome.pdfDetail}</span>
+              )}
+            </div>
+          )}
+          {cvOutcome.lifecycleLabel && (
+            <div className="cv-outcome-axis" data-cv-lifecycle={cvOutcome.lifecycleOutcome ?? undefined}>
+              <StatusBadge status={cvOutcome.lifecycleVariant} label={cvOutcome.lifecycleLabel} />
+              {cvOutcome.lifecycleContext && (
+                <span className="cv-lifecycle-context">{cvOutcome.lifecycleContext}</span>
+              )}
+            </div>
+          )}
+          {recommendation && <span className="recommendation-label">Recommendation: {recommendation}</span>}
+          {evidenceVerdict && <span className="evidence-verdict">Evidence: {evidenceVerdict}</span>}
+          {isStretch && <span className="cv-review-tag">Stretch review</span>}
+        </div>
+      );
+    }
+  }
 
   return (
     <div className="pipeline-outcome">

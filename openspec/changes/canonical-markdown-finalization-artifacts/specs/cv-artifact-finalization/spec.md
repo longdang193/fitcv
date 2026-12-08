@@ -13,22 +13,41 @@ The system SHALL treat the latest usable finalized Markdown as the canonical CV 
 #### Scenario: Validator passes
 
 - **WHEN** the Validator returns PASS
-- **THEN** the system finalizes and persists the current usable Markdown with validated quality status and may stop editorial rounds early
+- **THEN** the system immediately terminates editorial iteration and finalizes the current usable Markdown with validated quality status
 
-#### Scenario: Editorial budget ends without PASS
+### Requirement: Editorial and technical retry budgets remain distinct
 
-- **WHEN** all configured `cv.workflow.max_rounds` Composer–Validator rounds are used without PASS and usable Markdown exists
+The system SHALL use the existing `cv.workflow.max_rounds` as the total number of Composer–Validator rounds, including initial composition. Validator technical retries SHALL remain separate and SHALL NOT create another editorial round.
+
+#### Scenario: An editorial round begins
+
+- **WHEN** CV generation starts with an editorial budget configured
+- **THEN** the initial composition and its Validator assessment count as the first Composer–Validator round
+
+#### Scenario: Validator requests another revision
+
+- **WHEN** the Validator returns REVISE and an editorial round remains
+- **THEN** the system starts the next Composer–Validator round within the existing budget
+
+#### Scenario: Validator explicitly requests manual review
+
+- **WHEN** the Validator returns REVIEW_REQUIRED
+- **THEN** the system marks the usable Markdown review required and finalizes without starting another editorial round
+
+#### Scenario: Editorial budget ends after REVISE
+
+- **WHEN** all configured `cv.workflow.max_rounds` Composer–Validator rounds end with a completed REVISE verdict and usable Markdown exists
 - **THEN** the system persists the latest usable Markdown as review required, records budget exhaustion as normal completion, and does not start another editorial round
 
-#### Scenario: Validator requests review or fails technically
+#### Scenario: Validator technical retries are exhausted
 
-- **WHEN** the Validator returns REVIEW_REQUIRED or exhausts its separate technical retries and usable Markdown exists
-- **THEN** the system persists that Markdown as review required or not validated, respectively, and does not imply a PASS
+- **WHEN** the Validator exhausts technical retries without a verdict for the current usable Markdown
+- **THEN** the system terminates validation and persists that Markdown as not validated, even if the failure occurs during the final configured editorial round
 
 #### Scenario: A subsequent generation attempt fails
 
-- **WHEN** a later attempt fails after an earlier usable Markdown version exists
-- **THEN** the earlier version remains available and retains its actual validation status; when no usable Markdown exists, generation is reported failed and available diagnostics are retained
+- **WHEN** a later attempt fails without producing replacement usable Markdown
+- **THEN** the latest earlier usable version remains available with its actual validation status; if no usable Markdown exists, generation is reported failed and available diagnostics are retained
 
 ### Requirement: Final feedback is an optional informational Markdown annotation
 

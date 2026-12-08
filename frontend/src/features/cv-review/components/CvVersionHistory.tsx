@@ -16,6 +16,7 @@ function getStatusVariant(status: string): StatusVariant {
     case "generated":
       return "success";
     case "review_required":
+    case "not_validated":
     case "missing":
       return "warn";
     case "pending":

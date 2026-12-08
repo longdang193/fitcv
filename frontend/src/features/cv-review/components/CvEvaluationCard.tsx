@@ -29,7 +29,7 @@ function getReviewVariant(state: string): StatusVariant {
 
 function getOutcomeVariant(status: string): StatusVariant {
   if (status === "generated") return "success";
-  if (status === "review_required" || status === "pending" || status === "running") return "warn";
+  if (status === "review_required" || status === "not_validated" || status === "pending" || status === "running") return "warn";
   if (["rejected", "cancelled", "failed", "generation_failed", "validation_failed", "persistence_failed"].includes(status)) return "danger";
   return "neutral";
 }

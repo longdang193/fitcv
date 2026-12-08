@@ -520,7 +520,7 @@ def test_control_plane_schema_initializes_normalized_tables_and_foreign_keys() -
             "scan_outputs",
             "run_scan_inputs",
         } <= tables
-        assert sqlite_store.CONTROL_PLANE_SCHEMA_VERSION == 8
+        assert sqlite_store.CONTROL_PLANE_SCHEMA_VERSION == 9
         assert conn.execute("PRAGMA user_version").fetchone()[0] == sqlite_store.CONTROL_PLANE_SCHEMA_VERSION
         assert any(row[2] == "pipeline_runs" and row[6] == "CASCADE" for row in conn.execute("PRAGMA foreign_key_list(run_inputs)"))
         assert any(row[2] == "candidate_profiles" and row[6] == "RESTRICT" for row in conn.execute("PRAGMA foreign_key_list(candidate_profile_revisions)"))
@@ -555,7 +555,7 @@ def test_concurrent_startup_converges_on_one_initialized_database(tmp_path: Path
         list(executor.map(lambda _index: bootstrap(), range(2)))
 
     with sqlite3.connect(database_path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 8
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 9
         assert connection.execute(
             "SELECT COUNT(*) FROM configuration_resources"
         ).fetchone()[0] == 8
@@ -730,7 +730,7 @@ def test_schema_v6_to_v7_backfills_deterministically_and_quarantines_invalid_row
         connection.commit()
         sqlite_store._ensure_control_plane_schema(connection)
 
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 8
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 9
         configs = connection.execute(
             "SELECT company_id, provider_config_json, is_scannable FROM tracked_companies ORDER BY company_id"
         ).fetchall()
@@ -1085,7 +1085,7 @@ def test_control_plane_schema_upgrades_version_3_without_losing_settings() -> No
         sqlite_store._ensure_control_plane_schema(conn)
         sqlite_store._ensure_control_plane_schema(conn)
 
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
 
 
 def _create_candidate_profile_v4_fixture(database_path: Path) -> None:
@@ -1189,7 +1189,7 @@ def test_control_plane_schema_migrates_v4_candidate_profiles_without_identity_lo
         sqlite_store._configure_sqlite_connection(conn)
         sqlite_store._ensure_control_plane_schema(conn)
 
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
         assert conn.execute(
             "SELECT candidate_profile_id, profile_name, lifecycle, is_default, sort_order, revision "
             "FROM candidate_profiles ORDER BY candidate_profile_id"
@@ -6779,6 +6779,7 @@ def test_run_job_pages_return_unfiltered_full_population_cv_outcomes() -> None:
         "skipped": 3,
         "accepted": 1,
         "review_required": 1,
+        "not_validated": 0,
         "pdf_failed": 1,
         "failed": 1,
         "analysis_only": 1,
@@ -7863,7 +7864,7 @@ def test_schema_v7_migrates_cv_status_constraint_without_losing_rows() -> None:
         connection.commit()
         connection.execute("PRAGMA foreign_keys = ON")
         sqlite_store._ensure_control_plane_schema(connection)
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 8
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 9
         assert connection.execute(
             "SELECT content_blob FROM cv_versions WHERE version_id='cv-existing-v7'"
         ).fetchone()[0] == content
@@ -9238,7 +9239,13 @@ def test_cv_generation_artifact_preserves_prose_visibility_failure_for_proof_ver
         saved["render"], content_checksum="c" * 64, artifact_bytes=pdf_bytes
     )
     assert verification.verified is False
-    assert verification.reason == "visibility_check_failed"
+    assert verification.reason == "render_check_failed"
+    advisory_only = verify_render_proof(
+        {**saved["render"], "render_status": "pass"},
+        content_checksum="c" * 64,
+        artifact_bytes=pdf_bytes,
+    )
+    assert advisory_only.verified is True
 
 
 def test_cv_generation_artifact_idempotent_replay_and_conflict(tmp_path: Path) -> None:
@@ -9315,3 +9322,155 @@ def test_legacy_cv_workflow_drafts_without_inventory_remain_archivable(tmp_path:
     artifacts = read_cv_workflow_draft_artifacts(artifact_root, job_root)
 
     assert artifacts == [("drafts/fingerprint/attempt-1/round-001.md", b"# Retained draft\n")]
+
+
+def test_schema_v8_migrates_to_v9_and_supports_not_validated_persistence_and_pdf_retry() -> None:
+    run_job_id = _create_normalized_run_with_jobs("run-cv-v8-v9", [{"title": "CV Job"}])[0]
+    database_path = Path(sqlite_store._local_sqlite_path())
+    with sqlite3.connect(database_path) as connection:
+        connection.execute("PRAGMA foreign_keys = OFF")
+        create_sql = str(connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='cv_versions'"
+        ).fetchone()[0])
+        v8_sql = create_sql.replace(
+            "'review_required', 'not_validated', 'pdf_failed', 'validation_failed'",
+            "'review_required', 'pdf_failed', 'validation_failed'",
+        ).replace(
+            "generation_status NOT IN ('generated', 'review_required', 'not_validated', 'pdf_failed')",
+            "generation_status NOT IN ('generated', 'review_required', 'pdf_failed')",
+        )
+        connection.execute("DROP TABLE cv_versions")
+        connection.execute(v8_sql)
+        connection.execute("PRAGMA user_version = 8")
+        connection.commit()
+        connection.execute("PRAGMA foreign_keys = ON")
+        sqlite_store._ensure_control_plane_schema(connection)
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 9
+
+    markdown = b"# Unvalidated Candidate\n\n## Summary\nGrounded draft.\n"
+    markdown_sha = hashlib.sha256(markdown).hexdigest()
+    sqlite_store.insert_cv_version_row({
+        "version_id": "cv-not-validated-1",
+        "run_job_id": run_job_id,
+        "generation_status": "not_validated",
+        "content_blob": markdown,
+        "pdf_status": "failed",
+        "pdf_error_code": "renderer_execution_failed",
+        "quality_warnings_json": json.dumps({
+            "termination_reason": "validator_technical_failure",
+            "termination_context": {
+                "reason": "validator_technical_failure",
+                "rounds_completed": 3,
+                "revision_budget": 3,
+            },
+        }),
+    })
+
+    job = sqlite_store.get_run_job("run-cv-v8-v9", run_job_id)
+    assert job["current_cv_version_id"] == "cv-not-validated-1"
+    assert job["capabilities"]["download_md"] is True
+    assert job["capabilities"]["download_pdf"] is False
+    assert job["capabilities"]["download_zip"] is True
+
+    md_download = sqlite_store.get_cv_download("cv-not-validated-1")
+    assert md_download is not None
+    assert md_download["content"] == markdown
+    assert md_download["filename"] == "cv-not-validated-1-not-validated.md"
+    assert sqlite_store.get_cv_pdf_download("cv-not-validated-1") is None
+
+    retry_ctx = sqlite_store.get_cv_pdf_retry_context("cv-not-validated-1")
+    assert retry_ctx is not None
+    assert retry_ctx["content"] == markdown
+    assert retry_ctx["content_checksum"] == markdown_sha
+
+    pdf = b"%PDF-1.7\nrecovered not validated\n%%EOF\n"
+    identity = {
+        "renderer_contract_version": "fitcv_native_render_v1",
+        "template_sha256": "c" * 64,
+        "render_config_fingerprint": "d" * 64,
+    }
+    proof = {
+        **identity,
+        "render_status": "pass",
+        "renderer_status": "rendered",
+        "page_count": 2,
+        "page_fit_status": "fail",
+        "artifact_checksum": hashlib.sha256(pdf).hexdigest(),
+        "content_sha256": markdown_sha,
+        "page_geometry": {"pages": 2, "width": 595.28, "height": 841.89, "rotation": 0},
+    }
+    updated = sqlite_store.attach_cv_pdf_retry(
+        "cv-not-validated-1",
+        content_checksum=markdown_sha,
+        pdf_content=pdf,
+        render_acceptance=proof,
+        renderer_identity=identity,
+    )
+    assert updated["generation_status"] == "not_validated"
+    assert updated["outcome_status"] == "not_validated"
+    assert updated["pdf_status"] == "generated"
+    assert updated["submission_clearance"] == "blocked"
+    assert updated["quality_warnings"]["termination_reason"] == "validator_technical_failure"
+    pdf_download = sqlite_store.get_cv_pdf_download("cv-not-validated-1")
+    assert pdf_download is not None
+    assert pdf_download["content"] == pdf
+    assert pdf_download["filename"].endswith("-not-validated.pdf")
+    refreshed_job = sqlite_store.get_run_job("run-cv-v8-v9", run_job_id)
+    assert refreshed_job["capabilities"]["download_pdf"] is True
+
+
+def test_run_job_publishes_latest_usable_quality_after_a_later_failed_attempt() -> None:
+    run_id = "run-latest-usable-cv"
+    run_job_id = _create_normalized_run_with_jobs(run_id, [{"title": "CV Job"}])[0]
+    older_markdown = b"# Previously validated CV\n"
+    current_markdown = b"# Review required CV\n\n<!-- FITCV VALIDATION REPORT -->\n"
+    sqlite_store.insert_cv_version_row({
+        "version_id": "cv-older-validated",
+        "run_job_id": run_job_id,
+        "ordinal": 1,
+        "generation_status": "generated",
+        "content_blob": older_markdown,
+    })
+    sqlite_store.insert_cv_version_row({
+        "version_id": "cv-current-review-required",
+        "run_job_id": run_job_id,
+        "ordinal": 2,
+        "generation_status": "review_required",
+        "content_blob": current_markdown,
+        "pdf_status": "failed",
+        "pdf_error_code": "renderer_execution_failed",
+        "quality_warnings_json": json.dumps({
+            "termination_reason": "budget_exhausted",
+            "termination_context": {
+                "reason": "budget_exhausted",
+                "verdict": "REVISE",
+                "rounds_completed": 3,
+                "revision_budget": 3,
+            },
+        }),
+    })
+
+    current = sqlite_store.get_run_job(run_id, run_job_id)
+    assert current["current_cv_version_id"] == "cv-current-review-required"
+    assert current["latest_cv_generation_status"] == "review_required"
+    assert current["content_quality"] == "review_required"
+    assert current["termination_reason"] == "budget_exhausted"
+    assert current["termination_context"]["revision_budget"] == 3
+    assert current["pdf_status"] == "failed"
+    assert current["capabilities"]["download_md"] is True
+    assert current["capabilities"]["download_pdf"] is False
+
+    sqlite_store.insert_cv_version_row({
+        "version_id": "cv-later-failure",
+        "run_job_id": run_job_id,
+        "ordinal": 3,
+        "generation_status": "generation_failed",
+        "error_code": "composer_unavailable",
+        "error_message": "Composer unavailable",
+    })
+    preserved = sqlite_store.get_run_job(run_id, run_job_id)
+    assert preserved["current_cv_version_id"] == "cv-current-review-required"
+    assert preserved["latest_cv_generation_status"] == "generation_failed"
+    assert preserved["latest_cv_attempt_status"] == "generation_failed"
+    assert preserved["content_quality"] == "review_required"
+    assert preserved["last_attempt_error"] == "composer_unavailable"

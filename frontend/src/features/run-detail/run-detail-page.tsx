@@ -42,6 +42,7 @@ import {
   downloadCvPdf,
   downloadJobCvArchive,
   regenerateCvVersion,
+  retryCvPdf,
   resolveJobCvCapabilities,
   ResolvedJobCvCapabilities,
 } from "../cv-review/api";
@@ -58,6 +59,7 @@ import {
   parseCvOutcomeBreakdown,
   projectVisibleProgress,
   projectVisibleStages,
+  resolveJobCvOutcome,
   resolveVisibleDefaultResultsStage,
   summarizeCvJobOutcomes,
 } from "./cv-stage-projection";
@@ -358,16 +360,27 @@ function formatUnavailableCvFormatsNote(
   const status = String(job.status || "").trim().toLowerCase();
   const genStatus = String(job.latest_cv_generation_status || "").trim().toLowerCase();
   const reviewState = String(job.latest_cv_review_state || "").trim().toLowerCase();
+  const explicitQuality = String(job.content_quality ?? job.quality_status ?? "").trim().toLowerCase();
   const isReviewRequired =
     status === "review_required" ||
     genStatus === "review_required" ||
-    reviewState === "review_required";
+    reviewState === "review_required" ||
+    explicitQuality === "review_required";
+  const isNotValidated =
+    status === "not_validated" ||
+    genStatus === "not_validated" ||
+    explicitQuality === "not_validated";
 
   if (!caps.mdAvailable && !caps.pdfAvailable) {
     if (isReviewRequired) {
       return caps.zipAvailable
         ? "MD, PDF unavailable (review required; no accepted version published)."
         : "MD, PDF, ZIP unavailable (review required; no accepted version or retained artifacts).";
+    }
+    if (isNotValidated) {
+      return caps.zipAvailable
+        ? "MD, PDF unavailable (not validated; no usable version persisted)."
+        : "MD, PDF, ZIP unavailable (not validated; no usable version or retained artifacts).";
     }
     return caps.zipAvailable
       ? "MD, PDF unavailable (no accepted version published)."
@@ -397,12 +410,15 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
   // Confirmation dialog
   const [confirmAction, setConfirmAction] = useState<"cancel" | "archive" | "unarchive" | null>(null);
 
-  // CV Regenerate & download state
+  // CV Regenerate, PDF retry & download state
   const [regenerateJob, setRegenerateJob] = useState<RunJobItem | null>(null);
   const [regeneratePrompt, setRegeneratePrompt] = useState("");
   const [regenerating, setRegenerating] = useState(false);
+  const [retryingPdfIds, setRetryingPdfIds] = useState<Record<string, boolean>>({});
+  const [pdfRetryErrors, setPdfRetryErrors] = useState<Record<string, string>>({});
   const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
   const [selectedJobIds, setSelectedJobIds] = useState<string[]>([]);
+  const pdfButtonRefs = useRef<Record<string, HTMLButtonElement | null>>({});
 
   const [jobs, setJobs] = useState<RunJobItem[]>(initialJobs || []);
   const [cvPopulationState, setCvPopulationState] = useState<CvPopulationCacheState | null>(() =>
@@ -1132,6 +1148,8 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
     }
     setError(null);
     setActionNotice(null);
+    setRetryingPdfIds({});
+    setPdfRetryErrors({});
 
     void loadRunDetail(!initialRun, detailSession);
     void loadRecentEvents({ isInitial: true, session: eventsSession, signal: controller?.signal });
@@ -1423,10 +1441,15 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
     const caps = resolveJobCvCapabilities(job);
     const versionId = String(job.current_cv_version_id || "");
     if (!caps.mdAvailable || !versionId) return;
+    const { downloadQualityTag } = resolveJobCvOutcome(job);
     const key = `${job.run_job_id}:md`;
     setDownloadingKey(key);
     try {
-      await downloadCvVersion(versionId, "cv-" + job.run_job_id.slice(0, 8) + ".md");
+      await downloadCvVersion(
+        versionId,
+        "cv-" + job.run_job_id.slice(0, 8) + ".md",
+        downloadQualityTag ? { qualityStatus: downloadQualityTag } : undefined
+      );
     } catch (err: any) {
       notificationStore.notify({
         dedupe: "cv:dl:err:" + versionId,
@@ -1443,10 +1466,15 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
     const caps = resolveJobCvCapabilities(job);
     const versionId = String(job.current_cv_version_id || "");
     if (!caps.pdfAvailable || !versionId) return;
+    const { downloadQualityTag } = resolveJobCvOutcome(job);
     const key = `${job.run_job_id}:pdf`;
     setDownloadingKey(key);
     try {
-      await downloadCvPdf(versionId, `cv-${job.run_job_id.slice(0, 8)}.pdf`);
+      await downloadCvPdf(
+        versionId,
+        `cv-${job.run_job_id.slice(0, 8)}.pdf`,
+        downloadQualityTag ? { qualityStatus: downloadQualityTag } : undefined
+      );
     } catch (err: any) {
       notificationStore.notify({
         dedupe: "cv:pdf:err:" + versionId,
@@ -1462,10 +1490,15 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
   const handleDownloadCvArchive = async (job: RunJobItem) => {
     const caps = resolveJobCvCapabilities(job);
     if (!caps.zipAvailable) return;
+    const { downloadQualityTag } = resolveJobCvOutcome(job);
     const key = `${job.run_job_id}:zip`;
     setDownloadingKey(key);
     try {
-      await downloadJobCvArchive(runId, job.run_job_id);
+      await downloadJobCvArchive(
+        runId,
+        job.run_job_id,
+        downloadQualityTag ? { qualityStatus: downloadQualityTag } : undefined
+      );
     } catch (err: any) {
       notificationStore.notify({
         dedupe: "cv:zip:err:" + job.run_job_id,
@@ -1475,6 +1508,69 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
       });
     } finally {
       setDownloadingKey((curr) => (curr === key ? null : curr));
+    }
+  };
+
+  const handleRetryPdf = async (job: RunJobItem) => {
+    const caps = resolveJobCvCapabilities(job);
+    const versionId = String(job.current_cv_version_id || "").trim();
+    if (!caps.retryPdfAvailable || !versionId || retryingPdfIds[job.run_job_id]) return;
+
+    const session = detailSessionRef.current;
+    const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+    const retryButtonFocused =
+      activeEl !== null &&
+      typeof (activeEl as HTMLElement).getAttribute === "function" &&
+      (activeEl as HTMLElement).getAttribute("data-retry-pdf-job") === job.run_job_id;
+
+    setRetryingPdfIds((prev) => ({ ...prev, [job.run_job_id]: true }));
+    setPdfRetryErrors((prev) => {
+      if (!(job.run_job_id in prev)) return prev;
+      const next = { ...prev };
+      delete next[job.run_job_id];
+      return next;
+    });
+
+    try {
+      await retryCvPdf(versionId);
+      if (!mountedRef.current || detailSessionRef.current !== session) return;
+
+      notificationStore.notify({
+        dedupe: "cv:retry-pdf:" + versionId,
+        type: "success",
+        title: "PDF Ready",
+        message: "PDF rendered from stored Markdown for " + (job.title || "job") + ".",
+      });
+      invalidateCvPopulationCache();
+      await loadRunDetail(false, session, { skipJobsRefreshOnStageChange: true });
+      if (mountedRef.current && detailSessionRef.current === session) {
+        await loadJobsRef.current(undefined, undefined, false, { forceRefreshPopulation: true });
+      }
+      if (mountedRef.current && detailSessionRef.current === session && retryButtonFocused) {
+        const pdfBtn = pdfButtonRefs.current[job.run_job_id];
+        if (pdfBtn && !pdfBtn.disabled && typeof pdfBtn.focus === "function") {
+          pdfBtn.focus();
+        }
+      }
+    } catch (err: any) {
+      if (!mountedRef.current || detailSessionRef.current !== session) return;
+      const message = getApiErrorMessage(err, "PDF retry failed. Keep using Markdown or inspect Console.");
+      setPdfRetryErrors((prev) => ({ ...prev, [job.run_job_id]: message }));
+      notificationStore.notify({
+        dedupe: "cv:retry-pdf:err:" + versionId,
+        type: "error",
+        title: "PDF Retry Failed",
+        message,
+      });
+    } finally {
+      if (mountedRef.current && detailSessionRef.current === session) {
+        setRetryingPdfIds((prev) => {
+          if (!(job.run_job_id in prev)) return prev;
+          const next = { ...prev };
+          delete next[job.run_job_id];
+          return next;
+        });
+      }
     }
   };
 
@@ -2169,6 +2265,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
                       cvStageProjection.breakdown.accepted > 0 ? `${cvStageProjection.breakdown.accepted} accepted` : null,
                       cvStageProjection.breakdown.pdf_failed > 0 ? `${cvStageProjection.breakdown.pdf_failed} PDF unavailable` : null,
                       cvStageProjection.breakdown.review_required > 0 ? `${cvStageProjection.breakdown.review_required} review required` : null,
+                      (cvStageProjection.breakdown.not_validated ?? 0) > 0 ? `${cvStageProjection.breakdown.not_validated} not validated` : null,
                       cvStageProjection.breakdown.failed > 0 ? `${cvStageProjection.breakdown.failed} failed` : null,
                       cvStageProjection.breakdown.analysis_only > 0 ? `${cvStageProjection.breakdown.analysis_only} analysis-only` : null,
                       cvStageProjection.breakdown.skipped > 0 ? `${cvStageProjection.breakdown.skipped} skipped` : null,
@@ -2267,6 +2364,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
                           const appUrl = getJobApplicationUrl(item);
                           const jobTitle = item.title || "Job";
                           const cvCaps = resolveJobCvCapabilities(item);
+                          const cvOutcome = resolveJobCvOutcome(item);
                           const currentRating = typeof item.rating === "number" ? item.rating : item.interest_rating || 0;
                           const isBookmarked = Boolean(item.bookmarked);
                           const isSelected = selectedJobIds.includes(item.run_job_id);
@@ -2276,13 +2374,30 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
                             cvCaps.mdAvailable ||
                             cvCaps.pdfAvailable ||
                             cvCaps.zipAvailable ||
+                            cvCaps.retryPdfAvailable ||
                             cvCaps.regenerateAvailable;
                           const pdfBusy = downloadingKey === `${item.run_job_id}:pdf`;
                           const mdBusy = downloadingKey === `${item.run_job_id}:md`;
                           const zipBusy = downloadingKey === `${item.run_job_id}:zip`;
+                          const retryingPdf = Boolean(retryingPdfIds[item.run_job_id]);
+                          const pdfRetryError = pdfRetryErrors[item.run_job_id] || null;
+                          const pdfRetryErrorId = pdfRetryError
+                            ? `cv-retry-pdf-error-${item.run_job_id}`
+                            : undefined;
                           const unavailableNote = formatUnavailableCvFormatsNote(item, cvCaps);
                           const unavailableNoteId = unavailableNote
                             ? `cv-unavailable-${item.run_job_id}`
+                            : undefined;
+                          const hasDownloadableArtifact =
+                            cvCaps.mdAvailable || cvCaps.pdfAvailable || cvCaps.zipAvailable;
+                          const downloadQualityNote =
+                            hasDownloadableArtifact && cvOutcome.downloadQualityTag
+                              ? cvOutcome.downloadQualityTag === "review-required"
+                                ? "Downloads labeled review-required (review before external use)."
+                                : "Downloads labeled not-validated (validation did not complete)."
+                              : null;
+                          const downloadQualityNoteId = downloadQualityNote
+                            ? `cv-quality-note-${item.run_job_id}`
                             : undefined;
 
                           return (
@@ -2342,12 +2457,29 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
                                     <>
                                       <div className="job-action-row" role="group" aria-label={`CV actions for ${jobTitle}`}>
                                         <button
+                                          ref={(el) => {
+                                            if (el) {
+                                              pdfButtonRefs.current[item.run_job_id] = el;
+                                            } else {
+                                              delete pdfButtonRefs.current[item.run_job_id];
+                                            }
+                                          }}
                                           type="button"
                                           className="small-action"
                                           onClick={() => handleDownloadCvPdf(item)}
                                           disabled={!cvCaps.pdfAvailable || pdfBusy}
-                                          title={cvCaps.pdfUnavailableReason}
-                                          aria-describedby={!cvCaps.pdfAvailable ? unavailableNoteId : undefined}
+                                          title={
+                                            cvCaps.pdfAvailable
+                                              ? cvOutcome.downloadQualityTag
+                                                ? `Download PDF (${cvOutcome.downloadQualityTag})`
+                                                : undefined
+                                              : cvCaps.pdfUnavailableReason
+                                          }
+                                          aria-describedby={
+                                            !cvCaps.pdfAvailable
+                                              ? unavailableNoteId
+                                              : downloadQualityNoteId
+                                          }
                                           aria-label={
                                             cvCaps.pdfAvailable
                                               ? `PDF download for ${jobTitle}`
@@ -2361,8 +2493,18 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
                                           className="small-action"
                                           onClick={() => handleDownloadCv(item)}
                                           disabled={!cvCaps.mdAvailable || mdBusy}
-                                          title={cvCaps.mdUnavailableReason}
-                                          aria-describedby={!cvCaps.mdAvailable ? unavailableNoteId : undefined}
+                                          title={
+                                            cvCaps.mdAvailable
+                                              ? cvOutcome.downloadQualityTag
+                                                ? `Download Markdown (${cvOutcome.downloadQualityTag})`
+                                                : undefined
+                                              : cvCaps.mdUnavailableReason
+                                          }
+                                          aria-describedby={
+                                            !cvCaps.mdAvailable
+                                              ? unavailableNoteId
+                                              : downloadQualityNoteId
+                                          }
                                           aria-label={
                                             cvCaps.mdAvailable
                                               ? `MD download for ${jobTitle}`
@@ -2376,8 +2518,18 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
                                           className="small-action"
                                           onClick={() => handleDownloadCvArchive(item)}
                                           disabled={!cvCaps.zipAvailable || zipBusy}
-                                          title={cvCaps.zipUnavailableReason}
-                                          aria-describedby={!cvCaps.zipAvailable ? unavailableNoteId : undefined}
+                                          title={
+                                            cvCaps.zipAvailable
+                                              ? cvOutcome.downloadQualityTag
+                                                ? `Download ZIP archive (${cvOutcome.downloadQualityTag})`
+                                                : undefined
+                                              : cvCaps.zipUnavailableReason
+                                          }
+                                          aria-describedby={
+                                            !cvCaps.zipAvailable
+                                              ? unavailableNoteId
+                                              : downloadQualityNoteId
+                                          }
                                           aria-label={
                                             cvCaps.zipAvailable
                                               ? `ZIP archive for ${jobTitle}`
@@ -2386,6 +2538,24 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
                                         >
                                           ZIP
                                         </button>
+                                        {cvCaps.retryPdfAvailable && (
+                                          <button
+                                            type="button"
+                                            className="small-action small-action-secondary"
+                                            data-retry-pdf-job={item.run_job_id}
+                                            onClick={() => handleRetryPdf(item)}
+                                            disabled={retryingPdf}
+                                            title="Retry PDF rendering from stored Markdown without regenerating CV content"
+                                            aria-describedby={pdfRetryErrorId ?? unavailableNoteId}
+                                            aria-label={
+                                              retryingPdf
+                                                ? `Retrying PDF for ${jobTitle}`
+                                                : `Retry PDF for ${jobTitle}`
+                                            }
+                                          >
+                                            {retryingPdf ? "Retrying PDF..." : "Retry PDF"}
+                                          </button>
+                                        )}
                                         {cvCaps.regenerateAvailable && (
                                           <button
                                             type="button"
@@ -2397,6 +2567,16 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
                                           </button>
                                         )}
                                       </div>
+                                      {pdfRetryError && (
+                                        <div id={pdfRetryErrorId} className="job-action-retry-error" role="alert">
+                                          {pdfRetryError}
+                                        </div>
+                                      )}
+                                      {downloadQualityNote && (
+                                        <div id={downloadQualityNoteId} className="job-action-quality-note">
+                                          {downloadQualityNote}
+                                        </div>
+                                      )}
                                       {unavailableNote && (
                                         <div id={unavailableNoteId} className="job-action-unavailable-note">
                                           {unavailableNote}
@@ -2410,7 +2590,11 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
                               <td>{renderJobAttributes(item)}</td>
                               <td>{renderSkillChips(item)}</td>
                               <td>
-                                <PipelineOutcome item={item} showReviewTag />
+                                <PipelineOutcome
+                                  item={item}
+                                  showReviewTag
+                                  mode={stageFilter === "cv-generation" ? "cv-generation" : "default"}
+                                />
                               </td>
                             </tr>
                           );

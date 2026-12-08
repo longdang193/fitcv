@@ -436,6 +436,12 @@ def test_execute_cv_regenerate_once_preserves_workflow_and_persists_stretch(
     pdf_bytes = b"%PDF-1.7\nprobe\n"
     generation = {
         "status": "review_required",
+        "outcome": "review_required",
+        "verdict": "REVISE",
+        "revision_count": 3,
+        "revision_budget": 3,
+        "termination_reason": "budget_exhausted",
+        "corrections": ["Clarify the supported project impact."],
         "fit_classification": "stretch",
         "markdown_final": "# Fresh generated CV",
         "structured_cv_final": {"name": "Candidate"},
@@ -504,6 +510,14 @@ def test_execute_cv_regenerate_once_preserves_workflow_and_persists_stretch(
     persisted_evidence = update_version.call_args_list[-1].kwargs["metadata"]["quality_warnings_json"]
     assert persisted_evidence["evidence_state"] == "passed"
     assert persisted_evidence["artifact_version_id"] == "cv-new"
+    assert persisted_evidence["termination_context"] == {
+        "reason": "budget_exhausted",
+        "verdict": "REVISE",
+        "rounds_completed": 3,
+        "revision_count": 3,
+        "max_rounds": 3,
+        "revision_budget": 3,
+    }
     assert update_version.call_args_list[-1].kwargs["metadata"]["pdf_status"] == "generated"
     assert update_version.call_args_list[-1].kwargs["metadata"]["submission_clearance"] == "blocked"
     assert insert_evaluation.call_args.kwargs["row"]["status"] == "pending"

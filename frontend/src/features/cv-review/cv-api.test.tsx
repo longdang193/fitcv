@@ -6,8 +6,10 @@ import {
   downloadCvVersion,
   downloadCvPdf,
   downloadJobCvArchive,
+  formatQualityLabeledFilename,
   resolveJobCvCapabilities,
   regenerateCvVersion,
+  retryCvPdf,
   fetchCvReviewResource,
   applyCvReviewAction,
 } from "./api";
@@ -435,5 +437,172 @@ describe("CV Review route and contracts", () => {
       code: "download_failed",
       message: "Failed to download file: Internal Server Error",
     });
+  });
+
+  it("labels unvalidated and review-required downloadable filenames without double-tagging", () => {
+    expect(formatQualityLabeledFilename("cv-123.md", "validated")).toBe("cv-123.md");
+    expect(formatQualityLabeledFilename("cv-123.md", "review_required")).toBe("cv-123-review-required.md");
+    expect(formatQualityLabeledFilename("cv-123.pdf", "not_validated")).toBe("cv-123-not-validated.pdf");
+    expect(formatQualityLabeledFilename("fitcv-job-j1-cvs.zip", "review_required")).toBe(
+      "fitcv-job-j1-review-required-cvs.zip"
+    );
+    expect(formatQualityLabeledFilename("fitcv-job-j1-cvs.zip", "not_validated")).toBe(
+      "fitcv-job-j1-not-validated-cvs.zip"
+    );
+    expect(formatQualityLabeledFilename("cv-123-review-required.md", "review_required")).toBe(
+      "cv-123-review-required.md"
+    );
+  });
+
+  it("applies quality-labeled filenames across MD, PDF, and ZIP downloads even when server Content-Disposition omits the status", async () => {
+    const downloadSpy = vi.spyOn(apiClient, "download").mockResolvedValue(undefined);
+
+    await downloadCvVersion("cv-rr-1", "cv-rr.md", { qualityStatus: "review_required" });
+    expect(downloadSpy).toHaveBeenNthCalledWith(
+      1,
+      "/cv-versions/cv-rr-1/download",
+      "cv-rr-review-required.md",
+      expect.objectContaining({ filenameTransform: expect.any(Function) })
+    );
+    const mdTransform = downloadSpy.mock.calls[0][2]?.filenameTransform;
+    expect(mdTransform?.("server-cv.md")).toBe("server-cv-review-required.md");
+
+    await downloadCvPdf("cv-nv-1", "cv-nv.pdf", { qualityStatus: "not_validated" });
+    expect(downloadSpy).toHaveBeenNthCalledWith(
+      2,
+      "/cv-versions/cv-nv-1/pdf",
+      "cv-nv-not-validated.pdf",
+      expect.objectContaining({ filenameTransform: expect.any(Function) })
+    );
+    const pdfTransform = downloadSpy.mock.calls[1][2]?.filenameTransform;
+    expect(pdfTransform?.("fitcv-cv-1.pdf")).toBe("fitcv-cv-1-not-validated.pdf");
+
+    await downloadJobCvArchive("run-1", "job-nv", { qualityStatus: "not_validated" });
+    expect(downloadSpy).toHaveBeenNthCalledWith(
+      3,
+      "/runs/run-1/jobs/job-nv/cvs.zip",
+      "fitcv-job-job-nv-not-validated-cvs.zip",
+      expect.objectContaining({ filenameTransform: expect.any(Function) })
+    );
+    const zipTransform = downloadSpy.mock.calls[2][2]?.filenameTransform;
+    expect(zipTransform?.("fitcv-job-job-nv-cvs.zip")).toBe("fitcv-job-job-nv-not-validated-cvs.zip");
+  });
+
+  it("enables MD, PDF, and ZIP independently for not_validated and review_required jobs with usable artifacts", () => {
+    const notValidatedWithPdf = resolveJobCvCapabilities({
+      run_job_id: "job-nv",
+      job_id: "j-nv",
+      title: "Data Engineer",
+      company: "Acme",
+      current_stage_id: "cv-generation",
+      status: "not_validated",
+      latest_cv_generation_status: "not_validated",
+      result_bucket: "passed",
+      current_cv_version_id: "cv-nv-1",
+      cv_versions_count: 1,
+      capabilities: { download_md: true, download_pdf: true, download_zip: true, regenerate_cv: true },
+    });
+    expect(notValidatedWithPdf).toMatchObject({
+      mdAvailable: true,
+      pdfAvailable: true,
+      zipAvailable: true,
+      regenerateAvailable: true,
+    });
+
+    const notValidatedWithoutMd = resolveJobCvCapabilities({
+      run_job_id: "job-nv-empty",
+      job_id: "j-nv-empty",
+      title: "Data Engineer",
+      company: "Acme",
+      current_stage_id: "cv-generation",
+      status: "not_validated",
+      latest_cv_generation_status: "not_validated",
+      result_bucket: "rejected",
+      current_cv_version_id: null,
+      cv_versions_count: 0,
+      capabilities: { download_md: false, download_pdf: false, download_zip: false },
+    });
+    expect(notValidatedWithoutMd.mdAvailable).toBe(false);
+    expect(notValidatedWithoutMd.mdUnavailableReason).toMatch(/validation/i);
+  });
+
+  it("enables PDF-only retry only when Markdown exists and PDF failed, and calls retry-pdf without upstream generation", async () => {
+    const retryCapable = resolveJobCvCapabilities({
+      run_job_id: "job-pdf-retry",
+      job_id: "j-pdf-retry",
+      title: "Backend Engineer",
+      company: "Acme",
+      current_stage_id: "cv-generation",
+      status: "failed",
+      result_bucket: "passed",
+      latest_cv_generation_status: "generation_failed",
+      content_quality: "review_required",
+      pdf_status: "failed",
+      pdf_error_message: "Renderer timed out",
+      current_cv_version_id: "cv-rr-1",
+      cv_versions_count: 2,
+      capabilities: { download_md: true, download_pdf: false, download_zip: true, regenerate_cv: false },
+    });
+    expect(retryCapable).toMatchObject({
+      mdAvailable: true,
+      pdfAvailable: false,
+      zipAvailable: true,
+      retryPdfAvailable: true,
+      regenerateAvailable: false,
+    });
+
+    const alreadyReady = resolveJobCvCapabilities({
+      run_job_id: "job-pdf-ok",
+      job_id: "j-pdf-ok",
+      title: "Backend Engineer",
+      company: "Acme",
+      current_stage_id: "cv-generation",
+      status: "generated",
+      result_bucket: "passed",
+      pdf_status: "generated",
+      current_cv_version_id: "cv-ok-1",
+      capabilities: { download_md: true, download_pdf: true, download_zip: true },
+    });
+    expect(alreadyReady.retryPdfAvailable).toBe(false);
+
+    const noMarkdown = resolveJobCvCapabilities({
+      run_job_id: "job-no-md",
+      job_id: "j-no-md",
+      title: "Backend Engineer",
+      company: "Acme",
+      current_stage_id: "cv-generation",
+      status: "failed",
+      result_bucket: "rejected",
+      latest_cv_generation_status: "generation_failed",
+      pdf_status: "failed",
+      current_cv_version_id: null,
+      capabilities: { download_md: false, download_pdf: false, download_zip: false },
+    });
+    expect(noMarkdown.retryPdfAvailable).toBe(false);
+
+    const postSpy = vi.spyOn(apiClient, "post").mockResolvedValueOnce({
+      data: {
+        data: {
+          version_id: "cv-rr-1",
+          generation_status: "review_required",
+          pdf_status: "generated",
+          pdf_content_checksum: "a".repeat(64),
+          evidence_state: "passed",
+        },
+      },
+      status: 200,
+    } as any);
+
+    const result = await retryCvPdf("cv-rr-1");
+    expect(postSpy).toHaveBeenCalledTimes(1);
+    expect(postSpy).toHaveBeenCalledWith("/cv-versions/cv-rr-1/actions/retry-pdf");
+    expect(result).toMatchObject({
+      version_id: "cv-rr-1",
+      generation_status: "review_required",
+      pdf_status: "generated",
+      evidence_state: "passed",
+    });
+
+    await expect(retryCvPdf("   ")).rejects.toThrow(/version ID/i);
   });
 });

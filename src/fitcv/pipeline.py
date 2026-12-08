@@ -1205,6 +1205,7 @@ def _build_export_results(
         native_status = pipeline_status
         if pipeline_status == "ranked_no_cv" and cv_status in {
             "review_required",
+            "not_validated",
             "validation_failed",
             "generation_failed",
             "persistence_failed",
@@ -2018,12 +2019,41 @@ def _adapt_cv_workflow_result(
         "accepted" if outcome == "accepted" and pdf_status == "accepted"
         else "pdf_failed" if outcome == "accepted"
         else "review_required" if outcome == "review_required"
+        else "not_validated" if outcome == "not_validated" and markdown.strip()
         else "generation_failed"
     )
     validation: dict[str, Any] = {
         "validator_verdict": verdict,
         "markdown_checks_passed": not checks,
         "missing_sections": list(checks),
+    }
+    revision_count = workflow_result.get("revision_count")
+    revision_budget = workflow_result.get("revision_budget")
+    termination_reason = str(workflow_result.get("termination_reason") or "").strip()
+    if not termination_reason:
+        termination_reason = (
+            "validator_pass" if outcome == "accepted"
+            else "validator_review_required" if verdict == "REVIEW_REQUIRED"
+            else "budget_exhausted"
+            if outcome == "review_required"
+            and isinstance(revision_count, int)
+            and isinstance(revision_budget, int)
+            and revision_count >= revision_budget
+            else "validator_technical_failure" if outcome == "not_validated"
+            else "workflow_technical_failure" if outcome == "technical_failure"
+            else ""
+        )
+    termination_context = {
+        key: value
+        for key, value in {
+            "reason": termination_reason,
+            "verdict": verdict or None,
+            "rounds_completed": revision_count,
+            "revision_count": revision_count,
+            "max_rounds": revision_budget,
+            "revision_budget": revision_budget,
+        }.items()
+        if value is not None and value != ""
     }
     review_diagnostics = None
     if status == "review_required":
@@ -2032,7 +2062,14 @@ def _adapt_cv_workflow_result(
         allowed_check_errors = {"markdown_empty", "invalid_frontmatter", "missing_document_title", "unresolved_placeholder"}
         review_diagnostics = {
             "verdict": verdict if verdict in {"PASS", "REVISE", "REVIEW_REQUIRED"} else "UNKNOWN",
-            "reason_code": raw_reason if raw_reason in {reason.value for reason in ReviewRequiredReasonCode} else "manual_review_other",
+            "reason_code": (
+                raw_reason if raw_reason in {reason.value for reason in ReviewRequiredReasonCode}
+                else "budget_exhausted" if termination_reason == "budget_exhausted"
+                else "validator_review_required" if termination_reason == "validator_review_required"
+                else "manual_review_other"
+            ),
+            "termination_reason": termination_reason,
+            "revision_budget": revision_budget,
             "check_error_count": len(checks),
             "check_error_codes": [
                 str(item) for item in checks if isinstance(item, str) and (
@@ -2057,16 +2094,25 @@ def _adapt_cv_workflow_result(
         "structured_cv_final": None,
         "validation": validation,
         "review_diagnostics": review_diagnostics,
+        "content_quality": {
+            "accepted": "validated",
+            "pdf_failed": "validated",
+            "review_required": "review_required",
+            "not_validated": "not_validated",
+        }.get(status),
+        "termination_reason": termination_reason or None,
+        "termination_context": termination_context or None,
         "evidence_used": list(selected_evidence or []),
         "gap_summary": dict(gap_summary or {}),
         "quality_warnings": list(workflow_result.get("warnings") or []),
+        "pdf_status": pdf_status,
         "render_acceptance": dict(workflow_result.get("render_acceptance") or {}),
         "page_fit_status": (workflow_result.get("render_acceptance") or {}).get("page_fit_status"),
         "cv_generation_input_fingerprint": workflow_result.get("input_fingerprint"),
         "cv_generation_reuse_status": "reused_artifact" if workflow_result.get("reused") else "fresh_compute",
         "error": (
-            {"stage": "cv_workflow", "code": str(workflow_result.get("reason") or "workflow_technical_failure")}
-            if status == "generation_failed" else None
+            {"stage": "cv_workflow", "code": str(workflow_result.get("reason") or workflow_result.get("error") or "workflow_technical_failure")}
+            if status in {"generation_failed", "not_validated"} and (workflow_result.get("reason") or workflow_result.get("error") or status == "generation_failed") else None
         ),
         "llm_runtime_observations": [],
         "cv_generation_trace": None,
@@ -2123,7 +2169,7 @@ def _is_persistable_cv_generation_result(
                 else None
             ),
         )
-    if status not in {CV_GENERATION_REVIEW_REQUIRED_STATUS, CV_GENERATION_PDF_FAILED_STATUS}:
+    if status not in {CV_GENERATION_REVIEW_REQUIRED_STATUS, CV_GENERATION_PDF_FAILED_STATUS, "not_validated"}:
         return False
     if generation_result.get("markdown_native") is True:
         return bool(
@@ -2134,27 +2180,11 @@ def _is_persistable_cv_generation_result(
         return False
     if not str(generation_result.get("markdown_final") or "").strip():
         return False
+    if status == "not_validated":
+        return True
     if not bool((generation_result.get("validation") or {}).get("valid")):
         return False
-    if status == CV_GENERATION_PDF_FAILED_STATUS:
-        # Preserve grounded Markdown even when PDF conversion fails; the technical failure stays distinct.
-        return True
-    if pdf_content is None or not bytes(pdf_content).startswith(b"%PDF-"):
-        return False
-    render_acceptance = generation_result.get("render_acceptance")
-    content_checksum = hashlib.sha256(str(generation_result["markdown_final"]).encode("utf-8")).hexdigest()
-    return render_proof_is_verified(
-        render_acceptance,
-        content_checksum=content_checksum,
-        artifact_bytes=pdf_content,
-        expected_renderer_identity=(
-            build_render_proof_identity(generation_result["structured_cv_final"], config)
-            if isinstance(generation_result.get("structured_cv_final"), dict) and isinstance(config, dict)
-            else build_markdown_render_proof_identity(str(generation_result.get("markdown_final") or ""), config)
-            if generation_result.get("markdown_native") is True and isinstance(config, dict)
-            else None
-        ),
-    )
+    return True
 
 def _cv_generation_enabled_sections(config: dict[str, Any]) -> list[str]:
     composition = (config.get("cv") or {}).get("composition") or {}
@@ -3098,6 +3128,7 @@ def _build_cv_generation_quality_metrics(
 ) -> dict[str, Any]:
     accepted = 0
     review_required = 0
+    not_validated = 0
     validation_failed = 0
     generation_failed = 0
     persistence_failed = 0
@@ -3107,21 +3138,25 @@ def _build_cv_generation_quality_metrics(
             accepted += 1
         elif status == CV_GENERATION_REVIEW_REQUIRED_STATUS:
             review_required += 1
+        elif status == "not_validated":
+            not_validated += 1
         elif status == "validation_failed":
             validation_failed += 1
         elif status == "generation_failed":
             generation_failed += 1
         elif status == "persistence_failed":
             persistence_failed += 1
-    total_attempted = accepted + review_required + validation_failed + generation_failed + persistence_failed
+    total_attempted = accepted + review_required + not_validated + validation_failed + generation_failed + persistence_failed
     return {
         "validation_fail_rate": _safe_rate(validation_failed, total_attempted),
         "accepted_rate": _safe_rate(accepted, total_attempted),
         "review_required_rate": _safe_rate(review_required, total_attempted),
+        "not_validated_rate": _safe_rate(not_validated, total_attempted),
         "generation_failed_rate": _safe_rate(generation_failed, total_attempted),
         "persistence_failed_rate": _safe_rate(persistence_failed, total_attempted),
         "accepted": accepted,
         "review_required": review_required,
+        "not_validated": not_validated,
         "validation_failed": validation_failed,
         "generation_failed": generation_failed,
         "persistence_failed": persistence_failed,
@@ -3449,6 +3484,7 @@ def _build_stage_transition_artifacts(
         "debug_records_captured": len(cv_generation_debug_records),
         "accepted_count": 0,
         "review_required_count": 0,
+        "not_validated_count": 0,
         "blocked_by_reranker_fit_count": 0,
         "skipped_fit_gate_count": 0,
         "analysis_failed_count": 0,
@@ -3463,6 +3499,8 @@ def _build_stage_transition_artifacts(
             cv_status_counts["accepted_count"] += 1
         elif status == CV_GENERATION_REVIEW_REQUIRED_STATUS:
             cv_status_counts["review_required_count"] += 1
+        elif status == "not_validated":
+            cv_status_counts["not_validated_count"] += 1
         elif status == CV_ANALYSIS_BLOCKED_BY_RERANKER_STATUS:
             cv_status_counts["blocked_by_reranker_fit_count"] += 1
         elif status == "skipped_fit_gate":
@@ -5263,19 +5301,26 @@ def run_pipeline(
                 expected_renderer_identity=(
                     build_render_proof_identity(structured_cv, config)
                     if isinstance(structured_cv, dict)
+                    else build_markdown_render_proof_identity(cv, config)
+                    if canonical_result.get("markdown_native") is True and cv and isinstance(config, dict)
                     else None
                 ),
             )
             pdf_verified = proof_verification.verified
+            workflow_pdf_status = str(canonical_result.get("pdf_status") or "").strip().lower()
             pdf_status = (
                 "generated" if pdf_verified
-                else "failed" if cv and canonical_status in {"accepted", "pdf_failed"}
+                else "failed" if cv and (
+                    canonical_status in {"accepted", "pdf_failed"}
+                    or workflow_pdf_status == "failed"
+                    or (pdf_content is not None and not pdf_verified)
+                )
                 else "pending"
             )
             pdf_error_code = proof_verification.reason if pdf_status == "failed" else None
             version["pdf_status"] = pdf_status
             version["pdf_error_code"] = pdf_error_code
-            if pdf_content:
+            if pdf_content and pdf_verified:
                 version["pdf_filename"] = f"fitcv-cv-{version['version_id']}.pdf"
                 version["pdf_media_type"] = "application/pdf"
                 version["pdf_content_length"] = len(pdf_content)

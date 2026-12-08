@@ -1064,13 +1064,14 @@ def execute_cv_regenerate_once(
         generation_status = {
             "accepted": "generated",
             "review_required": "review_required",
+            "not_validated": "not_validated",
             "pdf_failed": "pdf_failed",
             "validation_failed": "validation_failed",
             "generation_failed": "generation_failed",
             "persistence_failed": "persistence_failed",
         }.get(str(generation.get("status") or ""), "generation_failed")
         markdown = str(generation.get("markdown_final") or "")
-        content = markdown.encode("utf-8") if generation_status in {"generated", "review_required", "pdf_failed"} else None
+        content = markdown.encode("utf-8") if generation_status in {"generated", "review_required", "not_validated", "pdf_failed"} else None
         content_checksum = hashlib.sha256(content).hexdigest() if content is not None else None
         proof_verification = verify_render_proof(
             generation.get("render_acceptance"),
@@ -1119,7 +1120,24 @@ def execute_cv_regenerate_once(
                 _cv_generation_renderer_identity(generation, config)
             ),
             trim_count=generation.get("trim_count", generation.get("trim_attempt_count", 0)),
+            outcome=generation.get("outcome"),
+            warnings=generation.get("warnings"),
         )
+        termination_reason = str(generation.get("termination_reason") or "").strip()
+        if termination_reason:
+            final_cv_evidence["termination_reason"] = termination_reason
+            final_cv_evidence["termination_context"] = {
+                key: value
+                for key, value in {
+                    "reason": termination_reason,
+                    "verdict": generation.get("verdict"),
+                    "rounds_completed": generation.get("revision_count"),
+                    "revision_count": generation.get("revision_count"),
+                    "max_rounds": generation.get("revision_budget"),
+                    "revision_budget": generation.get("revision_budget"),
+                }.items()
+                if value is not None
+            }
         terminal = update_cv_version(
             reserved_version_id,
             generation_status=generation_status,
@@ -1796,7 +1814,7 @@ def _build_cv_generation_debug_payload(
             if len(markdown_preview) > _MAX_DEBUG_MARKDOWN_CHARS:
                 markdown_preview = markdown_preview[:_MAX_DEBUG_MARKDOWN_CHARS] + "\n...[truncated]"
             # Keep authoritative draft separate only for accepted/quarantined records.
-            if str(record.get("status") or "").strip().lower() in {"accepted", "review_required", "validation_failed"}:
+            if str(record.get("status") or "").strip().lower() in {"accepted", "review_required", "not_validated", "validation_failed"}:
                 truncated["markdown_full"] = markdown_final
             truncated["markdown_preview"] = markdown_preview
             # Legacy field remains bounded for compatibility with older readers.
@@ -3285,7 +3303,7 @@ def execute_pipeline_run(
                 current_determinism_index: dict[tuple[str, str], tuple[str, str]] = {}
                 for record in cv_debug_records:
                     status_value = str(record.get("status") or "").strip()
-                    if status_value not in {"accepted", "review_required", "pdf_failed", "validation_failed", "generation_failed", "persistence_failed"}:
+                    if status_value not in {"accepted", "review_required", "not_validated", "pdf_failed", "validation_failed", "generation_failed", "persistence_failed"}:
                         continue
                     input_fp = str(record.get("cv_generation_input_fingerprint") or "").strip()
                     evidence_fp = str(record.get("validation_evidence_fingerprint") or "").strip()
@@ -3618,7 +3636,7 @@ def execute_pipeline_run(
                     1
                     for record in cv_debug_records
                     if str(record.get("status") or "").strip()
-                    in {"accepted", "review_required", "pdf_failed", "validation_failed", "generation_failed", "persistence_failed"}
+                    in {"accepted", "review_required", "not_validated", "pdf_failed", "validation_failed", "generation_failed", "persistence_failed"}
                 )
                 attempted_summary_count = int(summary.get("cv_generation_attempted") or 0)
                 if attempted_summary_count > 0 and not cv_debug_records:

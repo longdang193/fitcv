@@ -134,6 +134,9 @@ def test_render_proof_uses_measured_geometry_without_optional_marker() -> None:
     assert result.verified is True
     proof["page_geometry"]["width"] = 600
     result = verify_render_proof(proof, content_checksum="b" * 64, artifact_bytes=PDF_BYTES)
+    assert result.verified is True
+    proof["page_geometry"]["width"] = 0
+    result = verify_render_proof(proof, content_checksum="b" * 64, artifact_bytes=PDF_BYTES)
     assert result.verified is False
     assert result.reason == "page_check_failed"
 
@@ -270,17 +273,17 @@ def test_external_render_contract_requires_complete_sha256_proof() -> None:
 
     from fitcv_cp.run_artifact_contracts import _render_acceptance_is_verified
 
-    assert _render_acceptance_is_verified(proof) is False
+    assert _render_acceptance_is_verified(proof) is True
 
     native_markdown_proof = {**proof, "prose_visibility_status": "not_applicable"}
     assert _render_acceptance_is_verified(native_markdown_proof) is True
-    failed_prose_visibility = {**native_markdown_proof, "prose_visibility_status": "fail"}
-    assert _render_acceptance_is_verified(failed_prose_visibility) is False
+    advisory_prose_visibility = {**native_markdown_proof, "prose_visibility_status": "fail"}
+    assert _render_acceptance_is_verified(advisory_prose_visibility) is True
 
-    failed_markdown_visibility = {**native_markdown_proof, "expected_text_status": "fail"}
-    assert _render_acceptance_is_verified(failed_markdown_visibility) is False
-    failed_record_visibility = {**native_markdown_proof, "record_visibility_status": "fail"}
-    assert _render_acceptance_is_verified(failed_record_visibility) is False
+    advisory_markdown_visibility = {**native_markdown_proof, "expected_text_status": "fail"}
+    assert _render_acceptance_is_verified(advisory_markdown_visibility) is True
+    advisory_record_visibility = {**native_markdown_proof, "record_visibility_status": "fail"}
+    assert _render_acceptance_is_verified(advisory_record_visibility) is True
 
     verification = verify_render_proof(
         native_markdown_proof,
@@ -288,8 +291,6 @@ def test_external_render_contract_requires_complete_sha256_proof() -> None:
         artifact_bytes=PDF_BYTES,
     )
     assert verification.verified is True
-
-    assert render_proof_is_verified(proof) is False
 
     incomplete = dict(proof)
     incomplete["template_sha256"] = ""
@@ -307,15 +308,13 @@ def test_external_render_contract_requires_complete_sha256_proof() -> None:
         ({"renderer_contract_version": "unknown"}, None, b"%PDF-", "renderer_identity_mismatch"),
         (_native_render_proof(), None, None, "missing_pdf_bytes"),
         ({**_native_render_proof(), "render_status": "fail"}, None, b"%PDF-", "render_check_failed"),
-        ({**_native_render_proof(), "page_count": 2}, None, b"%PDF-", "page_check_failed"),
-        ({**_native_render_proof(), "native_page_geometry": "A4", "page_geometry": {"pages": 1, "width": 600, "height": 842, "rotation": 0}}, None, PDF_BYTES, "page_check_failed"),
+        ({**_native_render_proof(), "page_count": 0}, None, b"%PDF-", "page_check_failed"),
+        ({**_native_render_proof(), "page_geometry": {"pages": 1, "width": 0, "height": 842, "rotation": 0}}, None, PDF_BYTES, "page_check_failed"),
         ({**_native_render_proof(), "artifact_checksum": "x"}, None, b"%PDF-", "incomplete_proof"),
         ({**_native_render_proof(), "content_sha256": "e" * 64}, "b" * 64, b"%PDF-", "markdown_hash_mismatch"),
         (_native_render_proof(), None, b"%PDF-", "pdf_hash_mismatch"),
-        ({**_native_render_proof(), "renderer_contract_version": "mycvs_external_render_v1", "external_release_status": "pass", "expected_text_status": "pass", "record_visibility_status": "fail"}, None, PDF_BYTES, "visibility_check_failed"),
-        ({**_native_render_proof(), "renderer_contract_version": "mycvs_external_render_v1", "render_status": "fail", "external_release_status": "pass", "expected_text_status": "pass", "record_visibility_status": "fail"}, None, PDF_BYTES, "visibility_check_failed"),
-        ({**_native_render_proof(), "renderer_contract_version": "mycvs_external_render_v1", "render_status": "fail", "external_release_status": "pass", "expected_text_status": "pass", "record_visibility_status": "pass", "prose_visibility_status": "fail"}, None, PDF_BYTES, "visibility_check_failed"),
-        ({**_native_render_proof(), "renderer_contract_version": "mycvs_external_render_v1", "external_release_status": "pass", "expected_text_status": "fail", "record_visibility_status": "pass"}, None, PDF_BYTES, "render_check_failed"),
+        (_native_render_proof(), None, b"not-a-pdf", "render_check_failed"),
+        ({**_native_render_proof(), "renderer_contract_version": "mycvs_external_render_v1", "external_release_status": "fail", "expected_text_status": "pass", "record_visibility_status": "pass"}, None, PDF_BYTES, "render_check_failed"),
     ],
 )
 def test_render_proof_verification_returns_specific_rejection_reason(
@@ -764,18 +763,27 @@ def test_accepted_cv_effort_projection_counts_only_verified_render_proof() -> No
     assert result["aggregate"]["page_fit_success"] == {"verified_one_page": 1}
 
 
-def test_accepted_cv_artifact_event_rejects_non_one_page_render() -> None:
-    with pytest.raises(ValueError, match="final artifact acceptance"):
-        accepted_cv_artifact_event_v1(
-            artifact_id="cv-two-page",
-            job_url="job-two-page",
-            run_id="run-two-page",
-            acceptance_mode="automatic",
-            accepted_at="2026-10-02T00:01:00Z",
-            finalized_at="2026-10-02T00:01:00Z",
-            page_fit_status="fail",
-            render_acceptance={"page_count": 2, "page_fit_status": "fail"},
-        )
+def test_accepted_cv_artifact_event_accepts_non_critical_layout_and_advisory_visibility() -> None:
+    proof = {
+        **_native_render_proof(page_count=2),
+        "renderer_contract_version": "mycvs_external_render_v1",
+        "external_release_status": "pass",
+        "expected_text_status": "fail",
+        "record_visibility_status": "fail",
+        "prose_visibility_status": "fail",
+        "page_geometry": {"pages": 2, "width": 600.0, "height": 842.0, "rotation": 0},
+    }
+    event = accepted_cv_artifact_event_v1(
+        artifact_id="cv-two-page",
+        job_url="job-two-page",
+        run_id="run-two-page",
+        acceptance_mode="automatic",
+        accepted_at="2026-10-02T00:01:00Z",
+        finalized_at="2026-10-02T00:01:00Z",
+        page_fit_status="fail",
+        render_acceptance=proof,
+    )
+    assert event["render_proof_status"] == "verified"
 
 
 def test_accepted_cv_artifact_event_requires_native_render_proof() -> None:

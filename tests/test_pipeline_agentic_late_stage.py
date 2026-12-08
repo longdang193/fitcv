@@ -1340,7 +1340,7 @@ def test_generation_provider_receives_only_authorized_profile_records() -> None:
     assert captured["authorized_profile"]["education"] == [profile["education"][0]]
 
 
-def test_generation_failure_preserves_repair_history_when_provider_retry_raises(monkeypatch) -> None:
+def test_failed_provider_retry_preserves_prior_markdown_and_validation_status(monkeypatch) -> None:
     analysis = _minimal_analysis_record()
     structured_cv = _minimal_structured_cv()
     structured_cv["sections"]["experience"] = []
@@ -1402,7 +1402,9 @@ def test_generation_failure_preserves_repair_history_when_provider_retry_raises(
             artifact_capture=captured_attempts.append,
         )
 
-    assert result["status"] == "generation_failed"
+    assert result["status"] == "validation_failed"
+    assert result["markdown_final"].strip()
+    assert result["validation"] is invalid_validation
     assert captured_attempts[0]["attempt_kind"] == "initial"
     assert captured_attempts[0]["structured_cv"] == structured_cv
     assert captured_attempts[0]["markdown"] == "# CV"
@@ -1420,6 +1422,31 @@ def test_generation_failure_preserves_repair_history_when_provider_retry_raises(
     savings = result["cv_generation_trace"]["efficiency_summary"]["savings"]
     assert savings["local_repair_attempted"] is True
     assert savings["local_repair_failed"] is True
+
+
+def test_final_validation_annotation_is_escaped_and_optional() -> None:
+    import hashlib
+
+    result = {
+        "status": "review_required",
+        "markdown_final": "# Candidate\n\n## Summary\nGrounded.",
+        "validation": {"valid": False, "warnings": ["literal <!-- unsafe --> text"]},
+    }
+    finalized = generation_module._finalize_generation_result(
+        result,
+        analysis_record={}, config={}, fingerprint_result={"fingerprint": "f", "payload": {}},
+        reuse_status="generated", reuse_reason_code="none", trace_id="trace", profile={},
+    )
+
+    assert "&lt;!&#45;&#45;" in finalized["markdown_final"]
+    assert "&#45;&#45;&gt;" in finalized["markdown_final"]
+    assert hashlib.sha256(finalized["markdown_final"].encode()).hexdigest() != hashlib.sha256(result["markdown_final"].encode()).hexdigest()
+    missing = generation_module._finalize_generation_result(
+        {**result, "validation": None},
+        analysis_record={}, config={}, fingerprint_result={"fingerprint": "f", "payload": {}},
+        reuse_status="generated", reuse_reason_code="none", trace_id="trace", profile={},
+    )
+    assert missing["markdown_final"] == result["markdown_final"]
 
 
 def test_missing_grounded_summary_cause_survives_generation_failure_projection() -> None:
@@ -3732,3 +3759,56 @@ def test_backfill_required_sections_respects_explicit_empty_selection_in_composi
     assert "projects" not in repaired_keys
     assert repaired["sections"]["experience"] == []
     assert repaired["sections"]["projects"] == []
+
+
+def test_workflow_adapter_persists_not_validated_and_review_required_with_independent_pdf_outcomes() -> None:
+    from fitcv.pipeline import _adapt_cv_workflow_result
+
+    markdown = "# Candidate\n\n## Summary\nGrounded draft.\n"
+    pdf_bytes, render_proof = _valid_pdf_render_proof(markdown)
+
+    not_validated_with_pdf = _adapt_cv_workflow_result(
+        {
+            "outcome": "not_validated",
+            "cv_markdown": markdown,
+            "check_errors": [],
+            "pdf_status": "accepted",
+            "render_acceptance": render_proof,
+            "error": "validator:retry_exhausted",
+        },
+        fit_classification="strong",
+    )
+    assert not_validated_with_pdf["status"] == "not_validated"
+    assert not_validated_with_pdf["pdf_status"] == "accepted"
+    assert _is_persistable_cv_generation_result(not_validated_with_pdf, pdf_content=pdf_bytes) is True
+
+    not_validated_pdf_failed = _adapt_cv_workflow_result(
+        {
+            "outcome": "not_validated",
+            "cv_markdown": markdown,
+            "check_errors": [],
+            "pdf_status": "failed",
+            "render_acceptance": {"render_status": "render_failed"},
+            "error": "validator:retry_exhausted",
+        },
+        fit_classification="strong",
+    )
+    assert not_validated_pdf_failed["status"] == "not_validated"
+    assert not_validated_pdf_failed["pdf_status"] == "failed"
+    assert not_validated_pdf_failed["markdown_final"] == markdown
+    assert _is_persistable_cv_generation_result(not_validated_pdf_failed, pdf_content=None) is True
+
+    review_required_pdf_failed = _adapt_cv_workflow_result(
+        {
+            "outcome": "review_required",
+            "verdict": "REVIEW_REQUIRED",
+            "cv_markdown": markdown,
+            "check_errors": [],
+            "pdf_status": "failed",
+            "render_acceptance": {"render_status": "render_failed"},
+        },
+        fit_classification="strong",
+    )
+    assert review_required_pdf_failed["status"] == "review_required"
+    assert review_required_pdf_failed["pdf_status"] == "failed"
+    assert _is_persistable_cv_generation_result(review_required_pdf_failed, pdf_content=None) is True

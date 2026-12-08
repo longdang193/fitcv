@@ -3225,4 +3225,654 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
       expect(capturedSignal?.aborted).toBe(true);
     });
   });
+
+  describe("Canonical Markdown Finalization UI (OpenSpec Tasks 3.1 & 3.2)", () => {
+    const prevDoc = globalThis.document;
+    const prevWindow = globalThis.window;
+    const prevIframe = (globalThis as any).HTMLIFrameElement;
+    const prevActEnv = (globalThis as any).IS_REACT_ACT_ENVIRONMENT;
+    let root: Root | null = null;
+
+    afterEach(async () => {
+      vi.useRealTimers();
+      if (root) {
+        const mountedRoot = root;
+        root = null;
+        await act(async () => {
+          mountedRoot.unmount();
+        });
+      }
+      globalThis.document = prevDoc;
+      globalThis.window = prevWindow;
+      (globalThis as any).HTMLIFrameElement = prevIframe;
+      (globalThis as any).IS_REACT_ACT_ENVIRONMENT = prevActEnv;
+    });
+
+    function setupDom() {
+      const doc = createMountedTestDom();
+      globalThis.document = doc;
+      globalThis.window = globalThis as any;
+      (globalThis as any).HTMLIFrameElement = function HTMLIFrameElement() {};
+      (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+      return doc.createElement("div");
+    }
+
+    it("renders independent content quality, termination context, PDF status, Bookmark, and quality-labeled downloads in CV Generation table", async () => {
+      const container = setupDom();
+      const downloadSpy = vi.spyOn(apiClient, "download").mockResolvedValue(undefined);
+
+      const cvRun: PipelineRunResource = {
+        ...createMockRun("run-cmf-31", "succeeded"),
+        default_results_stage: "cv-generation",
+        stages: [
+          { stage_id: "enrichment", label: "Enrichment", ordinal: 1, status: "succeeded", results_available: true },
+          { stage_id: "screening", label: "Screening", ordinal: 2, status: "succeeded", results_available: true },
+          { stage_id: "shortlisting", label: "Shortlisting", ordinal: 3, status: "succeeded", results_available: true },
+          { stage_id: "ranking", label: "Ranking", ordinal: 4, status: "succeeded", results_available: true },
+          { stage_id: "cv-generation", label: "CV Generation", ordinal: 5, status: "partial", results_available: true },
+        ],
+      };
+
+      const jobs: RunJobItem[] = [
+        {
+          ...createMockJob("j-val", "Validated Engineer"),
+          current_stage_id: "cv-generation",
+          stage_id: "cv-generation",
+          status: "generated",
+          latest_cv_generation_status: "generated",
+          pdf_status: "generated",
+          current_cv_version_id: "cv-val-1",
+          cv_versions_count: 1,
+          capabilities: { bookmark: true, rate: true, download_md: true, download_pdf: true, download_zip: true },
+        },
+        {
+          ...createMockJob("j-rr", "Budget Exhausted Architect"),
+          current_stage_id: "cv-generation",
+          stage_id: "cv-generation",
+          status: "review_required",
+          latest_cv_generation_status: "review_required",
+          termination_reason: "budget_exhausted",
+          verdict: "REVISE",
+          revision_count: 3,
+          revision_budget: 3,
+          pdf_status: "generated",
+          current_cv_version_id: "cv-rr-1",
+          cv_versions_count: 1,
+          bookmarked: true,
+          capabilities: { bookmark: true, rate: true, download_md: true, download_pdf: true, download_zip: true },
+        },
+        {
+          ...createMockJob("j-nv", "Not Validated Analyst"),
+          current_stage_id: "cv-generation",
+          stage_id: "cv-generation",
+          status: "not_validated",
+          latest_cv_generation_status: "not_validated",
+          termination_reason: "validator_retries_exhausted",
+          revision_count: 2,
+          revision_budget: 3,
+          pdf_status: "failed",
+          pdf_error_message: "Renderer exited non-zero",
+          current_cv_version_id: "cv-nv-1",
+          cv_versions_count: 1,
+          capabilities: { bookmark: true, rate: true, download_md: true, download_pdf: false, download_zip: true },
+        },
+        {
+          ...createMockJob("j-gf", "Failed Role"),
+          current_stage_id: "cv-generation",
+          stage_id: "cv-generation",
+          status: "failed",
+          latest_cv_generation_status: "generation_failed",
+          reason_code: "no_usable_markdown",
+          result_bucket: "rejected",
+          current_cv_version_id: null,
+          cv_versions_count: 0,
+          capabilities: { bookmark: true, rate: true, download_md: false, download_pdf: false, download_zip: false },
+        },
+      ];
+
+      vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+        if (url === "/runs/run-cmf-31") {
+          return { data: { data: cvRun }, status: 200 } as any;
+        }
+        if (url.startsWith("/runs/run-cmf-31/events")) {
+          return { data: { data: [], meta: { next_cursor: null, total_count: 0, integrity_conflicts: 0 } }, status: 200 } as any;
+        }
+        if (url.startsWith("/runs/run-cmf-31/jobs")) {
+          return {
+            data: {
+              data: jobs,
+              page: { number: 1, size: 10, total_items: 4, total_pages: 1 },
+              meta: { run_id: "run-cmf-31", stage: "cv-generation", result_bucket: "all", search: "", total_evaluated: 4, passed: 3, rejected: 1, skipped: 0 },
+            },
+            status: 200,
+          } as any;
+        }
+        throw new Error(`Unexpected GET ${url}`);
+      });
+
+      await act(async () => {
+        root = createRoot(container);
+        root.render(
+          React.createElement(RunDetailPage, {
+            runId: "run-cmf-31",
+            onBack: () => {},
+            initialRun: cvRun,
+          })
+        );
+      });
+      await flushMountedPromises();
+
+      // Independent content quality & PDF badges + termination context
+      expect(container.textContent).toContain("Validated");
+      expect(container.textContent).toContain("PDF ready");
+      expect(container.textContent).toContain("Review required");
+      expect(container.textContent).toContain("Editorial budget exhausted after REVISE (3/3 rounds)");
+      expect(container.textContent).toContain("Not validated");
+      expect(container.textContent).toContain("Validator technical retries exhausted (2/3 rounds)");
+      expect(container.textContent).toContain("PDF failed");
+      expect(container.textContent).toContain("Renderer exited non-zero");
+      expect(container.textContent).toContain("Generation failed");
+      expect(container.textContent).toContain("4 total · 1 accepted · 1 review required · 1 not validated · 1 failed");
+
+      // Bookmark & download buttons retained; review_required/not_validated disclose labels
+      expect(container.querySelector('[aria-label="Bookmarked — remove Budget Exhausted Architect"]')).not.toBeNull();
+      expect(container.querySelector('[aria-label="Bookmark Not Validated Analyst"]')).not.toBeNull();
+      expect(container.textContent).toContain("Downloads labeled review-required");
+      expect(container.textContent).toContain("Downloads labeled not-validated");
+
+      // Click MD/PDF/ZIP on review_required and MD/ZIP on not_validated -> labeled filenames
+      const rrMdBtn = container.querySelector('[aria-label="MD download for Budget Exhausted Architect"]');
+      const rrPdfBtn = container.querySelector('[aria-label="PDF download for Budget Exhausted Architect"]');
+      const rrZipBtn = container.querySelector('[aria-label="ZIP archive for Budget Exhausted Architect"]');
+      const nvMdBtn = container.querySelector('[aria-label="MD download for Not Validated Analyst"]');
+      const nvPdfBtn = container.querySelector('[aria-label="PDF unavailable for Not Validated Analyst"]');
+
+      expect(rrMdBtn).not.toBeNull();
+      expect(rrPdfBtn).not.toBeNull();
+      expect(rrZipBtn).not.toBeNull();
+      expect(nvMdBtn).not.toBeNull();
+      expect(nvPdfBtn?.disabled).toBe(true);
+
+      await act(async () => {
+        rrMdBtn!.dispatchEvent({ type: "click", bubbles: true });
+        rrPdfBtn!.dispatchEvent({ type: "click", bubbles: true });
+        rrZipBtn!.dispatchEvent({ type: "click", bubbles: true });
+        nvMdBtn!.dispatchEvent({ type: "click", bubbles: true });
+      });
+      await flushMountedPromises();
+
+      expect(downloadSpy).toHaveBeenNthCalledWith(
+        1,
+        "/cv-versions/cv-rr-1/download",
+        "cv-j-rr-review-required.md",
+        expect.objectContaining({ filenameTransform: expect.any(Function) })
+      );
+      expect(downloadSpy).toHaveBeenNthCalledWith(
+        2,
+        "/cv-versions/cv-rr-1/pdf",
+        "cv-j-rr-review-required.pdf",
+        expect.objectContaining({ filenameTransform: expect.any(Function) })
+      );
+      expect(downloadSpy).toHaveBeenNthCalledWith(
+        3,
+        "/runs/run-cmf-31/jobs/j-rr/cvs.zip",
+        "fitcv-job-j-rr-review-required-cvs.zip",
+        expect.objectContaining({ filenameTransform: expect.any(Function) })
+      );
+      expect(downloadSpy).toHaveBeenNthCalledWith(
+        4,
+        "/cv-versions/cv-nv-1/download",
+        "cv-j-nv-not-validated.md",
+        expect.objectContaining({ filenameTransform: expect.any(Function) })
+      );
+    });
+
+    it("settles mixed per-item outcomes automatically without requiring manual continuation", async () => {
+      vi.useFakeTimers();
+      const container = setupDom();
+      let settled = false;
+      const getCalls: string[] = [];
+      const recentNow = new Date().toISOString();
+
+      const runningMixedRun: PipelineRunResource = {
+        ...createMockRun("run-cmf-32", "running"),
+        created_at: recentNow,
+        started_at: recentNow,
+        default_results_stage: "cv-generation",
+        stages: [
+          { stage_id: "enrichment", label: "Enrichment", ordinal: 1, status: "succeeded", results_available: true },
+          { stage_id: "screening", label: "Screening", ordinal: 2, status: "succeeded", results_available: true },
+          { stage_id: "shortlisting", label: "Shortlisting", ordinal: 3, status: "succeeded", results_available: true },
+          { stage_id: "ranking", label: "Ranking", ordinal: 4, status: "succeeded", results_available: true },
+          { stage_id: "cv-generation", label: "CV Generation", ordinal: 5, status: "running", results_available: true },
+        ],
+      };
+
+      const settledMixedRun: PipelineRunResource = {
+        ...runningMixedRun,
+        backend_status: "succeeded",
+        display_status: "Succeeded",
+        finished_at: new Date().toISOString(),
+        stages: [
+          { stage_id: "enrichment", label: "Enrichment", ordinal: 1, status: "succeeded", results_available: true },
+          { stage_id: "screening", label: "Screening", ordinal: 2, status: "succeeded", results_available: true },
+          { stage_id: "shortlisting", label: "Shortlisting", ordinal: 3, status: "succeeded", results_available: true },
+          { stage_id: "ranking", label: "Ranking", ordinal: 4, status: "succeeded", results_available: true },
+          { stage_id: "cv-generation", label: "CV Generation", ordinal: 5, status: "partial", results_available: true },
+        ],
+      };
+
+      const runningJobs: RunJobItem[] = [
+        { ...createMockJob("mx-1", "Accepted Job"), current_stage_id: "cv-generation", stage_id: "cv-generation", status: "running" },
+        { ...createMockJob("mx-2", "Review Job"), current_stage_id: "cv-generation", stage_id: "cv-generation", status: "running" },
+        { ...createMockJob("mx-3", "Isolated Failure Job"), current_stage_id: "cv-generation", stage_id: "cv-generation", status: "running" },
+      ];
+
+      const settledJobs: RunJobItem[] = [
+        {
+          ...createMockJob("mx-1", "Accepted Job"),
+          current_stage_id: "cv-generation",
+          stage_id: "cv-generation",
+          status: "generated",
+          latest_cv_generation_status: "generated",
+          pdf_status: "generated",
+          current_cv_version_id: "v-mx-1",
+          capabilities: { bookmark: true, rate: true, download_md: true, download_pdf: true, download_zip: true },
+        },
+        {
+          ...createMockJob("mx-2", "Review Job"),
+          current_stage_id: "cv-generation",
+          stage_id: "cv-generation",
+          status: "review_required",
+          latest_cv_generation_status: "review_required",
+          termination_reason: "validator_review_required",
+          verdict: "REVIEW_REQUIRED",
+          pdf_status: "generated",
+          current_cv_version_id: "v-mx-2",
+          capabilities: { bookmark: true, rate: true, download_md: true, download_pdf: true, download_zip: true },
+        },
+        {
+          ...createMockJob("mx-3", "Isolated Failure Job"),
+          current_stage_id: "cv-generation",
+          stage_id: "cv-generation",
+          status: "failed",
+          latest_cv_generation_status: "generation_failed",
+          reason_code: "provider_timeout",
+          result_bucket: "rejected",
+          current_cv_version_id: null,
+          capabilities: { bookmark: true, rate: true, download_md: false, download_pdf: false, download_zip: false },
+        },
+      ];
+
+      vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+        getCalls.push(url);
+        if (url === "/runs/run-cmf-32") {
+          return { data: { data: settled ? settledMixedRun : runningMixedRun }, status: 200 } as any;
+        }
+        if (url.startsWith("/runs/run-cmf-32/events")) {
+          return { data: { data: [], meta: { next_cursor: null, total_count: 0, integrity_conflicts: 0 } }, status: 200 } as any;
+        }
+        if (url.startsWith("/runs/run-cmf-32/jobs")) {
+          return {
+            data: {
+              data: settled ? settledJobs : runningJobs,
+              page: { number: 1, size: 10, total_items: 3, total_pages: 1 },
+              meta: {
+                run_id: "run-cmf-32",
+                stage: "cv-generation",
+                result_bucket: "all",
+                search: "",
+                total_evaluated: 3,
+                passed: settled ? 2 : 0,
+                rejected: settled ? 1 : 0,
+                skipped: 0,
+              },
+            },
+            status: 200,
+          } as any;
+        }
+        throw new Error(`Unexpected GET ${url}`);
+      });
+
+      await act(async () => {
+        root = createRoot(container);
+        root.render(
+          React.createElement(RunDetailPage, {
+            runId: "run-cmf-32",
+            onBack: () => {},
+            initialRun: runningMixedRun,
+          })
+        );
+      });
+      await flushMountedPromises();
+      expect(container.textContent).toContain("3 total · 3 active");
+
+      settled = true;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2500);
+      });
+      await flushMountedPromises();
+
+      expect(container.textContent).toContain("Succeeded");
+      expect(container.textContent).not.toContain("Awaiting Continue");
+      expect(container.querySelector('[data-visible-progress="5/5"]')).not.toBeNull();
+      expect(container.textContent).toContain("3 total · 1 accepted · 1 review required · 1 failed");
+      expect(container.querySelector('[aria-label="MD download for Accepted Job"]')).not.toBeNull();
+      expect(container.querySelector('[aria-label="PDF download for Review Job"]')).not.toBeNull();
+      expect(container.querySelector('[aria-label="MD unavailable for Isolated Failure Job"]')).not.toBeNull();
+
+      // Settled mixed batch must not continue polling
+      const countAfterSettled = getCalls.length;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10000);
+      });
+      await flushMountedPromises();
+      expect(getCalls.length).toBe(countAfterSettled);
+    });
+
+    it("renders preserved prior quality and independent lifecycle/PDF axes without upstream generation actions", async () => {
+      const container = setupDom();
+      const downloadSpy = vi.spyOn(apiClient, "download").mockResolvedValue(undefined);
+
+      const mixedRun: PipelineRunResource = {
+        ...createMockRun("run-cmf-preserved", "partial"),
+        default_results_stage: "cv-generation",
+        stages: [
+          { stage_id: "enrichment", label: "Enrichment", ordinal: 1, status: "succeeded", results_available: true },
+          { stage_id: "screening", label: "Screening", ordinal: 2, status: "succeeded", results_available: true },
+          { stage_id: "shortlisting", label: "Shortlisting", ordinal: 3, status: "succeeded", results_available: true },
+          { stage_id: "ranking", label: "Ranking", ordinal: 4, status: "succeeded", results_available: true },
+          { stage_id: "cv-generation", label: "CV Generation", ordinal: 5, status: "partial", results_available: true },
+        ],
+      };
+
+      const jobs: RunJobItem[] = [
+        {
+          ...createMockJob("j-run-val", "Active Run Validated Role"),
+          current_stage_id: "cv-generation",
+          stage_id: "cv-generation",
+          status: "running",
+          latest_cv_generation_status: "running",
+          content_quality: "validated",
+          pdf_status: "failed",
+          pdf_error_message: "Renderer timed out",
+          current_cv_version_id: "cv-run-val-1",
+          cv_versions_count: 1,
+          bookmarked: true,
+          capabilities: { bookmark: true, rate: true, download_md: true, download_pdf: false, download_zip: true, regenerate_cv: false },
+        },
+        {
+          ...createMockJob("j-fail-rr", "Preserved Review Role"),
+          current_stage_id: "cv-generation",
+          stage_id: "cv-generation",
+          status: "failed",
+          latest_cv_generation_status: "generation_failed",
+          content_quality: "review_required",
+          termination_reason: "budget_exhausted",
+          verdict: "REVISE",
+          revision_count: 3,
+          revision_budget: 3,
+          last_attempt_error: "Provider rate limit",
+          pdf_status: "generated",
+          current_cv_version_id: "cv-rr-prior-1",
+          cv_versions_count: 2,
+          capabilities: { bookmark: true, rate: true, download_md: true, download_pdf: true, download_zip: true, regenerate_cv: false },
+        },
+        {
+          ...createMockJob("j-fail-nv", "Preserved Unvalidated Role"),
+          current_stage_id: "cv-generation",
+          stage_id: "cv-generation",
+          status: "failed",
+          latest_cv_generation_status: "generation_failed",
+          content_quality: "not_validated",
+          termination_reason: "validator_retries_exhausted",
+          last_attempt_error: "Validator timeout",
+          pdf_status: "failed",
+          current_cv_version_id: "cv-nv-prior-1",
+          cv_versions_count: 2,
+          capabilities: { bookmark: true, rate: true, download_md: true, download_pdf: false, download_zip: true, regenerate_cv: false },
+        },
+        {
+          ...createMockJob("j-no-md", "No Usable Draft Role"),
+          current_stage_id: "cv-generation",
+          stage_id: "cv-generation",
+          status: "failed",
+          latest_cv_generation_status: "generation_failed",
+          reason_code: "no_usable_markdown",
+          result_bucket: "rejected",
+          current_cv_version_id: null,
+          cv_versions_count: 0,
+          capabilities: { bookmark: true, rate: true, download_md: false, download_pdf: false, download_zip: false, regenerate_cv: false },
+        },
+      ];
+
+      vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+        if (url === "/runs/run-cmf-preserved") {
+          return { data: { data: mixedRun }, status: 200 } as any;
+        }
+        if (url.startsWith("/runs/run-cmf-preserved/events")) {
+          return { data: { data: [], meta: { next_cursor: null, total_count: 0, integrity_conflicts: 0 } }, status: 200 } as any;
+        }
+        if (url.startsWith("/runs/run-cmf-preserved/jobs")) {
+          return {
+            data: {
+              data: jobs,
+              page: { number: 1, size: 10, total_items: 4, total_pages: 1 },
+              meta: { run_id: "run-cmf-preserved", stage: "cv-generation", result_bucket: "all", search: "", total_evaluated: 4, passed: 3, rejected: 1, skipped: 0 },
+            },
+            status: 200,
+          } as any;
+        }
+        throw new Error(`Unexpected GET ${url}`);
+      });
+
+      await act(async () => {
+        root = createRoot(container);
+        root.render(
+          React.createElement(RunDetailPage, {
+            runId: "run-cmf-preserved",
+            onBack: () => {},
+            initialRun: mixedRun,
+          })
+        );
+      });
+      await flushMountedPromises();
+
+      // Independent quality, PDF, and lifecycle badges
+      const qualityAxes = Array.from(container.querySelectorAll("[data-cv-quality]")).map((el: any) =>
+        el.getAttribute("data-cv-quality")
+      );
+      expect(qualityAxes).toEqual(["validated", "review_required", "not_validated", "generation_failed"]);
+      expect(container.textContent).toContain("Attempt running");
+      expect(container.textContent).toContain("Editorial budget exhausted after REVISE (3/3 rounds)");
+      expect(container.textContent).toContain("Later attempt failed (Provider rate limit); preserved prior review-required version");
+      expect(container.textContent).toContain("Later attempt failed (Validator timeout); preserved prior not-validated version");
+      expect(container.textContent).toContain("PDF ready");
+      expect(container.textContent).toContain("PDF failed");
+
+      // Retry PDF shown only where Markdown exists and PDF failed
+      expect(container.querySelector('[aria-label="Retry PDF for Active Run Validated Role"]')).not.toBeNull();
+      expect(container.querySelector('[aria-label="Retry PDF for Preserved Unvalidated Role"]')).not.toBeNull();
+      expect(container.querySelector('[aria-label="Retry PDF for Preserved Review Role"]')).toBeNull();
+      expect(container.querySelector('[aria-label="Retry PDF for No Usable Draft Role"]')).toBeNull();
+
+      // No upstream generation action buttons rendered when regenerate_cv is false
+      expect(container.querySelector('[aria-label^="Regenerate CV"]')).toBeNull();
+
+      // Status-labeled filenames remain intact for preserved review-required and not-validated downloads
+      const rrPdfBtn = container.querySelector('[aria-label="PDF download for Preserved Review Role"]');
+      const nvMdBtn = container.querySelector('[aria-label="MD download for Preserved Unvalidated Role"]');
+      await act(async () => {
+        rrPdfBtn!.dispatchEvent({ type: "click", bubbles: true });
+        nvMdBtn!.dispatchEvent({ type: "click", bubbles: true });
+      });
+      await flushMountedPromises();
+      expect(downloadSpy).toHaveBeenNthCalledWith(
+        1,
+        "/cv-versions/cv-rr-prior-1/pdf",
+        "cv-j-fail-r-review-required.pdf",
+        expect.objectContaining({ filenameTransform: expect.any(Function) })
+      );
+      expect(downloadSpy).toHaveBeenNthCalledWith(
+        2,
+        "/cv-versions/cv-nv-prior-1/download",
+        "cv-j-fail-n-not-validated.md",
+        expect.objectContaining({ filenameTransform: expect.any(Function) })
+      );
+    });
+
+    it("retries PDF-only via retry-pdf, retains error feedback on failure, refreshes job state on success, and makes no upstream generation calls", async () => {
+      const container = setupDom();
+      let pdfRecovered = false;
+      const postCalls: string[] = [];
+      const downloadSpy = vi.spyOn(apiClient, "download").mockResolvedValue(undefined);
+
+      const baseRunState: PipelineRunResource = {
+        ...createMockRun("run-cmf-retry", "succeeded"),
+        default_results_stage: "cv-generation",
+        stages: [
+          { stage_id: "enrichment", label: "Enrichment", ordinal: 1, status: "succeeded", results_available: true },
+          { stage_id: "screening", label: "Screening", ordinal: 2, status: "succeeded", results_available: true },
+          { stage_id: "shortlisting", label: "Shortlisting", ordinal: 3, status: "succeeded", results_available: true },
+          { stage_id: "ranking", label: "Ranking", ordinal: 4, status: "succeeded", results_available: true },
+          { stage_id: "cv-generation", label: "CV Generation", ordinal: 5, status: "partial", results_available: true },
+        ],
+      };
+
+      const buildRetryJob = (): RunJobItem => ({
+        ...createMockJob("job-retry-1", "Retryable Architect"),
+        current_stage_id: "cv-generation",
+        stage_id: "cv-generation",
+        status: "review_required",
+        latest_cv_generation_status: "review_required",
+        termination_reason: "budget_exhausted",
+        verdict: "REVISE",
+        revision_count: 2,
+        revision_budget: 2,
+        pdf_status: pdfRecovered ? "generated" : "failed",
+        pdf_error_message: pdfRecovered ? null : "WeasyPrint exited with code 1",
+        current_cv_version_id: "cv-retry-v1",
+        cv_versions_count: 1,
+        bookmarked: true,
+        capabilities: {
+          bookmark: true,
+          rate: true,
+          download_md: true,
+          download_pdf: pdfRecovered,
+          download_zip: true,
+          regenerate_cv: false,
+        },
+      });
+
+      vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+        if (url === "/runs/run-cmf-retry") {
+          return { data: { data: baseRunState }, status: 200 } as any;
+        }
+        if (url.startsWith("/runs/run-cmf-retry/events")) {
+          return { data: { data: [], meta: { next_cursor: null, total_count: 0, integrity_conflicts: 0 } }, status: 200 } as any;
+        }
+        if (url.startsWith("/runs/run-cmf-retry/jobs")) {
+          return {
+            data: {
+              data: [buildRetryJob()],
+              page: { number: 1, size: 10, total_items: 1, total_pages: 1 },
+              meta: { run_id: "run-cmf-retry", stage: "cv-generation", result_bucket: "all", search: "", total_evaluated: 1, passed: 1, rejected: 0, skipped: 0 },
+            },
+            status: 200,
+          } as any;
+        }
+        throw new Error(`Unexpected GET ${url}`);
+      });
+
+      let attempt = 0;
+      vi.spyOn(apiClient, "post").mockImplementation(async (url: string) => {
+        postCalls.push(url);
+        attempt += 1;
+        if (attempt === 1) {
+          throw new ApiClientError(
+            422,
+            "cv_pdf_retry_rejected",
+            "PDF retry did not pass the render proof checks.",
+            "Retry PDF rendering or inspect Console."
+          );
+        }
+        pdfRecovered = true;
+        return {
+          data: {
+            data: {
+              version_id: "cv-retry-v1",
+              generation_status: "review_required",
+              pdf_status: "generated",
+              pdf_content_checksum: "b".repeat(64),
+              evidence_state: "passed",
+            },
+          },
+          status: 200,
+        } as any;
+      });
+
+      await act(async () => {
+        root = createRoot(container);
+        root.render(
+          React.createElement(RunDetailPage, {
+            runId: "run-cmf-retry",
+            onBack: () => {},
+            initialRun: baseRunState,
+          })
+        );
+      });
+      await flushMountedPromises();
+
+      const retryBtn = container.querySelector('[aria-label="Retry PDF for Retryable Architect"]');
+      expect(retryBtn).not.toBeNull();
+      expect(container.querySelector('[aria-label="PDF unavailable for Retryable Architect"]')?.disabled).toBe(true);
+      expect(container.textContent).toContain("PDF failed");
+
+      // First click: failure retains inline error feedback and keeps Retry PDF available
+      await act(async () => {
+        retryBtn!.dispatchEvent({ type: "click", bubbles: true });
+      });
+      await flushMountedPromises();
+
+      expect(postCalls).toEqual(["/cv-versions/cv-retry-v1/actions/retry-pdf"]);
+      const errorAlert = container.querySelector('[id="cv-retry-pdf-error-job-retry-1"]');
+      expect(errorAlert).not.toBeNull();
+      expect(errorAlert?.getAttribute("role")).toBe("alert");
+      expect(errorAlert?.textContent).toContain("PDF retry did not pass the render proof checks.");
+      expect(errorAlert?.textContent).toContain("Retry PDF rendering or inspect Console.");
+      const retryBtnAfterError = container.querySelector('[aria-label="Retry PDF for Retryable Architect"]');
+      expect(retryBtnAfterError).not.toBeNull();
+      expect(retryBtnAfterError?.disabled).toBe(false);
+      expect(retryBtnAfterError?.getAttribute("aria-describedby")).toBe("cv-retry-pdf-error-job-retry-1");
+
+      // Second click: success clears retained error, refreshes job state, enables PDF download, and removes Retry PDF
+      await act(async () => {
+        retryBtnAfterError!.dispatchEvent({ type: "click", bubbles: true });
+      });
+      await flushMountedPromises();
+
+      expect(postCalls).toEqual([
+        "/cv-versions/cv-retry-v1/actions/retry-pdf",
+        "/cv-versions/cv-retry-v1/actions/retry-pdf",
+      ]);
+      expect(postCalls.some((url) => url.includes("regenerate") || url === "/runs")).toBe(false);
+      expect(container.querySelector('[id="cv-retry-pdf-error-job-retry-1"]')).toBeNull();
+      expect(container.querySelector('[aria-label="Retry PDF for Retryable Architect"]')).toBeNull();
+      expect(container.textContent).toContain("Review required");
+      expect(container.textContent).toContain("PDF ready");
+
+      const pdfDownloadBtn = container.querySelector('[aria-label="PDF download for Retryable Architect"]');
+      expect(pdfDownloadBtn).not.toBeNull();
+      expect(pdfDownloadBtn?.disabled).toBe(false);
+      await act(async () => {
+        pdfDownloadBtn!.dispatchEvent({ type: "click", bubbles: true });
+      });
+      await flushMountedPromises();
+      expect(downloadSpy).toHaveBeenCalledWith(
+        "/cv-versions/cv-retry-v1/pdf",
+        "cv-job-retr-review-required.pdf",
+        expect.objectContaining({ filenameTransform: expect.any(Function) })
+      );
+    });
+  });
 });

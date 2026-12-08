@@ -146,9 +146,27 @@ _EVENT_APPEND_RETRY_DELAY_SECONDS = 0.2
 _DEGRADATION_REASON_NONE = "none"
 _SQLITE_OPEN_RETRY_ATTEMPTS = 3
 _SQLITE_OPEN_RETRY_DELAY_SECONDS = 0.2
-CONTROL_PLANE_SCHEMA_VERSION = 8
+CONTROL_PLANE_SCHEMA_VERSION = 9
 _CV_PDF_STATUSES = {"pending", "generated", "failed"}
 _CV_SUBMISSION_CLEARANCES = {"blocked", "eligible"}
+_USABLE_CV_GENERATION_STATUSES = frozenset({"generated", "review_required", "not_validated", "pdf_failed"})
+
+
+def _quality_labeled_filename(filename: str, generation_status: str) -> str:
+    tag = {
+        "review_required": "review-required",
+        "not_validated": "not-validated",
+        "pdf_failed": "pdf-failed",
+    }.get(str(generation_status or "").strip())
+    if not tag:
+        return filename
+    dot_index = filename.rfind(".")
+    stem = filename[:dot_index] if dot_index > 0 else filename
+    ext = filename[dot_index:] if dot_index > 0 else ""
+    normalized_stem = stem.lower()
+    if normalized_stem.endswith(f"-{tag}") or normalized_stem.endswith(f"_{tag.replace('-', '_')}"):
+        return filename
+    return f"{stem}-{tag}{ext}"
 SCAN_PROVIDER_CATALOG_MIGRATION = "fitcv_scan_provider_catalog_v1"
 LEGACY_EXAMPLE_COMPANIES_MIGRATION = "fitcv_legacy_example_companies_v1"
 RUN_HISTORY_MIGRATION_ID = "fitcv_run_history_v1"
@@ -691,6 +709,48 @@ def _migrate_control_plane_schema_7_to_8(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
 
 
+def _migrate_control_plane_schema_8_to_9(conn: sqlite3.Connection) -> None:
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='cv_versions'"
+    ).fetchone()
+    if row is None:
+        return
+    create_sql = str(row[0] or "")
+    if "'not_validated'" in create_sql:
+        return
+    updated_sql = create_sql.replace(
+        "'review_required', 'pdf_failed', 'validation_failed'",
+        "'review_required', 'not_validated', 'pdf_failed', 'validation_failed'",
+        1,
+    ).replace(
+        "generation_status NOT IN ('generated', 'review_required', 'pdf_failed')",
+        "generation_status NOT IN ('generated', 'review_required', 'not_validated', 'pdf_failed')",
+        1,
+    )
+    if updated_sql == create_sql:
+        raise RuntimeError("cv_versions not_validated constraint migration failed")
+    dependent_sql = [
+        str(item[0])
+        for item in conn.execute(
+            "SELECT sql FROM sqlite_master WHERE tbl_name='cv_versions' "
+            "AND type IN ('index', 'trigger') AND sql IS NOT NULL"
+        ).fetchall()
+    ]
+    columns = [
+        str(item[1]) for item in conn.execute("PRAGMA table_info(cv_versions)").fetchall()
+    ]
+    column_list = ", ".join(f'"{column}"' for column in columns)
+    conn.execute(updated_sql.replace("CREATE TABLE cv_versions", "CREATE TABLE cv_versions_v9", 1))
+    conn.execute(
+        f"INSERT INTO cv_versions_v9 ({column_list}) "
+        f"SELECT {column_list} FROM cv_versions"
+    )
+    conn.execute("DROP TABLE cv_versions")
+    conn.execute("ALTER TABLE cv_versions_v9 RENAME TO cv_versions")
+    for statement in dependent_sql:
+        conn.execute(statement)
+
+
 def _ensure_control_plane_schema(
     conn: sqlite3.Connection,
     *,
@@ -704,7 +764,7 @@ def _ensure_control_plane_schema(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
         )
     }
-    if version not in {0, 3, 4, 5, 6, 7, CONTROL_PLANE_SCHEMA_VERSION} or (version == 0 and existing_tables):
+    if version not in {0, 3, 4, 5, 6, 7, 8, CONTROL_PLANE_SCHEMA_VERSION} or (version == 0 and existing_tables):
         raise DatabaseSchemaIncompatibleError(version)
     validate_catalog(tuple(record.as_dict() for record in BUNDLED_COMPANY_CATALOG))
     if version == CONTROL_PLANE_SCHEMA_VERSION and "integration_migrations" in existing_tables:
@@ -1056,7 +1116,7 @@ def _ensure_control_plane_schema(
         run_job_id TEXT REFERENCES run_jobs(run_job_id) ON DELETE CASCADE,
         parent_cv_version_id TEXT REFERENCES cv_versions(version_id),
         ordinal INTEGER,
-        generation_status TEXT NOT NULL DEFAULT 'pending' CHECK (generation_status IN ('pending', 'running', 'generated', 'review_required', 'pdf_failed', 'validation_failed', 'generation_failed', 'persistence_failed', 'cancelled')),
+        generation_status TEXT NOT NULL DEFAULT 'pending' CHECK (generation_status IN ('pending', 'running', 'generated', 'review_required', 'not_validated', 'pdf_failed', 'validation_failed', 'generation_failed', 'persistence_failed', 'cancelled')),
         created_at TEXT,
         started_at TEXT,
         finished_at TEXT,
@@ -1101,7 +1161,7 @@ def _ensure_control_plane_schema(
         pdf_content_checksum TEXT,
         pdf_content_blob BLOB,
         UNIQUE (run_job_id, ordinal),
-        CHECK (generation_status NOT IN ('generated', 'review_required', 'pdf_failed') OR (content_blob IS NOT NULL AND content_checksum IS NOT NULL AND content_length IS NOT NULL))
+        CHECK (generation_status NOT IN ('generated', 'review_required', 'not_validated', 'pdf_failed') OR (content_blob IS NOT NULL AND content_checksum IS NOT NULL AND content_length IS NOT NULL))
     );
     CREATE UNIQUE INDEX IF NOT EXISTS ux_cv_versions_idempotency
         ON cv_versions(run_job_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
@@ -1459,7 +1519,7 @@ def _ensure_control_plane_schema(
         )
     );
     """
-    foreign_keys_disabled = version in {4, 7}
+    foreign_keys_disabled = version in {4, 7, 8}
     if foreign_keys_disabled:
         conn.execute("PRAGMA foreign_keys = OFF")
     try:
@@ -1519,6 +1579,8 @@ def _ensure_control_plane_schema(
             _migrate_control_plane_schema_6_to_7(conn)
         if version == 7:
             _migrate_control_plane_schema_7_to_8(conn)
+        if version in {6, 7, 8}:
+            _migrate_control_plane_schema_8_to_9(conn)
         _quarantine_legacy_example_companies(conn)
         conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS ux_tracked_companies_catalog_identity "
@@ -13148,7 +13210,7 @@ def query_bookmarks(
                        i.rating, i.rating_contract_revision,
                        cv.version_id AS cv_version_id,
                        cv.generation_status AS cv_generation_status,
-                       CASE WHEN cv.generation_status IN ('generated', 'review_required', 'pdf_failed')
+                       CASE WHEN cv.generation_status IN ('generated', 'review_required', 'not_validated', 'pdf_failed')
                             AND cv.content_checksum IS NOT NULL
                             AND cv.content_length IS NOT NULL THEN 1 ELSE 0 END AS cv_available
                 FROM bookmarks b
@@ -13869,7 +13931,7 @@ def _usable_cv_job_ids(
                FROM cv_versions v
                JOIN run_jobs j ON j.run_job_id = v.run_job_id
                WHERE j.run_id = ?
-                 AND v.generation_status IN ('generated', 'review_required', 'pdf_failed')
+                 AND v.generation_status IN ('generated', 'review_required', 'not_validated', 'pdf_failed')
                  {artifact_clause}""",
             (run_id,),
         ).fetchall()
@@ -14591,6 +14653,14 @@ def _filtered_run_job_rows(
                 **job_fields,
                 "current_cv_version_id": cv_state.get("current_cv_version_id"),
                 "latest_cv_generation_status": cv_state.get("latest_cv_generation_status"),
+                "latest_cv_attempt_status": cv_state.get("latest_cv_attempt_status"),
+                "content_quality": cv_state.get("content_quality"),
+                "pdf_status": cv_state.get("pdf_status"),
+                "pdf_error_code": cv_state.get("pdf_error_code"),
+                "pdf_error_message": cv_state.get("pdf_error_message"),
+                "termination_reason": cv_state.get("termination_reason"),
+                "termination_context": cv_state.get("termination_context"),
+                "last_attempt_error": cv_state.get("last_attempt_error"),
                 "source_snapshot": source_snapshot,
                 "skills": skills,
                 "ai_score": score_state["ai_score"],
@@ -14842,7 +14912,7 @@ def _cv_outcome_totals(
         key: 0
         for key in (
             "total", "passed", "rejected", "skipped", "accepted", "review_required",
-            "pdf_failed", "failed", "analysis_only", "running",
+            "not_validated", "pdf_failed", "failed", "analysis_only", "running",
         )
     }
     if not jobs:
@@ -14902,6 +14972,9 @@ def _cv_outcome_totals(
             category, bucket = "skipped", None
         elif result_status == "pdf_failed" or generation_status == "pdf_failed":
             category, bucket = "pdf_failed", "passed"
+        elif generation_status == "not_validated" or result_status == "not_validated":
+            category = "not_validated"
+            bucket = "passed" if job_id in usable_cv_job_ids or result_bucket is ResultBucket.PASSED else "rejected"
         elif review_required:
             category = "review_required"
             bucket = "passed" if job_id in usable_cv_job_ids or result_bucket is ResultBucket.PASSED else "rejected"
@@ -15084,6 +15157,14 @@ def _hydrate_run_job_ids(
             **job_fields,
             "current_cv_version_id": cv_state.get("current_cv_version_id"),
             "latest_cv_generation_status": cv_state.get("latest_cv_generation_status"),
+            "latest_cv_attempt_status": cv_state.get("latest_cv_attempt_status"),
+            "content_quality": cv_state.get("content_quality"),
+            "pdf_status": cv_state.get("pdf_status"),
+            "pdf_error_code": cv_state.get("pdf_error_code"),
+            "pdf_error_message": cv_state.get("pdf_error_message"),
+            "termination_reason": cv_state.get("termination_reason"),
+            "termination_context": cv_state.get("termination_context"),
+            "last_attempt_error": cv_state.get("last_attempt_error"),
             "source_snapshot": source_snapshot, "skills": skills,
             "ai_score": score_state["ai_score"],
             "score_status": score_state["score_status"],
@@ -15442,6 +15523,16 @@ def _cv_projection(
         if isinstance(raw_quality_warnings, dict)
         else None,
     )
+    if isinstance(raw_quality_warnings, dict):
+        for field in (
+            "termination_reason",
+            "termination_context",
+            "verdict",
+            "revision_count",
+            "revision_budget",
+        ):
+            if raw_quality_warnings.get(field) is not None:
+                quality_warnings[field] = raw_quality_warnings[field]
     item["quality_warnings"] = quality_warnings
     evidence_state = (
         str(quality_warnings.get("evidence_state") or "missing")
@@ -15458,6 +15549,8 @@ def _cv_projection(
         if native_status in {"pending", "running"}
         else "review_required"
         if native_status == "review_required"
+        else "not_validated"
+        if native_status == "not_validated"
         else "missing"
     )
     item["failure_code"] = item.get("error_code") if item["outcome_status"] == "failed" else None
@@ -15476,12 +15569,12 @@ def _cv_projection(
     )
     item["capabilities"] = {
         "download": (
-            item.get("generation_status") in {"generated", "review_required", "pdf_failed"}
+            item.get("generation_status") in _USABLE_CV_GENERATION_STATUSES
             and item.get("content_checksum") is not None
             and item.get("content_length") is not None
         ),
         "preview": (
-            item.get("generation_status") in {"generated", "review_required", "pdf_failed"}
+            item.get("generation_status") in _USABLE_CV_GENERATION_STATUSES
             and item.get("content_checksum") is not None
             and item.get("content_length") is not None
             and str(item.get("media_type") or "").split(";", 1)[0].lower()
@@ -15500,23 +15593,28 @@ def _cv_publication_state(
 ) -> dict[str, Any]:
     rows = conn.execute(
         "SELECT version_id, ordinal, generation_status, created_at, content_length, "
-        "content_checksum, quality_warnings_json, pdf_status, pdf_content_length, "
-        "pdf_content_checksum FROM cv_versions "
+        "content_checksum, quality_warnings_json, pdf_status, pdf_error_code, pdf_error_message, "
+        "pdf_content_length, pdf_content_checksum, error_code FROM cv_versions "
         "WHERE run_job_id=? ORDER BY ordinal DESC, created_at DESC, version_id DESC",
         (run_job_id,),
     ).fetchall()
-    accepted_version_id = None
     latest_status = str(rows[0]["generation_status"] or "") if rows else None
     has_archive_artifact = any(
         (int(row["content_length"] or 0) > 0 and bool(row["content_checksum"]))
         or (int(row["pdf_content_length"] or 0) > 0 and bool(row["pdf_content_checksum"]))
         for row in rows
     )
-    accepted_pdf_valid = False
+    selected_version_id = None
+    selected_status = latest_status
+    selected_pdf_valid = False
+    selected_pdf_status = None
+    selected_pdf_error_code = None
+    selected_pdf_error_message = None
+    selected_quality: dict[str, Any] = {}
     for row in rows:
         status = str(row["generation_status"] or "")
         md_available = (
-            status in {"generated", "review_required", "pdf_failed"}
+            status in _USABLE_CV_GENERATION_STATUSES
             and int(row["content_length"] or 0) > 0
             and bool(row["content_checksum"])
         )
@@ -15532,27 +15630,43 @@ def _cv_publication_state(
         pdf_available = (
             int(row["pdf_content_length"] or 0) > 0
             and bool(row["pdf_content_checksum"])
+            and str(row["pdf_status"] or "") != "failed"
             and isinstance(render_proof, dict)
             and isinstance(renderer_identity, dict)
             and render_proof.get("render_status") == "pass"
             and render_proof.get("renderer_status") == "rendered"
-            and render_proof.get("page_count") == 1
-            and render_proof.get("page_fit_status") == "pass"
+            and int(render_proof.get("page_count") or 0) >= 1
             and render_proof.get("artifact_checksum") == row["pdf_content_checksum"]
             and render_proof.get("content_sha256") == row["content_checksum"]
             and render_proof.get("template_sha256") == renderer_identity.get("template_sha256")
             and render_proof.get("render_config_fingerprint") == renderer_identity.get("render_config_fingerprint")
             and render_proof.get("renderer_contract_version") == renderer_identity.get("renderer_contract_version")
         )
-        if accepted_version_id is None and status in {"generated", "pdf_failed"} and md_available:
-            accepted_version_id = str(row["version_id"])
-            accepted_pdf_valid = pdf_available
+        if md_available:
+            selected_version_id = str(row["version_id"])
+            selected_status = status
+            selected_pdf_valid = pdf_available
+            selected_pdf_status = str(row["pdf_status"] or "pending")
+            selected_pdf_error_code = row["pdf_error_code"]
+            selected_pdf_error_message = row["pdf_error_message"]
+            selected_quality = quality if isinstance(quality, dict) else {}
+            break
     if not rows and legacy_draft_fallback:
         run_row = conn.execute(
             "SELECT run_id FROM run_jobs WHERE run_job_id=?", (run_job_id,)
         ).fetchone()
     else:
         run_row = None
+    termination_context = selected_quality.get("termination_context")
+    termination_reason = selected_quality.get("termination_reason")
+    latest_attempt_error = None
+    if (
+        selected_version_id
+        and rows
+        and str(rows[0]["version_id"]) != selected_version_id
+        and latest_status in {"generation_failed", "validation_failed", "persistence_failed"}
+    ):
+        latest_attempt_error = str(rows[0]["error_code"] or "later_attempt_failed_preserved_previous")
     if run_row is not None:
         artifact_root = Path("artifacts").resolve()
         job_artifact_root = (
@@ -15565,11 +15679,24 @@ def _cv_publication_state(
         except (OSError, ValueError):
             pass
     return {
-        "current_cv_version_id": accepted_version_id,
+        "current_cv_version_id": selected_version_id,
         "latest_cv_generation_status": latest_status,
+        "latest_cv_attempt_status": latest_status,
+        "content_quality": {
+            "generated": "validated",
+            "pdf_failed": "validated",
+            "review_required": "review_required",
+            "not_validated": "not_validated",
+        }.get(str(selected_status or "")),
+        "pdf_status": selected_pdf_status,
+        "pdf_error_code": selected_pdf_error_code,
+        "pdf_error_message": selected_pdf_error_message,
+        "termination_reason": termination_reason,
+        "termination_context": termination_context,
+        "last_attempt_error": latest_attempt_error,
         "capabilities": {
-            "download_md": accepted_version_id is not None,
-            "download_pdf": accepted_pdf_valid,
+            "download_md": selected_version_id is not None,
+            "download_pdf": selected_pdf_valid,
             "download_zip": has_archive_artifact,
         },
     }
@@ -16240,7 +16367,7 @@ def update_cv_version(
     error_message: str | None = None,
 ) -> dict[str, Any]:
     terminal_statuses = {
-        "generated", "review_required", "pdf_failed", "validation_failed", "generation_failed",
+        "generated", "review_required", "not_validated", "pdf_failed", "validation_failed", "generation_failed",
         "persistence_failed", "cancelled",
     }
     normalized_status = str(generation_status or "").strip()
@@ -16250,7 +16377,7 @@ def update_cv_version(
     content_bytes = bytes(content) if content is not None else None
     pdf_content = metadata.get("pdf_content_blob")
     pdf_bytes = bytes(pdf_content) if pdf_content is not None else None
-    if normalized_status in {"generated", "review_required", "pdf_failed"} and not content_bytes:
+    if normalized_status in _USABLE_CV_GENERATION_STATUSES and not content_bytes:
         raise ValueError("generated_content_required")
     pdf_status = metadata.get("pdf_status")
     if pdf_status is not None and str(pdf_status).strip() not in _CV_PDF_STATUSES:
@@ -16316,7 +16443,7 @@ def update_cv_version(
                     metadata.get("schema_id"), len(content_bytes) if content_bytes is not None else None,
                     checksum, content_bytes, error_code, error_message,
                     metadata.get("fit_classification"),
-                    now_iso if normalized_status in {"generated", "review_required", "pdf_failed"} else None,
+                    now_iso if normalized_status in _USABLE_CV_GENERATION_STATUSES else None,
                     metadata.get("cv_generation_model"), metadata.get("cv_prompt_version"),
                     metadata.get("cv_schema_version"),
                     json.dumps(metadata.get("cv_structured_json"), sort_keys=True)
@@ -16771,22 +16898,26 @@ def _get_cv_download(
         raise ValueError("artifact_integrity_mismatch")
     return {
         "version_id": version_id,
+        "generation_status": str(row["generation_status"]),
         "content": content,
         "content_length": len(content),
         "content_checksum": str(row["content_checksum"]),
         "media_type": str(row["media_type"] or "text/markdown; charset=utf-8"),
-        "filename": str(row["filename"] or f"{version_id}.md"),
+        "filename": _quality_labeled_filename(
+            str(row["filename"] or f"{version_id}.md"),
+            str(row["generation_status"]),
+        ),
     }
 
 
 def get_cv_download(version_id: str, *_args: Any, **_kwargs: Any) -> dict[str, Any] | None:
-    return _get_cv_download(version_id, allowed_statuses=frozenset({"generated", "pdf_failed"}))
+    return _get_cv_download(version_id, allowed_statuses=_USABLE_CV_GENERATION_STATUSES)
 
 
 def get_cv_archive_download(version_id: str, *_args: Any, **_kwargs: Any) -> dict[str, Any] | None:
     return _get_cv_download(
         version_id,
-        allowed_statuses=frozenset({"generated", "review_required", "pdf_failed"}),
+        allowed_statuses=_USABLE_CV_GENERATION_STATUSES,
     )
 
 
@@ -16797,10 +16928,12 @@ def get_cv_pdf_download(version_id: str, *_args: Any, **_kwargs: Any) -> dict[st
         row = conn.execute(
             "SELECT * FROM cv_versions WHERE version_id=?", (version_id,)
         ).fetchone()
-        if row is None or str(row["generation_status"]) != "generated":
+        if row is None or str(row["generation_status"]) not in {"generated", "review_required", "not_validated"}:
             return None
         projected = _cv_projection(conn, row)
     content = bytes(row["pdf_content_blob"] or b"")
+    if str(row["pdf_status"] or "pending") == "failed":
+        return None
     if not content and str(row["pdf_status"] or "pending") != "generated":
         return None
     if (
@@ -16813,11 +16946,15 @@ def get_cv_pdf_download(version_id: str, *_args: Any, **_kwargs: Any) -> dict[st
         raise ValueError("pdf_render_proof_mismatch")
     return {
         "version_id": version_id,
+        "generation_status": str(row["generation_status"]),
         "content": content,
         "content_length": len(content),
         "content_checksum": str(row["pdf_content_checksum"]),
         "media_type": str(row["pdf_media_type"] or "application/pdf"),
-        "filename": str(row["pdf_filename"] or f"{version_id}.pdf"),
+        "filename": _quality_labeled_filename(
+            str(row["pdf_filename"] or f"{version_id}.pdf"),
+            str(row["generation_status"]),
+        ),
     }
 
 
@@ -16829,13 +16966,14 @@ def get_cv_pdf_retry_context(version_id: str) -> dict[str, Any] | None:
         ).fetchone()
         if (
             row is not None
-            and str(row["generation_status"]) == "generated"
+            and str(row["generation_status"]) in {"generated", "review_required", "not_validated"}
+            and str(row["pdf_status"] or "pending") != "failed"
             and _cv_projection(conn, row).get("evidence_state") == "passed"
         ):
             raise ValueError("cv_pdf_retry_not_needed")
     if row is None:
         return None
-    if str(row["generation_status"]) not in {"generated", "pdf_failed"}:
+    if str(row["generation_status"]) not in _USABLE_CV_GENERATION_STATUSES:
         raise ValueError("cv_pdf_retry_not_allowed")
     content = bytes(row["content_blob"] or b"")
     checksum = hashlib.sha256(content).hexdigest() if content else ""
@@ -16880,10 +17018,12 @@ def attach_cv_pdf_retry(
             ).fetchone()
             if row is None:
                 raise ValueError("cv_not_found")
-            if str(row["generation_status"]) not in {"generated", "pdf_failed"}:
+            current_generation_status = str(row["generation_status"])
+            if current_generation_status not in _USABLE_CV_GENERATION_STATUSES:
                 raise ValueError("cv_pdf_retry_not_allowed")
             if (
-                str(row["generation_status"]) == "generated"
+                current_generation_status in {"generated", "review_required", "not_validated"}
+                and str(row["pdf_status"] or "pending") != "failed"
                 and _cv_projection(conn, row).get("evidence_state") == "passed"
             ):
                 raise ValueError("cv_pdf_retry_not_needed")
@@ -16912,6 +17052,15 @@ def attach_cv_pdf_retry(
                 outcome=quality.get("outcome"),
                 warnings=quality.get("warnings"),
             )
+            for field in (
+                "termination_reason",
+                "termination_context",
+                "verdict",
+                "revision_count",
+                "revision_budget",
+            ):
+                if quality.get(field) is not None:
+                    evidence[field] = quality[field]
             if evidence["evidence_state"] != "passed":
                 raise ValueError(
                     f"cv_pdf_retry_proof_rejected:{evidence.get('render_proof_rejection_reason') or 'incomplete_proof'}"
@@ -16922,18 +17071,22 @@ def attach_cv_pdf_retry(
                 (version_id,),
             ).fetchone()
             review_state = str(review["to_state"]) if review is not None else "none"
+            next_generation_status = (
+                "generated" if current_generation_status == "pdf_failed" else current_generation_status
+            )
             conn.execute(
-                """UPDATE cv_versions SET generation_status='generated', pdf_status='generated',
+                """UPDATE cv_versions SET generation_status=?, pdf_status='generated',
                        pdf_error_code=NULL, pdf_error_message=NULL, pdf_filename=?, pdf_media_type='application/pdf',
                        pdf_content_length=?, pdf_content_checksum=?, pdf_content_blob=?,
                        quality_warnings_json=?, submission_clearance=? WHERE version_id=?""",
                 (
+                    next_generation_status,
                     str(row["pdf_filename"] or f"fitcv-cv-{version_id}.pdf"),
                     len(pdf_bytes),
                     hashlib.sha256(pdf_bytes).hexdigest(),
                     pdf_bytes,
                     json.dumps(evidence, ensure_ascii=False, sort_keys=True),
-                    "eligible" if review_state in {"none", "approved"} else "blocked",
+                    "eligible" if next_generation_status == "generated" and review_state in {"none", "approved"} else "blocked",
                     version_id,
                 ),
             )
@@ -16955,7 +17108,7 @@ def get_cv_preview(version_id: str, *_args: Any, **_kwargs: Any) -> dict[str, An
     if row is None:
         return None
     status = str(row["generation_status"])
-    if status not in {"generated", "review_required", "pdf_failed"}:
+    if status not in _USABLE_CV_GENERATION_STATUSES:
         return {
             "version_id": version_id,
             "generation_status": status,

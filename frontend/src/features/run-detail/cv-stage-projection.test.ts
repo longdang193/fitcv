@@ -12,6 +12,7 @@ import {
   parseCvOutcomeBreakdown,
   projectVisibleProgress,
   projectVisibleStages,
+  resolveJobCvOutcome,
   resolveVisibleDefaultResultsStage,
   summarizeCvJobOutcomes,
 } from "./cv-stage-projection";
@@ -960,5 +961,313 @@ describe("CV Stage Projection (CV Analysis + CV Generation -> CV Generation)", (
     expect(projected[4].breakdown).toEqual(parsed);
     expect(projected[4].status).toBe("partial");
     expect(projected[4].recomputed_counts).toEqual({ passed: 95, rejected: 15 });
+  });
+
+  it("projects independent content quality, termination context, and PDF status for canonical markdown outcomes", () => {
+    const validatedPdfFailed = resolveJobCvOutcome(
+      jobRow("v-pf", {
+        status: "generated",
+        latest_cv_generation_status: "pdf_failed",
+        pdf_status: "failed",
+        pdf_error_message: "Renderer timed out",
+        current_cv_version_id: "cv-1",
+        capabilities: { download_md: true, download_pdf: false, download_zip: true },
+      })
+    );
+    expect(validatedPdfFailed).toMatchObject({
+      contentQuality: "validated",
+      qualityLabel: "Validated",
+      pdfOutcome: "failed",
+      pdfLabel: "PDF failed",
+      pdfDetail: "Renderer timed out",
+      downloadQualityTag: null,
+    });
+
+    const reviewBudgetExhaustedWithPdf = resolveJobCvOutcome(
+      jobRow("rr-budget", {
+        status: "review_required",
+        latest_cv_generation_status: "review_required",
+        termination_reason: "budget_exhausted",
+        verdict: "REVISE",
+        revision_count: 3,
+        revision_budget: 3,
+        pdf_status: "generated",
+        current_cv_version_id: "cv-2",
+        capabilities: { download_md: true, download_pdf: true, download_zip: true },
+      })
+    );
+    expect(reviewBudgetExhaustedWithPdf).toMatchObject({
+      contentQuality: "review_required",
+      qualityLabel: "Review required",
+      terminationContext: "Editorial budget exhausted after REVISE (3/3 rounds)",
+      pdfOutcome: "ready",
+      pdfLabel: "PDF ready",
+      downloadQualityTag: "review-required",
+    });
+
+    const explicitReviewNoPdf = resolveJobCvOutcome(
+      jobRow("rr-explicit", {
+        status: "review_required",
+        latest_cv_generation_status: "review_required",
+        termination_reason: "validator_review_required",
+        verdict: "REVIEW_REQUIRED",
+        revision_count: 1,
+        revision_budget: 3,
+        pdf_status: "failed",
+        current_cv_version_id: "cv-3",
+        capabilities: { download_md: true, download_pdf: false, download_zip: true },
+      })
+    );
+    expect(explicitReviewNoPdf).toMatchObject({
+      contentQuality: "review_required",
+      terminationContext: "Validator requested manual review (1/3 rounds)",
+      pdfOutcome: "failed",
+      pdfLabel: "PDF failed",
+      downloadQualityTag: "review-required",
+    });
+
+    const notValidatedWithPdf = resolveJobCvOutcome(
+      jobRow("nv-1", {
+        status: "not_validated",
+        latest_cv_generation_status: "not_validated",
+        termination_reason: "validator_retries_exhausted",
+        revision_count: 2,
+        revision_budget: 3,
+        pdf_status: "generated",
+        current_cv_version_id: "cv-4",
+        capabilities: { download_md: true, download_pdf: true, download_zip: true },
+      })
+    );
+    expect(notValidatedWithPdf).toMatchObject({
+      contentQuality: "not_validated",
+      qualityLabel: "Not validated",
+      terminationContext: "Validator technical retries exhausted (2/3 rounds)",
+      pdfOutcome: "ready",
+      pdfLabel: "PDF ready",
+      downloadQualityTag: "not-validated",
+    });
+
+    const generationFailed = resolveJobCvOutcome(
+      jobRow("gf-1", {
+        status: "failed",
+        latest_cv_generation_status: "generation_failed",
+        reason_code: "no_usable_markdown",
+        result_bucket: "rejected",
+        current_cv_version_id: null,
+        capabilities: { download_md: false, download_pdf: false, download_zip: false },
+      })
+    );
+    expect(generationFailed).toMatchObject({
+      contentQuality: "generation_failed",
+      qualityLabel: "Generation failed",
+      terminationContext: "No usable markdown",
+      pdfOutcome: "unavailable",
+      pdfLabel: "PDF unavailable",
+      downloadQualityTag: null,
+    });
+  });
+
+  it("summarizes and settles mixed batches containing validated, review_required, not_validated, pdf_failed, and failed items", () => {
+    const mixedJobs: RunJobItem[] = [
+      jobRow("m1", {
+        status: "generated",
+        current_cv_version_id: "v1",
+        capabilities: { download_md: true, download_pdf: true, download_zip: true },
+      }),
+      jobRow("m2", {
+        status: "review_required",
+        latest_cv_generation_status: "review_required",
+        termination_reason: "budget_exhausted",
+        verdict: "REVISE",
+        current_cv_version_id: "v2",
+        capabilities: { download_md: true, download_pdf: true, download_zip: true },
+      }),
+      jobRow("m3", {
+        status: "not_validated",
+        latest_cv_generation_status: "not_validated",
+        termination_reason: "validator_retries_exhausted",
+        current_cv_version_id: "v3",
+        capabilities: { download_md: true, download_pdf: false, download_zip: true },
+      }),
+      jobRow("m4", {
+        status: "generated",
+        latest_cv_generation_status: "pdf_failed",
+        current_cv_version_id: "v4",
+        capabilities: { download_md: true, download_pdf: false, download_zip: true },
+      }),
+      jobRow("m5", {
+        status: "failed",
+        latest_cv_generation_status: "generation_failed",
+        result_bucket: "rejected",
+        current_cv_version_id: null,
+        capabilities: { download_md: false, download_pdf: false, download_zip: false },
+      }),
+    ];
+
+    const breakdown = summarizeCvJobOutcomes(mixedJobs);
+    expect(breakdown).toEqual({
+      total: 5,
+      passed: 4,
+      rejected: 1,
+      skipped: 0,
+      accepted: 1,
+      review_required: 1,
+      not_validated: 1,
+      pdf_failed: 1,
+      failed: 1,
+      analysis_only: 0,
+      running: 0,
+    });
+
+    const settledStages = projectVisibleStages(
+      baseStages({ "cv-generation": { status: "partial", results_available: true } }),
+      {
+        run: baseRun({ backend_status: "succeeded" }),
+        cvJobs: mixedJobs,
+      }
+    );
+    expect(settledStages[4].status).toBe("partial");
+    expect(settledStages[4].display_label).toBe("Partial");
+    expect(settledStages[4].has_generated_cv).toBe(true);
+    expect(settledStages[4].detail).toContain("1 CV ready");
+    expect(settledStages[4].detail).toContain("1 review required");
+    expect(settledStages[4].detail).toContain("1 not validated");
+    expect(settledStages[4].detail).toContain("1 PDF unavailable");
+    expect(settledStages[4].detail).toContain("1 failed");
+    expect(projectVisibleProgress(baseRun({ backend_status: "succeeded" }), settledStages)).toEqual({
+      completed: 5,
+      total: 5,
+    });
+  });
+
+  it("keeps run/attempt lifecycle independent from known usable CV quality and PDF status, and preserves prior quality on later attempt failure", () => {
+    const runningWithValidatedMdPdfFailed = resolveJobCvOutcome(
+      jobRow("run-val-pf", {
+        status: "running",
+        latest_cv_generation_status: "running",
+        content_quality: "validated",
+        pdf_status: "failed",
+        pdf_error_message: "Renderer crashed",
+        current_cv_version_id: "cv-prior-1",
+        capabilities: { download_md: true, download_pdf: false, download_zip: true },
+      })
+    );
+    expect(runningWithValidatedMdPdfFailed).toMatchObject({
+      contentQuality: "validated",
+      qualityLabel: "Validated",
+      pdfOutcome: "failed",
+      pdfLabel: "PDF failed",
+      pdfDetail: "Renderer crashed",
+      lifecycleOutcome: "running",
+      lifecycleLabel: "Attempt running",
+    });
+
+    const laterFailedPreservedValidated = resolveJobCvOutcome(
+      jobRow("fail-val", {
+        status: "failed",
+        latest_cv_generation_status: "generation_failed",
+        content_quality: "validated",
+        last_attempt_error: "provider_timeout",
+        pdf_status: "generated",
+        current_cv_version_id: "cv-val-prior",
+        capabilities: { download_md: true, download_pdf: true, download_zip: true },
+      })
+    );
+    expect(laterFailedPreservedValidated).toMatchObject({
+      contentQuality: "validated",
+      qualityLabel: "Validated",
+      pdfOutcome: "ready",
+      pdfLabel: "PDF ready",
+      lifecycleOutcome: "later_attempt_failed",
+      lifecycleLabel: "Later attempt failed",
+      lifecycleContext: "Later attempt failed (Provider timeout); preserved prior validated version",
+    });
+
+    const laterFailedPreservedReviewRequired = resolveJobCvOutcome(
+      jobRow("fail-rr", {
+        status: "failed",
+        latest_cv_generation_status: "generation_failed",
+        content_quality: "review_required",
+        termination_reason: "budget_exhausted",
+        verdict: "REVISE",
+        revision_count: 3,
+        revision_budget: 3,
+        reason_code: "provider_timeout",
+        pdf_status: "failed",
+        current_cv_version_id: "cv-rr-prior",
+        capabilities: { download_md: true, download_pdf: false, download_zip: true },
+      })
+    );
+    expect(laterFailedPreservedReviewRequired).toMatchObject({
+      contentQuality: "review_required",
+      qualityLabel: "Review required",
+      terminationContext: "Editorial budget exhausted after REVISE (3/3 rounds)",
+      pdfOutcome: "failed",
+      pdfLabel: "PDF failed",
+      lifecycleOutcome: "later_attempt_failed",
+      lifecycleLabel: "Later attempt failed",
+      lifecycleContext: "Later attempt failed (Provider timeout); preserved prior review-required version",
+      downloadQualityTag: "review-required",
+    });
+
+    const laterFailedPreservedNotValidated = resolveJobCvOutcome(
+      jobRow("fail-nv", {
+        status: "failed",
+        latest_cv_generation_status: "generation_failed",
+        content_quality: "not_validated",
+        termination_reason: "validator_retries_exhausted",
+        last_attempt_error: "Connection reset",
+        pdf_status: "generated",
+        current_cv_version_id: "cv-nv-prior",
+        capabilities: { download_md: true, download_pdf: true, download_zip: true },
+      })
+    );
+    expect(laterFailedPreservedNotValidated).toMatchObject({
+      contentQuality: "not_validated",
+      qualityLabel: "Not validated",
+      terminationContext: "Validator technical retries exhausted",
+      pdfOutcome: "ready",
+      pdfLabel: "PDF ready",
+      lifecycleOutcome: "later_attempt_failed",
+      lifecycleLabel: "Later attempt failed",
+      lifecycleContext: "Later attempt failed (Connection reset); preserved prior not-validated version",
+      downloadQualityTag: "not-validated",
+    });
+
+    const breakdown = summarizeCvJobOutcomes([
+      jobRow("fail-val", {
+        status: "failed",
+        latest_cv_generation_status: "generation_failed",
+        content_quality: "validated",
+        pdf_status: "generated",
+        current_cv_version_id: "cv-val-prior",
+        capabilities: { download_md: true, download_pdf: true, download_zip: true },
+      }),
+      jobRow("fail-rr", {
+        status: "failed",
+        latest_cv_generation_status: "generation_failed",
+        content_quality: "review_required",
+        pdf_status: "failed",
+        current_cv_version_id: "cv-rr-prior",
+        capabilities: { download_md: true, download_pdf: false, download_zip: true },
+      }),
+      jobRow("fail-nv", {
+        status: "failed",
+        latest_cv_generation_status: "generation_failed",
+        content_quality: "not_validated",
+        pdf_status: "generated",
+        current_cv_version_id: "cv-nv-prior",
+        capabilities: { download_md: true, download_pdf: true, download_zip: true },
+      }),
+    ]);
+    expect(breakdown).toMatchObject({
+      total: 3,
+      passed: 3,
+      rejected: 0,
+      accepted: 1,
+      review_required: 1,
+      not_validated: 1,
+      failed: 0,
+    });
   });
 });

@@ -1655,6 +1655,18 @@ dialog.native-dialog::backdrop {
   color: var(--muted);
   margin-top: 2px;
 }
+.job-action-quality-note {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--warn);
+  margin-top: 2px;
+}
+.job-action-retry-error {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--danger);
+  margin-top: 2px;
+}
 .job-attributes {
   display: grid;
   grid-template-columns: repeat(2, minmax(110px, 1fr));
@@ -1692,6 +1704,19 @@ dialog.native-dialog::backdrop {
 .pipeline-outcome {
   display: grid;
   gap: 6px;
+}
+.cv-outcome-axis {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.cv-termination-context,
+.cv-pdf-detail,
+.cv-lifecycle-context {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.35;
 }
 .outcome-reason {
   display: block;

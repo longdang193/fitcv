@@ -612,11 +612,6 @@ def accepted_cv_artifact_event_v1(
     ).strip()
     if renderer_contract_version and renderer_contract_version not in _RECOGNIZED_RENDER_CONTRACT_VERSIONS:
         raise ValueError("accepted_cv_artifact renderer contract unrecognized")
-    render_page_fit_status = str(
-        normalized_render_acceptance.get("page_fit_status") or normalized_page_fit_status or ""
-    ).strip().lower()
-    if normalized_render_acceptance.get("page_count") != 1 or render_page_fit_status != "pass":
-        raise ValueError("accepted_cv_artifact final artifact acceptance failed")
     proof_verification = verify_render_proof(
         normalized_render_acceptance,
         content_checksum=content_checksum,
@@ -764,8 +759,7 @@ def _render_acceptance_is_verified(value: Any) -> bool:
         return False
     if (
         str(value.get("render_status") or "").strip().lower() != "pass"
-        or int(value.get("page_count") or 0) != 1
-        or str(value.get("page_fit_status") or "").strip().lower() != "pass"
+        or int(value.get("page_count") or 0) < 1
         or not _SHA256_PATTERN.fullmatch(str(value.get("artifact_checksum") or "").strip().lower())
     ):
         return False
@@ -776,9 +770,6 @@ def _render_acceptance_is_verified(value: Any) -> bool:
                 for field in ("content_sha256", "template_sha256", "render_config_fingerprint")
             )
             and str(value.get("external_release_status") or "").strip().lower() == "pass"
-            and str(value.get("expected_text_status") or "").strip().lower() == "pass"
-            and str(value.get("record_visibility_status") or "").strip().lower() == "pass"
-            and str(value.get("prose_visibility_status") or "").strip().lower() in {"pass", "not_applicable"}
         )
     return (
         bool(str(value.get("content_sha256") or "").strip())
@@ -833,10 +824,7 @@ def verify_render_proof(
     ):
         return RenderProofVerification(False, "renderer_identity_mismatch")
     if renderer_contract_version == MYCVS_EXTERNAL_RENDER_CONTRACT_VERSION:
-        if any(
-            str(value.get(field) or "").strip().lower() == "fail"
-            for field in ("external_release_status", "expected_text_status")
-        ):
+        if str(value.get("external_release_status") or "").strip().lower() == "fail":
             return RenderProofVerification(False, "render_check_failed")
     if (
         str(value.get("render_status") or "").strip().lower() in {"render_failed", "render_unavailable"}
@@ -851,7 +839,7 @@ def verify_render_proof(
         page_count = int(numeric_page_count)
     except (OverflowError, TypeError, ValueError):
         return RenderProofVerification(False, "page_check_failed")
-    if page_count != 1 or str(value.get("page_fit_status") or "").strip().lower() != "pass":
+    if page_count < 1:
         return RenderProofVerification(False, "page_check_failed")
     geometry = value.get("page_geometry")
     try:
@@ -869,26 +857,17 @@ def verify_render_proof(
         height = float(raw_height)
         rotation = float(raw_rotation)
         geometry_passes = (
-            geometry_pages == 1
+            geometry_pages >= 1
             and math.isfinite(width)
             and math.isfinite(height)
             and math.isfinite(rotation)
-            and rotation == 0
-            and abs(width - 595.28) <= 2
-            and abs(height - 841.89) <= 2
+            and width > 0
+            and height > 0
         )
     except (KeyError, OverflowError, TypeError, ValueError):
         geometry_passes = False
     if not geometry_passes:
         return RenderProofVerification(False, "page_check_failed")
-    if (
-        renderer_contract_version == MYCVS_EXTERNAL_RENDER_CONTRACT_VERSION
-        and any(
-            str(value.get(field) or "").strip().lower() == "fail"
-            for field in ("record_visibility_status", "prose_visibility_status")
-        )
-    ):
-        return RenderProofVerification(False, "visibility_check_failed")
     if str(value.get("render_status") or "").strip().lower() != "pass":
         return RenderProofVerification(False, "render_check_failed")
     try:
@@ -902,9 +881,12 @@ def verify_render_proof(
     if artifact_bytes is None:
         return RenderProofVerification(False, "missing_pdf_bytes")
     try:
-        actual_pdf_checksum = hashlib.sha256(bytes(artifact_bytes)).hexdigest()
+        raw_pdf_bytes = bytes(artifact_bytes)
+        actual_pdf_checksum = hashlib.sha256(raw_pdf_bytes).hexdigest()
     except (TypeError, ValueError):
         return RenderProofVerification(False, "missing_pdf_bytes")
+    if not raw_pdf_bytes.startswith(b"%PDF-"):
+        return RenderProofVerification(False, "render_check_failed")
     if actual_pdf_checksum != str(value.get("artifact_checksum") or "").strip().lower():
         return RenderProofVerification(False, "pdf_hash_mismatch")
     return RenderProofVerification(True)

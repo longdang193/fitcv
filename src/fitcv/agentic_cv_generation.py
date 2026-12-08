@@ -19,6 +19,7 @@ from collections.abc import Mapping
 from copy import deepcopy
 import datetime
 import hashlib
+import html
 import json
 import math
 from pathlib import Path
@@ -685,6 +686,8 @@ class RepairAttempt(TypedDict, total=False):
     local_repair_failed: bool
     provider_retry_attempted: bool
     provider_retry_succeeded: bool
+    failure_code: str
+    provider_diagnostics: dict[str, Any]
     failure_category: str
     targeted_generation_attempted: bool
     targeted_generation_succeeded: bool
@@ -2494,8 +2497,18 @@ def _run_repair_cycle(
         try:
             repaired_cv, repaired_markdown, validation, retry_provenance = retry_executor(repair_targets)
         except Exception as exc:
-            setattr(exc, "repair_attempt", repair_attempt)
-            raise
+            if not markdown.strip():
+                setattr(exc, "repair_attempt", repair_attempt)
+                raise
+            repair_attempt["reason"] = "provider_retry_failed_preserved_previous"
+            evidence = getattr(exc, "llm_runtime_evidence", {})
+            failure = evidence.get("failure") if isinstance(evidence, dict) else None
+            if isinstance(failure, dict):
+                repair_attempt["failure_code"] = str(failure.get("code") or "provider_retry_failed")
+                diagnostics = _safe_provider_diagnostics(failure.get("provider_diagnostics"))
+                if diagnostics:
+                    repair_attempt["provider_diagnostics"] = diagnostics
+            return structured_cv, markdown, validation, repair_attempt, runtime_provenance
         if isinstance(structured_cv, dict) and isinstance(repaired_cv, dict):
             for section_name in repair_targets:
                 section_key = str(section_name).strip().lower()
@@ -2581,8 +2594,18 @@ def _run_repair_cycle(
         try:
             regenerated_cv, regenerated_markdown, _regenerated_validation, regenerated_provenance = retry_executor([])
         except Exception as exc:
-            setattr(exc, "repair_attempt", repair_attempt)
-            raise
+            if not markdown.strip():
+                setattr(exc, "repair_attempt", repair_attempt)
+                raise
+            repair_attempt["reason"] = "regeneration_failed_preserved_previous"
+            evidence = getattr(exc, "llm_runtime_evidence", {})
+            failure = evidence.get("failure") if isinstance(evidence, dict) else None
+            if isinstance(failure, dict):
+                repair_attempt["failure_code"] = str(failure.get("code") or "regeneration_failed")
+                diagnostics = _safe_provider_diagnostics(failure.get("provider_diagnostics"))
+                if diagnostics:
+                    repair_attempt["provider_diagnostics"] = diagnostics
+            return structured_cv, markdown, validation, repair_attempt, runtime_provenance
         candidate_validation = _run_generation_validations(
             regenerated_markdown,
             profile=profile,
@@ -3163,6 +3186,27 @@ def _finalize_generation_result(
             )
             if artifact_capture is not None:
                 artifact_capture({"attempt_kind": "merge", "markdown": finalized["markdown_final"], "validation": finalized["validation"], "structured_cv": structured_cv_final})
+    markdown = finalized.get("markdown_final")
+    validation = finalized.get("validation")
+    if isinstance(markdown, str) and markdown and isinstance(validation, dict):
+        feedback = {
+            key: validation[key]
+            for key in (
+                "warnings", "missing_sections", "grounding_violations",
+                "deterministic_grounding_violations", "semantic_grounding_violations",
+                "skill_violations", "markdown_quality_blocking_issues",
+                "markdown_quality_review_flags",
+            )
+            if validation.get(key) not in (None, "", [])
+        }
+        if feedback:
+            feedback = {"quality_status": finalized.get("status"), **feedback}
+            try:
+                annotation = json.dumps(feedback, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                annotation = html.escape(annotation, quote=False).replace("--", "&#45;&#45;")
+                finalized["markdown_final"] = f"{markdown.rstrip()}\n\n<!-- CV validation: {annotation} -->\n"
+            except (TypeError, ValueError):
+                pass
     finalized = _apply_final_artifact_contract(
         finalized,
         analysis_record=analysis_record,
@@ -4089,6 +4133,15 @@ def _generate_fresh_from_analysis(
             repair_arm=_coerce_repair_arm(config.get("cv_generation_repair_arm")),
             artifact_capture=artifact_capture,
         )
+        if repair_attempt.get("failure_code") and trace_payload["attempts"]:
+            failed_attempt = trace_payload["attempts"][-1]
+            failed_attempt.update({
+                "provider_status": "error",
+                "accepted_output_present": False,
+                "error_code": repair_attempt["failure_code"],
+            })
+            if repair_attempt.get("provider_diagnostics"):
+                failed_attempt["provider_diagnostics"] = repair_attempt["provider_diagnostics"]
         result_status: GenerationStatus = (
             ACCEPTED_STATUS
             if validation.get("valid")
@@ -4097,8 +4150,8 @@ def _generate_fresh_from_analysis(
             else VALIDATION_FAILED_STATUS
         )
         error: ErrorPayload | None = None
-        structured_cv_final = structured_cv if result_status == ACCEPTED_STATUS else None
-        markdown_final = markdown if result_status == ACCEPTED_STATUS else None
+        structured_cv_final = structured_cv if markdown.strip() else None
+        markdown_final = markdown if markdown.strip() else None
         page_fit_status: str | None = None
         render_acceptance: dict[str, Any] | None = None
         trim_count = 0

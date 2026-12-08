@@ -72,6 +72,7 @@ export interface RequestOptions extends Omit<RequestInit, "body"> {
   idempotencyKey?: string;
   ifMatch?: string;
   ifNoneMatch?: string;
+  filenameTransform?: (resolvedFilename: string) => string;
   headers?: Record<string, string>;
 }
 
@@ -165,7 +166,7 @@ export async function apiRequest<T = unknown>(
   path: string,
   options: RequestOptions = {}
 ): Promise<ApiResponse<T>> {
-  const { body, idempotencyKey, ifMatch, ifNoneMatch, headers = {}, ...rest } = options;
+  const { body, idempotencyKey, ifMatch, ifNoneMatch, filenameTransform: _filenameTransform, headers = {}, ...rest } = options;
 
   const csrf = getCsrfToken();
   const reqHeaders: Record<string, string> = {
@@ -253,6 +254,7 @@ export const apiClient = {
       idempotencyKey,
       ifMatch,
       ifNoneMatch,
+      filenameTransform,
       headers: extraHeaders = {},
       method = "GET",
       ...rest
@@ -297,6 +299,9 @@ export const apiClient = {
       if (match && match[1]) {
         filename = match[1].replace(/['"]/g, "");
       }
+    }
+    if (filenameTransform) {
+      filename = filenameTransform(filename);
     }
 
     if (typeof window !== "undefined" && typeof document !== "undefined") {
