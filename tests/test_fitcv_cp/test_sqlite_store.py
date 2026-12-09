@@ -9339,6 +9339,7 @@ def test_schema_v8_migrates_to_v9_and_supports_not_validated_persistence_and_pdf
             "generation_status NOT IN ('generated', 'review_required', 'not_validated', 'pdf_failed')",
             "generation_status NOT IN ('generated', 'review_required', 'pdf_failed')",
         )
+        v8_sql = v8_sql.replace("CREATE TABLE cv_versions", 'CREATE TABLE "cv_versions"', 1)
         connection.execute("DROP TABLE cv_versions")
         connection.execute(v8_sql)
         connection.execute("PRAGMA user_version = 8")

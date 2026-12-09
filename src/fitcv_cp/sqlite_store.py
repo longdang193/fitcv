@@ -23,6 +23,7 @@ import json
 import logging
 import math
 import os
+import re
 import shutil
 import sqlite3
 import time
@@ -749,7 +750,15 @@ def _migrate_control_plane_schema_8_to_9(conn: sqlite3.Connection) -> None:
         str(item[1]) for item in conn.execute("PRAGMA table_info(cv_versions)").fetchall()
     ]
     column_list = ", ".join(f'"{column}"' for column in columns)
-    conn.execute(updated_sql.replace("CREATE TABLE cv_versions", "CREATE TABLE cv_versions_v9", 1))
+    renamed_sql, replacements = re.subn(
+        r'(?i)^(CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?)(?:"cv_versions"|`cv_versions`|\[cv_versions\]|cv_versions)(?=\s|\()',
+        r"\1cv_versions_v9",
+        updated_sql,
+        count=1,
+    )
+    if replacements != 1:
+        raise RuntimeError("cv_versions table declaration migration failed")
+    conn.execute(renamed_sql)
     conn.execute(
         f"INSERT INTO cv_versions_v9 ({column_list}) "
         f"SELECT {column_list} FROM cv_versions"
