@@ -38,8 +38,16 @@
 - [x] 5.2 **focused behavior suite:** run ranking, evidence, analysis, generation, rendering, persistence, pipeline, checkpoint, and resume tests; record failures as implementation issues or explicit environment limitations and do not modify unrelated working-tree paths.
 - [x] 5.3 **repository validation:** run the relevant repository validation commands and record results; do not infer release-readiness, rollout approval, benchmark closure, latency/cost, or calibration evidence from behavior tests.
 
+## 6. Preserve strong-fit ranking context
+
+- [ ] 6.1 **Complementary ranking evidence and candidate context:** ensure the bounded request can represent relevant source-grounded project and professional evidence across distinct job dimensions; verify via request-construction tests that selection is not restricted to two items when more complementary evidence fits the approved 12,000-character budget, and that deterministic truncation diagnostics identify omitted evidence without changing the 12,000-character contract.
+- [ ] 6.2 **Structured enrichment fallback:** allow the ranking model to assess a usable source-backed JD when structured enrichment falls back, preserving missing fields as unknown and keeping identity/input/provider failures status-only; verify valid fallback scoring and unavailable-JD failure cases in ranking and pipeline tests.
+- [ ] 6.3 **Request budget contract:** reconcile the runtime 25,000-character constant with the approved 12,000-character contract and verify the actual serialized request boundary, diagnostics, and truncation precedence in ranking-input tests.
+- [ ] 6.4 **Non-regression of intentional gates:** verify Final Top 15 remains controlled by the effective configuration and valid AI scores, and that identity, provenance, and handoff-integrity checks still block contradictory or malformed records; do not adopt a fixed six-item cap or increase Top N without measured evidence and an explicit product decision.
+
 ## Workflow follow-up
 
 - Apply this change only after the planning artifacts are accepted.
 - Keep release-readiness risk assessment, latency/cost gates, rollout approval, benchmark closure, and calibration evidence as a separate follow-up change.
+- Do not infer the run-1018 Infineon Stage 5 exclusion from Stage 6 or Stage 7 findings; verify each stage's own boundary and score/status evidence.
 - Archive this change only after implementation, focused verification, and documentation are complete.

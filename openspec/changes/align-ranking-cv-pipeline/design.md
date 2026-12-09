@@ -4,6 +4,16 @@
 
 The target architecture has three distinct boundaries: Stage 5 admits an evidence-gated Pareto shortlist, Stage 6 orders that bounded shortlist with AI score only, and Stage 7 turns each Final Top 15 job into a grounded CV artifact without conflating technical completion, human review, PDF production, or submission permission. The current repository already contains the required primitives, but several callers still join those boundaries: personalized ranking is still callable, the Stage 6 to Stage 7 handoff is implicit, CV analysis can reject already-ranked jobs, the committed CV preset is `europass`, and late-stage status projections do not independently represent review and PDF outcomes.
 
+### Strong-fit review findings and disposition
+
+The source review at commit `fda41f1dc6a55d904922d807a3f19831824338ef` confirms that Stage 6 currently selects at most two evidence items and that the ranking candidate summary lacks dedicated project summaries. The exact source review did not have the run artifacts; the separate run-1018 shortlist manifest establishes that the Infineon job was already excluded at Stage 5, so these Stage 6 constraints are not causal for that specific outcome. They remain relevant to other jobs and need a request-level regression.
+
+The review also found that the implementation currently sets `RANKING_REQUEST_MAX_CHARS = 25_000`, while this change's approved ranking contract and tasks specify 12,000 characters. Retain the 12,000-character contract until explicitly revised; the code must not silently expand it. Evidence selection improvements should use the existing bounded-input diagnostics and deterministic truncation.
+
+The enrichment fallback flag is currently treated as a mandatory omission and causes a status-only ranking result. For a usable raw JD, the desired contract is to attempt holistic ranking with explicit unknown/missing structured fields; this must not fabricate extracted facts or bypass true identity, required-input, or provider-failure handling.
+
+The review's recommendation to use six evidence items is illustrative, and its partial-support weight and Top 30 recommendation are not adopted as fixed behavior. Final Top 15 and the handoff's identity/provenance gates remain intentional contracts unless separately changed by product decision.
+
 Observed implementation anchors:
 
 - Stage 6 orchestration: `src/fitcv/pipeline_stage_runner.py:execute_ranking_stage`.

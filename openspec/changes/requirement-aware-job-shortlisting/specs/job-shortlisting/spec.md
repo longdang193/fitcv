@@ -74,6 +74,10 @@ The system SHALL exclude a job before requirement-aware shortlisting only for a 
 - **WHEN** a job violates an explicitly configured hard constraint
 - **THEN** the system excludes it before shortlisting and records the rule and reason.
 
+#### Scenario: Explicit student role is not rejected by inferred seniority alone
+- **WHEN** a title or source description explicitly identifies a working-student, internship, or graduate role but enrichment infers a more senior level from broad responsibilities
+- **THEN** the job remains eligible with a seniority uncertainty diagnostic unless the source explicitly states an incompatible mandatory seniority constraint.
+
 ### Requirement: Core coverage metrics
 The system SHALL compute required-coverage and duties-coverage proportions from fully supported distinct clauses, keep partial, not-evidenced, unknown, and preferred results visible, and represent categories with no clauses as `N/A`. For every category, `T` SHALL equal `S + P + E + U` over distinct top-level clauses, and full coverage SHALL be `S / T` when `T > 0`; Required, Duties, and Preferred SHALL remain separate metrics.
 
@@ -84,6 +88,25 @@ The system SHALL compute required-coverage and duties-coverage proportions from 
 #### Scenario: Empty category is explicit
 - **WHEN** a job has no duties clauses
 - **THEN** duties coverage is `N/A` and is not silently converted to zero or full coverage.
+
+#### Scenario: Missing extraction is not an empty category
+- **WHEN** a category is absent because extraction or assessment is missing, incomplete, or unsupported
+- **THEN** the system records the affected assessment as `U`, not `N/A` or completed no-support `E`, and preserves the reason.
+
+### Requirement: Complete requirement evidence assessment
+The system SHALL route every distinct top-level required, duty, and preferred occurrence through an assessor that can evaluate that category. An occurrence without a usable category assessor or assessment result SHALL be `U`; duplicate extraction records for the same source clause SHALL NOT inflate category totals.
+
+#### Scenario: Duties use the shared occurrence contract
+- **WHEN** a job supplies responsibilities as plain strings and those responsibilities become duty occurrences
+- **THEN** the evidence assessment receives those occurrences and emits one `S`, `P`, `E`, or `U` result for each.
+
+#### Scenario: Structurally unassessed requirement
+- **WHEN** a requirement occurrence is not present in the assessment result because no adapter handles its category
+- **THEN** the occurrence is `U` with an assessment reason and is not treated as a completed `E` assessment.
+
+#### Scenario: Duplicate extraction of one source clause
+- **WHEN** multiple extractors emit the same clause with matching authoritative source identity or source span
+- **THEN** the clause contributes one top-level occurrence while distinct source clauses remain independently assessed.
 
 ### Requirement: Core Pareto ordering
 The system SHALL construct Pareto fronts using required coverage and duties coverage as the primary objectives, compare only jobs with identical active-core masks for dominance, and ensure preferred coverage SHALL NOT dominate a job with weaker core coverage.
@@ -99,6 +122,10 @@ The system SHALL construct Pareto fronts using required coverage and duties cove
 #### Scenario: Different active masks are incomparable
 - **WHEN** two jobs have different sets of active required and duties categories
 - **THEN** neither job dominates the other because `N/A` is not converted to zero or one, and both remain subject to the deterministic front tie-break.
+
+#### Scenario: Missing dimensions do not grant capacity priority
+- **WHEN** candidates with different active masks compete for the same finite admission capacity and one has supported core occurrences while an otherwise-incomparable candidate has none
+- **THEN** the zero-support candidate is not ordered ahead solely because its missing dimension made it incomparable; the selector preserves `N/A` and uses the specified cross-mask ordering.
 
 #### Scenario: N/A handling is acyclic and permutation-stable
 - **WHEN** four jobs exercise all required/duties active-mask combinations, including a trade-off across `N/A` dimensions
@@ -129,6 +156,10 @@ The system SHALL admit no more than 50 jobs, and every admitted or non-admitted 
 #### Scenario: Decision is inspectable
 - **WHEN** an operator inspects a shortlist decision
 - **THEN** the system exposes enough coverage, evidence, and policy data to explain why the job was admitted or not admitted.
+
+#### Scenario: Capacity exclusion reason survives export
+- **WHEN** a job passed eligibility but was excluded by shortlist capacity
+- **THEN** operator-facing run data and exports report `capacity_exceeded` with its admission rank and do not relabel it as a retrieval miss.
 
 ### Requirement: Migration-safe strategy rollout
 The system SHALL support running the requirement-aware selector in shadow mode against a shared recall-safe evaluation pool while preserving the legacy production eligibility policy and recording its exclusions separately before making it the production admission strategy.

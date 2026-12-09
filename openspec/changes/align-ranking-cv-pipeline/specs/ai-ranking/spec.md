@@ -41,6 +41,10 @@ The system SHALL treat missing, non-finite, out-of-range, or otherwise invalid A
 ### Requirement: Ranking input is bounded and attributable
 The system SHALL add attributable complementary evidence before scoring, then build the AI request from mandatory job and candidate facts plus strongest attributable evidence within a 12,000-character request budget.
 
+#### Scenario: Complementary evidence remains available within budget
+- **WHEN** canonical project and professional evidence support distinct important dimensions of a job and fit within the request budget
+- **THEN** ranking input preserves complementary source-grounded evidence rather than limiting selection to the highest count of exact skill matches, and records any evidence omitted by deterministic bounding.
+
 #### Scenario: Request exceeds the budget
 - **WHEN** the available facts and evidence exceed the request budget
 - **THEN** the system deterministically bounds the request, records the input diagnostics, and does not silently omit the job identity or required provenance fields.
@@ -48,6 +52,17 @@ The system SHALL add attributable complementary evidence before scoring, then bu
 #### Scenario: Mandatory fields cannot fit
 - **WHEN** mandatory identity and provenance fields alone exceed the defined serialized 12,000-character counting boundary
 - **THEN** the result records an explicit bounded-input failure/status and is not submitted as a normal scored ranking request.
+
+### Requirement: Usable job descriptions survive enrichment fallback
+The system SHALL permit holistic ranking when job identity, a usable source-backed job description, and mandatory candidate facts are available, even if structured job enrichment fell back. Missing extracted fields SHALL remain explicit and SHALL NOT be fabricated; actual input or provider failures remain status-only outcomes.
+
+#### Scenario: Raw job description is usable after structured enrichment fallback
+- **WHEN** structured enrichment falls back but the source job description and mandatory ranking identity are usable
+- **THEN** the ranking request assesses the source description with explicit missing structured fields and may produce a valid score without inventing requirements.
+
+#### Scenario: No usable source description remains
+- **WHEN** enrichment falls back and no usable job description is available
+- **THEN** the job remains an inspectable unscored result with a specific input failure reason.
 
 ### Requirement: Ranking diagnostics are preserved
 The system SHALL preserve strengths, reasoning, risks, S/P/E/U, `structured_fit`, and the six configured diagnostic factors without using them as extra ranking weights or admission filters.

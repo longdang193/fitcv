@@ -8,6 +8,16 @@ The current pipeline order is `normalize -> enrich -> rule_filter -> shortlist -
 
 The change must preserve stage checkpoints, resume behavior, operator inspection, downstream fit truth, and existing artifact ownership. The repository has substantial unrelated working-tree changes; implementation must remain scoped to the shortlist change.
 
+### Run 1018 regression evidence
+
+The completed run snapshot `artifacts/live_run_1018a496-f676-4503-8bb9-9e1f7fa4e86d/stage-artifacts.json` contains 424 normalized jobs and 376 shortlist-eligible rows. Both investigated postings passed the rule filter, then were excluded before Stage 6 with `capacity_exceeded`: the Indeed posting ranked 55/376 with required coverage 1/13 and duties 0/5; the Infineon posting ranked 346/376 with required coverage 0/10 and duties 0/7. Neither has a Stage 6 score or final rank. The manifest has zero supported or partial duties across all 376 rows. Twelve rows with incomplete active-core masks occupy admission ranks 2–13, ahead of the Indeed row. These are observed snapshot facts; inferred post-fix scores and ranks are unknown.
+
+The same snapshot points at `%LOCALAPPDATA%/FitCV/data/candidate_profile.yaml`, rather than the repository file `data/candidate_profile.private.2026-11-06.v5.yaml`. The files currently differ, but the run does not preserve the historical contents of the local file. Do not claim a counterfactual against the named YAML without pinning and explicitly using that profile revision.
+
+The source review of commit `fda41f1dc6a55d904922d807a3f19831824338ef` had no run artifacts and therefore could not identify the first exclusion stage. The local run snapshot resolves that uncertainty for this case: Infineon was excluded at Stage 5, so Stage 6 evidence limits, Final Top 15, and Stage 6-to-7 handoff checks did not cause this run's outcome. Those remain separate potential risks for other jobs and are handled by the ranking contract or explicit follow-up evaluation, not by weakening this shortlist change's identity/provenance safeguards.
+
+The review's partial-support example uses an illustrative `0.5` weight, not a measured result. Keep `S/P/E/U` distinct and require labeled comparison before changing the full-support Pareto objective. Likewise, a larger Final Top N is a product capacity choice, not a demonstrated defect; retain the configured limit unless an explicit product decision changes it.
+
 ## Goals / Non-Goals
 
 **Goals:**
@@ -18,6 +28,8 @@ The change must preserve stage checkpoints, resume behavior, operator inspection
 - Preserve a bounded Top-50 result, stable replay/resume behavior, and inspectable decisions.
 - Make the recall-safe evaluation pool, eligibility-policy identity, and strategy projection explicit so shadow evaluation cannot reconstruct different inputs.
 - Enable shadow comparison and safe rollback before changing the production default.
+- Ensure missing category extraction and missing category assessors cannot appear as confirmed no-support or gain capacity priority by producing a different active-core mask.
+- Preserve actual shortlist exclusion reasons in the operator and export surfaces.
 
 **Non-Goals:**
 
@@ -26,6 +38,7 @@ The change must preserve stage checkpoints, resume behavior, operator inspection
 - Replacing the existing late-stage evidence/readiness gates with shortlist results.
 - Introducing a weighted mega-score to replace Pareto ordering.
 - Making preferred qualifications an admission gate or allowing missing evidence to prove absence.
+- Recomputing historical run 1018 scores or silently substituting a different candidate profile during replay.
 
 ## Decisions
 
@@ -144,11 +157,25 @@ Use `config/runtime/pipeline.yaml:pipeline.shortlist_strategy` as the selector o
 
 Build the candidate evidence projection once per profile revision and reuse it across requirements and jobs. Use bounded concurrency and cache hits for common canonical concepts. Reserve deeper semantic retrieval or additional validation for low-confidence requirements and Pareto-front overflow; do not reduce the correctness contract to the final explanation limit.
 
+### 9. Distinguish extraction absence from assessment absence
+
+The occurrence builder and evidence assessor must share one category-aware contract. Responsibilities emitted as strings must be adapted to the same duty occurrences consumed by assessment. Every top-level occurrence must receive exactly one final assessment; if a category adapter or result is missing, preserve it as `U` with a reason rather than letting an empty assessment collection turn it into `E`. Use authoritative source identity/span to collapse duplicate extraction of the same clause while preserving distinct clauses. A category is `N/A` only when complete extraction establishes that no clauses of that category apply.
+
+### 10. Prevent active-mask incomparability from distorting capacity
+
+Keep Pareto dominance restricted to compatible active dimensions and preserve true `N/A` semantics. When masks differ, use an explicit deterministic cross-mask ordering that compares shared active dimensions and does not award earlier priority merely for having fewer assessed dimensions. In particular, a row with zero supported core occurrences cannot outrank an otherwise-incomparable row with positive supported core evidence solely because the former has an incomplete mask. Pin this behavior with an overflow fixture reproducing the run-1018 pattern; retain the capacity of 50 and permutation determinism.
+
+### 11. Preserve the actual exclusion decision
+
+The shortlist ledger remains the decision source of truth. Run-detail projections and exports must carry its `capacity_exceeded` reason, rank/front, coverage, and strategy/policy identity through to the operator. They must not infer a retrieval miss from absence in a bounded raw-hit collection when the admission manifest records a different reason.
+
 ## Risks / Trade-offs
 
 - **[Cost and latency]** Requirement-level assessment can be more expensive than one global retrieval query → reuse projection/caches, measure per-stage cost, and gate deeper validation to uncertainty and front overflow.
 - **[Large Pareto fronts]** Extreme trade-offs can leave many non-dominated jobs → use the documented deterministic tie-break and expose the front size and tie-break reason.
 - **[N/A ambiguity]** Jobs with no duties or required clauses are not directly comparable on that dimension → use explicit active metrics and test every category-presence combination.
+- **[Profile ambiguity]** A run may use a managed profile path different from a repository snapshot → preserve the resolved profile identity/revision in run evidence and do not present a different profile as the run input.
+- **[Cross-mask order]** Correcting zero-support rows that rank ahead of positively supported rows changes capacity outcomes → verify ordering against the frozen, independently labeled pool and retain the explicit rollback strategy.
 - **[Status drift]** Existing late-stage statuses use names such as `verified`, `relevant_unverified`, `unsupported`, and `contradicted` → preserve the source status and add a one-way shortlist projection instead of changing downstream meanings.
 - **[Checkpoint compatibility]** Old artifacts lack the new decision envelope → retain legacy fields, version the new envelope, and make resume resolve the persisted strategy rather than the current default.
 - **[Evidence false negatives]** Sparse or stale projection data can produce `E`/`U` outcomes → surface coverage-assessment confidence and evidence freshness; never rewrite `E` as confirmed absence.
