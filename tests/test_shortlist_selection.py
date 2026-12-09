@@ -49,6 +49,7 @@ def test_projection_maps_support_partial_no_support_unknown_and_contradiction() 
             "requirement_occurrences": [
                 {"occurrence_id": "s", "category": "required", "source_wording": "Python"},
                 {"occurrence_id": "p", "category": "required", "source_wording": "Azure in production"},
+                {"occurrence_id": "transferable", "category": "required", "source_wording": "Power BI"},
                 {"occurrence_id": "e", "category": "duties", "source_wording": "Reporting"},
                 {"occurrence_id": "u", "category": "preferred", "source_wording": "German"},
                 {"occurrence_id": "ns", "category": "required", "source_wording": "Kafka"},
@@ -61,6 +62,7 @@ def test_projection_maps_support_partial_no_support_unknown_and_contradiction() 
         [
             {"occurrence_id": "s", "support_status": "supported", "evidence_id": "ev-s", "provenance_grade": 3},
             {"occurrence_id": "p", "support_status": "partial", "evidence_id": "ev-p", "qualifier_status": "unverified"},
+            {"occurrence_id": "transferable", "support_status": "transferable", "evidence_id": "ev-transferable"},
             {"occurrence_id": "e", "support_status": "unsupported", "reviewed": True},
             {"occurrence_id": "u", "status": "pending", "evidence_id": "ev-u"},
             {"occurrence_id": "ns", "status": "not_selected", "verified": True, "evidence_id": "ev-ns"},
@@ -72,12 +74,13 @@ def test_projection_maps_support_partial_no_support_unknown_and_contradiction() 
 
     assert {row["state"] for row in assessments} == {"S", "P", "E", "U"}
     assert by_id["p"]["contradiction"] is True
+    assert by_id["transferable"]["state"] == "P"
     assert by_id["s"]["evidence_ids"] == ["ev-s"]
 
     summary = build_coverage_summary(assessments)
-    assert summary["required"]["ratio"] == 0.5
+    assert summary["required"]["ratio"] == 0.4
     assert summary["duties"]["ratio"] == 0.0
-    assert summary["unknown_rate"] == 1 / 6
+    assert summary["unknown_rate"] == 1 / 7
     assert summary["confirmed_critical_gaps"] == 1
 
 
@@ -87,6 +90,22 @@ def test_incomplete_assessment_maps_missing_occurrence_to_unknown() -> None:
     )
     result = assess_requirement_occurrences(occurrences, [], assessment_complete=False)
     assert result[0]["state"] == "U"
+
+
+def test_requirement_row_keeps_structurally_unassessed_category_unknown() -> None:
+    row = build_requirement_aware_rows(
+        [{
+            "job_url": "job-unassessed-education",
+            "education_requirements": [{"requirement_id": "edu-1", "value": "Bachelor's degree"}],
+        }],
+        {"job-unassessed-education": []},
+    )[0]
+
+    assert row["coverage"]["required"]["unknown"] == 1
+    assert row["coverage"]["required"]["not_evidenced"] == 0
+    assert row["coverage"]["states"][0]["state"] == "U"
+    assert row["coverage"]["assessment_complete"] is False
+    assert row["coverage"]["retry_eligible"] is True
 
 
 def test_requirement_assessment_ids_match_normalized_and_instance_references() -> None:
@@ -146,7 +165,7 @@ def test_authoritative_identity_mismatch_does_not_fallback_to_duplicate_wording(
 
     by_id = {item["occurrence_id"]: item for item in assessments}
     assert by_id["req-a"]["state"] == "S"
-    assert by_id["req-b"]["state"] == "E"
+    assert by_id["req-b"]["state"] == "U"
 
 
 def test_identity_free_wording_fallback_requires_one_top_level_occurrence() -> None:
@@ -163,7 +182,7 @@ def test_identity_free_wording_fallback_requires_one_top_level_occurrence() -> N
         duplicate,
         [{"source_wording": "Python", "support_status": "supported"}],
     )
-    assert [item["state"] for item in duplicate_result] == ["E", "E"]
+    assert [item["state"] for item in duplicate_result] == ["U", "U"]
 
     unique = build_requirement_occurrences(
         {
@@ -178,7 +197,7 @@ def test_identity_free_wording_fallback_requires_one_top_level_occurrence() -> N
         unique,
         [{"source_wording": "Python", "support_status": "supported"}],
     )
-    assert [item["state"] for item in unique_result] == ["S", "E"]
+    assert [item["state"] for item in unique_result] == ["S", "U"]
 
 
 def test_mandatory_clause_occurrences_preserve_wording_and_source_span() -> None:
@@ -200,6 +219,60 @@ def test_mandatory_clause_occurrences_preserve_wording_and_source_span() -> None
     assert occurrences[0].source_span == [
         {"source_field": "description", "text": "Enrolled in a quantitative master's programme"}
     ]
+
+
+def test_requirement_builder_covers_categories_and_deduplicates_source_representations() -> None:
+    occurrences = build_requirement_occurrences(
+        {
+            "job_url": "job-category-adapters",
+            "required_skill_entities": [
+                {"raw_text": "Python", "source_requirement_id": "skill-1", "source_span": {"start": 10, "end": 16}}
+            ],
+            "requirement_occurrences": [
+                {"occurrence_id": "skill-copy", "category": "required", "source_requirement_id": "skill-1", "source_span": {"start": 10, "end": 16}, "source_wording": "Python"},
+                {"occurrence_id": "language-b2", "category": "required", "source_requirement_id": "language-level", "source_span": {"start": 40, "end": 52}, "source_wording": "German", "qualifiers": {"level": "B2"}},
+                {"occurrence_id": "language-c1", "category": "required", "source_requirement_id": "language-level", "source_span": {"start": 40, "end": 52}, "source_wording": "German", "qualifiers": {"level": "C1"}},
+            ],
+            "education_requirements": [{"requirement_id": "edu-1", "value": "Bachelor's degree"}],
+            "language_requirements": [{"requirement_id": "lang-1", "value": "German C1"}],
+            "qualification_requirements": [{"requirement_id": "qual-1", "value": "Quantitative background"}],
+            "certification_requirements": [{"requirement_id": "cert-1", "value": "CFA Level I"}],
+            "technical_requirements": [{"requirement_id": "tech-1", "value": "SQL"}],
+            "mandatory_clauses": [
+                {"clause_id": "clause-1", "value": "Enrolled in a master's programme", "source_span": {"start": 100, "end": 132}, "qualifiers": {"status": "enrolled"}},
+                {"clause_id": "clause-2", "value": "Enrolled in a master's programme", "source_span": {"start": 200, "end": 232}, "qualifiers": {"status": "enrolled"}},
+            ],
+            "responsibilities": ["Prepare reports"],
+        }
+    )
+
+    assert len(occurrences) == 11
+    assert {item.category for item in occurrences} == {"required", "duties"}
+    assert [item.source_requirement_id for item in occurrences if item.source_wording == "Enrolled in a master's programme"] == ["clause-1", "clause-2"]
+    assert [item.qualifiers["level"] for item in occurrences if item.source_requirement_id == "language-level"] == ["B2", "C1"]
+
+
+def test_cross_mask_overflow_prefers_positive_partial_support_without_numeric_weight() -> None:
+    def make(identity: str, required_active: bool, state: str | None) -> dict:
+        return {
+            "canonical_job_identity": identity,
+            "coverage": {
+                "active_core_mask": {"required": required_active, "duties": True},
+                "required": {"ratio": 0.0 if required_active else None, "supported": 0, "partial": 0, "total": int(required_active)},
+                "duties": {"ratio": 0.0, "supported": int(state == "S"), "partial": int(state == "P"), "total": 1},
+                "preferred": {"ratio": 0.0},
+                "states": ([{"category": "duties", "state": state}] if state else []),
+                "evidence_validity_provenance": 1,
+                "confirmed_critical_gaps": 0,
+            },
+        }
+
+    result = select_requirement_aware_jobs(
+        [make("a-no-support", True, None), make("z-partial", False, "P")],
+        capacity=1,
+    )
+
+    assert result["admitted"][0]["canonical_job_identity"] == "z-partial"
 
 
 def test_compound_and_or_logic_and_cycle_guard() -> None:
@@ -548,3 +621,39 @@ def test_legacy_requirement_coverage_preserves_all_support_evidence_ids() -> Non
 
     assert rows[0]["coverage"]["duties"]["ratio"] == 1.0
     assert rows[0]["coverage"]["evidence_validity_provenance"] == 1
+
+
+def test_existing_category_coverage_merges_with_live_skill_assessment() -> None:
+    rows = build_requirement_aware_rows(
+        [
+            {
+                "job_url": "mixed-category-coverage",
+                "requirement_occurrences": [
+                    {"occurrence_id": "skill-1", "category": "required", "source_wording": "Python"},
+                    {
+                        "occurrence_id": "education-1",
+                        "source_requirement_id": "education-1",
+                        "category": "education",
+                        "source_wording": "Master's degree",
+                    },
+                ],
+                "requirement_coverage": [
+                    {
+                        "requirement_id": "education-1",
+                        "status": "verified",
+                        "supporting_evidence_ids": ["ev-degree"],
+                    }
+                ],
+            }
+        ],
+        {
+            "mixed-category-coverage": [
+                {"occurrence_id": "skill-1", "support_status": "supported", "evidence_id": "ev-python"}
+            ]
+        },
+    )
+
+    states = {item["occurrence_id"]: item for item in rows[0]["coverage"]["states"]}
+    assert states["skill-1"]["state"] == "S"
+    assert states["education-1"]["state"] == "S"
+    assert states["education-1"]["evidence_ids"] == ["ev-degree"]

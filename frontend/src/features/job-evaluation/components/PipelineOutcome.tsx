@@ -75,6 +75,39 @@ export const PipelineOutcome: React.FC<PipelineOutcomeProps> = ({
       (item.latest_cv_review_state === "stretch" || (item as any).cv_review_state === "stretch")
   );
 
+  const manualSelection =
+    item && typeof (item as any).manual_cv_selection === "object"
+      ? ((item as any).manual_cv_selection as Record<string, unknown>)
+      : null;
+  const isManuallySelected = Boolean(manualSelection && manualSelection.selected === true);
+  const manualReason = isManuallySelected && typeof manualSelection?.reason === "string"
+    ? manualSelection.reason.trim()
+    : "";
+  const rankNumber =
+    typeof (item as any).final_rank === "number"
+      ? ((item as any).final_rank as number)
+      : typeof (item as any).baseline_rank === "number"
+      ? ((item as any).baseline_rank as number)
+      : null;
+  const finalTopN = typeof (item as any).final_top_n === "number" ? ((item as any).final_top_n as number) : null;
+  const outsideTopN = Boolean((item as any).outside_final_top_n);
+  const rankAndManualMeta = (
+    <>
+      {rankNumber !== null && (
+        <span className="rank-context">
+          Rank #{rankNumber}
+          {outsideTopN && finalTopN ? ` (outside Top ${finalTopN})` : ""}
+        </span>
+      )}
+      {isManuallySelected && (
+        <div className="manual-cv-audit" data-manual-selection="true">
+          <StatusBadge status="info" label="Manually selected" />
+          {manualReason && <span className="manual-selection-reason">{manualReason}</span>}
+        </div>
+      )}
+    </>
+  );
+
   if (mode === "cv-generation") {
     const cvOutcome = resolveJobCvOutcome(item as RunJobItem);
     if (cvOutcome.contentQuality !== "analysis_only") {
@@ -102,6 +135,7 @@ export const PipelineOutcome: React.FC<PipelineOutcomeProps> = ({
               )}
             </div>
           )}
+          {rankAndManualMeta}
           {recommendation && <span className="recommendation-label">Recommendation: {recommendation}</span>}
           {evidenceVerdict && <span className="evidence-verdict">Evidence: {evidenceVerdict}</span>}
           {isStretch && <span className="cv-review-tag">Stretch review</span>}
@@ -113,6 +147,7 @@ export const PipelineOutcome: React.FC<PipelineOutcomeProps> = ({
   return (
     <div className="pipeline-outcome">
       <StatusBadge status={badgeStatus} label={label} />
+      {rankAndManualMeta}
       {recommendation && <span className="recommendation-label">Recommendation: {recommendation}</span>}
       {evidenceVerdict && <span className="evidence-verdict">Evidence: {evidenceVerdict}</span>}
       {reason && <span className="outcome-reason">{reason}</span>}

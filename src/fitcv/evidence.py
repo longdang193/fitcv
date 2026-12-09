@@ -1437,20 +1437,32 @@ def project_candidate_evidence(profile: dict[str, Any]) -> list[dict[str, Any]]:
                 )
                 title = _normalize_optional_text(evidence.get("title"))
                 text = _normalize_optional_text(evidence.get("text"))
+                parent_context_terms = (
+                    _normalize_optional_text(parent.get("description")),
+                    _normalize_optional_text(parent.get("business_value")),
+                    *_normalize_text_list(parent.get("method_tags")),
+                    *_normalize_text_list(parent.get("capability_tags")),
+                    *_normalize_text_list(parent.get("technology_tags")),
+                    *_normalize_text_list(parent.get("domain_tags")),
+                    *_normalize_text_list(parent.get("responsibility_themes")),
+                )
                 scoring_context = " ".join(
-                    value
-                    for value in (
-                        text,
-                        title,
-                        *skills,
-                        parent_title,
-                        organization,
-                        _normalize_optional_text(parent.get("location")),
-                        *role_families,
-                        *domain_tags,
-                        *responsibility_themes,
+                    dict.fromkeys(
+                        value
+                        for value in (
+                            text,
+                            title,
+                            *skills,
+                            parent_title,
+                            organization,
+                            _normalize_optional_text(parent.get("location")),
+                            *role_families,
+                            *domain_tags,
+                            *responsibility_themes,
+                            *parent_context_terms,
+                        )
+                        if value
                     )
-                    if value
                 )
                 projected.append(
                     {
@@ -1546,11 +1558,11 @@ def select_ranking_evidence(
     evidence_pool: list[dict[str, Any]],
     job: dict[str, Any],
     *,
-    limit: int = 2,
+    limit: int | None = None,
     semantic_policy: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Select bounded, deterministic, job-relevant evidence from projected pool."""
-    if limit <= 0 or not evidence_pool:
+    """Select bounded, deterministic, job-relevant complementary evidence from projected pool."""
+    if (limit is not None and limit <= 0) or not evidence_pool:
         return []
     scored = []
     for index, item in enumerate(evidence_pool):
@@ -1592,31 +1604,52 @@ def select_ranking_evidence(
     )
     selected = [first]
     remaining = [item for item in scored if item is not first]
-    while remaining and len(selected) < limit:
+    channel_weights = {"required": 5.0, "technology": 4.0, "responsibilities": 3.0, "preferred": 2.0, "context": 1.0}
+    while remaining and (limit is None or len(selected) < limit):
         covered = {
             (channel, term)
             for item in selected
             for channel, terms in (item.get("channel_coverage") or {}).items()
             for term in terms
         }
-        best = max(
-            remaining,
-            key=lambda item: (
-                sum(
-                    {"required": 5.0, "technology": 4.0, "responsibilities": 3.0, "preferred": 2.0, "context": 1.0}[channel]
-                    for channel, terms in (item.get("channel_coverage") or {}).items()
-                    for term in terms
-                    if (channel, term) not in covered
-                )
-                - 2.0
-                * _jaccard_tokens(
-                    _evidence_search_text(selected[0]),
-                    _evidence_search_text(item),
-                )
-                + float(item.get("score") or 0.0) * 0.01,
-                str(item.get("evidence_id") or ""),
-            ),
-        )
+        selected_parents = {
+            (str(item.get("source_section") or ""), str(item.get("parent_id") or ""))
+            for item in selected
+            if str(item.get("parent_id") or "").strip()
+        }
+        selected_sections = {
+            str(item.get("source_section") or "")
+            for item in selected
+            if str(item.get("source_section") or "").strip()
+        }
+
+        def _complementarity_key(item: dict[str, Any]) -> tuple[float, str]:
+            new_coverage_gain = sum(
+                channel_weights[channel]
+                for channel, terms in (item.get("channel_coverage") or {}).items()
+                for term in terms
+                if (channel, term) not in covered
+            )
+            item_section = str(item.get("source_section") or "")
+            item_parent = (item_section, str(item.get("parent_id") or ""))
+            diversity_bonus = (
+                (0.25 if item_parent[1] and item_parent not in selected_parents else 0.0)
+                + (0.25 if item_section and item_section not in selected_sections else 0.0)
+            )
+            item_text = _evidence_search_text(item)
+            max_overlap = max(
+                _jaccard_tokens(_evidence_search_text(prev), item_text)
+                for prev in selected
+            )
+            total_gain = (
+                new_coverage_gain
+                + diversity_bonus
+                - 2.0 * max_overlap
+                + float(item.get("score") or 0.0) * 0.01
+            )
+            return (-total_gain, str(item.get("evidence_id") or ""))
+
+        best = min(remaining, key=_complementarity_key)
         selected.append(best)
         remaining.remove(best)
     for item in selected:
@@ -1824,26 +1857,46 @@ def _ranking_requirement_channels(
         raw_values = list(values or [])
         return bounded_term_values(raw_values, limit=max(len(raw_values), 8))
 
+    required = exhaustive(
+        job.get("required_skills_canonical") or job.get("required_skills")
+    )
+    preferred = exhaustive(
+        job.get("preferred_skills_canonical") or job.get("preferred_skills")
+    )
+    technology = exhaustive(
+        job.get("tech_stack_canonical") or job.get("tech_stack")
+    )
+    responsibilities = exhaustive(job.get("responsibilities"))
+    context = [
+        value
+        for value in (
+            str(job.get("title") or ""),
+            str(job.get("job_family") or ""),
+            str(job.get("domain") or ""),
+        )
+        if value.strip()
+    ]
+    if not (required or preferred or technology or responsibilities):
+        raw_description = str(
+            job.get("description_cleaned")
+            or job.get("description")
+            or job.get("job_description")
+            or job.get("raw_description")
+            or ""
+        ).strip()
+        if raw_description:
+            raw_terms = [
+                token
+                for token in re.findall(r"[A-Za-z0-9+#][A-Za-z0-9+#._-]*", raw_description)
+                if len(token) >= 2 and token.casefold() not in _STOPWORDS
+            ]
+            context = bounded_term_values([*context, *raw_terms], limit=32)
     return {
-        "required": exhaustive(
-            job.get("required_skills_canonical") or job.get("required_skills")
-        ),
-        "preferred": exhaustive(
-            job.get("preferred_skills_canonical") or job.get("preferred_skills")
-        ),
-        "technology": exhaustive(
-            job.get("tech_stack_canonical") or job.get("tech_stack")
-        ),
-        "responsibilities": exhaustive(job.get("responsibilities")),
-        "context": [
-            value
-            for value in (
-                str(job.get("title") or ""),
-                str(job.get("job_family") or ""),
-                str(job.get("domain") or ""),
-            )
-            if value.strip()
-        ],
+        "required": required,
+        "preferred": preferred,
+        "technology": technology,
+        "responsibilities": responsibilities,
+        "context": context,
     }
 
 

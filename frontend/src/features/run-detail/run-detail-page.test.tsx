@@ -95,6 +95,8 @@ interface MiniElement {
   removeAttribute: (k: string) => void;
   addEventListener: (type: string, fn: (ev: any) => void) => void;
   removeEventListener: (type: string, fn: (ev: any) => void) => void;
+  attachEvent?: () => void;
+  detachEvent?: () => void;
   dispatchEvent: (ev: any) => boolean;
   contains: (el: any) => boolean;
   querySelectorAll: (selector: string) => MiniElement[];
@@ -102,12 +104,31 @@ interface MiniElement {
 }
 
 function createMountedTestDom() {
+  class FakeHTMLElement {
+    private _value = "";
+    private _checked = false;
+    get value(): string {
+      return this._value;
+    }
+    set value(v: string) {
+      this._value = String(v ?? "");
+    }
+    get checked(): boolean {
+      return this._checked;
+    }
+    set checked(v: boolean) {
+      this._checked = Boolean(v);
+    }
+  }
+
   const doc: any = {
     nodeType: 9,
     defaultView: globalThis,
     _listeners: {} as Record<string, Array<(ev: any) => void>>,
     activeElement: null,
     visibilityState: "visible",
+    oninput: null,
+    onchange: null,
     addEventListener(type: string, fn: (ev: any) => void) {
       (this._listeners[type] ||= []).push(fn);
     },
@@ -213,6 +234,8 @@ function createMountedTestDom() {
         removeEventListener(type: string, fn: (ev: any) => void) {
           this._listeners[type] = (this._listeners[type] || []).filter((f) => f !== fn);
         },
+        attachEvent() {},
+        detachEvent() {},
         dispatchEvent(ev: any) {
           ev.target = ev.target || this;
           ev.currentTarget = this;
@@ -258,7 +281,10 @@ function createMountedTestDom() {
           return this.querySelectorAll(selector)[0] || null;
         },
       };
-      return node;
+      return Object.defineProperties(
+        new FakeHTMLElement(),
+        Object.getOwnPropertyDescriptors(node)
+      ) as unknown as MiniElement;
     },
   };
   return doc;
@@ -4027,6 +4053,202 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
 
       expect(postCalls).toEqual(["/cv-versions/cv-pending-v1/actions/retry-pdf"]);
       expect(container.querySelector('[aria-label="PDF download for Interrupted Pending Role"]')?.disabled).toBe(false);
+    });
+
+    it("supports manual Stage 7 CV generation outside Top N with required reason and persists audit marker without altering rank", async () => {
+      const container = setupDom();
+      const postCalls: Array<{ url: string; body: unknown }> = [];
+      let generated = false;
+
+      const rankingRun: PipelineRunResource = {
+        ...createMockRun("run-manual-66", "succeeded"),
+        default_results_stage: "ranking",
+        stages: [
+          { stage_id: "enrichment", label: "Enrichment", ordinal: 1, status: "succeeded", results_available: true },
+          { stage_id: "screening", label: "Screening", ordinal: 2, status: "succeeded", results_available: true },
+          { stage_id: "shortlisting", label: "Shortlisting", ordinal: 3, status: "succeeded", results_available: true },
+          { stage_id: "ranking", label: "Ranking", ordinal: 4, status: "succeeded", results_available: true },
+          { stage_id: "cv-generation", label: "CV Generation", ordinal: 5, status: "succeeded", results_available: true },
+        ],
+      };
+
+      const outsideJobBefore: RunJobItem = {
+        ...createMockJob("job-16", "Outside Cutoff AI Architect"),
+        current_stage_id: "ranking",
+        stage_id: "ranking",
+        status: "rejected",
+        outcome_code: "scored_not_ranked",
+        reason_code: "scored_not_ranked",
+        result_bucket: "rejected",
+        ai_score: 0.74,
+        score_status: "valid",
+        baseline_rank: 16,
+        final_rank: 16,
+        final_top_n: 15,
+        outside_final_top_n: true,
+        current_cv_version_id: null,
+        cv_versions_count: 0,
+        capabilities: { bookmark: true, rate: true, cv_generate: true, regenerate_cv: false },
+      };
+
+      const unscoredJob: RunJobItem = {
+        ...createMockJob("job-17", "Unscored Role"),
+        current_stage_id: "ranking",
+        stage_id: "ranking",
+        status: "rejected",
+        outcome_code: "ranking_unavailable",
+        reason_code: "ranking_unavailable",
+        result_bucket: "rejected",
+        ai_score: null,
+        score_status: "unscored",
+        baseline_rank: null,
+        final_rank: null,
+        final_top_n: 15,
+        outside_final_top_n: false,
+        current_cv_version_id: null,
+        cv_versions_count: 0,
+        capabilities: { bookmark: true, rate: false, cv_generate: false, regenerate_cv: false },
+      };
+
+      const outsideJobAfter: RunJobItem = {
+        ...outsideJobBefore,
+        current_stage_id: "cv-generation",
+        stage_id: "cv-generation",
+        status: "generated",
+        latest_cv_generation_status: "generated",
+        content_quality: "validated",
+        pdf_status: "generated",
+        result_bucket: "passed",
+        current_cv_version_id: "cv-manual-16",
+        cv_versions_count: 1,
+        manual_cv_selection: {
+          selected: true,
+          trigger: "manual_outside_top_n",
+          reason: "Direct referral from engineering lead",
+          outside_final_top_n: true,
+          configured_final_top_n: 15,
+          baseline_rank: 16,
+          final_rank: 16,
+          ai_score: 0.74,
+        },
+        capabilities: {
+          bookmark: true,
+          rate: true,
+          cv_generate: false,
+          download_md: true,
+          download_pdf: true,
+          download_zip: true,
+          regenerate_cv: true,
+        },
+      };
+
+      vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+        if (url === "/runs/run-manual-66") {
+          return { data: { data: rankingRun }, status: 200 } as any;
+        }
+        if (url.startsWith("/runs/run-manual-66/events")) {
+          return { data: { data: [], meta: { next_cursor: null, total_count: 0, integrity_conflicts: 0 } }, status: 200 } as any;
+        }
+        if (url.startsWith("/runs/run-manual-66/jobs")) {
+          return {
+            data: {
+              data: [generated ? outsideJobAfter : outsideJobBefore, unscoredJob],
+              page: { number: 1, size: 10, total_items: 2, total_pages: 1 },
+              meta: {
+                run_id: "run-manual-66",
+                stage: "ranking",
+                result_bucket: "all",
+                search: "",
+                total_evaluated: 2,
+                passed: generated ? 1 : 0,
+                rejected: generated ? 1 : 2,
+                skipped: 0,
+              },
+            },
+            status: 200,
+          } as any;
+        }
+        throw new Error(`Unexpected GET ${url}`);
+      });
+
+      vi.spyOn(apiClient, "post").mockImplementation(async (url: string, body: unknown) => {
+        postCalls.push({ url, body });
+        generated = true;
+        return {
+          data: {
+            data: {
+              run_id: "run-manual-66",
+              run_job_id: "job-16",
+              cv_version_id: "cv-manual-16",
+              action_id: "act-manual-16",
+              status: "queued",
+              manual_selection: outsideJobAfter.manual_cv_selection,
+            },
+          },
+          status: 202,
+        } as any;
+      });
+
+      await act(async () => {
+        root = createRoot(container);
+        root.render(
+          React.createElement(RunDetailPage, {
+            runId: "run-manual-66",
+            onBack: () => {},
+            initialRun: rankingRun,
+          })
+        );
+      });
+      await flushMountedPromises();
+
+      const generateBtn = container.querySelector('[aria-label="Generate CV for Outside Cutoff AI Architect"]');
+      expect(generateBtn).not.toBeNull();
+      expect(container.querySelector('[aria-label="Generate CV for Unscored Role"]')).toBeNull();
+
+      await act(async () => {
+        generateBtn!.dispatchEvent({ type: "click", bubbles: true });
+      });
+      await flushMountedPromises();
+
+      const dialog = container.querySelector("dialog");
+      expect(dialog).not.toBeNull();
+      const confirmBtn = dialog!.querySelectorAll("button").find((btn: MiniElement) => btn.textContent.trim() === "Generate CV");
+      expect(confirmBtn).toBeDefined();
+      expect(confirmBtn?.disabled).toBe(true);
+
+      const reasonInput = dialog!.querySelector("#manualCvReasonInput");
+      expect(reasonInput).not.toBeNull();
+      await act(async () => {
+        reasonInput!.dispatchEvent({ type: "focusin", bubbles: true });
+        const proto = Object.getPrototypeOf(reasonInput);
+        const descriptor = Object.getOwnPropertyDescriptor(proto, "value");
+        if (descriptor?.set) {
+          descriptor.set.call(reasonInput, "Direct referral from engineering lead");
+        } else {
+          reasonInput!.value = "Direct referral from engineering lead";
+        }
+        reasonInput!.dispatchEvent({ type: "input", bubbles: true });
+        reasonInput!.dispatchEvent({ type: "keyup", bubbles: true });
+        reasonInput!.dispatchEvent({ type: "change", bubbles: true });
+        reasonInput!.dispatchEvent({ type: "focusout", bubbles: true });
+      });
+      await flushMountedPromises();
+
+      expect(confirmBtn?.disabled).toBe(false);
+      await act(async () => {
+        confirmBtn!.dispatchEvent({ type: "click", bubbles: true });
+      });
+      await flushMountedPromises(6);
+
+      expect(postCalls).toEqual([
+        {
+          url: "/runs/run-manual-66/jobs/job-16/cvs/actions/generate",
+          body: { reason: "Direct referral from engineering lead" },
+        },
+      ]);
+      expect(container.textContent).toContain("Manually selected");
+      expect(container.textContent).toContain("Direct referral from engineering lead");
+      expect(container.textContent).toContain("#16");
     });
   });
 });

@@ -58,6 +58,8 @@ from fitcv.contracts import (
 )
 from fitcv.pipeline import PipelineCancelled, run_pipeline
 from fitcv.ranking_contract import (
+    SCORE_STATUS_VALID,
+    build_ranking_cv_handoff,
     normalize_score_state,
     ranking_cv_handoff_sha256,
     validate_ranking_cv_handoff,
@@ -95,6 +97,7 @@ from fitcv_cp.sqlite_store import (
     list_run_structured_jobs,
     persist_pipeline_snapshot,
     preflight_synonym_suggestion_automation,
+    record_manual_cv_stage_result,
     record_synonym_automation_checkpoint,
     reserve_cv_regeneration,
     insert_cv_validation_quarantine,
@@ -781,6 +784,8 @@ def _load_ranking_cv_handoff_for_job(
     run: Any,
     job: dict[str, Any],
     replay_context: dict[str, Any] | None = None,
+    *,
+    allow_outside_cutoff_export_fallback: bool = False,
 ) -> dict[str, Any] | None:
     raw_payload = str(getattr(run, "stage_transition_artifacts_json", "") or "").strip()
     payload = decode_json_object_or_none(raw_payload) or {}
@@ -800,6 +805,8 @@ def _load_ranking_cv_handoff_for_job(
         if job_url:
             identity_values.add(build_raw_job_fingerprint(job)["fingerprint"])
     candidate_items = list(handoff_block.get("items") or []) if handoff_block else []
+    if handoff_block and isinstance(handoff_block.get("outside_cutoff_items"), list):
+        candidate_items.extend(handoff_block["outside_cutoff_items"])
     if not candidate_items:
         replay_map = dict((replay_context or {}).get("ranking_cv_handoffs_by_identity") or {})
         candidate_items = list(replay_map.values())
@@ -812,7 +819,122 @@ def _load_ranking_cv_handoff_for_job(
         if str(item.get("handoff_fingerprint") or "") != ranking_cv_handoff_sha256(canonical):
             raise ValueError("ranking_cv_handoff_fingerprint_mismatch")
         return {**canonical, "handoff_fingerprint": item["handoff_fingerprint"]}
+    if allow_outside_cutoff_export_fallback:
+        return _reconstruct_outside_cutoff_handoff_from_export(run, job, ranking=ranking)
     return None
+
+
+def _reconstruct_outside_cutoff_handoff_from_export(
+    run: Any,
+    job: dict[str, Any],
+    *,
+    ranking: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    raw_export = str(getattr(run, "results_export_json", "") or "").strip()
+    export_payload = decode_json_object_or_none(raw_export) or {}
+    results = export_payload.get("results")
+    if not isinstance(results, list):
+        return None
+    identity_values = {
+        str(job.get(key) or "").strip()
+        for key in ("canonical_job_identity", "job_identity", "raw_job_fingerprint", "job_url", "url")
+        if str(job.get(key) or "").strip()
+    }
+    matched_row: dict[str, Any] | None = None
+    for row in results:
+        if not isinstance(row, dict):
+            continue
+        row_identities = {
+            str(row.get(key) or "").strip()
+            for key in ("canonical_job_identity", "raw_job_fingerprint", "job_url", "source_job_url")
+            if str(row.get(key) or "").strip()
+        }
+        if identity_values & row_identities:
+            matched_row = row
+            break
+    if matched_row is None:
+        return None
+    scores = dict(matched_row.get("scores") or {})
+    merged_score = {**scores, **matched_row}
+    score_state = normalize_score_state(merged_score)
+    if score_state["score_status"] != SCORE_STATUS_VALID or score_state["ai_score"] is None:
+        return None
+    baseline_rank = merged_score.get("baseline_rank") or merged_score.get("rank")
+    if isinstance(baseline_rank, bool) or not isinstance(baseline_rank, int) or baseline_rank < 1:
+        return None
+    raw_fp = str(
+        job.get("raw_job_fingerprint")
+        or matched_row.get("raw_job_fingerprint")
+        or ""
+    ).strip()
+    if not raw_fp:
+        return None
+    profile = decode_json_object_or_none(str(getattr(run, "candidate_profile_json", "") or "{}")) or {}
+    profile_revision = str(
+        profile.get("candidate_profile_revision")
+        or profile.get("revision")
+        or ""
+    ).strip()
+    if not profile_revision:
+        return None
+    decision_summary = (
+        dict((ranking or {}).get("stage_result", {}).get("evidence", {}).get("decision_summary", {}))
+        if isinstance(ranking, dict)
+        else {}
+    )
+    if not decision_summary and isinstance(ranking, dict):
+        decision_summary = dict(ranking.get("decision_summary") or {})
+    effective_cfg = decode_json_object_or_none(str(getattr(run, "effective_settings_json", "") or "{}")) or {}
+    ranking_policy_version = str(
+        decision_summary.get("ranking_policy_version")
+        or (decision_summary.get("ranking_policy") or {}).get("policy_version")
+        or (effective_cfg.get("ranking_policy") or {}).get("policy_version")
+        or ""
+    ).strip()
+    ranking_order_version = str(decision_summary.get("ranking_order_version") or "").strip()
+    ranking_contract_version = str(decision_summary.get("ranking_score_contract_version") or "ranking_score_v1").strip()
+    if not ranking_policy_version or not ranking_order_version:
+        return None
+    source_provenance = {
+        "stage": "ranking",
+        "raw_job_fingerprint": raw_fp,
+        "jd_reference": str(matched_row.get("job_url") or job.get("job_url") or ""),
+        "ranking_contract_fingerprint": (
+            scores.get("ranking_contract_fingerprint")
+            or decision_summary.get("ranking_contract_fingerprint")
+        ),
+    }
+    return build_ranking_cv_handoff(
+        {
+            "canonical_job_identity": str(job.get("canonical_job_identity") or raw_fp),
+            "raw_job_fingerprint": raw_fp,
+            "job_url": str(job.get("job_url") or matched_row.get("job_url") or ""),
+            "job_qualifiers": {
+                key: value
+                for key, value in {
+                    "title": job.get("title") or matched_row.get("job_title"),
+                    "seniority": job.get("seniority") or matched_row.get("seniority"),
+                    "job_family": job.get("job_family") or matched_row.get("job_family"),
+                    "location_type": job.get("location_type") or matched_row.get("location_type"),
+                }.items()
+                if value not in (None, "")
+            },
+            "baseline_rank": baseline_rank,
+            "baseline_fit": score_state["ai_score"],
+            "ai_score": score_state["ai_score"],
+            "score_status": SCORE_STATUS_VALID,
+            "disposition": score_state["disposition"],
+            "retry_eligible": score_state["retry_eligible"],
+            "evidence_ids": list(job.get("evidence_ids") or []),
+            "confirmed_gaps": list(job.get("confirmed_gaps") or []),
+            "confirmed_unknowns": list(job.get("confirmed_unknowns") or []),
+            "ranking_order_version": ranking_order_version,
+            "ranking_policy_version": ranking_policy_version,
+            "ranking_contract_version": ranking_contract_version,
+        },
+        candidate_profile_revision=profile_revision,
+        source_provenance=source_provenance,
+    )
 
 
 def _run_langgraph_regeneration(
@@ -851,7 +973,9 @@ def _run_langgraph_regeneration(
         {
             "canonical_job_identity": ranking_cv_handoff.get("canonical_job_identity"),
             "baseline_rank": ranking_cv_handoff.get("baseline_rank"),
+            "final_rank": target_record.get("final_rank") or ranking_cv_handoff.get("baseline_rank"),
             "baseline_fit": ranking_cv_handoff.get("baseline_score"),
+            "ai_score": ranking_cv_handoff.get("baseline_score"),
             "baseline_fit_label": target_record.get("fit_classification") or target_record.get("ranking_fit_label"),
             "score_status": ranking_cv_handoff.get("score_status"),
             "disposition": ranking_cv_handoff.get("disposition"),
@@ -866,6 +990,8 @@ def _run_langgraph_regeneration(
             "candidate_profile_revision": ranking_cv_handoff.get("candidate_profile_revision"),
         }
     )
+    if isinstance(target_record.get("manual_selection"), dict):
+        ranked_job["manual_selection"] = dict(target_record["manual_selection"])
     prepared, failures = _build_direct_cv_generation_inputs([ranked_job], profile, config)
     if failures or len(prepared) != 1:
         raise ValueError(str((failures[0] if failures else {}).get("code") or "ranking_handoff_invalid"))
@@ -896,16 +1022,26 @@ def _run_langgraph_regeneration(
     analysis["run_job_id"] = run_job_id
     return analysis, generation
 
-def execute_cv_regenerate_once(
+def _execute_single_job_stage7(
     *,
     run_id: str,
     job_url: str,
-    actor: str = "admin",
-    note: str | None = None,
-    cv_version_id: str | None = None,
-    parent_cv_version_id: str | None = None,
-    idempotency_key: str | None = None,
-    action_id: str | None = None,
+    actor: str,
+    note: str | None,
+    cv_version_id: str | None,
+    parent_cv_version_id: str | None,
+    idempotency_key: str | None,
+    action_id: str | None,
+    target_record_loader: Any,
+    started_stage: str,
+    started_message: str,
+    succeeded_stage: str,
+    succeeded_message: str,
+    failed_stage: str,
+    failed_message_prefix: str,
+    requested_run_job_id: str | None = None,
+    manual_selection: dict[str, Any] | None = None,
+    allow_outside_cutoff_export_fallback: bool = False,
 ) -> None:
     load_dotenv_defaults()
     from fitcv_cp.reporter import ProcessEventDeliveryLoop
@@ -918,20 +1054,23 @@ def execute_cv_regenerate_once(
     now = datetime.datetime.now(datetime.timezone.utc)
     reserved_version_id: str | None = None
     evaluation_id: str | None = None
+    resolved_run_job_id = str(requested_run_job_id or "").strip() or None
 
     append_event(
         RunEvent(
             run_id=run_id,
             event_id=str(uuid.uuid4()),
-            stage="cv_regenerate_once_started",
+            stage=started_stage,
             level="info",
-            message="Regenerate-once worker started",
+            message=started_message,
             created_at=now,
             payload_json=json.dumps(
                 {
+                    "run_job_id": resolved_run_job_id,
                     "job_url": job_url,
                     "actor": actor,
                     "note": note,
+                    **({"manual_selection": manual_selection} if manual_selection else {}),
                 },
                 ensure_ascii=False,
             ),
@@ -942,41 +1081,30 @@ def execute_cv_regenerate_once(
         run = get_run(run_id, client=client)
         if run is None:
             raise ValueError("run_not_found")
-        raw_payload = str(getattr(run, "cv_generation_debug_json", "") or "").strip()
-        if not raw_payload:
-            raise ValueError("missing_cv_generation_debug")
-        payload = decode_json_object_or_raise(raw_payload)
-        records_key = "debug_records" if isinstance(payload.get("debug_records"), list) else "cv_generation_debug_records"
-        records = payload.get(records_key)
-        if not isinstance(records, list):
-            raise ValueError("missing_debug_records")
-        target_record: dict[str, Any] | None = None
-        for item in records:
-            if not isinstance(item, dict):
-                continue
-            if str(item.get("job_url") or "").strip() != str(job_url or "").strip():
-                continue
-            if str(item.get("status") or "").strip() != "review_required":
-                continue
-            target_record = item
-            break
-        if target_record is None:
-            raise ValueError("review_required_record_not_found")
         normalized_job_url = str(job_url or "").strip()
-        job = next(
-            (
-                dict(item)
-                for item in list_run_structured_jobs(run_id)
-                if str(item.get("job_url") or item.get("jobUrl") or item.get("url") or "").strip()
-                == normalized_job_url
-            ),
-            None,
-        )
+        structured_jobs = [dict(item) for item in list_run_structured_jobs(run_id)]
+        job = None
+        if resolved_run_job_id:
+            job = next(
+                (item for item in structured_jobs if str(item.get("run_job_id") or "").strip() == resolved_run_job_id),
+                None,
+            )
+        if job is None and normalized_job_url:
+            job = next(
+                (
+                    item
+                    for item in structured_jobs
+                    if str(item.get("job_url") or item.get("jobUrl") or item.get("url") or "").strip()
+                    == normalized_job_url
+                ),
+                None,
+            )
         if job is None:
             raise ValueError("job_not_found")
         run_job_id = str(job.get("run_job_id") or "").strip()
         if not run_job_id:
             raise ValueError("run_job_id_missing")
+        resolved_run_job_id = run_job_id
         profile = decode_json_object_or_raise(str(getattr(run, "candidate_profile_json", "") or "{}"))
         config = decode_json_object_or_raise(str(getattr(run, "effective_settings_json", "") or "{}"))
         config = dict(config)
@@ -988,8 +1116,29 @@ def execute_cv_regenerate_once(
             run,
             job,
             replay_context=replay_context,
+            allow_outside_cutoff_export_fallback=allow_outside_cutoff_export_fallback,
         )
-        input_snapshot = {"job": job, "profile": profile, "settings": config}
+        target_record = target_record_loader(
+            run=run,
+            job=job,
+            run_job_id=run_job_id,
+            normalized_job_url=normalized_job_url,
+            config=config,
+            ranking_cv_handoff=ranking_cv_handoff,
+        )
+        effective_manual_selection = (
+            dict(target_record["manual_selection"])
+            if isinstance(target_record.get("manual_selection"), dict)
+            else dict(manual_selection)
+            if isinstance(manual_selection, dict)
+            else None
+        )
+        input_snapshot = {
+            "job": job,
+            "profile": profile,
+            "settings": config,
+            **({"manual_selection": effective_manual_selection} if effective_manual_selection else {}),
+        }
         normalized_key = str(idempotency_key or "").strip() or f"legacy:{run_id}:{normalized_job_url}"
         normalized_action_id = str(action_id or "").strip() or str(uuid.uuid4())
         reservation = reserve_cv_regeneration(
@@ -1025,9 +1174,6 @@ def execute_cv_regenerate_once(
             or target_record.get("ranking_fit_label")
             or ""
         ).strip().lower()
-        run_job_id = str(job.get("run_job_id") or target_record.get("run_job_id") or "").strip()
-        if not run_job_id:
-            run_job_id = hashlib.sha256(str(job.get("job_url") or job_url).encode("utf-8")).hexdigest()[:16]
         artifact_dir = Path("artifacts") / f"live_run_{run_id}" / "cv" / run_job_id
         artifact_dir.mkdir(parents=True, exist_ok=True)
         analysis, generation = _run_langgraph_regeneration(
@@ -1128,6 +1274,11 @@ def execute_cv_regenerate_once(
             outcome=generation.get("outcome"),
             warnings=generation.get("warnings"),
         )
+        if effective_manual_selection is not None:
+            final_cv_evidence["manual_selection"] = {
+                **effective_manual_selection,
+                "cv_version_id": reserved_version_id,
+            }
         termination_reason = str(generation.get("termination_reason") or "").strip()
         if termination_reason:
             final_cv_evidence["termination_reason"] = termination_reason
@@ -1188,6 +1339,24 @@ def execute_cv_regenerate_once(
                     "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                 }
             )
+        if effective_manual_selection is not None:
+            record_manual_cv_stage_result(
+                run_id=run_id,
+                run_job_id=run_job_id,
+                status=generation_status,
+                outcome_code=(
+                    "manual_cv_generated"
+                    if generation_status == "generated"
+                    else f"manual_cv_{generation_status}"
+                ),
+                reason_code="manual_outside_top_n",
+                manual_selection={
+                    **effective_manual_selection,
+                    "cv_version_id": reserved_version_id,
+                },
+                recommendation=fit_classification or None,
+                experience_evidence_summary=analysis.get("experience_evidence_summary") or {},
+            )
         if normalized_key.startswith("requirement-resolution:"):
             _persist_resolution_reanalysis(
                 run_id=run_id,
@@ -1200,12 +1369,13 @@ def execute_cv_regenerate_once(
             RunEvent(
                 run_id=run_id,
                 event_id=str(uuid.uuid4()),
-                stage="cv_regenerate_once_succeeded",
+                stage=succeeded_stage,
                 level="info",
-                message="Regenerate-once worker completed",
+                message=succeeded_message,
                 created_at=datetime.datetime.now(datetime.timezone.utc),
                 payload_json=json.dumps(
                     {
+                        "run_job_id": run_job_id,
                         "job_url": job_url,
                         "actor": actor,
                         "note": note,
@@ -1213,6 +1383,7 @@ def execute_cv_regenerate_once(
                         "generation_status": terminal.get("generation_status"),
                         "content_checksum": terminal.get("content_checksum"),
                         "review_state": review_state,
+                        **({"manual_selection": effective_manual_selection} if effective_manual_selection else {}),
                     },
                     ensure_ascii=False,
                 ),
@@ -1236,8 +1407,20 @@ def execute_cv_regenerate_once(
                 update_cv_version(
                     reserved_version_id,
                     generation_status="generation_failed",
-                    error_code="cv_regeneration_failed",
+                    error_code="cv_regeneration_failed" if manual_selection is None else "manual_cv_generation_failed",
                     error_message=str(exc),
+                )
+            except Exception:
+                pass
+        if manual_selection is not None and resolved_run_job_id is not None and reserved_version_id is not None:
+            try:
+                record_manual_cv_stage_result(
+                    run_id=run_id,
+                    run_job_id=resolved_run_job_id,
+                    status="generation_failed",
+                    outcome_code="manual_cv_generation_failed",
+                    reason_code="manual_outside_top_n",
+                    manual_selection={**manual_selection, "cv_version_id": reserved_version_id},
                 )
             except Exception:
                 pass
@@ -1245,12 +1428,13 @@ def execute_cv_regenerate_once(
             RunEvent(
                 run_id=run_id,
                 event_id=str(uuid.uuid4()),
-                stage="cv_regenerate_once_failed",
+                stage=failed_stage,
                 level="error",
-                message=f"Regenerate-once worker failed: {exc}",
+                message=f"{failed_message_prefix}: {exc}",
                 created_at=datetime.datetime.now(datetime.timezone.utc),
                 payload_json=json.dumps(
                     {
+                        "run_job_id": resolved_run_job_id,
                         "job_url": job_url,
                         "actor": actor,
                         "note": note,
@@ -1270,6 +1454,150 @@ def execute_cv_regenerate_once(
         from fitcv.llm_runtime import close_ranking_transport_pool
 
         close_ranking_transport_pool()
+
+
+def execute_cv_regenerate_once(
+    *,
+    run_id: str,
+    job_url: str,
+    actor: str = "admin",
+    note: str | None = None,
+    cv_version_id: str | None = None,
+    parent_cv_version_id: str | None = None,
+    idempotency_key: str | None = None,
+    action_id: str | None = None,
+) -> None:
+    def _load_review_target(
+        *,
+        run: Any,
+        job: dict[str, Any],
+        run_job_id: str,
+        normalized_job_url: str,
+        config: dict[str, Any],
+        ranking_cv_handoff: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        del job, run_job_id, config, ranking_cv_handoff
+        raw_payload = str(getattr(run, "cv_generation_debug_json", "") or "").strip()
+        if not raw_payload:
+            raise ValueError("missing_cv_generation_debug")
+        payload = decode_json_object_or_raise(raw_payload)
+        records_key = "debug_records" if isinstance(payload.get("debug_records"), list) else "cv_generation_debug_records"
+        records = payload.get(records_key)
+        if not isinstance(records, list):
+            raise ValueError("missing_debug_records")
+        for item in records:
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("job_url") or "").strip() != normalized_job_url:
+                continue
+            if str(item.get("status") or "").strip() != "review_required":
+                continue
+            return item
+        raise ValueError("review_required_record_not_found")
+
+    _execute_single_job_stage7(
+        run_id=run_id,
+        job_url=job_url,
+        actor=actor,
+        note=note,
+        cv_version_id=cv_version_id,
+        parent_cv_version_id=parent_cv_version_id,
+        idempotency_key=idempotency_key,
+        action_id=action_id,
+        target_record_loader=_load_review_target,
+        started_stage="cv_regenerate_once_started",
+        started_message="Regenerate-once worker started",
+        succeeded_stage="cv_regenerate_once_succeeded",
+        succeeded_message="Regenerate-once worker completed",
+        failed_stage="cv_regenerate_once_failed",
+        failed_message_prefix="Regenerate-once worker failed",
+    )
+
+
+def execute_manual_cv_generation(
+    *,
+    run_id: str,
+    run_job_id: str,
+    job_url: str,
+    reason: str,
+    actor: str = "admin",
+    cv_version_id: str | None = None,
+    idempotency_key: str | None = None,
+    action_id: str | None = None,
+) -> None:
+    normalized_reason = str(reason or "").strip()
+    selected_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    initial_selection = {
+        "selected": True,
+        "trigger": "manual_outside_top_n",
+        "reason": normalized_reason,
+        "actor": str(actor or "admin").strip() or "admin",
+        "selected_at": selected_at,
+        "outside_final_top_n": True,
+    }
+
+    def _load_manual_target(
+        *,
+        run: Any,
+        job: dict[str, Any],
+        run_job_id: str,
+        normalized_job_url: str,
+        config: dict[str, Any],
+        ranking_cv_handoff: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        del run, normalized_job_url
+        if not normalized_reason:
+            raise ValueError("manual_selection_reason_required")
+        if ranking_cv_handoff is None:
+            raise ValueError("ranking_cv_handoff_missing")
+        if str(ranking_cv_handoff.get("score_status") or "") != SCORE_STATUS_VALID:
+            raise ValueError("manual_selection_invalid_ai_score")
+        baseline_score = ranking_cv_handoff.get("baseline_score")
+        baseline_rank = ranking_cv_handoff.get("baseline_rank")
+        if baseline_score is None or isinstance(baseline_rank, bool) or not isinstance(baseline_rank, int) or baseline_rank < 1:
+            raise ValueError("manual_selection_ranking_state_invalid")
+        final_top_n = int((config.get("pipeline") or {}).get("final_top_n", 15))
+        if baseline_rank <= final_top_n:
+            raise ValueError("manual_selection_not_outside_cutoff")
+        manual_meta = {
+            **initial_selection,
+            "configured_final_top_n": final_top_n,
+            "baseline_rank": baseline_rank,
+            "final_rank": baseline_rank,
+            "ai_score": baseline_score,
+            "score_status": SCORE_STATUS_VALID,
+        }
+        return {
+            "run_job_id": run_job_id,
+            "job_url": str(job.get("job_url") or job_url or "").strip(),
+            "baseline_rank": baseline_rank,
+            "final_rank": baseline_rank,
+            "ai_score": baseline_score,
+            "baseline_fit": baseline_score,
+            "score_status": SCORE_STATUS_VALID,
+            "manual_selection": manual_meta,
+        }
+
+    _execute_single_job_stage7(
+        run_id=run_id,
+        job_url=job_url,
+        actor=actor,
+        note=normalized_reason or None,
+        cv_version_id=cv_version_id,
+        parent_cv_version_id=None,
+        idempotency_key=idempotency_key,
+        action_id=action_id,
+        target_record_loader=_load_manual_target,
+        started_stage="cv_manual_generation_started",
+        started_message="Manual Stage 7 CV generation worker started",
+        succeeded_stage="cv_manual_generation_succeeded",
+        succeeded_message="Manual Stage 7 CV generation worker completed",
+        failed_stage="cv_manual_generation_failed",
+        failed_message_prefix="Manual Stage 7 CV generation worker failed",
+        requested_run_job_id=run_job_id,
+        manual_selection=initial_selection if normalized_reason else None,
+        allow_outside_cutoff_export_fallback=True,
+    )
 
 
 

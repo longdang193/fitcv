@@ -31,7 +31,7 @@ import unicodedata
 import uuid
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from typing import Any, Callable, Optional
 from urllib.parse import quote
 
@@ -14406,6 +14406,13 @@ def _identity_payload_for_job(
         run_payload = payloads.get(f"run:{run_job_id}")
         if run_payload:
             return run_payload
+        for key in job_identity_index_keys(job_identity):
+            if not key.startswith("fp:") or key not in payloads:
+                continue
+            payload = payloads[key]
+            payload_run_job_id = str(payload.get("run_job_id") or "").strip()
+            if not payload_run_job_id or payload_run_job_id == run_job_id:
+                return payload
         if not allow_legacy_url_fallback:
             return {}
         for key in job_identity_keys(job_identity):
@@ -14448,6 +14455,147 @@ def _score_state_for_job(*payloads: Any) -> dict[str, Any]:
             merged.update(nested_scores)
         merged.update(payload)
     return normalize_score_state(merged)
+
+
+def _positive_int_or_none(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed >= 1 else None
+
+
+def _resolve_configured_final_top_n(run_compatibility: dict[str, Any] | None) -> int:
+    if isinstance(run_compatibility, dict):
+        stage_artifacts = _decode_json_or_none(run_compatibility.get("stage_transition_artifacts_json"))
+        if isinstance(stage_artifacts, dict):
+            artifacts_root = stage_artifacts.get("artifacts") if isinstance(stage_artifacts.get("artifacts"), dict) else stage_artifacts
+            ranking_block = (artifacts_root.get("stages") or {}).get("ranking") if isinstance(artifacts_root.get("stages"), dict) else None
+            if isinstance(ranking_block, dict):
+                output_counts = ranking_block.get("output_counts") if isinstance(ranking_block.get("output_counts"), dict) else {}
+                top_n = _positive_int_or_none(output_counts.get("final_top_n"))
+                if top_n is not None:
+                    return top_n
+        for settings_key in ("effective_settings_json", "settings_used_json"):
+            settings = _decode_json_or_none(run_compatibility.get(settings_key))
+            if isinstance(settings, dict):
+                pipeline_cfg = settings.get("pipeline")
+                if isinstance(pipeline_cfg, dict):
+                    top_n = _positive_int_or_none(pipeline_cfg.get("final_top_n"))
+                    if top_n is not None:
+                        return top_n
+    return 15
+
+
+def _has_usable_manual_cv_inputs(
+    job_fields: Mapping[str, Any],
+    source_snapshot: Mapping[str, Any] | Any,
+    canonical: Mapping[str, Any],
+    export_row: Mapping[str, Any] | Any,
+) -> bool:
+    snapshot = source_snapshot if isinstance(source_snapshot, Mapping) else {}
+    export = export_row if isinstance(export_row, Mapping) else {}
+    job_url = str(
+        job_fields.get("source_url")
+        or snapshot.get("job_url")
+        or snapshot.get("jobUrl")
+        or snapshot.get("url")
+        or export.get("job_url")
+        or ""
+    ).strip()
+    if not job_url:
+        return False
+    identity = str(
+        canonical.get("canonical_job_identity")
+        or canonical.get("raw_job_fingerprint")
+        or snapshot.get("canonical_job_identity")
+        or snapshot.get("raw_job_fingerprint")
+        or export.get("raw_job_fingerprint")
+        or ""
+    ).strip()
+    if not identity:
+        return False
+    has_description = any(
+        str(source.get(key) or "").strip()
+        for source in (canonical, snapshot)
+        for key in ("description", "job_description", "description_cleaned", "raw_description")
+    )
+    if has_description:
+        return True
+    has_title = any(
+        str(source.get(key) or "").strip()
+        for source in (job_fields, canonical, snapshot)
+        for key in ("title", "job_title")
+    )
+    has_requirements = any(
+        source.get(key)
+        for source in (canonical, snapshot)
+        for key in ("required_skills", "responsibilities", "requirements")
+    )
+    return bool(has_title and has_requirements)
+
+
+def _extract_run_job_ranking_and_manual_state(
+    *,
+    job_row: sqlite3.Row,
+    job_fields: Mapping[str, Any],
+    source_snapshot: Mapping[str, Any] | Any,
+    canonical: Mapping[str, Any],
+    export_row: Mapping[str, Any] | Any,
+    score_state: Mapping[str, Any],
+    cv_state: Mapping[str, Any],
+    job_results: Mapping[str, sqlite3.Row],
+    configured_final_top_n: int,
+) -> dict[str, Any]:
+    export = export_row if isinstance(export_row, Mapping) else {}
+    export_scores = export.get("scores") if isinstance(export.get("scores"), Mapping) else {}
+    baseline_rank = (
+        _positive_int_or_none(export_scores.get("baseline_rank"))
+        or _positive_int_or_none(export.get("rank"))
+        or _positive_int_or_none(canonical.get("baseline_rank"))
+        or _positive_int_or_none(source_snapshot.get("baseline_rank") if isinstance(source_snapshot, Mapping) else None)
+    )
+    final_rank = (
+        _positive_int_or_none(export_scores.get("final_rank"))
+        or _positive_int_or_none(export.get("rank"))
+        or _positive_int_or_none(canonical.get("final_rank"))
+        or _positive_int_or_none(source_snapshot.get("final_rank") if isinstance(source_snapshot, Mapping) else None)
+        or (baseline_rank if score_state.get("score_status") == "valid" else None)
+    )
+    outside_final_top_n = bool(
+        score_state.get("score_status") == "valid"
+        and score_state.get("ai_score") is not None
+        and final_rank is not None
+        and final_rank > configured_final_top_n
+    )
+    manual_selection = None
+    cv_gen_row = job_results.get("cv-generation")
+    if cv_gen_row is not None:
+        gen_evidence = _json_dict(cv_gen_row["evidence_json"])
+        if isinstance(gen_evidence.get("manual_selection"), dict) and gen_evidence["manual_selection"].get("selected") is True:
+            manual_selection = dict(gen_evidence["manual_selection"])
+    if manual_selection is None and isinstance(cv_state.get("manual_selection"), dict):
+        if cv_state["manual_selection"].get("selected") is True:
+            manual_selection = dict(cv_state["manual_selection"])
+    if manual_selection is not None and cv_state.get("current_cv_version_id") and not manual_selection.get("cv_version_id"):
+        manual_selection["cv_version_id"] = cv_state.get("current_cv_version_id")
+    latest_attempt_status = str(cv_state.get("latest_cv_attempt_status") or "").strip().lower()
+    has_existing_cv = bool(job_row["current_cv_version_id"]) or latest_attempt_status in {"pending", "running"}
+    can_manual_generate = (
+        outside_final_top_n
+        and not has_existing_cv
+        and _has_usable_manual_cv_inputs(job_fields, source_snapshot, canonical, export)
+    )
+    return {
+        "baseline_rank": baseline_rank,
+        "final_rank": final_rank,
+        "final_top_n": configured_final_top_n,
+        "outside_final_top_n": outside_final_top_n,
+        "manual_cv_selection": manual_selection,
+        "can_manual_generate": can_manual_generate,
+    }
 
 
 def _language_display(value: Any) -> str | None:
@@ -14514,6 +14662,7 @@ def _filtered_run_job_rows(
     bookmarks = {str(row["run_job_id"]): dict(row) for row in bookmark_rows}
     interests = {str(row["run_job_id"]): dict(row) for row in interest_rows}
     run_compatibility = _decode_json_or_none(run_row["compatibility_json"]) if run_row else None
+    configured_final_top_n = _resolve_configured_final_top_n(run_compatibility)
     run_payload = _decode_json_or_none(
         run_compatibility.get("results_export_json")
         if isinstance(run_compatibility, dict)
@@ -14666,6 +14815,17 @@ def _filtered_run_job_rows(
             continue
         bookmark = bookmarks.get(run_job_id)
         interest = interests.get(run_job_id)
+        ranking_manual = _extract_run_job_ranking_and_manual_state(
+            job_row=job_row,
+            job_fields=job_fields,
+            source_snapshot=source_snapshot,
+            canonical=canonical,
+            export_row=export_row,
+            score_state=score_state,
+            cv_state=cv_state,
+            job_results=job_results,
+            configured_final_top_n=configured_final_top_n,
+        )
         projected.append(
             {
                 **job_fields,
@@ -14683,6 +14843,11 @@ def _filtered_run_job_rows(
                 "skills": skills,
                 "ai_score": score_state["ai_score"],
                 "score_status": score_state["score_status"],
+                "baseline_rank": ranking_manual["baseline_rank"],
+                "final_rank": ranking_manual["final_rank"],
+                "final_top_n": ranking_manual["final_top_n"],
+                "outside_final_top_n": ranking_manual["outside_final_top_n"],
+                "manual_cv_selection": ranking_manual["manual_cv_selection"],
                 "stage_id": selected_result["stage_id"] if selected_result is not None else None,
                 "status": selected_result["status"] if selected_result is not None else "pending",
                 "outcome_code": outcome_code,
@@ -14714,6 +14879,7 @@ def _filtered_run_job_rows(
                     "download_cv": bool(dict(cv_state.get("capabilities") or {}).get("download_md")),
                     **dict(cv_state.get("capabilities") or {}),
                     "regenerate_cv": bool(job_row["current_cv_version_id"]),
+                    "cv_generate": ranking_manual["can_manual_generate"],
                 },
             }
         )
@@ -14779,6 +14945,7 @@ def _select_run_job_ids(
             "export_by_identity": export_by_identity,
             "usable_cv_job_ids": usable_cv_job_ids,
             "run_payload": export_payload,
+            "run_compatibility": compatibility,
         })
     cv_outcomes = _cv_outcome_totals(
         conn,
@@ -15082,6 +15249,7 @@ def _hydrate_run_job_ids(
     interests = {str(row["run_job_id"]): dict(row) for row in interest_rows}
     if selected_context is not None:
         run_payload = selected_context["run_payload"]
+        run_compatibility = selected_context.get("run_compatibility")
     else:
         run_compatibility = _decode_json_or_none(run_row["compatibility_json"]) if run_row else None
         run_payload = _decode_json_or_none(
@@ -15089,6 +15257,7 @@ def _hydrate_run_job_ids(
             if isinstance(run_compatibility, dict)
             else None
         )
+    configured_final_top_n = _resolve_configured_final_top_n(run_compatibility)
     export_by_identity = _identity_payload_index(
         run_payload.get("results", []) if isinstance(run_payload, dict) else []
     )
@@ -15171,6 +15340,17 @@ def _hydrate_run_job_ids(
                 job_fields[field_name] = value
         bookmark = bookmarks.get(run_job_id)
         interest = interests.get(run_job_id)
+        ranking_manual = _extract_run_job_ranking_and_manual_state(
+            job_row=job_row,
+            job_fields=job_fields,
+            source_snapshot=source_snapshot,
+            canonical=canonical,
+            export_row=export_row,
+            score_state=score_state,
+            cv_state=cv_state,
+            job_results=job_results,
+            configured_final_top_n=configured_final_top_n,
+        )
         projected.append({
             **job_fields,
             "current_cv_version_id": cv_state.get("current_cv_version_id"),
@@ -15186,6 +15366,11 @@ def _hydrate_run_job_ids(
             "source_snapshot": source_snapshot, "skills": skills,
             "ai_score": score_state["ai_score"],
             "score_status": score_state["score_status"],
+            "baseline_rank": ranking_manual["baseline_rank"],
+            "final_rank": ranking_manual["final_rank"],
+            "final_top_n": ranking_manual["final_top_n"],
+            "outside_final_top_n": ranking_manual["outside_final_top_n"],
+            "manual_cv_selection": ranking_manual["manual_cv_selection"],
             "stage_id": selected_result["stage_id"] if selected_result is not None else None,
             "status": selected_result["status"] if selected_result is not None else "pending",
             "outcome_code": selected_result["outcome_code"] if selected_result is not None else None,
@@ -15217,6 +15402,7 @@ def _hydrate_run_job_ids(
                 "download_cv": bool(dict(cv_state.get("capabilities") or {}).get("download_md")),
                 **dict(cv_state.get("capabilities") or {}),
                 "regenerate_cv": bool(job_row["current_cv_version_id"]),
+                "cv_generate": ranking_manual["can_manual_generate"],
                 "review_cv": str(selected_result["status"] if selected_result is not None else "").strip() == "review_required",
             },
             "review_capability": {
@@ -15548,10 +15734,21 @@ def _cv_projection(
             "verdict",
             "revision_count",
             "revision_budget",
+            "manual_selection",
         ):
             if raw_quality_warnings.get(field) is not None:
                 quality_warnings[field] = raw_quality_warnings[field]
     item["quality_warnings"] = quality_warnings
+    input_snapshot_decoded = _decode_json_or_none(item.get("input_snapshot_json"))
+    manual_selection = (
+        raw_quality_warnings.get("manual_selection")
+        if isinstance(raw_quality_warnings, dict) and isinstance(raw_quality_warnings.get("manual_selection"), dict)
+        else input_snapshot_decoded.get("manual_selection")
+        if isinstance(input_snapshot_decoded, dict) and isinstance(input_snapshot_decoded.get("manual_selection"), dict)
+        else None
+    )
+    if manual_selection is not None:
+        item["manual_selection"] = dict(manual_selection)
     evidence_state = (
         str(quality_warnings.get("evidence_state") or "missing")
         if isinstance(quality_warnings, dict)
@@ -15611,7 +15808,7 @@ def _cv_publication_state(
 ) -> dict[str, Any]:
     rows = conn.execute(
         "SELECT version_id, ordinal, generation_status, created_at, content_length, "
-        "content_checksum, quality_warnings_json, pdf_status, pdf_error_code, pdf_error_message, "
+        "content_checksum, quality_warnings_json, input_snapshot_json, pdf_status, pdf_error_code, pdf_error_message, "
         "pdf_content_length, pdf_content_checksum, pdf_content_blob, error_code FROM cv_versions "
         "WHERE run_job_id=? ORDER BY ordinal DESC, created_at DESC, version_id DESC",
         (run_job_id,),
@@ -15681,6 +15878,14 @@ def _cv_publication_state(
             )
         except (OSError, ValueError):
             pass
+    latest_manual_selection = None
+    if rows:
+        latest_quality = _decode_json_or_none(rows[0]["quality_warnings_json"])
+        latest_snapshot = _decode_json_or_none(rows[0]["input_snapshot_json"])
+        if isinstance(latest_quality, dict) and isinstance(latest_quality.get("manual_selection"), dict):
+            latest_manual_selection = dict(latest_quality["manual_selection"])
+        elif isinstance(latest_snapshot, dict) and isinstance(latest_snapshot.get("manual_selection"), dict):
+            latest_manual_selection = dict(latest_snapshot["manual_selection"])
     return {
         "current_cv_version_id": selected_version_id,
         "latest_cv_generation_status": latest_status,
@@ -15697,6 +15902,11 @@ def _cv_publication_state(
         "termination_reason": termination_reason,
         "termination_context": termination_context,
         "last_attempt_error": latest_attempt_error,
+        "manual_selection": (
+            dict(selected_quality["manual_selection"])
+            if isinstance(selected_quality.get("manual_selection"), dict)
+            else latest_manual_selection
+        ),
         "capabilities": {
             "download_md": selected_version_id is not None,
             "download_pdf": selected_pdf_valid,
@@ -17177,6 +17387,146 @@ def get_debug_bundle_availability(
             "action": None,
         }
     return _debug_bundle_projection(run)
+
+
+def record_manual_cv_stage_result(
+    *,
+    run_id: str,
+    run_job_id: str,
+    status: str,
+    outcome_code: str,
+    reason_code: str | None = None,
+    manual_selection: dict[str, Any] | None = None,
+    recommendation: str | None = None,
+    experience_evidence_summary: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Persist Stage 7 cv-generation outcome for a manual selection without altering ranking."""
+    normalized_status = str(status or "").strip()
+    mapped_stage_status = {
+        "generated": JobStageStatus.GENERATED.value,
+        "accepted": JobStageStatus.GENERATED.value,
+        "review_required": JobStageStatus.REVIEW_REQUIRED.value,
+        "not_validated": JobStageStatus.GENERATED.value,
+        "pdf_failed": JobStageStatus.GENERATED.value,
+        "validation_failed": JobStageStatus.REJECTED.value,
+        "generation_failed": JobStageStatus.BLOCKED.value,
+        "persistence_failed": JobStageStatus.BLOCKED.value,
+        "pending": JobStageStatus.PENDING.value,
+        "failed": JobStageStatus.FAILED.value,
+        "blocked": JobStageStatus.BLOCKED.value,
+        "rejected": JobStageStatus.REJECTED.value,
+    }.get(normalized_status)
+    if mapped_stage_status is None:
+        raise ValueError(f"invalid_manual_cv_stage_status:{normalized_status}")
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    evidence: dict[str, Any] = {
+        "skip_is_terminal_rejection": False,
+        "manual_selection": dict(manual_selection or {}),
+    }
+    if recommendation:
+        evidence["recommendation"] = recommendation
+    if experience_evidence_summary:
+        evidence["experience_evidence_summary"] = dict(experience_evidence_summary)
+    with _sqlite_connection(Path(_local_sqlite_path())) as conn:
+        conn.row_factory = sqlite3.Row
+        _ensure_control_plane_schema(conn)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            run_row = conn.execute(
+                "SELECT run_id, total_jobs, passed_jobs, rejected_jobs FROM pipeline_runs WHERE run_id=?",
+                (run_id,),
+            ).fetchone()
+            if run_row is None:
+                raise ValueError("run_not_found")
+            job_row = conn.execute(
+                "SELECT run_job_id FROM run_jobs WHERE run_id=? AND run_job_id=?",
+                (run_id, run_job_id),
+            ).fetchone()
+            if job_row is None:
+                raise ValueError("job_not_found")
+            conn.execute(
+                """INSERT INTO run_job_stage_results (
+                    run_job_id, stage_id, status, outcome_code, reason_code,
+                    evidence_json, started_at, finished_at
+                ) VALUES (?, 'cv-generation', ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(run_job_id, stage_id) DO UPDATE SET
+                    status=excluded.status,
+                    outcome_code=excluded.outcome_code,
+                    reason_code=excluded.reason_code,
+                    evidence_json=excluded.evidence_json,
+                    finished_at=excluded.finished_at,
+                    row_revision=run_job_stage_results.row_revision+1""",
+                (
+                    run_job_id,
+                    mapped_stage_status,
+                    outcome_code,
+                    reason_code,
+                    json.dumps(evidence, sort_keys=True),
+                    now_iso,
+                    None if mapped_stage_status == JobStageStatus.PENDING.value else now_iso,
+                ),
+            )
+            conn.execute(
+                "UPDATE run_jobs SET current_stage_id='cv-generation', row_revision=row_revision+1 WHERE run_job_id=?",
+                (run_job_id,),
+            )
+            counts = conn.execute(
+                """SELECT
+                     SUM(r.status IN ('passed','generated')),
+                     SUM(r.status IN ('rejected','blocked','failed')),
+                     SUM(r.status = 'review_required'),
+                     SUM(r.status = 'skipped'),
+                     COUNT(*)
+                   FROM run_job_stage_results r
+                   JOIN run_jobs j ON j.run_job_id=r.run_job_id
+                   WHERE j.run_id=? AND r.stage_id='cv-generation'""",
+                (run_id,),
+            ).fetchone()
+            conn.execute(
+                """UPDATE run_stage_executions
+                   SET passed_count=?, rejected_count=?, review_required_count=?, skipped_count=?,
+                       progress_completed=MAX(progress_completed, ?), row_revision=row_revision+1
+                   WHERE run_id=? AND stage_id='cv-generation'""",
+                (
+                    int(counts[0] or 0),
+                    int(counts[1] or 0),
+                    int(counts[2] or 0),
+                    int(counts[3] or 0),
+                    int(counts[4] or 0),
+                    run_id,
+                ),
+            )
+            usable_cv_job_ids = _usable_cv_job_ids(conn, run_id)
+            terminal_counts = _terminal_counts_for_run(
+                conn,
+                run_id,
+                usable_cv_job_ids,
+                stored_total=run_row["total_jobs"],
+                stored_passed=run_row["passed_jobs"],
+                stored_rejected=run_row["rejected_jobs"],
+            )
+            conn.execute(
+                """UPDATE pipeline_runs
+                   SET passed_jobs=?, rejected_jobs=?, cvs_generated=?, row_revision=row_revision+1
+                   WHERE run_id=?""",
+                (
+                    terminal_counts["passed"],
+                    terminal_counts["rejected"],
+                    len(usable_cv_job_ids),
+                    run_id,
+                ),
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+    return {
+        "run_id": run_id,
+        "run_job_id": run_job_id,
+        "stage_id": "cv-generation",
+        "status": mapped_stage_status,
+        "outcome_code": outcome_code,
+    }
 
 
 def persist_pipeline_snapshot(

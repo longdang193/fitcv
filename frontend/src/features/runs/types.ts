@@ -220,6 +220,23 @@ export interface RunJobItem {
   ai_score?: number | null;
   score_status?: ScoreStatus | string | null;
   failure_code?: string | null;
+  baseline_rank?: number | null;
+  final_rank?: number | null;
+  final_top_n?: number | null;
+  outside_final_top_n?: boolean;
+  manual_cv_selection?: {
+    selected?: boolean;
+    trigger?: string;
+    reason?: string;
+    actor?: string | null;
+    selected_at?: string;
+    outside_final_top_n?: boolean;
+    configured_final_top_n?: number;
+    baseline_rank?: number | null;
+    final_rank?: number | null;
+    ai_score?: number | null;
+    cv_version_id?: string | null;
+  } | null;
   attributes?: Record<string, unknown>;
   capabilities?: {
     bookmark?: boolean;

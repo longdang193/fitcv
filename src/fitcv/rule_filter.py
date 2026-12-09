@@ -777,7 +777,21 @@ def apply_rule_filters(
                 )
             )
 
+        role_category_text = " ".join(
+            str(job.get(field) or "")
+            for field in ("title", "job_title", "role_category", "employment_category", "experience_level")
+        ).casefold().replace("_", " ")
+        early_career_category = bool(
+            re.search(r"\b(?:student|intern(?:ship)?|entry[ -]+level|graduate)\b", role_category_text)
+        )
         for reason_code, check_fn in checks:
+            if reason_code == "seniority_mismatch" and early_career_category and not check_fn(job, prefs):
+                # Explicit early-career categories outweigh a seniority value
+                # inferred from broad responsibilities; keep that signal diagnostic.
+                marks.append(
+                    _build_rule_filter_mark(reason_code, job, prefs, config)
+                )
+                continue
             if not check_fn(job, prefs):
                 if (
                     reason_code == "missing_fit_context"

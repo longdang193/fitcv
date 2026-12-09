@@ -1972,6 +1972,7 @@ def test_run_pipeline_routes_ranking_directly_to_langgraph_without_cv_analysis(
     mock_store_cv_version: MagicMock,
 ) -> None:
     job = _minimal_job()
+    job["description_complete"] = False
     profile = _minimal_profile()
     config = _minimal_config()
     config["cv"]["workflow"] = {"max_rounds": 2}
@@ -2166,6 +2167,30 @@ def test_direct_generation_rejects_unusable_job_description_before_optional_retr
 
     assert ready == []
     assert [failure["code"] for failure in failures] == ["job_description_unavailable"]
+
+
+def test_direct_generation_accepts_raw_description_when_structured_description_is_missing() -> None:
+    job = {
+        **_minimal_job(),
+        "job_title": "",
+        "required_skills": [],
+        "description": "",
+        "job_description": "",
+        "description_cleaned": "Original source JD: build Python data workflows.",
+        "description_complete": False,
+        "raw_job_fingerprint": "raw-description-fallback",
+        "baseline_fit": 0.8,
+        "baseline_rank": 1,
+        "final_rank": 1,
+        "score_status": "valid",
+    }
+
+    ready, failures = _build_direct_cv_generation_inputs(
+        [job], _minimal_profile(), _minimal_config()
+    )
+
+    assert failures == []
+    assert len(ready) == 1
 
 
 def test_direct_generation_isolates_bad_profile_identity_from_other_ranked_jobs() -> None:

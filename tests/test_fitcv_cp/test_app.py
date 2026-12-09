@@ -5530,7 +5530,17 @@ def test_shortlist_admission_route_returns_complete_decision_envelope(monkeypatc
     app.state.run_store.query_shortlist_admission_decisions_fn = lambda run_id, **kwargs: (
         captured.update(run_id=run_id, **kwargs)
         or {
-            "items": [{"job_identity": "job-a", "admitted": 1, "coverage": {"required": {"ratio": 1.0}}}],
+            "items": [{
+                "job_identity": "job-a",
+                "admitted": 0,
+                "raw_hit_present": 0,
+                "admission_rank": 51,
+                "exclusion_reason": "capacity_exceeded",
+                "shortlist_strategy": "core_pareto_evidence_v1",
+                "eligibility_policy": "requirement_aware_v1",
+                "policy_version": "shortlist_policy_v1",
+                "coverage": {"required": {"ratio": 1.0}},
+            }],
             "total": 1,
             "page": kwargs["page"],
             "page_size": kwargs["page_size"],
@@ -5542,7 +5552,108 @@ def test_shortlist_admission_route_returns_complete_decision_envelope(monkeypatc
     assert response.status_code == 200
     assert captured == {"run_id": "run-1", "page": 1, "page_size": 10, "search": "Data"}
     assert response.json()["data"][0]["coverage"]["required"]["ratio"] == 1.0
+    assert response.json()["data"][0]["exclusion_reason"] == "capacity_exceeded"
+    assert response.json()["data"][0]["raw_hit_present"] == 0
+    assert response.json()["data"][0]["admission_rank"] == 51
+    assert response.json()["data"][0]["eligibility_policy"] == "requirement_aware_v1"
     assert response.json()["meta"]["decision_envelope"] is True
+
+
+def test_shortlist_admission_export_includes_persisted_exclusions_and_scopes_to_run() -> None:
+    from fitcv.pipeline_store import persist_shortlist_admission_ledger
+
+    app = _app()
+    run_id = "run-ledger-export"
+    sqlite_store.insert_run(
+        PipelineRun(
+            run_id=run_id,
+            status=RunStatus.QUEUED,
+            triggered_by="admin",
+            trigger_source="test",
+            jobs_path="data/sample_jobs.json",
+            config_path=".env.yaml",
+            created_at=datetime.datetime.now(datetime.timezone.utc),
+        )
+    )
+    persist_shortlist_admission_ledger(
+        [
+            {
+                "identity": "capacity-job",
+                "job_url": "https://jobs.example.test/capacity",
+                "shortlist_status": "not_admitted",
+                "exclusion_reason": "capacity_exceeded",
+                "raw_hit_present": True,
+                "admission_rank": 3,
+            },
+            {
+                "identity": "miss-job",
+                "job_url": "https://jobs.example.test/miss",
+                "shortlist_status": "not_returned_in_raw_hits",
+                "exclusion_reason": "not_returned_in_raw_hits",
+                "raw_hit_present": False,
+                "admission_rank": None,
+            },
+        ]
+        + [
+            {
+                "identity": f"filler-{index}",
+                "job_url": f"https://jobs.example.test/filler/{index}",
+                "shortlist_status": "shortlist_admitted",
+                "raw_hit_present": True,
+                "admission_rank": index + 1,
+            }
+            for index in range(99)
+        ],
+        {
+            "shortlist_strategy": "core_pareto_evidence_v1",
+            "eligibility_policy": "required_coverage_v2",
+            "policy_version": "policy-7",
+            "evaluation_pool_id": "pool-export",
+        },
+        run_id,
+        {"pipeline": {"vector_search_top_n": 50}},
+    )
+    persist_shortlist_admission_ledger(
+        [
+            {
+                "identity": "foreign-job",
+                "job_url": "https://jobs.example.test/foreign",
+                "shortlist_status": "shortlist_admitted",
+            }
+        ],
+        {},
+        "another-run",
+        {"pipeline": {}},
+    )
+
+    response = TestClient(app).get(f"/runs/{run_id}/shortlist-admissions/export.json")
+
+    assert response.status_code == 200
+    rows = response.json()["items"]
+    assert response.json()["total"] == 101
+    assert len(rows) == 101
+    identities = {row["job_identity"] for row in rows}
+    assert {"capacity-job", "miss-job"} <= identities
+    assert "foreign-job" not in identities
+    by_identity = {row["job_identity"]: row for row in rows}
+    assert (by_identity["capacity-job"]["exclusion_reason"], by_identity["capacity-job"]["raw_hit_present"]) == (
+        "capacity_exceeded",
+        1,
+    )
+    assert (by_identity["miss-job"]["exclusion_reason"], by_identity["miss-job"]["raw_hit_present"]) == (
+        "not_returned_in_raw_hits",
+        0,
+    )
+    assert by_identity["capacity-job"]["admission_rank"] == 3
+    assert (
+        by_identity["capacity-job"]["shortlist_strategy"],
+        by_identity["capacity-job"]["eligibility_policy"],
+        by_identity["capacity-job"]["policy_version"],
+    ) == (
+        "core_pareto_evidence_v1",
+        "required_coverage_v2",
+        "policy-7",
+    )
 
 
 def test_runs_rejects_invalid_page_size_with_machine_error() -> None:
@@ -6493,6 +6604,219 @@ def test_cv_regeneration_enqueue_failure_persists_failed_version() -> None:
     assert updates[0][1]["generation_status"] == "generation_failed"
     assert updates[0][1]["error_code"] == "enqueue_failed"
     assert completed_actions[0]["status"] == "failed"
+
+
+def test_manual_cv_generate_outside_top_n_enqueues_stage7_with_audit_reason() -> None:
+    app = _app()
+    now = datetime.datetime.now(datetime.timezone.utc)
+    run = PipelineRun(
+        run_id="run-manual-1",
+        status=RunStatus.SUCCEEDED,
+        triggered_by="admin",
+        trigger_source="web",
+        jobs_path="data/sample_jobs.json",
+        config_path=".env.yaml",
+        created_at=now,
+        candidate_profile_json=json.dumps({
+            "candidate_profile_id": "prof-1",
+            "revision": "1",
+            "skills": ["Python", "SQL"],
+        }),
+        effective_settings_json=json.dumps({"pipeline": {"final_top_n": 15}}),
+        stage_transition_artifacts_json=json.dumps({
+            "artifacts": {
+                "stages": {
+                    "ranking": {
+                        "output_counts": {"ranked_jobs": 15, "final_top_n": 15},
+                        "ranking_cv_handoff": {
+                            "status": "complete",
+                            "items": [],
+                            "outside_cutoff_items": [
+                                {
+                                    "schema_version": "ranking_cv_handoff_v1",
+                                    "canonical_job_identity": "fp-job-16",
+                                    "job_qualifiers": {"title": "Analytics Engineer"},
+                                    "baseline_rank": 16,
+                                    "baseline_score": 0.68,
+                                    "score_status": "valid",
+                                    "failure_code": None,
+                                    "disposition": "admitted",
+                                    "retry_eligible": False,
+                                    "evidence_ids": [],
+                                    "confirmed_gaps": [],
+                                    "confirmed_unknowns": [],
+                                    "candidate_profile_revision": "1",
+                                    "ranking_order_version": "ai_only_v1",
+                                    "ranking_policy_version": "policy-v1",
+                                    "ranking_contract_version": "ranking_score_v1",
+                                    "source_provenance": {"stage": "ranking", "raw_job_fingerprint": "fp-job-16"},
+                                }
+                            ],
+                        },
+                    }
+                }
+            }
+        }),
+    )
+    app.state.run_store.get_run_fn = lambda run_id: run if run_id == "run-manual-1" else None
+    app.state.run_store.get_run_job_fn = lambda run_id, run_job_id: (
+        {
+            "run_id": run_id,
+            "run_job_id": run_job_id,
+            "source_url": "https://example.com/job-16",
+            "title": "Analytics Engineer",
+            "ai_score": 0.68,
+            "score_status": "valid",
+            "baseline_rank": 16,
+            "final_rank": 16,
+            "final_top_n": 15,
+            "outside_final_top_n": True,
+            "current_cv_version_id": None,
+            "source_snapshot": {
+                "job_url": "https://example.com/job-16",
+                "raw_job_fingerprint": "fp-job-16",
+                "title": "Analytics Engineer",
+                "description": "Build SQL and Python analytics pipelines.",
+            },
+        }
+        if (run_id, run_job_id) == ("run-manual-1", "job-16")
+        else None
+    )
+    app.state.run_store.reserve_idempotent_action_fn = lambda scope, key, fingerprint: {
+        "action_id": "action-manual-1",
+        "status": "queued",
+        "replayed": False,
+        "response": None,
+    }
+    captured_reservations: list[dict[str, Any]] = []
+    app.state.run_store.reserve_cv_regeneration_fn = lambda run_job_id, **kwargs: (
+        captured_reservations.append({"run_job_id": run_job_id, **kwargs})
+        or {
+            "version_id": kwargs["version_id"],
+            "run_job_id": run_job_id,
+            "generation_status": "pending",
+        }
+    )
+
+    with patch("fitcv_cp.app.enqueue_manual_cv_generation_with_job_id", return_value="queue-manual-1") as mock_enqueue:
+        resp = TestClient(app).post(
+            "/runs/run-manual-1/jobs/job-16/cvs/actions/generate",
+            headers={"Idempotency-Key": "manual-1"},
+            json={"reason": "Strong domain overlap with analytics team"},
+        )
+
+    assert resp.status_code == 202
+    data = resp.json()["data"]
+    assert data["action_id"] == "action-manual-1"
+    assert data["status"] == "queued"
+    assert data["queue_job_id"] == "queue-manual-1"
+    assert data["manual_selection"]["selected"] is True
+    assert data["manual_selection"]["reason"] == "Strong domain overlap with analytics team"
+    assert data["manual_selection"]["baseline_rank"] == 16
+    assert data["manual_selection"]["final_rank"] == 16
+    assert captured_reservations[0]["input_snapshot"]["manual_selection"]["reason"] == (
+        "Strong domain overlap with analytics team"
+    )
+    mock_enqueue.assert_called_once()
+
+
+def test_manual_cv_generate_rejects_invalid_inputs_missing_score_and_within_cutoff() -> None:
+    app = _app()
+    now = datetime.datetime.now(datetime.timezone.utc)
+    run = PipelineRun(
+        run_id="run-manual-2",
+        status=RunStatus.SUCCEEDED,
+        triggered_by="admin",
+        trigger_source="web",
+        jobs_path="data/sample_jobs.json",
+        config_path=".env.yaml",
+        created_at=now,
+        candidate_profile_json=json.dumps({"candidate_profile_id": "prof-1", "revision": "1", "skills": ["Python"]}),
+        effective_settings_json=json.dumps({"pipeline": {"final_top_n": 15}}),
+    )
+    jobs_by_id = {
+        "job-unscored": {
+            "run_id": "run-manual-2",
+            "run_job_id": "job-unscored",
+            "source_url": "https://example.com/unscored",
+            "ai_score": None,
+            "score_status": "unscored",
+            "baseline_rank": None,
+            "final_rank": None,
+            "final_top_n": 15,
+            "outside_final_top_n": False,
+            "source_snapshot": {"job_url": "https://example.com/unscored", "raw_job_fingerprint": "fp-u", "description": "Valid desc"},
+        },
+        "job-top-n": {
+            "run_id": "run-manual-2",
+            "run_job_id": "job-top-n",
+            "source_url": "https://example.com/topn",
+            "ai_score": 0.9,
+            "score_status": "valid",
+            "baseline_rank": 3,
+            "final_rank": 3,
+            "final_top_n": 15,
+            "outside_final_top_n": False,
+            "source_snapshot": {"job_url": "https://example.com/topn", "raw_job_fingerprint": "fp-t", "description": "Valid desc"},
+        },
+        "job-no-provenance": {
+            "run_id": "run-manual-2",
+            "run_job_id": "job-no-provenance",
+            "source_url": "",
+            "ai_score": 0.7,
+            "score_status": "valid",
+            "baseline_rank": 16,
+            "final_rank": 16,
+            "final_top_n": 15,
+            "outside_final_top_n": True,
+            "source_snapshot": {"description": "Missing identity and URL"},
+        },
+        "job-valid": {
+            "run_id": "run-manual-2",
+            "run_job_id": "job-valid",
+            "source_url": "https://example.com/valid-16",
+            "ai_score": 0.7,
+            "score_status": "valid",
+            "baseline_rank": 16,
+            "final_rank": 16,
+            "final_top_n": 15,
+            "outside_final_top_n": True,
+            "source_snapshot": {"job_url": "https://example.com/valid-16", "raw_job_fingerprint": "fp-v", "description": "Valid desc"},
+        },
+    }
+    app.state.run_store.get_run_fn = lambda run_id: run if run_id == "run-manual-2" else None
+    app.state.run_store.get_run_job_fn = lambda run_id, run_job_id: jobs_by_id.get(run_job_id)
+
+    client = TestClient(app)
+
+    empty_reason = client.post(
+        "/runs/run-manual-2/jobs/job-valid/cvs/actions/generate",
+        headers={"Idempotency-Key": "k1"},
+        json={"reason": "   "},
+    )
+    assert empty_reason.status_code == 422
+
+    unscored = client.post(
+        "/runs/run-manual-2/jobs/job-unscored/cvs/actions/generate",
+        headers={"Idempotency-Key": "k2"},
+        json={"reason": "Try anyway"},
+    )
+    assert unscored.status_code == 409
+
+    within_cutoff = client.post(
+        "/runs/run-manual-2/jobs/job-top-n/cvs/actions/generate",
+        headers={"Idempotency-Key": "k3"},
+        json={"reason": "Already in top N"},
+    )
+    assert within_cutoff.status_code == 409
+
+    missing_identity = client.post(
+        "/runs/run-manual-2/jobs/job-no-provenance/cvs/actions/generate",
+        headers={"Idempotency-Key": "k4"},
+        json={"reason": "Missing identity"},
+    )
+    assert missing_identity.status_code == 409
+
 
 
 def test_events_and_debug_bundle_not_ready_contract() -> None:

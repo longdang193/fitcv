@@ -4850,3 +4850,199 @@ def test_direct_fit_ineligible_job_is_skipped_not_a_worker_technical_failure() -
 
     assert _stage_handoff_failure(summary) is None
     assert _stage_technical_failure(summary) is None
+
+
+def test_execute_manual_cv_generation_runs_stage7_preserves_ranking_and_persists_audit() -> None:
+    from fitcv.enrich import build_raw_job_fingerprint
+    from fitcv.ranking_contract import build_ranking_cv_handoff
+    from fitcv_cp.worker_job import execute_manual_cv_generation
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    source_job = {
+        "run_job_id": "run-job-16",
+        "job_url": "https://example.com/job-16",
+        "title": "Applied AI Engineer",
+        "company_name": "Acme",
+        "description": "Build applied ML and Python data workflows.",
+        "source": "fixture",
+    }
+    raw_fp = build_raw_job_fingerprint(source_job)["fingerprint"]
+    outside_handoff = build_ranking_cv_handoff(
+        {
+            "canonical_job_identity": raw_fp,
+            "job_qualifiers": {"title": "Applied AI Engineer"},
+            "baseline_rank": 16,
+            "baseline_score": 0.67,
+            "ai_score": 0.67,
+            "baseline_fit": 0.67,
+            "evidence_ids": [],
+            "confirmed_gaps": [],
+            "confirmed_unknowns": [],
+            "score_status": "valid",
+            "disposition": "admitted",
+            "retry_eligible": False,
+            "ranking_order_version": "ai_only_v1",
+            "ranking_policy_version": "policy-v1",
+            "ranking_contract_version": "ranking_score_v1",
+        },
+        candidate_profile_revision="profile-v1",
+        source_provenance={"stage": "ranking", "raw_job_fingerprint": raw_fp},
+    )
+    effective_config = {"pipeline": {"final_top_n": 15}}
+    run = PipelineRun(
+        run_id="run-manual-worker-1",
+        status=RunStatus.SUCCEEDED,
+        triggered_by="admin",
+        trigger_source="web",
+        jobs_path="data/sample_jobs.json",
+        config_path=".env.yaml",
+        created_at=now,
+        candidate_profile_json=json.dumps({
+            "candidate_profile_id": "prof-1",
+            "revision": "profile-v1",
+            "name": "Candidate",
+            "skills": ["Python"],
+        }),
+        effective_settings_json=json.dumps(effective_config),
+        stage_transition_artifacts_json=json.dumps({
+            "artifacts": {
+                "stages": {
+                    "ranking": {
+                        "output_counts": {"ranked_jobs": 15, "final_top_n": 15},
+                        "ranking_cv_handoff": {
+                            "status": "complete",
+                            "items": [],
+                            "outside_cutoff_items": [outside_handoff],
+                        },
+                    }
+                }
+            }
+        }),
+    )
+    pdf_bytes = b"%PDF-1.7\nmanual\n"
+    generation = {
+        "status": "accepted",
+        "outcome": "accepted",
+        "verdict": "PASS",
+        "revision_count": 1,
+        "revision_budget": 3,
+        "termination_reason": "validator_pass",
+        "fit_classification": "stretch",
+        "markdown_final": "# Manual CV\n",
+        "structured_cv_final": {"name": "Candidate"},
+        "cv_generation_input_fingerprint": "manual-fp",
+        "cv_generation_reuse_status": "fresh_compute",
+        "model": "model-1",
+        "trace_id": "trace-manual-1",
+        "render_acceptance": {
+            "render_status": "pass",
+            "renderer_status": "rendered",
+            "page_count": 1,
+            "page_fit_status": "pass",
+            "artifact_checksum": hashlib.sha256(pdf_bytes).hexdigest(),
+            "content_sha256": hashlib.sha256(b"# Manual CV\n").hexdigest(),
+            "template_sha256": "c" * 64,
+            "render_config_fingerprint": "d" * 64,
+            **build_render_proof_identity({"name": "Candidate"}, effective_config),
+            "native_page_geometry": "A4",
+            "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
+        },
+    }
+
+    captured_analysis: list[dict[str, Any]] = []
+
+    def _fake_langgraph(**kwargs):
+        artifact_path = Path(kwargs["artifact_dir"], "attempt-001.pdf")
+        artifact_path.write_bytes(pdf_bytes)
+        generation["render_acceptance"]["artifact_pdf_path"] = str(artifact_path)
+        captured_analysis.append(dict(kwargs["target_record"]))
+        return (
+            {
+                "status": "ready_for_generation",
+                "fit_classification": "stretch",
+                "job_url": source_job["job_url"],
+                "gap_summary": {"confirmed_gaps": []},
+                "requirement_coverage": [],
+            },
+            generation,
+        )
+
+    with patch("fitcv_cp.worker_job.get_run", return_value=run), \
+         patch("fitcv_cp.worker_job.list_run_structured_jobs", return_value=[source_job]), \
+         patch("fitcv_cp.worker_job.reserve_cv_regeneration", return_value={
+             "version_id": "cv-manual-1", "generation_status": "pending", "idempotent_replay": False
+         }), \
+         patch("fitcv_cp.worker_job.update_cv_version", return_value={
+             "generation_status": "generated", "content_checksum": "chk-1"
+         }) as mock_update_version, \
+         patch("fitcv_cp.worker_job.insert_cv_evaluation_row"), \
+         patch("fitcv_cp.worker_job.update_cv_evaluation"), \
+         patch("fitcv_cp.worker_job.insert_cv_review_event"), \
+         patch("fitcv_cp.worker_job.record_manual_cv_stage_result") as mock_record_stage, \
+         patch("fitcv_cp.worker_job._run_langgraph_regeneration", side_effect=_fake_langgraph) as mock_regen, \
+         patch("fitcv_cp.worker_job.append_event") as mock_event:
+        execute_manual_cv_generation(
+            run_id="run-manual-worker-1",
+            run_job_id="run-job-16",
+            job_url=source_job["job_url"],
+            reason="Relevant research engineer overlap",
+            actor="operator",
+            cv_version_id="cv-manual-1",
+            idempotency_key="idem-manual-1",
+            action_id="action-manual-1",
+        )
+
+    mock_regen.assert_called_once()
+    assert mock_regen.call_args.kwargs["ranking_cv_handoff"]["baseline_rank"] == 16
+    assert mock_regen.call_args.kwargs["ranking_cv_handoff"]["baseline_score"] == 0.67
+    assert captured_analysis[0]["manual_selection"]["selected"] is True
+    assert captured_analysis[0]["manual_selection"]["reason"] == "Relevant research engineer overlap"
+    persisted_meta = mock_update_version.call_args_list[-1].kwargs["metadata"]
+    assert persisted_meta["quality_warnings_json"]["manual_selection"]["reason"] == "Relevant research engineer overlap"
+    assert persisted_meta["quality_warnings_json"]["manual_selection"]["baseline_rank"] == 16
+    mock_record_stage.assert_called()
+    event_stages = [call.args[0].stage for call in mock_event.call_args_list]
+    assert "cv_manual_generation_started" in event_stages
+    assert "cv_manual_generation_succeeded" in event_stages
+
+
+def test_execute_manual_cv_generation_rejects_missing_reason_or_invalid_score() -> None:
+    from fitcv_cp.worker_job import execute_manual_cv_generation
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    run = PipelineRun(
+        run_id="run-manual-reject",
+        status=RunStatus.SUCCEEDED,
+        triggered_by="admin",
+        trigger_source="web",
+        jobs_path="data/sample_jobs.json",
+        config_path=".env.yaml",
+        created_at=now,
+        candidate_profile_json=json.dumps({"candidate_profile_id": "prof-1", "revision": "1", "skills": ["Python"]}),
+        effective_settings_json=json.dumps({"pipeline": {"final_top_n": 15}}),
+    )
+
+    with patch("fitcv_cp.worker_job.get_run", return_value=run), \
+         patch("fitcv_cp.worker_job.list_run_structured_jobs", return_value=[{
+             "run_job_id": "run-job-16",
+             "job_url": "https://example.com/job-16",
+             "title": "Applied AI Engineer",
+             "description": "Build ML systems.",
+         }]), \
+         patch("fitcv_cp.worker_job.append_event"):
+        with pytest.raises(ValueError, match="manual_selection_reason_required"):
+            execute_manual_cv_generation(
+                run_id="run-manual-reject",
+                run_job_id="run-job-16",
+                job_url="https://example.com/job-16",
+                reason="  ",
+                actor="operator",
+            )
+        with pytest.raises(ValueError, match="ranking_cv_handoff_missing"):
+            execute_manual_cv_generation(
+                run_id="run-manual-reject",
+                run_job_id="run-job-16",
+                job_url="https://example.com/job-16",
+                reason="Valid reason",
+                actor="operator",
+            )

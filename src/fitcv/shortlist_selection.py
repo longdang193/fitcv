@@ -28,6 +28,8 @@ def _state_for_evidence(item: Mapping[str, Any]) -> str:
     support_status = _norm(item.get("support_status") or item.get("support_state"))
     qualifier_status = _norm(item.get("qualifier_status"))
     status = _norm(item.get("coverage_state") or item.get("shortlist_state") or support_status or item.get("status"))
+    if status in {"transferable", "transferable_support", "transferable_evidence", "relevant_unverified"}:
+        return "P"
     if status == "not_selected" and (
         item.get("verified")
         or item.get("verified_support")
@@ -252,7 +254,9 @@ def assess_requirement_occurrences(
         ]
         states = [_state_for_evidence(item) for item in matches]
         item_failure = failure_derived or any(bool(item.get("failure_derived") or item.get("assessment_failed") or item.get("retrieval_failed")) for item in matches)
-        state = "U" if item_failure else (_combine(states, None) if matches else ("E" if assessment_complete else "U"))
+        # E requires an occurrence-matched, reviewed no-support result. A
+        # missing category adapter or identity mismatch is not such a result.
+        state = "U" if item_failure or not matches else _combine(states, None)
         result = {
             "occurrence_id": occurrence.occurrence_id,
             "category": occurrence.category,
@@ -263,8 +267,12 @@ def assess_requirement_occurrences(
             "provenance": min((_provenance(item) for item in matches), default=0),
             "compound_child": occurrence.occurrence_id in compound_child_ids,
             "failure_derived": item_failure,
-            "assessment_complete": bool(assessment_complete and not item_failure),
-            "retry_eligible": bool((retry_eligible if retry_eligible is not None else not assessment_complete) or item_failure),
+            "assessment_complete": bool(assessment_complete and not item_failure and matches),
+            "retry_eligible": bool(
+                (retry_eligible if retry_eligible is not None else not assessment_complete)
+                or item_failure
+                or not matches
+            ),
         }
         results[occurrence.occurrence_id] = result
         return result
@@ -472,7 +480,15 @@ def build_pareto_fronts(rows: Iterable[Mapping[str, Any]]) -> list[list[dict[str
 def _sort_key(row: Mapping[str, Any]) -> tuple[Any, ...]:
     coverage = row.get("coverage") or row.get("coverage_summary") or {}
     preferred = _ratio(coverage, "preferred")
+    has_positive_core_support = any(
+        int((coverage.get(category) or {}).get("supported") or 0)
+        + int((coverage.get(category) or {}).get("partial") or 0)
+        > 0
+        for category in ("required", "duties")
+        if bool((coverage.get("active_core_mask") or {}).get(category))
+    )
     return (
+        -int(has_positive_core_support),
         -int(coverage.get("evidence_validity_provenance") or 0),
         int(coverage.get("confirmed_critical_gaps") or 0),
         -(preferred if preferred is not None else -1.0),
@@ -568,9 +584,8 @@ def build_requirement_aware_rows(
             rows.append({**dict(job), "canonical_job_identity": identity, "coverage": dict(existing_coverage)})
             continue
         occurrences = build_requirement_occurrences(job, job_identity=identity)
-        job_evidence = evidence_map.get(identity, [])
-        if not job_evidence and isinstance(job.get("requirement_coverage"), list):
-            job_evidence = []
+        job_evidence = list(evidence_map.get(identity, []))
+        if isinstance(job.get("requirement_coverage"), list):
             for item in job.get("requirement_coverage"):
                 if not isinstance(item, Mapping):
                     continue

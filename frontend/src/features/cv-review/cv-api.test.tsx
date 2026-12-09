@@ -9,6 +9,7 @@ import {
   formatQualityLabeledFilename,
   resolveJobCvCapabilities,
   regenerateCvVersion,
+  generateManualCvVersion,
   retryCvPdf,
   fetchCvReviewResource,
   applyCvReviewAction,
@@ -695,5 +696,79 @@ describe("CV Review route and contracts", () => {
     expect(interruptedPendingPdf.pdfAvailable).toBe(false);
     expect(interruptedPendingPdf.retryPdfAvailable).toBe(true);
     expect(interruptedPendingPdf.pdfUnavailableReason).toMatch(/pending.*retry/i);
+  });
+
+  it("exposes generateAvailable only when capabilities.cv_generate is true and no artifacts exist, and posts manual generation with reason", async () => {
+    const outsideEligible = resolveJobCvCapabilities({
+      run_job_id: "job-16",
+      job_id: "job-16",
+      job_url: "https://example.com/16",
+      title: "Outside Cutoff ML Engineer",
+      company: "Acme",
+      current_stage_id: "ranking",
+      status: "rejected",
+      result_bucket: "rejected",
+      ai_score: 0.72,
+      score_status: "valid",
+      final_rank: 16,
+      final_top_n: 15,
+      outside_final_top_n: true,
+      current_cv_version_id: null,
+      capabilities: { cv_generate: true, regenerate_cv: false },
+    });
+    expect(outsideEligible.generateAvailable).toBe(true);
+    expect(outsideEligible.regenerateAvailable).toBe(false);
+
+    const alreadyGenerated = resolveJobCvCapabilities({
+      run_job_id: "job-16-done",
+      job_id: "job-16-done",
+      job_url: "https://example.com/16-done",
+      title: "Outside Cutoff ML Engineer",
+      company: "Acme",
+      current_stage_id: "cv-generation",
+      status: "generated",
+      result_bucket: "passed",
+      current_cv_version_id: "cv-manual-16",
+      capabilities: { cv_generate: true, download_md: true, regenerate_cv: true },
+    });
+    expect(alreadyGenerated.generateAvailable).toBe(false);
+    expect(alreadyGenerated.regenerateAvailable).toBe(true);
+
+    const postSpy = vi.spyOn(apiClient, "post").mockResolvedValue({
+      data: {
+        data: {
+          run_id: "run-1",
+          run_job_id: "job-16",
+          cv_version_id: "cv-manual-16",
+          action_id: "act-manual-16",
+          status: "queued",
+          manual_selection: {
+            selected: true,
+            trigger: "manual_outside_top_n",
+            reason: "Strategic hiring manager outreach",
+            final_rank: 16,
+            baseline_rank: 16,
+            ai_score: 0.72,
+          },
+        },
+      },
+      status: 202,
+    });
+
+    await expect(generateManualCvVersion("run-1", "job-16", "   ")).rejects.toThrow(/reason/i);
+
+    const result = await generateManualCvVersion(
+      "run-1",
+      "job-16",
+      "  Strategic hiring manager outreach  ",
+      "idem-manual-1"
+    );
+    expect(postSpy).toHaveBeenCalledWith(
+      "/runs/run-1/jobs/job-16/cvs/actions/generate",
+      { reason: "Strategic hiring manager outreach" },
+      { idempotencyKey: "idem-manual-1" }
+    );
+    expect(result.status).toBe("queued");
+    expect(result.manual_selection?.reason).toBe("Strategic hiring manager outreach");
   });
 });

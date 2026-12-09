@@ -12,6 +12,8 @@ tags:
   - ci-safe
 """
 
+from typing import Any
+
 import pytest
 import fitcv.ranking as ranking_module
 import fitcv.ranking_contract as ranking_contract
@@ -562,3 +564,145 @@ def test_label_migration_summary_reports_crossings_and_insufficient_evidence() -
         _ranking_v2_policy()["label_migration_gate"],
     )
     assert insufficient["status"] == "insufficient_evidence"
+
+
+def test_execute_ranking_stage_supports_top_30_ai_only_order_and_unrestricted_complementary_evidence() -> None:
+    from contextlib import nullcontext
+    from unittest.mock import MagicMock, patch
+    from fitcv.contracts import validate_stage_6_to_7_handoff
+    from fitcv.pipeline import build_ranking_features
+    from fitcv.pipeline_stage_runner import execute_ranking_stage
+    from fitcv.ranking_contract import AI_ONLY_RANKING_ORDER_VERSION
+
+    shortlist = [
+        {
+            "job_url": f"https://example.com/jobs/{idx}",
+            "raw_job_fingerprint": f"fp-{idx:02d}",
+            "title": "Applied AI Engineer",
+            "required_skills": ["Python", "SQL"],
+            "tech_stack": ["FastAPI"],
+            "responsibilities": ["Collaborate with strategy stakeholders"],
+        }
+        for idx in range(1, 36)
+    ]
+    profile = {
+        "schema_version": "candidate-profile.v2",
+        "name": "Alex Morgan",
+        "_runtime_compatibility": {
+            "candidate_profile_id": "prof-1",
+            "candidate_profile_revision": "rev-1",
+        },
+        "source_documents": [
+            {
+                "id": "doc-1",
+                "origin": "uploaded",
+                "filename": "cv.pdf",
+                "media_type": "application/pdf",
+                "sha256": "a" * 64,
+            }
+        ],
+        "skills": [
+            {"id": "s1", "name": "Python", "origin": "user", "confidence": 1.0, "support_status": "supported", "evidence_refs": ["ev-1"]},
+            {"id": "s2", "name": "SQL", "origin": "user", "confidence": 1.0, "support_status": "supported", "evidence_refs": ["ev-2"]},
+        ],
+        "experiences": [
+            {
+                "id": "exp-1",
+                "role": "Data Analyst",
+                "company": "Acme",
+                "source_refs": [{"document_id": "doc-1"}],
+                "evidence": [
+                    {"id": "ev-2", "kind": "work_achievement", "text": "Built SQL reporting pipelines.", "source_refs": [{"document_id": "doc-1"}]},
+                    {"id": "ev-3", "kind": "work_responsibility", "text": "Collaborated with strategy stakeholders on KPI reviews.", "source_refs": [{"document_id": "doc-1"}]},
+                ],
+            }
+        ],
+        "projects": [
+            {
+                "id": "proj-1",
+                "name": "AI Service",
+                "description": "Serve ML models cleanly.",
+                "business_value": "Reduced inference latency.",
+                "source_refs": [{"document_id": "doc-1"}],
+                "evidence": [
+                    {"id": "ev-1", "kind": "academic_project", "text": "Implemented Python FastAPI inference endpoints.", "source_refs": [{"document_id": "doc-1"}]},
+                ],
+            }
+        ],
+        "education": [],
+        "achievements": [],
+        "certifications": [],
+        "volunteering": [],
+        "languages": [],
+        "role_families": [],
+        "domain_tags": [],
+        "responsibility_themes": [],
+    }
+    config = {
+        "pipeline": {"ai_score_top_n": 50, "final_top_n": 30},
+        "reuse": {"ranking": {"enabled": False}},
+        "ranking_contract": {
+            "ranking_policy": _ranking_v2_policy(),
+            "effective_structured_factor_weights": {
+                "must_have_match": 0.30,
+                "title_relevance": 0.20,
+                "seniority_fit": 0.15,
+                "declared_preference_fit": 0.15,
+                "location_fit": 0.10,
+                "language_fit": 0.10,
+            },
+            "ranking_contract_fingerprint": "rc-fp",
+        },
+        "ranking_policy": _ranking_v2_policy(),
+    }
+    captured_inputs: dict[str, Any] = {}
+
+    def fake_score(jobs: list[dict[str, Any]], *_args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        captured_inputs["ranking_inputs"] = kwargs["ranking_inputs"]
+        rows = []
+        for index, job in enumerate(jobs, start=1):
+            if index == 2:
+                rows.append({"job_url": job["job_url"], "raw_job_fingerprint": job["raw_job_fingerprint"], "ai_score": None, "score_status": "unscored", "failure_code": "provider_failure"})
+            elif index == 4:
+                rows.append({"job_url": job["job_url"], "raw_job_fingerprint": job["raw_job_fingerprint"], "ai_score": None, "score_status": "invalid", "failure_code": "malformed_json"})
+            else:
+                rows.append({"job_url": job["job_url"], "raw_job_fingerprint": job["raw_job_fingerprint"], "ai_score": round(0.95 - (index * 0.01), 4), "score_status": "valid"})
+        return rows
+
+    state: dict[str, Any] = {}
+    with patch("fitcv.pipeline_stage_runner.resolve_llm_routing", return_value=None):
+        execute_ranking_stage(
+            run_id="run-top30",
+            state=state,
+            shortlist=shortlist,
+            candidate_summary="candidate",
+            profile=profile,
+            config=config,
+            final_top_n=30,
+            reporter=None,
+            pipeline_store=MagicMock(),
+            observe_span=lambda *_a, **_k: nullcontext(),
+            set_span_attributes=lambda _a: None,
+            cancellation_check=None,
+            cancellation_error_cls=RuntimeError,
+            ranking_ai_score_reuse_index={},
+            build_ai_score_input_fingerprint=lambda *_a, **_k: {"fingerprint": "fp"},
+            extract_job_url=lambda row: row["job_url"],
+            run_ai_scoring=fake_score,
+            build_ranking_features=build_ranking_features,
+            rank_jobs=rank_jobs,
+            preference_policy_resolver=None,
+        )
+
+    assert len(state["ranked"]) == 30
+    assert [row["final_rank"] for row in state["ranked"]] == list(range(1, 31))
+    assert all(row["baseline_rank"] == row["final_rank"] for row in state["ranked"])
+    assert all(row["ranking_order_version"] == AI_ONLY_RANKING_ORDER_VERSION for row in state["ranked"])
+    assert all(row["score_status"] == "valid" for row in state["ranked"])
+    assert len(state["stage6_to_stage7_handoffs"]) == 30
+    for handoff in state["stage6_to_stage7_handoffs"]:
+        validate_stage_6_to_7_handoff(handoff, profile=profile, final_top_n=30)
+
+    first_identity = "fp:fp-01"
+    assert len(captured_inputs["ranking_inputs"][first_identity]["candidate_evidence"]) == 3
+    assert state["ranking_input_diagnostics_by_identity"][first_identity]["selected_evidence_count"] == 3

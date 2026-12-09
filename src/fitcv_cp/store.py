@@ -156,6 +156,7 @@ class RunStore(Protocol):
     def list_cv_versions(self, run_job_id: str) -> list[dict[str, Any]]: ...
     def list_cv_generation_artifacts(self, *, run_id: str, run_job_id: str) -> list[dict[str, Any]]: ...
     def reserve_cv_regeneration(self, run_job_id: str, **kwargs: Any) -> dict[str, Any]: ...
+    def record_manual_cv_stage_result(self, **kwargs: Any) -> dict[str, Any]: ...
     def update_cv_version(self, version_id: str, **kwargs: Any) -> dict[str, Any]: ...
     def update_cv_evaluation(self, evaluation_id: str, **kwargs: Any) -> dict[str, Any]: ...
     def insert_cv_evaluation_row(self, row: dict[str, Any]) -> dict[str, Any]: ...
@@ -313,6 +314,7 @@ class ControlPlaneStore:
     list_cv_versions_fn: Any | None = None
     list_cv_generation_artifacts_fn: Any | None = None
     reserve_cv_regeneration_fn: Any | None = None
+    record_manual_cv_stage_result_fn: Any | None = None
     update_cv_version_fn: Any | None = None
     update_cv_evaluation_fn: Any | None = None
     insert_cv_evaluation_row_fn: Any | None = None
@@ -1222,6 +1224,13 @@ class ControlPlaneStore:
             self.reserve_cv_regeneration_fn,
             sqlite_store.reserve_cv_regeneration,
             run_job_id,
+            **kwargs,
+        )
+
+    def record_manual_cv_stage_result(self, **kwargs: Any) -> dict[str, Any]:
+        return self._call_dict(
+            self.record_manual_cv_stage_result_fn,
+            sqlite_store.record_manual_cv_stage_result,
             **kwargs,
         )
 

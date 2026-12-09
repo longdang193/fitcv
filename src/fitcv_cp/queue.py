@@ -248,6 +248,70 @@ def _run_inline_cv_regenerate_once_after_delay(
     )
 
 
+def _run_inline_manual_cv_generation(
+    job_id: str,
+    run_id: str,
+    run_job_id: str,
+    job_url: str,
+    reason: str,
+    actor: str,
+    cv_version_id: str | None,
+    idempotency_key: str | None,
+    action_id: str | None,
+) -> None:
+    from fitcv_cp import worker_job  # noqa: F401
+
+    _INLINE_JOB_STATUS[job_id] = "started"
+    try:
+        worker_job.execute_manual_cv_generation(
+            run_id=run_id,
+            run_job_id=run_job_id,
+            job_url=job_url,
+            reason=reason,
+            actor=actor,
+            cv_version_id=cv_version_id,
+            idempotency_key=idempotency_key,
+            action_id=action_id,
+        )
+        _INLINE_JOB_STATUS[job_id] = "finished"
+    except ValueError as exc:
+        if str(exc) == "run_not_found":
+            _INLINE_JOB_STATUS[job_id] = "missing_run"
+            return
+        _INLINE_JOB_STATUS[job_id] = "failed"
+        raise
+    except Exception:
+        _INLINE_JOB_STATUS[job_id] = "failed"
+        raise
+
+
+def _run_inline_manual_cv_generation_after_delay(
+    job_id: str,
+    run_id: str,
+    run_job_id: str,
+    job_url: str,
+    reason: str,
+    actor: str,
+    cv_version_id: str | None,
+    idempotency_key: str | None,
+    action_id: str | None,
+) -> None:
+    delay_seconds = _inline_start_delay_seconds()
+    if delay_seconds > 0:
+        time.sleep(delay_seconds)
+    _run_inline_manual_cv_generation(
+        job_id=job_id,
+        run_id=run_id,
+        run_job_id=run_job_id,
+        job_url=job_url,
+        reason=reason,
+        actor=actor,
+        cv_version_id=cv_version_id,
+        idempotency_key=idempotency_key,
+        action_id=action_id,
+    )
+
+
 def get_queue(redis_url: str = "redis://redis:6379/0") -> Queue:
     normalized = _normalized_redis_url(redis_url)
     queue = _QUEUES_BY_REDIS_URL.get(normalized)
@@ -480,6 +544,51 @@ def enqueue_cv_regenerate_once_with_job_id(
         note=note,
         cv_version_id=cv_version_id,
         parent_cv_version_id=parent_cv_version_id,
+        idempotency_key=idempotency_key,
+        action_id=action_id,
+        job_timeout=1800,
+    )
+    return str(job.id)
+
+
+def enqueue_manual_cv_generation_with_job_id(
+    *,
+    run_id: str,
+    run_job_id: str,
+    job_url: str,
+    reason: str,
+    actor: str,
+    cv_version_id: str | None = None,
+    idempotency_key: str | None = None,
+    action_id: str | None = None,
+    redis_url: str = "redis://redis:6379/0",
+) -> str:
+    """Enqueue a manual Stage 7 CV generation job for a ranked outside-cutoff job."""
+    if _inline_execution_enabled():
+        return _enqueue_inline_after_delay(
+            _run_inline_manual_cv_generation_after_delay,
+            (
+                run_id,
+                run_job_id,
+                job_url,
+                reason,
+                actor,
+                cv_version_id,
+                idempotency_key,
+                action_id,
+            ),
+        )
+    from fitcv_cp import worker_job  # noqa: F401
+
+    q = get_queue(redis_url)
+    job = q.enqueue(
+        worker_job.execute_manual_cv_generation,
+        run_id=run_id,
+        run_job_id=run_job_id,
+        job_url=job_url,
+        reason=reason,
+        actor=actor,
+        cv_version_id=cv_version_id,
         idempotency_key=idempotency_key,
         action_id=action_id,
         job_timeout=1800,

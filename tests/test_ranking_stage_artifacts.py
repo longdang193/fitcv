@@ -251,3 +251,89 @@ def test_ranking_stage_reuses_analysis_handoff_instead_of_rebuilding_it() -> Non
     )
 
     assert block["ranking_cv_handoff"]["items"][0] == {**handoff, "handoff_status": "complete"}
+
+
+def test_ranking_stage_persists_outside_cutoff_handoffs_without_changing_top_n() -> None:
+    top_row = {
+        "raw_job_fingerprint": "job-1",
+        "job_url": "https://example.test/job-1",
+        "title": "Top Role",
+        "ai_score": 0.9,
+        "baseline_fit": 0.9,
+        "baseline_rank": 1,
+        "final_rank": 1,
+        "score_status": "valid",
+        "source_provenance": {"stage": "ranking"},
+        "ranking_order_version": "order-v1",
+        "ranking_policy_version": "policy-v1",
+    }
+    outside_row = {
+        "raw_job_fingerprint": "job-2",
+        "job_url": "https://example.test/job-2",
+        "title": "Outside Cutoff Role",
+        "ai_score": 0.72,
+        "baseline_fit": 0.72,
+        "baseline_rank": 2,
+        "final_rank": 2,
+        "score_status": "valid",
+        "job_qualifiers": {"title": "Outside Cutoff Role"},
+        "canonical_evidence_ids": ["ev-1"],
+        "confirmed_gaps": [],
+        "confirmed_unknowns": [],
+        "source_provenance": {"stage": "ranking"},
+        "ranking_order_version": "order-v1",
+        "ranking_policy_version": "policy-v1",
+    }
+    invalid_row = {
+        "raw_job_fingerprint": "job-3",
+        "job_url": "https://example.test/job-3",
+        "title": "Unscored Role",
+        "ai_score": None,
+        "baseline_fit": None,
+        "baseline_rank": None,
+        "score_status": "unscored",
+        "failure_code": "timeout",
+    }
+    block = build_ranking_stage_block(
+        ranking_reached=True,
+        ai_scores=[top_row, outside_row, invalid_row],
+        ranking_inputs=[top_row, outside_row, invalid_row],
+        ranked=[top_row],
+        ranked_urls={top_row["job_url"]},
+        final_top_n=1,
+        ranking_fit_distribution={"strong": 2},
+        ranking_quality_metrics={},
+        ranking_reuse_metrics={},
+        ranking_prompt_provenance={
+            "prompt_id": "p",
+            "prompt_version": "v",
+            "template_path": "t",
+            "prompt_customized": False,
+            "prompt_replacement_sha256": None,
+            "prompt_replacement_char_count": 0,
+        },
+        ranking_policy={"policy_version": "policy-v1"},
+        ranking_contract={"ranking_order_version": "order-v1"},
+        legacy_checkpoint_adaptation_count=0,
+        zero_weight_features=[],
+        contributing_features=["holistic_ai_fit"],
+        profile={"revision": "profile-1"},
+        config={},
+        stage_block_builder=_stage_block,
+        stage_block_not_reached_builder=lambda stage: {"stage": stage},
+        sample_rows_builder=lambda rows, builder: [built for row in rows if (built := builder(row))],
+        ranking_row_sample_builder=lambda current: {"job_url": current["job_url"]},
+        extract_job_url=lambda current: current["job_url"],
+        ai_score_model_resolver=lambda config: "model",
+        effective_preferences_resolver=lambda profile, config: {},
+    )
+
+    assert block["selected_ranking_identities"] == ["job-1"]
+    assert len(block["ranking_cv_handoff"]["items"]) == 1
+    outside_items = block["ranking_cv_handoff"]["outside_cutoff_items"]
+    assert len(outside_items) == 1
+    assert outside_items[0]["canonical_job_identity"] == "job-2"
+    assert outside_items[0]["baseline_rank"] == 2
+    assert outside_items[0]["baseline_score"] == 0.72
+    assert outside_items[0]["handoff_status"] == "complete"
+    assert block["ranking_cv_handoff"]["outside_cutoff_references"]["job-2"] == outside_items[0]["handoff_fingerprint"]

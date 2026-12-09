@@ -215,6 +215,7 @@ export interface ResolvedJobCvCapabilities {
   zipAvailable: boolean;
   retryPdfAvailable: boolean;
   regenerateAvailable: boolean;
+  generateAvailable: boolean;
   mdUnavailableReason?: string;
   pdfUnavailableReason?: string;
   zipUnavailableReason?: string;
@@ -321,6 +322,11 @@ export function resolveJobCvCapabilities(job: RunJobItem): ResolvedJobCvCapabili
       ? caps.regenerate
       : hasAnyArtifacts;
 
+  const generateAvailable =
+    typeof caps.cv_generate === "boolean"
+      ? caps.cv_generate && !hasAnyArtifacts && !hasVersion && !isActivelyGenerating
+      : false;
+
   return {
     hasVersion,
     hasAnyArtifacts,
@@ -329,6 +335,7 @@ export function resolveJobCvCapabilities(job: RunJobItem): ResolvedJobCvCapabili
     zipAvailable,
     retryPdfAvailable,
     regenerateAvailable,
+    generateAvailable,
     mdUnavailableReason: mdAvailable
       ? undefined
       : !hasVersion && isReviewRequired
@@ -384,6 +391,35 @@ export async function regenerateCvVersion(
   const res = await apiClient.post<{ data: CvRegenerateResponseData } | CvRegenerateResponseData>(
     `/runs/${encodeURIComponent(runId)}/jobs/${encodeURIComponent(runJobId)}/cvs/actions/regenerate`,
     { parent_cv_version_id: parentCvVersionId || null },
+    { idempotencyKey: key }
+  );
+  return unwrapData(res.data);
+}
+
+export interface ManualCvGenerateResponseData extends CvRegenerateResponseData {
+  manual_selection?: Record<string, unknown>;
+}
+
+/**
+ * Trigger direct Stage 7 CV generation for a ranked job outside final_top_n
+ * without altering ranking order or AI score.
+ */
+export async function generateManualCvVersion(
+  runId: string,
+  runJobId: string,
+  reason: string,
+  idempotencyKey?: string
+): Promise<ManualCvGenerateResponseData> {
+  const trimmedReason = String(reason || "").trim();
+  if (!trimmedReason) {
+    throw new Error("A non-empty reason is required to manually generate a CV.");
+  }
+  const key = idempotencyKey || crypto.randomUUID();
+  const res = await apiClient.post<
+    { data: ManualCvGenerateResponseData } | ManualCvGenerateResponseData
+  >(
+    `/runs/${encodeURIComponent(runId)}/jobs/${encodeURIComponent(runJobId)}/cvs/actions/generate`,
+    { reason: trimmedReason },
     { idempotencyKey: key }
   );
   return unwrapData(res.data);

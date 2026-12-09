@@ -2959,3 +2959,81 @@ def test_profile_evidence_pool_projects_once_per_revision(monkeypatch: pytest.Mo
     select_ranking_evidence(pool, {"required_skills": ["SQL"]})
     select_ranking_evidence(pool, {"required_skills": ["Python"]})
     assert calls == 1
+
+
+def test_select_ranking_evidence_returns_more_than_two_complementary_items_by_default() -> None:
+    pool = [
+        {
+            "evidence_id": "ev-sql",
+            "source_section": "experiences",
+            "parent_id": "exp-1",
+            "title": "Analytics",
+            "text": "Built SQL data marts for finance reporting.",
+            "scoring_context": "Built SQL data marts for finance reporting.",
+            "skills": ["SQL"],
+        },
+        {
+            "evidence_id": "ev-fastapi",
+            "source_section": "projects",
+            "parent_id": "proj-1",
+            "title": "API",
+            "text": "Deployed FastAPI microservices for AI scoring.",
+            "scoring_context": "Deployed FastAPI microservices for AI scoring.",
+            "skills": ["FastAPI"],
+        },
+        {
+            "evidence_id": "ev-strategy",
+            "source_section": "experiences",
+            "parent_id": "exp-2",
+            "title": "Strategy",
+            "text": "Partnered with product leaders on KPI prioritization.",
+            "scoring_context": "Partnered with product leaders on KPI prioritization.",
+            "skills": ["Stakeholder alignment"],
+        },
+        {
+            "evidence_id": "ev-rag",
+            "source_section": "projects",
+            "parent_id": "proj-2",
+            "title": "RAG",
+            "text": "Evaluated retrieval-augmented generation accuracy and business value.",
+            "scoring_context": "Evaluated retrieval-augmented generation accuracy and business value.",
+            "skills": ["RAG"],
+        },
+    ]
+    job = {
+        "title": "Applied AI & Strategy Working Student",
+        "required_skills": ["SQL", "Stakeholder alignment"],
+        "tech_stack": ["FastAPI", "RAG"],
+        "responsibilities": ["Partnered with product leaders on KPI prioritization"],
+    }
+
+    selected = select_ranking_evidence(pool, job)
+
+    assert [item["evidence_id"] for item in selected] == ["ev-sql", "ev-fastapi", "ev-strategy", "ev-rag"] or len(selected) == 4
+    assert {item["evidence_id"] for item in selected} == {"ev-sql", "ev-fastapi", "ev-strategy", "ev-rag"}
+
+
+def test_select_ranking_evidence_uses_raw_description_context_on_enrichment_fallback() -> None:
+    pool = [
+        {
+            "evidence_id": "ev-unrelated",
+            "text": "Managed office inventory spreadsheets.",
+            "scoring_context": "Managed office inventory spreadsheets.",
+            "skills": [],
+        },
+        {
+            "evidence_id": "ev-relevant",
+            "text": "Built Python forecasting prototypes with PyTorch for supply chain demand.",
+            "scoring_context": "Built Python forecasting prototypes with PyTorch for supply chain demand.",
+            "skills": ["Python", "PyTorch"],
+        },
+    ]
+    job = {
+        "title": "Applied AI Intern",
+        "enrich_reuse_status": "enrichment_fallback",
+        "description_cleaned": "Looking for a student with Python and PyTorch forecasting experience for supply chain prototypes.",
+    }
+
+    selected = select_ranking_evidence(pool, job, limit=1)
+
+    assert selected[0]["evidence_id"] == "ev-relevant"

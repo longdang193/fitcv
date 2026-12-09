@@ -41,6 +41,7 @@ import {
   downloadCvVersion,
   downloadCvPdf,
   downloadJobCvArchive,
+  generateManualCvVersion,
   regenerateCvVersion,
   retryCvPdf,
   resolveJobCvCapabilities,
@@ -431,6 +432,9 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
   const [regenerateJob, setRegenerateJob] = useState<RunJobItem | null>(null);
   const [regeneratePrompt, setRegeneratePrompt] = useState("");
   const [regenerating, setRegenerating] = useState(false);
+  const [manualGenerateJob, setManualGenerateJob] = useState<RunJobItem | null>(null);
+  const [manualGenerateReason, setManualGenerateReason] = useState("");
+  const [manualGenerating, setManualGenerating] = useState(false);
   const [retryingPdfIds, setRetryingPdfIds] = useState<Record<string, boolean>>({});
   const [pdfRetryErrors, setPdfRetryErrors] = useState<Record<string, string>>({});
   const [cvDownloadErrors, setCvDownloadErrors] = useState<Record<string, string>>({});
@@ -1669,6 +1673,45 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
     }
   };
 
+  // Open Manual Generate Dialog (outside Top N)
+  const handleOpenManualGenerate = (job: RunJobItem) => {
+    setManualGenerateJob(job);
+    setManualGenerateReason("");
+  };
+
+  // Confirm Manual Generate
+  const handleConfirmManualGenerate = async () => {
+    if (!manualGenerateJob) return;
+    const trimmedReason = manualGenerateReason.trim();
+    if (!trimmedReason) return;
+    setManualGenerating(true);
+    try {
+      await generateManualCvVersion(runId, manualGenerateJob.run_job_id, trimmedReason);
+      notificationStore.notify({
+        dedupe: "cv:manual-gen:" + manualGenerateJob.run_job_id,
+        type: "success",
+        title: "Manual CV Generation Queued",
+        message: "Stage 7 CV generation started for " + manualGenerateJob.title + " without altering ranking.",
+      });
+      setManualGenerateJob(null);
+      setManualGenerateReason("");
+      invalidateCvPopulationCache();
+      await loadRunDetail(false, detailSessionRef.current, { skipJobsRefreshOnStageChange: true });
+      if (mountedRef.current) {
+        await loadJobsRef.current(undefined, undefined, false, { forceRefreshPopulation: true });
+      }
+    } catch (err: any) {
+      notificationStore.notify({
+        dedupe: "cv:manual-gen:err:" + manualGenerateJob.run_job_id,
+        type: "error",
+        title: "Manual CV Generation Failed",
+        message: err.message || "Could not queue manual CV generation.",
+      });
+    } finally {
+      setManualGenerating(false);
+    }
+  };
+
   // Helper to extract application URL safely
   const getJobApplicationUrl = (item: RunJobItem): string => {
     const rawUrl =
@@ -2521,6 +2564,20 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
                                     </button>
                                   </div>
 
+                                  {/* Manual CV Generation outside Top N (when CV action strip is hidden) */}
+                                  {!showCvRowActions && cvCaps.generateAvailable && (
+                                    <div className="job-action-row" role="group" aria-label={`Manual CV actions for ${jobTitle}`}>
+                                      <button
+                                        type="button"
+                                        className="small-action small-action-secondary"
+                                        onClick={() => handleOpenManualGenerate(item)}
+                                        aria-label={`Generate CV for ${jobTitle}`}
+                                      >
+                                        Generate CV
+                                      </button>
+                                    </div>
+                                  )}
+
                                   {/* CV Actions */}
                                   {showCvRowActions && (
                                     <>
@@ -2648,6 +2705,16 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
                                             aria-label={`Regenerate CV for ${jobTitle}`}
                                           >
                                             Regenerate CV
+                                          </button>
+                                        )}
+                                        {cvCaps.generateAvailable && (
+                                          <button
+                                            type="button"
+                                            className="small-action small-action-secondary"
+                                            onClick={() => handleOpenManualGenerate(item)}
+                                            aria-label={`Generate CV for ${jobTitle}`}
+                                          >
+                                            Generate CV
                                           </button>
                                         )}
                                       </div>
@@ -2851,6 +2918,51 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
             placeholder="Focus on data engineering and Python architecture experience..."
             value={regeneratePrompt}
             onChange={(e) => setRegeneratePrompt(e.target.value)}
+          />
+        </div>
+      </Dialog>
+
+      {/* Manual Stage 7 CV Generation Dialog (outside final Top N) */}
+      <Dialog
+        open={manualGenerateJob !== null}
+        onClose={() => setManualGenerateJob(null)}
+        title={manualGenerateJob ? "Generate CV for " + manualGenerateJob.title : "Generate CV"}
+        description={
+          manualGenerateJob
+            ? `Runs Stage 7 CV generation directly for rank #${
+                manualGenerateJob.final_rank ?? manualGenerateJob.baseline_rank ?? "?"
+              }${
+                manualGenerateJob.final_top_n ? ` (outside Top ${manualGenerateJob.final_top_n})` : ""
+              }. Authoritative AI score and ranking order stay unchanged.`
+            : undefined
+        }
+        footer={
+          <div style={{ display: "flex", gap: 10, justifyContent: "flex-end", width: "100%" }}>
+            <Button variant="secondary" onClick={() => setManualGenerateJob(null)} disabled={manualGenerating}>
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              onClick={handleConfirmManualGenerate}
+              disabled={!manualGenerateReason.trim() || manualGenerating}
+              loading={manualGenerating}
+            >
+              Generate CV
+            </Button>
+          </div>
+        }
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <label htmlFor="manualCvReasonInput" style={{ fontWeight: 600, fontSize: 13 }}>
+            Reason for manual selection (required)
+          </label>
+          <textarea
+            id="manualCvReasonInput"
+            rows={3}
+            placeholder="Explain why you want a tailored CV for this job outside Top N..."
+            value={manualGenerateReason}
+            onChange={(e) => setManualGenerateReason(e.target.value)}
+            style={{ width: "100%", padding: 8, borderRadius: 6, border: "1px solid var(--border)" }}
           />
         </div>
       </Dialog>

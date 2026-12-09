@@ -711,16 +711,18 @@ def build_ranking_stage_block(
         or RANKING_SCORE_CONTRACT_VERSION
     ).strip()
     profile_revision = runtime_profile_value(profile, "revision") if isinstance(profile, dict) else None
-    handoff_items: list[dict[str, Any]] = []
-    handoff_references: dict[str, str | None] = {}
-    for row in ranked:
-        identity = str(
+
+    def _row_identity(row: dict[str, Any]) -> str:
+        return str(
             row.get("canonical_job_identity")
             or row.get("job_identity")
             or row.get("raw_job_fingerprint")
             or extract_job_url(row)
             or ""
         ).strip()
+
+    def _resolve_handoff_for_row(row: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        identity = _row_identity(row)
         provided_handoff = (ranking_cv_handoffs_by_identity or {}).get(identity)
         if isinstance(provided_handoff, dict):
             try:
@@ -728,22 +730,19 @@ def build_ranking_stage_block(
                 handoff_fingerprint = str(provided_handoff.get("handoff_fingerprint") or "")
                 if handoff_fingerprint != ranking_cv_handoff_sha256(canonical_handoff):
                     raise ValueError("ranking_cv_handoff_fingerprint_mismatch")
-                handoff = {
+                return identity, {
                     **canonical_handoff,
                     "handoff_fingerprint": handoff_fingerprint,
                     "handoff_status": "complete",
                 }
             except (TypeError, ValueError) as exc:
-                handoff = {
+                return identity, {
                     "schema_version": RANKING_CV_HANDOFF_VERSION,
                     "handoff_status": "incomplete",
                     "canonical_job_identity": identity or None,
                     "missing_fields": [str(exc)],
                     "handoff_fingerprint": None,
                 }
-            handoff_references[identity] = handoff.get("handoff_fingerprint")
-            handoff_items.append(handoff)
-            continue
         provenance = row.get("source_provenance") or row.get("provenance")
         if not isinstance(provenance, dict):
             provenance = {
@@ -762,16 +761,21 @@ def build_ranking_stage_block(
                 source_provenance=provenance,
             )
             handoff["handoff_status"] = "complete"
-            handoff_references[identity] = handoff["handoff_fingerprint"]
+            return identity, handoff
         except (TypeError, ValueError) as exc:
-            handoff = {
+            return identity, {
                 "schema_version": RANKING_CV_HANDOFF_VERSION,
                 "handoff_status": "incomplete",
                 "canonical_job_identity": identity or None,
                 "missing_fields": [str(exc)],
                 "handoff_fingerprint": None,
             }
-            handoff_references[identity] = None
+
+    handoff_items: list[dict[str, Any]] = []
+    handoff_references: dict[str, str | None] = {}
+    for row in ranked:
+        identity, handoff = _resolve_handoff_for_row(row)
+        handoff_references[identity] = handoff.get("handoff_fingerprint")
         handoff_items.append(handoff)
     handoff_status = (
         "complete"
@@ -780,16 +784,23 @@ def build_ranking_stage_block(
         if handoff_items
         else "not_available"
     )
-    selected_ranking_identities = [
-        str(
-            row.get("canonical_job_identity")
-            or row.get("job_identity")
-            or row.get("raw_job_fingerprint")
-            or extract_job_url(row)
-            or ""
-        ).strip()
-        for row in ranked
-    ]
+    selected_ranking_identities = [_row_identity(row) for row in ranked]
+    selected_identity_set = {identity for identity in selected_ranking_identities if identity}
+    outside_cutoff_items: list[dict[str, Any]] = []
+    outside_cutoff_references: dict[str, str | None] = {}
+    for row in ranking_inputs:
+        identity = _row_identity(row)
+        row_url = extract_job_url(row)
+        if (identity and identity in selected_identity_set) or (row_url and row_url in ranked_urls):
+            continue
+        if normalize_score_state(row)["score_status"] != "valid":
+            continue
+        baseline_rank = row.get("baseline_rank")
+        if isinstance(baseline_rank, bool) or not isinstance(baseline_rank, int) or baseline_rank < 1:
+            continue
+        resolved_identity, outside_handoff = _resolve_handoff_for_row(row)
+        outside_cutoff_references[resolved_identity] = outside_handoff.get("handoff_fingerprint")
+        outside_cutoff_items.append(outside_handoff)
     block = stage_block_builder(
         stage_id="ranking",
         status=ranking_status,
@@ -871,6 +882,7 @@ def build_ranking_stage_block(
         "status": handoff_status,
         "items": handoff_items,
         "references": handoff_references,
+        **({"outside_cutoff_items": outside_cutoff_items, "outside_cutoff_references": outside_cutoff_references} if outside_cutoff_items else {}),
     }
     block["selected_ranking_identities"] = selected_ranking_identities
     evidence_personalization = (

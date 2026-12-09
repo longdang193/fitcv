@@ -336,3 +336,62 @@ def test_pipeline_resume_entrypoint_applies_matrix_boundary_and_stops_on_conflic
             run_id="run-resume",
             config={"resume_inputs": _current()},
         )
+
+
+def test_stage6_handoff_allows_outside_cutoff_only_with_manual_selection_and_reason():
+    profile = {"candidate_profile_id": "candidate-1", "revision": "r1"}
+    job = {
+        **_job(),
+        "baseline_rank": 16,
+        "final_rank": 16,
+        "ai_score": 0.64,
+        "manual_selection": {
+            "selected": True,
+            "reason": "Strong domain overlap with target analytics team",
+            "actor": "operator",
+            "outside_final_top_n": True,
+            "configured_final_top_n": 15,
+        },
+    }
+    payload = build_stage_6_to_7_handoff(job, profile=profile)
+    assert payload["manual_selection"]["selected"] is True
+    assert payload["manual_selection"]["reason"] == "Strong domain overlap with target analytics team"
+    validated = validate_stage_6_to_7_handoff(payload, job=job, profile=profile, final_top_n=15)
+    assert validated["final_rank"] == 16
+    assert validated["manual_selection"]["reason"] == "Strong domain overlap with target analytics team"
+
+
+@pytest.mark.parametrize(
+    "manual_selection,expected_error",
+    [
+        (None, "handoff_final_rank_invalid"),
+        ({"selected": True, "reason": "   "}, "handoff_manual_selection_reason_missing"),
+        ({"selected": False, "reason": "Ignored"}, "handoff_final_rank_invalid"),
+    ],
+)
+def test_stage6_handoff_rejects_outside_cutoff_without_valid_manual_selection(
+    manual_selection, expected_error
+):
+    profile = {"candidate_profile_id": "candidate-1", "revision": "r1"}
+    job = {
+        **_job(),
+        "baseline_rank": 16,
+        "final_rank": 16,
+        **({"manual_selection": manual_selection} if manual_selection is not None else {}),
+    }
+    payload = build_stage_6_to_7_handoff(job, profile=profile)
+    with pytest.raises(ValueError, match=expected_error):
+        validate_stage_6_to_7_handoff(payload, job=job, profile=profile, final_top_n=15)
+
+
+def test_stage6_handoff_rejects_manual_selection_for_job_inside_top_n():
+    profile = {"candidate_profile_id": "candidate-1", "revision": "r1"}
+    job = {
+        **_job(),
+        "baseline_rank": 2,
+        "final_rank": 2,
+        "manual_selection": {"selected": True, "reason": "Operator preference"},
+    }
+    payload = build_stage_6_to_7_handoff(job, profile=profile)
+    with pytest.raises(ValueError, match="handoff_final_rank_invalid"):
+        validate_stage_6_to_7_handoff(payload, job=job, profile=profile, final_top_n=15)

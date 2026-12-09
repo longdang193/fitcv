@@ -107,6 +107,58 @@ def test_requirement_aware_shortlist_assesses_full_pool_before_compact_selection
     assert state["shortlist_diagnostics"]["assessment_fingerprint"]
 
 
+def test_requirement_aware_shortlist_consumes_verified_responsibility_support(monkeypatch) -> None:
+    monkeypatch.setattr(
+        pipeline_stage_runner,
+        "build_evidence_projection",
+        lambda profile: {"items": [{"evidence_id": "ev-responsibility"}], "fingerprint": "projection-1"},
+    )
+    monkeypatch.setattr(
+        pipeline_stage_runner,
+        "retrieve_evidence_bundle",
+        lambda *args, **kwargs: {
+            "assessment_candidates": [{"evidence_id": "ev-responsibility"}],
+            "responsibility_support": {"pool": {"resp-1": ["ev-responsibility"]}},
+        },
+    )
+
+    admitted, *_ = pipeline_stage_runner._execute_requirement_aware_shortlist_stage(
+        run_id="run-responsibility-support",
+        state={},
+        profile={"revision": "profile-1"},
+        passed_jobs=[
+            {
+                "job_url": "https://example.test/responsibility-support",
+                "requirement_occurrences": [
+                    {
+                        "occurrence_id": "duties-1",
+                        "source_requirement_id": "resp-1",
+                        "category": "duties",
+                        "source_wording": "Coordinate project stakeholders",
+                    }
+                ],
+            }
+        ],
+        config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}},
+        reporter=None,
+        pipeline_store=type(
+            "Store",
+            (),
+            {
+                "store_shortlist": lambda self, rows, config: None,
+                "store_shortlist_admission_ledger": lambda self, rows, diagnostics, run_id, config: None,
+            },
+        )(),
+        set_span_attributes=lambda attributes: None,
+    )
+
+    coverage = admitted[0]["coverage"]
+    assert coverage["duties"]["supported"] == 1
+    assert coverage["duties"]["ratio"] == 1.0
+    assert coverage["states"][0]["state"] == "S"
+    assert coverage["states"][0]["evidence_ids"] == ["ev-responsibility"]
+
+
 def test_requirement_aware_shortlist_display_selection_does_not_change_assessment(monkeypatch) -> None:
     job = {
         "job_url": "https://example.test/display-independent",

@@ -253,6 +253,21 @@ def _execute_requirement_aware_shortlist_stage(
                             },
                         }
                     )
+            responsibility_support = dict(bundle.get("responsibility_support") or {})
+            for requirement_id, evidence_ids in dict(responsibility_support.get("pool") or {}).items():
+                for evidence_id in evidence_ids:
+                    rows.append(
+                        {
+                            "occurrence_id": str(requirement_id),
+                            "requirement_id": str(requirement_id),
+                            "source_requirement_id": str(requirement_id),
+                            "support_status": "supported",
+                            "qualifier_status": "verified",
+                            "evidence_id": str(evidence_id),
+                            "reviewed": True,
+                            "provenance_grade": 2,
+                        }
+                    )
             evidence_by_job[identity] = rows
             job["_assessment_complete"] = True
             job["_failure_derived"] = False
@@ -951,7 +966,7 @@ def execute_ranking_stage(
             selected_evidence = select_ranking_evidence(
                 profile_evidence_pool,
                 shortlisted_job,
-                limit=2,
+                limit=None,
                 semantic_policy=semantic_policy,
             )
             ranking_profile = {**profile, "_projected_evidence_pool": selected_evidence}
@@ -1503,6 +1518,21 @@ def _execute_requirement_aware_shortlist_stage(
                                 )
                                 if item.get(key) not in (None, "")
                             },
+                        }
+                    )
+            responsibility_support = dict(bundle.get("responsibility_support") or {})
+            for requirement_id, evidence_ids in dict(responsibility_support.get("pool") or {}).items():
+                for evidence_id in evidence_ids:
+                    rows.append(
+                        {
+                            "occurrence_id": str(requirement_id),
+                            "requirement_id": str(requirement_id),
+                            "source_requirement_id": str(requirement_id),
+                            "support_status": "supported",
+                            "qualifier_status": "verified",
+                            "evidence_id": str(evidence_id),
+                            "reviewed": True,
+                            "provenance_grade": 2,
                         }
                     )
             evidence_by_job[identity] = rows

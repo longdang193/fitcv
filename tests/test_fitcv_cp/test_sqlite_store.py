@@ -75,6 +75,10 @@ def test_query_shortlist_admission_decisions_returns_admitted_and_excluded_rows(
                 "shortlist_status": "not_admitted",
                 "admission_rank": 2,
                 "exclusion_reason": "capacity_exceeded",
+                "raw_hit_present": False,
+                "shortlist_strategy": "core_pareto_evidence_v1",
+                "eligibility_policy": "requirement_aware_v1",
+                "policy_version": "shortlist_policy_v1",
                 "coverage": {"required": {"ratio": 0.5}},
                 "evaluation_pool_id": "pool-1",
             },
@@ -90,6 +94,9 @@ def test_query_shortlist_admission_decisions_returns_admitted_and_excluded_rows(
     assert [item["job_identity"] for item in result["items"]] == ["job-a", "job-b"]
     assert result["items"][0]["coverage"]["required"]["ratio"] == 1.0
     assert result["items"][1]["exclusion_reason"] == "capacity_exceeded"
+    assert result["items"][1]["raw_hit_present"] == 0
+    assert result["items"][1]["admission_rank"] == 2
+    assert result["items"][1]["eligibility_policy"] == "requirement_aware_v1"
 
 
 def test_local_cancel_terminalizes_unclaimed_and_awaiting_runs() -> None:
@@ -9475,3 +9482,153 @@ def test_run_job_publishes_latest_usable_quality_after_a_later_failed_attempt() 
     assert preserved["latest_cv_attempt_status"] == "generation_failed"
     assert preserved["content_quality"] == "review_required"
     assert preserved["last_attempt_error"] == "composer_unavailable"
+
+
+def test_run_job_projection_exposes_outside_cutoff_capability_and_manual_selection_audit() -> None:
+    run_id = "run-manual-projection"
+    run = PipelineRun(
+        run_id=run_id,
+        status=RunStatus.SUCCEEDED,
+        triggered_by="admin",
+        trigger_source="web",
+        jobs_path="data/jobs.json",
+        config_path=".env.yaml",
+        created_at=datetime.datetime.now(datetime.timezone.utc),
+        effective_settings_json=json.dumps({"pipeline": {"final_top_n": 1}}),
+        results_export_json=json.dumps({
+            "schema_version": "results_job_ledger_v4",
+            "results": [
+                {
+                    "job_url": "https://example.com/job-1",
+                    "raw_job_fingerprint": "fp-1",
+                    "pipeline_status": "ranked_with_cv",
+                    "rank": 1,
+                    "scores": {
+                        "ai_score": 0.91,
+                        "score_status": "valid",
+                        "baseline_fit": 0.91,
+                        "baseline_rank": 1,
+                        "final_rank": 1,
+                    },
+                },
+                {
+                    "job_url": "https://example.com/job-2",
+                    "raw_job_fingerprint": "fp-2",
+                    "pipeline_status": "scored_not_ranked",
+                    "rank": 2,
+                    "scores": {
+                        "ai_score": 0.74,
+                        "score_status": "valid",
+                        "baseline_fit": 0.74,
+                        "baseline_rank": 2,
+                        "final_rank": 2,
+                    },
+                },
+                {
+                    "job_url": "https://example.com/job-3",
+                    "raw_job_fingerprint": "fp-3",
+                    "pipeline_status": "ranking_unavailable",
+                    "rank": None,
+                    "scores": {
+                        "ai_score": None,
+                        "score_status": "unscored",
+                        "baseline_fit": None,
+                        "baseline_rank": None,
+                        "final_rank": None,
+                    },
+                },
+            ],
+        }),
+    )
+    jobs = [
+        {"job_url": "https://example.com/job-1", "raw_job_fingerprint": "fp-1", "title": "Top 1", "description": "Desc 1"},
+        {"job_url": "https://example.com/job-2", "raw_job_fingerprint": "fp-2", "title": "Outside Cutoff 2", "description": "Desc 2"},
+        {"job_url": "https://example.com/job-3", "raw_job_fingerprint": "fp-3", "title": "Unscored 3", "description": "Desc 3"},
+    ]
+    bundle = sqlite_store.create_run_bundle(
+        run,
+        input_resource={"original_filename": "jobs.json"},
+        jobs=jobs,
+    )
+    job1_id, job2_id, job3_id = bundle["run_job_ids"]
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+        for jid, stage_id, status, outcome_code in (
+            (job1_id, "ranking", "passed", "ranked"),
+            (job2_id, "ranking", "rejected", "scored_not_ranked"),
+            (job3_id, "ranking", "rejected", "ranking_unavailable"),
+        ):
+            conn.execute(
+                """INSERT INTO run_job_stage_results (
+                    run_job_id, stage_id, status, outcome_code, reason_code,
+                    evidence_json, started_at, finished_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (jid, stage_id, status, outcome_code, outcome_code, "{}", now_iso, now_iso),
+            )
+            conn.execute(
+                "UPDATE run_jobs SET current_stage_id=? WHERE run_job_id=?",
+                (stage_id, jid),
+            )
+        conn.execute(
+            "UPDATE pipeline_runs SET passed_jobs=1, rejected_jobs=2 WHERE run_id=?",
+            (run_id,),
+        )
+        conn.commit()
+
+    job2 = sqlite_store.get_run_job(run_id, job2_id)
+    job3 = sqlite_store.get_run_job(run_id, job3_id)
+    assert job2 is not None and job3 is not None
+    assert job2["baseline_rank"] == 2
+    assert job2["final_rank"] == 2
+    assert job2["final_top_n"] == 1
+    assert job2["outside_final_top_n"] is True
+    assert job2["capabilities"]["cv_generate"] is True
+    assert job3["outside_final_top_n"] is False
+    assert job3["capabilities"]["cv_generate"] is False
+
+    manual_selection = {
+        "selected": True,
+        "trigger": "manual_outside_top_n",
+        "reason": "Direct fit for team priorities",
+        "actor": "operator",
+        "selected_at": "2026-12-09T18:00:00+00:00",
+        "outside_final_top_n": True,
+        "configured_final_top_n": 1,
+        "baseline_rank": 2,
+        "final_rank": 2,
+        "ai_score": 0.74,
+    }
+    sqlite_store.reserve_cv_regeneration(
+        job2_id,
+        version_id="cv-manual-job2",
+        idempotency_key="idem-manual-job2",
+        action_id="act-manual-job2",
+        input_snapshot={"job": jobs[1], "manual_selection": manual_selection},
+    )
+    sqlite_store.update_cv_version(
+        "cv-manual-job2",
+        generation_status="generated",
+        content=b"# Manual CV\n",
+        metadata={"quality_warnings_json": {"manual_selection": manual_selection}},
+    )
+    sqlite_store.record_manual_cv_stage_result(
+        run_id=run_id,
+        run_job_id=job2_id,
+        status="generated",
+        outcome_code="manual_cv_generated",
+        reason_code="manual_outside_top_n",
+        manual_selection=manual_selection,
+    )
+
+    refreshed = sqlite_store.get_run_job(run_id, job2_id)
+    assert refreshed is not None
+    assert refreshed["baseline_rank"] == 2
+    assert refreshed["final_rank"] == 2
+    assert refreshed["ai_score"] == 0.74
+    assert refreshed["manual_cv_selection"]["selected"] is True
+    assert refreshed["manual_cv_selection"]["reason"] == "Direct fit for team priorities"
+    assert refreshed["capabilities"]["cv_generate"] is False
+    assert refreshed["capabilities"]["regenerate_cv"] is True
+    detail = sqlite_store.get_run_detail(run_id)
+    assert detail is not None
+    assert detail["integrity_warnings"] == []

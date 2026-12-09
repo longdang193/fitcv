@@ -314,6 +314,18 @@ records `shortlist_strategy`, `eligibility_policy`, `policy_version`,
 `query_shortlist_admission_decisions()` for complete admitted and non-admitted
 operator records; bounded stage samples remain diagnostic only.
 
+Coverage uses `S` for supported, `P` for partial or qualifier-only support,
+`E` only for an occurrence-matched reviewed no-support result, and `U` when
+assessment is missing, unresolved, or failed. Education, language,
+qualification, certification, technical, skill, responsibility, and mandatory
+requirements share the occurrence contract; source identity and spans collapse
+duplicate extraction records while distinct source clauses and qualifiers stay
+separate. Across incomparable active masks, any positive core support (`S` or
+`P`) takes priority over zero positive support without assigning partial
+support a numeric weight. The complete admission ledger preserves
+`capacity_exceeded`, rank, policy identity, and raw-hit presence so capacity
+exclusion is distinguishable from a retrieval miss.
+
 `pipeline.shortlist_shadow_enabled` records a comparison without changing the
 legacy downstream shortlist. Shadow retrieval and requirement-aware assessment
 use the same recall-safe evaluation pool; legacy-only soft-filter exclusions are
@@ -380,6 +392,8 @@ Phase 3 uses one path for every admissible scored job:
 - checkpoint schema remains v1; centralized adapters read old ranking aliases and reject canonical/legacy conflicts
 - stage-transition artifacts use v8 and preserve full-run/resume parity
 - CV analysis consumes persisted baseline truth only; gap findings, vector evidence, and AI diagnostics do not override ranking qualification
+- A user may manually start Stage 7 for a validly scored job outside Final Top N with a recorded reason; this does not change score, rank, or the canonical ranking order
+- Stage 7 readiness uses usable source JD text and attributable candidate evidence; the enrichment `description_complete` flag is diagnostic and does not block generation
 
 ## CV validation diagnostics and finalization
 
