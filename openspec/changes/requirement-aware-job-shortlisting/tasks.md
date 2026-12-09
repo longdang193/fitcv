@@ -37,12 +37,13 @@
 
 ## 5. Correct run-1018 false-negative paths
 
-- [ ] 5.1 Route required skills, responsibilities, mandatory clauses, and language requirements through category-aware occurrence assessors; classify structurally unassessed occurrences as `U`, deduplicate only extraction records sharing authoritative source identity/span, and verify state mapping and category totals in focused contract/evidence tests.
-- [ ] 5.2 Correct cross-active-mask capacity ordering so an incomplete mask cannot gain priority solely from Pareto incomparability; add the sanitized run-1018 overflow fixture, preserve `N/A`, and verify positive supported core evidence beats otherwise-incomparable zero-support rows, the 50-row bound, and permutation determinism.
+- [ ] 5.1 Route education, language, qualification/certification, skills, responsibilities, mandatory clauses, and technical requirements through the appropriate category-aware evidence assessors; classify structurally unassessed occurrences as `U`, deduplicate only extraction records sharing authoritative occurrence/source identity or span, preserve distinct repeated source clauses and qualifiers, and verify state mapping and category totals in focused contract/evidence tests.
+- [ ] 5.2 Correct partial-aware cross-active-mask capacity ordering so incomplete masks cannot gain priority solely from Pareto incomparability; add the sanitized run-1018 overflow fixture, preserve `N/A`, and verify `S/P` positive support ranks ahead of otherwise-incomparable rows with no positive support, without assigning an unmeasured numeric partial weight; verify the 50-row bound and permutation determinism.
 - [ ] 5.3 Preserve manifest exclusion reasons through run-detail API and exports; add an integration test proving a `capacity_exceeded` row remains distinct from a raw retrieval miss and includes its admission rank and policy identity.
 - [ ] 5.4 Replay shortlist assessment against a pinned run input and explicitly identified profile revision; verify both target decisions and scores remain clearly unavailable for the historical run, and do not claim results for `candidate_profile.private.2026-11-06.v5.yaml` unless that exact profile is the replay input.
 - [ ] 5.5 Update shortlist/operator documentation for `U` versus `E`/`N/A`, cross-mask capacity ordering, and faithful exclusion reasons; verify documented fields match the decision artifact and API.
 - [ ] 5.6 Preserve explicit working-student, internship, and graduate employment categories when seniority is inferred from broad responsibilities; verify uncertain inference remains diagnostic and only an explicit incompatible mandatory constraint can reject the job in `tests/test_rule_filter.py` and the shortlist integration tests.
+- [ ] 5.7 Verify that explicit entry-level and student/internship role categories cannot be hard-rejected by uncertain seniority inference, and that exclusion reasons remain tied to an explicit incompatible source-backed hard constraint.
 
 ## Workflow follow-up
 

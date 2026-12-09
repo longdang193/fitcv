@@ -16,7 +16,9 @@ FitCV currently admits jobs through bounded vector/lexical retrieval before requ
 - Add a versioned shortlist strategy and explainable coverage/admission/exclusion fields so old and new decisions remain inspectable during migration.
 - Run the new selector in shadow mode against a shared recall-safe evaluation pool while preserving the legacy production eligibility policy and recording its exclusions separately. Promote only when evidence correctness, permitted unknown rate, exact determinism, Recall@50, latency, and estimated cost all pass documented thresholds.
 - Do not treat missing evidence as proof that a candidate lacks the skill, and do not turn uncertain metadata into a hard rejection unless the rule is a confirmed hard constraint.
-- Assess every extracted top-level requirement through the correct category adapter; represent structurally unassessed requirements as unknown rather than completed no-support, and avoid counting duplicate extractions of the same source clause as separate requirements.
+- Assess education, languages, qualifications/certifications, skills, responsibilities, and technical requirements through the appropriate existing evidence mechanisms; represent structurally unassessed requirements as unknown rather than completed no-support.
+- Distinguish duplicate extraction of the same authoritative source occurrence from distinct repeated clauses, preserve source-backed qualifiers, and avoid inflating coverage denominators with duplicate extraction records.
+- Make partial and transferable support a positive but distinct shortlist signal from completed no-support, while keeping assessment-unknown separate and avoiding unmeasured numeric weights.
 - Prevent an incomplete active-core mask from granting earlier capacity priority solely through Pareto incomparability; preserve `N/A` without converting it to zero or full coverage.
 - Preserve the shortlist's actual exclusion reason, rank, and policy identity through operator-facing run data and exports.
 

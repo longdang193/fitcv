@@ -14,9 +14,9 @@ The completed run snapshot `artifacts/live_run_1018a496-f676-4503-8bb9-9e1f7fa4e
 
 The same snapshot points at `%LOCALAPPDATA%/FitCV/data/candidate_profile.yaml`, rather than the repository file `data/candidate_profile.private.2026-11-06.v5.yaml`. The files currently differ, but the run does not preserve the historical contents of the local file. Do not claim a counterfactual against the named YAML without pinning and explicitly using that profile revision.
 
-The source review of commit `fda41f1dc6a55d904922d807a3f19831824338ef` had no run artifacts and therefore could not identify the first exclusion stage. The local run snapshot resolves that uncertainty for this case: Infineon was excluded at Stage 5, so Stage 6 evidence limits, Final Top 15, and Stage 6-to-7 handoff checks did not cause this run's outcome. Those remain separate potential risks for other jobs and are handled by the ranking contract or explicit follow-up evaluation, not by weakening this shortlist change's identity/provenance safeguards.
+The source review of commit `fda41f1dc6a55d904922d807a3f19831824338ef` had no run artifacts and therefore could not identify the first exclusion stage. The local run snapshot resolves that uncertainty for this case: Infineon was excluded at Stage 5, so Stage 6 evidence limits, the then-configured final ranking cutoff, and Stage 6-to-7 handoff checks did not cause this run's outcome. Those remain separate potential risks for other jobs and are handled by the ranking contract or explicit follow-up evaluation, not by weakening this shortlist change's identity/provenance safeguards.
 
-The review's partial-support example uses an illustrative `0.5` weight, not a measured result. Keep `S/P/E/U` distinct and require labeled comparison before changing the full-support Pareto objective. Likewise, a larger Final Top N is a product capacity choice, not a demonstrated defect; retain the configured limit unless an explicit product decision changes it.
+The review's partial-support example uses an illustrative `0.5` weight, not a measured result. Do not introduce a numeric weight: preserve `S`, `P`, `E`, and `U` distinctly and give positive partial support a deterministic, explicit admission role. The ranking change requires configurable Final Top N with its current default retained and Top 30 supported when the operator chooses a broader selection; this does not change Stage 5's Top-50 capacity.
 
 ## Goals / Non-Goals
 
@@ -35,7 +35,7 @@ The review's partial-support example uses an illustrative `0.5` weight, not a me
 
 - Rewriting candidate-profile ingestion, evidence projection, CV analysis, CV generation, or downstream ranking.
 - Adding a new database, search service, model provider, or required dependency.
-- Replacing the existing late-stage evidence/readiness gates with shortlist results.
+- Replacing factual evidence and integrity checks with shortlist results; duplicate optional-metadata or legacy readiness predicates are owned by the ranking/CV-pipeline change.
 - Introducing a weighted mega-score to replace Pareto ordering.
 - Making preferred qualifications an admission gate or allowing missing evidence to prove absence.
 - Recomputing historical run 1018 scores or silently substituting a different candidate profile during replay.
@@ -86,7 +86,8 @@ Represent each core category as an active metric with `supported_count`, `total_
 
 - When both required and duties metrics are active, Pareto dominance requires no lower ratio on either metric and a strictly higher ratio on one.
 - Pareto dominance is only evaluated between jobs with the same active-core mask (`required` present and/or `duties` present). Jobs with different masks are incomparable under dominance, so `N/A` never creates a comparison edge or a cycle.
-- Jobs in the same front are ordered by this exact canonical lexicographic tuple, with higher values preferred unless marked ascending: `(evidence_validity_provenance DESC, confirmed_critical_gaps ASC, preferred_coverage DESC, canonical_job_identity ASC)`.
+- For front-overflow ordering across active masks, a candidate with positive `S` or `P` core support precedes a candidate with no positive core support; this prevents an incomplete mask from winning solely through incomparability and gives partial support a clear admission effect. `P` is positive but remains distinct from `S`; `U` is unknown, not positive support and not proof of incapability.
+- Within the same support tier and compatible active dimensions, jobs in a front use this canonical lexicographic tuple, with higher values preferred unless marked ascending: `(evidence_validity_provenance DESC, confirmed_critical_gaps ASC, preferred_coverage DESC, canonical_job_identity ASC)`.
 - `evidence_validity_provenance` is a normalized integer grade for the weakest attributable evidence supporting an active core occurrence (`0` none/invalid, `1` derived or unverified, `2` source-backed, `3` independently verified); aggregate by minimum across active core occurrences, with `0` when none has attributable evidence. `confirmed_critical_gaps` is the count of distinct active core occurrence IDs with a confirmed contradiction or confirmed qualifier failure; repeated evidence for one occurrence counts once.
 - `balanced_core_support` is the minimum ratio across the job's active core metrics; it is `N/A` and tied when no core metric is active. `assessment_completeness` is `(S + P + E) / T` across active assessed occurrences, with `T=0` treated as complete, and `unknown_rate` is exposed separately as `U / T`; these are diagnostics, not overflow tie-break components. Missing evidence is represented by `U` and is never imputed into a ratio.
 - The comparator operates on normalized integers and explicit active flags before any display rounding.
@@ -99,7 +100,7 @@ Implement the defect fixes in `src/fitcv/shortlist_selection.py` before changing
 
 1. Harden `_matches()` and the occurrence-assessment setup without changing the `RequirementOccurrence` contract unless a failing fixture proves source identity is lost upstream.
 2. Project compound children into `compound_diagnostics`, keep only top-level clauses in final `states`, and update `src/fitcv/pipeline_stage_runner.py::_stage5_evidence_payload()` plus `src/fitcv/shortlist_evaluation.py::_occurrence_metrics()` to consume final states.
-3. Update `_sort_key()` to the four-component canonical tuple; retain `balanced_core_support` and `assessment_completeness` only as persisted diagnostics.
+3. Update `_sort_key()` to apply the explicit partial-aware support tier before the canonical tuple for front overflow across active masks; retain `balanced_core_support` and `assessment_completeness` only as persisted diagnostics.
 4. Preserve the existing decision-envelope, checkpoint, and Stage 6 handoff fields; do not modify ranking, Pareto-front construction, admission capacity, or AI scoring outside the confirmed defects.
 
 Land unit regressions beside the existing shortlist tests in `tests/test_shortlist_selection.py`, then add the handoff/resume assertions in the existing pipeline test modules. Verify the focused shortlist/evaluation/pipeline tests before the broader suite.

@@ -7,7 +7,7 @@ This capability admits the most relevant jobs by validating candidate evidence a
 ## ADDED Requirements
 
 ### Requirement: Stable requirement occurrences
-The system SHALL represent each job requirement as a stable occurrence with a category, required or preferred status, source wording, qualifiers, and compound relationships. Authoritative occurrence or source identity SHALL take precedence over wording fallback.
+The system SHALL represent each job requirement as a stable occurrence with a category, required or preferred status, source wording, qualifiers, and compound relationships. Authoritative occurrence or source identity SHALL take precedence over wording fallback. Distinct source clauses SHALL remain distinct even when their wording is identical; only duplicate extraction records for the same authoritative occurrence/source span are one occurrence.
 
 #### Scenario: Distinct clauses remain distinct
 - **WHEN** a job contains two separate required clauses that mention the same canonical skill
@@ -74,6 +74,10 @@ The system SHALL exclude a job before requirement-aware shortlisting only for a 
 - **WHEN** a job violates an explicitly configured hard constraint
 - **THEN** the system excludes it before shortlisting and records the rule and reason.
 
+#### Scenario: Entry-level role is not rejected by uncertain inference
+- **WHEN** the source explicitly identifies an entry-level role and enrichment infers a higher seniority from broad responsibilities
+- **THEN** the inference remains diagnostic and does not hard-reject the job without an explicit incompatible mandatory source requirement.
+
 #### Scenario: Explicit student role is not rejected by inferred seniority alone
 - **WHEN** a title or source description explicitly identifies a working-student, internship, or graduate role but enrichment infers a more senior level from broad responsibilities
 - **THEN** the job remains eligible with a seniority uncertainty diagnostic unless the source explicitly states an incompatible mandatory seniority constraint.
@@ -94,7 +98,7 @@ The system SHALL compute required-coverage and duties-coverage proportions from 
 - **THEN** the system records the affected assessment as `U`, not `N/A` or completed no-support `E`, and preserves the reason.
 
 ### Requirement: Complete requirement evidence assessment
-The system SHALL route every distinct top-level required, duty, and preferred occurrence through an assessor that can evaluate that category. An occurrence without a usable category assessor or assessment result SHALL be `U`; duplicate extraction records for the same source clause SHALL NOT inflate category totals.
+The system SHALL route every distinct top-level required, duty, and preferred occurrence through the appropriate existing evidence assessor for its category, including education, language, qualification/certification, skill, responsibility/duty, and technical requirements. An occurrence without a usable category assessor or assessment result SHALL be `U`; duplicate extraction records for the same authoritative occurrence/source span SHALL NOT inflate category totals.
 
 #### Scenario: Duties use the shared occurrence contract
 - **WHEN** a job supplies responsibilities as plain strings and those responsibilities become duty occurrences
@@ -104,9 +108,24 @@ The system SHALL route every distinct top-level required, duty, and preferred oc
 - **WHEN** a requirement occurrence is not present in the assessment result because no adapter handles its category
 - **THEN** the occurrence is `U` with an assessment reason and is not treated as a completed `E` assessment.
 
+#### Scenario: Requirement categories use appropriate evidence
+- **WHEN** a job has education, language, qualification, responsibility, or technical requirements
+- **THEN** each is assessed through its applicable existing evidence mechanism, and unsupported category handling is recorded as `U` rather than silently treated as completed no-support.
+
 #### Scenario: Duplicate extraction of one source clause
 - **WHEN** multiple extractors emit the same clause with matching authoritative source identity or source span
 - **THEN** the clause contributes one top-level occurrence while distinct source clauses remain independently assessed.
+
+### Requirement: Partial support influences shortlist admission
+The selector SHALL treat `P` as positive but incomplete support, distinguish completed no-support `E` from unknown assessment `U`, and SHALL NOT infer candidate incapability from `U`.
+
+#### Scenario: Partial support differs from completed no-support
+- **WHEN** otherwise comparable candidates have `P` versus `E` on a required or duty occurrence
+- **THEN** the candidate with `P` receives a positive shortlist signal while its unmet qualifier remains visible; no unmeasured numeric weight is assumed.
+
+#### Scenario: Unknown assessment remains uncertain
+- **WHEN** an occurrence is `U` because assessment is incomplete or unavailable
+- **THEN** it remains distinguishable from `E` and is not reported as evidence that the candidate lacks the capability.
 
 ### Requirement: Core Pareto ordering
 The system SHALL construct Pareto fronts using required coverage and duties coverage as the primary objectives, compare only jobs with identical active-core masks for dominance, and ensure preferred coverage SHALL NOT dominate a job with weaker core coverage.
@@ -132,7 +151,7 @@ The system SHALL construct Pareto fronts using required coverage and duties cove
 - **THEN** front construction produces no dominance cycle and the final order is unchanged under every permutation of the same input rows.
 
 ### Requirement: Deterministic front tie-breaking
-The system SHALL resolve a Pareto-front overflow with the canonical lexicographic tuple: evidence validity/provenance descending, confirmed critical gaps ascending, preferred coverage descending, and canonical job identity ascending. `N/A` core metrics remain inactive; missing evidence remains `U` and is not imputed. Balanced core support and assessment completeness remain diagnostics and SHALL NOT introduce additional tie-break precedence.
+Overflow ordering SHALL be deterministic and use the explicit support-tier and tie-break rules below. `N/A` remains inactive, and `U` SHALL NOT be imputed as support or lack of capability.
 
 #### Scenario: Overflow is reproducible
 - **WHEN** a Pareto front contains more jobs than the remaining capacity
@@ -144,7 +163,15 @@ The system SHALL resolve a Pareto-front overflow with the canonical lexicographi
 
 #### Scenario: Expected tie-break order is exact
 - **WHEN** jobs tie on an earlier tuple component
-- **THEN** the next tuple component decides in the documented order, and canonical job identity is the final deterministic fallback.
+- **THEN** within the same support tier the canonical tuple `(evidence validity/provenance DESC, confirmed critical gaps ASC, preferred coverage DESC, canonical job identity ASC)` decides, with identity as the final fallback.
+
+#### Scenario: Positive partial evidence is considered before tie-breaks
+- **WHEN** candidates in an overflowing front differ in whether they have positive `S` or `P` core support
+- **THEN** the positive-support candidate is ordered first, while `P` remains visibly distinct from `S` and `E` remains distinct from `U`.
+
+#### Scenario: Diagnostic metrics do not add tie-break precedence
+- **WHEN** candidates tie on the support tier and canonical tuple but differ in balanced core support or assessment completeness
+- **THEN** those values remain diagnostics and do not alter the deterministic order.
 
 ### Requirement: Bounded and explainable admission
 The system SHALL admit no more than 50 jobs, and every admitted or non-admitted job SHALL retain its strategy version, policy identity, coverage summary, Pareto front or rank, decision reason, relevant evidence or exclusion references, and deterministic assessment/decision fingerprints.
@@ -181,7 +208,7 @@ The system SHALL support running the requirement-aware selector in shadow mode a
 - **THEN** the result identifies the strategy and policy version used, and checkpoint resume does not silently switch strategy.
 
 ### Requirement: Downstream contract preservation
-The system SHALL preserve the meaning of downstream ranking, CV analysis, CV generation, checkpoint, resume, and operator inspection contracts while changing only shortlist admission behavior. Shortlist admission and shortlist order SHALL remain diagnostic selection inputs; they SHALL NOT become final ranking truth or override Stage 6 AI scoring and Final Top 15 ordering.
+The system SHALL preserve the meaning of downstream ranking, CV analysis, CV generation, checkpoint, resume, and operator inspection contracts while changing only shortlist admission behavior. Shortlist admission and shortlist order SHALL remain diagnostic selection inputs; they SHALL NOT become final ranking truth or override Stage 6 AI scoring and configured final Top N ordering.
 
 #### Scenario: Resume preserves selection
 - **WHEN** a run resumes after the shortlist stage has completed
