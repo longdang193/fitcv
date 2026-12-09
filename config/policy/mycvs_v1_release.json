@@ -2,7 +2,7 @@
   "schema_version": "mycvs_renderer_release.v1",
   "renderer_contract_version": "mycvs_external_render_v1",
   "proof_version": "mycvs_external_render_v1",
-  "release_id": "bundled-2026-12-07",
-  "converter_revision": "4c22caeca45fbb2bed57bce29edde28e072777a029dc4fa23003d7633a9c46d3",
+  "release_id": "bundled-2026-12-09",
+  "converter_revision": "429dd370384a3d4afbcb45314f72bea46b9d128cb5421e466c8ed58532113d09",
   "stylesheet_revision": "cf64de40c8c051ccc01e820bd2104d619a5e3eed7b7c1b2bd8a6bf9958b3bc3c"
 }

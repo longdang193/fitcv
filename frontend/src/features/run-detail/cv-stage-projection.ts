@@ -665,7 +665,7 @@ export type CvContentQuality =
 
 export type CvLifecycleOutcome = "running" | "queued" | "cancelling" | "later_attempt_failed";
 
-export type CvPdfOutcome = "ready" | "failed" | "unavailable" | "none";
+export type CvPdfOutcome = "ready" | "pending" | "failed" | "unavailable" | "none";
 
 export interface ResolvedJobCvOutcome {
   contentQuality: CvContentQuality;
@@ -1056,6 +1056,12 @@ export function resolveJobCvOutcome(job: RunJobItem): ResolvedJobCvOutcome {
   }
 
   let pdfOutcome: CvPdfOutcome = "none";
+  const pdfFailedSignal =
+    pdfStatus === "failed" ||
+    genStatus === "pdf_failed" ||
+    status === "pdf_failed" ||
+    Boolean(job.pdf_error_code) ||
+    Boolean(job.pdf_error_message);
   if (
     contentQuality === "validated" ||
     contentQuality === "review_required" ||
@@ -1064,14 +1070,10 @@ export function resolveJobCvOutcome(job: RunJobItem): ResolvedJobCvOutcome {
   ) {
     if (caps.pdfAvailable) {
       pdfOutcome = "ready";
-    } else if (
-      pdfStatus === "failed" ||
-      genStatus === "pdf_failed" ||
-      status === "pdf_failed" ||
-      Boolean(job.pdf_error_code) ||
-      Boolean(job.pdf_error_message)
-    ) {
+    } else if (pdfFailedSignal) {
       pdfOutcome = "failed";
+    } else if (pdfStatus === "pending" && contentQuality !== "generation_failed") {
+      pdfOutcome = "pending";
     } else {
       pdfOutcome = "unavailable";
     }
@@ -1079,6 +1081,7 @@ export function resolveJobCvOutcome(job: RunJobItem): ResolvedJobCvOutcome {
 
   const pdfDisplay: Record<CvPdfOutcome, { label: string | null; variant: StatusVariant }> = {
     ready: { label: "PDF ready", variant: "success" },
+    pending: { label: "PDF pending", variant: "info" },
     failed: { label: "PDF failed", variant: "danger" },
     unavailable: { label: "PDF unavailable", variant: "neutral" },
     none: { label: null, variant: "neutral" },
@@ -1088,6 +1091,12 @@ export function resolveJobCvOutcome(job: RunJobItem): ResolvedJobCvOutcome {
     pdfOutcome === "failed"
       ? String(job.pdf_error_message || "").trim() ||
         (job.pdf_error_code ? formatOutcomeReason(String(job.pdf_error_code)) : null)
+      : pdfOutcome === "pending"
+      ? isRunOrAttemptActive
+        ? "PDF conversion in progress"
+        : caps.retryPdfAvailable
+        ? "PDF conversion pending; retry available"
+        : "Waiting for PDF conversion"
       : null;
 
   const downloadQualityTag =
@@ -1117,13 +1126,16 @@ export function resolveJobCvOutcome(job: RunJobItem): ResolvedJobCvOutcome {
 }
 
 function isJobPdfFailed(job: RunJobItem): boolean {
+  const caps = resolveJobCvCapabilities(job);
+  if (caps.pdfAvailable) {
+    return false;
+  }
   const genStatus = normalizeStatus(job.latest_cv_generation_status);
   const pdfStatus = normalizeStatus(job.pdf_status);
   if (genStatus === "pdf_failed" || pdfStatus === "failed") {
     return true;
   }
-  const caps = resolveJobCvCapabilities(job);
-  return caps.mdAvailable && !caps.pdfAvailable;
+  return caps.mdAvailable;
 }
 
 type CvJobOutcomeCategory =
@@ -1176,7 +1188,7 @@ function classifyCvJobOutcome(job: RunJobItem): {
     if (preservedQuality === "review_required") {
       return { category: "review_required", bucket: "passed" };
     }
-    if (status === "pdf_failed" || genStatus === "pdf_failed" || pdfStatus === "failed" || isJobPdfFailed(job)) {
+    if (!caps.pdfAvailable && (status === "pdf_failed" || genStatus === "pdf_failed" || pdfStatus === "failed" || isJobPdfFailed(job))) {
       return { category: "pdf_failed", bucket: "passed" };
     }
     return { category: "accepted", bucket: "passed" };

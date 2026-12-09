@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import html
 import json
+import re
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
@@ -16,6 +17,10 @@ from fitcv.prompts.renderer import render_prompt
 
 class CvWorkflowTechnicalError(RuntimeError):
     pass
+
+
+def _has_usable_cv_content(markdown: str) -> bool:
+    return bool(re.sub(r"<!--.*?(?:-->|$)", "", markdown, flags=re.DOTALL).strip())
 
 def _max_rounds(config: dict[str, Any]) -> int:
     value = ((config.get("cv") or {}).get("workflow") or {}).get("max_rounds", DEFAULT_MAX_ROUNDS)
@@ -190,6 +195,7 @@ def _read_stage_checkpoint(destination: Path, fingerprint: str) -> dict[str, Any
             if not content.strip() or hashlib.sha256(content.encode("utf-8")).hexdigest() != record.get("sha256"):
                 break
             outputs[stage] = {"content": content, **record}
+        outputs["validator"] = checkpoint.get("validator") or {}
         outputs["_attempt_id"] = str(checkpoint.get("attempt_id") or "")
         return outputs
     except (OSError, ValueError, TypeError):
@@ -222,6 +228,24 @@ def _persist_stage_checkpoint(
         json.dumps(checkpoint, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     temporary_checkpoint.replace(checkpoint_path)
+
+
+def _persist_validator_checkpoint(
+    destination: Path, fingerprint: str, markdown: str, revision_count: int, result: dict[str, Any]
+) -> None:
+    checkpoint_path = destination / "workflow_stages.json"
+    try:
+        checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        checkpoint = {}
+    if checkpoint.get("input_fingerprint") != fingerprint:
+        return
+    checkpoint["validator"] = {
+        "draft_sha256": hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
+        "revision_count": revision_count,
+        "result": result,
+    }
+    _write_json_atomic(checkpoint_path, checkpoint)
 
 def _persist_round_draft(
     destination: Path, fingerprint: str, attempt_id: str, round_number: int, content: str
@@ -345,6 +369,11 @@ def build_runtime_workflow(
         )
         if str(result.get("verdict") or "").strip().upper() == "PASS":
             result = {**result, "corrections": []}
+        if artifact_dir is not None:
+            _persist_validator_checkpoint(
+                artifact_dir, input_fingerprint, str(state.get("cv_markdown") or ""),
+                int(state.get("revision_count") or 0), result,
+            )
         return result
 
     return build_cv_workflow(researcher, composer, validator, checkpointer=checkpointer)
@@ -412,7 +441,7 @@ def run_cv_workflow(
     """Run isolated workflow, persisting Markdown and PDF outcome beside its manifest."""
     from fitcv.cv_generator import render_cv_native_acceptance
 
-    destination = Path(artifact_dir)
+    destination = Path(artifact_dir).resolve()
     destination.mkdir(parents=True, exist_ok=True)
     description = str(
         job.get("job_description")
@@ -495,18 +524,20 @@ def run_cv_workflow(
             markdown = markdown_path.read_text(encoding="utf-8")
             job_review = review_path.read_text(encoding="utf-8")
             integrity_ok = (
-                bool(markdown.strip())
+                _has_usable_cv_content(markdown)
                 and bool(job_review.strip())
                 and manifest.get("cv_sha256") == hashlib.sha256(markdown.encode("utf-8")).hexdigest()
                 and manifest.get("job_review_sha256") == hashlib.sha256(job_review.encode("utf-8")).hexdigest()
             )
             if manifest.get("input_fingerprint") == fingerprint and integrity_ok:
-                if manifest.get("outcome") in {"accepted", "review_required"}:
+                if manifest.get("outcome") in {"accepted", "review_required", "not_validated"}:
                     render = dict(manifest.get("render_acceptance") or {})
                     if manifest.get("pdf_status") == "accepted" and pdf_proof_valid(
                         render, markdown, str(manifest.get("pdf_sha256") or "")
                     ):
                         return {**manifest, "cv_markdown": markdown, "job_review": job_review, "reused": True}
+                    manifest.update({"pdf_status": "pending", "pdf_sha256": "", "render_acceptance": {}})
+                    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
                     pdf_status, render, pdf_sha256 = render_markdown(markdown)
                     manifest.update({"pdf_status": pdf_status, "pdf_sha256": pdf_sha256, "render_acceptance": render})
                     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -560,13 +591,16 @@ def run_cv_workflow(
             composer_stage = latest_stages.get("composer")
             if isinstance(composer_stage, dict):
                 markdown = str(composer_stage.get("content") or "")
-        checksum = hashlib.sha256(markdown.encode("utf-8")).hexdigest() if markdown.strip() else ""
+        researcher_stage = latest_stages.get("researcher")
+        job_review = str(researcher_stage.get("content") or "") if isinstance(researcher_stage, dict) else ""
+        checksum = hashlib.sha256(markdown.encode("utf-8")).hexdigest() if _has_usable_cv_content(markdown) else ""
         if checksum and checksum == previous_manifest.get("cv_sha256") and previous_manifest.get("outcome") in {"accepted", "review_required", "not_validated"}:
-            manifest = {
-                **previous_manifest,
-                "last_attempt_error": str(exc),
-                "reused": False,
-            }
+            manifest = {**previous_manifest, "last_attempt_error": str(exc), "reused": False}
+            if manifest.get("pdf_status") not in {"accepted", "generated"}:
+                manifest.update({"pdf_status": "pending", "pdf_sha256": "", "render_acceptance": {}})
+                manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+                pdf_status, render_acceptance, pdf_sha256 = render_markdown(markdown)
+                manifest.update({"pdf_status": pdf_status, "pdf_sha256": pdf_sha256, "render_acceptance": render_acceptance})
             manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
             return {**manifest, "cv_markdown": markdown, "reused": False}
         pdf_status = "not_started"
@@ -575,18 +609,55 @@ def run_cv_workflow(
         if checksum:
             stages = latest_stages.get("composer") or {}
             revision_count = int(stages.get("revision_count") or 0)
+            validator_checkpoint = latest_stages.get("validator") or {}
+            validator_result = validator_checkpoint.get("result") if isinstance(validator_checkpoint, dict) else None
+            if (
+                isinstance(validator_result, dict)
+                and validator_checkpoint.get("draft_sha256") == hashlib.sha256(markdown.encode("utf-8")).hexdigest()
+                and int(validator_checkpoint.get("revision_count") or 0) == revision_count
+            ):
+                verdict = str(validator_result.get("verdict") or "").strip().upper()
+                retained_outcome = "accepted" if verdict == "PASS" else "review_required" if verdict in {"REVIEW_REQUIRED", "REVISE"} else "not_validated"
+                retained_feedback = {
+                    **validator_result,
+                    "outcome": retained_outcome,
+                    "revision_count": revision_count,
+                    "revision_budget": _max_rounds(config),
+                    "termination_reason": "composer_technical_failure",
+                }
+            else:
+                retained_outcome = "not_validated"
+                retained_feedback = {
+                    "outcome": retained_outcome,
+                    "revision_count": revision_count,
+                    "revision_budget": _max_rounds(config),
+                    "termination_reason": "validator_technical_failure" if "validat" in str(exc).casefold() else "workflow_technical_failure",
+                }
             markdown = _append_validator_feedback(markdown, {
-                "outcome": "not_validated",
-                "revision_count": revision_count,
-                "revision_budget": _max_rounds(config),
-                "termination_reason": "validator_technical_failure" if "validat" in str(exc).casefold() else "workflow_technical_failure",
+                **retained_feedback,
             })
             checksum = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
             markdown_path.write_text(markdown, encoding="utf-8", newline="\n")
+            manifest = {
+                "outcome": retained_outcome,
+                "termination_reason": retained_feedback["termination_reason"],
+                "input_fingerprint": fingerprint,
+                "attempt_id": attempt_id,
+                "cv_sha256": checksum,
+                "revision_count": revision_count,
+                "revision_budget": _max_rounds(config),
+                "pdf_status": "pending",
+                "pdf_sha256": "",
+                "render_acceptance": {},
+                "job_review_sha256": hashlib.sha256(job_review.encode("utf-8")).hexdigest() if job_review else "",
+            }
+            if job_review:
+                review_path.write_text(job_review, encoding="utf-8", newline="\n")
+            manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
             pdf_status, render_acceptance_failed, pdf_sha256 = render_markdown(markdown)
         manifest = {
-            "outcome": "not_validated" if checksum else "generation_failed",
-            "termination_reason": "validator_technical_failure" if checksum and "validat" in str(exc).casefold() else "workflow_technical_failure",
+            "outcome": retained_outcome if checksum else "generation_failed",
+            "termination_reason": retained_feedback["termination_reason"] if checksum else "workflow_technical_failure",
             "error": str(exc),
             "input_fingerprint": fingerprint,
             "attempt_id": attempt_id,
@@ -602,7 +673,9 @@ def run_cv_workflow(
         manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
         return manifest
     job_review = str(result.get("job_review") or "")
-    markdown = _append_validator_feedback(str(result.get("cv_markdown") or ""), result)
+    composed_markdown = str(result.get("cv_markdown") or "")
+    usable = _has_usable_cv_content(composed_markdown)
+    markdown = _append_validator_feedback(composed_markdown, result) if usable else ""
     outcome = str(result.get("outcome") or "review_required")
     verdict = str(result.get("verdict") or "").strip().upper()
     revision_count = int(result.get("revision_count") or 0)
@@ -630,15 +703,15 @@ def run_cv_workflow(
                 "warnings": list(result.get("warnings") or []),
             },
         )
-    review_path.write_text(job_review, encoding="utf-8", newline="\n")
-    markdown_path.write_text(markdown, encoding="utf-8", newline="\n")
+    if job_review:
+        review_path.write_text(job_review, encoding="utf-8", newline="\n")
+    if usable:
+        markdown_path.write_text(markdown, encoding="utf-8", newline="\n")
     pdf_status = "not_started"
     pdf_sha256 = ""
     render_acceptance: dict[str, Any] = {}
-    if result.get("outcome") in {"accepted", "review_required", "not_validated"} and markdown.strip():
-        pdf_status, render_acceptance, pdf_sha256 = render_markdown(markdown)
     manifest = {
-        "outcome": outcome,
+        "outcome": outcome if usable else "generation_failed",
         "termination_reason": termination_reason,
         "input_fingerprint": fingerprint,
         "attempt_id": attempt_id,
@@ -651,11 +724,15 @@ def run_cv_workflow(
         "research_warnings": list(result.get("research_warnings") or []),
         "validator_warnings": list(result.get("validator_warnings") or []),
         "final_corrections": list(result.get("corrections") or []),
-        "cv_sha256": hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
-        "job_review_sha256": hashlib.sha256(job_review.encode("utf-8")).hexdigest(),
-        "pdf_status": pdf_status,
-        "pdf_sha256": pdf_sha256,
-        "render_acceptance": render_acceptance,
+        "cv_sha256": hashlib.sha256(markdown.encode("utf-8")).hexdigest() if usable else "",
+        "job_review_sha256": hashlib.sha256(job_review.encode("utf-8")).hexdigest() if job_review else "",
+        "pdf_status": "pending" if usable else "failed",
+        "pdf_sha256": "",
+        "render_acceptance": {},
     }
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    if outcome in {"accepted", "review_required", "not_validated"} and usable:
+        pdf_status, render_acceptance, pdf_sha256 = render_markdown(markdown)
+        manifest.update({"pdf_status": pdf_status, "pdf_sha256": pdf_sha256, "render_acceptance": render_acceptance})
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     return {**manifest, "cv_markdown": markdown, "job_review": job_review, "reused": False}

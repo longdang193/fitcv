@@ -72,6 +72,7 @@ from fitcv.agentic_cv_generation import (
     transition_cv_generation_persistence_failed,
 )
 from fitcv.cv_workflow import run_cv_workflow
+from fitcv.cv_workflow.runtime import _has_usable_cv_content
 from fitcv.cv_generator import (
     build_markdown_render_proof_identity,
     build_render_proof_identity,
@@ -2172,10 +2173,7 @@ def _is_persistable_cv_generation_result(
     if status not in {CV_GENERATION_REVIEW_REQUIRED_STATUS, CV_GENERATION_PDF_FAILED_STATUS, "not_validated"}:
         return False
     if generation_result.get("markdown_native") is True:
-        return bool(
-            str(generation_result.get("markdown_final") or "").strip()
-            and (generation_result.get("validation") or {}).get("markdown_checks_passed") is True
-        )
+        return _has_usable_cv_content(str(generation_result.get("markdown_final") or ""))
     if not isinstance(generation_result.get("structured_cv_final"), dict):
         return False
     if not str(generation_result.get("markdown_final") or "").strip():

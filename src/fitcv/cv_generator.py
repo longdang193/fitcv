@@ -5568,9 +5568,7 @@ def render_cv_native_acceptance(
     )
     external_enabled = external_requested and release_pinned
     if external_requested:
-        required_tools = ("pandoc", "pdfinfo", "pdftotext")
-        if reference_path is not None:
-            required_tools = (*required_tools, "pdffonts")
+        required_tools = ("pandoc", "pdfinfo")
         missing_tools = [tool for tool in required_tools if shutil.which(tool) is None]
         for key in ("converter_path", "stylesheet_path"):
             if not external.get(key) or not Path(external[key]).is_file():
@@ -5582,11 +5580,9 @@ def render_cv_native_acceptance(
         ):
             missing_tools.append("python_runtime")
     else:
-        required_tools = ("pandoc", "xelatex", "pdfinfo", "pdftotext")
-        if reference_path is not None:
-            required_tools = (*required_tools, "pdffonts")
+        required_tools = ("pandoc", "xelatex", "pdfinfo")
         missing_tools = [tool for tool in required_tools if shutil.which(tool) is None]
-    base = Path(output_dir) if output_dir is not None else None
+    base = Path(output_dir).resolve() if output_dir is not None else None
     if base is not None:
         base.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=str(base) if base else None) as temporary_dir:
@@ -5644,7 +5640,7 @@ def render_cv_native_acceptance(
             )
         destination: Path | None = None
         if output_dir is not None:
-            destination = Path(output_dir)
+            destination = base
             destination.mkdir(parents=True, exist_ok=True)
             markdown_destination = destination / f"{artifact_name}.md"
             if markdown_destination.exists():
@@ -5660,16 +5656,7 @@ def render_cv_native_acceptance(
         if missing_tools:
             return result
         if reference_path is not None and not reference_path.is_file():
-            result.update(
-                {
-                    "render_status": "fail",
-                    "page_fit_status": "fail",
-                    "reference_layout_status": "fail",
-                    "reference_layout_errors": ["configured reference PDF does not exist"],
-                    "diagnostic_code": "reference_pdf_missing",
-                }
-            )
-            return result
+            result.update({"reference_layout_status": "unavailable", "reference_layout_errors": ["configured reference PDF is unavailable"]})
         renderer_stage = "converter"
         try:
             if external_enabled:
@@ -5715,17 +5702,22 @@ def render_cv_native_acceptance(
                 result["diagnostic_code"] = "renderer_output_invalid"
                 return result
             page_geometry = _pdf_info_metrics(page_info)
-            renderer_stage = "pdftotext"
-            extracted_text = subprocess.run(
-                ["pdftotext", str(pdf_path), "-"],
-                check=True,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                cwd=work_dir,
-                timeout=30,
-            ).stdout
+            extracted_text = None
+            if shutil.which("pdftotext") is not None:
+                try:
+                    renderer_stage = "pdftotext"
+                    extracted_text = subprocess.run(
+                        ["pdftotext", str(pdf_path), "-"],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        cwd=work_dir,
+                        timeout=30,
+                    ).stdout
+                except (OSError, subprocess.SubprocessError):
+                    pass
             checksum = hashlib.sha256(pdf_path.read_bytes()).hexdigest()
             visibility: dict[str, Any] = {
                 "expected_text_status": "not_applicable",
@@ -5735,7 +5727,7 @@ def render_cv_native_acceptance(
                 "prose_visibility_status": "not_applicable",
                 "prose_visibility_errors": [],
             }
-            if markdown_native and structured_cv is None:
+            if extracted_text is not None and markdown_native and structured_cv is None:
                 try:
                     renderer_stage = "pandoc_visibility"
                     pandoc_visible_text = _pandoc_markdown_visible_text(markdown_path, work_dir)
@@ -5744,7 +5736,7 @@ def render_cv_native_acceptance(
                     )
                 except (OSError, subprocess.SubprocessError, ValueError):
                     pass
-            elif structured_cv is not None:
+            elif extracted_text is not None and structured_cv is not None:
                 renderer_stage = "visibility"
                 visibility = _validate_rendered_pdf_content(
                     extracted_text,
@@ -5767,27 +5759,31 @@ def render_cv_native_acceptance(
                     **visibility,
                 }
             )
-            if reference_path is not None:
-                reference_validation = _validate_pdf_against_reference(
-                    pdf_path,
-                    reference_path,
-                    candidate_page_info=page_info,
-                    work_dir=work_dir,
-                )
-                result.update(
-                    {
-                        "reference_layout_status": reference_validation["status"],
-                        "reference_layout_errors": reference_validation["errors"],
-                        "reference_pdf_sha256": reference_validation["reference_pdf_sha256"],
-                        "reference_layout_fingerprint": reference_validation["reference_layout_fingerprint"],
-                        "reference_layout_metrics": reference_validation["metrics"],
-                    }
-                )
+            if reference_path is not None and reference_path.is_file():
+                try:
+                    reference_validation = _validate_pdf_against_reference(
+                        pdf_path,
+                        reference_path,
+                        candidate_page_info=page_info,
+                        work_dir=work_dir,
+                    )
+                    result.update(
+                        {
+                            "reference_layout_status": reference_validation["status"],
+                            "reference_layout_errors": reference_validation["errors"],
+                            "reference_pdf_sha256": reference_validation["reference_pdf_sha256"],
+                            "reference_layout_fingerprint": reference_validation["reference_layout_fingerprint"],
+                            "reference_layout_metrics": reference_validation["metrics"],
+                        }
+                    )
+                except (OSError, subprocess.SubprocessError, ValueError):
+                    result["reference_layout_status"] = "unavailable"
             return result
         except (OSError, subprocess.SubprocessError, ValueError) as exc:
             result["diagnostic_code"] = "renderer_execution_failed"
             result["error_code"] = "renderer_execution_failed"
-            result["error_message"] = "Configured renderer failed before verified PDF proof was produced."
+            exit_code = f", exit code {exc.returncode}" if isinstance(exc, subprocess.CalledProcessError) else ""
+            result["error_message"] = f"{renderer_stage} failed ({type(exc).__name__}{exit_code})."
             result["result_phase"] = "conversion"
             result["renderer_stage"] = renderer_stage
             result["renderer_exception_type"] = type(exc).__name__

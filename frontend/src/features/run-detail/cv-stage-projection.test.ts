@@ -1270,4 +1270,63 @@ describe("CV Stage Projection (CV Analysis + CV Generation -> CV Generation)", (
       failed: 0,
     });
   });
+
+  it("treats legacy pdf_failed rows with download_pdf=true as PDF ready without counting them as PDF unavailable, and surfaces pending PDF states", () => {
+    const legacyValidPdfJob = jobRow("legacy-valid-pdf", {
+      status: "generated",
+      latest_cv_generation_status: "pdf_failed",
+      content_quality: "validated",
+      pdf_status: "generated",
+      current_cv_version_id: "cv-legacy-valid",
+      capabilities: { download_md: true, download_pdf: true, download_zip: true },
+    });
+    expect(resolveJobCvOutcome(legacyValidPdfJob)).toMatchObject({
+      contentQuality: "validated",
+      qualityLabel: "Validated",
+      pdfOutcome: "ready",
+      pdfLabel: "PDF ready",
+      downloadQualityTag: null,
+    });
+
+    const pendingActiveJob = jobRow("pending-active", {
+      status: "running",
+      latest_cv_generation_status: "running",
+      content_quality: "review_required",
+      pdf_status: "pending",
+      current_cv_version_id: "cv-pending-active",
+      capabilities: { download_md: true, download_pdf: false, download_zip: true },
+    });
+    expect(resolveJobCvOutcome(pendingActiveJob)).toMatchObject({
+      contentQuality: "review_required",
+      pdfOutcome: "pending",
+      pdfLabel: "PDF pending",
+      pdfDetail: "PDF conversion in progress",
+      lifecycleOutcome: "running",
+      downloadQualityTag: "review-required",
+    });
+
+    const pendingInterruptedJob = jobRow("pending-interrupted", {
+      status: "generated",
+      latest_cv_generation_status: "generated",
+      content_quality: "not_validated",
+      pdf_status: "pending",
+      current_cv_version_id: "cv-pending-int",
+      capabilities: { download_md: true, download_pdf: false, download_zip: true },
+    });
+    expect(resolveJobCvOutcome(pendingInterruptedJob)).toMatchObject({
+      contentQuality: "not_validated",
+      pdfOutcome: "pending",
+      pdfLabel: "PDF pending",
+      pdfDetail: "PDF conversion pending; retry available",
+      downloadQualityTag: "not-validated",
+    });
+
+    const breakdown = summarizeCvJobOutcomes([legacyValidPdfJob]);
+    expect(breakdown).toMatchObject({
+      total: 1,
+      passed: 1,
+      accepted: 1,
+      pdf_failed: 0,
+    });
+  });
 });

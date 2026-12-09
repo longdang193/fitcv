@@ -167,6 +167,15 @@ def _quality_labeled_filename(filename: str, generation_status: str) -> str:
     if normalized_stem.endswith(f"-{tag}") or normalized_stem.endswith(f"_{tag.replace('-', '_')}"):
         return filename
     return f"{stem}-{tag}{ext}"
+
+
+def _cv_filename_status(row: sqlite3.Row, *, pdf_verified: bool) -> str:
+    quality = _decode_json_or_none(row["quality_warnings_json"])
+    outcome = str((quality or {}).get("outcome") or "").strip()
+    status = str(row["generation_status"] or "")
+    if status == "pdf_failed":
+        return ("review_required" if outcome == "review_required" else "not_validated" if outcome == "not_validated" else "generated") if pdf_verified else status
+    return {"accepted": "generated"}.get(outcome, outcome or status)
 SCAN_PROVIDER_CATALOG_MIGRATION = "fitcv_scan_provider_catalog_v1"
 LEGACY_EXAMPLE_COMPANIES_MIGRATION = "fitcv_legacy_example_companies_v1"
 RUN_HISTORY_MIGRATION_ID = "fitcv_run_history_v1"
@@ -15594,7 +15603,7 @@ def _cv_publication_state(
     rows = conn.execute(
         "SELECT version_id, ordinal, generation_status, created_at, content_length, "
         "content_checksum, quality_warnings_json, pdf_status, pdf_error_code, pdf_error_message, "
-        "pdf_content_length, pdf_content_checksum, error_code FROM cv_versions "
+        "pdf_content_length, pdf_content_checksum, pdf_content_blob, error_code FROM cv_versions "
         "WHERE run_job_id=? ORDER BY ordinal DESC, created_at DESC, version_id DESC",
         (run_job_id,),
     ).fetchall()
@@ -15619,28 +15628,13 @@ def _cv_publication_state(
             and bool(row["content_checksum"])
         )
         quality = _decode_json_or_none(row["quality_warnings_json"])
-        render_proof = quality.get("render_proof") if isinstance(quality, dict) else None
-        renderer_identity = quality.get("renderer_identity") if isinstance(quality, dict) else None
-        if not isinstance(renderer_identity, dict) and isinstance(render_proof, dict):
-            renderer_identity = {
-                "template_sha256": render_proof.get("template_sha256"),
-                "render_config_fingerprint": render_proof.get("render_config_fingerprint"),
-                "renderer_contract_version": render_proof.get("renderer_contract_version"),
-            }
+        pdf_bytes = bytes(row["pdf_content_blob"] or b"")
+        projected = _cv_projection(conn, row)
         pdf_available = (
-            int(row["pdf_content_length"] or 0) > 0
-            and bool(row["pdf_content_checksum"])
-            and str(row["pdf_status"] or "") != "failed"
-            and isinstance(render_proof, dict)
-            and isinstance(renderer_identity, dict)
-            and render_proof.get("render_status") == "pass"
-            and render_proof.get("renderer_status") == "rendered"
-            and int(render_proof.get("page_count") or 0) >= 1
-            and render_proof.get("artifact_checksum") == row["pdf_content_checksum"]
-            and render_proof.get("content_sha256") == row["content_checksum"]
-            and render_proof.get("template_sha256") == renderer_identity.get("template_sha256")
-            and render_proof.get("render_config_fingerprint") == renderer_identity.get("render_config_fingerprint")
-            and render_proof.get("renderer_contract_version") == renderer_identity.get("renderer_contract_version")
+            bool(pdf_bytes)
+            and int(row["pdf_content_length"] or -1) == len(pdf_bytes)
+            and str(row["pdf_content_checksum"] or "") == hashlib.sha256(pdf_bytes).hexdigest()
+            and projected.get("evidence_state") == "passed"
         )
         if md_available:
             selected_version_id = str(row["version_id"])
@@ -15697,6 +15691,7 @@ def _cv_publication_state(
         "capabilities": {
             "download_md": selected_version_id is not None,
             "download_pdf": selected_pdf_valid,
+            "retry_pdf": selected_version_id is not None and not selected_pdf_valid,
             "download_zip": has_archive_artifact,
         },
     }
@@ -16885,10 +16880,9 @@ def _get_cv_download(
         row = conn.execute(
             "SELECT * FROM cv_versions WHERE version_id=?", (version_id,)
         ).fetchone()
-    if row is None:
-        return None
-    if str(row["generation_status"]) not in allowed_statuses:
-        return None
+        if row is None or str(row["generation_status"]) not in allowed_statuses:
+            return None
+        projected = _cv_projection(conn, row)
     content = bytes(row["content_blob"] or b"")
     if (
         not content
@@ -16899,13 +16893,14 @@ def _get_cv_download(
     return {
         "version_id": version_id,
         "generation_status": str(row["generation_status"]),
+        "quality_status": _cv_filename_status(row, pdf_verified=projected.get("evidence_state") == "passed"),
         "content": content,
         "content_length": len(content),
         "content_checksum": str(row["content_checksum"]),
         "media_type": str(row["media_type"] or "text/markdown; charset=utf-8"),
         "filename": _quality_labeled_filename(
             str(row["filename"] or f"{version_id}.md"),
-            str(row["generation_status"]),
+            _cv_filename_status(row, pdf_verified=projected.get("evidence_state") == "passed"),
         ),
     }
 
@@ -16928,13 +16923,11 @@ def get_cv_pdf_download(version_id: str, *_args: Any, **_kwargs: Any) -> dict[st
         row = conn.execute(
             "SELECT * FROM cv_versions WHERE version_id=?", (version_id,)
         ).fetchone()
-        if row is None or str(row["generation_status"]) not in {"generated", "review_required", "not_validated"}:
+        if row is None or str(row["generation_status"]) not in {"generated", "review_required", "not_validated", "pdf_failed"}:
             return None
         projected = _cv_projection(conn, row)
     content = bytes(row["pdf_content_blob"] or b"")
-    if str(row["pdf_status"] or "pending") == "failed":
-        return None
-    if not content and str(row["pdf_status"] or "pending") != "generated":
+    if not content:
         return None
     if (
         not content
@@ -16947,13 +16940,14 @@ def get_cv_pdf_download(version_id: str, *_args: Any, **_kwargs: Any) -> dict[st
     return {
         "version_id": version_id,
         "generation_status": str(row["generation_status"]),
+        "quality_status": _cv_filename_status(row, pdf_verified=True),
         "content": content,
         "content_length": len(content),
         "content_checksum": str(row["pdf_content_checksum"]),
         "media_type": str(row["pdf_media_type"] or "application/pdf"),
         "filename": _quality_labeled_filename(
             str(row["pdf_filename"] or f"{version_id}.pdf"),
-            str(row["generation_status"]),
+            _cv_filename_status(row, pdf_verified=True),
         ),
     }
 

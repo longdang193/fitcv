@@ -528,7 +528,8 @@ def test_execute_cv_regenerate_once_preserves_workflow_and_persists_stretch(
     assert stages == ["cv_regenerate_once_started", "cv_regenerate_once_succeeded"]
 
 
-def test_langgraph_regeneration_reuses_validated_ranking_handoff() -> None:
+@pytest.mark.parametrize("force_regenerate", [True, False])
+def test_langgraph_regeneration_reuses_validated_ranking_handoff(force_regenerate: bool) -> None:
     from fitcv.ranking_contract import build_ranking_cv_handoff
     from fitcv_cp.worker_job import _run_langgraph_regeneration
 
@@ -581,6 +582,7 @@ def test_langgraph_regeneration_reuses_validated_ranking_handoff() -> None:
             config={"cv": {"workflow": {"mode": "production"}}},
             ranking_cv_handoff=handoff,
             artifact_dir=Path("artifacts/run/cv/run-job-1"),
+            force_regenerate=force_regenerate,
         )
 
     assert captured["ranked_job"]["baseline_rank"] == 1
@@ -591,7 +593,7 @@ def test_langgraph_regeneration_reuses_validated_ranking_handoff() -> None:
     assert generation["status"] == "review_required"
     run_workflow.assert_called_once()
     assert run_workflow.call_args.kwargs["selected_evidence"] == prepared["evidence_used"]
-    assert run_workflow.call_args.kwargs["force_regenerate"] is True
+    assert run_workflow.call_args.kwargs["force_regenerate"] is force_regenerate
 
 
 def test_langgraph_regeneration_rejects_mismatched_run_job_identity() -> None:

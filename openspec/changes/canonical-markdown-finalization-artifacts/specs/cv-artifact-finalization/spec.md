@@ -20,6 +20,26 @@ The system SHALL treat the latest usable finalized Markdown as the canonical CV 
 - **WHEN** a usable Markdown version is finalized and PDF conversion fails or is interrupted
 - **THEN** the finalized Markdown and checksum remain persisted and downloadable, with PDF status reported independently
 
+#### Scenario: A later Composer attempt fails after a usable draft exists
+- **WHEN** a later Composer attempt fails after the current run has already produced a usable draft
+- **THEN** the system finalizes and persists the retained draft with only the validation status and feedback that apply to that draft, then attempts PDF conversion; it reports generation failure only when no usable draft exists
+
+### Requirement: Usable Markdown has composed CV content
+
+The system SHALL determine usability from the composed CV body before adding the informational Validator comment. Usable Markdown MUST contain non-whitespace CV content; this minimum availability check SHALL NOT become a content-quality acceptance gate.
+
+#### Scenario: Empty or comment-only output is produced
+- **WHEN** composition produces no non-whitespace CV body before FitCV appends the Validator comment
+- **THEN** the output is not treated as a usable canonical CV and the run reports generation failure if no earlier usable draft exists
+
+### Requirement: Normal generation preserves upstream role sequence
+
+The normal CV generation entry SHALL preserve Ranking Final Top N -> Researcher -> Composer -> independent Validator without altering those upstream roles or inserting another stage.
+
+#### Scenario: Normal generation begins from Ranking output
+- **WHEN** the normal CV generation flow starts
+- **THEN** Researcher receives Ranking's final Top N, Composer follows Researcher, and the independent Validator assesses Composer output
+
 ### Requirement: Editorial and technical retry budgets remain distinct
 
 The system SHALL use the existing `cv.workflow.max_rounds` as the total number of Composer–Validator rounds, including initial composition. Validator technical retries SHALL remain separate and SHALL NOT create another editorial round.
@@ -122,6 +142,14 @@ The system SHALL render the exact persisted Markdown regardless of Validator ver
 - **WHEN** the converter fails before producing a usable PDF
 - **THEN** Markdown remains available and existing diagnostics record a bounded, sanitized cause when the converter provides one
 
+### Requirement: Every finalized Markdown has a recoverable PDF attempt
+
+Every usable finalized Markdown version SHALL have a PDF conversion attempt regardless of quality status. The system SHALL durably record conversion as pending before invoking the renderer and make an interrupted pending conversion resumable using PDF-only recovery. A CV job MUST NOT be reported settled while its initial conversion remains pending; it settles after conversion is recorded as generated or failed.
+
+#### Scenario: Initial PDF conversion is interrupted before invocation
+- **WHEN** execution stops after canonical Markdown and pending PDF state are persisted but before the renderer is invoked
+- **THEN** the pending conversion remains durable and recoverable through PDF-only recovery using that exact Markdown, without invoking upstream stages, and the CV job is not reported settled before the attempt is recorded
+
 ### Requirement: Artifact downloads reflect available bytes and quality status
 
 The system SHALL offer MD, PDF, and ZIP downloads when the corresponding artifact bytes exist and pass basic integrity and version-association checks, independently of Validator agreement or a stale generation-status value. Filenames and UI SHALL distinguish validated, review-required, not-validated, PDF-failed, and generation-failed outcomes. ZIP SHALL contain only retained artifacts for the associated CV version.
@@ -135,6 +163,18 @@ The system SHALL offer MD, PDF, and ZIP downloads when the corresponding artifac
 
 - **WHEN** bytes are absent, corrupt, or associated with another Markdown version
 - **THEN** that artifact is not offered as available for this version
+
+#### Scenario: PDF conversion fails but Markdown is available
+- **WHEN** a usable Markdown version is retained and its PDF conversion fails
+- **THEN** MD and ZIP downloads are available, and the ZIP contains that version's Markdown
+
+#### Scenario: Initial PDF conversion succeeds
+- **WHEN** a valid PDF is attached to a canonical Markdown version
+- **THEN** MD, PDF, and ZIP downloads are available, and the ZIP contains both artifacts for that version
+
+#### Scenario: PDF-only retry succeeds
+- **WHEN** PDF-only recovery attaches a valid PDF to a version that already has a Markdown-only ZIP
+- **THEN** the ZIP for that same version is refreshed to contain both the canonical Markdown and associated PDF
 
 #### Scenario: Stored PDF status conflicts with generation status
 

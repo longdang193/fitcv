@@ -2,7 +2,7 @@ import React from "react";
 import { CvVersionResource } from "../types";
 import { StatusBadge, StatusVariant } from "../../../components";
 import { formatIdentifier, formatTimestamp } from "../../../lib/format";
-import { hasVerifiedNativeOnePageRender } from "../final-artifact-evidence";
+import { hasVerifiedNativePdfRender } from "../final-artifact-evidence";
 
 export interface CvVersionHistoryProps {
   versions: CvVersionResource[];
@@ -101,6 +101,11 @@ export const CvVersionHistory: React.FC<CvVersionHistoryProps> = ({
                   )}
                 </div>
 
+                {ver.pdf_status && (
+                  <div style={{ fontSize: 11, color: ver.pdf_status === "failed" ? "var(--danger)" : "var(--muted)" }}>
+                    PDF: {ver.pdf_status}
+                  </div>
+                )}
                 {ver.review_state && ver.review_state !== "none" && (
                   <div style={{ fontSize: 11, color: "var(--text)" }}>
                     Review: <span className="cv-review-badge">{ver.review_state}</span>
@@ -112,12 +117,17 @@ export const CvVersionHistory: React.FC<CvVersionHistoryProps> = ({
                   </div>
                 )}
                 <div role="status" style={{ fontSize: 11, color: "var(--muted)" }}>
-                  {hasVerifiedNativeOnePageRender(ver.quality_warnings, {
-                    artifactVersionId: ver.version_id,
-                    contentChecksum: ver.content_checksum,
-                  })
-                    ? "Final artifact verified · 1 page · native render passed"
-                    : "Final artifact proof unavailable"}
+                  {(() => {
+                    const proofPassed = hasVerifiedNativePdfRender(ver.quality_warnings, {
+                      artifactVersionId: ver.version_id,
+                      contentChecksum: ver.content_checksum,
+                    });
+                    if (!proofPassed) return "Final artifact proof unavailable";
+                    const pageCount = ver.quality_warnings?.page_count ?? ver.quality_warnings?.render_proof?.page_count;
+                    const pageLabel =
+                      typeof pageCount === "number" && pageCount > 1 ? `${pageCount} pages` : "1 page";
+                    return `Final artifact verified · ${pageLabel} · native render passed`;
+                  })()}
                 </div>
               </button>
             </li>

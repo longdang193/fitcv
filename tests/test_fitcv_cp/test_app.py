@@ -19560,7 +19560,7 @@ def test_job_cv_archive_includes_retained_ledger_artifacts_without_cv_version(
         assert sorted(archive.read(name) for name in archive.namelist()) == sorted([markdown, pdf])
 
 
-def test_job_cv_archive_reads_review_required_pdf_from_retained_inventory(
+def test_job_cv_archive_rejects_unassociated_review_required_pdf_from_retained_inventory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app = _app()
@@ -19585,11 +19585,8 @@ def test_job_cv_archive_reads_review_required_pdf_from_retained_inventory(
 
     response = TestClient(app).get(f"/runs/{run_id}/jobs/{run_job_id}/cvs.zip")
 
-    assert response.status_code == 200, response.text
-    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
-        assert len(archive.namelist()) == 2
-        assert markdown in [archive.read(name) for name in archive.namelist()]
-        assert pdf in [archive.read(name) for name in archive.namelist()]
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "artifact_not_available"
 
 
 @pytest.mark.parametrize("corrupt", [False, True])
@@ -19886,7 +19883,7 @@ def test_canonical_cv_pdf_retry_renders_persisted_version_and_preserves_artifact
 ) -> None:
     app = _app()
     monkeypatch.chdir(tmp_path)
-    markdown = b"# Accepted CV\n"
+    markdown = b"# Synthetic Candidate\n\n## Summary\nA concise synthetic profile for renderer verification.\n"
     old_pdf = b"%PDF-1.7\nretained failed render\n"
     new_pdf = b"%PDF-1.7\nverified retry\n%%EOF\n"
     identity = {
@@ -19902,7 +19899,12 @@ def test_canonical_cv_pdf_retry_renders_persisted_version_and_preserves_artifact
         jobs_path="jobs.json",
         config_path=".env.yaml",
         created_at=datetime.datetime.now(datetime.timezone.utc),
-        effective_settings_json=json.dumps({"cv": {"final_artifact_acceptance": {"enabled": True}}}),
+        effective_settings_json=json.dumps({
+            "cv": {
+                "final_artifact_acceptance": {"enabled": True},
+                "renderer": {"strategy": "mycvs_v1"},
+            }
+        }),
     )
     bundle = sqlite_store.create_run_bundle(
         run,
@@ -19956,11 +19958,12 @@ def test_canonical_cv_pdf_retry_renders_persisted_version_and_preserves_artifact
     })
     render_state = {"accepted": False}
 
-    def render(markdown_text: str, _config: dict[str, Any], *, markdown_native: bool = False) -> dict[str, Any]:
+    def render(markdown_text: str, _config: dict[str, Any], *, markdown_native: bool = False, output_dir: Path) -> dict[str, Any]:
         assert markdown_text == markdown.decode("utf-8")
         assert markdown_native is True
+        assert output_dir.is_absolute()
         content = new_pdf
-        pdf_path = tmp_path / ("retry-valid.pdf" if render_state["accepted"] else "retry-invalid.pdf")
+        pdf_path = output_dir / ("retry-valid.pdf" if render_state["accepted"] else "retry-invalid.pdf")
         pdf_path.write_bytes(content)
         return {
             **identity,
@@ -19976,6 +19979,7 @@ def test_canonical_cv_pdf_retry_renders_persisted_version_and_preserves_artifact
 
     client = TestClient(app)
     ineligible_retry = client.post(f"/cv-versions/{failed_version_id}/actions/retry-pdf")
+    assert sqlite_store.get_run_job(run.run_id, run_job_id)["capabilities"]["retry_pdf"] is True
     with (
         patch("fitcv_cp.app.build_render_proof_identity", return_value=identity),
         patch("fitcv_cp.app.build_markdown_render_proof_identity", return_value=identity),
@@ -20030,8 +20034,125 @@ def test_canonical_cv_pdf_retry_renders_persisted_version_and_preserves_artifact
         assert archive.read(f"{version_id}.pdf") == new_pdf
         assert archive.read(f"{review_version_id}.md") == markdown
         assert archive.read(f"{review_version_id}.pdf") == new_pdf
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+        conn.execute(
+            "UPDATE cv_versions SET generation_status='pdf_failed' WHERE version_id IN (?, ?)",
+            (version_id, review_version_id),
+        )
+        conn.commit()
+    pdf_failed_download = client.get(f"/cv-versions/{version_id}/pdf")
+    assert pdf_failed_download.status_code == 200 and pdf_failed_download.content == new_pdf
+    projected_job = sqlite_store.get_run_job(run.run_id, run_job_id)
+    assert projected_job["capabilities"]["download_pdf"] is True
+    assert projected_job["capabilities"]["retry_pdf"] is False
+    pdf_failed_archive = client.get(f"/runs/{run.run_id}/jobs/{run_job_id}/cvs.zip")
+    assert pdf_failed_archive.status_code == 200
+    assert "pdf-failed" not in pdf_failed_archive.headers["content-disposition"]
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+        conn.execute(
+            "UPDATE cv_versions SET pdf_status='failed', pdf_content_blob=NULL, pdf_content_length=NULL, "
+            "pdf_content_checksum=NULL WHERE version_id=?",
+            (version_id,),
+        )
+        conn.commit()
+    actual_retry = client.post(f"/cv-versions/{version_id}/actions/retry-pdf")
+    assert actual_retry.status_code == 200, actual_retry.text
+    assert actual_retry.json()["data"]["version_id"] == version_id
+    assert actual_retry.json()["data"]["pdf_status"] == "generated"
+    assert client.get(f"/cv-versions/{version_id}/download").content == markdown
+    actual_pdf = client.get(f"/cv-versions/{version_id}/pdf")
+    assert actual_pdf.status_code == 200
+    assert actual_pdf.content.startswith(b"%PDF-")
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+        actual_row = conn.execute(
+            "SELECT pdf_content_blob, pdf_content_checksum FROM cv_versions WHERE version_id=?",
+            (version_id,),
+        ).fetchone()
+    assert actual_row[0] == actual_pdf.content
+    assert actual_row[1] == hashlib.sha256(actual_pdf.content).hexdigest()
     versions = sqlite_store.list_cv_versions(run_job_id)
     assert [version["version_id"] for version in versions] == [review_version_id, failed_version_id, version_id]
+
+
+def test_canonical_cv_pdf_retry_uses_current_renderer_config_when_snapshot_is_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _app()
+    monkeypatch.chdir(tmp_path)
+    run = PipelineRun(
+        run_id="run-cv-pdf-retry-current-config",
+        status=RunStatus.QUEUED,
+        triggered_by="admin",
+        trigger_source="ui",
+        jobs_path="jobs.json",
+        config_path=".env.yaml",
+        created_at=datetime.datetime.now(datetime.timezone.utc),
+        effective_settings_json="{}",
+    )
+    bundle = sqlite_store.create_run_bundle(
+        run,
+        input_resource={
+            "original_filename": "jobs.json",
+            "media_type": "application/json",
+            "jobs_snapshot_json": json.dumps([{"title": "Analyst", "job_url": "https://example.test/1"}]),
+            "jobs_manifest_json": "{}",
+        },
+        jobs=[{"title": "Analyst", "job_url": "https://example.test/1"}],
+    )
+    run_job_id = bundle["run_job_ids"][0]
+    markdown = b"# Candidate\n\n## Summary\nPersisted draft.\n"
+    version_id = "cv-retry-current-config"
+    markdown_checksum = hashlib.sha256(markdown).hexdigest()
+    sqlite_store.insert_cv_version_row({
+        "version_id": version_id,
+        "run_job_id": run_job_id,
+        "generation_status": "pdf_failed",
+        "content_blob": markdown,
+        "quality_warnings_json": json.dumps({"content_checksum": markdown_checksum}),
+        "pdf_status": "failed",
+    })
+    current_config = {"cv": {"renderer": {"strategy": "mycvs_v1"}}}
+    pdf_content = b"%PDF-1.7\ncurrent renderer config\n%%EOF\n"
+    renderer_identity = {
+        "renderer_contract_version": "fitcv_native_render_v1",
+        "template_sha256": "a" * 64,
+        "render_config_fingerprint": "b" * 64,
+    }
+    observed: dict[str, Any] = {}
+
+    def render(markdown_text: str, config: dict[str, Any], *, output_dir: Path, markdown_native: bool) -> dict[str, Any]:
+        observed.update(markdown=markdown_text, config=config, output_dir=output_dir, markdown_native=markdown_native)
+        path = output_dir / "cv.pdf"
+        path.write_bytes(pdf_content)
+        return {
+            **renderer_identity,
+            "render_status": "pass",
+            "renderer_status": "rendered",
+            "page_count": 1,
+            "page_fit_status": "pass",
+            "artifact_checksum": hashlib.sha256(pdf_content).hexdigest(),
+            "content_sha256": markdown_checksum,
+            "native_page_geometry": "A4",
+            "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
+            "artifact_pdf_path": str(path),
+        }
+
+    with (
+        patch("fitcv_cp.app.load_config", return_value=current_config) as load_current_config,
+        patch("fitcv_cp.app.render_cv_native_acceptance", side_effect=render),
+        patch("fitcv_cp.app.build_markdown_render_proof_identity", return_value=renderer_identity),
+        patch("fitcv_cp.app.final_artifact_acceptance_passes", return_value=True),
+    ):
+        response = TestClient(app).post(f"/cv-versions/{version_id}/actions/retry-pdf")
+
+    assert response.status_code == 200, response.text
+    assert load_current_config.call_args.args == (run.config_path,)
+    assert observed["markdown"] == markdown.decode("utf-8")
+    assert observed["config"] == current_config
+    assert observed["markdown_native"] is True
+    assert observed["output_dir"].is_absolute()
+    pdf = TestClient(app).get(f"/cv-versions/{version_id}/pdf")
+    assert pdf.status_code == 200 and pdf.content == pdf_content
 
 
 def test_job_cv_archive_rejects_root_swap_after_resolve(

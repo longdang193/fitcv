@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -432,6 +433,166 @@ def test_failed_regeneration_preserves_prior_terminal_markdown_status(tmp_path, 
     assert first["outcome"] == second["outcome"] == "review_required"
     assert second["cv_markdown"] == first["cv_markdown"]
     assert second["last_attempt_error"] == "cv_workflow.compose.v1:agent_failed" or "compose" in second["last_attempt_error"]
+
+
+def test_markdown_and_pending_pdf_are_persisted_before_renderer(tmp_path, monkeypatch) -> None:
+    import json
+    from fitcv.cv_workflow import runtime
+
+    def invoke(prompt_id, _state, _config, **_kwargs):
+        if prompt_id.endswith("validate.v1"):
+            return {"verdict": "PASS", "corrections": [], "warnings": []}
+        return {"text": "# Candidate\n\n## Summary\nGrounded."}
+
+    observed = {}
+
+    def render(markdown, _config, *, output_dir, **_kwargs):
+        manifest = json.loads((tmp_path / "workflow.json").read_text(encoding="utf-8"))
+        persisted = (tmp_path / "cv.md").read_text(encoding="utf-8")
+        observed.update(manifest=manifest, persisted=persisted, rendered=markdown, output_dir=output_dir)
+        return {"render_status": "render_failed"}
+
+    monkeypatch.setattr(runtime, "_invoke_agent", invoke)
+    monkeypatch.setattr("fitcv.cv_generator.render_cv_native_acceptance", render)
+    result = runtime.run_cv_workflow(
+        job={"job_id": "persist-first", "title": "Analyst", "description": "Build reports."},
+        profile={}, config={}, artifact_dir=tmp_path,
+    )
+
+    assert observed["manifest"]["pdf_status"] == "pending"
+    assert observed["manifest"]["cv_sha256"] == hashlib.sha256(observed["persisted"].encode()).hexdigest()
+    assert observed["persisted"] == observed["rendered"]
+    assert Path(observed["output_dir"]).is_absolute()
+    assert result["pdf_status"] == "failed"
+
+
+def test_interrupted_pending_render_retries_without_upstream_agents(tmp_path, monkeypatch) -> None:
+    import json
+    from fitcv.cv_workflow import runtime
+
+    calls: list[str] = []
+
+    def invoke(prompt_id, _state, _config, **_kwargs):
+        calls.append(prompt_id)
+        if prompt_id.endswith("validate.v1"):
+            return {"verdict": "REVIEW_REQUIRED", "corrections": [], "warnings": []}
+        return {"text": "# Candidate\n\n## Summary\nGrounded."}
+
+    def interrupt(*_args, **_kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(runtime, "_invoke_agent", invoke)
+    monkeypatch.setattr("fitcv.cv_generator.render_cv_native_acceptance", interrupt)
+    kwargs = {
+        "job": {"job_id": "resume-pending", "title": "Analyst", "description": "Build reports."},
+        "profile": {}, "config": {}, "artifact_dir": tmp_path,
+    }
+    with pytest.raises(KeyboardInterrupt):
+        runtime.run_cv_workflow(**kwargs)
+    assert json.loads((tmp_path / "workflow.json").read_text(encoding="utf-8"))["pdf_status"] == "pending"
+    first_agent_calls = len(calls)
+
+    monkeypatch.setattr("fitcv.cv_generator.render_cv_native_acceptance", lambda *_a, **_k: {"render_status": "render_failed"})
+    resumed = runtime.run_cv_workflow(**kwargs)
+
+    assert resumed["reused"] is True
+    assert resumed["pdf_status"] == "failed"
+    assert len(calls) == first_agent_calls
+
+
+def test_interrupted_not_validated_pending_render_reuses_exact_markdown(tmp_path, monkeypatch) -> None:
+    import json
+    from fitcv.cv_workflow import runtime
+
+    calls: list[str] = []
+    rendered: list[str] = []
+
+    def invoke(prompt_id, _state, _config, **_kwargs):
+        calls.append(prompt_id)
+        if prompt_id.endswith("validate.v1"):
+            raise runtime.CvWorkflowTechnicalError("validator:unavailable")
+        if prompt_id.endswith("research.v1"):
+            return {"text": "Job review."}
+        return {"text": "# Candidate\n\n## Summary\nGrounded."}
+
+    def interrupt(*_args, **_kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(runtime, "_invoke_agent", invoke)
+    monkeypatch.setattr("fitcv.cv_generator.render_cv_native_acceptance", interrupt)
+    kwargs = {
+        "job": {"job_id": "resume-not-validated", "title": "Analyst", "description": "Build reports."},
+        "profile": {}, "config": {}, "artifact_dir": tmp_path,
+    }
+    with pytest.raises(KeyboardInterrupt):
+        runtime.run_cv_workflow(**kwargs)
+
+    manifest = json.loads((tmp_path / "workflow.json").read_text(encoding="utf-8"))
+    markdown = (tmp_path / "cv.md").read_text(encoding="utf-8")
+    assert manifest["outcome"] == "not_validated"
+    assert manifest["pdf_status"] == "pending"
+    initial_agent_calls = len(calls)
+    monkeypatch.setattr(
+        "fitcv.cv_generator.render_cv_native_acceptance",
+        lambda value, *_a, **_k: rendered.append(value) or {"render_status": "render_failed"},
+    )
+
+    resumed = runtime.run_cv_workflow(**kwargs)
+
+    assert resumed["reused"] is True
+    assert resumed["outcome"] == "not_validated"
+    assert rendered == [markdown]
+    assert len(calls) == initial_agent_calls
+
+
+def test_comment_only_composition_is_not_a_usable_canonical_cv(tmp_path, monkeypatch) -> None:
+    from fitcv.cv_workflow import runtime
+
+    monkeypatch.setattr(
+        runtime, "_invoke_agent",
+        lambda prompt_id, *_a, **_k: {"verdict": "PASS", "corrections": [], "warnings": []}
+        if prompt_id.endswith("validate.v1") else {"text": "<!-- no CV body"},
+    )
+    render_calls = []
+    monkeypatch.setattr("fitcv.cv_generator.render_cv_native_acceptance", lambda *a, **k: render_calls.append(a))
+
+    result = runtime.run_cv_workflow(
+        job={"job_id": "comment-only", "title": "Analyst", "description": "Build reports."},
+        profile={}, config={}, artifact_dir=tmp_path,
+    )
+
+    assert result["outcome"] == "generation_failed"
+    assert result["cv_sha256"] == ""
+    assert render_calls == []
+
+
+def test_failed_later_composer_retains_matching_validator_feedback(tmp_path, monkeypatch) -> None:
+    from fitcv.cv_workflow import runtime
+    rendered: list[str] = []
+
+    def invoke(prompt_id, _state, _config, **_kwargs):
+        if prompt_id.endswith("validate.v1"):
+            return {"verdict": "REVISE", "corrections": ["Keep the verified SQL evidence."], "warnings": ["Source detail is limited."]}
+        if prompt_id.endswith("compose.v1") and _state.get("revision_count") == 2:
+            raise runtime.CvWorkflowTechnicalError("composer unavailable")
+        return {"text": "# Candidate\n\n## Summary\nGrounded SQL experience."}
+
+    monkeypatch.setattr(runtime, "_invoke_agent", invoke)
+    monkeypatch.setattr(
+        "fitcv.cv_generator.render_cv_native_acceptance",
+        lambda markdown, *_a, **_k: rendered.append(markdown) or {"render_status": "render_failed"},
+    )
+    result = runtime.run_cv_workflow(
+        job={"job_id": "retain-revise", "title": "Analyst", "description": "Build reports."},
+        profile={}, config={"cv": {"workflow": {"max_rounds": 2}}}, artifact_dir=tmp_path,
+    )
+
+    assert result["outcome"] == "review_required"
+    assert result["termination_reason"] == "composer_technical_failure"
+    assert "Keep the verified SQL evidence." in result["cv_markdown"]
+    assert "Source detail is limited." in result["cv_markdown"]
+    assert rendered == [result["cv_markdown"]]
+    assert (tmp_path / "cv.md").read_text(encoding="utf-8") == result["cv_markdown"]
 
 
 def test_failure_without_usable_markdown_retains_diagnostic(tmp_path, monkeypatch) -> None:
@@ -919,7 +1080,9 @@ def test_mycvs_render_proof_resolves_template_sha256_outside_repository_cwd(tmp_
         return {"verdict": "PASS", "corrections": [], "warnings": []}
 
     monkeypatch.setattr(runtime, "_invoke_agent", invoke)
-    artifact_dir = tmp_path / "wf"
+    artifact_dir = (
+        Path("artifacts") / "live_run_relative-render-test" / "cv" / "job-pdf-1" / "prompt-first-workflow"
+    )
     result = runtime.run_cv_workflow(
         job={"job_id": "job-pdf-1", "title": "Analyst", "description": "Use Python and SQL."},
         profile={"name": "Candidate Name", "skills": ["Python", "SQL"]},
@@ -931,6 +1094,7 @@ def test_mycvs_render_proof_resolves_template_sha256_outside_repository_cwd(tmp_
     assert result["pdf_status"] == "accepted"
     render = result["render_acceptance"]
     assert render["template_sha256"] == expected_template_sha256
+    assert Path(render["artifact_pdf_path"]).resolve() == (artifact_dir / "cv.pdf").resolve()
     pdf_bytes = (artifact_dir / "cv.pdf").read_bytes()
     assert pdf_bytes.startswith(b"%PDF-")
     proof = verify_render_proof(

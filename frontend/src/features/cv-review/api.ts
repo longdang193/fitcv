@@ -1,6 +1,6 @@
 import { apiClient, getCsrfToken, ApiClientError } from "../../lib/api-client";
 import { RunJobItem } from "../runs/types";
-import { hasVerifiedNativeOnePageRender } from "./final-artifact-evidence";
+import { hasVerifiedNativePdfRender } from "./final-artifact-evidence";
 import {
   CvVersionResource,
   CvPreviewResult,
@@ -284,7 +284,7 @@ export function resolveJobCvCapabilities(job: RunJobItem): ResolvedJobCvCapabili
     } else if (caps.download_pdf === false) {
       pdfAvailable = false;
     } else if (job.final_artifact_evidence && typeof job.final_artifact_evidence === "object") {
-      pdfAvailable = hasVerifiedNativeOnePageRender(
+      pdfAvailable = hasVerifiedNativePdfRender(
         job.final_artifact_evidence as CvQualityWarningsEnvelope,
         { artifactVersionId: versionId }
       );
@@ -296,17 +296,23 @@ export function resolveJobCvCapabilities(job: RunJobItem): ResolvedJobCvCapabili
       ? caps.download_zip
       : hasAnyArtifacts;
 
+  const isActivelyGenerating =
+    ["running", "queued", "cancelling"].includes(jobStatus) ||
+    ["running", "queued", "cancelling"].includes(genStatus);
   const pdfFailedSignal =
     pdfStatus === "failed" ||
     genStatus === "pdf_failed" ||
     jobStatus === "pdf_failed" ||
     Boolean(job.pdf_error_code) ||
     Boolean(job.pdf_error_message);
+  const pdfPendingRetryable = pdfStatus === "pending" && !isActivelyGenerating;
   const retryPdfAvailable =
     hasVersion &&
     mdAvailable &&
     !pdfAvailable &&
-    (typeof caps.retry_pdf === "boolean" ? caps.retry_pdf : pdfFailedSignal);
+    (typeof caps.retry_pdf === "boolean"
+      ? caps.retry_pdf
+      : pdfFailedSignal || pdfPendingRetryable);
 
   const regenerateAvailable =
     typeof caps.regenerate_cv === "boolean"
@@ -338,6 +344,12 @@ export function resolveJobCvCapabilities(job: RunJobItem): ResolvedJobCvCapabili
         : isNotValidated
         ? "PDF is unavailable because no usable CV version was persisted."
         : "PDF is unavailable because no CV version is published."
+      : pdfStatus === "pending"
+      ? isActivelyGenerating
+        ? "PDF conversion is pending for the latest CV version."
+        : "PDF conversion is pending; retry PDF rendering without regenerating Markdown."
+      : pdfFailedSignal
+      ? "PDF conversion failed for the latest CV version."
       : "PDF is unavailable or failed conversion for the latest CV version.",
     zipUnavailableReason: zipAvailable
       ? undefined

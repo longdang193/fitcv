@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from "react";
 import { CvVersionResource } from "../types";
 import { StatusBadge, StatusVariant, Button } from "../../../components";
-import { hasVerifiedNativeOnePageRender } from "../final-artifact-evidence";
+import { hasVerifiedNativePdfRender } from "../final-artifact-evidence";
 
 export interface CvEvaluationCardProps {
   version: CvVersionResource | null;
@@ -28,9 +28,16 @@ function getReviewVariant(state: string): StatusVariant {
 }
 
 function getOutcomeVariant(status: string): StatusVariant {
-  if (status === "generated") return "success";
+  if (status === "generated" || status === "pdf_failed") return "success";
   if (status === "review_required" || status === "not_validated" || status === "pending" || status === "running") return "warn";
   if (["rejected", "cancelled", "failed", "generation_failed", "validation_failed", "persistence_failed"].includes(status)) return "danger";
+  return "neutral";
+}
+
+function getPdfVariant(pdfStatus: string): StatusVariant {
+  if (pdfStatus === "generated") return "success";
+  if (pdfStatus === "pending") return "info";
+  if (pdfStatus === "failed") return "danger";
   return "neutral";
 }
 
@@ -102,7 +109,7 @@ export const CvEvaluationCard: React.FC<CvEvaluationCardProps> = ({
             Independent review state for immutable version {version.version_id.slice(0, 8)}
           </p>
         </div>
-        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
           {evalData?.fit_classification && (
             <StatusBadge
               status={getReviewVariant(evalData.fit_classification)}
@@ -110,6 +117,9 @@ export const CvEvaluationCard: React.FC<CvEvaluationCardProps> = ({
             />
           )}
           <StatusBadge status={getOutcomeVariant(outcomeStatus)} label={`Status: ${outcomeStatus}`} />
+          {version.pdf_status && (
+            <StatusBadge status={getPdfVariant(version.pdf_status)} label={`PDF: ${version.pdf_status}`} />
+          )}
           <StatusBadge status={getReviewVariant(reviewState)} label={`Review: ${reviewState}`} />
         </div>
       </div>
@@ -130,14 +140,19 @@ export const CvEvaluationCard: React.FC<CvEvaluationCardProps> = ({
 
       {(() => {
         const evidence = version.quality_warnings;
-        const proofPassed = hasVerifiedNativeOnePageRender(evidence, {
+        const proofPassed = hasVerifiedNativePdfRender(evidence, {
           artifactVersionId: version.version_id,
           contentChecksum: version.content_checksum,
         });
+        const pageCount = evidence?.page_count ?? evidence?.render_proof?.page_count;
+        const pageLabel =
+          typeof pageCount === "number" && pageCount > 1 ? `${pageCount} pages` : "1 page";
         return (
           <div role="status" aria-label="Final CV artifact evidence" style={{ fontSize: 12 }}>
             {proofPassed ? (
-              <span style={{ color: "var(--success, #15803d)" }}>Final artifact verified · 1 page · native render passed</span>
+              <span style={{ color: "var(--success, #15803d)" }}>
+                Final artifact verified · {pageLabel} · native render passed
+              </span>
             ) : (
               <span style={{ color: "var(--muted)" }}>Final artifact proof unavailable or not accepted</span>
             )}

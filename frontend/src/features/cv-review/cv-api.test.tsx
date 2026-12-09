@@ -605,4 +605,95 @@ describe("CV Review route and contracts", () => {
 
     await expect(retryCvPdf("   ")).rejects.toThrow(/version ID/i);
   });
+
+  it("keeps PDF capability aligned with download_pdf on legacy pdf_failed rows, multipage evidence, and pending PDF retry states", () => {
+    const legacyPdfFailedWithValidBytes = resolveJobCvCapabilities({
+      run_job_id: "job-legacy-valid-pdf",
+      job_id: "j-legacy",
+      title: "Senior Engineer",
+      company: "Acme",
+      current_stage_id: "cv-generation",
+      status: "generated",
+      latest_cv_generation_status: "pdf_failed",
+      pdf_status: "generated",
+      result_bucket: "passed",
+      current_cv_version_id: "cv-legacy-1",
+      cv_versions_count: 1,
+      capabilities: { download_md: true, download_pdf: true, download_zip: true, regenerate_cv: true },
+    });
+    expect(legacyPdfFailedWithValidBytes).toMatchObject({
+      mdAvailable: true,
+      pdfAvailable: true,
+      zipAvailable: true,
+      retryPdfAvailable: false,
+    });
+
+    const multipageProofFallback = resolveJobCvCapabilities({
+      run_job_id: "job-multipage",
+      job_id: "j-multi",
+      title: "Staff Engineer",
+      company: "Acme",
+      current_stage_id: "cv-generation",
+      status: "generated",
+      result_bucket: "passed",
+      current_cv_version_id: "cv-multi-1",
+      cv_versions_count: 1,
+      final_artifact_evidence: {
+        evidence_state: "passed",
+        artifact_version_id: "cv-multi-1",
+        content_checksum: "b".repeat(64),
+        page_count: 2,
+        page_fit_status: "fail",
+        artifact_checksum: "a".repeat(64),
+        render_proof: {
+          render_status: "pass",
+          page_count: 2,
+          page_fit_status: "fail",
+          artifact_checksum: "a".repeat(64),
+          content_sha256: "b".repeat(64),
+          template_sha256: "c".repeat(64),
+          render_config_fingerprint: "d".repeat(64),
+          renderer_contract_version: "fitcv_native_render_v1",
+        },
+      },
+      capabilities: { download_md: true, download_zip: true },
+    });
+    expect(multipageProofFallback.pdfAvailable).toBe(true);
+
+    const activePendingPdf = resolveJobCvCapabilities({
+      run_job_id: "job-pdf-active-pending",
+      job_id: "j-pending-1",
+      title: "Engineer",
+      company: "Acme",
+      current_stage_id: "cv-generation",
+      status: "running",
+      latest_cv_generation_status: "running",
+      content_quality: "validated",
+      pdf_status: "pending",
+      result_bucket: "passed",
+      current_cv_version_id: "cv-pend-1",
+      capabilities: { download_md: true, download_pdf: false, download_zip: true },
+    });
+    expect(activePendingPdf.pdfAvailable).toBe(false);
+    expect(activePendingPdf.retryPdfAvailable).toBe(false);
+    expect(activePendingPdf.pdfUnavailableReason).toMatch(/pending/i);
+
+    const interruptedPendingPdf = resolveJobCvCapabilities({
+      run_job_id: "job-pdf-interrupted-pending",
+      job_id: "j-pending-2",
+      title: "Engineer",
+      company: "Acme",
+      current_stage_id: "cv-generation",
+      status: "generated",
+      latest_cv_generation_status: "generated",
+      content_quality: "validated",
+      pdf_status: "pending",
+      result_bucket: "passed",
+      current_cv_version_id: "cv-pend-2",
+      capabilities: { download_md: true, download_pdf: false, download_zip: true },
+    });
+    expect(interruptedPendingPdf.pdfAvailable).toBe(false);
+    expect(interruptedPendingPdf.retryPdfAvailable).toBe(true);
+    expect(interruptedPendingPdf.pdfUnavailableReason).toMatch(/pending.*retry/i);
+  });
 });

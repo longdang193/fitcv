@@ -3874,5 +3874,159 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
         expect.objectContaining({ filenameTransform: expect.any(Function) })
       );
     });
+
+    it("aligns PDF buttons, API artifact availability, pending PDF retry, run status, and inline download error feedback", async () => {
+      const container = setupDom();
+      let pendingRecovered = false;
+      const postCalls: string[] = [];
+
+      const runState: PipelineRunResource = {
+        ...createMockRun("run-cmf-31-sync", "succeeded"),
+        display_status: "Succeeded",
+        default_results_stage: "cv-generation",
+        stages: [
+          { stage_id: "enrichment", label: "Enrichment", ordinal: 1, status: "succeeded", results_available: true },
+          { stage_id: "screening", label: "Screening", ordinal: 2, status: "succeeded", results_available: true },
+          { stage_id: "shortlisting", label: "Shortlisting", ordinal: 3, status: "succeeded", results_available: true },
+          { stage_id: "ranking", label: "Ranking", ordinal: 4, status: "succeeded", results_available: true },
+          { stage_id: "cv-generation", label: "CV Generation", ordinal: 5, status: "partial", results_available: true },
+        ],
+      };
+
+      const buildJobs = (): RunJobItem[] => [
+        {
+          ...createMockJob("j-legacy-pdf", "Legacy Valid PDF Role"),
+          current_stage_id: "cv-generation",
+          stage_id: "cv-generation",
+          status: "generated",
+          latest_cv_generation_status: "pdf_failed",
+          content_quality: "validated",
+          pdf_status: "generated",
+          current_cv_version_id: "cv-legacy-valid-1",
+          cv_versions_count: 1,
+          capabilities: { bookmark: true, rate: true, download_md: true, download_pdf: true, download_zip: true },
+        },
+        {
+          ...createMockJob("j-pending-pdf", "Interrupted Pending Role"),
+          current_stage_id: "cv-generation",
+          stage_id: "cv-generation",
+          status: "not_validated",
+          latest_cv_generation_status: "not_validated",
+          content_quality: "not_validated",
+          pdf_status: pendingRecovered ? "generated" : "pending",
+          current_cv_version_id: "cv-pending-v1",
+          cv_versions_count: 1,
+          capabilities: {
+            bookmark: true,
+            rate: true,
+            download_md: true,
+            download_pdf: pendingRecovered,
+            download_zip: true,
+          },
+        },
+      ];
+
+      vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+        if (url === "/runs/run-cmf-31-sync") {
+          return { data: { data: runState }, status: 200 } as any;
+        }
+        if (url.startsWith("/runs/run-cmf-31-sync/events")) {
+          return { data: { data: [], meta: { next_cursor: null, total_count: 0, integrity_conflicts: 0 } }, status: 200 } as any;
+        }
+        if (url.startsWith("/runs/run-cmf-31-sync/jobs")) {
+          return {
+            data: {
+              data: buildJobs(),
+              page: { number: 1, size: 10, total_items: 2, total_pages: 1 },
+              meta: { run_id: "run-cmf-31-sync", stage: "cv-generation", result_bucket: "all", search: "", total_evaluated: 2, passed: 2, rejected: 0, skipped: 0 },
+            },
+            status: 200,
+          } as any;
+        }
+        throw new Error(`Unexpected GET ${url}`);
+      });
+
+      const downloadSpy = vi
+        .spyOn(apiClient, "download")
+        .mockRejectedValueOnce(
+          new ApiClientError(404, "pdf_not_found", "PDF artifact not found.", "Retry PDF rendering.")
+        )
+        .mockResolvedValue(undefined);
+
+      vi.spyOn(apiClient, "post").mockImplementation(async (url: string) => {
+        postCalls.push(url);
+        pendingRecovered = true;
+        return {
+          data: {
+            data: {
+              version_id: "cv-pending-v1",
+              generation_status: "not_validated",
+              pdf_status: "generated",
+              pdf_content_checksum: "c".repeat(64),
+              evidence_state: "passed",
+            },
+          },
+          status: 200,
+        } as any;
+      });
+
+      await act(async () => {
+        root = createRoot(container);
+        root.render(
+          React.createElement(RunDetailPage, {
+            runId: "run-cmf-31-sync",
+            onBack: () => {},
+            initialRun: runState,
+          })
+        );
+      });
+      await flushMountedPromises();
+
+      // Independent Run status visible in CV Generation summary alongside content quality and PDF status
+      expect(container.querySelector('[data-run-status="succeeded"]')?.textContent).toBe("Run: Succeeded");
+      expect(container.querySelector(".cv-stage-summary-counts")?.textContent).not.toContain("PDF unavailable");
+
+      // Legacy pdf_failed row with download_pdf=true shows PDF ready & enabled download button
+      const legacyPdfBtn = container.querySelector('[aria-label="PDF download for Legacy Valid PDF Role"]');
+      expect(legacyPdfBtn).not.toBeNull();
+      expect(legacyPdfBtn?.disabled).toBe(false);
+      expect(
+        container.querySelector('[data-cv-artifacts="md:available,pdf:available,zip:available"]')
+      ).not.toBeNull();
+
+      // Clicking PDF when backend returns 404 surfaces inline alert and clears on subsequent download
+      await act(async () => {
+        legacyPdfBtn!.dispatchEvent({ type: "click", bubbles: true });
+      });
+      await flushMountedPromises();
+      const downloadAlert = container.querySelector('[id="cv-download-error-j-legacy-pdf"]');
+      expect(downloadAlert?.getAttribute("role")).toBe("alert");
+      expect(downloadAlert?.textContent).toContain("PDF artifact not found.");
+
+      await act(async () => {
+        legacyPdfBtn!.dispatchEvent({ type: "click", bubbles: true });
+      });
+      await flushMountedPromises();
+      expect(container.querySelector('[id="cv-download-error-j-legacy-pdf"]')).toBeNull();
+      expect(downloadSpy).toHaveBeenCalledWith("/cv-versions/cv-legacy-valid-1/pdf", "cv-j-legacy.pdf");
+
+      // Pending PDF row shows PDF pending, pending availability, and Retry PDF action
+      expect(container.textContent).toContain("PDF pending");
+      expect(
+        container.querySelector('[data-cv-artifacts="md:available,pdf:pending,zip:available"]')
+      ).not.toBeNull();
+      const pendingPdfBtn = container.querySelector('[aria-label="PDF pending for Interrupted Pending Role"]');
+      expect(pendingPdfBtn?.disabled).toBe(true);
+      const retryPendingBtn = container.querySelector('[aria-label="Retry PDF for Interrupted Pending Role"]');
+      expect(retryPendingBtn).not.toBeNull();
+
+      await act(async () => {
+        retryPendingBtn!.dispatchEvent({ type: "click", bubbles: true });
+      });
+      await flushMountedPromises();
+
+      expect(postCalls).toEqual(["/cv-versions/cv-pending-v1/actions/retry-pdf"]);
+      expect(container.querySelector('[aria-label="PDF download for Interrupted Pending Role"]')?.disabled).toBe(false);
+    });
   });
 });

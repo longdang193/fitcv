@@ -545,9 +545,9 @@ def test_native_render_preserves_pdf_when_page_proof_fails(
 
     def fake_run(command, **kwargs):
         if command[0] == "pandoc":
-            Path(command[command.index("-o") + 1]).write_bytes(b"invalid-proof-pdf")
+            Path(command[command.index("-o") + 1]).write_bytes(b"%PDF-1.7\nreadable multipage output")
         elif command[0] == "pdfinfo":
-            return types.SimpleNamespace(stdout="Pages: 2\n")
+            return types.SimpleNamespace(stdout="Pages: 2\nPage size: 595 x 842 pts (A4)\n")
         return types.SimpleNamespace(stdout="Candidate\n")
 
     monkeypatch.setattr("fitcv.cv_generator.subprocess.run", fake_run)
@@ -557,7 +557,14 @@ def test_native_render_preserves_pdf_when_page_proof_fails(
     assert result["page_fit_status"] == "fail"
     assert result["render_status"] == "pass"
     assert pdf_path.is_file()
-    assert pdf_path.read_bytes() == b"invalid-proof-pdf"
+    from fitcv_cp.run_artifact_contracts import verify_render_proof
+    markdown = "# Candidate\n"
+    assert pdf_path.read_bytes().startswith(b"%PDF-")
+    assert verify_render_proof(
+        result,
+        content_checksum=hashlib.sha256(markdown.encode()).hexdigest(),
+        artifact_bytes=pdf_path.read_bytes(),
+    ).verified
 
 
 def test_native_render_records_failure_without_fabricating_pdf(
@@ -567,7 +574,9 @@ def test_native_render_records_failure_without_fabricating_pdf(
 
     def fake_run(command, **kwargs):
         if command[0] == "pandoc":
-            raise __import__("subprocess").CalledProcessError(1, command)
+            raise __import__("subprocess").CalledProcessError(
+                1, command, stderr="xelatex failed: API_TOKEN=private-value for Candidate"
+            )
         return types.SimpleNamespace(stdout="")
 
     monkeypatch.setattr("fitcv.cv_generator.subprocess.run", fake_run)
@@ -578,6 +587,10 @@ def test_native_render_records_failure_without_fabricating_pdf(
     assert result["renderer_stage"] == "converter"
     assert result["renderer_exit_code"] == 1
     assert result["renderer_exception_type"] == "CalledProcessError"
+    assert "converter failed" in result["error_message"]
+    assert "CalledProcessError" in result["error_message"]
+    assert "private-value" not in result["error_message"]
+    assert "Candidate" not in result["error_message"]
     assert result.get("artifact_pdf_path") is None
     assert (tmp_path / "cv.md").read_text(encoding="utf-8") == "# Candidate\n"
 
@@ -633,6 +646,39 @@ def test_native_render_acceptance_handles_relative_artifact_directory(
 
     assert result["render_status"] == "pass"
     assert Path(result["artifact_pdf_path"]).is_file()
+    assert Path(result["artifact_pdf_path"]).is_absolute()
+
+
+def test_missing_optional_text_and_reference_checks_do_not_block_pdf(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "fitcv.cv_generator.shutil.which",
+        lambda tool: None if tool == "pdftotext" else f"/fake/{tool}",
+    )
+
+    def fake_run(command, **_kwargs):
+        if command[0] == "pandoc":
+            Path(command[command.index("-o") + 1]).write_bytes(b"%PDF-1.7\nreadable")
+        elif command[0] == "pdfinfo":
+            return types.SimpleNamespace(stdout="Pages: 2\nPage size: 595 x 842 pts (A4)\n")
+        else:
+            raise AssertionError(f"optional tool invoked: {command[0]}")
+        return types.SimpleNamespace(stdout="")
+
+    monkeypatch.setattr("fitcv.cv_generator.subprocess.run", fake_run)
+    result = render_cv_native_acceptance(
+        "# Candidate\n",
+        {"cv": {"composition": {}, "renderer": {"reference_pdf_path": str(tmp_path / "missing-reference.pdf")}}},
+        output_dir=tmp_path / "artifacts",
+        markdown_native=True,
+    )
+
+    assert result["render_status"] == "pass"
+    assert result["page_fit_status"] == "fail"
+    assert result["reference_layout_status"] == "unavailable"
+    assert Path(result["artifact_pdf_path"]).is_absolute()
+    assert Path(result["artifact_pdf_path"]).is_absolute()
 
 def test_native_render_handles_existing_artifact_names(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

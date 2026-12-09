@@ -39,6 +39,8 @@ def test_workflow_adapter_keeps_bounded_review_diagnostics_without_validator_tex
         "check_error_count": 2,
         "check_error_codes": ["missing_required_section:Certificates"],
         "revision_count": 3,
+        "revision_budget": None,
+        "termination_reason": "validator_review_required",
         "correction_count": 1,
     }
     assert "private validator explanation" not in str(review)
@@ -83,7 +85,7 @@ def test_workflow_adapter_preserves_accepted_markdown_with_verified_pdf():
     assert _is_persistable_cv_generation_result(adapted, config, pdf_content=pdf)
 
 
-def test_workflow_adapter_rejects_technical_failure_and_markdown_with_check_errors():
+def test_workflow_adapter_rejects_unusable_markdown_but_persists_reviewable_markdown():
     technical = _adapt_cv_workflow_result(
         {"outcome": "technical_failure", "reason": "provider_timeout"},
         fit_classification="strong",
@@ -92,7 +94,18 @@ def test_workflow_adapter_rejects_technical_failure_and_markdown_with_check_erro
         {"outcome": "review_required", "verdict": "REVIEW_REQUIRED", "cv_markdown": "# CV", "check_errors": ["missing section"]},
         fit_classification="strong",
     )
+    comment_only = _adapt_cv_workflow_result(
+        {"outcome": "not_validated", "cv_markdown": "<!-- no CV body -->", "check_errors": ["missing section"]},
+        fit_classification="strong",
+    )
+    empty = _adapt_cv_workflow_result(
+        {"outcome": "review_required", "cv_markdown": "  ", "check_errors": ["missing section"]},
+        fit_classification="strong",
+    )
 
     assert technical["status"] == "generation_failed"
     assert not _is_persistable_cv_generation_result(technical)
-    assert not _is_persistable_cv_generation_result(invalid_markdown)
+    assert invalid_markdown["validation"]["markdown_checks_passed"] is False
+    assert _is_persistable_cv_generation_result(invalid_markdown)
+    assert not _is_persistable_cv_generation_result(comment_only)
+    assert not _is_persistable_cv_generation_result(empty)

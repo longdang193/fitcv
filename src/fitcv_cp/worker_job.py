@@ -824,6 +824,7 @@ def _run_langgraph_regeneration(
     config: dict[str, Any],
     ranking_cv_handoff: dict[str, Any] | None,
     artifact_dir: Path,
+    force_regenerate: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     from fitcv.pipeline import (
         _adapt_cv_workflow_result,
@@ -884,7 +885,7 @@ def _run_langgraph_regeneration(
             "gap_summary": dict(analysis.get("gap_summary") or {}),
         },
         artifact_dir=artifact_dir / "prompt-first-workflow",
-        force_regenerate=True,
+        force_regenerate=force_regenerate,
     )
     generation = _adapt_cv_workflow_result(
         workflow_result,
@@ -1037,6 +1038,10 @@ def execute_cv_regenerate_once(
             config=config,
             ranking_cv_handoff=ranking_cv_handoff,
             artifact_dir=artifact_dir,
+            force_regenerate=not (
+                bool(reservation.get("idempotent_replay"))
+                and str(reservation.get("generation_status") or "") in {"pending", "running"}
+            ),
         )
         render_acceptance = dict(generation.get("render_acceptance") or {})
         pdf_path_value = str(render_acceptance.get("artifact_pdf_path") or "").strip()

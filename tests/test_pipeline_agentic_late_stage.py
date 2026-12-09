@@ -3812,3 +3812,281 @@ def test_workflow_adapter_persists_not_validated_and_review_required_with_indepe
     assert review_required_pdf_failed["status"] == "review_required"
     assert review_required_pdf_failed["pdf_status"] == "failed"
     assert _is_persistable_cv_generation_result(review_required_pdf_failed, pdf_content=None) is True
+
+
+@patch("fitcv.pipeline.store_cv_version")
+@patch("fitcv.agentic_cv_generation.run_all_validations")
+@patch("fitcv.agentic_cv_generation.generate_cv")
+@patch("fitcv.pipeline.store_final_ranking")
+@patch("fitcv.pipeline.rank_jobs")
+@patch("fitcv.pipeline.build_ranking_features")
+@patch("fitcv.pipeline.run_ai_scoring")
+@patch("fitcv.pipeline.run_vector_search")
+@patch("fitcv.pipeline.embed_and_store_candidate")
+@patch("fitcv.pipeline.embed_and_store_jobs")
+@patch("fitcv.pipeline.store_filter_results")
+@patch("fitcv.pipeline.apply_rule_filters")
+@patch("fitcv.pipeline.load_candidate_profile")
+@patch("fitcv.pipeline.load_profile_yaml")
+@patch("fitcv.pipeline.load_structured_jobs")
+@patch("fitcv.pipeline.load_run_structured_jobs")
+@patch("fitcv.pipeline.enrich_batch")
+@patch("fitcv.pipeline.load_raw_jobs")
+@patch("fitcv.pipeline.normalize_batch")
+@patch("fitcv.pipeline.parse_jobs_file")
+@patch("fitcv.pipeline.load_config")
+def test_normal_pipeline_preserves_ranking_top_n_to_researcher_composer_validator_sequence(
+    mock_config: MagicMock,
+    mock_parse: MagicMock,
+    mock_normalize: MagicMock,
+    mock_load_raw_jobs: MagicMock,
+    mock_enrich: MagicMock,
+    mock_load_run_structured: MagicMock,
+    mock_load_structured: MagicMock,
+    mock_load_profile: MagicMock,
+    mock_load_candidate_profile: MagicMock,
+    mock_apply_rule_filters: MagicMock,
+    mock_store_filter_results: MagicMock,
+    mock_embed_jobs: MagicMock,
+    mock_embed_candidate: MagicMock,
+    mock_run_vector_search: MagicMock,
+    mock_run_ai_scoring: MagicMock,
+    mock_build_ranking_features: MagicMock,
+    mock_rank_jobs: MagicMock,
+    mock_store_final_ranking: MagicMock,
+    mock_generate_cv: MagicMock,
+    mock_run_all_validations: MagicMock,
+    mock_store_cv_version: MagicMock,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 3.3: normal generation passes Ranking final Top N -> Researcher -> Composer -> independent Validator."""
+    import shutil
+
+    shutil.copytree(Path.cwd() / "config", tmp_path / "config")
+    (tmp_path / "data").mkdir()
+    monkeypatch.chdir(tmp_path)
+    run_id = "task33-sequence-run"
+
+    class _Reporter:
+        def __init__(self) -> None:
+            self.events: list[tuple[str, str, str, dict | None]] = []
+
+        def emit(self, stage: str, level: str, message: str, payload: dict | None = None) -> None:
+            self.events.append((stage, level, message, payload))
+
+    base_job = _minimal_job()
+    job_1 = {
+        **base_job,
+        "job_id": "job-top-1",
+        "job_url": "https://example.com/jobs/top-1",
+        "title": "Senior Platform Engineer",
+        "description": "Build reliable distributed systems in Python and SQL.",
+    }
+    job_2 = {
+        **base_job,
+        "job_id": "job-top-2",
+        "job_url": "https://example.com/jobs/top-2",
+        "title": "Staff Data Engineer",
+        "description": "Design data pipelines with Python and Postgres.",
+    }
+    job_3 = {
+        **base_job,
+        "job_id": "job-excluded-3",
+        "job_url": "https://example.com/jobs/excluded-3",
+        "title": "Junior Support Engineer",
+        "description": "Handle tier-1 support tickets.",
+    }
+    profile = _minimal_profile()
+    config = _minimal_config()
+    config["pipeline"]["final_top_n"] = 2
+    config["cv"]["agentic_late_stage"]["enabled"] = True
+    config["cv"]["renderer"] = {"strategy": "mycvs_v1"}
+    config["cv"]["workflow"] = {"max_rounds": 2}
+    config["stage_runtime"] = {"cv_generation": {"concurrency": 1}}
+
+    ranked_top_n = []
+    for rank, item in enumerate((job_1, job_2), start=1):
+        ranked_item = {
+            **item,
+            "fit_label": "strong",
+            "fit_label_source": "reranker",
+            "shortlist_origin": "vector_search",
+            "baseline_rank": rank,
+            "baseline_fit": 0.9 - (rank * 0.05),
+            "final_rank": rank,
+            "score_status": "valid",
+            "canonical_job_identity": item["job_url"],
+        }
+        ranked_item["canonical_job_identity"] = _build_ranking_cv_handoff_for_analysis(
+            ranked_item, profile, config
+        )["canonical_job_identity"]
+        ranked_top_n.append(ranked_item)
+
+    mock_config.return_value = config
+    mock_parse.return_value = [job_1, job_2, job_3]
+    mock_normalize.return_value = [job_1, job_2, job_3]
+    mock_enrich.return_value = [job_1, job_2, job_3]
+    mock_load_run_structured.return_value = [job_1, job_2, job_3]
+    mock_load_structured.return_value = [job_1, job_2, job_3]
+    mock_load_profile.return_value = profile
+    mock_apply_rule_filters.return_value = {
+        "passed": [job_1["job_url"], job_2["job_url"], job_3["job_url"]],
+        "rejected": [],
+    }
+    mock_run_vector_search.return_value = {
+        "production_rows": [
+            {"job_url": item["job_url"], "vector_similarity": 0.9, "vector_rank": idx}
+            for idx, item in enumerate((job_1, job_2, job_3), start=1)
+        ]
+    }
+    mock_run_ai_scoring.return_value = [
+        {"job_url": item["job_url"], "ai_score": 0.9 - (idx * 0.1), "fit_label": "strong"}
+        for idx, item in enumerate((job_1, job_2, job_3), start=1)
+    ]
+    mock_build_ranking_features.return_value = [
+        *ranked_top_n,
+        {**job_3, "final_rank": 3, "fit_label": "skip", "score_status": "valid"},
+    ]
+    mock_rank_jobs.return_value = ranked_top_n
+    mock_run_all_validations.return_value = {
+        "valid": True,
+        "missing_sections": [],
+        "grounding_violations": [],
+        "deterministic_grounding_violations": [],
+        "semantic_grounding_violations": [],
+        "skill_violations": [],
+        "warnings": [],
+        "support_source_summary": {},
+    }
+
+    agent_calls: list[dict[str, Any]] = []
+
+    def _fake_invoke_agent(
+        prompt_id: str,
+        state: dict[str, Any],
+        _config: dict[str, Any],
+        *,
+        structured: bool = False,
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        job_id = str(state.get("job_id") or "")
+        agent_calls.append(
+            {
+                "prompt_id": prompt_id,
+                "job_id": job_id,
+                "structured": structured,
+                "has_job_description": bool(state.get("job_description")),
+                "has_job_review": bool(state.get("job_review")),
+                "has_cv_markdown": bool(state.get("cv_markdown")),
+                "job_review": state.get("job_review"),
+                "cv_markdown": state.get("cv_markdown"),
+                "selected_evidence_count": len(state.get("selected_evidence") or []),
+            }
+        )
+        if prompt_id == "cv_workflow.research.v1":
+            return {"text": f"# Research Notes for {job_id}\n\nFocus on Python and SQL."}
+        if prompt_id == "cv_workflow.compose.v1":
+            return {
+                "text": (
+                    f"# Test Candidate\n\n## Summary\nTailored for {job_id}.\n\n"
+                    "## Experience\n- DE at ACME (2020-2022)\n\n"
+                    "## Skills\n- Python, SQL\n"
+                )
+            }
+        if prompt_id == "cv_workflow.validate.v1":
+            return {
+                "verdict": "PASS",
+                "corrections": [],
+                "warnings": [],
+            }
+        raise AssertionError(f"Unexpected prompt_id inserted into CV workflow: {prompt_id}")
+
+    def _fake_render_pdf(
+        markdown: str,
+        _config: dict[str, Any],
+        *,
+        output_dir: str | Path | None = None,
+        artifact_name: str = "cv",
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        target_dir = Path(output_dir or tmp_path).resolve()
+        target_dir.mkdir(parents=True, exist_ok=True)
+        pdf_path = target_dir / f"{artifact_name}.pdf"
+        pdf_bytes = b"%PDF-1.7\ntask33-sequence-test\n"
+        pdf_path.write_bytes(pdf_bytes)
+        _, proof = _valid_pdf_render_proof(markdown)
+        return {
+            **proof,
+            "artifact_pdf_path": str(pdf_path),
+            "artifact_checksum": hashlib.sha256(pdf_bytes).hexdigest(),
+            "content_sha256": hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
+            "template_sha256": "a" * 64,
+            "render_config_fingerprint": "b" * 64,
+            "renderer_contract_version": "fitcv_native_render_v1",
+        }
+
+    reporter = _Reporter()
+    with patch(
+        "fitcv.cv_workflow.runtime._invoke_agent",
+        side_effect=_fake_invoke_agent,
+    ), patch(
+        "fitcv.cv_generator.render_cv_native_acceptance",
+        side_effect=_fake_render_pdf,
+    ), patch(
+        "fitcv.pipeline.analyze_ranked_job",
+        create=True,
+    ) as mock_agentic_analysis:
+        result = run_pipeline(
+            "data/sample_jobs.json",
+            config_path=".env.yaml",
+            run_id=run_id,
+            reporter=reporter,
+        )
+
+    # Ranking final Top N (2 jobs) was handed off without an inserted cv_analysis stage or excluded 3rd job
+    mock_store_final_ranking.assert_called_once()
+    mock_agentic_analysis.assert_not_called()
+    mock_generate_cv.assert_not_called()
+    assert [ev for ev in reporter.events if ev[0] == "layer4_cv_analysis_invoked"] == []
+    assert "cv_analysis" not in result["stage_transition_artifacts"]["stages"]
+
+    for rec in result["cv_generation_debug_records"]:
+        assert rec.get("status") == "accepted", rec
+    assert len(result["cv_generation_debug_records"]) == 2
+    stored_urls = [
+        call.args[0].get("job_url")
+        for call in mock_store_cv_version.call_args_list
+    ]
+    assert stored_urls == [job_1["job_url"], job_2["job_url"]]
+    assert job_3["job_url"] not in stored_urls
+
+    # Each ranked job executed Researcher -> Composer -> independent Validator with preserved role boundaries
+    calls_by_job: dict[str, list[dict[str, Any]]] = {}
+    for call in agent_calls:
+        calls_by_job.setdefault(call["job_id"], []).append(call)
+
+    assert set(calls_by_job.keys()) == {"job-top-1", "job-top-2"}
+    for job_id, calls in calls_by_job.items():
+        assert [c["prompt_id"] for c in calls] == [
+            "cv_workflow.research.v1",
+            "cv_workflow.compose.v1",
+            "cv_workflow.validate.v1",
+        ]
+        research_call, compose_call, validate_call = calls
+        assert research_call["structured"] is False
+        assert research_call["has_job_description"] is True
+        assert research_call["has_cv_markdown"] is False
+
+        assert compose_call["structured"] is False
+        assert compose_call["has_job_review"] is True
+        assert f"Research Notes for {job_id}" in str(compose_call["job_review"])
+        assert compose_call["has_cv_markdown"] is False
+
+        assert validate_call["structured"] is True
+        assert validate_call["has_job_review"] is True
+        assert validate_call["has_cv_markdown"] is True
+        assert f"Tailored for {job_id}" in str(validate_call["cv_markdown"])
+
+    assert mock_store_cv_version.call_count == 2
+    assert (tmp_path / "artifacts" / f"live_run_{run_id}").is_dir()

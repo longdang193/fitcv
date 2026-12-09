@@ -51,6 +51,7 @@ from fitcv.config import (
     apply_cv_compatibility_projection,
     build_prompt_configuration_snapshot,
     get_llm_request_start_interval_secs,
+    get_cv_renderer_strategy,
     get_prompt_replacement,
     get_stage_runtime_concurrency,
     apply_runtime_skill_synonym_overlay,
@@ -13100,6 +13101,7 @@ def create_app(
         artifacts: list[tuple[str, bytes]] = []
         used_names: set[str] = set()
         integrity_failure = False
+        archive_quality_statuses: list[str] = []
 
         def append_artifact(filename: str, content: bytes) -> None:
             artifacts.append((unique_name(filename), content))
@@ -13123,12 +13125,6 @@ def create_app(
         except (OSError, RuntimeError, TypeError, ValueError):
             scoped_artifacts = []
             integrity_failure = True
-        has_scoped_pdf = any(
-            str(item.get("artifact_type") or "") == "pdf"
-            and str(item.get("artifact_status") or "") == "produced"
-            for item in scoped_artifacts
-        )
-
         versions = list(store.list_cv_versions(run_job_id) or [])
         for version in versions:
             version_id = str(version.get("version_id") or "").strip()
@@ -13145,21 +13141,17 @@ def create_app(
                     integrity_failure = True
                 else:
                     append_artifact(f"{safe_id}.md", bytes(markdown["content"]))
+                    archive_quality_statuses.append(str(markdown.get("quality_status") or gen_status))
             except (KeyError, TypeError, ValueError):
                 integrity_failure = True
-            should_fetch_pdf = gen_status == "generated" or (
-                gen_status in {"review_required", "not_validated"}
-                and str(version.get("pdf_status") or "") == "generated"
-                and (version.get("pdf_content_length") is not None or not has_scoped_pdf)
-            )
-            if should_fetch_pdf:
-                try:
-                    pdf = store.get_cv_pdf_download(version_id)
-                    if pdf is not None:
-                        append_artifact(f"{safe_id}.pdf", bytes(pdf["content"]))
-                    elif version.get("pdf_status") == "generated":
-                        integrity_failure = True
-                except (KeyError, TypeError, ValueError):
+            try:
+                pdf = store.get_cv_pdf_download(version_id)
+                if pdf is not None:
+                    append_artifact(f"{safe_id}.pdf", bytes(pdf["content"]))
+                elif version.get("pdf_status") == "generated":
+                    integrity_failure = True
+            except (KeyError, TypeError, ValueError):
+                if str(version.get("pdf_status") or "") != "failed":
                     integrity_failure = True
 
         for item in scoped_artifacts:
@@ -13202,11 +13194,7 @@ def create_app(
             for filename, content in artifacts:
                 archive.writestr(filename, content)
         safe_job_id = re.sub(r"[^A-Za-z0-9._-]+", "-", run_job_id)
-        usable_statuses = [
-            str(v.get("generation_status") or "").strip()
-            for v in versions
-            if str(v.get("generation_status") or "").strip() in {"generated", "review_required", "not_validated", "pdf_failed"}
-        ]
+        usable_statuses = archive_quality_statuses
         zip_tag = ""
         if usable_statuses and "generated" not in usable_statuses:
             zip_tag = {
@@ -13759,14 +13747,23 @@ def create_app(
             ) from exc
         if artifact is None:
             raise ApiError(404, "cv_not_found", "CV version not found.", action="Refresh CV history.")
-        structured_cv = artifact.get("cv_structured")
         run = store.get_run(str(artifact.get("run_id") or ""))
-        config = _load_run_effective_config_snapshot(run, fallback_to_runtime_config=False) if run else {}
+        config = _load_run_effective_config_snapshot(run) if run else {}
+        if not ((config.get("cv") or {}).get("renderer") or {}):
+            try:
+                config = load_config(run.config_path) if run else load_config()
+            except (FileNotFoundError, ValueError):
+                config = {}
+        try:
+            if get_cv_renderer_strategy(config) != "mycvs_v1":
+                config = {}
+        except ValueError:
+            config = {}
         if not config:
             raise ApiError(
                 409,
                 "cv_pdf_retry_not_available",
-                "Stored CV render inputs are incomplete.",
+                "No compatible CV renderer configuration is available.",
                 action="Regenerate this CV from its run.",
             )
         try:
@@ -13779,11 +13776,14 @@ def create_app(
                 action="Regenerate this CV from its run.",
             ) from exc
         try:
-            render_acceptance = render_cv_native_acceptance(markdown, config, markdown_native=True)
-            render_acceptance = render_acceptance if isinstance(render_acceptance, dict) else {}
-            pdf_path_value = str(render_acceptance.get("artifact_pdf_path") or "").strip()
-            pdf_path = Path(pdf_path_value)
-            pdf_content = pdf_path.read_bytes() if pdf_path_value and pdf_path.is_file() else None
+            with tempfile.TemporaryDirectory(prefix="fitcv-pdf-retry-") as output_dir:
+                render_acceptance = render_cv_native_acceptance(
+                    markdown, config, output_dir=Path(output_dir).resolve(), markdown_native=True
+                )
+                render_acceptance = render_acceptance if isinstance(render_acceptance, dict) else {}
+                pdf_path_value = str(render_acceptance.get("artifact_pdf_path") or "").strip()
+                pdf_path = Path(pdf_path_value)
+                pdf_content = pdf_path.read_bytes() if pdf_path_value and pdf_path.is_file() else None
         except (OSError, TypeError, ValueError) as exc:
             raise ApiError(
                 422,

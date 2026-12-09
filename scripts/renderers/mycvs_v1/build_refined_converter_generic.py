@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Convert a Markdown CV + CSS to a one-page A4 PDF.
+"""Convert a Markdown CV + CSS to an A4 PDF, targeting one page when it fits.
 
 Requires: pandoc, playwright, pypdf; playwright chromium installed.
 Usage: python build_refined_converter_generic.py resume.md style.css resume.pdf
@@ -253,7 +253,7 @@ def normalize_education_gpa(soup: BeautifulSoup) -> None:
 
 
 async def choose_print_scale(render, min_scale: float, max_scale: float = MAX_PRINT_SCALE) -> float:
-    """Return the largest scale that keeps the document to one page."""
+    """Return the largest one-page scale, or the minimum when none fits."""
     if await render(1.0) == 1:
         low, high = 1.0, max_scale
         if await render(high) == 1:
@@ -261,10 +261,7 @@ async def choose_print_scale(render, min_scale: float, max_scale: float = MAX_PR
     else:
         low, high = min_scale, 1.0
         if await render(low) > 1:
-            raise RuntimeError(
-                f"Even at scale {low:.2f}, content takes more than one page. "
-                "Reduce text/margins/font or lower --min-scale."
-            )
+            return low
 
     for _ in range(13):
         mid = (low + high) / 2
@@ -389,13 +386,15 @@ async def _convert_document(source: Path, css_path: Path, destination: Path, min
             destination.parent.mkdir(parents=True, exist_ok=True)
             pages = await render(chosen, destination)
             await browser.close()
-    if pages != 1:
-        raise RuntimeError(f"Expected 1 page, got {pages}")
+    if pages < 1:
+        raise RuntimeError(f"Expected at least 1 readable page, got {pages}")
     mediabox = PdfReader(str(destination)).pages[0].mediabox
     w, h = float(mediabox.width), float(mediabox.height)
     if not (abs(w - 595.28) < 2 and abs(h - 841.89) < 2):
         raise RuntimeError(f"Expected A4 portrait, got {w:.1f} x {h:.1f} PDF points")
-    print(f"Created {destination} (A4, 1 page; print scale {chosen:.1%})")
+    print(f"Created {destination} (A4, {pages} page(s); print scale {chosen:.1%})")
+    if pages > 1:
+        print(f"Warning: Content spans {pages} A4 pages at {chosen:.0%} scale; shorten content for a one-page fit.")
     if chosen < 0.76:
         print("Warning: The CV is dense. Consider reducing content for legibility.")
 
