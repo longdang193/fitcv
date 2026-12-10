@@ -176,6 +176,18 @@ and checkpoint manifests may contain bounded samples for fast inspection; use
 `GET /runs/{run_id}/shortlist-admissions` (or the store
 `query_shortlist_admission_decisions()` API) for complete results. Shadow comparison is
 non-authoritative and must not change legacy downstream inputs.
+Use `GET /runs/{run_id}/shortlist-admissions/export.json` to download the complete
+run-scoped ledger as JSON. Manual Stage 7 selection records its reason, rank, and
+score in the CV-generation stage result and run-job projection; it never rewrites
+the Ranking stage result.
+
+For requirement-aware coverage, `E` means a reviewed no-support outcome tied
+to that occurrence; absent or structurally unassessed categories remain `U`.
+Cross-mask admission gives positive core `S`/`P` support a deterministic
+priority over zero-positive-support rows without a numeric partial weight.
+Inspect the ledger's `exclusion_reason`, `admission_rank`, `shortlist_strategy`,
+`eligibility_policy`, and `raw_hit_present` together to distinguish
+`capacity_exceeded` from a raw retrieval miss.
 
 Promotion metrics are generated separately from runtime admission with
 `scripts/evaluate_requirement_aware_shortlisting.py`. The artifact records

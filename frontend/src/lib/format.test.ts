@@ -35,6 +35,10 @@ describe("format helpers", () => {
 
   it("labels advanced outcomes as progressing to next stage", () => {
     expect(formatOutcomeCode("advanced")).toBe("Advanced to next stage");
+    expect(formatOutcomeCode("shortlisted_not_scored")).toBe("Shortlisted not scored");
+    expect(formatOutcomeCode("ranking_unavailable")).toBe("Ranking unavailable");
+    expect(formatOutcomeCode("lifecycle_unresolved")).toBe("Lifecycle persistence unresolved");
+    expect(formatOutcomeCode("enqueue_uncertain")).toBe("Enqueue uncertain");
   });
 
   it("prefers human-readable outcome detail and stage_outcome_reason over raw reason_code", () => {

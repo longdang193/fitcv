@@ -7,11 +7,19 @@ Provides a single grounded Stage 7 workflow that turns a ranked job into a truth
 ## ADDED Requirements
 
 ### Requirement: Stage 7 uses a fixed-order orchestrator
-The system SHALL process each Final Top 15 job in the order evidence planning, CREATE, ADJUST, validation, targeted retry or fallback, review resolution, Markdown rendering, PDF generation, and persistence.
+The system SHALL process each job authorized for CV generation, whether selected within the configured final Top N or explicitly selected by the user outside that cutoff, in the order evidence planning, CREATE, ADJUST, validation, targeted retry or fallback, review resolution, Markdown rendering, PDF generation, and persistence. Manual selection SHALL preserve the authoritative ranking and record the manual selection and its reason.
 
 #### Scenario: Stage begins from a ranked job
 - **WHEN** Stage 7 receives a valid Stage 6 handoff
 - **THEN** it executes the defined order and records each stage state rather than bypassing generation because a gap exists.
+
+#### Scenario: User manually selects a job outside final Top N
+- **WHEN** the user explicitly selects a validly scored, identified job ranked below the configured final Top N for CV generation
+- **THEN** the job receives the same Stage 7 workflow, the original AI ranking remains unchanged, and the handoff records that generation was manually selected outside the cutoff.
+
+#### Scenario: Optional enrichment metadata is absent
+- **WHEN** a ranked or manually selected job has valid identity, usable source-backed JD input, and valid candidate handoff provenance but optional structured metadata or a legacy readiness flag is absent
+- **THEN** CV generation proceeds with the missing metadata explicit, while true identity, source/provenance, required-input, and handoff-integrity failures remain blocking.
 
 ### Requirement: Evidence planning uses canonical sources
 Evidence planning SHALL map JD priorities to source-backed candidate evidence and SHALL retain unresolved gaps without converting missing evidence into a factual claim.

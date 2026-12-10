@@ -117,12 +117,16 @@ def extract_job_title(job: dict[str, Any]) -> str:
     return str(job.get("title") or job.get("job_title") or "")
 
 
-def _valid_stage6_handoff(job: Mapping[str, Any], profile: Mapping[str, Any]) -> dict[str, Any] | None:
+def _valid_stage6_handoff(
+    job: Mapping[str, Any], profile: Mapping[str, Any], *, final_top_n: int
+) -> dict[str, Any] | None:
     payload = job.get("stage6_to_stage7_handoff")
     if not isinstance(payload, Mapping):
         return None
     try:
-        return validate_stage_6_to_7_handoff(payload, job=job, profile=profile)
+        return validate_stage_6_to_7_handoff(
+            payload, job=job, profile=profile, final_top_n=final_top_n
+        )
     except (TypeError, ValueError):
         return None
 
@@ -1520,12 +1524,20 @@ def analyze_ranked_job(
     if isinstance(ranking_cv_handoff, Mapping):
         job["ranking_cv_handoff"] = dict(ranking_cv_handoff)
     stage6_profile = profile
-    authoritative_stage6_handoff = _valid_stage6_handoff(job, stage6_profile)
+    pipeline_config = config.get("pipeline") if isinstance(config.get("pipeline"), Mapping) else {}
+    final_top_n = int(pipeline_config.get("final_top_n", 15))
+    authoritative_stage6_handoff = _valid_stage6_handoff(
+        job, stage6_profile, final_top_n=final_top_n
+    )
     handoff_payload_present = isinstance(job.get("stage6_to_stage7_handoff"), Mapping)
     handoff_expected = (
         handoff_payload_present
         or str(job.get("stage5_admission", {}).get("admitted") if isinstance(job.get("stage5_admission"), Mapping) else "").lower() == "true"
-        or (isinstance(job.get("final_rank"), int) and 1 <= int(job.get("final_rank") or 0) <= 15)
+        or (
+            isinstance(job.get("final_rank"), int)
+            and not isinstance(job.get("final_rank"), bool)
+            and int(job.get("final_rank") or 0) >= 1
+        )
     )
     if handoff_expected and authoritative_stage6_handoff is None:
         return _handoff_failure_record(
@@ -1790,7 +1802,7 @@ def analyze_ranked_job(
         )
         if fit_classification == "skip" and (loose_experience_review or should_surface_loose):
             fit_classification = "stretch"
-        if (fit_classification == "skip" or mandatory_professional_gap) and authoritative_stage6_handoff is None and not isinstance(job.get("stage6_to_stage7_handoff"), Mapping):
+        if mandatory_professional_gap or (fit_classification == "skip" and authoritative_stage6_handoff is None and not isinstance(job.get("stage6_to_stage7_handoff"), Mapping)):
             return build_cv_analysis_record(
                 job=job,
                 status=cast(AnalysisStatus, SKIPPED_FIT_GATE_STATUS),

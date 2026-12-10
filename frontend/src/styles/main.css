@@ -1649,6 +1649,41 @@ dialog.native-dialog::backdrop {
   gap: 6px;
   margin-top: 2px;
 }
+.job-action-availability {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--muted);
+  margin-top: 2px;
+}
+.job-action-unavailable-note {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--muted);
+  margin-top: 2px;
+}
+.cv-stage-run-status {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+}
+.job-action-quality-note {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--warn);
+  margin-top: 2px;
+}
+.job-action-retry-error {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--danger);
+  margin-top: 2px;
+}
 .job-attributes {
   display: grid;
   grid-template-columns: repeat(2, minmax(110px, 1fr));
@@ -1686,6 +1721,19 @@ dialog.native-dialog::backdrop {
 .pipeline-outcome {
   display: grid;
   gap: 6px;
+}
+.cv-outcome-axis {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.cv-termination-context,
+.cv-pdf-detail,
+.cv-lifecycle-context {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.35;
 }
 .outcome-reason {
   display: block;
@@ -1793,6 +1841,48 @@ dialog.native-dialog::backdrop {
 .small-action:disabled {
   opacity: 0.45;
   cursor: not-allowed;
+}
+.small-action-secondary {
+  background: var(--surface-2);
+  color: var(--muted);
+}
+.cv-stage-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  font-size: 13px;
+}
+.cv-stage-summary-detail {
+  color: var(--text);
+}
+.cv-stage-summary-counts {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 12px;
+}
+.setting-section-badge {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 8px;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+}
+@media (max-width: 640px) {
+  .cv-stage-summary-counts {
+    margin-left: 0;
+    width: 100%;
+  }
 }
 .small-action.icon-only {
   width: 26px;

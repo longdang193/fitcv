@@ -17,7 +17,7 @@ lifecycle:
 
 from typing import Any, Callable, Protocol, cast
 
-from fitcv.candidate import runtime_profile_value
+from fitcv.candidate import canonical_candidate_checksum, runtime_profile_value
 from fitcv.late_stage_contract import CV_ANALYSIS_HANDOFF_CONTRACT_FAILED_STATUS
 from fitcv.ranking_contract import (
     RANKING_CV_HANDOFF_VERSION,
@@ -32,6 +32,7 @@ from fitcv.ranking_contract import (
     ranking_cv_handoff_sha256,
     validate_ranking_cv_handoff,
 )
+from fitcv.pipeline_contracts import dedupe_diagnostics
 
 
 def truncate_stage_text(value: str, *, limit: int) -> str:
@@ -630,6 +631,15 @@ def build_ranking_stage_block(
         for identity, diagnostics in (ranking_input_diagnostics_by_identity or {}).items()
         if isinstance(diagnostics, dict)
     }
+    scorer_diagnostics_by_identity = {
+        str(row.get("canonical_job_identity") or row.get("job_identity") or row.get("raw_job_fingerprint") or extract_job_url(row)): dedupe_diagnostics(
+            row.get("diagnostics")
+        )
+        for row in ai_scores
+        if isinstance(row, dict)
+        and row.get("diagnostics")
+        and str(row.get("canonical_job_identity") or row.get("job_identity") or row.get("raw_job_fingerprint") or extract_job_url(row))
+    }
     policy = dict(resolved_preference_policy or {})
     runtime_contract = dict(policy.get("runtime_contract") or {})
     residuals = [float(row.get("preference_residual") or 0.0) for row in ranking_inputs]
@@ -700,17 +710,30 @@ def build_ranking_stage_block(
         ranking_contract.get("ranking_score_contract_version")
         or RANKING_SCORE_CONTRACT_VERSION
     ).strip()
-    profile_revision = runtime_profile_value(profile, "revision") if isinstance(profile, dict) else None
-    handoff_items: list[dict[str, Any]] = []
-    handoff_references: dict[str, str | None] = {}
-    for row in ranked:
-        identity = str(
+    profile_revision = (
+        runtime_profile_value(
+            profile,
+            "candidate_profile_revision",
+            runtime_profile_value(profile, "revision"),
+        )
+        if isinstance(profile, dict)
+        else None
+    )
+    if not str(profile_revision or "").strip() and isinstance(profile, dict) and profile:
+        profile_checksum = runtime_profile_value(profile, "checksum") or canonical_candidate_checksum(profile)
+        profile_revision = f"checksum:{profile_checksum}" if profile_checksum else None
+
+    def _row_identity(row: dict[str, Any]) -> str:
+        return str(
             row.get("canonical_job_identity")
             or row.get("job_identity")
             or row.get("raw_job_fingerprint")
             or extract_job_url(row)
             or ""
         ).strip()
+
+    def _resolve_handoff_for_row(row: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        identity = _row_identity(row)
         provided_handoff = (ranking_cv_handoffs_by_identity or {}).get(identity)
         if isinstance(provided_handoff, dict):
             try:
@@ -718,22 +741,19 @@ def build_ranking_stage_block(
                 handoff_fingerprint = str(provided_handoff.get("handoff_fingerprint") or "")
                 if handoff_fingerprint != ranking_cv_handoff_sha256(canonical_handoff):
                     raise ValueError("ranking_cv_handoff_fingerprint_mismatch")
-                handoff = {
+                return identity, {
                     **canonical_handoff,
                     "handoff_fingerprint": handoff_fingerprint,
                     "handoff_status": "complete",
                 }
             except (TypeError, ValueError) as exc:
-                handoff = {
+                return identity, {
                     "schema_version": RANKING_CV_HANDOFF_VERSION,
                     "handoff_status": "incomplete",
                     "canonical_job_identity": identity or None,
                     "missing_fields": [str(exc)],
                     "handoff_fingerprint": None,
                 }
-            handoff_references[identity] = handoff.get("handoff_fingerprint")
-            handoff_items.append(handoff)
-            continue
         provenance = row.get("source_provenance") or row.get("provenance")
         if not isinstance(provenance, dict):
             provenance = {
@@ -752,16 +772,21 @@ def build_ranking_stage_block(
                 source_provenance=provenance,
             )
             handoff["handoff_status"] = "complete"
-            handoff_references[identity] = handoff["handoff_fingerprint"]
+            return identity, handoff
         except (TypeError, ValueError) as exc:
-            handoff = {
+            return identity, {
                 "schema_version": RANKING_CV_HANDOFF_VERSION,
                 "handoff_status": "incomplete",
                 "canonical_job_identity": identity or None,
                 "missing_fields": [str(exc)],
                 "handoff_fingerprint": None,
             }
-            handoff_references[identity] = None
+
+    handoff_items: list[dict[str, Any]] = []
+    handoff_references: dict[str, str | None] = {}
+    for row in ranked:
+        identity, handoff = _resolve_handoff_for_row(row)
+        handoff_references[identity] = handoff.get("handoff_fingerprint")
         handoff_items.append(handoff)
     handoff_status = (
         "complete"
@@ -770,6 +795,23 @@ def build_ranking_stage_block(
         if handoff_items
         else "not_available"
     )
+    selected_ranking_identities = [_row_identity(row) for row in ranked]
+    selected_identity_set = {identity for identity in selected_ranking_identities if identity}
+    outside_cutoff_items: list[dict[str, Any]] = []
+    outside_cutoff_references: dict[str, str | None] = {}
+    for row in ranking_inputs:
+        identity = _row_identity(row)
+        row_url = extract_job_url(row)
+        if (identity and identity in selected_identity_set) or (row_url and row_url in ranked_urls):
+            continue
+        if normalize_score_state(row)["score_status"] != "valid":
+            continue
+        baseline_rank = row.get("baseline_rank")
+        if isinstance(baseline_rank, bool) or not isinstance(baseline_rank, int) or baseline_rank < 1:
+            continue
+        resolved_identity, outside_handoff = _resolve_handoff_for_row(row)
+        outside_cutoff_references[resolved_identity] = outside_handoff.get("handoff_fingerprint")
+        outside_cutoff_items.append(outside_handoff)
     block = stage_block_builder(
         stage_id="ranking",
         status=ranking_status,
@@ -812,6 +854,7 @@ def build_ranking_stage_block(
             "ranking_cv_handoff_status": handoff_status,
             "score_state_diagnostics_count": len(score_state_diagnostics),
             "score_state_diagnostics_truncated": False,
+            "scorer_diagnostics_count": sum(len(items) for items in scorer_diagnostics_by_identity.values()),
             "effective_structured_factor_weights": ranking_contract.get(
                 "effective_structured_factor_weights"
             ),
@@ -842,6 +885,7 @@ def build_ranking_stage_block(
         llm_runtime_observations=llm_runtime_observations,
     )
     block["scorer_input_diagnostics"] = scorer_input_diagnostics
+    block["scorer_diagnostics_by_identity"] = scorer_diagnostics_by_identity
     block["score_state_diagnostics"] = score_state_diagnostics
     block["admission_manifest"] = dict(ranking_admission_manifest or {})
     block["ranking_cv_handoff"] = {
@@ -849,7 +893,9 @@ def build_ranking_stage_block(
         "status": handoff_status,
         "items": handoff_items,
         "references": handoff_references,
+        **({"outside_cutoff_items": outside_cutoff_items, "outside_cutoff_references": outside_cutoff_references} if outside_cutoff_items else {}),
     }
+    block["selected_ranking_identities"] = selected_ranking_identities
     evidence_personalization = (
         block.get("stage_result", {})
         .get("evidence", {})
@@ -1004,13 +1050,27 @@ def build_cv_generation_stage_block(
         "pdf_failed",
         "persistence_failed",
     }
-    has_generation_failure = any(
-        str(record.get("status") or "").strip().lower() in generation_failure_statuses
+    item_failures = [
+        record
         for record in cv_generation_debug_records
-    )
-    return stage_block_builder(
+        if str(record.get("status") or "").strip().lower() in generation_failure_statuses
+    ]
+    shared_failures = [
+        record
+        for record in item_failures
+        if str(
+            (
+                (record.get("error") or {}).get("scope")
+                if isinstance(record.get("error"), dict)
+                else None
+            )
+            or record.get("failure_scope")
+            or ""
+        ).strip().lower() in {"global", "shared"}
+    ]
+    stage_block = stage_block_builder(
         stage_id="cv_generation",
-        status="failed" if has_generation_failure else "completed",
+        status="failed" if shared_failures else "completed",
         input_counts={
             "analysis_ready_jobs": len(ready_records),
         },
@@ -1019,10 +1079,13 @@ def build_cv_generation_stage_block(
             "review_required": cv_status_counts["review_required_count"],
             "validation_failed": cv_status_counts["validation_failed_count"],
             "generation_failed": cv_status_counts["generation_failed_count"],
+            "pdf_failed": cv_status_counts.get("pdf_failed_count", 0),
             "persistence_failed": cv_status_counts["persistence_failed_count"],
         },
         decision_summary={
             "debug_records_captured": cv_status_counts["debug_records_captured"],
+            "item_failure_total": len(item_failures) - len(shared_failures),
+            "shared_failure_total": len(shared_failures),
             "analysis_ready_jobs_total": len(ready_records),
             "quality_metrics": cv_generation_quality_metrics,
             "reuse_metrics": cv_generation_reuse_metrics,
@@ -1068,3 +1131,30 @@ def build_cv_generation_stage_block(
         ],
         llm_runtime_observations=runtime_observations,
     )
+    failure_diagnostic = next(
+        (
+            dict(record["failure_diagnostic"])
+            for record in shared_failures
+            if isinstance(record.get("failure_diagnostic"), dict)
+        ),
+        None,
+    )
+    if shared_failures:
+        shared_error = dict(shared_failures[0].get("error") or {})
+        if failure_diagnostic is None:
+            failure_diagnostic = {
+                "stage": str(shared_error.get("stage") or "generation"),
+                "code": str(shared_error.get("code") or shared_failures[0].get("status") or "cv_generation_failed"),
+                "diagnostic_ref": "",
+            }
+    if failure_diagnostic:
+        stage = str(failure_diagnostic.get("stage") or "generation")[:64]
+        code = str(failure_diagnostic.get("code") or "generation_failed")[:64]
+        diagnostic_ref = str(failure_diagnostic.get("diagnostic_ref") or "")[:16]
+        stage_block["error_code"] = code
+        stage_block["error_message"] = f"{stage}:{code}"[:128]
+        stage_block["evidence_ref"] = {
+            "stage": stage,
+            "diagnostic_ref": diagnostic_ref,
+        }
+    return stage_block

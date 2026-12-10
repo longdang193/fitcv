@@ -48,7 +48,7 @@ def _job(**kwargs) -> dict:
         "seniority": "mid",
         "location_type": "remote",
         "contract_type": "Full-time",
-        "experience_level": "Entry level",
+        "experience_level": None,
         "required_skills": ["SQL"],
         "published_at": _recent_iso_date(),  # recent enough for 30-day window
         "domain": "data_engineering",
@@ -439,6 +439,16 @@ def test_seniority_unknown_passes() -> None:
 
 def test_seniority_unknown_string_passes() -> None:
     assert check_seniority(_job(seniority=""), _prefs(seniority_target="mid"))
+
+
+@pytest.mark.parametrize("experience_level", ["Entry level", "Internship"])
+def test_explicit_early_career_category_is_not_rejected_by_inferred_seniority(experience_level: str) -> None:
+    result = apply_rule_filters(
+        [_job(title="Working Student Data Analyst", experience_level=experience_level, seniority="manager")],
+        _prefs(seniority_target="mid", exclude_experience_levels=[]),
+    )
+
+    assert result["passed"] == ["http://example.com/job/1"]
 
 
 # ── location type ─────────────────────────────────────────────────────────────

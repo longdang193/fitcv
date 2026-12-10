@@ -121,9 +121,18 @@ def test_candidate_profile_import_and_progression_work_before_onboarding_complet
     filename: str,
     media_type: str,
     content: bytes,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from fitcv_cp.candidate_profile_service import execute_candidate_profile_stage
+    from fitcv_cp import candidate_profile_service
 
+    def no_provider_available(*_args, **_kwargs):
+        raise candidate_profile_service.CandidateProfileServiceError(
+            "candidate_profile_llm_unavailable",
+            "LLM routing is unavailable for candidate_profile_base_mapping",
+        )
+
+    monkeypatch.setattr(candidate_profile_service, "_run_llm", no_provider_available)
+    execute_candidate_profile_stage = candidate_profile_service.execute_candidate_profile_stage
     local_client.app.state.enqueue_candidate_profile_stage = lambda **kwargs: (
         execute_candidate_profile_stage(**kwargs) or f"inline:{kwargs['attempt_id']}:{kwargs['stage']}"
     )
@@ -588,8 +597,8 @@ def test_packaged_local_pages_encode_approved_ui_states(local_client: TestClient
     assert "Pipeline Prompts" in prompts and "Synonym Prompts" in prompts
     assert '<option value="default">Default</option>' in prompts
     assert '<option value="custom">Custom</option>' in prompts
-    assert 'maxlength="4000"' in prompts
-    assert "3600" in prompts and "Character limit reached." in prompts
+    assert 'maxlength="16000"' in prompts
+    assert "14400" in prompts and "Character limit reached." in prompts
     assert "Discard unsaved prompt changes?" in prompts
     assert "prompt_configuration_revision_conflict" in prompts
 

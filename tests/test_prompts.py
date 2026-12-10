@@ -80,6 +80,7 @@ def test_render_prompt_cv_generation_write_includes_sections() -> None:
         "cv_generation.write.v1",
         {
             "title": "Data Analyst",
+            "job_context": "Primary job description context.",
             "required_skills": "SQL, Python",
             "selected_evidence": "- Experience",
             "evidence_usage_guidance": "- Use evidence",
@@ -101,6 +102,7 @@ def test_render_prompt_cv_generation_structured_write_includes_schema() -> None:
         "cv_generation.structured_write.v1",
         {
             "title": "Data Analyst",
+            "job_context": "Primary job description context.",
             "required_skills": "SQL, Python",
             "selected_evidence": "- Experience",
             "allowed_skills": "SQL, Python",
@@ -119,6 +121,28 @@ def test_render_prompt_cv_generation_structured_write_includes_schema() -> None:
     assert "## Structured JSON Schema" in rendered.text
     assert '{"sections": {}}' in rendered.text
 
+
+def test_structured_cv_writer_guides_concise_grounded_project_descriptions() -> None:
+    rendered = render_prompt(
+        "cv_generation.structured_write.v1",
+        {
+            "title": "Data Analyst", "job_context": "Primary job description context.", "required_skills": "SQL, Python",
+            "selected_evidence": "- Project evidence", "allowed_skills": "SQL, Python",
+            "allowed_certifications": "(none)", "evidence_usage_guidance": "- Use evidence",
+            "analysis_summary": "Selected evidence count: 2", "constraints": "Do not invent claims.",
+            "section_evidence": "(none)", "output_template": "## Projects",
+            "structured_schema": '{"sections": {}}',
+            "output_instruction": "Write only valid JSON matching the schema below.",
+        },
+    )
+
+    assert "one or two sentences totaling fewer than 25 words" in rendered.text
+    assert "do not repeat the project title" in rendered.text
+    assert "Aim for approximately 580 words overall" in rendered.text
+    assert "approximate target, not a hard count" in rendered.text
+    assert "Prefer 3 bullets per Experience record" in rendered.text
+    assert "one sentence of about 14-18 words" in rendered.text
+    assert "Prefer 2 bullets per Project record" in rendered.text
 
 def test_candidate_profile_prompts_name_required_response_collections() -> None:
     baseline = render_prompt(
@@ -211,6 +235,7 @@ tags:
             "cv_generation.structured_write.v1",
             {
                 "title": "Data Analyst",
+                "job_context": "Primary job description context.",
                 "required_skills": "SQL",
                 "selected_evidence": "- Evidence",
                 "allowed_skills": "SQL",

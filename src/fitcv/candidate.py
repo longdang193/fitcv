@@ -191,6 +191,13 @@ CANDIDATE_PROFILE_V2_FIELD_REGISTRY: dict[str, Any] = {
                 "id": {"shape": "text", "label": "ID", "required": True},
                 "name": {"shape": "text", "label": "Project name", "description": "Project name stated in source.", "required": True},
                 "context": {"shape": "text", "label": "Context or organization", "description": "Optional project context or organization.", "required": False},
+                "description": {"shape": "textarea", "label": "Project description", "description": "Optional project description grounded in source evidence.", "required": False},
+                "business_value": {"shape": "textarea", "label": "Business value", "description": "Optional project outcome or value grounded in source evidence.", "required": False},
+                "capability_tags": {"shape": "string_list", "label": "Capabilities", "description": "Optional source-grounded capability tags.", "required": False},
+                "method_tags": {"shape": "string_list", "label": "Methods", "description": "Optional source-grounded method tags.", "required": False},
+                "domain_tags": {"shape": "string_list", "label": "Domains", "description": "Optional source-grounded project domain tags.", "required": False},
+                "responsibility_themes": {"shape": "string_list", "label": "Responsibilities", "description": "Optional source-grounded responsibility tags.", "required": False},
+                "technology_tags": {"shape": "string_list", "label": "Technologies", "description": "Optional source-grounded technology tags.", "required": False},
                 "url": {"shape": "text", "label": "Project URL", "description": "Optional project URL.", "required": False},
                 "start": {"shape": "month", "label": "Start", "description": "Optional start value. Use YYYY-MM or Present.", "required": False},
                 "end": {"shape": "month_or_present", "label": "End", "description": "Optional end value. Use YYYY-MM or Present.", "required": False},
@@ -210,7 +217,7 @@ CANDIDATE_PROFILE_V2_FIELD_REGISTRY: dict[str, Any] = {
             }
             for section_id, label, item_label, description, item in (
                 ("achievements", "Achievements", "Achievement", "Each achievement may contain one or more traceable statements.", {"id": {"shape": "text", "label": "ID", "required": True}, "title": {"shape": "text", "label": "Title", "description": "Achievement title stated in source.", "required": True}, "issuer": {"shape": "text", "label": "Issuer", "description": "Optional issuing organization.", "required": False}, "date": {"shape": "month", "label": "Date", "description": "Optional achievement date copied from source.", "required": False}, "url": {"shape": "text", "label": "URL", "description": "Optional achievement URL.", "required": False}, "source_refs": _SOURCE_REFS_FIELD, "evidence": _EVIDENCE_COLLECTION_FIELD}),
-                ("certifications", "Certifications", "Certification", "Each certification uses same evidence contract.", {"id": {"shape": "text", "label": "ID", "required": True}, "name": {"shape": "text", "label": "Certification", "description": "Certification name stated in source.", "required": True}, "issuer": {"shape": "text", "label": "Issuer", "description": "Certification issuer stated in source.", "required": True}, "date": {"shape": "month", "label": "Date", "description": "Optional issue date copied from source.", "required": False}, "expires": {"shape": "month", "label": "Expires", "description": "Optional expiry value copied from source.", "required": False}, "credential_id": {"shape": "text", "label": "Credential ID", "description": "Optional credential identifier.", "required": False}, "url": {"shape": "text", "label": "Credential URL", "description": "Optional credential URL.", "required": False}, "source_refs": _SOURCE_REFS_FIELD, "evidence": _EVIDENCE_COLLECTION_FIELD}),
+                ("certifications", "Certifications", "Certification", "Each certification uses same evidence contract.", {"id": {"shape": "text", "label": "ID", "required": True}, "name": {"shape": "text", "label": "Certification", "description": "Certification name stated in source.", "required": True}, "issuer": {"shape": "text", "label": "Issuer", "description": "Certification issuer stated in source.", "required": True}, "date": {"shape": "month", "label": "Date", "description": "Optional issue date copied from source.", "required": False}, "expires": {"shape": "month", "label": "Expires", "description": "Optional expiry value copied from source.", "required": False}, "credential_id": {"shape": "text", "label": "Credential ID", "description": "Optional credential identifier.", "required": False}, "url": {"shape": "text", "label": "Credential URL", "description": "Optional credential URL.", "required": False}, "focus_topics": {"shape": "string_list", "label": "Focus topics", "description": "Optional certification topics explicitly stated by source.", "required": False}, "source_refs": _SOURCE_REFS_FIELD, "evidence": _EVIDENCE_COLLECTION_FIELD}),
                 ("volunteering", "Volunteering", "Volunteer role", "Volunteer contributions compete uniformly with other evidence.", {"id": {"shape": "text", "label": "ID", "required": True}, "organization": {"shape": "text", "label": "Organization", "description": "Volunteer organization stated in source.", "required": True}, "role": {"shape": "text", "label": "Role", "description": "Volunteer role stated in source.", "required": True}, "location": {"shape": "text", "label": "Location", "description": "Optional volunteer location.", "required": False}, "start": {"shape": "month", "label": "Start", "description": "Optional start value. Use YYYY-MM or Present.", "required": False}, "end": {"shape": "month_or_present", "label": "End", "description": "Optional end value. Use YYYY-MM or Present.", "required": False}, "source_refs": _SOURCE_REFS_FIELD, "evidence": _EVIDENCE_COLLECTION_FIELD}),
                 ("languages", "Languages", "Language", "Add each language and level separately.", {"id": {"shape": "text", "label": "ID", "required": True}, "name": {"shape": "text", "label": "Language", "description": "Language stated in source.", "required": True}, "level": {"shape": "text", "label": "Level", "description": "Optional proficiency level stated in source.", "required": False}, "source_refs": _SOURCE_REFS_FIELD}),
             )
@@ -355,15 +362,15 @@ def _adapt_legacy_parent(
     legacy_project_technology = (
         list(normalized.get("tech_stack") or []) if section == "projects" else []
     )
-    for key in (
-        "skills",
-        "role_family",
-        "domain_tags",
-        "responsibility_themes",
-        "duration",
-        "tech_stack",
-    ):
+    if section == "projects":
+        technology_tags = [*list(normalized.get("technology_tags") or []), *legacy_project_technology]
+        if technology_tags:
+            normalized["technology_tags"] = technology_tags
+    for key in ("skills", "role_family", "duration", "tech_stack"):
         normalized.pop(key, None)
+    if section != "projects":
+        normalized.pop("domain_tags", None)
+        normalized.pop("responsibility_themes", None)
     parent_id = str(normalized.get("id") or _stable_candidate_id(section[:-1], section, item))
     normalized["id"] = parent_id
     normalized["source_refs"] = [_uploaded_source_ref(document_id)]
@@ -457,7 +464,7 @@ def _adapt_legacy_parent(
     elif section == "projects":
         values = list(normalized.pop("highlights", []) or [])
         if normalized.get("business_value"):
-            values.append(normalized.pop("business_value"))
+            values.append(normalized["business_value"])
         for value in values:
             candidate = _legacy_evidence(
                 parent_id=parent_id,
@@ -1526,9 +1533,12 @@ def flatten_skills(profile: dict[str, Any]) -> list[str]:
 
     # Experience bullets
     for exp in profile.get("experiences", []):
-        for bullet in exp.get("bullets", []):
-            for skill in bullet.get("skills", []):
-                _add(str(skill))
+        if not isinstance(exp, dict):
+            continue
+        for bullet in exp.get("bullets", []) or []:
+            if isinstance(bullet, dict):
+                for skill in bullet.get("skills", []) or []:
+                    _add(str(skill))
 
     # Projects
     for project in profile.get("projects", []):

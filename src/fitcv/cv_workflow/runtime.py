@@ -1,0 +1,738 @@
+from __future__ import annotations
+
+import hashlib
+import html
+import json
+import re
+from pathlib import Path
+from typing import Any, Literal
+from uuid import uuid4
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+
+from fitcv.cv_workflow.graph import DEFAULT_MAX_ROUNDS, _strings, build_cv_workflow
+from fitcv.prompts.loader import load_prompt_template
+from fitcv.prompts.renderer import render_prompt
+
+
+class CvWorkflowTechnicalError(RuntimeError):
+    pass
+
+
+def _has_usable_cv_content(markdown: str) -> bool:
+    return bool(re.sub(r"<!--.*?(?:-->|$)", "", markdown, flags=re.DOTALL).strip())
+
+def _max_rounds(config: dict[str, Any]) -> int:
+    value = ((config.get("cv") or {}).get("workflow") or {}).get("max_rounds", DEFAULT_MAX_ROUNDS)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError("cv.workflow.max_rounds must be a positive integer")
+    return value
+
+
+class ValidationVerdict(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    verdict: Literal["PASS", "REVISE", "REVIEW_REQUIRED"]
+    corrections: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+    @field_validator("verdict", mode="before")
+    @classmethod
+    def normalize_verdict(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip().upper()
+        return value
+
+    @field_validator("corrections", "warnings", mode="before")
+    @classmethod
+    def normalize_feedback_list(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if not isinstance(value, (list, tuple, str)):
+            raise ValueError("feedback field must be a list or string")
+        return _strings(value)
+
+    @model_validator(mode="after")
+    def require_revision_corrections(self) -> "ValidationVerdict":
+        if self.verdict == "REVISE" and not self.corrections:
+            raise ValueError("REVISE requires at least one correction")
+        return self
+
+
+def _shared_cv_prompt_resources() -> dict[str, str]:
+    template_dir = Path(__file__).resolve().parents[1] / "prompts" / "templates"
+    return {
+        "cv_checklist": load_prompt_template(template_dir / "mycvs_v1_checklist.md"),
+        "cv_template": load_prompt_template(template_dir / "mycvs_v1_reference.md"),
+    }
+
+def _prompt_values(
+    state: dict[str, Any], config: dict[str, Any], prompt_resources: dict[str, str] | None = None
+) -> dict[str, Any]:
+    from fitcv.validator import resolve_effective_cv_section_names
+
+    state_sections = state.get("required_sections")
+    candidate_profile = (
+        state.get("candidate_profile")
+        if isinstance(state.get("candidate_profile"), dict)
+        else None
+    )
+    required_sections = (
+        state_sections if isinstance(state_sections, list)
+        else resolve_effective_cv_section_names(config, candidate_profile)
+    )
+    values = {
+        "title": state.get("job_title", ""),
+        "description": state.get("job_description", ""),
+        "job_title": state.get("job_title", ""),
+        "job_description": state.get("job_description", ""),
+        "job_review": state.get("job_review", ""),
+        "profile": state.get("candidate_profile", {}),
+        "candidate_profile": state.get("candidate_profile", {}),
+        "cv_markdown": state.get("cv_markdown", ""),
+        "current_draft": state.get("cv_markdown", ""),
+        "check_errors": state.get("check_errors", []),
+        "corrections": state.get("corrections", []),
+        "revision_count": state.get("revision_count", 0),
+        "required_sections": required_sections,
+        "selected_evidence": json.dumps(state.get("selected_evidence", []), ensure_ascii=False, indent=2, default=str),
+        "evidence_selection_summary": json.dumps(state.get("evidence_selection_summary", {}), ensure_ascii=False, indent=2, default=str),
+        "requirement_context": json.dumps(state.get("requirement_context", {}), ensure_ascii=False, indent=2, default=str),
+        "job_source_url": state.get("job_source_url", ""),
+        "job_source_label": state.get("job_source_label", ""),
+    }
+    values.update(prompt_resources or _shared_cv_prompt_resources())
+    return values
+
+
+def _invoke_agent(
+    prompt_id: str,
+    state: dict[str, Any],
+    config: dict[str, Any],
+    *,
+    structured: bool,
+    prompt_resources: dict[str, str] | None = None,
+    adapter: Any = None,
+    checkpointer: Any = None,
+) -> dict[str, Any]:
+    from fitcv.llm_runtime import (
+        LlmAdapterResponse,
+        LlmTaskRequest,
+        LlmValidationResult,
+        execute_llm_task,
+    )
+    from fitcv.runtime_routing import resolve_llm_routing
+
+    rendered = render_prompt(prompt_id, _prompt_values(state, config, prompt_resources))
+    request = LlmTaskRequest(
+        routing_part="cv_generation_structured_write",
+        prompt=rendered.text,
+        response_mode="json_object" if structured else "text",
+        instructions=(
+            "Return only a JSON object with verdict, corrections, and warnings."
+            if structured
+            else "Return only the requested Markdown artifact."
+        ),
+        max_output_tokens=6000 if structured else 9000,
+    )
+
+    def parser(response: LlmAdapterResponse) -> dict[str, Any]:
+        if structured:
+            value = json.loads(response.raw_text)
+            if not isinstance(value, dict):
+                raise ValueError("agent response must be a JSON object")
+            return value
+        return {"text": response.raw_text}
+
+    def validator(value: dict[str, Any]) -> LlmValidationResult:
+        if structured:
+            try:
+                ValidationVerdict.model_validate(value)
+            except ValidationError as exc:
+                return LlmValidationResult(
+                    valid=False,
+                    errors=["invalid_verdict_contract"],
+                    details={"error_count": len(exc.errors())},
+                )
+        elif not str(value.get("text") or "").strip():
+            return LlmValidationResult(valid=False, errors=["empty_markdown"], details={})
+        return LlmValidationResult(valid=True, errors=[], details={})
+
+    result = execute_llm_task(
+        request,
+        parser=parser,
+        validator=validator,
+        adapter=adapter,
+        resolved_route=resolve_llm_routing(
+            "cv_generation_structured_write",
+            model_fallback=str(config.get("cv_generation_model") or ""),
+            runtime_config=config,
+        ),
+        retry_policy=dict((config.get("runtime_inputs") or {}).get("system_settings_snapshot") or {}),
+    )
+    if result.status != "succeeded":
+        failure = result.failure
+        code = str(getattr(failure, "code", "agent_failed") or "agent_failed")
+        raise CvWorkflowTechnicalError(f"{prompt_id}:{code}")
+    if not isinstance(result.parsed_value, dict):
+        raise CvWorkflowTechnicalError(f"{prompt_id}:invalid_parsed_output")
+    if structured:
+        return ValidationVerdict.model_validate(result.parsed_value).model_dump()
+    return result.parsed_value
+
+
+def _read_stage_checkpoint(destination: Path, fingerprint: str) -> dict[str, Any]:
+    try:
+        checkpoint = json.loads((destination / "workflow_stages.json").read_text(encoding="utf-8"))
+        if checkpoint.get("input_fingerprint") != fingerprint:
+            return {}
+        outputs: dict[str, Any] = {}
+        for stage, filename in (("researcher", "job_review.md"), ("composer", "cv.md")):
+            record = checkpoint.get(stage) or {}
+            content = (destination / filename).read_text(encoding="utf-8")
+            if stage == "composer" and "\n\n<!--\nFITCV VALIDATION REPORT\n" in content:
+                content = content.rsplit("\n\n<!--\nFITCV VALIDATION REPORT\n", 1)[0].rstrip()
+            if not content.strip() or hashlib.sha256(content.encode("utf-8")).hexdigest() != record.get("sha256"):
+                break
+            outputs[stage] = {"content": content, **record}
+        outputs["validator"] = checkpoint.get("validator") or {}
+        outputs["_attempt_id"] = str(checkpoint.get("attempt_id") or "")
+        return outputs
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def _persist_stage_checkpoint(
+    destination: Path, fingerprint: str, stage: str, content: str, metadata: dict[str, Any],
+    attempt_id: str,
+) -> None:
+    filename = "job_review.md" if stage == "researcher" else "cv.md"
+    path = destination / filename
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(content, encoding="utf-8", newline="\n")
+    temporary.replace(path)
+    checkpoint_path = destination / "workflow_stages.json"
+    try:
+        checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        checkpoint = {}
+    if checkpoint.get("input_fingerprint") != fingerprint:
+        checkpoint = {"input_fingerprint": fingerprint}
+    checkpoint[stage] = {
+        "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+        **metadata,
+    }
+    checkpoint["attempt_id"] = attempt_id
+    temporary_checkpoint = checkpoint_path.with_suffix(".json.tmp")
+    temporary_checkpoint.write_text(
+        json.dumps(checkpoint, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    temporary_checkpoint.replace(checkpoint_path)
+
+
+def _persist_validator_checkpoint(
+    destination: Path, fingerprint: str, markdown: str, revision_count: int, result: dict[str, Any]
+) -> None:
+    checkpoint_path = destination / "workflow_stages.json"
+    try:
+        checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        checkpoint = {}
+    if checkpoint.get("input_fingerprint") != fingerprint:
+        return
+    checkpoint["validator"] = {
+        "draft_sha256": hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
+        "revision_count": revision_count,
+        "result": result,
+    }
+    _write_json_atomic(checkpoint_path, checkpoint)
+
+def _persist_round_draft(
+    destination: Path, fingerprint: str, attempt_id: str, round_number: int, content: str
+) -> Path:
+    from fitcv_cp.run_artifact_contracts import record_cv_workflow_draft
+
+    return record_cv_workflow_draft(
+        destination / "drafts" / fingerprint / attempt_id,
+        fingerprint,
+        attempt_id,
+        round_number,
+        content,
+    )
+
+def _write_json_atomic(path: Path, value: dict[str, Any]) -> None:
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary.replace(path)
+
+
+def _append_validator_feedback(markdown: str, result: dict[str, Any]) -> str:
+    outcome = str(result.get("outcome") or "").strip().lower()
+    verdict = str(result.get("verdict") or "").strip().upper()
+    revision_count = result.get("revision_count")
+    revision_budget = result.get("revision_budget")
+    termination_reason = str(result.get("termination_reason") or "").strip()
+    if not termination_reason:
+        if outcome == "accepted":
+            termination_reason = "validator_pass"
+        elif outcome == "not_validated":
+            termination_reason = "validator_technical_failure"
+        elif verdict == "REVIEW_REQUIRED":
+            termination_reason = "validator_review_required"
+        elif (
+            outcome == "review_required"
+            and isinstance(revision_count, int)
+            and not isinstance(revision_count, bool)
+            and isinstance(revision_budget, int)
+            and not isinstance(revision_budget, bool)
+            and revision_count >= revision_budget
+        ):
+            termination_reason = "budget_exhausted"
+    if not any((outcome, verdict, termination_reason, result.get("corrections"), result.get("warnings"), result.get("check_errors"))):
+        return markdown
+
+    def safe_line(value: Any) -> str:
+        return html.escape(" ".join(str(value).splitlines()), quote=False).replace("--", "&#45;&#45;")
+
+    lines = ["FITCV VALIDATION REPORT"]
+    if outcome:
+        lines.append(f"Status: {safe_line(outcome.replace('_', ' ').upper())}")
+    if verdict:
+        lines.append(f"Validator verdict: {safe_line(verdict)}")
+    if isinstance(revision_count, int) and not isinstance(revision_count, bool):
+        rounds = f"{revision_count}/{revision_budget}" if isinstance(revision_budget, int) and not isinstance(revision_budget, bool) else str(revision_count)
+        lines.append(f"Generation rounds: {safe_line(rounds)}")
+    if termination_reason:
+        lines.append(f"Termination reason: {safe_line(termination_reason.replace('_', ' '))}")
+    for label, key in (("Unresolved issues", "check_errors"), ("Suggested corrections", "corrections"), ("Warnings", "warnings")):
+        items = result.get(key)
+        if isinstance(items, str):
+            items = [items]
+        if isinstance(items, (list, tuple)):
+            safe_items = [safe_line(item) for item in items if str(item).strip()]
+            if safe_items:
+                lines.extend((f"{label}:", *(f"- {item}" for item in safe_items)))
+    return f"{markdown.rstrip()}\n\n<!--\n" + "\n".join(lines) + "\n-->\n"
+
+
+def build_runtime_workflow(
+    config: dict[str, Any], *, adapter: Any = None, artifact_dir: Path | None = None,
+    input_fingerprint: str = "", attempt_id: str = "", checkpointer: Any = None,
+):
+    prompt_resources = _shared_cv_prompt_resources()
+
+    def researcher(state: dict[str, Any]) -> dict[str, Any]:
+        try:
+            value = _invoke_agent(
+                "cv_workflow.research.v1", state, config, structured=False,
+                prompt_resources=prompt_resources, adapter=adapter
+            )
+            review = str(value.get("text") or "").strip()
+            if not review:
+                raise CvWorkflowTechnicalError("cv_workflow.research.v1:empty_output")
+            warnings = list(state.get("warnings") or [])
+            if artifact_dir is not None:
+                _persist_stage_checkpoint(artifact_dir, input_fingerprint, "researcher", review, {"warnings": warnings}, attempt_id)
+            return {"job_review": review, "warnings": warnings}
+        except CvWorkflowTechnicalError:
+            description = str(state.get("job_description") or "").strip()
+            if not description:
+                raise
+            review = "# Job Research\n\n## Original Job Description\n\n" + description
+            warnings = [*list(state.get("warnings") or []), "optional_job_research_unavailable"]
+            if artifact_dir is not None:
+                _persist_stage_checkpoint(artifact_dir, input_fingerprint, "researcher", review, {"warnings": warnings}, attempt_id)
+            return {"job_review": review, "warnings": warnings}
+
+    def composer(state: dict[str, Any]) -> str:
+        value = _invoke_agent(
+            "cv_workflow.compose.v1", state, config, structured=False,
+            prompt_resources=prompt_resources, adapter=adapter
+        )
+        markdown = str(value.get("text") or "").strip()
+        if artifact_dir is not None and markdown:
+            _persist_round_draft(
+                artifact_dir, input_fingerprint, attempt_id,
+                int(state.get("revision_count") or 0), markdown
+            )
+            _persist_stage_checkpoint(
+                artifact_dir, input_fingerprint, "composer", markdown,
+                {"revision_count": int(state.get("revision_count") or 0)},
+                attempt_id,
+            )
+        return markdown
+
+    def validator(state: dict[str, Any]) -> dict[str, Any]:
+        result = _invoke_agent(
+            "cv_workflow.validate.v1", state, config, structured=True,
+            prompt_resources=prompt_resources, adapter=adapter
+        )
+        if str(result.get("verdict") or "").strip().upper() == "PASS":
+            result = {**result, "corrections": []}
+        if artifact_dir is not None:
+            _persist_validator_checkpoint(
+                artifact_dir, input_fingerprint, str(state.get("cv_markdown") or ""),
+                int(state.get("revision_count") or 0), result,
+            )
+        return result
+
+    return build_cv_workflow(researcher, composer, validator, checkpointer=checkpointer)
+
+
+def _workflow_fingerprint(
+    job_id: str,
+    description: str,
+    profile: dict[str, Any],
+    *,
+    selected_evidence: list[dict[str, Any]],
+    evidence_selection_summary: dict[str, Any],
+    requirement_context: dict[str, Any],
+    config: dict[str, Any],
+    job_title: str,
+    source_url: str,
+    source_label: str,
+) -> str:
+    prompt_dir = Path(__file__).resolve().parents[1] / "prompts" / "templates"
+    prompt_ids = ["cv_workflow.research.v1", "cv_workflow.compose.v1", "cv_workflow.validate.v1"]
+    prompt_hashes = {
+        prompt_id: hashlib.sha256(
+            (prompt_dir / ("cv_workflow_" + prompt_id.rsplit(".", 2)[1] + "_v1.md")).read_bytes()
+        ).hexdigest()
+        for prompt_id in prompt_ids
+    }
+    prompt_hashes.update({
+        name: hashlib.sha256((prompt_dir / filename).read_bytes()).hexdigest()
+        for name, filename in (
+            ("cv_checklist", "mycvs_v1_checklist.md"),
+            ("cv_template", "mycvs_v1_reference.md"),
+        )
+    })
+    payload = {
+        "job_id": job_id,
+        "job_title": job_title,
+        "source_url": source_url,
+        "source_label": source_label,
+        "description": description,
+        "profile": profile,
+        "selected_evidence": selected_evidence,
+        "evidence_selection_summary": evidence_selection_summary,
+        "requirement_context": requirement_context,
+        "config": config,
+        "prompt_ids": prompt_ids,
+        "prompt_hashes": prompt_hashes,
+        "revision_budget": _max_rounds(config),
+    }
+    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+def run_cv_workflow(
+    *,
+    job: dict[str, Any],
+    profile: dict[str, Any],
+    config: dict[str, Any],
+    selected_evidence: list[dict[str, Any]] | None = None,
+    evidence_selection_summary: dict[str, Any] | None = None,
+    requirement_context: dict[str, Any] | None = None,
+    artifact_dir: str | Path,
+    adapter: Any = None,
+    checkpointer: Any = None,
+    force_regenerate: bool = False,
+) -> dict[str, Any]:
+    """Run isolated workflow, persisting Markdown and PDF outcome beside its manifest."""
+    from fitcv.cv_generator import render_cv_native_acceptance
+
+    destination = Path(artifact_dir).resolve()
+    destination.mkdir(parents=True, exist_ok=True)
+    description = str(
+        job.get("job_description")
+        or job.get("description")
+        or job.get("description_cleaned")
+        or job.get("raw_description")
+        or ""
+    ).strip()
+    job_id = str(job.get("run_job_id") or job.get("job_id") or job.get("job_url") or "").strip()
+    if not description:
+        return {"outcome": "blocked", "reason": "job_description_unavailable"}
+    fingerprint = _workflow_fingerprint(
+        job_id, description, profile,
+        selected_evidence=list(selected_evidence or []),
+        evidence_selection_summary=dict(evidence_selection_summary or {}),
+        requirement_context=dict(requirement_context or {}),
+        config=config,
+        job_title=str(job.get("title") or job.get("job_title") or ""),
+        source_url=str(job.get("job_url") or job.get("url") or ""),
+        source_label=str(job.get("source_label") or job.get("source") or "job description"),
+    )
+    manifest_path = destination / "workflow.json"
+    markdown_path = destination / "cv.md"
+    review_path = destination / "job_review.md"
+    previous_manifest: dict[str, Any] = {}
+    try:
+        value = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if isinstance(value, dict):
+            previous_manifest = value
+    except (OSError, ValueError, TypeError):
+        pass
+
+    def pdf_proof_valid(render: dict[str, Any], markdown: str, expected_sha256: str) -> bool:
+        from fitcv_cp.run_artifact_contracts import verify_render_proof
+
+        pdf_path_value = str(render.get("artifact_pdf_path") or "").strip()
+        if not pdf_path_value:
+            return False
+        pdf_path = Path(pdf_path_value)
+        if not pdf_path.is_absolute():
+            pdf_path = destination / pdf_path
+        try:
+            resolved_path = pdf_path.resolve()
+            resolved_path.relative_to(destination.resolve())
+            pdf_bytes = resolved_path.read_bytes()
+        except (OSError, ValueError):
+            return False
+        checksum = hashlib.sha256(pdf_bytes).hexdigest()
+        return (
+            pdf_bytes.startswith(b"%PDF-")
+            and checksum == expected_sha256
+            and verify_render_proof(
+                render,
+                content_checksum=hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
+                artifact_bytes=pdf_bytes,
+            ).verified
+        )
+
+    def render_markdown(markdown: str) -> tuple[str, dict[str, Any], str]:
+        try:
+            render = render_cv_native_acceptance(
+                markdown, config, output_dir=destination, artifact_name="cv", markdown_native=True
+            )
+        except (OSError, ValueError, TypeError) as exc:
+            return "failed", {"render_status": "failed", "error_type": type(exc).__name__}, ""
+        pdf_path_value = str(render.get("artifact_pdf_path") or "").strip()
+        pdf_path = Path(pdf_path_value) if pdf_path_value else Path()
+        if pdf_path_value and not pdf_path.is_absolute():
+            pdf_path = destination / pdf_path
+        try:
+            pdf_bytes = pdf_path.read_bytes() if pdf_path_value else b""
+        except OSError:
+            pdf_bytes = b""
+        pdf_sha256 = hashlib.sha256(pdf_bytes).hexdigest() if pdf_bytes else ""
+        accepted = bool(pdf_sha256) and pdf_proof_valid(render, markdown, pdf_sha256)
+        return ("accepted" if accepted else "failed"), render, pdf_sha256
+    if not force_regenerate and manifest_path.exists() and markdown_path.exists() and review_path.exists():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            markdown = markdown_path.read_text(encoding="utf-8")
+            job_review = review_path.read_text(encoding="utf-8")
+            integrity_ok = (
+                _has_usable_cv_content(markdown)
+                and bool(job_review.strip())
+                and manifest.get("cv_sha256") == hashlib.sha256(markdown.encode("utf-8")).hexdigest()
+                and manifest.get("job_review_sha256") == hashlib.sha256(job_review.encode("utf-8")).hexdigest()
+            )
+            if manifest.get("input_fingerprint") == fingerprint and integrity_ok:
+                if manifest.get("outcome") in {"accepted", "review_required", "not_validated"}:
+                    render = dict(manifest.get("render_acceptance") or {})
+                    if manifest.get("pdf_status") == "accepted" and pdf_proof_valid(
+                        render, markdown, str(manifest.get("pdf_sha256") or "")
+                    ):
+                        return {**manifest, "cv_markdown": markdown, "job_review": job_review, "reused": True}
+                    manifest.update({"pdf_status": "pending", "pdf_sha256": "", "render_acceptance": {}})
+                    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+                    pdf_status, render, pdf_sha256 = render_markdown(markdown)
+                    manifest.update({"pdf_status": pdf_status, "pdf_sha256": pdf_sha256, "render_acceptance": render})
+                    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+                    return {**manifest, "cv_markdown": markdown, "job_review": job_review, "reused": True}
+        except (OSError, ValueError, TypeError):
+            pass
+    cached_stages = _read_stage_checkpoint(destination, fingerprint)
+    attempt_id = "" if force_regenerate else str(cached_stages.get("_attempt_id") or "")
+    attempt_id = attempt_id or uuid4().hex
+    if force_regenerate:
+        cached_stages.pop("composer", None)
+    state = {
+        "job_id": job_id,
+        "resume_from": "validator" if {"researcher", "composer"}.issubset(cached_stages) else "composer" if "researcher" in cached_stages else "researcher",
+        "job_title": str(job.get("title") or job.get("job_title") or ""),
+        "job_description": description,
+        "candidate_profile": profile,
+        "selected_evidence": list(selected_evidence or []),
+        "evidence_selection_summary": dict(evidence_selection_summary or {}),
+        "requirement_context": dict(requirement_context or {}),
+        "job_source_url": str(job.get("job_url") or job.get("url") or ""),
+        "job_source_label": str(job.get("source_label") or job.get("source") or "job description"),
+        "revision_budget": _max_rounds(config),
+        "revision_count": 0,
+        "warnings": list((cached_stages.get("researcher") or {}).get("warnings") or []),
+        "research_warnings": list((cached_stages.get("researcher") or {}).get("warnings") or []),
+        "required_sections": _prompt_values({"candidate_profile": profile}, config)["required_sections"],
+    }
+    if "researcher" in cached_stages:
+        state["job_review"] = cached_stages["researcher"]["content"]
+    if "composer" in cached_stages:
+        state["cv_markdown"] = cached_stages["composer"]["content"]
+        state["revision_count"] = int(cached_stages["composer"].get("revision_count") or 0)
+        _persist_round_draft(
+            destination, fingerprint, attempt_id, state["revision_count"], state["cv_markdown"]
+        )
+    try:
+        graph = build_runtime_workflow(
+            config, adapter=adapter, artifact_dir=destination,
+            input_fingerprint=fingerprint, attempt_id=attempt_id, checkpointer=checkpointer,
+        )
+        result = graph.invoke(state, config={"configurable": {"thread_id": fingerprint}})
+    except (CvWorkflowTechnicalError, ValueError, TypeError) as exc:
+        latest_stages = _read_stage_checkpoint(destination, fingerprint)
+        markdown = ""
+        try:
+            markdown = markdown_path.read_text(encoding="utf-8")
+        except OSError:
+            pass
+        if not markdown.strip():
+            composer_stage = latest_stages.get("composer")
+            if isinstance(composer_stage, dict):
+                markdown = str(composer_stage.get("content") or "")
+        researcher_stage = latest_stages.get("researcher")
+        job_review = str(researcher_stage.get("content") or "") if isinstance(researcher_stage, dict) else ""
+        checksum = hashlib.sha256(markdown.encode("utf-8")).hexdigest() if _has_usable_cv_content(markdown) else ""
+        if checksum and checksum == previous_manifest.get("cv_sha256") and previous_manifest.get("outcome") in {"accepted", "review_required", "not_validated"}:
+            manifest = {**previous_manifest, "last_attempt_error": str(exc), "reused": False}
+            if manifest.get("pdf_status") not in {"accepted", "generated"}:
+                manifest.update({"pdf_status": "pending", "pdf_sha256": "", "render_acceptance": {}})
+                manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+                pdf_status, render_acceptance, pdf_sha256 = render_markdown(markdown)
+                manifest.update({"pdf_status": pdf_status, "pdf_sha256": pdf_sha256, "render_acceptance": render_acceptance})
+            manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+            return {**manifest, "cv_markdown": markdown, "reused": False}
+        pdf_status = "not_started"
+        pdf_sha256 = ""
+        render_acceptance_failed: dict[str, Any] = {}
+        if checksum:
+            stages = latest_stages.get("composer") or {}
+            revision_count = int(stages.get("revision_count") or 0)
+            validator_checkpoint = latest_stages.get("validator") or {}
+            validator_result = validator_checkpoint.get("result") if isinstance(validator_checkpoint, dict) else None
+            if (
+                isinstance(validator_result, dict)
+                and validator_checkpoint.get("draft_sha256") == hashlib.sha256(markdown.encode("utf-8")).hexdigest()
+                and int(validator_checkpoint.get("revision_count") or 0) == revision_count
+            ):
+                verdict = str(validator_result.get("verdict") or "").strip().upper()
+                retained_outcome = "accepted" if verdict == "PASS" else "review_required" if verdict in {"REVIEW_REQUIRED", "REVISE"} else "not_validated"
+                retained_feedback = {
+                    **validator_result,
+                    "outcome": retained_outcome,
+                    "revision_count": revision_count,
+                    "revision_budget": _max_rounds(config),
+                    "termination_reason": "composer_technical_failure",
+                }
+            else:
+                retained_outcome = "not_validated"
+                retained_feedback = {
+                    "outcome": retained_outcome,
+                    "revision_count": revision_count,
+                    "revision_budget": _max_rounds(config),
+                    "termination_reason": "validator_technical_failure" if "validat" in str(exc).casefold() else "workflow_technical_failure",
+                }
+            markdown = _append_validator_feedback(markdown, {
+                **retained_feedback,
+            })
+            checksum = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
+            markdown_path.write_text(markdown, encoding="utf-8", newline="\n")
+            manifest = {
+                "outcome": retained_outcome,
+                "termination_reason": retained_feedback["termination_reason"],
+                "input_fingerprint": fingerprint,
+                "attempt_id": attempt_id,
+                "cv_sha256": checksum,
+                "revision_count": revision_count,
+                "revision_budget": _max_rounds(config),
+                "pdf_status": "pending",
+                "pdf_sha256": "",
+                "render_acceptance": {},
+                "job_review_sha256": hashlib.sha256(job_review.encode("utf-8")).hexdigest() if job_review else "",
+            }
+            if job_review:
+                review_path.write_text(job_review, encoding="utf-8", newline="\n")
+            manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+            pdf_status, render_acceptance_failed, pdf_sha256 = render_markdown(markdown)
+        manifest = {
+            "outcome": retained_outcome if checksum else "generation_failed",
+            "termination_reason": retained_feedback["termination_reason"] if checksum else "workflow_technical_failure",
+            "error": str(exc),
+            "input_fingerprint": fingerprint,
+            "attempt_id": attempt_id,
+            "cv_sha256": checksum,
+            "revision_count": int((latest_stages.get("composer") or {}).get("revision_count") or 0),
+            "revision_budget": _max_rounds(config),
+            "pdf_status": pdf_status,
+            "pdf_sha256": pdf_sha256,
+            "render_acceptance": render_acceptance_failed,
+        }
+        if checksum:
+            manifest["cv_markdown"] = markdown
+        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        return manifest
+    job_review = str(result.get("job_review") or "")
+    composed_markdown = str(result.get("cv_markdown") or "")
+    usable = _has_usable_cv_content(composed_markdown)
+    markdown = _append_validator_feedback(composed_markdown, result) if usable else ""
+    outcome = str(result.get("outcome") or "review_required")
+    verdict = str(result.get("verdict") or "").strip().upper()
+    revision_count = int(result.get("revision_count") or 0)
+    revision_budget = int(result.get("revision_budget") or _max_rounds(config))
+    termination_reason = (
+        "validator_pass" if outcome == "accepted"
+        else "validator_review_required" if verdict == "REVIEW_REQUIRED"
+        else "budget_exhausted" if outcome == "review_required" and revision_count >= revision_budget
+        else str(result.get("termination_reason") or "review_required")
+    )
+    if result.get("outcome") == "review_required" and markdown:
+        corrections = [
+            "".join(char if char in "\t\n" or ord(char) >= 32 else " " for char in str(item)).strip()
+            for item in result.get("corrections") or []
+        ]
+        _write_json_atomic(
+            destination / "drafts" / fingerprint / attempt_id / "terminal.json",
+            {
+                "input_fingerprint": fingerprint,
+                "round": int(result.get("revision_count") or 0),
+                "draft_sha256": hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
+                "outcome": "review_required",
+                "verdict": str(result.get("verdict") or ""),
+                "corrections": corrections,
+                "warnings": list(result.get("warnings") or []),
+            },
+        )
+    if job_review:
+        review_path.write_text(job_review, encoding="utf-8", newline="\n")
+    if usable:
+        markdown_path.write_text(markdown, encoding="utf-8", newline="\n")
+    pdf_status = "not_started"
+    pdf_sha256 = ""
+    render_acceptance: dict[str, Any] = {}
+    manifest = {
+        "outcome": outcome if usable else "generation_failed",
+        "termination_reason": termination_reason,
+        "input_fingerprint": fingerprint,
+        "attempt_id": attempt_id,
+        "prompt_ids": ["cv_workflow.research.v1", "cv_workflow.compose.v1", "cv_workflow.validate.v1"],
+        "revision_count": revision_count,
+        "revision_budget": revision_budget,
+        "verdict": str(result.get("verdict") or ""),
+        "check_errors": list(result.get("check_errors") or []),
+        "warnings": list(result.get("warnings") or []),
+        "research_warnings": list(result.get("research_warnings") or []),
+        "validator_warnings": list(result.get("validator_warnings") or []),
+        "final_corrections": list(result.get("corrections") or []),
+        "cv_sha256": hashlib.sha256(markdown.encode("utf-8")).hexdigest() if usable else "",
+        "job_review_sha256": hashlib.sha256(job_review.encode("utf-8")).hexdigest() if job_review else "",
+        "pdf_status": "pending" if usable else "failed",
+        "pdf_sha256": "",
+        "render_acceptance": {},
+    }
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    if outcome in {"accepted", "review_required", "not_validated"} and usable:
+        pdf_status, render_acceptance, pdf_sha256 = render_markdown(markdown)
+        manifest.update({"pdf_status": pdf_status, "pdf_sha256": pdf_sha256, "render_acceptance": render_acceptance})
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {**manifest, "cv_markdown": markdown, "job_review": job_review, "reused": False}

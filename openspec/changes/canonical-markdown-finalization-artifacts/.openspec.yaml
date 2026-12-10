@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-08
+goal: Persist, annotate, render, and expose the latest usable CV artifacts
+  across review and technical failures

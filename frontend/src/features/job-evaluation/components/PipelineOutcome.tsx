@@ -1,6 +1,8 @@
 import React from "react";
 import { StatusBadge, StatusVariant } from "../../../components/status";
 import { formatOutcomeCode, formatOutcomeReason } from "../../../lib/format";
+import { resolveJobCvOutcome } from "../../run-detail/cv-stage-projection";
+import type { RunJobItem } from "../../runs/types";
 
 export interface PipelineOutcomeProps {
   item: {
@@ -16,16 +18,60 @@ export interface PipelineOutcomeProps {
     experience_evidence_summary?: any;
     latest_cv_review_state?: string | null;
     cv_review_state?: string | null;
+    [key: string]: unknown;
   };
   showReviewTag?: boolean;
+  mode?: "default" | "cv-generation";
 }
 
-export const PipelineOutcome: React.FC<PipelineOutcomeProps> = ({ item, showReviewTag = false }) => {
-  const isPassed = item.result_bucket === "passed" || item.status === "passed";
-  const isRejected = item.result_bucket === "rejected" || item.status === "rejected";
-  const isSkipped = item.result_bucket === "skipped" || item.status === "skipped";
+export const PipelineOutcome: React.FC<PipelineOutcomeProps> = ({
+  item,
+  showReviewTag = false,
+  mode = "default",
+}) => {
+  const normalizedOutcomeCode = String(item.outcome_code ?? "").trim().toLowerCase();
+  const normalizedReasonCode = String(item.reason_code ?? "").trim().toLowerCase();
+  const normalizedScoreStatus = String((item as any).score_status ?? "").trim().toLowerCase();
+  const normalizedAttemptStatus = String((item as any).latest_cv_attempt_status ?? "").trim().toLowerCase();
+  const nonPassedRankingCodes = new Set([
+    "ranking_unavailable",
+    "shortlisted_not_scored",
+    "scored_not_ranked",
+    "scoring_failed",
+    "ranking_failed",
+    "unscored",
+    "invalid",
+  ]);
+  const isUnresolvedLifecycle =
+    normalizedOutcomeCode === "manual_cv_enqueue_uncertain" ||
+    normalizedOutcomeCode === "enqueue_uncertain" ||
+    normalizedOutcomeCode === "lifecycle_unresolved" ||
+    normalizedOutcomeCode === "lifecycle_persistence_failed" ||
+    normalizedAttemptStatus === "enqueue_uncertain" ||
+    normalizedAttemptStatus === "lifecycle_unresolved" ||
+    Boolean((item as any).lifecycle_unresolved);
+  const isNonPassedScoreState =
+    nonPassedRankingCodes.has(normalizedOutcomeCode) ||
+    nonPassedRankingCodes.has(normalizedReasonCode) ||
+    normalizedScoreStatus === "unscored" ||
+    normalizedScoreStatus === "invalid";
 
-  const badgeStatus: StatusVariant = isPassed
+  const isPassed =
+    !isNonPassedScoreState &&
+    !isUnresolvedLifecycle &&
+    (item.result_bucket === "passed" || item.status === "passed");
+  const isRejected =
+    isNonPassedScoreState ||
+    item.result_bucket === "rejected" ||
+    item.status === "rejected" ||
+    item.status === "failed" ||
+    item.status === "generation_failed" ||
+    item.status === "persistence_failed";
+  const isSkipped = !isRejected && !isUnresolvedLifecycle && (item.result_bucket === "skipped" || item.status === "skipped");
+
+  const badgeStatus: StatusVariant = isUnresolvedLifecycle
+    ? "warn"
+    : isPassed
     ? "success"
     : isRejected
     ? "danger"
@@ -37,7 +83,11 @@ export const PipelineOutcome: React.FC<PipelineOutcomeProps> = ({ item, showRevi
 
   const label =
     formatOutcomeCode(item.outcome_code) ||
-    (isPassed
+    (isUnresolvedLifecycle
+      ? formatOutcomeCode(normalizedAttemptStatus || "lifecycle_unresolved")
+      : isNonPassedScoreState
+      ? formatOutcomeCode(normalizedReasonCode || normalizedScoreStatus || "ranking_unavailable")
+      : isPassed
       ? "Passed"
       : isRejected
       ? "Rejected"
@@ -67,9 +117,79 @@ export const PipelineOutcome: React.FC<PipelineOutcomeProps> = ({ item, showRevi
       (item.latest_cv_review_state === "stretch" || (item as any).cv_review_state === "stretch")
   );
 
+  const manualSelection =
+    item && typeof (item as any).manual_cv_selection === "object"
+      ? ((item as any).manual_cv_selection as Record<string, unknown>)
+      : null;
+  const isManuallySelected = Boolean(manualSelection && manualSelection.selected === true);
+  const manualReason = isManuallySelected && typeof manualSelection?.reason === "string"
+    ? manualSelection.reason.trim()
+    : "";
+  const rankNumber =
+    typeof (item as any).final_rank === "number"
+      ? ((item as any).final_rank as number)
+      : typeof (item as any).baseline_rank === "number"
+      ? ((item as any).baseline_rank as number)
+      : null;
+  const finalTopN = typeof (item as any).final_top_n === "number" ? ((item as any).final_top_n as number) : null;
+  const outsideTopN = Boolean((item as any).outside_final_top_n);
+  const rankAndManualMeta = (
+    <>
+      {rankNumber !== null && (
+        <span className="rank-context">
+          Rank #{rankNumber}
+          {outsideTopN && finalTopN ? ` (outside Top ${finalTopN})` : ""}
+        </span>
+      )}
+      {isManuallySelected && (
+        <div className="manual-cv-audit" data-manual-selection="true">
+          <StatusBadge status="info" label="Manually selected" />
+          {manualReason && <span className="manual-selection-reason">{manualReason}</span>}
+        </div>
+      )}
+    </>
+  );
+
+  if (mode === "cv-generation") {
+    const cvOutcome = resolveJobCvOutcome(item as RunJobItem);
+    if (cvOutcome.contentQuality !== "analysis_only") {
+      return (
+        <div className="pipeline-outcome cv-generation-outcome">
+          <div className="cv-outcome-axis" data-cv-quality={cvOutcome.contentQuality}>
+            <StatusBadge status={cvOutcome.qualityVariant} label={cvOutcome.qualityLabel} />
+            {cvOutcome.terminationContext && (
+              <span className="cv-termination-context">{cvOutcome.terminationContext}</span>
+            )}
+          </div>
+          {cvOutcome.pdfLabel && (
+            <div className="cv-outcome-axis" data-cv-pdf={cvOutcome.pdfOutcome}>
+              <StatusBadge status={cvOutcome.pdfVariant} label={cvOutcome.pdfLabel} />
+              {cvOutcome.pdfDetail && (
+                <span className="cv-pdf-detail">{cvOutcome.pdfDetail}</span>
+              )}
+            </div>
+          )}
+          {cvOutcome.lifecycleLabel && (
+            <div className="cv-outcome-axis" data-cv-lifecycle={cvOutcome.lifecycleOutcome ?? undefined}>
+              <StatusBadge status={cvOutcome.lifecycleVariant} label={cvOutcome.lifecycleLabel} />
+              {cvOutcome.lifecycleContext && (
+                <span className="cv-lifecycle-context">{cvOutcome.lifecycleContext}</span>
+              )}
+            </div>
+          )}
+          {rankAndManualMeta}
+          {recommendation && <span className="recommendation-label">Recommendation: {recommendation}</span>}
+          {evidenceVerdict && <span className="evidence-verdict">Evidence: {evidenceVerdict}</span>}
+          {isStretch && <span className="cv-review-tag">Stretch review</span>}
+        </div>
+      );
+    }
+  }
+
   return (
     <div className="pipeline-outcome">
       <StatusBadge status={badgeStatus} label={label} />
+      {rankAndManualMeta}
       {recommendation && <span className="recommendation-label">Recommendation: {recommendation}</span>}
       {evidenceVerdict && <span className="evidence-verdict">Evidence: {evidenceVerdict}</span>}
       {reason && <span className="outcome-reason">{reason}</span>}

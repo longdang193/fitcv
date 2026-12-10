@@ -41,6 +41,8 @@ export type JobStageStatus =
   | "skipped"
   | "failed"
   | "review_required"
+  | "not_validated"
+  | "pdf_failed"
   | "generated"
   | string;
 
@@ -185,12 +187,56 @@ export interface RunJobItem {
   bookmarked?: boolean;
   bookmark_id?: string | null;
   interest_rating?: number | null;
+  current_cv_version_id?: string | null;
   cv_versions_count?: number;
   latest_cv_generation_status?: string | null;
+  current_cv_generation_status?: string | null;
+  preserved_cv_generation_status?: string | null;
   latest_cv_review_state?: string | null;
+  content_quality?: string | null;
+  quality_status?: string | null;
+  termination_reason?: string | null;
+  termination_context?: {
+    reason?: string | null;
+    verdict?: string | null;
+    rounds_completed?: number | null;
+    revision_count?: number | null;
+    max_rounds?: number | null;
+    revision_budget?: number | null;
+    detail?: string | null;
+    last_attempt_error?: string | null;
+  } | null;
+  last_attempt_error?: string | null;
+  review_required_reason_code?: string | null;
+  verdict?: string | null;
+  revision_count?: number | null;
+  revision_budget?: number | null;
+  max_rounds?: number | null;
+  pdf_status?: string | null;
+  pdf_error_code?: string | null;
+  pdf_error_message?: string | null;
+  final_artifact_evidence?: Record<string, unknown> | null;
+  stage_summaries?: Array<{ stage_id: RunStageId; status: string }>;
   ai_score?: number | null;
   score_status?: ScoreStatus | string | null;
   failure_code?: string | null;
+  baseline_rank?: number | null;
+  final_rank?: number | null;
+  final_top_n?: number | null;
+  outside_final_top_n?: boolean;
+  manual_cv_selection?: {
+    selected?: boolean;
+    trigger?: string;
+    reason?: string;
+    actor?: string | null;
+    selected_at?: string;
+    outside_final_top_n?: boolean;
+    configured_final_top_n?: number;
+    baseline_rank?: number | null;
+    final_rank?: number | null;
+    ai_score?: number | null;
+    cv_version_id?: string | null;
+  } | null;
   attributes?: Record<string, unknown>;
   capabilities?: {
     bookmark?: boolean;
@@ -198,6 +244,13 @@ export interface RunJobItem {
     interest?: boolean;
     cv_view?: boolean;
     cv_generate?: boolean;
+    download_cv?: boolean;
+    download_md?: boolean;
+    download_pdf?: boolean;
+    download_zip?: boolean;
+    retry_pdf?: boolean;
+    regenerate_cv?: boolean;
+    regenerate?: boolean;
     review_cv?: boolean;
     [key: string]: unknown;
   };
@@ -237,8 +290,24 @@ export interface RunEventRecord {
 export interface RunEventsPage {
   events: RunEventRecord[];
   next_cursor?: string | null;
+  before_cursor?: string | null;
+  after_cursor?: string | null;
+  has_more_before?: boolean;
+  has_more_after?: boolean;
+  pending_recovery_count?: number;
   integrity_conflicts: number;
   total_count: number;
+}
+
+export interface RunReconcileResult {
+  run: PipelineRunResource;
+  reconciliation: "checked" | "throttled" | "not_eligible" | string;
+}
+
+export interface RunEventRecoveryResult {
+  recovered: number;
+  pending: number;
+  diagnostics?: Array<{ conflict_id?: string; reason?: string }>;
 }
 
 export interface DeleteArchivedRunsPreview {
@@ -258,13 +327,31 @@ export interface RunsPaginationMeta {
   server_time: string;
 }
 
+export interface CvOutcomeTotals {
+  total: number;
+  passed: number;
+  rejected: number;
+  skipped: number;
+  accepted: number;
+  review_required: number;
+  not_validated?: number;
+  pdf_failed: number;
+  failed: number;
+  analysis_only: number;
+  running: number;
+}
+
 export interface RunJobsPaginationMeta {
   run_id: string;
   stage: string;
   result_bucket: string;
   search: string;
+  sort?: string;
   total_evaluated: number;
+  cv_outcomes?: Partial<CvOutcomeTotals> | null;
   passed: number;
   rejected: number;
   skipped: number;
+  job_title_include?: string[];
+  job_title_exclude?: string[];
 }

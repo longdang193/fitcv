@@ -18,10 +18,13 @@ Input jobs
   -> rule_filter
   -> shortlist
   -> ranking
-  -> cv_analysis
   -> cv_generation
   -> persisted outputs and run artifacts
 ```
+
+All new runs and continuations proceed from Ranking straight to CV Generation.
+Historical CV Analysis records and artifacts remain readable without being
+rewritten; old checkpoints continue through the current LangGraph workflow.
 
 The control plane wraps that flow with run creation, settings snapshots,
 artifact persistence, inspection, and lifecycle actions.
@@ -67,8 +70,10 @@ with more expensive work reserved for better candidates.
 
 ### 3. Personalize Safely
 
-The late stages analyze whether a ranked job is genuinely ready for CV work,
-then generate and validate outputs under bounded evidence rules.
+CV Generation consumes final Ranking output directly, prepares optional evidence,
+and generates and validates outputs under bounded evidence rules. Fit labels and
+optional evidence inform the workflow without blocking a job; identity,
+provenance, and evidence attribution remain validated.
 
 This is where FitCV tries to be useful without becoming hand-wavy: generation
 is downstream of analysis, and accepted outputs are meant to stay grounded to

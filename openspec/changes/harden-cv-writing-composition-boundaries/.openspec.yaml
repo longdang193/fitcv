@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-01
+goal: Prevent profile dumps, canonical fact overwrites, and LLM retries caused
+  by local rendering failures while preserving current renderer and runtime.

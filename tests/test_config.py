@@ -125,6 +125,19 @@ def test_get_cv_acceptance_policy_uses_defaults_for_explicit_null_thresholds() -
     }
 
 
+
+def test_cv_workflow_ignores_retired_selectors_and_validates_rounds() -> None:
+    base = load_config(Path(__file__).parent.parent / ".env.yaml")
+    for mode in ("incumbent", "test", "production", "shadow"):
+        config = {**base, "cv": {**base["cv"], "workflow": {"mode": mode, "enabled": "legacy"}}}
+        config_module._validate_nested_cv_config(config)
+        assert "mode" not in config["cv"]["workflow"]
+        assert "enabled" not in config["cv"]["workflow"]
+
+    invalid = {**base, "cv": {**base["cv"], "workflow": {"max_rounds": 0}}}
+    with pytest.raises(ValueError, match="max_rounds"):
+        config_module._validate_nested_cv_config(invalid)
+
 def test_load_config_returns_dict() -> None:
     cfg = load_config(Path(__file__).parent.parent / ".env.yaml")
     assert isinstance(cfg, dict)
@@ -1275,7 +1288,7 @@ def test_load_config_cv_acceptance_policy_defaults_when_env_missing(tmp_path: Pa
 
 def test_cv_policy_yaml_has_single_cv_acceptance_policy_declaration() -> None:
     env_yaml = (Path(__file__).parent.parent / "config" / "policy" / "cv.yaml").read_text(encoding="utf-8")
-    assert env_yaml.count("\ncv_acceptance_policy:") == 1
+    assert sum(line == "cv_acceptance_policy:" for line in env_yaml.splitlines()) == 1
 
 def test_control_plane_config_does_not_expose_dead_cv_analysis_semantic_alignment_part() -> None:
     control_plane = load_control_plane_config()
@@ -1353,7 +1366,7 @@ def test_load_config_ignores_retired_live_smoke_surface(tmp_path: Path, caplog: 
 def test_model_routing_part_owner_is_control_plane_not_pipeline_fallback() -> None:
     routing = resolve_model_routing_part("ranking_ai_score", model_fallback="fallback-only")
     assert routing["provider"] == "openai_compatible"
-    assert routing["model"] == "cx/gpt-5.6-luna"
+    assert routing["model"] == "cx/gpt-6-luna"
 
 def test_model_routing_part_includes_provider_timeout_seconds() -> None:
     routing = resolve_model_routing_part("ranking_ai_score", model_fallback="fallback-only")
@@ -1519,6 +1532,34 @@ def test_required_cv_sections_includes_summary_when_enabled() -> None:
     assert "Summary" in cfg["required_cv_sections"]
 
 
+def test_mycvs_required_cv_sections_follow_canonical_policy_order() -> None:
+    loaded = config_module.apply_cv_compatibility_projection(
+        {
+            "cv": {
+                "renderer": {"strategy": "mycvs_v1"},
+                "composition": {
+                    "skills": {"enabled": True},
+                    "certifications": {"enabled": True},
+                    "projects": {"enabled": True},
+                    "experience": {"enabled": True},
+                    "education": {"enabled": True},
+                    "summary": {"enabled": True},
+                },
+            }
+        }
+    )
+
+    assert loaded["required_cv_sections"] == list(config_module.MYCVS_V1_HEADINGS)
+    assert config_module.get_required_structured_section_keys(loaded) == [
+        "summary",
+        "education",
+        "experience",
+        "projects",
+        "certifications",
+        "skills",
+    ]
+
+
 def test_required_cv_sections_follow_preset_order_not_yaml_mapping_order(tmp_path: Path) -> None:
     loaded = config_module.apply_cv_compatibility_projection(
         {
@@ -1621,7 +1662,7 @@ def test_config_accessors_resolve_centralized_prompt_ids_and_model_defaults() ->
     """@proves pipeline_performance.enrich-extraction-prompt-text-now-comes-from-a-centralized-prompt-registry-with-config-selected-prompt-ids"""
     cfg = load_config()
 
-    assert get_ranking_ai_score_model(cfg) == "cx/gpt-5.6-luna"
+    assert get_ranking_ai_score_model(cfg) == "cx/gpt-6-luna"
     assert get_ranking_prompt_id(cfg) == "ranking.ai_score.v2"
     assert get_cv_generation_structured_prompt_id(cfg) == "cv_generation.structured_write.v1"
 

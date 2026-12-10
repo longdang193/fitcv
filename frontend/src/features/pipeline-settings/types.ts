@@ -17,6 +17,7 @@ export interface PipelineFieldDef {
   min?: number;
   max?: number;
   step?: number;
+  integer?: boolean;
   defaultValue: any;
   member?: string;
   readonlyValue?: string;
@@ -26,6 +27,8 @@ export interface PipelineFieldDef {
 export interface PipelineGroupDef {
   title: string;
   description?: string;
+  badge?: string;
+  defaultOpen?: boolean;
   fields: PipelineFieldDef[];
 }
 

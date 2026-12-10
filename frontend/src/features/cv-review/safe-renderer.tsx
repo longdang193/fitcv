@@ -109,10 +109,86 @@ export function renderInlineMarkdown(text: string, keyPrefix: string = "inline")
   return nodes;
 }
 
+function stripInlineHtmlCommentsOutsideCode(text: string): string {
+  const parts = text.split(/(`[^`]*`)/g);
+  return parts
+    .map((part, idx) => (idx % 2 === 1 ? part : part.replace(/<!--[\s\S]*?-->/g, "")))
+    .join("");
+}
+
+function findUnclosedHtmlCommentStartOutsideCode(text: string): number {
+  let inCode = false;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text[i] === "`") {
+      inCode = !inCode;
+      continue;
+    }
+    if (!inCode && text.startsWith("<!--", i)) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Strip HTML comments (such as appended CV validation metadata annotations) outside
+ * fenced code blocks and inline code spans so recruiter-facing rendered CV content
+ * does not display hidden annotation or warning text.
+ */
+export function stripMarkdownHtmlComments(markdown: string): string {
+  if (!markdown || !markdown.includes("<!--")) return markdown;
+  const lines = markdown.split(/\r?\n/);
+  const output: string[] = [];
+  let inCodeFence = false;
+  let inHtmlComment = false;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!inHtmlComment && trimmed.startsWith("```")) {
+      inCodeFence = !inCodeFence;
+      output.push(rawLine);
+      continue;
+    }
+    if (inCodeFence) {
+      output.push(rawLine);
+      continue;
+    }
+    if (inHtmlComment) {
+      const closeIdx = rawLine.indexOf("-->");
+      if (closeIdx === -1) {
+        continue;
+      }
+      inHtmlComment = false;
+      const tail = stripInlineHtmlCommentsOutsideCode(rawLine.slice(closeIdx + 3));
+      if (tail.trim()) {
+        output.push(tail);
+      }
+      continue;
+    }
+
+    const stripped = stripInlineHtmlCommentsOutsideCode(rawLine);
+    const unclosedIdx = findUnclosedHtmlCommentStartOutsideCode(stripped);
+    if (unclosedIdx !== -1) {
+      inHtmlComment = true;
+      const head = stripped.slice(0, unclosedIdx);
+      if (head.trim()) {
+        output.push(head);
+      }
+      continue;
+    }
+    if (stripped.trim() || !rawLine.trim()) {
+      output.push(stripped);
+    }
+  }
+
+  return output.join("\n");
+}
+
 export function parseSafeMarkdown(markdown: string): React.ReactNode[] {
   if (!markdown) return [];
 
-  const lines = markdown.split(/\r?\n/);
+  const sanitizedMarkdown = stripMarkdownHtmlComments(markdown);
+  const lines = sanitizedMarkdown.split(/\r?\n/);
   const elements: React.ReactNode[] = [];
   let index = 0;
   let blockKey = 0;

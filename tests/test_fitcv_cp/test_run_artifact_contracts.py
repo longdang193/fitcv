@@ -11,6 +11,8 @@ tags:
 """
 
 import json
+import hashlib
+from pathlib import Path
 import pytest
 
 from fitcv_cp.run_artifact_contracts import (
@@ -31,12 +33,19 @@ from fitcv_cp.run_artifact_contracts import (
     accepted_cv_artifact_event_v1 as _accepted_cv_artifact_event_v1,
     collect_normalized_generation_traces,
     render_proof_is_verified,
+    verify_render_proof,
 )
+
+PDF_BYTES = b"%PDF-1.7\nartifact fixture\n"
 
 
 def accepted_cv_artifact_event_v1(**kwargs):
     kwargs.setdefault("page_fit_status", "pass")
-    kwargs.setdefault("render_acceptance", {"page_count": 1, "page_fit_status": "pass"})
+    proof = dict(kwargs.get("render_acceptance") or _native_render_proof())
+    proof.setdefault("native_page_geometry", "A4")
+    proof.setdefault("page_geometry", {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0})
+    kwargs["render_acceptance"] = proof
+    kwargs.setdefault("artifact_bytes", PDF_BYTES)
     return _accepted_cv_artifact_event_v1(**kwargs)
 
 
@@ -46,11 +55,13 @@ def _native_render_proof(*, page_count: int = 1, render_status: str = "pass") ->
         "renderer_status": "rendered",
         "page_count": page_count,
         "page_fit_status": "pass" if page_count == 1 else "fail",
-        "artifact_checksum": "a" * 64,
+        "artifact_checksum": hashlib.sha256(PDF_BYTES).hexdigest(),
         "content_sha256": "b" * 64,
         "template_sha256": "c" * 64,
         "render_config_fingerprint": "d" * 64,
         "renderer_contract_version": "fitcv_native_render_v1",
+        "native_page_geometry": "A4",
+        "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
     }
 
 
@@ -63,6 +74,7 @@ def test_final_cv_evidence_envelope_accepts_identity_bound_native_proof() -> Non
         run_job_id="job-1",
         trace_id="trace-1",
         render_acceptance=_native_render_proof(),
+        artifact_bytes=PDF_BYTES,
         trim_count=1,
         outcome="warning",
         warnings=["missing_nonessential_requirement"],
@@ -109,6 +121,144 @@ def test_final_cv_evidence_envelope_rejects_stale_or_invalid_proof(
 
     assert envelope["evidence_state"] == expected_state
 
+def test_render_proof_verifies_only_when_pdf_bytes_match_recorded_checksum() -> None:
+    assert verify_render_proof(
+        _native_render_proof(), content_checksum="b" * 64, artifact_bytes=PDF_BYTES
+    ).verified
+
+
+def test_render_proof_uses_measured_geometry_without_optional_marker() -> None:
+    proof = _native_render_proof()
+    proof.pop("native_page_geometry")
+    result = verify_render_proof(proof, content_checksum="b" * 64, artifact_bytes=PDF_BYTES)
+    assert result.verified is True
+    proof["page_geometry"]["width"] = 600
+    result = verify_render_proof(proof, content_checksum="b" * 64, artifact_bytes=PDF_BYTES)
+    assert result.verified is True
+    proof["page_geometry"]["width"] = 0
+    result = verify_render_proof(proof, content_checksum="b" * 64, artifact_bytes=PDF_BYTES)
+    assert result.verified is False
+    assert result.reason == "page_check_failed"
+
+
+def test_render_execution_failure_without_page_count_is_not_classified_as_page_overflow() -> None:
+    proof = {
+        **_native_render_proof(render_status="render_failed"),
+        "renderer_status": "render_failed",
+        "page_count": None,
+        "page_fit_status": "unresolved",
+        "result_phase": "conversion",
+        "renderer_stage": "converter",
+        "renderer_exit_code": 1,
+    }
+
+    result = verify_render_proof(proof, content_checksum="b" * 64, artifact_bytes=PDF_BYTES)
+
+    assert result.verified is False
+    assert result.reason == "render_check_failed"
+
+
+def test_execution_failure_diagnostics_are_bounded_in_final_artifact_evidence() -> None:
+    proof = {
+        **_native_render_proof(render_status="render_failed"),
+        "renderer_status": "render_failed",
+        "page_count": None,
+        "page_fit_status": "unresolved",
+        "result_phase": "conversion",
+        "renderer_stage": "converter",
+        "renderer_exit_code": 1,
+        "renderer_exception_type": "CalledProcessError",
+        "stderr": "private content and local path",
+    }
+
+    envelope = build_final_cv_evidence_envelope(
+        artifact_version_id="cv-1",
+        content_checksum="b" * 64,
+        stored_artifact_version_id="cv-1",
+        stored_content_checksum="b" * 64,
+        run_job_id="job-1",
+        trace_id=None,
+        render_acceptance=proof,
+    )
+
+    assert envelope["render_proof_rejection_reason"] == "render_check_failed"
+    assert envelope["result_phase"] == "conversion"
+    assert envelope["render_proof"]["renderer_stage"] == "converter"
+    assert envelope["render_proof"]["renderer_exit_code"] == 1
+    assert envelope["render_proof"]["renderer_exception_type"] == "CalledProcessError"
+    assert "stderr" not in envelope["render_proof"]
+
+def test_final_cv_evidence_envelope_normalizes_malformed_geometry_without_raising() -> None:
+    proof = _native_render_proof()
+    proof["page_count"] = "unknown"
+    proof["page_geometry"]["width"] = 10**400
+    envelope = build_final_cv_evidence_envelope(
+        artifact_version_id="cv-1",
+        content_checksum="b" * 64,
+        stored_artifact_version_id="cv-1",
+        stored_content_checksum="b" * 64,
+        run_job_id="job-1",
+        trace_id=None,
+        render_acceptance=proof,
+        artifact_bytes=PDF_BYTES,
+    )
+    assert envelope["evidence_state"] == "failed"
+    assert envelope["render_proof_status"] == "failed"
+    assert envelope["render_proof_rejection_reason"] in {"incomplete_proof", "page_check_failed"}
+    assert envelope["result_phase"] == "page_fit"
+    assert envelope["page_count"] is None
+
+def test_render_proof_persistence_keeps_safe_diagnostics_and_drops_paths_and_payloads() -> None:
+    proof = {
+        **_native_render_proof(),
+        "renderer_path": "native_pandoc_xelatex",
+        "diagnostic_code": "reference_layout_failed",
+        "native_page_geometry": "A4",
+        "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
+        "artifact_pdf_path": r"C:\\private\\candidate.pdf",
+        "error_message": "candidate email private@example.com",
+        "release_manifest": {"candidate": "private@example.com"},
+    }
+    event = accepted_cv_artifact_event_v1(
+        artifact_id="cv-private-test",
+        job_url="https://example.test/job",
+        run_id="run-private-test",
+        acceptance_mode="automatic",
+        accepted_at="2026-12-04T00:00:00Z",
+        finalized_at="2026-12-04T00:00:00Z",
+        content_checksum="b" * 64,
+        render_acceptance=proof,
+        artifact_bytes=PDF_BYTES,
+    )
+    persisted = event["render_acceptance"]
+    assert event["artifact_pdf_sha256"] == hashlib.sha256(PDF_BYTES).hexdigest()
+    assert event["artifact_pdf_byte_length"] == len(PDF_BYTES)
+    assert persisted["diagnostic_code"] == "reference_layout_failed"
+    assert persisted["page_geometry"] == proof["page_geometry"]
+    assert "artifact_pdf_path" not in persisted
+    assert "error_message" not in persisted
+    assert "release_manifest" not in persisted
+    assert "private@example.com" not in str(event)
+
+    envelope = build_final_cv_evidence_envelope(
+        artifact_version_id="cv-private-test",
+        content_checksum="b" * 64,
+        stored_artifact_version_id="cv-private-test",
+        stored_content_checksum="b" * 64,
+        run_job_id="job-private-test",
+        trace_id="trace-private-test",
+        render_acceptance=proof,
+        artifact_bytes=PDF_BYTES,
+    )
+    assert envelope["evidence_state"] == "passed"
+    assert envelope["render_proof_status"] == "verified"
+    assert envelope["result_phase"] == "complete"
+    assert envelope["render_proof"]["renderer_path"] == "native_pandoc_xelatex"
+    assert envelope["artifact_pdf_sha256"] == hashlib.sha256(PDF_BYTES).hexdigest()
+    assert envelope["artifact_pdf_byte_length"] == len(PDF_BYTES)
+    assert "artifact_pdf_path" not in envelope["render_proof"]
+    assert "private@example.com" not in str(envelope)
+
 
 def test_external_render_contract_requires_complete_sha256_proof() -> None:
     proof = _native_render_proof()
@@ -121,8 +271,26 @@ def test_external_render_contract_requires_complete_sha256_proof() -> None:
         }
     )
 
-    assert render_proof_is_verified(proof) is True
-    assert render_proof_is_verified(proof, content_checksum="b" * 64) is True
+    from fitcv_cp.run_artifact_contracts import _render_acceptance_is_verified
+
+    assert _render_acceptance_is_verified(proof) is True
+
+    native_markdown_proof = {**proof, "prose_visibility_status": "not_applicable"}
+    assert _render_acceptance_is_verified(native_markdown_proof) is True
+    advisory_prose_visibility = {**native_markdown_proof, "prose_visibility_status": "fail"}
+    assert _render_acceptance_is_verified(advisory_prose_visibility) is True
+
+    advisory_markdown_visibility = {**native_markdown_proof, "expected_text_status": "fail"}
+    assert _render_acceptance_is_verified(advisory_markdown_visibility) is True
+    advisory_record_visibility = {**native_markdown_proof, "record_visibility_status": "fail"}
+    assert _render_acceptance_is_verified(advisory_record_visibility) is True
+
+    verification = verify_render_proof(
+        native_markdown_proof,
+        content_checksum="b" * 64,
+        artifact_bytes=PDF_BYTES,
+    )
+    assert verification.verified is True
 
     incomplete = dict(proof)
     incomplete["template_sha256"] = ""
@@ -133,6 +301,79 @@ def test_external_render_contract_requires_complete_sha256_proof() -> None:
     assert render_proof_is_verified(mismatched, content_checksum="b" * 64) is False
 
 
+@pytest.mark.parametrize(
+    ("proof", "content_checksum", "artifact_bytes", "reason"),
+    [
+        (None, None, None, "missing_proof"),
+        ({"renderer_contract_version": "unknown"}, None, b"%PDF-", "renderer_identity_mismatch"),
+        (_native_render_proof(), None, None, "missing_pdf_bytes"),
+        ({**_native_render_proof(), "render_status": "fail"}, None, b"%PDF-", "render_check_failed"),
+        ({**_native_render_proof(), "page_count": 0}, None, b"%PDF-", "page_check_failed"),
+        ({**_native_render_proof(), "page_geometry": {"pages": 1, "width": 0, "height": 842, "rotation": 0}}, None, PDF_BYTES, "page_check_failed"),
+        ({**_native_render_proof(), "artifact_checksum": "x"}, None, b"%PDF-", "incomplete_proof"),
+        ({**_native_render_proof(), "content_sha256": "e" * 64}, "b" * 64, b"%PDF-", "markdown_hash_mismatch"),
+        (_native_render_proof(), None, b"%PDF-", "pdf_hash_mismatch"),
+        (_native_render_proof(), None, b"not-a-pdf", "render_check_failed"),
+        ({**_native_render_proof(), "renderer_contract_version": "mycvs_external_render_v1", "external_release_status": "fail", "expected_text_status": "pass", "record_visibility_status": "pass"}, None, PDF_BYTES, "render_check_failed"),
+    ],
+)
+def test_render_proof_verification_returns_specific_rejection_reason(
+    proof: dict | None, content_checksum: str | None, artifact_bytes: bytes | None, reason: str
+) -> None:
+    result = verify_render_proof(
+        proof, content_checksum=content_checksum, artifact_bytes=artifact_bytes
+    )
+    assert result.verified is False
+    assert result.reason == reason
+
+
+
+
+@pytest.mark.parametrize(
+    "proof_update",
+    [
+        {"page_count": True},
+        {"page_count": 1.5},
+        {"page_geometry": {"pages": 1.5, "width": 595.28, "height": 841.89}},
+        {"page_geometry": {"pages": 1, "width": 10**400, "height": 841.89}},
+        {"page_geometry": None},
+    ],
+)
+def test_render_proof_rejects_malformed_or_overflow_page_measurements(proof_update: dict) -> None:
+    proof = {**_native_render_proof(), **proof_update}
+
+    result = verify_render_proof(proof, content_checksum="b" * 64, artifact_bytes=PDF_BYTES)
+
+    assert result.verified is False
+    assert result.reason == "page_check_failed"
+
+
+@pytest.mark.parametrize("field", ["template_sha256", "render_config_fingerprint"])
+def test_render_proof_rejects_malformed_renderer_configuration_identity(field: str) -> None:
+    proof = {**_native_render_proof(), field: "not-a-sha256"}
+
+    result = verify_render_proof(proof, content_checksum="b" * 64, artifact_bytes=PDF_BYTES)
+
+    assert result.verified is False
+    assert result.reason == "renderer_identity_mismatch"
+
+
+def test_render_proof_rejects_mismatched_trusted_renderer_identity() -> None:
+    proof = _native_render_proof()
+
+    result = verify_render_proof(
+        proof,
+        content_checksum="b" * 64,
+        artifact_bytes=PDF_BYTES,
+        expected_renderer_identity={
+            "renderer_contract_version": "cv_native_render_v2",
+            "template_sha256": "c" * 64,
+            "render_config_fingerprint": "d" * 64,
+        },
+    )
+
+    assert result.verified is False
+    assert result.reason == "renderer_identity_mismatch"
 
 
 def test_external_render_contract_rejects_missing_visibility_proof() -> None:
@@ -426,7 +667,7 @@ def test_accepted_cv_artifact_event_preserves_trace_id() -> None:
             "renderer_status": "rendered",
             "page_count": 1,
             "page_fit_status": "pass",
-            "artifact_checksum": "a" * 64,
+            "artifact_checksum": hashlib.sha256(PDF_BYTES).hexdigest(),
             "content_sha256": "b" * 64,
             "template_sha256": "c" * 64,
             "render_config_fingerprint": "d" * 64,
@@ -439,21 +680,18 @@ def test_accepted_cv_artifact_event_preserves_trace_id() -> None:
     assert event["event_id"]
 
 
-def test_accepted_cv_artifact_event_preserves_render_acceptance() -> None:
-    event = accepted_cv_artifact_event_v1(
-        artifact_id="cv-rendered",
-        job_url="job-rendered",
-        run_id="run-rendered",
-        acceptance_mode="automatic",
-        accepted_at="2026-10-02T00:01:00Z",
-        finalized_at="2026-10-02T00:01:00Z",
-        page_fit_status="pass",
-        render_acceptance={"page_count": 1, "page_fit_status": "pass"},
-    )
-
-    assert event["page_fit_status"] == "pass"
-    assert event["render_acceptance"] == {"page_count": 1, "page_fit_status": "pass"}
-    assert event["render_proof_status"] == "incomplete"
+def test_accepted_cv_artifact_event_rejects_incomplete_render_acceptance() -> None:
+    with pytest.raises(ValueError, match="render proof incomplete"):
+        accepted_cv_artifact_event_v1(
+            artifact_id="cv-rendered",
+            job_url="job-rendered",
+            run_id="run-rendered",
+            acceptance_mode="automatic",
+            accepted_at="2026-10-02T00:01:00Z",
+            finalized_at="2026-10-02T00:01:00Z",
+            page_fit_status="pass",
+            render_acceptance={"page_count": 1, "page_fit_status": "pass"},
+        )
 
 
 def test_accepted_cv_effort_projection_does_not_use_content_plan_page_fit() -> None:
@@ -465,15 +703,14 @@ def test_accepted_cv_effort_projection_does_not_use_content_plan_page_fit() -> N
             "efficiency_summary": {"provider_call_count": 1},
         },
     }
-    artifact = accepted_cv_artifact_event_v1(
-        artifact_id="cv-unverified-page-fit",
-        job_url="job-unverified-page-fit",
-        run_id="run-unverified-page-fit",
-        acceptance_mode="automatic",
-        accepted_at="2026-10-02T00:01:00Z",
-        finalized_at="2026-10-02T00:01:00Z",
-        render_acceptance={"page_count": 1, "page_fit_status": "pass"},
-    )
+    artifact = {
+        "artifact_id": "cv-unverified-page-fit",
+        "job_url": "job-unverified-page-fit",
+        "run_id": "run-unverified-page-fit",
+        "page_fit_status": "pass",
+        "render_acceptance": {"page_count": 1, "page_fit_status": "pass"},
+        "render_proof_status": "incomplete",
+    }
 
     result = build_accepted_cv_effort_projection([record], [], [artifact])
 
@@ -488,11 +725,13 @@ def test_accepted_cv_effort_projection_counts_only_verified_render_proof() -> No
         "render_status": "pass",
         "page_count": 1,
         "page_fit_status": "pass",
-        "artifact_checksum": "a" * 64,
+        "artifact_checksum": hashlib.sha256(PDF_BYTES).hexdigest(),
         "content_sha256": "b" * 64,
         "template_sha256": "c" * 64,
         "render_config_fingerprint": "d" * 64,
         "renderer_contract_version": "fitcv_native_render_v1",
+        "native_page_geometry": "A4",
+        "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
     }
     artifact = accepted_cv_artifact_event_v1(
         artifact_id="cv-verified-page-fit",
@@ -524,18 +763,27 @@ def test_accepted_cv_effort_projection_counts_only_verified_render_proof() -> No
     assert result["aggregate"]["page_fit_success"] == {"verified_one_page": 1}
 
 
-def test_accepted_cv_artifact_event_rejects_non_one_page_render() -> None:
-    with pytest.raises(ValueError, match="final artifact acceptance"):
-        accepted_cv_artifact_event_v1(
-            artifact_id="cv-two-page",
-            job_url="job-two-page",
-            run_id="run-two-page",
-            acceptance_mode="automatic",
-            accepted_at="2026-10-02T00:01:00Z",
-            finalized_at="2026-10-02T00:01:00Z",
-            page_fit_status="fail",
-            render_acceptance={"page_count": 2, "page_fit_status": "fail"},
-        )
+def test_accepted_cv_artifact_event_accepts_non_critical_layout_and_advisory_visibility() -> None:
+    proof = {
+        **_native_render_proof(page_count=2),
+        "renderer_contract_version": "mycvs_external_render_v1",
+        "external_release_status": "pass",
+        "expected_text_status": "fail",
+        "record_visibility_status": "fail",
+        "prose_visibility_status": "fail",
+        "page_geometry": {"pages": 2, "width": 600.0, "height": 842.0, "rotation": 0},
+    }
+    event = accepted_cv_artifact_event_v1(
+        artifact_id="cv-two-page",
+        job_url="job-two-page",
+        run_id="run-two-page",
+        acceptance_mode="automatic",
+        accepted_at="2026-10-02T00:01:00Z",
+        finalized_at="2026-10-02T00:01:00Z",
+        page_fit_status="fail",
+        render_acceptance=proof,
+    )
+    assert event["render_proof_status"] == "verified"
 
 
 def test_accepted_cv_artifact_event_requires_native_render_proof() -> None:
@@ -744,7 +992,7 @@ def test_accepted_cv_effort_projection_prefers_finalized_page_fit_over_plan_defa
             "renderer_status": "rendered",
             "page_count": 1,
             "page_fit_status": "pass",
-            "artifact_checksum": "a" * 64,
+            "artifact_checksum": hashlib.sha256(PDF_BYTES).hexdigest(),
             "content_sha256": "b" * 64,
             "template_sha256": "c" * 64,
             "render_config_fingerprint": "d" * 64,
@@ -777,7 +1025,7 @@ def test_accepted_cv_effort_projection_prefers_artifact_render_acceptance() -> N
             "renderer_status": "rendered",
             "page_count": 1,
             "page_fit_status": "pass",
-            "artifact_checksum": "a" * 64,
+            "artifact_checksum": hashlib.sha256(PDF_BYTES).hexdigest(),
             "content_sha256": "b" * 64,
             "template_sha256": "c" * 64,
             "render_config_fingerprint": "d" * 64,
@@ -959,3 +1207,134 @@ def test_run_attempt_payload_v1_truncates_error_details_when_over_cap() -> None:
     assert isinstance(details, dict)
     assert details.get("truncated") is True
     assert details.get("max_chars") == 200
+
+
+def test_read_cv_workflow_draft_artifacts_rejects_toctou_symlink_swap(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import os
+    import shutil
+    from fitcv_cp.run_artifact_contracts import read_cv_workflow_draft_artifacts
+
+    artifact_root = tmp_path / "artifacts"
+    job_root = artifact_root / "live_run_run-1" / "cv" / "job-1"
+    attempt_dir = job_root / "prompt-first-workflow" / "drafts" / "fingerprint" / "attempt-1"
+    attempt_dir.mkdir(parents=True)
+    in_root_bytes = b"# In-root draft\n"
+    (attempt_dir / "round-001.md").write_bytes(in_root_bytes)
+
+    external = tmp_path / "external"
+    external.mkdir()
+    outside_bytes = b"SECRET_OUTSIDE_BYTES"
+    (external / "round-001.md").write_bytes(outside_bytes)
+
+    # Verify symlink capability before running the race hook
+    probe_link = tmp_path / "probe_link"
+    try:
+        probe_link.symlink_to(external, target_is_directory=True)
+        probe_link.unlink()
+    except OSError as exc:
+        pytest.skip(f"directory symlinks unavailable: {exc}")
+
+    swapped = False
+
+    def swap_attempt_dir() -> None:
+        nonlocal swapped
+        if swapped:
+            return
+        swapped = True
+        backup = tmp_path / "attempt_backup"
+        shutil.move(str(attempt_dir), str(backup))
+        attempt_dir.symlink_to(external, target_is_directory=True)
+
+    orig_path_open = Path.open
+    orig_os_open = os.open
+
+    def hooked_path_open(self: Path, *args: object, **kwargs: object):  # type: ignore[no-untyped-def]
+        if self.name == "round-001.md" and self.parent == attempt_dir:
+            swap_attempt_dir()
+        return orig_path_open(self, *args, **kwargs)
+
+    def hooked_os_open(path, flags, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if os.fspath(path).endswith("round-001.md"):
+            swap_attempt_dir()
+        return orig_os_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", hooked_path_open)
+    monkeypatch.setattr(os, "open", hooked_os_open)
+
+    try:
+        result = read_cv_workflow_draft_artifacts(artifact_root, job_root)
+    except ValueError:
+        assert swapped is True
+        return
+
+    # On POSIX with pinned dir_fd, the already-opened attempt_fd still reads the
+    # original unlinked-from-parent inode, never the swapped external file.
+    assert swapped is True
+    assert result == [("drafts/fingerprint/attempt-1/round-001.md", in_root_bytes)]
+    assert all(outside_bytes not in content for _, content in result)
+
+
+def test_read_cv_workflow_draft_artifacts_fails_closed_when_platform_unsupported(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import fitcv_cp.run_artifact_contracts as contracts
+
+    artifact_root = tmp_path / "artifacts"
+    job_root = artifact_root / "live_run_run-1" / "cv" / "job-1"
+    (job_root / "prompt-first-workflow" / "drafts").mkdir(parents=True)
+
+    monkeypatch.setattr(contracts, "_supports_posix_dir_fd_containment", lambda: False)
+    monkeypatch.setattr(contracts, "_supports_windows_handle_containment", lambda: False)
+
+    with pytest.raises(ValueError, match="cv_draft_safe_containment_unsupported"):
+        contracts.read_cv_workflow_draft_artifacts(artifact_root, job_root)
+
+
+def test_read_cv_workflow_draft_artifacts_rejects_root_swap_after_resolve(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import shutil
+    from fitcv_cp.run_artifact_contracts import read_cv_workflow_draft_artifacts
+
+    artifact_root = tmp_path / "artifacts"
+    job_root = artifact_root / "live_run_run-1" / "cv" / "job-1"
+    attempt_dir = job_root / "prompt-first-workflow" / "drafts" / "fingerprint" / "attempt-1"
+    attempt_dir.mkdir(parents=True)
+    (attempt_dir / "round-001.md").write_bytes(b"# In-root draft\n")
+
+    external_root = tmp_path / "external_artifacts"
+    ext_attempt = (
+        external_root / "live_run_run-1" / "cv" / "job-1"
+        / "prompt-first-workflow" / "drafts" / "fingerprint" / "attempt-1"
+    )
+    ext_attempt.mkdir(parents=True)
+    outside_bytes = b"SECRET_EXTERNAL_ROOT_BYTES"
+    (ext_attempt / "round-001.md").write_bytes(outside_bytes)
+
+    probe_link = tmp_path / "probe_link"
+    try:
+        probe_link.symlink_to(external_root, target_is_directory=True)
+        probe_link.unlink()
+    except OSError as exc:
+        pytest.skip(f"directory symlinks unavailable: {exc}")
+
+    swapped = False
+    orig_relative_to = Path.relative_to
+
+    def hooked_relative_to(self: Path, *other: Path | str) -> Path:
+        nonlocal swapped
+        result = orig_relative_to(self, *other)
+        if not swapped and self.name == "drafts":
+            swapped = True
+            backup = tmp_path / "artifacts_backup"
+            shutil.move(str(artifact_root), str(backup))
+            artifact_root.symlink_to(external_root, target_is_directory=True)
+        return result
+
+    monkeypatch.setattr(Path, "relative_to", hooked_relative_to)
+
+    with pytest.raises(ValueError, match="cv_draft_symlink_path_rejected"):
+        read_cv_workflow_draft_artifacts(artifact_root, job_root)
+    assert swapped is True

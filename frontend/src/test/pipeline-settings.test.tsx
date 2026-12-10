@@ -4,6 +4,13 @@ import { renderToStaticMarkup } from "react-dom/server";
 import {
   PipelineSettingsDialog,
   PIPELINE_SECTIONS,
+  INCLUDED_SECTIONS_MANAGED_GROUP_KEYS,
+  buildPipelinePatchChanges,
+  extractManagedGroupsFromSchema,
+  getDirtyChanges,
+  normalizePipelineSectionId,
+  resolveEffectiveCvWorkflowLabel,
+  validatePipelineSettingField,
 } from "../features/pipeline-settings/pipeline-settings-dialog";
 import { buildFallbackDefaults } from "../features/pipeline-settings/sections-def";
 import { PipelineSettingsPage } from "../features/pipeline-settings/route";
@@ -18,15 +25,14 @@ describe("Pipeline Settings Dialog & Feature Suite", () => {
     vi.restoreAllMocks();
   });
 
-  describe("Section Structure & Prototype Parity", () => {
-    it("contains exactly the 9 confirmed sections in order", () => {
+  describe("Section Structure & Consolidated CV Settings", () => {
+    it("consolidates CV Analysis and CV Generation into 8 confirmed sections in order", () => {
       const expectedIds = [
         "overview",
         "enrichment",
         "screening",
         "shortlisting",
         "ranking",
-        "cv-analysis",
         "cv-generation",
         "runtime-limits",
         "automation-reuse",
@@ -41,11 +47,11 @@ describe("Pipeline Settings Dialog & Feature Suite", () => {
         "Screening",
         "Shortlisting",
         "Ranking",
-        "CV Analysis",
         "CV Generation",
         "Runtime & Limits",
         "Automation & Reuse",
       ]);
+      expect(normalizePipelineSectionId("cv-analysis")).toBe("cv-generation");
     });
 
     it("preserves prototype settings and strictly excludes Personalization", () => {
@@ -76,6 +82,7 @@ describe("Pipeline Settings Dialog & Feature Suite", () => {
 
       const cvGenSection = PIPELINE_SECTIONS.find((s) => s.id === "cv-generation")!;
       const cvGenKeys = cvGenSection.ownedKeys;
+      expect(cvGenKeys).toContain("cv.workflow.max_rounds");
       expect(cvGenKeys).toContain("cv_summary_enabled");
       expect(cvGenKeys).toContain("cv_education_enabled");
       expect(cvGenKeys).toContain("cv_experience_enabled");
@@ -84,21 +91,21 @@ describe("Pipeline Settings Dialog & Feature Suite", () => {
       expect(cvGenKeys).toContain("cv_projects_enabled");
       expect(cvGenKeys).toContain("cv_publications_enabled");
       expect(cvGenKeys).toContain("cv_languages_enabled");
-
-      const cvAnalysisSection = PIPELINE_SECTIONS.find((s) => s.id === "cv-analysis")!;
-      expect(cvAnalysisSection.ownedKeys).toContain("cv_analysis.experience_evidence_mode");
+      expect(cvGenKeys).toContain("pipeline.evidence_top_k");
+      expect(cvGenKeys).toContain("cv_analysis.experience_evidence_mode");
+      expect(cvGenKeys).toContain("cv_analysis.semantic_alignment.enabled");
 
       const runtimeSection = PIPELINE_SECTIONS.find((s) => s.id === "runtime-limits")!;
       expect(runtimeSection.ownedKeys).toContain("llm_runtime.request_start_interval_secs");
       expect(runtimeSection.ownedKeys).toContain("stage_runtime.enrich.concurrency");
       expect(runtimeSection.ownedKeys).toContain("stage_runtime.ranking.concurrency");
-      expect(runtimeSection.ownedKeys).toContain("stage_runtime.cv_analysis.concurrency");
+      expect(runtimeSection.ownedKeys).not.toContain("stage_runtime.cv_analysis.concurrency");
       expect(runtimeSection.ownedKeys).toContain("stage_runtime.cv_generation.concurrency");
 
       const autoReuseSection = PIPELINE_SECTIONS.find((s) => s.id === "automation-reuse")!;
       expect(autoReuseSection.ownedKeys).toContain("reuse.enrich.enabled");
       expect(autoReuseSection.ownedKeys).toContain("reuse.ranking.enabled");
-      expect(autoReuseSection.ownedKeys).toContain("reuse.cv_analysis.enabled");
+      expect(autoReuseSection.ownedKeys).not.toContain("reuse.cv_analysis.enabled");
       expect(autoReuseSection.ownedKeys).toContain("reuse.cv_generation.enabled");
       expect(autoReuseSection.ownedKeys).toContain("reuse.synonym_triage.enabled");
       expect(autoReuseSection.ownedKeys).toContain("synonym_management.propose_enabled");
@@ -122,14 +129,15 @@ describe("Pipeline Settings Dialog & Feature Suite", () => {
       expect(markup).toContain("Pipeline Settings");
       expect(markup).toContain("Configure matching run parameters, stages, and output defaults.");
 
-      // Left section tabs
+      // Left section tabs (CV Analysis consolidated into CV Generation)
       expect(markup).toContain("pipeline-settings-nav");
       expect(markup).toContain("Pipeline Overview");
       expect(markup).toContain("Enrichment");
       expect(markup).toContain("Screening");
       expect(markup).toContain("Shortlisting");
       expect(markup).toContain("Ranking");
-      expect(markup).toContain("CV Analysis");
+      expect(markup).not.toContain('id="pipeline-tab-cv-analysis"');
+      expect(markup).toContain('id="pipeline-tab-cv-generation"');
       expect(markup).toContain("CV Generation");
       expect(markup).toContain("Runtime &amp; Limits");
       expect(markup).toContain("Automation &amp; Reuse");
@@ -187,7 +195,7 @@ describe("Pipeline Settings Dialog & Feature Suite", () => {
       expect(markup).toContain("Experience Preference");
     });
 
-    it("renders cv-generation section with all included sections switches", () => {
+    it("renders consolidated cv-generation section with max rounds, included sections, and active evidence controls", () => {
       const markup = renderToStaticMarkup(
         React.createElement(PipelineSettingsDialog, {
           open: true,
@@ -196,7 +204,13 @@ describe("Pipeline Settings Dialog & Feature Suite", () => {
         })
       );
 
-      expect(markup).toContain("Choose content included in generated CVs.");
+      expect(markup).toContain("Workflow Rounds");
+      expect(markup).toContain("Effective Generation Workflow");
+      expect(markup).toContain('id="pipeline-setting-cv-workflow-effective_workflow"');
+      expect(markup).toContain("LangGraph (Researcher → Composer → Validator)");
+      expect(markup).toContain("Maximum Semantic Rounds");
+      expect(markup).toContain('id="pipeline-setting-cv-workflow-max_rounds"');
+      expect(markup).toContain('value="3"');
       expect(markup).toContain("Included Sections");
       expect(markup).toContain("Summary");
       expect(markup).toContain("Education");
@@ -206,9 +220,13 @@ describe("Pipeline Settings Dialog & Feature Suite", () => {
       expect(markup).toContain("Projects");
       expect(markup).toContain("Publications");
       expect(markup).toContain("Languages");
+      expect(markup).toContain("Evidence Scope");
+      expect(markup).toContain("Semantic Alignment");
+      expect(markup).toContain("Match Methods");
+      expect(markup).toContain("Active · Advanced");
     });
 
-    it("renders the labelled Match strictness select in CV Analysis", () => {
+    it("maps legacy initialSection cv-analysis to consolidated CV Generation and preserves Match strictness", () => {
       const markup = renderToStaticMarkup(
         React.createElement(PipelineSettingsDialog, {
           open: true,
@@ -217,6 +235,7 @@ describe("Pipeline Settings Dialog & Feature Suite", () => {
         })
       );
 
+      expect(markup).toContain('id="pipeline-panel-cv-generation"');
       expect(markup).toContain("Match strictness");
       expect(markup).toContain('id="pipeline-setting-cv_analysis-experience_evidence_mode"');
       expect(markup).toContain('<option value="loose">Loose</option>');
@@ -286,6 +305,7 @@ describe("Pipeline Settings Dialog & Feature Suite", () => {
         "contract_type_excluded",
         "experience_level_excluded",
       ]);
+      expect(defaults["cv.workflow.max_rounds"]).toBe(3);
       expect(defaults["cv_analysis.semantic_alignment.enabled"]).toBe(true);
       expect(defaults["cv_analysis.experience_evidence_mode"]).toBe("full");
       expect(defaults["cv_summary_enabled"]).toBe(true);
@@ -588,13 +608,234 @@ describe("Pipeline Settings Dialog & Feature Suite", () => {
     });
   });
 
-  it("keeps structured factor weights read-only under the holistic AI baseline", async () => {
+  it("keeps structured factor weights read-only and labels inactive scoring controls truthfully", async () => {
     const rankingSection = PIPELINE_SECTIONS.find((section) => section.id === "ranking");
     const factorGroup = rankingSection?.groups.find((group) => group.title === "Factor Weights");
+    const prefGroup = rankingSection?.groups.find((group) => group.title === "Preference Fit Balance");
 
     expect(factorGroup?.fields).toHaveLength(6);
     expect(factorGroup?.fields.every((field) => field.type === "readonly")).toBe(true);
+    expect(factorGroup?.badge).toContain("Inactive");
+    expect(prefGroup?.badge).toContain("Inactive");
+    expect(prefGroup?.description).toContain("do not change final ranking scores");
     expect(rankingSection?.ownedKeys.some((key) => key.includes("structured_factor_weights"))).toBe(false);
+
+    const rankingMarkup = renderToStaticMarkup(
+      React.createElement(PipelineSettingsDialog, {
+        open: true,
+        onClose: () => {},
+        initialSection: "ranking",
+      })
+    );
+    expect(rankingMarkup).toContain("Inactive · Holistic AI baseline");
+    expect(prefGroup?.fields.every((f) => f.description.includes("does not change final ranking scores"))).toBe(true);
+  });
+
+  it("discloses effective generation workflow read-only without polluting ownedKeys or dirty changes", () => {
+    const cvGenSection = PIPELINE_SECTIONS.find((s) => s.id === "cv-generation")!;
+    expect(cvGenSection.ownedKeys).not.toContain("cv.workflow.effective_workflow");
+
+    expect(resolveEffectiveCvWorkflowLabel({ effective_cv_workflow: "langgraph" })).toContain("LangGraph");
+    expect(resolveEffectiveCvWorkflowLabel({ values: { "cv.workflow.mode": "incumbent" } })).toContain("LangGraph");
+    expect(resolveEffectiveCvWorkflowLabel({ values: { "cv.workflow.enabled": true } })).toContain("LangGraph");
+    expect(resolveEffectiveCvWorkflowLabel({ values: {} })).toContain("LangGraph");
+
+    const base = buildFallbackDefaults();
+    const dirty = getDirtyChanges(base, {
+      ...base,
+      "cv.workflow.effective_workflow": "LangGraph (Researcher → Composer → Validator · Production)",
+    });
+    expect(dirty).toEqual({});
+  });
+
+  it("validates cv.workflow.max_rounds as a positive integer within bounds", () => {
+    const cvGenSection = PIPELINE_SECTIONS.find((s) => s.id === "cv-generation")!;
+    const maxRoundsField = cvGenSection.groups
+      .flatMap((g) => g.fields)
+      .find((f) => f.key === "cv.workflow.max_rounds")!;
+
+    expect(maxRoundsField.defaultValue).toBe(3);
+    expect(validatePipelineSettingField(maxRoundsField, 3)).toBeNull();
+    expect(validatePipelineSettingField(maxRoundsField, 1)).toBeNull();
+    expect(validatePipelineSettingField(maxRoundsField, 10)).toBeNull();
+    expect(validatePipelineSettingField(maxRoundsField, 0)).toContain("at least 1");
+    expect(validatePipelineSettingField(maxRoundsField, -2)).toContain("at least 1");
+    expect(validatePipelineSettingField(maxRoundsField, 2.5)).toContain("whole integer");
+    expect(validatePipelineSettingField(maxRoundsField, 11)).toContain("at most 10");
+    expect(validatePipelineSettingField(maxRoundsField, "")).toContain("valid number");
+  });
+
+  describe("Managed Group PATCH Contract", () => {
+    const sampleBackendSchema = {
+      pages: [
+        {
+          id: "ranking",
+          sections: [
+            {
+              title: "Scoring",
+              rows: [
+                {
+                  id: "factor-weights",
+                  kind: "manage",
+                  keys: [
+                    "ranking_policy.structured_factor_weights.must_have_match",
+                    "ranking_policy.structured_factor_weights.title_relevance",
+                  ],
+                  details_groups: [
+                    {
+                      id: "preference-fit",
+                      keys: [
+                        "ranking_policy.declared_preference_component_weights.domain",
+                        "ranking_policy.declared_preference_component_weights.role_family",
+                        "ranking_policy.declared_preference_component_weights.work_mode",
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+        {
+          id: "cv-analysis",
+          sections: [
+            {
+              title: "Match Methods",
+              rows: [
+                {
+                  id: "cv-skills",
+                  kind: "manage",
+                  keys: [
+                    "cv_analysis.semantic_alignment.required_skill_lexical_weight",
+                    "cv_analysis.semantic_alignment.required_skill_semantic_weight",
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+        {
+          id: "cv-generation",
+          sections: [
+            {
+              title: "Composition",
+              rows: [
+                {
+                  id: "included-sections",
+                  kind: "manage",
+                  keys: [...INCLUDED_SECTIONS_MANAGED_GROUP_KEYS],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    it("falls back to explicit CV Included Sections fields when backend schema is unavailable", () => {
+      const cvGenSection = PIPELINE_SECTIONS.find((s) => s.id === "cv-generation")!;
+      const includedGroup = cvGenSection.groups.find((g) => g.title === "Included Sections")!;
+      const uiIncludedKeys = includedGroup.fields.map((f) => f.key);
+
+      expect(INCLUDED_SECTIONS_MANAGED_GROUP_KEYS).toEqual(uiIncludedKeys);
+      expect(extractManagedGroupsFromSchema(undefined)).toEqual([uiIncludedKeys]);
+      expect(extractManagedGroupsFromSchema({ pages: [] })).toEqual([uiIncludedKeys]);
+    });
+
+    it("extracts manage rows and details_groups from backend schema when available", () => {
+      const groups = extractManagedGroupsFromSchema(sampleBackendSchema);
+      expect(groups).toContainEqual([
+        "ranking_policy.declared_preference_component_weights.domain",
+        "ranking_policy.declared_preference_component_weights.role_family",
+        "ranking_policy.declared_preference_component_weights.work_mode",
+      ]);
+      expect(groups).toContainEqual([
+        "cv_analysis.semantic_alignment.required_skill_lexical_weight",
+        "cv_analysis.semantic_alignment.required_skill_semantic_weight",
+      ]);
+      expect(groups).toContainEqual([...INCLUDED_SECTIONS_MANAGED_GROUP_KEYS]);
+    });
+
+    it("expands a single included-section edit to the full same-group payload and excludes unrelated settings", () => {
+      const baseValues: Record<string, any> = {
+        ...buildFallbackDefaults(),
+        cv_projects_enabled: false,
+        cv_publications_enabled: false,
+      };
+      const draftValues: Record<string, any> = {
+        ...baseValues,
+        cv_publications_enabled: true,
+      };
+
+      const dirtyChanges = getDirtyChanges(baseValues, draftValues);
+      expect(dirtyChanges).toEqual({ cv_publications_enabled: true });
+
+      for (const schemaInput of [sampleBackendSchema, undefined]) {
+        const managedGroups = extractManagedGroupsFromSchema(schemaInput);
+        const patchChanges = buildPipelinePatchChanges(dirtyChanges, draftValues, managedGroups);
+
+        expect(Object.keys(patchChanges).sort()).toEqual([...INCLUDED_SECTIONS_MANAGED_GROUP_KEYS].sort());
+        expect(patchChanges).toEqual({
+          cv_summary_enabled: true,
+          cv_education_enabled: true,
+          cv_experience_enabled: true,
+          cv_skills_enabled: true,
+          cv_certifications_enabled: true,
+          cv_projects_enabled: false,
+          cv_publications_enabled: true,
+          cv_languages_enabled: true,
+        });
+        expect(patchChanges).not.toHaveProperty("pipeline.vector_search_top_n");
+        expect(patchChanges).not.toHaveProperty("cv.workflow.max_rounds");
+        expect(patchChanges).not.toHaveProperty("cv_analysis.semantic_alignment.required_skill_lexical_weight");
+        expect(patchChanges).not.toHaveProperty("ranking_policy.declared_preference_component_weights.domain");
+        expect(patchChanges).not.toHaveProperty("reuse.enrich.enabled");
+      }
+    });
+
+    it("expands touched schema managed groups without touching unrelated groups or standalone settings", () => {
+      const baseValues = buildFallbackDefaults();
+      const managedGroups = extractManagedGroupsFromSchema(sampleBackendSchema);
+
+      // Standalone setting edit stays minimal
+      const standaloneDraft = { ...baseValues, "pipeline.final_top_n": 20 };
+      expect(
+        buildPipelinePatchChanges(getDirtyChanges(baseValues, standaloneDraft), standaloneDraft, managedGroups)
+      ).toEqual({ "pipeline.final_top_n": 20 });
+
+      // Editing one semantic weight expands only its managed pair
+      const skillsDraft = {
+        ...baseValues,
+        "cv_analysis.semantic_alignment.required_skill_lexical_weight": 0.65,
+      };
+      expect(
+        buildPipelinePatchChanges(getDirtyChanges(baseValues, skillsDraft), skillsDraft, managedGroups)
+      ).toEqual({
+        "cv_analysis.semantic_alignment.required_skill_lexical_weight": 0.65,
+        "cv_analysis.semantic_alignment.required_skill_semantic_weight": 0.3,
+      });
+
+      // Mixed edit: one included-section key + one standalone setting
+      const mixedDraft = {
+        ...baseValues,
+        cv_publications_enabled: true,
+        "cv.workflow.max_rounds": 5,
+      };
+      const mixedPatch = buildPipelinePatchChanges(getDirtyChanges(baseValues, mixedDraft), mixedDraft, managedGroups);
+      expect(mixedPatch).toEqual({
+        "cv.workflow.max_rounds": 5,
+        cv_summary_enabled: true,
+        cv_education_enabled: true,
+        cv_experience_enabled: true,
+        cv_skills_enabled: true,
+        cv_certifications_enabled: true,
+        cv_projects_enabled: true,
+        cv_publications_enabled: true,
+        cv_languages_enabled: true,
+      });
+      expect(mixedPatch).not.toHaveProperty("cv_analysis.semantic_alignment.required_skill_lexical_weight");
+      expect(mixedPatch).not.toHaveProperty("pipeline.vector_search_top_n");
+    });
   });
 
   });

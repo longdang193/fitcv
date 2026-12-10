@@ -1,29 +1,13 @@
-# @architecture
-# owner: cv_system
-# features:
-#   - cv_system
-# stages:
-#   - cv_generation
-# capabilities:
-#   - cv_system.config-owned-generation-contract
-# role: config
-# canonical: true
-
-# CV generation and validation defaults
-# Owned by this file — do not duplicate in env.yaml or pipeline.yaml.
-# Override any key in .env.yaml for environment-specific values.
-
 cv_acceptance_policy:
   required_match:
     min_ratio_by_fit:
-      strong: 0.80
-      stretch: 0.50
+      strong: 0.8
+      stretch: 0.5
     max_missing_by_fit:
       strong: 0
       stretch: 1
   force_review_when_any_required_missing_for_fits:
-    - stretch
-
+  - stretch
 cv:
   preset: mycvs
   renderer:
@@ -31,6 +15,8 @@ cv:
   generation:
     model: cx/gpt-5.6-luna
     prompt_version: v1
+  workflow:
+    max_rounds: 3
   composition:
     summary:
       enabled: true
@@ -38,9 +24,9 @@ cv:
       enabled: true
       include_institution: true
       include_major: true
-      include_grade: false
+      include_grade: true
       thesis:
-        mode: "off"
+        mode: title_only
         relevance_only: true
     experience:
       enabled: true
@@ -48,16 +34,23 @@ cv:
     skills:
       enabled: true
       display_mode: grouped
+      max_items: 20
     certifications:
       enabled: true
-      display_mode: combined_with_skills
-      max_items: 5
+      display_mode: standalone
+      max_items: 3
     projects:
       enabled: true
     publications:
       enabled: false
     languages:
       enabled: true
+      display_labels:
+        deutsch: German
+      display_order:
+      - English
+      - German
+      - Vietnamese
   validation:
     max_pages: 1
   final_artifact_acceptance:

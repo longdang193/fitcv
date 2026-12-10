@@ -2,7 +2,19 @@
 
 ## Context
 
-The target architecture has three distinct boundaries: Stage 5 admits an evidence-gated Pareto shortlist, Stage 6 orders that bounded shortlist with AI score only, and Stage 7 turns each Final Top 15 job into a grounded CV artifact without conflating technical completion, human review, PDF production, or submission permission. The current repository already contains the required primitives, but several callers still join those boundaries: personalized ranking is still callable, the Stage 6 to Stage 7 handoff is implicit, CV analysis can reject already-ranked jobs, the committed CV preset is `europass`, and late-stage status projections do not independently represent review and PDF outcomes.
+The target architecture has three distinct boundaries: Stage 5 admits an evidence-gated Pareto shortlist, Stage 6 orders that bounded shortlist with AI score only, and Stage 7 turns each configured final Top N or explicitly user-selected job into a grounded CV artifact without conflating technical completion, human review, PDF production, or submission permission. The current repository already contains the required primitives, but several callers still join those boundaries: personalized ranking is still callable, the Stage 6 to Stage 7 handoff is implicit, CV analysis can reject already-ranked jobs, the committed CV preset is `europass`, and late-stage status projections do not independently represent review and PDF outcomes.
+
+### Strong-fit review findings and disposition
+
+The source review at commit `fda41f1dc6a55d904922d807a3f19831824338ef` confirms that Stage 6 currently selects at most two evidence items and that the ranking candidate summary lacks dedicated project summaries. The exact source review did not have the run artifacts; the separate run-1018 shortlist manifest establishes that the Infineon job was already excluded at Stage 5, so these Stage 6 constraints are not causal for that specific outcome. They remain relevant to other jobs and need a request-level regression.
+
+The review also found that the implementation currently sets `RANKING_REQUEST_MAX_CHARS = 25_000`, while this change's approved ranking contract and tasks specify 12,000 characters. Retain the 12,000-character contract until explicitly revised; the code must not silently expand it. Evidence selection improvements should use the existing bounded-input diagnostics and deterministic truncation.
+
+The enrichment fallback flag is currently treated as a mandatory omission and causes a status-only ranking result. For a usable raw JD, the desired contract is to attempt holistic ranking with explicit unknown/missing structured fields; this must not fabricate extracted facts or bypass true identity, required-input, or provider-failure handling.
+
+The review's recommendation to use six evidence items is illustrative; do not add a fixed item cap when the existing request budget and deterministic evidence selection suffice. The existing `pipeline.final_top_n` remains authoritative with its current default, and Top 30 is supported when configured. An explicit user selection may authorize Stage 7 for a valid identified job outside that cutoff without changing the saved AI order. Identity, source provenance, required inputs, and handoff integrity remain blocking; optional metadata and legacy readiness predicates do not independently block generation.
+
+Ranking interpretation follows the JD's actual hiring intent. The bounded request includes concise relevant evidence about project objectives, methods, achievements, business value, and professional context. Interdisciplinary, applied AI, business, strategy, internship, working-student, entry-level, and professional roles are evaluated against their stated outcomes. Where the JD accepts academic, independent-project, or transferable evidence, ranking does not impose unstated professional tenure or exact technology matches.
 
 Observed implementation anchors:
 
@@ -40,9 +52,9 @@ Observed implementation anchors:
 2. **Stage 6 evidence preparation:** `execute_ranking_stage` selects attributable complementary evidence for each admitted job, records its source IDs and retrieval diagnostics, and passes the combined record to `build_ranking_job_input`. Complementary evidence may add context but cannot replace Stage 5 support, qualifiers, gaps, or admission status.
 3. **Bounded ranking request:** the ranking input builder serializes mandatory job/candidate identity and provenance first, then evidence and diagnostics by deterministic precedence. The serialized request has a 12,000-character boundary. If mandatory identity/provenance cannot fit, the row receives an explicit bounded-input failure/status and is not submitted as a normal score request.
 4. **AI scoring:** `run_ai_scoring` produces `ai_score` plus score status, failure diagnostics, six diagnostic factors, reasoning, strengths, risks, and provenance. `normalize_score_state` is the trust boundary: only finite values in `[0.0, 1.0]` are valid.
-5. **Stage 6 projection:** `build_ranking_features` joins shortlist rows and AI results. `rank_jobs` admits only valid finite scores, sorts by descending `ai_score`, then uses the existing deterministic raw-fingerprint/URL tie-break. New output sets `baseline_fit = ai_score`, `baseline_rank = final order`, and `final_rank = baseline_rank`. Invalid or unscored rows remain status-only and inspectable outside Final Top 15.
-6. **Versioned Stage 6 handoff:** every Final Top 15 row is persisted and passed to Stage 7 through one additive envelope. The envelope is the source of truth for Stage 7 input, while Stage 7 may retrieve additional canonical evidence and records any refinement as a new attributable finding.
-7. **Stage 7 analysis:** `execute_cv_analysis_jobs` and `agentic_cv_analysis` create a generation-ready evidence plan, truthful omissions, and JD gaps for each ranked job. Ranking validity is not re-decided here; a missing professional or qualification fact becomes a gap/omission or review reason, not an unintended secondary fit rejection.
+5. **Stage 6 projection:** `build_ranking_features` joins shortlist rows and AI results. `rank_jobs` admits only valid finite scores, sorts by descending `ai_score`, then uses the existing deterministic raw-fingerprint/URL tie-break. New output sets `baseline_fit = ai_score`, `baseline_rank = final order`, and `final_rank = baseline_rank`. The existing `pipeline.final_top_n` setting selects the final prefix; its current default is preserved and Top 30 is supported when configured. Invalid or unscored rows remain status-only and inspectable outside that selection.
+6. **Versioned Stage 6 handoff:** every configured final Top N row is persisted and passed to Stage 7 through one additive envelope. A user may also manually select a valid identified job outside the cutoff; this adds a separately attributed generation handoff and does not change the authoritative rank/order. The envelope is the source of truth for Stage 7 input, while Stage 7 may retrieve additional canonical evidence and records any refinement as a new attributable finding.
+7. **Stage 7 analysis:** `execute_cv_analysis_jobs` and `agentic_cv_analysis` create a generation-ready evidence plan, truthful omissions, and JD gaps for each ranked or manually selected job. Ranking validity is not re-decided here; missing optional structured enrichment becomes explicit unknown context, and a missing professional or qualification fact becomes a gap/omission or review reason, not an unintended secondary fit rejection. Only true identity, source/provenance, required-input, and handoff-integrity failures block.
 8. **Stage 7 generation:** `execute_cv_generation_records` and `agentic_cv_generation` run the fixed sequence in the next section. Existing validators, persistence, and render-acceptance helpers remain the implementation owners.
 9. **Artifact and gate:** the exact Markdown artifact is validated, converted by the existing myCVs path, verified after conversion, and persisted. Review and submission decisions are then evaluated from the current artifact revision and independent state dimensions.
 
@@ -89,7 +101,7 @@ A mandatory review decision stores reviewer identity, decision time, reason, and
 - Preserve historical preference fields and `resolved_preference_policy` only for read compatibility and inspection; do not emit them as authoritative new-run ordering fields.
 - Do not convert invalid, missing, non-finite, or out-of-range scores to zero.
 - Do not use structured fit, S/P/E/U, diagnostic factors, or fit labels as additional ranking weights or admission filters.
-- Keep status-only rows in the ranking artifact with status and diagnostics but without `baseline_rank`, `final_rank`, or Final Top 15 membership.
+- Keep status-only rows in the ranking artifact with status and diagnostics but without `baseline_rank`, `final_rank`, or configured final Top N membership; preserve the reason each job did or did not progress.
 - Keep the 12,000-character request boundary independent from the persisted evidence envelope; truncation may reduce prompt detail but must not delete stored canonical evidence.
 
 ## Configuration and Compatibility
@@ -121,7 +133,7 @@ A mandatory review decision stores reviewer identity, decision time, reason, and
 
 1. Add additive envelope and independent state fields plus serializers/adapters and focused tests.
 2. Change new-run Stage 6 projection to AI-only and remove preference policy from the new ordering path; preserve historical aliases.
-3. Route ranked rows through the envelope and make analysis generation-ready for every valid Final Top 15 row.
+3. Route configured final Top N rows through the envelope and make analysis generation-ready for every valid ranked row.
 4. Make the committed Stage 7 policy select myCVs, then add explicit ADJUST, validation, retry/fallback, review, Markdown, PDF, and submission transitions.
 5. Update operator projections, checkpoints, resume behavior, and documentation without rewriting historical artifacts.
 6. Run focused behavior tests and repository validation; defer release-readiness assessment to a separate change.

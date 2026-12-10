@@ -1,0 +1,5 @@
+schema: spec-driven
+created: 2026-12-01
+goal: Ensure generated CV content meets requested per-record,
+  evidence-preservation, project-tag, certificate-focus, and output-validation
+  requirements without fabricating profile facts.

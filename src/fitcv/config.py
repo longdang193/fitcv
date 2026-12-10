@@ -123,6 +123,7 @@ DEFAULT_SHORTLIST_POLICY = "legacy_production_v1"
 SUPPORTED_CV_RENDERER_STRATEGIES = frozenset({"europass", "mycvs_v1"})
 DEFAULT_CV_RENDERER_STRATEGY = "europass"
 MYCVS_V1_HEADINGS = ("Summary", "Education", "Experience", "Projects", "Certificates", "Skills")
+MYCVS_V1_COMPOSED_HEADINGS = (*MYCVS_V1_HEADINGS, "Languages")
 MYCVS_V1_METADATA_LINE_RE = re.compile(
     r"^<!-- mycvs_v1: schema=mycvs_v1; content_sha256=([0-9a-f]{64}); handoff=([^;\r\n]+) -->$"
 )
@@ -286,6 +287,9 @@ CV_SECTION_NAME_TO_KEY = {
     display_name.lower(): section_key
     for section_key, display_name in CV_SECTION_KEY_TO_NAME.items()
 }
+# myCVs uses the product heading "Certificates" for the canonical
+# "certifications" section key.
+CV_SECTION_NAME_TO_KEY["certificates"] = "certifications"
 
 
 def _load_yaml_file(
@@ -1632,6 +1636,21 @@ def _validate_nested_cv_config(cfg: dict[str, Any]) -> None:
             f"cv.composition errors for preset '{preset}': {comp_result['errors']}"
         )
 
+    workflow = cv_cfg.get("workflow", {})
+    if not isinstance(workflow, dict):
+        raise ValueError("cv.workflow must be a dict")
+    workflow.pop("enabled", None)
+    workflow.pop("mode", None)
+    unsupported_workflow_keys = sorted(set(workflow) - {"max_rounds", "regenerate"})
+    if unsupported_workflow_keys:
+        raise ValueError(
+            "Unsupported cv.workflow keys: " + ", ".join(unsupported_workflow_keys)
+        )
+    if "max_rounds" in workflow and (type(workflow["max_rounds"]) is not int or workflow["max_rounds"] < 1):
+        raise ValueError("cv.workflow.max_rounds must be a positive integer")
+    if "regenerate" in workflow and type(workflow["regenerate"]) is not bool:
+        raise ValueError("cv.workflow.regenerate must be a boolean")
+
     # content_rules was retired from the active pipeline contract.
     # Older config files may still include the block; it is ignored.
     if "content_rules" in cv_cfg and not isinstance(cv_cfg["content_rules"], dict):
@@ -1671,19 +1690,23 @@ def apply_cv_compatibility_projection(cfg: dict[str, Any]) -> dict[str, Any]:
     cfg["prompt_version"] = str(cv_cfg.get("generation", {}).get("prompt_version", ""))
     cfg["cv_max_pages"] = int(cv_cfg.get("validation", {}).get("max_pages", 2))
 
-    # required_cv_sections: enabled composition sections only.
-    required: list[str] = []
-    comp = cv_cfg.get("composition") or {}
-    preset = str(cv_cfg.get("preset") or "mycvs").strip().lower()
-    ordered_keys = list(get_section_order(preset))
-    ordered_keys.extend(str(key) for key in comp if str(key) not in ordered_keys)
-    for section_name in ordered_keys:
-        section_cfg = comp.get(section_name)
-        if not isinstance(section_cfg, dict):
-            continue
-        enabled = section_cfg.get("enabled", False)
-        if enabled:
-            required.append(section_name.title())
+    # myCVs has a source-driven heading contract that differs from the
+    # legacy preset registry used by the compatibility projection.
+    if get_cv_renderer_strategy(cfg) == "mycvs_v1":
+        required = list(MYCVS_V1_HEADINGS)
+    else:
+        required = []
+        comp = cv_cfg.get("composition") or {}
+        preset = str(cv_cfg.get("preset") or "mycvs").strip().lower()
+        ordered_keys = list(get_section_order(preset))
+        ordered_keys.extend(str(key) for key in comp if str(key) not in ordered_keys)
+        for section_name in ordered_keys:
+            section_cfg = comp.get(section_name)
+            if not isinstance(section_cfg, dict):
+                continue
+            enabled = section_cfg.get("enabled", False)
+            if enabled:
+                required.append(section_name.title())
     cfg["required_cv_sections"] = required
 
     return cfg

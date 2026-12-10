@@ -237,6 +237,29 @@ def test_requirement_support_reports_canonical_retrieved_and_selected_layers() -
     assert set(support["selected"]) <= set(support["pool"])
 
 
+def test_evidence_selection_rewards_relevance_and_multi_channel_density() -> None:
+    policy = {
+        "channel_weights": {channel: 1.0 for channel in evidence_module.RETRIEVAL_CHANNELS},
+        "multi_channel_bonus": 0.1,
+    }
+    relevant_single = {
+        "channel_scores": {channel: 0.0 for channel in evidence_module.RETRIEVAL_CHANNELS},
+        "matched_channels": [evidence_module.RETRIEVAL_CHANNELS[0]],
+    }
+    relevant_dense = {
+        "channel_scores": {channel: 0.0 for channel in evidence_module.RETRIEVAL_CHANNELS},
+        "matched_channels": list(evidence_module.RETRIEVAL_CHANNELS[:2]),
+    }
+    relevant_single["channel_scores"][evidence_module.RETRIEVAL_CHANNELS[0]] = 0.8
+    relevant_dense["channel_scores"][evidence_module.RETRIEVAL_CHANNELS[0]] = 0.8
+    relevant_dense["channel_scores"][evidence_module.RETRIEVAL_CHANNELS[1]] = 0.6
+
+    single_score = evidence_module._base_selection_score(relevant_single, policy=policy)
+    dense_score = evidence_module._base_selection_score(relevant_dense, policy=policy)
+    assert single_score == 0.8
+    assert dense_score == 1.5
+
+
 def test_requirement_support_annotations_reach_channel_selection() -> None:
     profile = _cached_evidence_profile(
         _cached_evidence_item("ev-a-distractor", ["Java"], "Java"),
@@ -1585,6 +1608,53 @@ def test_retrieve_evidence_bundle_does_not_fill_top_k_without_marginal_gain() ->
     assert bundle["selected_evidence_ids"] == ["ev-sql-a"]
 
 
+def test_cross_language_retrieval_keeps_relevant_evidence_and_traceability() -> None:
+    localized_pairs = (
+        (
+            "Analyze sales data and report performance",
+            "Analyzed sales data and reported performance",
+            "Organized office events and booked travel",
+        ),
+        (
+            "Analysiere Verkaufsdaten und berichte die Leistung",
+            "Analysierte Verkaufsdaten und berichtete die Leistung",
+            "Organisierte Büroveranstaltungen und buchte Reisen",
+        ),
+    )
+    for requirement, relevant_text, irrelevant_text in localized_pairs:
+        profile = _cached_evidence_profile(
+            _cached_evidence_item("ev-relevant", ["analysis", "reporting"], relevant_text),
+            _cached_evidence_item("ev-irrelevant", ["office administration"], irrelevant_text),
+        )
+        profile["_projected_evidence_pool"][0]["parent_id"] = "exp-shared"
+        profile["_projected_evidence_pool"][1]["parent_id"] = "exp-shared"
+        bundle = retrieve_evidence_bundle(
+            profile,
+            {
+                "title": "Analyst",
+                "job_family": "analysis",
+                "required_skills_canonical": ["analysis", "reporting"],
+                "responsibilities": [requirement],
+            },
+            top_k=2,
+            config={"cv_analysis": {"semantic_alignment": {"enabled": False, "channel_pool_size": 2}}},
+        )
+        selected = bundle["selected_evidence"]
+        assert [item["evidence_id"] for item in selected] == ["ev-relevant"]
+        assert selected[0]["parent_id"] == "exp-shared"
+        assert "ev-relevant" in bundle["selected_evidence_ids"]
+
+
+def test_required_skill_retrieval_rejects_non_equivalent_near_alias() -> None:
+    score = evidence_module._score_required_skill_support(
+        {
+            "skills": ["JavaScript"],
+            "scoring_context": "Built JavaScript applications.",
+        },
+        {"required_skills": ["Java"]},
+    )
+    assert score == 0.0
+
 def test_retrieve_evidence_bundle_emits_responsibility_scoped_selected_support() -> None:
     profile = _cached_evidence_profile(
         _cached_evidence_item("ev-sql", ["SQL"], "Built SQL pipelines"),
@@ -2790,8 +2860,28 @@ def test_production_evidence_selection_preserves_support_state_across_newlines()
 
     selected = select_ranking_evidence([item], {"required_skills": ["Python"]}, limit=1)
 
-    assert selected[0]["support_state"] == "supported"
+    assert selected[0]["support_state"] == "unverified"
+    assert selected[0]["relevance_state"] == "relevant"
     assert selected[0]["channel_coverage"]["required"] == ["Python"]
+
+
+@pytest.mark.parametrize("support_state", ["unverified", "partial", "contradicted"])
+def test_lexical_ranking_relevance_does_not_upgrade_authoritative_support(
+    support_state: str,
+) -> None:
+    item = {
+        "evidence_id": "ev-python",
+        "text": "Built Python pipelines in production.",
+        "support_state": support_state,
+    }
+
+    scored = score_evidence_item_by_channel(item, {"required_skills": ["Python"]})
+    selected = select_ranking_evidence([item], {"required_skills": ["Python"]}, limit=1)
+
+    assert scored["relevance_state"] == "relevant"
+    assert scored["support_state"] == support_state
+    assert selected[0]["relevance_state"] == "relevant"
+    assert selected[0]["support_state"] == support_state
 
 
 def test_residual_evidence_preserves_document_locator_provenance() -> None:
@@ -2889,3 +2979,264 @@ def test_profile_evidence_pool_projects_once_per_revision(monkeypatch: pytest.Mo
     select_ranking_evidence(pool, {"required_skills": ["SQL"]})
     select_ranking_evidence(pool, {"required_skills": ["Python"]})
     assert calls == 1
+
+
+def test_select_ranking_evidence_returns_more_than_two_complementary_items_by_default() -> None:
+    pool = [
+        {
+            "evidence_id": "ev-sql",
+            "source_section": "experiences",
+            "parent_id": "exp-1",
+            "title": "Analytics",
+            "text": "Built SQL data marts for finance reporting.",
+            "scoring_context": "Built SQL data marts for finance reporting.",
+            "skills": ["SQL"],
+        },
+        {
+            "evidence_id": "ev-fastapi",
+            "source_section": "projects",
+            "parent_id": "proj-1",
+            "title": "API",
+            "text": "Deployed FastAPI microservices for AI scoring.",
+            "scoring_context": "Deployed FastAPI microservices for AI scoring.",
+            "skills": ["FastAPI"],
+        },
+        {
+            "evidence_id": "ev-strategy",
+            "source_section": "experiences",
+            "parent_id": "exp-2",
+            "title": "Strategy",
+            "text": "Partnered with product leaders on KPI prioritization.",
+            "scoring_context": "Partnered with product leaders on KPI prioritization.",
+            "skills": ["Stakeholder alignment"],
+        },
+        {
+            "evidence_id": "ev-rag",
+            "source_section": "projects",
+            "parent_id": "proj-2",
+            "title": "RAG",
+            "text": "Evaluated retrieval-augmented generation accuracy and business value.",
+            "scoring_context": "Evaluated retrieval-augmented generation accuracy and business value.",
+            "skills": ["RAG"],
+        },
+    ]
+    job = {
+        "title": "Applied AI & Strategy Working Student",
+        "required_skills": ["SQL", "Stakeholder alignment"],
+        "tech_stack": ["FastAPI", "RAG"],
+        "responsibilities": ["Partnered with product leaders on KPI prioritization"],
+    }
+
+    selected = select_ranking_evidence(pool, job)
+
+    assert [item["evidence_id"] for item in selected] == ["ev-sql", "ev-fastapi", "ev-strategy", "ev-rag"] or len(selected) == 4
+    assert {item["evidence_id"] for item in selected} == {"ev-sql", "ev-fastapi", "ev-strategy", "ev-rag"}
+
+
+def test_select_ranking_evidence_uses_raw_description_context_on_enrichment_fallback() -> None:
+    pool = [
+        {
+            "evidence_id": "ev-unrelated",
+            "text": "Managed office inventory spreadsheets.",
+            "scoring_context": "Managed office inventory spreadsheets.",
+            "skills": [],
+        },
+        {
+            "evidence_id": "ev-relevant",
+            "text": "Built Python forecasting prototypes with PyTorch for supply chain demand.",
+            "scoring_context": "Built Python forecasting prototypes with PyTorch for supply chain demand.",
+            "skills": ["Python", "PyTorch"],
+        },
+    ]
+    job = {
+        "title": "Applied AI Intern",
+        "enrich_reuse_status": "enrichment_fallback",
+        "description_cleaned": "Looking for a student with Python and PyTorch forecasting experience for supply chain prototypes.",
+    }
+
+    selected = select_ranking_evidence(pool, job, limit=1)
+
+    assert selected[0]["evidence_id"] == "ev-relevant"
+
+
+def test_select_ranking_evidence_caches_text_tokens_and_channels_without_pairwise_rework() -> None:
+    pool = [
+        {
+            "evidence_id": f"ev-{index:03d}",
+            "source_section": "experiences" if index % 2 == 0 else "projects",
+            "parent_id": f"parent-{index % 5}",
+            "title": f"Work item {index}",
+            "text": (
+                f"Built Python and SQL services with FastAPI and Kubernetes module {index}"
+                if index % 3 == 0
+                else f"Operated PostgreSQL and Docker pipelines for analytics team {index}"
+            ),
+            "scoring_context": f"Python SQL FastAPI Kubernetes PostgreSQL Docker {index}",
+            "skills": ["Python", "SQL"] if index % 2 == 0 else ["Docker", "PostgreSQL"],
+        }
+        for index in range(40)
+    ]
+    job = {
+        "title": "Data Platform Engineer",
+        "required_skills": ["Python", "SQL", "FastAPI", "Kubernetes"],
+        "tech_stack": ["PostgreSQL", "Docker"],
+        "responsibilities": ["Operated PostgreSQL and Docker pipelines"],
+    }
+    policy = {"maps": {"skill": {"py": "python"}, "domain": {}, "role_family": {}}}
+
+    with (
+        patch.object(
+            evidence_module,
+            "_evidence_search_text",
+            wraps=evidence_module._evidence_search_text,
+        ) as search_text_spy,
+        patch.object(
+            evidence_module,
+            "_tokenize",
+            wraps=evidence_module._tokenize,
+        ) as tokenize_spy,
+        patch.object(
+            evidence_module,
+            "_jaccard_tokens",
+            wraps=evidence_module._jaccard_tokens,
+        ) as jaccard_spy,
+        patch.object(
+            evidence_module,
+            "_ranking_requirement_channels",
+            wraps=evidence_module._ranking_requirement_channels,
+        ) as channels_spy,
+    ):
+        limited = select_ranking_evidence(pool, job, limit=1, semantic_policy=policy)
+        limit1_search_calls = search_text_spy.call_count
+        limit1_tokenize_calls = tokenize_spy.call_count
+        limit1_channel_calls = channels_spy.call_count
+
+        search_text_spy.reset_mock()
+        tokenize_spy.reset_mock()
+        jaccard_spy.reset_mock()
+        channels_spy.reset_mock()
+
+        unlimited = select_ranking_evidence(pool, job, limit=None, semantic_policy=policy)
+
+    assert len(limited) == 1
+    assert len(unlimited) == len(pool)
+    assert unlimited[0] == limited[0]
+    assert search_text_spy.call_count == len(pool)
+    assert limit1_search_calls == len(pool)
+    assert tokenize_spy.call_count == limit1_tokenize_calls
+    assert channels_spy.call_count == 1
+    assert limit1_channel_calls == 1
+    assert jaccard_spy.call_count == 0
+
+
+def test_select_ranking_evidence_incremental_coverage_preserves_order_and_states() -> None:
+    pool = [
+        {
+            "evidence_id": "ev-01-core",
+            "source_section": "experiences",
+            "parent_id": "exp-1",
+            "title": "Core Python SQL",
+            "text": "Built Python and SQL data pipelines in production.",
+            "scoring_context": "Built Python and SQL data pipelines in production.",
+            "skills": ["Python", "SQL"],
+            "support_state": "supported",
+        },
+        {
+            "evidence_id": "ev-02-dup-text",
+            "source_section": "experiences",
+            "parent_id": "exp-1",
+            "title": "Core Python SQL",
+            "text": "Built Python and SQL data pipelines in production.",
+            "scoring_context": "Built Python and SQL data pipelines in production.",
+            "skills": ["Python", "SQL"],
+            "support_state": "unverified",
+        },
+        {
+            "evidence_id": "ev-03-fastapi",
+            "source_section": "projects",
+            "parent_id": "proj-1",
+            "title": "API Service",
+            "text": "Shipped FastAPI service with Node.js gateway.",
+            "scoring_context": "Shipped FastAPI service with Node.js gateway.",
+            "skills": ["FastAPI", "Node.js"],
+            "support_state": "partial",
+        },
+        {
+            "evidence_id": "ev-04-negated-python",
+            "source_section": "certifications",
+            "parent_id": "  ",
+            "title": "Ops",
+            "text": "No Python used. Built Kubernetes deployment automation.",
+            "scoring_context": "No Python used. Built Kubernetes deployment automation.",
+            "skills": ["Kubernetes"],
+            "support_state": "contradicted",
+        },
+        {
+            "evidence_id": "ev-05-empty",
+            "source_section": " ",
+            "parent_id": "",
+            "title": "",
+            "text": "",
+            "scoring_context": "",
+            "skills": [],
+        },
+    ]
+    job = {
+        "title": "Platform Engineer",
+        "required_skills": ["Python", "SQL", "FastAPI", "Kubernetes"],
+        "tech_stack": ["Node.js"],
+        "responsibilities": ["Built Kubernetes deployment automation"],
+    }
+
+    full = select_ranking_evidence(pool, job, limit=None)
+    prefix = select_ranking_evidence(pool, job, limit=3)
+
+    assert len(full) == len(pool)
+    assert prefix == full[:3]
+    assert [item["evidence_id"] for item in full] == [
+        "ev-01-core",
+        "ev-03-fastapi",
+        "ev-04-negated-python",
+        "ev-05-empty",
+        "ev-02-dup-text",
+    ]
+    by_id = {item["evidence_id"]: item for item in full}
+    assert by_id["ev-01-core"]["support_state"] == "supported"
+    assert by_id["ev-02-dup-text"]["support_state"] == "unverified"
+    assert by_id["ev-03-fastapi"]["support_state"] == "partial"
+    assert by_id["ev-04-negated-python"]["support_state"] == "contradicted"
+    assert by_id["ev-04-negated-python"]["channel_coverage"]["required"] == ["Kubernetes"]
+    assert by_id["ev-05-empty"]["support_state"] == "unverified"
+    assert by_id["ev-05-empty"]["relevance_state"] == "unmatched"
+
+
+def test_select_ranking_evidence_large_pool_has_no_cap_and_is_deterministic() -> None:
+    pool = [
+        {
+            "evidence_id": f"ev-large-{index:03d}",
+            "source_section": ("experiences", "projects", "education", "certifications")[index % 4],
+            "parent_id": f"parent-{index % 12}",
+            "title": f"Evidence {index}",
+            "text": f"Delivered py automation and SQL reporting slice {index}.",
+            "scoring_context": f"Delivered py automation and SQL reporting slice {index}.",
+            "skills": ["Python"] if index % 2 == 0 else ["SQL"],
+            "support_state": "partial" if index % 3 == 0 else "unverified",
+        }
+        for index in range(120)
+    ]
+    job = {
+        "title": "Analytics Engineer",
+        "required_skills": ["Python", "SQL"],
+        "responsibilities": ["Delivered Python automation"],
+    }
+    policy = {"maps": {"skill": {"py": "python"}, "domain": {}, "role_family": {}}}
+
+    first = select_ranking_evidence(pool, job, limit=None, semantic_policy=policy)
+    second = select_ranking_evidence(pool, job, limit=None, semantic_policy=policy)
+
+    assert len(first) == 120
+    assert first == second
+    assert all(
+        item["support_state"] == ("partial" if int(item["evidence_id"].rsplit("-", 1)[1]) % 3 == 0 else "unverified")
+        for item in first
+    )

@@ -133,6 +133,38 @@ def test_runtime_convergence_preserves_legacy_project_technology_as_evidence() -
     assert all(item["source_refs"] for item in technology)
 
 
+def test_project_and_certificate_presentation_evidence_survives_canonical_adaptation() -> None:
+    source_document = {"id": "doc_1", "origin": "uploaded", "sha256": "a" * 64}
+    profile = {
+        "name": "Candidate",
+        "experiences": [],
+        "projects": [{
+            "id": "project_1",
+            "name": "Data Platform",
+            "description": "Built reliable reporting pipelines.",
+            "business_value": "Cut manual review time.",
+            "capability_tags": ["Automation"],
+            "method_tags": ["CI/CD"],
+            "domain_tags": ["Analytics"],
+            "responsibility_themes": ["Data quality"],
+            "tech_stack": ["Python", "SQL"],
+        }],
+        "certifications": [{"id": "cert_1", "name": "Cloud", "issuer": "Example", "focus_topics": ["Data modeling"]}],
+        "skills": [],
+    }
+
+    adapted = adapt_candidate_profile_to_v2(profile, source_document)
+
+    assert adapted["projects"][0]["description"] == "Built reliable reporting pipelines."
+    assert adapted["projects"][0]["business_value"] == "Cut manual review time."
+    assert adapted["projects"][0]["capability_tags"] == ["Automation"]
+    assert adapted["projects"][0]["method_tags"] == ["CI/CD"]
+    assert adapted["projects"][0]["domain_tags"] == ["Analytics"]
+    assert adapted["projects"][0]["responsibility_themes"] == ["Data quality"]
+    assert adapted["projects"][0]["technology_tags"] == ["Python", "SQL"]
+    assert adapted["certifications"][0]["focus_topics"] == ["Data modeling"]
+    assert candidate_module.validate_candidate_profile_v2(adapted) == []
+
 def test_legacy_parent_skill_uses_parent_context_without_inheriting_child_refs() -> None:
     converted = adapt_candidate_profile_to_v2(
         {

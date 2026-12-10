@@ -5,6 +5,7 @@ import {
   StatusVariant,
   LoadingState,
   EmptyState,
+  ErrorState,
   Dialog,
   Field,
 } from "../../components";
@@ -15,6 +16,8 @@ import {
   fetchRunJobs,
   extractRequiredJobSkills,
   fetchRunEvents,
+  reconcileRun,
+  recoverRunEvents,
   cancelRun,
   archiveRun,
   unarchiveRun,
@@ -28,16 +31,39 @@ import {
   RunEventsPage,
   RunEventRecord,
   RunStageId,
+  RunStageResource,
   isRunPollingActive,
 } from "../runs/types";
 import { setJobBookmark, clearJobBookmark, setJobInterest, clearJobInterest } from "../job-evaluation/api";
 import { getInterestRatingDisabledReason, InterestRating } from "../job-evaluation/components/InterestRating";
 import { PipelineOutcome } from "../job-evaluation/components/PipelineOutcome";
-import { FitEvidenceDrawer } from "../job-evaluation/components/FitEvidenceDrawer";
-import { applyCvReviewAction, fetchCvPreview, fetchCvReviewResource, downloadCvVersion, regenerateCvVersion } from "../cv-review/api";
-import { CvReviewAction, CvReviewResource, CvReviewUncertainty } from "../cv-review/types";
-import { hasVerifiedNativeOnePageRender } from "../cv-review/final-artifact-evidence";
+import {
+  downloadCvVersion,
+  downloadCvPdf,
+  downloadJobCvArchive,
+  generateManualCvVersion,
+  regenerateCvVersion,
+  retryCvPdf,
+  resolveJobCvCapabilities,
+  ResolvedJobCvCapabilities,
+} from "../cv-review/api";
+import { CvReviewUncertainty } from "../cv-review/types";
 import { notificationStore } from "../../lib/notifications";
+import { getApiErrorMessage } from "../../lib/api-client";
+import {
+  DEFAULT_PAGINATION_CONCURRENCY,
+  VISIBLE_PIPELINE_STAGES,
+  CvMergedPopulationResult,
+  CvOutcomeBreakdown,
+  ProjectedRunJobItem,
+  fetchAllPaginatedItems,
+  parseCvOutcomeBreakdown,
+  projectVisibleProgress,
+  projectVisibleStages,
+  resolveJobCvOutcome,
+  resolveVisibleDefaultResultsStage,
+  summarizeCvJobOutcomes,
+} from "./cv-stage-projection";
 import { EventConsole } from "./components/EventConsole";
 import { FilterTabs } from "./components/FilterTabs";
 
@@ -74,18 +100,202 @@ const statusMap: Record<string, { variant: StatusVariant; label: string }> = {
   cancelled: { variant: "neutral", label: "Cancelled" },
 };
 
-const PIPELINE_STAGES: { stage_id: RunStageId; label: string; ordinal: number }[] = [
-  { stage_id: "enrichment", label: "Enrichment", ordinal: 1 },
-  { stage_id: "screening", label: "Screening", ordinal: 2 },
-  { stage_id: "shortlisting", label: "Shortlisting", ordinal: 3 },
-  { stage_id: "ranking", label: "Ranking", ordinal: 4 },
-  { stage_id: "cv-analysis", label: "CV Analysis", ordinal: 5 },
-  { stage_id: "cv-generation", label: "CV Generation", ordinal: 6 },
-];
-
 const PAGE_SIZE_OPTIONS = [10, 20, 50];
 export const RESULTS_FILTER_DEBOUNCE_MS = 1000;
-const MAX_EVENT_PAGE_DRAIN = 100;
+const CV_POPULATION_PAGE_SIZE = 50;
+const RECONCILE_THROTTLE_MS = 30_000;
+const RECOVER_EVENTS_COOLDOWN_MS = 30_000;
+const QUEUED_ORPHAN_ELIGIBLE_MS = 10_000;
+const RUNNING_ORPHAN_ELIGIBLE_MS = 300_000;
+
+export function isRunOrphanReconcileEligible(
+  run: PipelineRunResource | null | undefined,
+  nowMs = Date.now()
+): boolean {
+  if (!run) return false;
+  if (run.backend_status !== "queued" && run.backend_status !== "running") {
+    return false;
+  }
+  const anchorRaw =
+    run.backend_status === "running"
+      ? run.started_at || run.created_at
+      : run.created_at;
+  if (!anchorRaw) return false;
+  const anchorMs = Date.parse(anchorRaw);
+  if (!Number.isFinite(anchorMs)) return false;
+  const eligibleAfterMs =
+    run.backend_status === "running"
+      ? RUNNING_ORPHAN_ELIGIBLE_MS
+      : QUEUED_ORPHAN_ELIGIBLE_MS;
+  return nowMs - anchorMs >= eligibleAfterMs;
+}
+
+export function mergeRunEvents(
+  existing: RunEventRecord[],
+  incoming: RunEventRecord[]
+): RunEventRecord[] {
+  const byId = new Map<string, RunEventRecord>();
+  for (const ev of existing) {
+    if (ev?.event_id) {
+      byId.set(ev.event_id, ev);
+    }
+  }
+  for (const ev of incoming) {
+    if (ev?.event_id) {
+      byId.set(ev.event_id, ev);
+    }
+  }
+  const merged = Array.from(byId.values());
+  merged.sort((a, b) => {
+    const rawA = String(a.time || (a as any).recorded_at || "");
+    const rawB = String(b.time || (b as any).recorded_at || "");
+    const msA = Date.parse(rawA);
+    const msB = Date.parse(rawB);
+    if (Number.isFinite(msA) && Number.isFinite(msB)) {
+      if (msA !== msB) return msA - msB;
+    } else if (rawA !== rawB) {
+      return rawA < rawB ? -1 : 1;
+    }
+    if (a.event_id === b.event_id) return 0;
+    return a.event_id < b.event_id ? -1 : 1;
+  });
+  return merged;
+}
+
+export function getCvStageStateKey(run: PipelineRunResource | null | undefined): string {
+  if (!run) return "";
+  const cvAnalysis = run.stages?.find((st) => st.stage_id === "cv-analysis");
+  const cvGen = run.stages?.find((st) => st.stage_id === "cv-generation");
+  const stageKey = (st?: RunStageResource) =>
+    st
+      ? `${st.status}:${st.results_available ? 1 : 0}:${st.recomputed_counts?.passed ?? ""}:${st.recomputed_counts?.rejected ?? ""}:${JSON.stringify(st.warnings || {})}`
+      : "none";
+  return `${run.run_id}|${run.backend_status}|${run.counts?.total ?? ""}|${run.counts?.cvs_generated ?? ""}|${run.counts?.passed ?? ""}|${run.counts?.rejected ?? ""}|${run.counts?.skipped ?? ""}|${stageKey(cvAnalysis)}|${stageKey(cvGen)}`;
+}
+
+async function fetchAllStageRunJobs(
+  runId: string,
+  stage: "cv-generation" | "cv-analysis",
+  signal?: AbortSignal,
+  firstPage?: Awaited<ReturnType<typeof fetchRunJobs>>
+): Promise<RunJobItem[]> {
+  return fetchAllPaginatedItems(
+    (page) =>
+      fetchRunJobs(runId, {
+        page,
+        page_size: CV_POPULATION_PAGE_SIZE,
+        stage,
+        result_bucket: "all",
+        search: "",
+        sort: "score_desc",
+        signal,
+      }),
+    {
+      pageSize: CV_POPULATION_PAGE_SIZE,
+      concurrency: DEFAULT_PAGINATION_CONCURRENCY,
+      signal,
+      firstPage,
+    }
+  );
+}
+
+/**
+ * Load a paginated page from the backend's canonical merged `cv-generation`
+ * query (which includes `cv-analysis` fallback) and ensure the unfiltered
+ * outcome breakdown reflects the full CV population without silent row caps.
+ */
+export async function loadMergedCvJobsPage(
+  runId: string,
+  options: {
+    includeAnalysis?: boolean;
+    page: number;
+    pageSize: number;
+    resultBucket: string;
+    search: string;
+    sort: "score_desc" | "title_asc";
+    jobTitleInclude: string[];
+    jobTitleExclude: string[];
+    cachedPopulation?: RunJobItem[] | null;
+    signal?: AbortSignal;
+  }
+): Promise<CvMergedPopulationResult> {
+  const response = await fetchRunJobs(runId, {
+    page: options.page,
+    page_size: options.pageSize,
+    stage: "cv-generation",
+    result_bucket: options.resultBucket,
+    search: options.search,
+    sort: options.sort,
+    job_title_include: options.jobTitleInclude,
+    job_title_exclude: options.jobTitleExclude,
+    signal: options.signal,
+  });
+
+  const serverBreakdown = parseCvOutcomeBreakdown(response.meta?.cv_outcomes);
+  if (serverBreakdown !== null) {
+    return {
+      population: response.data || [],
+      breakdown: serverBreakdown,
+      response: {
+        ...response,
+        meta: response.meta ?? {
+          run_id: runId,
+          stage: "cv-generation",
+          result_bucket: options.resultBucket,
+          search: options.search,
+          total_evaluated: serverBreakdown.total,
+          cv_outcomes: serverBreakdown,
+          passed: serverBreakdown.passed,
+          rejected: serverBreakdown.rejected,
+          skipped: serverBreakdown.skipped,
+        },
+      },
+      fromMetaOutcomes: true,
+    };
+  }
+
+  const isUnfiltered =
+    options.resultBucket === "all" &&
+    !options.search.trim() &&
+    options.jobTitleInclude.length === 0 &&
+    options.jobTitleExclude.length === 0;
+
+  let population: ProjectedRunJobItem[];
+  if (isUnfiltered && (response.total_pages || 1) <= 1) {
+    population = response.data || [];
+  } else if (Array.isArray(options.cachedPopulation)) {
+    population = options.cachedPopulation;
+  } else {
+    const canReuseFirstPage =
+      isUnfiltered && options.page === 1 && options.pageSize === CV_POPULATION_PAGE_SIZE;
+    population = await fetchAllStageRunJobs(
+      runId,
+      "cv-generation",
+      options.signal,
+      canReuseFirstPage ? response : undefined
+    );
+  }
+
+  const breakdown = summarizeCvJobOutcomes(population);
+  return {
+    population,
+    breakdown,
+    response: {
+      ...response,
+      meta: response.meta ?? {
+        run_id: runId,
+        stage: "cv-generation",
+        result_bucket: options.resultBucket,
+        search: options.search,
+        total_evaluated: breakdown.total,
+        passed: breakdown.passed,
+        rejected: breakdown.rejected,
+        skipped: breakdown.skipped,
+      },
+    },
+    fromMetaOutcomes: false,
+  };
+}
 
 export function isTerminalRunStatus(status: string): boolean {
   return ["succeeded", "failed", "cancelled"].includes(status);
@@ -94,7 +304,7 @@ export function isTerminalRunStatus(status: string): boolean {
 export function resolveDefaultResultsStage(
   run?: Pick<PipelineRunResource, "default_results_stage"> | null
 ): RunStageId {
-  return run?.default_results_stage || "ranking";
+  return resolveVisibleDefaultResultsStage(run);
 }
 
 export function shouldLoadRunJobs(run: PipelineRunResource | null): boolean {
@@ -122,6 +332,92 @@ export function buildRunJobsQueryKey(
   return `${runId}::${stage}::${resultBucket}::${search.trim()}::${jobTitleInclude.join(",")}::${jobTitleExclude.join(",")}::${sort}::${page}::${pageSize}`;
 }
 
+export interface RunJobsMetaCounts {
+  total_evaluated: number;
+  passed: number;
+  rejected: number;
+  skipped: number;
+}
+
+interface CvPopulationCacheState {
+  key: string;
+  jobs: ProjectedRunJobItem[];
+  authoritative: boolean;
+}
+
+/**
+ * Build a concise visible/accessible explanation when one or more CV download formats are unavailable.
+ */
+function formatUnavailableCvFormatsNote(
+  job: RunJobItem,
+  caps: ResolvedJobCvCapabilities
+): string | null {
+  const unavailable: string[] = [];
+  if (!caps.mdAvailable) unavailable.push("MD");
+  if (!caps.pdfAvailable) unavailable.push("PDF");
+  if (!caps.zipAvailable) unavailable.push("ZIP");
+  if (unavailable.length === 0) return null;
+
+  const status = String(job.status || "").trim().toLowerCase();
+  const genStatus = String(job.latest_cv_generation_status || "").trim().toLowerCase();
+  const reviewState = String(job.latest_cv_review_state || "").trim().toLowerCase();
+  const explicitQuality = String(job.content_quality ?? job.quality_status ?? "").trim().toLowerCase();
+  const isReviewRequired =
+    status === "review_required" ||
+    genStatus === "review_required" ||
+    reviewState === "review_required" ||
+    explicitQuality === "review_required";
+  const isNotValidated =
+    status === "not_validated" ||
+    genStatus === "not_validated" ||
+    explicitQuality === "not_validated";
+
+  if (!caps.mdAvailable && !caps.pdfAvailable) {
+    if (isReviewRequired) {
+      return caps.zipAvailable
+        ? "MD, PDF unavailable (review required; no accepted version published)."
+        : "MD, PDF, ZIP unavailable (review required; no accepted version or retained artifacts).";
+    }
+    if (isNotValidated) {
+      return caps.zipAvailable
+        ? "MD, PDF unavailable (not validated; no usable version persisted)."
+        : "MD, PDF, ZIP unavailable (not validated; no usable version or retained artifacts).";
+    }
+    return caps.zipAvailable
+      ? "MD, PDF unavailable (no accepted version published)."
+      : "MD, PDF, ZIP unavailable (no published CV version or retained artifacts).";
+  }
+
+  if (!caps.pdfAvailable && caps.mdAvailable) {
+    const pdfStatus = String(job.pdf_status || "").trim().toLowerCase();
+    const pdfFailed =
+      pdfStatus === "failed" ||
+      genStatus === "pdf_failed" ||
+      status === "pdf_failed" ||
+      Boolean(job.pdf_error_code) ||
+      Boolean(job.pdf_error_message);
+    if (pdfStatus === "pending" && !pdfFailed) {
+      return caps.zipAvailable
+        ? "PDF pending (conversion not completed yet; MD and ZIP remain available)."
+        : "PDF pending, ZIP unavailable (conversion pending; no retained archive).";
+    }
+    if (pdfFailed) {
+      return caps.zipAvailable
+        ? "PDF failed (MD and ZIP remain available; retry PDF without regenerating)."
+        : "PDF failed, ZIP unavailable (no verified PDF or retained archive).";
+    }
+    return caps.zipAvailable
+      ? "PDF unavailable (no verified PDF for published version)."
+      : "PDF, ZIP unavailable (no verified PDF or retained archive).";
+  }
+
+  if (!caps.zipAvailable) {
+    return `${unavailable.join(", ")} unavailable (no retained artifacts for archive).`;
+  }
+
+  return `${unavailable.join(", ")} unavailable.`;
+}
+
 export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, initialRun, initialJobs }) => {
   const [run, setRun] = useState<PipelineRunResource | null>(initialRun || null);
   const [loading, setLoading] = useState(!initialRun);
@@ -132,123 +428,28 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
   // Confirmation dialog
   const [confirmAction, setConfirmAction] = useState<"cancel" | "archive" | "unarchive" | null>(null);
 
-  // CV Preview dialog state
-  const [previewOpen, setPreviewOpen] = useState(false);
-  const [previewLoading, setPreviewLoading] = useState(false);
-  const [previewError, setPreviewError] = useState<string | null>(null);
-  const [previewContent, setPreviewContent] = useState("");
-  const [previewTitle, setPreviewTitle] = useState("");
-
-  // CV Regenerate dialog state
+  // CV Regenerate, PDF retry & download state
   const [regenerateJob, setRegenerateJob] = useState<RunJobItem | null>(null);
   const [regeneratePrompt, setRegeneratePrompt] = useState("");
   const [regenerating, setRegenerating] = useState(false);
+  const [manualGenerateJob, setManualGenerateJob] = useState<RunJobItem | null>(null);
+  const [manualGenerateReason, setManualGenerateReason] = useState("");
+  const [manualGenerating, setManualGenerating] = useState(false);
+  const [retryingPdfIds, setRetryingPdfIds] = useState<Record<string, boolean>>({});
+  const [pdfRetryErrors, setPdfRetryErrors] = useState<Record<string, string>>({});
+  const [cvDownloadErrors, setCvDownloadErrors] = useState<Record<string, string>>({});
+  const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
   const [selectedJobIds, setSelectedJobIds] = useState<string[]>([]);
-  const [inspectingJob, setInspectingJob] = useState<RunJobItem | null>(null);
-  const [cvReviewJob, setCvReviewJob] = useState<RunJobItem | null>(null);
-  const [cvReview, setCvReview] = useState<CvReviewResource | null>(null);
-  const [cvReviewLoading, setCvReviewLoading] = useState(false);
-  const [cvReviewError, setCvReviewError] = useState<string | null>(null);
-  const [cvReviewAnswer, setCvReviewAnswer] = useState("");
-  const [cvReviewUncertaintyId, setCvReviewUncertaintyId] = useState<string | null>(null);
-  const [cvReviewSubmitting, setCvReviewSubmitting] = useState(false);
+  const pdfButtonRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const pendingPdfFocusJobIdRef = useRef<string | null>(null);
 
-  const handleInspect = (job: RunJobItem) => {
-    const rawAttrs = (job.attributes || {}) as Record<string, any>;
-    const projectedJob: RunJobItem = {
-      ...job,
-      attributes: {
-        ...rawAttrs,
-        reasons: rawAttrs.reasons || (job.reason_code ? [job.reason_code] : []),
-        fit_factor_results:
-          rawAttrs.fit_factor_results ||
-          (job as any).evidence?.fit_factor_results ||
-          (job as any).evidence ||
-          {},
-      },
-    };
-    setInspectingJob(projectedJob);
-  };
-
-  const handleOpenCvReview = async (job: RunJobItem) => {
-    setCvReviewJob(job);
-    setCvReview(null);
-    setCvReviewError(null);
-    setCvReviewAnswer("");
-    setCvReviewUncertaintyId(null);
-    setCvReviewLoading(true);
-    try {
-      const resource = await fetchCvReviewResource(runId, job.run_job_id);
-      setCvReview(resource);
-      setCvReviewUncertaintyId(getPendingCvReviewUncertainty(resource.uncertainties)?.uncertainty_id || null);
-    } catch (err: any) {
-      setCvReviewError(err.message || "Failed to load CV review.");
-    } finally {
-      setCvReviewLoading(false);
-    }
-  };
-
-  const handleCvReviewAction = async (action: CvReviewAction) => {
-    if (!cvReviewJob || !cvReview) return;
-    const pendingUncertainty = cvReview.uncertainties.find(
-      (uncertainty) => uncertainty.uncertainty_id === cvReviewUncertaintyId
-    ) || getPendingCvReviewUncertainty(cvReview.uncertainties);
-    if (!pendingUncertainty) {
-      setCvReviewError("All review uncertainties are already resolved.");
-      return;
-    }
-    const allowedActions = pendingUncertainty.allowed_actions || cvReview.allowed_actions;
-    if (!pendingUncertainty.is_actionable && pendingUncertainty.is_actionable !== undefined) {
-      setCvReviewError("This uncertainty is already resolved.");
-      return;
-    }
-    if (!allowedActions.includes(action)) {
-      setCvReviewError("Action is not allowed for this uncertainty.");
-      return;
-    }
-    if (action === "RESOLVE_WITH_ANSWER" && !cvReviewAnswer.trim()) {
-      setCvReviewError("Answer required for this action.");
-      return;
-    }
-    setCvReviewSubmitting(true);
-    setCvReviewError(null);
-    try {
-      const refreshed = await applyCvReviewAction(runId, cvReviewJob.run_job_id, {
-        review_item_id: cvReview.review_item_id,
-        uncertainty_id: pendingUncertainty.uncertainty_id,
-        resolution_key: pendingUncertainty.resolution_key || cvReview.resolution_key,
-        review_revision: cvReview.review_revision,
-        action,
-        answer_text: action === "RESOLVE_WITH_ANSWER" ? cvReviewAnswer.trim() : null,
-      });
-      setCvReview(refreshed.refresh_required
-        ? await fetchCvReviewResource(runId, cvReviewJob.run_job_id)
-        : refreshed);
-      setCvReviewUncertaintyId(null);
-      await loadJobs(jobsPage, jobsPageSize, true);
-      setCvReviewAnswer("");
-    } catch (err: any) {
-      if (err?.status === 409 && cvReviewJob) {
-        try {
-          const current = await fetchCvReviewResource(runId, cvReviewJob.run_job_id);
-          setCvReview(current);
-          setCvReviewUncertaintyId(getPendingCvReviewUncertainty(current.uncertainties)?.uncertainty_id || null);
-          setCvReviewAnswer("");
-          setCvReviewError("Review changed in another tab. Current review state loaded.");
-          return;
-        } catch (refreshErr: any) {
-          setCvReviewError(refreshErr.message || err.message || "CV review action failed.");
-          return;
-        }
-      }
-      setCvReviewError(err.message || "CV review action failed.");
-    } finally {
-      setCvReviewSubmitting(false);
-    }
-  };
-
-  // Jobs state & filters
   const [jobs, setJobs] = useState<RunJobItem[]>(initialJobs || []);
+  const [cvPopulationState, setCvPopulationState] = useState<CvPopulationCacheState | null>(() =>
+    resolveDefaultResultsStage(initialRun) === "cv-generation" && initialJobs
+      ? { key: getCvStageStateKey(initialRun), jobs: initialJobs, authoritative: false }
+      : null
+  );
+  const [cvBreakdown, setCvBreakdown] = useState<CvOutcomeBreakdown | null>(null);
   const [jobsLoading, setJobsLoading] = useState(false);
   const [jobsError, setJobsError] = useState<string | null>(null);
   const [jobsPage, setJobsPage] = useState(1);
@@ -263,17 +464,38 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
   const [jobTitleExclude, setJobTitleExclude] = useState("");
   const [activeJobTitleInclude, setActiveJobTitleInclude] = useState<string[]>([]);
   const [activeJobTitleExclude, setActiveJobTitleExclude] = useState<string[]>([]);
-  const [jobsMeta, setJobsMeta] = useState<{
-    total_evaluated: number;
-    passed: number;
-    rejected: number;
-    skipped: number;
-  }>({ total_evaluated: 0, passed: 0, rejected: 0, skipped: 0 });
+  const [jobsMeta, setJobsMeta] = useState<RunJobsMetaCounts | null>(null);
 
   // Events / Console State
   const [events, setEvents] = useState<RunEventRecord[]>([]);
+  const [eventsLoading, setEventsLoading] = useState(true);
+  const [eventsHasLoaded, setEventsHasLoaded] = useState(false);
+  const [eventsRefreshing, setEventsRefreshing] = useState(false);
+  const [eventsError, setEventsError] = useState<string | null>(null);
+  const [hasMoreBefore, setHasMoreBefore] = useState(false);
+  const [loadingOlderEvents, setLoadingOlderEvents] = useState(false);
+  const [olderEventsError, setOlderEventsError] = useState<string | null>(null);
+  const [eventsTotalCount, setEventsTotalCount] = useState<number | undefined>(undefined);
+  const [pendingRecoveryCount, setPendingRecoveryCount] = useState(0);
+  const [integrityConflictsCount, setIntegrityConflictsCount] = useState(0);
+  const [recoveringEvents, setRecoveringEvents] = useState(false);
   const [finalRefreshError, setFinalRefreshError] = useState<string | null>(null);
-  const eventCursorRef = useRef<string | null>(null);
+
+  const afterCursorRef = useRef<string | null>(null);
+  const beforeCursorRef = useRef<string | null>(null);
+  const hasMoreBeforeRef = useRef(false);
+  const olderLoadedRef = useRef(false);
+  const eventsRef = useRef<RunEventRecord[]>([]);
+  eventsRef.current = events;
+  const eventsHasLoadedRef = useRef(false);
+  const eventsLoadingRef = useRef(false);
+  const lastEventTotalCountRef = useRef<number | null>(null);
+  const lastPendingRecoveryCountRef = useRef(0);
+  const lastRecoveryAttemptAtRef = useRef(0);
+  const recoveryInFlightRef = useRef(false);
+  const lastReconcileAtRef = useRef(0);
+  const wasNonTerminalRef = useRef(Boolean(initialRun && !isTerminalRunStatus(initialRun.backend_status)));
+  const loadedJobsQueryKeyRef = useRef<string | null>(null);
   const pollTimerRef = useRef<number | null>(null);
   const searchDebounceRef = useRef<number | null>(null);
   const detailRequestIdRef = useRef(0);
@@ -283,6 +505,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
   const jobsAbortRef = useRef<AbortController | null>(null);
   const eventsRequestIdRef = useRef(0);
   const eventsSessionRef = useRef(0);
+  const olderEventsAbortRef = useRef<AbortController | null>(null);
   const pollInFlightRef = useRef(false);
   const mountedRef = useRef(true);
   const eventsAbortRef = useRef<AbortController | null>(null);
@@ -294,7 +517,91 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
   const finalEventsCompleteRef = useRef(false);
   const terminalFinalizedRef = useRef(false);
   const stageFilterInitializedRef = useRef(Boolean(initialRun));
+  const runRef = useRef(run);
+  runRef.current = run;
+  const stageFilterRef = useRef(stageFilter);
+  stageFilterRef.current = stageFilter;
+  const cvPopulationStateRef = useRef(cvPopulationState);
+  cvPopulationStateRef.current = cvPopulationState;
+  const loadJobsRef = useRef<
+    (
+      pageOverride?: number,
+      overridePageSize?: number,
+      quiet?: boolean,
+      options?: { forceRefreshPopulation?: boolean }
+    ) => Promise<boolean>
+  >(async () => false);
+  const invalidateCvPopulationCache = useCallback(() => {
+    cvPopulationStateRef.current = null;
+    setCvPopulationState(null);
+  }, []);
+  const updateRunState = useCallback((nextRun: PipelineRunResource | null) => {
+    runRef.current = nextRun;
+    setRun(nextRun);
+    const nextKey = getCvStageStateKey(nextRun);
+    if (cvPopulationStateRef.current && cvPopulationStateRef.current.key !== nextKey) {
+      cvPopulationStateRef.current = null;
+      setCvPopulationState(null);
+    }
+    if (nextRun && !isTerminalRunStatus(nextRun.backend_status)) {
+      wasNonTerminalRef.current = true;
+    }
+    if (!nextRun || !isTerminalRunStatus(nextRun.backend_status)) {
+      terminalFinalizedRef.current = false;
+      finalJobsCompleteRef.current = false;
+      finalEventsCompleteRef.current = false;
+    }
+  }, []);
+
+  useEffect(() => {
+    const targetJobId = pendingPdfFocusJobIdRef.current;
+    if (!targetJobId) return;
+    const pdfBtn = pdfButtonRefs.current[targetJobId];
+    if (pdfBtn && !pdfBtn.disabled && typeof pdfBtn.focus === "function") {
+      pendingPdfFocusJobIdRef.current = null;
+      pdfBtn.focus();
+    }
+  }, [jobs]);
+  const clearStaleJobsState = useCallback(
+    (options?: { clearPopulation?: boolean; clearError?: boolean; clearBreakdown?: boolean }) => {
+      setJobs([]);
+      setJobsTotal(0);
+      setJobsMeta(null);
+      setSelectedJobIds([]);
+      if (options?.clearBreakdown) {
+        setCvBreakdown(null);
+      }
+      if (options?.clearPopulation) {
+        cvPopulationStateRef.current = null;
+        setCvPopulationState(null);
+      }
+      if (options?.clearError) {
+        setJobsError(null);
+      }
+    },
+    []
+  );
+  const cvStageStateKey = useMemo(() => getCvStageStateKey(run), [run]);
+  const currentJobsQueryKey = useMemo(
+    () =>
+      buildRunJobsQueryKey(
+        runId,
+        stageFilter,
+        resultBucketFilter,
+        activeJobSearch,
+        jobSort,
+        jobsPage,
+        jobsPageSize,
+        activeJobTitleInclude,
+        activeJobTitleExclude
+      ),
+    [runId, stageFilter, resultBucketFilter, activeJobSearch, jobSort, jobsPage, jobsPageSize, activeJobTitleInclude, activeJobTitleExclude]
+  );
   const runReady = shouldLoadRunJobs(run);
+
+  useEffect(() => {
+    setCvPopulationState((prev) => (prev && prev.key === cvStageStateKey ? prev : null));
+  }, [cvStageStateKey]);
 
   const isTerminal = useMemo(() => {
     return Boolean(run && isTerminalRunStatus(run.backend_status));
@@ -310,30 +617,58 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
       detailAbortRef.current?.abort();
       jobsAbortRef.current?.abort();
       eventsAbortRef.current?.abort();
+      olderEventsAbortRef.current?.abort();
       pollAbortRef.current?.abort();
     };
   }, []);
 
-  // Debounce search input and reset page to 1
+  // Debounce search input and reset page to 1 only when active filter values change
   useEffect(() => {
     if (searchDebounceRef.current) {
       clearTimeout(searchDebounceRef.current);
     }
     searchDebounceRef.current = window.setTimeout(() => {
-      setActiveJobSearch(jobSearch.trim());
-      setActiveJobTitleInclude(parsePipelineResultTitleFilters(jobTitleInclude));
-      setActiveJobTitleExclude(parsePipelineResultTitleFilters(jobTitleExclude));
-      setJobsPage(1);
+      const nextSearch = jobSearch.trim();
+      const nextInclude = parsePipelineResultTitleFilters(jobTitleInclude);
+      const nextExclude = parsePipelineResultTitleFilters(jobTitleExclude);
+      let changed = false;
+      setActiveJobSearch((prev) => {
+        if (prev === nextSearch) return prev;
+        changed = true;
+        return nextSearch;
+      });
+      setActiveJobTitleInclude((prev) => {
+        if (prev.length === nextInclude.length && prev.every((v, i) => v === nextInclude[i])) {
+          return prev;
+        }
+        changed = true;
+        return nextInclude;
+      });
+      setActiveJobTitleExclude((prev) => {
+        if (prev.length === nextExclude.length && prev.every((v, i) => v === nextExclude[i])) {
+          return prev;
+        }
+        changed = true;
+        return nextExclude;
+      });
+      if (changed) {
+        setJobsPage(1);
+      }
     }, RESULTS_FILTER_DEBOUNCE_MS);
     return () => {
       if (searchDebounceRef.current) clearTimeout(searchDebounceRef.current);
     };
   }, [jobSearch, jobTitleInclude, jobTitleExclude]);
 
+  const loadRecentEventsRef = useRef<
+    (options?: { isInitial?: boolean; session?: number; signal?: AbortSignal }) => Promise<RunEventsPage | null>
+  >(async () => null);
+
   // Load main run detail
   const loadRunDetail = useCallback(async (
     isInitial = false,
-    session = detailSessionRef.current
+    session = detailSessionRef.current,
+    options?: { skipJobsRefreshOnStageChange?: boolean }
   ) => {
     detailAbortRef.current?.abort();
     const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
@@ -346,27 +681,52 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
     );
     if (isInitial && ownsRequest()) setLoading(true);
     try {
+      const prevCvStageKey = getCvStageStateKey(runRef.current);
       const res = await fetchRun(runId, controller?.signal);
       if (!ownsRequest()) return false;
-      setRun(res);
-      if (!stageFilterInitializedRef.current) {
+      const nextCvStageKey = getCvStageStateKey(res);
+      updateRunState(res);
+      const stageDidInitialize = !stageFilterInitializedRef.current;
+      if (stageDidInitialize) {
         setStageFilter(resolveDefaultResultsStage(res));
         stageFilterInitializedRef.current = true;
       }
       setError(null);
+      if (isInitial && !eventsHasLoadedRef.current && !eventsLoadingRef.current) {
+        void loadRecentEventsRef.current({ isInitial: true, session: eventsSessionRef.current });
+      }
+      if (
+        !isInitial &&
+        !stageDidInitialize &&
+        !options?.skipJobsRefreshOnStageChange &&
+        prevCvStageKey !== nextCvStageKey &&
+        stageFilterRef.current === "cv-generation"
+      ) {
+        void loadJobsRef.current(undefined, undefined, false, { forceRefreshPopulation: true });
+      }
       return true;
     } catch (err: any) {
       if (!ownsRequest() || err?.name === "AbortError") return false;
-      setError(err.message || "Failed to load run details.");
+      setError(
+        getApiErrorMessage(
+          err,
+          isInitial ? "Failed to load run details." : "Failed to refresh run details."
+        )
+      );
       return false;
     } finally {
       if (isInitial && ownsRequest()) setLoading(false);
     }
-  }, [runId]);
+  }, [runId, updateRunState]);
 
   // ponytail: guarded jobs fetcher rejecting stale responses by request identity; add response cache if switching stages is frequent.
   const loadJobs = useCallback(
-    async (pageOverride?: number, overridePageSize?: number, quiet = false) => {
+    async (
+      pageOverride?: number,
+      overridePageSize?: number,
+      quiet = false,
+      options?: { forceRefreshPopulation?: boolean }
+    ) => {
       const targetPage = pageOverride ?? jobsPage;
       const targetSize = overridePageSize ?? jobsPageSize;
       const queryKey = buildRunJobsQueryKey(
@@ -380,6 +740,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
         activeJobTitleInclude,
         activeJobTitleExclude
       );
+      const isSameQueryRefresh = loadedJobsQueryKeyRef.current === queryKey;
 
       if (jobsAbortRef.current) {
         jobsAbortRef.current.abort();
@@ -389,29 +750,95 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
 
       const requestId = ++jobsRequestIdRef.current;
       jobsKeyRef.current = queryKey;
+      if (!isSameQueryRefresh) {
+        clearStaleJobsState({ clearBreakdown: stageFilter !== "cv-generation" });
+      }
       if (!quiet) setJobsLoading(true);
       if (!quiet) setJobsError(null);
 
       try {
-        const res = await fetchRunJobs(runId, {
-          page: targetPage,
-          page_size: targetSize,
-          stage: stageFilter,
-          result_bucket: resultBucketFilter,
-          search: activeJobSearch,
-          sort: jobSort,
-          job_title_include: activeJobTitleInclude,
-          job_title_exclude: activeJobTitleExclude,
-          signal: controller?.signal,
-        });
+        const currentRun = runRef.current;
+        const queryCvStageKey = getCvStageStateKey(currentRun);
+        const cachedPopulation =
+          !quiet &&
+          !options?.forceRefreshPopulation &&
+          cvPopulationStateRef.current?.authoritative === true &&
+          cvPopulationStateRef.current?.key === queryCvStageKey
+            ? cvPopulationStateRef.current.jobs
+            : null;
+
+        let res: Awaited<ReturnType<typeof fetchRunJobs>>;
+        let fullCvPopulation: ProjectedRunJobItem[] | null = null;
+        let usedMetaOutcomes = false;
+        let resolvedCvBreakdown: CvOutcomeBreakdown | null = null;
+        if (stageFilter === "cv-generation") {
+          const merged = await loadMergedCvJobsPage(runId, {
+            page: targetPage,
+            pageSize: targetSize,
+            resultBucket: resultBucketFilter,
+            search: activeJobSearch,
+            sort: jobSort,
+            jobTitleInclude: activeJobTitleInclude,
+            jobTitleExclude: activeJobTitleExclude,
+            cachedPopulation,
+            signal: controller?.signal,
+          });
+          res = merged.response;
+          fullCvPopulation = merged.population;
+          usedMetaOutcomes = Boolean(merged.fromMetaOutcomes);
+          resolvedCvBreakdown = merged.breakdown;
+        } else {
+          res = await fetchRunJobs(runId, {
+            page: targetPage,
+            page_size: targetSize,
+            stage: stageFilter,
+            result_bucket: resultBucketFilter,
+            search: activeJobSearch,
+            sort: jobSort,
+            job_title_include: activeJobTitleInclude,
+            job_title_exclude: activeJobTitleExclude,
+            signal: controller?.signal,
+          });
+          resolvedCvBreakdown = parseCvOutcomeBreakdown(res.meta?.cv_outcomes);
+        }
 
         // Stale response rejection: only latest request identity may update jobs state
         if (!mountedRef.current || requestId !== jobsRequestIdRef.current || jobsKeyRef.current !== queryKey) {
           return false;
         }
 
+        loadedJobsQueryKeyRef.current = queryKey;
+        if (resolvedCvBreakdown !== null) {
+          setCvBreakdown(resolvedCvBreakdown);
+        } else if (stageFilter === "cv-generation") {
+          setCvBreakdown(null);
+        }
+        if (stageFilter === "cv-generation") {
+          if (usedMetaOutcomes) {
+            cvPopulationStateRef.current = null;
+            setCvPopulationState(null);
+          } else if (fullCvPopulation !== null) {
+            const latestCvStageKey = getCvStageStateKey(runRef.current);
+            if (latestCvStageKey === queryCvStageKey) {
+              const nextCvState: CvPopulationCacheState = {
+                key: queryCvStageKey,
+                jobs: fullCvPopulation,
+                authoritative: true,
+              };
+              cvPopulationStateRef.current = nextCvState;
+              setCvPopulationState(nextCvState);
+            } else {
+              cvPopulationStateRef.current = null;
+              setCvPopulationState(null);
+            }
+          }
+        }
         setJobs(res.data || []);
         setJobsError(null);
+        if (currentRun && isTerminalRunStatus(currentRun.backend_status)) {
+          finalJobsCompleteRef.current = true;
+          setFinalRefreshError((prev) => (prev === "Final refresh failed for Jobs." ? null : prev));
+        }
         setJobsPage(res.page || targetPage);
         setJobsTotal(res.total_items || 0);
         if (res.meta) {
@@ -421,12 +848,21 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
             rejected: Number(res.meta.rejected || 0),
             skipped: Number(res.meta.skipped || 0),
           });
+        } else {
+          setJobsMeta(null);
         }
         return true;
       } catch (err: any) {
-        // Background tolerance
         if (mountedRef.current && requestId === jobsRequestIdRef.current && jobsKeyRef.current === queryKey && err?.name !== "AbortError") {
-          setJobsError(err.message || "Failed to load jobs.");
+          if (!isSameQueryRefresh) {
+            clearStaleJobsState({ clearPopulation: true, clearBreakdown: true });
+          }
+          setJobsError(
+            getApiErrorMessage(
+              err,
+              isSameQueryRefresh ? "Failed to refresh jobs." : "Failed to load jobs."
+            )
+          );
         }
         return false;
       } finally {
@@ -435,65 +871,226 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
         }
       }
     },
-    [runId, jobsPage, jobsPageSize, stageFilter, resultBucketFilter, activeJobSearch, jobSort, activeJobTitleInclude, activeJobTitleExclude]
+    [runId, jobsPage, jobsPageSize, stageFilter, resultBucketFilter, activeJobSearch, jobSort, activeJobTitleInclude, activeJobTitleExclude, clearStaleJobsState]
   );
+  loadJobsRef.current = loadJobs;
 
-  // Poll events without reloading page
-  const pollEvents = useCallback(async (
-    signal?: AbortSignal,
-    session = eventsSessionRef.current
-  ): Promise<RunEventsPage | null> => {
+  const recoverPendingEvents = useCallback(async (
+    session = eventsSessionRef.current,
+    options?: { force?: boolean }
+  ): Promise<boolean> => {
+    if (recoveryInFlightRef.current) return false;
+    const now = Date.now();
+    if (!options?.force && now - lastRecoveryAttemptAtRef.current < RECOVER_EVENTS_COOLDOWN_MS) {
+      return false;
+    }
+    recoveryInFlightRef.current = true;
+    lastRecoveryAttemptAtRef.current = now;
+    setRecoveringEvents(true);
+    try {
+      const prevPending = lastPendingRecoveryCountRef.current;
+      const recoveryRes = await recoverRunEvents(runId);
+      if (!mountedRef.current || session !== eventsSessionRef.current) return false;
+      lastPendingRecoveryCountRef.current = recoveryRes.pending;
+      setPendingRecoveryCount(recoveryRes.pending);
+      if (recoveryRes.recovered > 0 || recoveryRes.pending < prevPending) {
+        await loadRecentEventsRef.current({ isInitial: false, session });
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    } finally {
+      recoveryInFlightRef.current = false;
+      if (mountedRef.current) {
+        setRecoveringEvents(false);
+      }
+    }
+  }, [runId]);
+
+  const applyEventResponseMetadata = useCallback((
+    eventsRes: RunEventsPage,
+    options: { updateBeforeCursor: boolean }
+  ): { freshCount: number; lateReplayDetected: boolean } => {
+    const existingIds = new Set(eventsRef.current.map((e) => e.event_id));
+    const incoming = eventsRes.events || [];
+    const freshCount = incoming.filter((e) => !existingIds.has(e.event_id)).length;
+    if (incoming.length > 0 || !eventsHasLoadedRef.current) {
+      setEvents((prev) => mergeRunEvents(prev, incoming));
+    }
+
+    if (options.updateBeforeCursor) {
+      const nextBefore = eventsRes.before_cursor ?? null;
+      const nextHasMoreBefore = Boolean(eventsRes.has_more_before && nextBefore);
+      beforeCursorRef.current = nextBefore;
+      hasMoreBeforeRef.current = nextHasMoreBefore;
+      setHasMoreBefore(nextHasMoreBefore);
+    }
+
+    afterCursorRef.current = retainEventCursor(
+      afterCursorRef.current,
+      eventsRes.after_cursor ?? eventsRes.next_cursor
+    );
+
+    const prevTotal = lastEventTotalCountRef.current;
+    const prevPending = lastPendingRecoveryCountRef.current;
+    const currPending = eventsRes.pending_recovery_count ?? 0;
+    const lateReplayDetected =
+      (prevTotal !== null && eventsRes.total_count > prevTotal + freshCount) ||
+      (prevPending > 0 && currPending < prevPending);
+
+    lastEventTotalCountRef.current = eventsRes.total_count;
+    lastPendingRecoveryCountRef.current = currPending;
+    eventsHasLoadedRef.current = true;
+    setEventsHasLoaded(true);
+    setEventsTotalCount(eventsRes.total_count);
+    setPendingRecoveryCount(currPending);
+    setIntegrityConflictsCount(eventsRes.integrity_conflicts);
+    setEventsError(null);
+
+    return { freshCount, lateReplayDetected };
+  }, []);
+
+  const loadRecentEvents = useCallback(async (options?: {
+    isInitial?: boolean;
+    session?: number;
+    signal?: AbortSignal;
+  }): Promise<RunEventsPage | null> => {
+    const isInitial = Boolean(options?.isInitial);
+    const session = options?.session ?? eventsSessionRef.current;
     const requestId = ++eventsRequestIdRef.current;
-    const requestCursor = eventCursorRef.current;
     const ownsRequest = () => (
       mountedRef.current &&
       session === eventsSessionRef.current &&
       requestId === eventsRequestIdRef.current
     );
     if (!ownsRequest()) return null;
-    try {
-      const eventsRes = await fetchRunEvents(runId, requestCursor, 100, signal);
-      if (!ownsRequest()) return null;
-      if (eventsRes.events && eventsRes.events.length > 0) {
-        setEvents((prev) => {
-          const existingIds = new Set(prev.map((e) => e.event_id));
-          const fresh = eventsRes.events.filter((e) => !existingIds.has(e.event_id));
-          return [...prev, ...fresh];
-        });
-      }
-      eventCursorRef.current = retainEventCursor(requestCursor, eventsRes.next_cursor);
-      return eventsRes;
-    } catch {
-      // Background poll failure tolerated
-      return null;
+    if (isInitial) {
+      eventsLoadingRef.current = true;
+      setEventsLoading(true);
+    } else {
+      setEventsRefreshing(true);
     }
-  }, [runId]);
+    try {
+      const eventsRes = await fetchRunEvents(
+        runId,
+        { direction: "before", limit: 100 },
+        100,
+        options?.signal
+      );
+      if (!ownsRequest()) return null;
+      applyEventResponseMetadata(eventsRes, {
+        updateBeforeCursor: isInitial || !olderLoadedRef.current,
+      });
+      if ((eventsRes.pending_recovery_count ?? 0) > 0) {
+        void recoverPendingEvents(session);
+      }
+      return eventsRes;
+    } catch (err: any) {
+      if (!ownsRequest() || err?.name === "AbortError") return null;
+      setEventsError(
+        getApiErrorMessage(
+          err,
+          eventsHasLoadedRef.current
+            ? "Failed to refresh console events."
+            : "Failed to load console events."
+        )
+      );
+      return null;
+    } finally {
+      if (isInitial) {
+        eventsLoadingRef.current = false;
+      }
+      if (ownsRequest()) {
+        setEventsLoading(false);
+        setEventsRefreshing(false);
+      }
+    }
+  }, [runId, applyEventResponseMetadata, recoverPendingEvents]);
+  loadRecentEventsRef.current = loadRecentEvents;
 
-  const drainEvents = useCallback(async (
-    signal: AbortSignal | undefined,
+  // Poll new events incrementally using the default after cursor when available,
+  // or refresh the recent window when exceeding the initial page without an after cursor.
+  const pollEvents = useCallback(async (
+    signal?: AbortSignal,
     session = eventsSessionRef.current
-  ) => {
-    let eventsRes = await pollEvents(signal, session);
-    let pagesDrained = 0;
-    while (
-      eventsRes &&
-      eventsRes.next_cursor != null &&
+  ): Promise<RunEventsPage | null> => {
+    if (!eventsHasLoadedRef.current) {
+      return loadRecentEvents({ isInitial: true, session, signal });
+    }
+    const requestId = ++eventsRequestIdRef.current;
+    const requestCursor = afterCursorRef.current;
+    const useBeforeFallback = requestCursor === null && hasMoreBeforeRef.current;
+    const ownsRequest = () => (
       mountedRef.current &&
       session === eventsSessionRef.current &&
-      pagesDrained < MAX_EVENT_PAGE_DRAIN
-    ) {
-      pagesDrained += 1;
-      eventsRes = await pollEvents(signal, session);
+      requestId === eventsRequestIdRef.current
+    );
+    if (!ownsRequest()) return null;
+    setEventsRefreshing(true);
+    try {
+      const eventsRes = useBeforeFallback
+        ? await fetchRunEvents(runId, { direction: "before", limit: 100 }, 100, signal)
+        : await fetchRunEvents(runId, requestCursor, 100, signal);
+      if (!ownsRequest()) return null;
+      const { lateReplayDetected } = applyEventResponseMetadata(eventsRes, {
+        updateBeforeCursor: useBeforeFallback && !olderLoadedRef.current,
+      });
+      if ((eventsRes.pending_recovery_count ?? 0) > 0) {
+        void recoverPendingEvents(session);
+      } else if (lateReplayDetected && !useBeforeFallback) {
+        await loadRecentEvents({ isInitial: false, session, signal });
+      }
+      return eventsRes;
+    } catch (err: any) {
+      if (!ownsRequest() || err?.name === "AbortError") return null;
+      setEventsError(getApiErrorMessage(err, "Failed to refresh console events."));
+      return null;
+    } finally {
+      if (ownsRequest()) {
+        setEventsRefreshing(false);
+      }
     }
-    return Boolean(eventsRes && eventsRes.next_cursor == null);
-  }, [pollEvents]);
+  }, [runId, loadRecentEvents, applyEventResponseMetadata, recoverPendingEvents]);
+
+  const loadOlderEvents = useCallback(async () => {
+    const cursor = beforeCursorRef.current;
+    if (!cursor || loadingOlderEvents) return;
+    const session = eventsSessionRef.current;
+    olderEventsAbortRef.current?.abort();
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    olderEventsAbortRef.current = controller;
+    setLoadingOlderEvents(true);
+    setOlderEventsError(null);
+    try {
+      const eventsRes = await fetchRunEvents(
+        runId,
+        { cursor, limit: 100, direction: "before" },
+        100,
+        controller?.signal
+      );
+      if (!mountedRef.current || session !== eventsSessionRef.current) return;
+      olderLoadedRef.current = true;
+      applyEventResponseMetadata(eventsRes, { updateBeforeCursor: true });
+      if ((eventsRes.pending_recovery_count ?? 0) > 0) {
+        void recoverPendingEvents(session);
+      }
+    } catch (err: any) {
+      if (!mountedRef.current || session !== eventsSessionRef.current || err?.name === "AbortError") return;
+      setOlderEventsError(getApiErrorMessage(err, "Failed to load older console events."));
+    } finally {
+      if (mountedRef.current && session === eventsSessionRef.current) {
+        setLoadingOlderEvents(false);
+      }
+    }
+  }, [runId, loadingOlderEvents, applyEventResponseMetadata, recoverPendingEvents]);
 
   const refreshPausedCheckpoint = useCallback(async () => {
     await Promise.all([
-      drainEvents(undefined, eventsSessionRef.current),
+      pollEvents(undefined, eventsSessionRef.current),
       loadJobs(undefined, undefined, true),
     ]);
-  }, [drainEvents, loadJobs]);
+  }, [pollEvents, loadJobs]);
 
   const finalizeTerminal = useCallback(async (session = finalizationSessionRef.current) => {
     if (!mountedRef.current || session !== finalizationSessionRef.current || terminalFinalizedRef.current) return;
@@ -512,11 +1109,11 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
 
     if (!finalEventsCompleteRef.current) {
       if (mountedRef.current && session === finalizationSessionRef.current) {
-        let complete = await drainEvents(undefined, eventsSessionRef.current);
-        if (!complete && mountedRef.current && session === finalizationSessionRef.current) {
-          complete = await drainEvents(undefined, eventsSessionRef.current);
+        let eventsRes = await pollEvents(undefined, eventsSessionRef.current);
+        if (!eventsRes && mountedRef.current && session === finalizationSessionRef.current) {
+          eventsRes = await pollEvents(undefined, eventsSessionRef.current);
         }
-        if (complete) finalEventsCompleteRef.current = true;
+        if (eventsRes) finalEventsCompleteRef.current = true;
         else failures.push("Events");
       }
     }
@@ -524,38 +1121,71 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
     if (mountedRef.current && session === finalizationSessionRef.current && failures.length > 0) {
       setFinalRefreshError(`Final refresh failed for ${failures.join(" and ")}.`);
     }
-  }, [drainEvents, loadJobs]);
+  }, [pollEvents, loadJobs]);
 
-  // Initial load: detail and initial events only (depends only on runId)
+  // Initial load: detail and initial newest bounded Console page only (depends only on runId)
   useEffect(() => {
     const detailSession = ++detailSessionRef.current;
     const eventsSession = ++eventsSessionRef.current;
     ++finalizationSessionRef.current;
     eventsAbortRef.current?.abort();
+    olderEventsAbortRef.current?.abort();
     const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
     eventsAbortRef.current = controller;
     terminalFinalizedRef.current = false;
     finalJobsCompleteRef.current = false;
     finalEventsCompleteRef.current = false;
-    eventCursorRef.current = null;
+    wasNonTerminalRef.current = Boolean(initialRun && !isTerminalRunStatus(initialRun.backend_status));
+    loadedJobsQueryKeyRef.current = null;
+    afterCursorRef.current = null;
+    beforeCursorRef.current = null;
+    hasMoreBeforeRef.current = false;
+    olderLoadedRef.current = false;
+    eventsHasLoadedRef.current = false;
+    eventsLoadingRef.current = true;
+    lastEventTotalCountRef.current = null;
+    lastPendingRecoveryCountRef.current = 0;
+    lastRecoveryAttemptAtRef.current = 0;
+    recoveryInFlightRef.current = false;
+    lastReconcileAtRef.current = 0;
     eventsRequestIdRef.current += 1;
     setEvents([]);
+    setEventsLoading(true);
+    setEventsHasLoaded(false);
+    setEventsRefreshing(false);
+    setEventsError(null);
+    setHasMoreBefore(false);
+    setLoadingOlderEvents(false);
+    setOlderEventsError(null);
+    setEventsTotalCount(undefined);
+    setPendingRecoveryCount(0);
+    setIntegrityConflictsCount(0);
+    setRecoveringEvents(false);
     setFinalRefreshError(null);
-    setRun(initialRun || null);
+    setCvBreakdown(null);
+    updateRunState(initialRun || null);
     stageFilterInitializedRef.current = Boolean(initialRun);
     setStageFilter(resolveDefaultResultsStage(initialRun));
     setLoading(!initialRun);
     if (!initialJobs) {
-      setJobs([]);
-      setJobsTotal(0);
+      clearStaleJobsState({ clearPopulation: true, clearError: true, clearBreakdown: true });
       setJobsPage(1);
-      setJobsMeta({ total_evaluated: 0, passed: 0, rejected: 0, skipped: 0 });
+    } else {
+      const initialCvState: CvPopulationCacheState | null =
+        resolveDefaultResultsStage(initialRun) === "cv-generation"
+          ? { key: getCvStageStateKey(initialRun), jobs: initialJobs, authoritative: false }
+          : null;
+      cvPopulationStateRef.current = initialCvState;
+      setCvPopulationState(initialCvState);
+      setJobsError(null);
     }
     setError(null);
     setActionNotice(null);
+    setRetryingPdfIds({});
+    setPdfRetryErrors({});
 
     void loadRunDetail(!initialRun, detailSession);
-    void pollEvents(controller?.signal, eventsSession);
+    void loadRecentEvents({ isInitial: true, session: eventsSession, signal: controller?.signal });
 
     return () => {
       detailSessionRef.current += 1;
@@ -567,9 +1197,10 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
       controller?.abort();
       detailAbortRef.current?.abort();
       eventsAbortRef.current?.abort();
+      olderEventsAbortRef.current?.abort();
       jobsAbortRef.current?.abort();
     };
-  }, [runId, loadRunDetail, pollEvents]);
+  }, [runId, loadRunDetail, loadRecentEvents, updateRunState, clearStaleJobsState]);
 
   // Jobs request owner: only this effect triggers jobs fetching on search/filter/page identity
   useEffect(() => {
@@ -578,10 +1209,12 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
   }, [loadJobs, runReady]);
 
   useEffect(() => {
-    if (run && isTerminal) void finalizeTerminal();
+    if (run && isTerminal && wasNonTerminalRef.current) {
+      void finalizeTerminal();
+    }
   }, [run, isTerminal, finalizeTerminal]);
 
-  // Single-flight polling loop for active runs; stops on terminal status or unmount
+  // Single-flight polling loop for active runs; stops on terminal/paused status or unmount
   useEffect(() => {
     const pollingSession = ++pollingSessionRef.current;
     if (pollTimerRef.current) {
@@ -599,27 +1232,50 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
       const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
       pollAbortRef.current = controller;
       try {
-        const updatedRun = await fetchRun(runId, controller?.signal);
+        const currentRun = runRef.current;
+        const now = Date.now();
+        const shouldReconcile =
+          isRunOrphanReconcileEligible(currentRun, now) &&
+          now - lastReconcileAtRef.current >= RECONCILE_THROTTLE_MS;
+        let updatedRun: PipelineRunResource;
+        if (shouldReconcile) {
+          lastReconcileAtRef.current = now;
+          const rec = await reconcileRun(runId, controller?.signal);
+          updatedRun = rec.run;
+        } else {
+          updatedRun = await fetchRun(runId, controller?.signal);
+        }
         if (!mountedRef.current || pollingSession !== pollingSessionRef.current) return;
+        setError(null);
         if (isTerminalRunStatus(updatedRun.backend_status)) {
           if (pollTimerRef.current) {
             clearInterval(pollTimerRef.current);
             pollTimerRef.current = null;
           }
-          setRun(updatedRun);
+          updateRunState(updatedRun);
           void finalizeTerminal();
           return;
         }
 
-        setRun(updatedRun);
+        updateRunState(updatedRun);
         if (!isRunPollingActive(updatedRun.backend_status)) {
           await refreshPausedCheckpoint();
           return;
         }
         await pollEvents(controller?.signal, eventsSessionRef.current);
         if (!mountedRef.current || pollingSession !== pollingSessionRef.current) return;
+        if (stageFilterRef.current !== "cv-generation") {
+          invalidateCvPopulationCache();
+        }
         await loadJobs(undefined, undefined, true);
-      } catch {
+      } catch (err: any) {
+        if (
+          mountedRef.current &&
+          pollingSession === pollingSessionRef.current &&
+          err?.name !== "AbortError"
+        ) {
+          setError(getApiErrorMessage(err, "Failed to refresh run details."));
+        }
       } finally {
         if (pollingSession === pollingSessionRef.current) {
           pollInFlightRef.current = false;
@@ -638,7 +1294,24 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
       pollAbortRef.current?.abort();
       pollAbortRef.current = null;
     };
-  }, [runId, isPollingActive, pollEvents, finalizeTerminal, loadJobs, refreshPausedCheckpoint]);
+  }, [runId, isPollingActive, pollEvents, finalizeTerminal, loadJobs, refreshPausedCheckpoint, updateRunState, invalidateCvPopulationCache]);
+
+  const handleRefresh = useCallback(async () => {
+    const refreshDetailRequestId = detailRequestIdRef.current + 1;
+    invalidateCvPopulationCache();
+    const eventsPromise = eventsHasLoadedRef.current
+      ? pollEvents(undefined, eventsSessionRef.current)
+      : loadRecentEvents({ isInitial: true, session: eventsSessionRef.current });
+    await loadRunDetail(false, detailSessionRef.current, { skipJobsRefreshOnStageChange: true });
+    if (!mountedRef.current || detailRequestIdRef.current !== refreshDetailRequestId) {
+      await eventsPromise;
+      return;
+    }
+    await Promise.all([
+      eventsPromise,
+      loadJobsRef.current(undefined, undefined, false, { forceRefreshPopulation: true }),
+    ]);
+  }, [invalidateCvPopulationCache, pollEvents, loadRecentEvents, loadRunDetail]);
 
   // Handlers for actions
   const handleCancel = async () => {
@@ -652,7 +1325,11 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
           : "Cancellation request sent."
       );
       setConfirmAction(null);
-      await loadRunDetail(false);
+      invalidateCvPopulationCache();
+      await loadRunDetail(false, detailSessionRef.current, { skipJobsRefreshOnStageChange: true });
+      if (mountedRef.current) {
+        await loadJobsRef.current(undefined, undefined, false, { forceRefreshPopulation: true });
+      }
       await pollEvents();
     } catch (err: any) {
       setError(err.message || "Failed to cancel run.");
@@ -793,37 +1470,166 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
     }
   };
 
-  // View CV Preview
-  const handleViewCv = async (job: RunJobItem) => {
-    const versionId = String(job.current_cv_version_id || "");
-    if (!versionId) return;
-    setPreviewTitle((job.title || "Job") + " — CV Preview");
-    setPreviewOpen(true);
-    setPreviewLoading(true);
-    setPreviewError(null);
-    try {
-      const res = await fetchCvPreview(versionId);
-      setPreviewContent(res.content);
-    } catch (err: any) {
-      setPreviewError(err.message || "Failed to load CV preview.");
-    } finally {
-      setPreviewLoading(false);
-    }
+  const clearJobDownloadError = (runJobId: string) => {
+    setCvDownloadErrors((prev) => {
+      if (!(runJobId in prev)) return prev;
+      const next = { ...prev };
+      delete next[runJobId];
+      return next;
+    });
   };
 
-  // Download CV
   const handleDownloadCv = async (job: RunJobItem) => {
+    const caps = resolveJobCvCapabilities(job);
     const versionId = String(job.current_cv_version_id || "");
-    if (!versionId) return;
+    if (!caps.mdAvailable || !versionId) return;
+    const { downloadQualityTag } = resolveJobCvOutcome(job);
+    const key = `${job.run_job_id}:md`;
+    clearJobDownloadError(job.run_job_id);
+    setDownloadingKey(key);
     try {
-      await downloadCvVersion(versionId, "cv-" + job.run_job_id.slice(0, 8) + ".md");
+      await downloadCvVersion(
+        versionId,
+        "cv-" + job.run_job_id.slice(0, 8) + ".md",
+        downloadQualityTag ? { qualityStatus: downloadQualityTag } : undefined
+      );
     } catch (err: any) {
+      const message = getApiErrorMessage(err, "Could not download CV.");
+      setCvDownloadErrors((prev) => ({ ...prev, [job.run_job_id]: message }));
       notificationStore.notify({
         dedupe: "cv:dl:err:" + versionId,
         type: "error",
         title: "Download failed",
-        message: err.message || "Could not download CV.",
+        message,
       });
+    } finally {
+      setDownloadingKey((curr) => (curr === key ? null : curr));
+    }
+  };
+
+  const handleDownloadCvPdf = async (job: RunJobItem) => {
+    const caps = resolveJobCvCapabilities(job);
+    const versionId = String(job.current_cv_version_id || "");
+    if (!caps.pdfAvailable || !versionId) return;
+    const { downloadQualityTag } = resolveJobCvOutcome(job);
+    const key = `${job.run_job_id}:pdf`;
+    clearJobDownloadError(job.run_job_id);
+    setDownloadingKey(key);
+    try {
+      await downloadCvPdf(
+        versionId,
+        `cv-${job.run_job_id.slice(0, 8)}.pdf`,
+        downloadQualityTag ? { qualityStatus: downloadQualityTag } : undefined
+      );
+    } catch (err: any) {
+      const message = getApiErrorMessage(err, "PDF is not available for this CV.");
+      setCvDownloadErrors((prev) => ({ ...prev, [job.run_job_id]: message }));
+      notificationStore.notify({
+        dedupe: "cv:pdf:err:" + versionId,
+        type: "error",
+        title: "PDF download failed",
+        message,
+      });
+    } finally {
+      setDownloadingKey((curr) => (curr === key ? null : curr));
+    }
+  };
+
+  const handleDownloadCvArchive = async (job: RunJobItem) => {
+    const caps = resolveJobCvCapabilities(job);
+    if (!caps.zipAvailable) return;
+    const { downloadQualityTag } = resolveJobCvOutcome(job);
+    const key = `${job.run_job_id}:zip`;
+    clearJobDownloadError(job.run_job_id);
+    setDownloadingKey(key);
+    try {
+      await downloadJobCvArchive(
+        runId,
+        job.run_job_id,
+        downloadQualityTag ? { qualityStatus: downloadQualityTag } : undefined
+      );
+    } catch (err: any) {
+      const message = getApiErrorMessage(err, "Could not download CV archive.");
+      setCvDownloadErrors((prev) => ({ ...prev, [job.run_job_id]: message }));
+      notificationStore.notify({
+        dedupe: "cv:zip:err:" + job.run_job_id,
+        type: "error",
+        title: "CV archive download failed",
+        message,
+      });
+    } finally {
+      setDownloadingKey((curr) => (curr === key ? null : curr));
+    }
+  };
+
+  const handleRetryPdf = async (job: RunJobItem) => {
+    const caps = resolveJobCvCapabilities(job);
+    const versionId = String(job.current_cv_version_id || "").trim();
+    if (!caps.retryPdfAvailable || !versionId || retryingPdfIds[job.run_job_id]) return;
+
+    const session = detailSessionRef.current;
+    const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+    const retryButtonFocused =
+      activeEl !== null &&
+      typeof (activeEl as HTMLElement).getAttribute === "function" &&
+      (activeEl as HTMLElement).getAttribute("data-retry-pdf-job") === job.run_job_id;
+
+    setRetryingPdfIds((prev) => ({ ...prev, [job.run_job_id]: true }));
+    clearJobDownloadError(job.run_job_id);
+    setPdfRetryErrors((prev) => {
+      if (!(job.run_job_id in prev)) return prev;
+      const next = { ...prev };
+      delete next[job.run_job_id];
+      return next;
+    });
+
+    try {
+      await retryCvPdf(versionId);
+      if (!mountedRef.current || detailSessionRef.current !== session) return;
+
+      notificationStore.notify({
+        dedupe: "cv:retry-pdf:" + versionId,
+        type: "success",
+        title: "PDF Ready",
+        message: "PDF rendered from stored Markdown for " + (job.title || "job") + ".",
+      });
+      invalidateCvPopulationCache();
+      await loadRunDetail(false, session, { skipJobsRefreshOnStageChange: true });
+      if (mountedRef.current && detailSessionRef.current === session) {
+        if (retryButtonFocused) {
+          pendingPdfFocusJobIdRef.current = job.run_job_id;
+        }
+        await loadJobsRef.current(undefined, undefined, false, { forceRefreshPopulation: true });
+      }
+      if (mountedRef.current && detailSessionRef.current === session && retryButtonFocused) {
+        const pdfBtn = pdfButtonRefs.current[job.run_job_id];
+        if (pdfBtn && !pdfBtn.disabled && typeof pdfBtn.focus === "function") {
+          pendingPdfFocusJobIdRef.current = null;
+          pdfBtn.focus();
+        }
+      }
+    } catch (err: any) {
+      if (pendingPdfFocusJobIdRef.current === job.run_job_id) {
+        pendingPdfFocusJobIdRef.current = null;
+      }
+      if (!mountedRef.current || detailSessionRef.current !== session) return;
+      const message = getApiErrorMessage(err, "PDF retry failed. Keep using Markdown or inspect Console.");
+      setPdfRetryErrors((prev) => ({ ...prev, [job.run_job_id]: message }));
+      notificationStore.notify({
+        dedupe: "cv:retry-pdf:err:" + versionId,
+        type: "error",
+        title: "PDF Retry Failed",
+        message,
+      });
+    } finally {
+      if (mountedRef.current && detailSessionRef.current === session) {
+        setRetryingPdfIds((prev) => {
+          if (!(job.run_job_id in prev)) return prev;
+          const next = { ...prev };
+          delete next[job.run_job_id];
+          return next;
+        });
+      }
     }
   };
 
@@ -850,7 +1656,11 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
         message: "CV regeneration started for " + regenerateJob.title + ".",
       });
       setRegenerateJob(null);
-      loadJobs(jobsPage);
+      invalidateCvPopulationCache();
+      await loadRunDetail(false, detailSessionRef.current, { skipJobsRefreshOnStageChange: true });
+      if (mountedRef.current) {
+        await loadJobsRef.current(undefined, undefined, false, { forceRefreshPopulation: true });
+      }
     } catch (err: any) {
       notificationStore.notify({
         dedupe: "cv:regen:err:" + regenerateJob.run_job_id,
@@ -860,6 +1670,45 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
       });
     } finally {
       setRegenerating(false);
+    }
+  };
+
+  // Open Manual Generate Dialog (outside Top N)
+  const handleOpenManualGenerate = (job: RunJobItem) => {
+    setManualGenerateJob(job);
+    setManualGenerateReason("");
+  };
+
+  // Confirm Manual Generate
+  const handleConfirmManualGenerate = async () => {
+    if (!manualGenerateJob) return;
+    const trimmedReason = manualGenerateReason.trim();
+    if (!trimmedReason) return;
+    setManualGenerating(true);
+    try {
+      await generateManualCvVersion(runId, manualGenerateJob.run_job_id, trimmedReason);
+      notificationStore.notify({
+        dedupe: "cv:manual-gen:" + manualGenerateJob.run_job_id,
+        type: "success",
+        title: "Manual CV Generation Queued",
+        message: "Stage 7 CV generation started for " + manualGenerateJob.title + " without altering ranking.",
+      });
+      setManualGenerateJob(null);
+      setManualGenerateReason("");
+      invalidateCvPopulationCache();
+      await loadRunDetail(false, detailSessionRef.current, { skipJobsRefreshOnStageChange: true });
+      if (mountedRef.current) {
+        await loadJobsRef.current(undefined, undefined, false, { forceRefreshPopulation: true });
+      }
+    } catch (err: any) {
+      notificationStore.notify({
+        dedupe: "cv:manual-gen:err:" + manualGenerateJob.run_job_id,
+        type: "error",
+        title: "Manual CV Generation Failed",
+        message: err.message || "Could not queue manual CV generation.",
+      });
+    } finally {
+      setManualGenerating(false);
     }
   };
 
@@ -956,6 +1805,31 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
       setSelectedJobIds(Array.from(combined));
     }
   };
+  const visibleStages = useMemo(
+    () =>
+      projectVisibleStages(run?.stages, {
+        run,
+        cvBreakdown:
+          cvBreakdown && !(jobsError && loadedJobsQueryKeyRef.current !== currentJobsQueryKey)
+            ? cvBreakdown
+            : undefined,
+        cvJobs:
+          cvPopulationState && cvPopulationState.key === cvStageStateKey
+            ? cvPopulationState.jobs
+            : undefined,
+      }),
+    [run, cvBreakdown, jobsError, currentJobsQueryKey, cvPopulationState, cvStageStateKey]
+  );
+  const visibleProgress = useMemo(
+    () => projectVisibleProgress(run, visibleStages),
+    [run, visibleStages]
+  );
+  const cvStageProjection = useMemo(
+    () => visibleStages.find((st) => st.stage_id === "cv-generation") || null,
+    [visibleStages]
+  );
+  const hasLoadedCurrentQuery = loadedJobsQueryKeyRef.current === currentJobsQueryKey;
+
   if (loading) {
     return <LoadingState message="Loading run details..." />;
   }
@@ -966,9 +1840,15 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
         <Button variant="secondary" onClick={onBack} style={{ alignSelf: "flex-start" }}>
           ← Back to Runs
         </Button>
-        <div className="notice error" role="alert">
-          {error}
-        </div>
+        <ErrorState
+          title="Failed to load run details"
+          message={error}
+          actionLabel="Retry"
+          onRetry={() => {
+            void loadRunDetail(true, detailSessionRef.current);
+          }}
+          retrying={loading}
+        />
       </div>
     );
   }
@@ -1078,9 +1958,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
             <Button
               variant="secondary"
               onClick={() => {
-                loadRunDetail(false);
-                loadJobs(jobsPage);
-                pollEvents();
+                void handleRefresh();
               }}
               disabled={actionInProgress}
             >
@@ -1137,8 +2015,28 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
       )}
 
       {error && (
-        <div className="notice error" role="alert">
-          {error}
+        <div
+          className="notice error"
+          role="alert"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+            flexWrap: "wrap",
+          }}
+        >
+          <span>{error}</span>
+          <Button
+            size="compact"
+            variant="secondary"
+            onClick={() => {
+              void handleRefresh();
+            }}
+            disabled={actionInProgress}
+          >
+            Retry
+          </Button>
         </div>
       )}
 
@@ -1209,6 +2107,14 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
               <dt>Status Detail</dt>
               <dd style={{ overflowWrap: "anywhere", wordBreak: "break-word" }}>{run.status_detail || "—"}</dd>
             </div>
+            {run.stages && run.stages.length > 0 && (
+              <div className="detail-item">
+                <dt>Stage Progress</dt>
+                <dd data-visible-progress={`${visibleProgress.completed}/${visibleProgress.total}`}>
+                  {visibleProgress.completed} / {visibleProgress.total} stages
+                </dd>
+              </div>
+            )}
           </dl>
         </div>
       </details>
@@ -1304,12 +2210,16 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
             <div className="stage-filter" style={{ width: "100%" }}>
               <FilterTabs
                 className="pipeline-stage-tabs"
-                items={PIPELINE_STAGES.map(({ stage_id, label }) => ({ id: stage_id, label, dataAttribute: "data-pipeline-stage" }))}
+                items={VISIBLE_PIPELINE_STAGES.map(({ stage_id, label }) => ({ id: stage_id, label, dataAttribute: "data-pipeline-stage" }))}
                 activeId={stageFilter}
                 ariaLabel="Pipeline stages"
                 panelId="run-results-panel"
                 onChange={(stageId) => {
-                  setStageFilter(stageId as RunStageId);
+                  const nextStage = stageId as RunStageId;
+                  if (nextStage !== stageFilter) {
+                    clearStaleJobsState({ clearPopulation: true, clearError: true });
+                  }
+                  setStageFilter(nextStage);
                   setResultBucketFilter("all");
                   setJobsPage(1);
                   setSelectedJobIds([]);
@@ -1374,7 +2284,14 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
                   items={["all", "passed", "rejected"].map((id) => ({
                     id,
                     label: id === "all" ? "Total Evaluated" : id === "passed" ? "Passed" : "Rejected",
-                    count: id === "all" ? jobsMeta.total_evaluated : id === "passed" ? jobsMeta.passed : jobsMeta.rejected,
+                    count:
+                      (jobsError && !hasLoadedCurrentQuery) || !jobsMeta
+                        ? undefined
+                        : id === "all"
+                        ? jobsMeta.total_evaluated
+                        : id === "passed"
+                        ? jobsMeta.passed
+                        : jobsMeta.rejected,
                     countColor: id === "passed" ? "var(--success)" : id === "rejected" ? "var(--danger)" : undefined,
                     className: "summary-card",
                     dataAttribute: "data-pipeline-result",
@@ -1414,6 +2331,56 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
           </div>
           {/* Run Panel with Selection Banner, Table, and Pagination */}
           <div className="run-panel" id="run-results-panel" role="tabpanel" aria-label="Pipeline results">
+            {stageFilter === "cv-generation" && cvStageProjection && !(jobsError && !hasLoadedCurrentQuery) && !(jobsLoading && !hasLoadedCurrentQuery) && (
+              <div
+                className="cv-stage-summary"
+                role="status"
+                aria-live="polite"
+                data-backend-stages={cvStageProjection.backend_stage_ids.join(",")}
+              >
+                <StatusBadge
+                  status={
+                    cvStageProjection.status === "succeeded"
+                      ? "success"
+                      : cvStageProjection.status === "running"
+                      ? "info"
+                      : cvStageProjection.status === "failed"
+                      ? "danger"
+                      : cvStageProjection.status === "partial" || cvStageProjection.status === "warning"
+                      ? "warn"
+                      : "neutral"
+                  }
+                  label={cvStageProjection.display_label || cvStageProjection.label}
+                />
+                <span className="cv-stage-run-status" data-run-status={run.backend_status}>
+                  Run: {runStatusLabel}
+                </span>
+                {cvStageProjection.detail && (
+                  <span className="cv-stage-summary-detail">{cvStageProjection.detail}</span>
+                )}
+                {cvStageProjection.breakdown ? (
+                  <span className="cv-stage-summary-counts" data-total-jobs={cvStageProjection.breakdown.total}>
+                    {[
+                      `${cvStageProjection.breakdown.total} total`,
+                      cvStageProjection.breakdown.running > 0 ? `${cvStageProjection.breakdown.running} active` : null,
+                      cvStageProjection.breakdown.accepted > 0 ? `${cvStageProjection.breakdown.accepted} accepted` : null,
+                      cvStageProjection.breakdown.pdf_failed > 0 ? `${cvStageProjection.breakdown.pdf_failed} PDF unavailable` : null,
+                      cvStageProjection.breakdown.review_required > 0 ? `${cvStageProjection.breakdown.review_required} review required` : null,
+                      (cvStageProjection.breakdown.not_validated ?? 0) > 0 ? `${cvStageProjection.breakdown.not_validated} not validated` : null,
+                      cvStageProjection.breakdown.failed > 0 ? `${cvStageProjection.breakdown.failed} failed` : null,
+                      cvStageProjection.breakdown.analysis_only > 0 ? `${cvStageProjection.breakdown.analysis_only} analysis-only` : null,
+                      cvStageProjection.breakdown.skipped > 0 ? `${cvStageProjection.breakdown.skipped} skipped` : null,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </span>
+                ) : cvStageProjection.recomputed_counts ? (
+                  <span className="cv-stage-summary-counts">
+                    {cvStageProjection.recomputed_counts.passed} passed · {cvStageProjection.recomputed_counts.rejected} rejected
+                  </span>
+                ) : null}
+              </div>
+            )}
             {selectedJobIds.length > 0 && (
               <div className="run-selection">
                 <div className="run-selection-copy">
@@ -1423,12 +2390,47 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
               </div>
             )}
 
-            {jobsLoading && jobs.length === 0 ? (
+            {jobsLoading && !hasLoadedCurrentQuery ? (
               <LoadingState message="Loading jobs..." />
+            ) : jobsError && !hasLoadedCurrentQuery ? (
+              <ErrorState
+                title={stageFilter === "cv-generation" ? "Failed to load CV results" : "Failed to load pipeline jobs"}
+                message={jobsError}
+                actionLabel="Retry"
+                onRetry={() => {
+                  void loadJobs(jobsPage, undefined, false, { forceRefreshPopulation: true });
+                }}
+                retrying={jobsLoading}
+              />
             ) : (
               <div className="table-card" aria-busy={jobsLoading || undefined} style={{ position: "relative" }}>
                 {jobsLoading && <div style={{ position: "absolute", inset: 0, zIndex: 1, display: "grid", placeItems: "start center", paddingTop: 12, pointerEvents: "none" }}><LoadingState message="Refreshing..." /></div>}
-                {jobsError && <div className="notice error" role="alert" style={{ margin: 12 }}>{jobsError}</div>}
+                {jobsError && (
+                  <div
+                    className="notice error"
+                    role="alert"
+                    style={{
+                      margin: 12,
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <span>{jobsError}</span>
+                    <Button
+                      size="compact"
+                      variant="secondary"
+                      onClick={() => {
+                        void loadJobs(jobsPage, undefined, false, { forceRefreshPopulation: true });
+                      }}
+                      disabled={jobsLoading}
+                    >
+                      Retry
+                    </Button>
+                  </div>
+                )}
                 <div className="table-scroll" tabIndex={0} role="region" aria-label="Pipeline job results">
                   <table className="run-table jobs-table">
                     <thead>
@@ -1461,18 +2463,54 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
                       ) : (
                         jobs.map((item) => {
                           const appUrl = getJobApplicationUrl(item);
-                          const hasCv = Boolean(item.current_cv_version_id || (item.cv_versions_count && item.cv_versions_count > 0));
-                          const reviewAvailable = Boolean(
-                            item.capabilities?.review_cv
-                              ?? item.review_capability?.available
-                              ?? false
-                          );
+                          const jobTitle = item.title || "Job";
+                          const cvCaps = resolveJobCvCapabilities(item);
+                          const cvOutcome = resolveJobCvOutcome(item);
                           const currentRating = typeof item.rating === "number" ? item.rating : item.interest_rating || 0;
                           const isBookmarked = Boolean(item.bookmarked);
-                          const cvCanRegenerate = Boolean(item.capabilities?.regenerate_cv ?? hasCv);
                           const isSelected = selectedJobIds.includes(item.run_job_id);
-
-
+                          const showCvRowActions =
+                            stageFilter === "cv-generation" ||
+                            cvCaps.hasAnyArtifacts ||
+                            cvCaps.mdAvailable ||
+                            cvCaps.pdfAvailable ||
+                            cvCaps.zipAvailable ||
+                            cvCaps.retryPdfAvailable ||
+                            cvCaps.regenerateAvailable;
+                          const pdfBusy = downloadingKey === `${item.run_job_id}:pdf`;
+                          const mdBusy = downloadingKey === `${item.run_job_id}:md`;
+                          const zipBusy = downloadingKey === `${item.run_job_id}:zip`;
+                          const retryingPdf = Boolean(retryingPdfIds[item.run_job_id]);
+                          const pdfRetryError = pdfRetryErrors[item.run_job_id] || null;
+                          const pdfRetryErrorId = pdfRetryError
+                            ? `cv-retry-pdf-error-${item.run_job_id}`
+                            : undefined;
+                          const cvDownloadError = cvDownloadErrors[item.run_job_id] || null;
+                          const cvDownloadErrorId = cvDownloadError
+                            ? `cv-download-error-${item.run_job_id}`
+                            : undefined;
+                          const unavailableNote = formatUnavailableCvFormatsNote(item, cvCaps);
+                          const unavailableNoteId = unavailableNote
+                            ? `cv-unavailable-${item.run_job_id}`
+                            : undefined;
+                          const pdfAvailabilityState = cvCaps.pdfAvailable
+                            ? "available"
+                            : cvOutcome.pdfOutcome === "pending"
+                            ? "pending"
+                            : "unavailable";
+                          const mdAvailabilityState = cvCaps.mdAvailable ? "available" : "unavailable";
+                          const zipAvailabilityState = cvCaps.zipAvailable ? "available" : "unavailable";
+                          const hasDownloadableArtifact =
+                            cvCaps.mdAvailable || cvCaps.pdfAvailable || cvCaps.zipAvailable;
+                          const downloadQualityNote =
+                            hasDownloadableArtifact && cvOutcome.downloadQualityTag
+                              ? cvOutcome.downloadQualityTag === "review-required"
+                                ? "Downloads labeled review-required (review before external use)."
+                                : "Downloads labeled not-validated (validation did not complete)."
+                              : null;
+                          const downloadQualityNoteId = downloadQualityNote
+                            ? `cv-quality-note-${item.run_job_id}`
+                            : undefined;
 
                           return (
                             <tr key={item.run_job_id} className={isSelected ? "is-selected" : undefined}>
@@ -1510,12 +2548,12 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
                                       disabled={item.capabilities?.rate === false}
                                       disabledReason={getInterestRatingDisabledReason(item)}
                                       onChange={(newRating) => handleRateJob(item, newRating)}
-                                      ariaLabelPrefix={`Application Interest for ${item.title || "Job"}`}
+                                      ariaLabelPrefix={`Application Interest for ${jobTitle}`}
                                     />
                                     <button
                                       type="button"
                                       className="small-action bookmark-btn"
-                                      aria-label={isBookmarked ? "Remove Bookmark" : "Bookmark Job"}
+                                      aria-label={isBookmarked ? `Bookmarked — remove ${jobTitle}` : `Bookmark ${jobTitle}`}
                                       aria-pressed={isBookmarked}
                                       onClick={() => handleToggleBookmark(item)}
                                     >
@@ -1524,53 +2562,189 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
                                       </svg>
                                       <span>{isBookmarked ? "Bookmarked" : "Bookmark"}</span>
                                     </button>
-                                    <Button
-                                      size="compact"
-                                      variant="secondary"
-                                      onClick={() => handleInspect(item)}
-                                      aria-label={`Inspect fit evidence for ${item.title || "Job"}`}
-                                    >
-                                      Evidence
-                                    </Button>
-                                    {reviewAvailable && (
-                                      <Button
-                                        size="compact"
-                                        variant="secondary"
-                                        onClick={() => handleOpenCvReview(item)}
-                                        aria-label={`Review CV evidence for ${item.title || "Job"}`}
-                                      >
-                                        CV Review
-                                      </Button>
-                                    )}
                                   </div>
 
+                                  {/* Manual CV Generation outside Top N (when CV action strip is hidden) */}
+                                  {!showCvRowActions && cvCaps.generateAvailable && (
+                                    <div className="job-action-row" role="group" aria-label={`Manual CV actions for ${jobTitle}`}>
+                                      <button
+                                        type="button"
+                                        className="small-action small-action-secondary"
+                                        onClick={() => handleOpenManualGenerate(item)}
+                                        aria-label={`Generate CV for ${jobTitle}`}
+                                      >
+                                        Generate CV
+                                      </button>
+                                    </div>
+                                  )}
+
                                   {/* CV Actions */}
-                                  {hasCv && (
-                                    <div className="job-action-row">
-                                      <button
-                                        type="button"
-                                        className="small-action"
-                                        onClick={() => handleViewCv(item)}
-                                      >
-                                        View CV
-                                      </button>
-                                      <button
-                                        type="button"
-                                        className="small-action"
-                                        onClick={() => handleDownloadCv(item)}
-                                      >
-                                        Download CV
-                                      </button>
-                                      {cvCanRegenerate && (
+                                  {showCvRowActions && (
+                                    <>
+                                      <div className="job-action-row" role="group" aria-label={`CV actions for ${jobTitle}`}>
+                                        <button
+                                          ref={(el) => {
+                                            if (el) {
+                                              pdfButtonRefs.current[item.run_job_id] = el;
+                                            } else {
+                                              delete pdfButtonRefs.current[item.run_job_id];
+                                            }
+                                          }}
+                                          type="button"
+                                          className="small-action"
+                                          onClick={() => handleDownloadCvPdf(item)}
+                                          disabled={!cvCaps.pdfAvailable || pdfBusy}
+                                          aria-busy={pdfBusy || undefined}
+                                          title={
+                                            cvCaps.pdfAvailable
+                                              ? cvOutcome.downloadQualityTag
+                                                ? `Download PDF (${cvOutcome.downloadQualityTag})`
+                                                : undefined
+                                              : cvCaps.pdfUnavailableReason
+                                          }
+                                          aria-describedby={
+                                            [
+                                              cvDownloadErrorId,
+                                              !cvCaps.pdfAvailable ? unavailableNoteId : downloadQualityNoteId,
+                                            ]
+                                              .filter(Boolean)
+                                              .join(" ") || undefined
+                                          }
+                                          aria-label={
+                                            cvCaps.pdfAvailable
+                                              ? `PDF download for ${jobTitle}`
+                                              : cvOutcome.pdfOutcome === "pending"
+                                              ? `PDF pending for ${jobTitle}`
+                                              : `PDF unavailable for ${jobTitle}`
+                                          }
+                                        >
+                                          PDF
+                                        </button>
                                         <button
                                           type="button"
                                           className="small-action"
-                                          onClick={() => handleOpenRegenerate(item)}
+                                          onClick={() => handleDownloadCv(item)}
+                                          disabled={!cvCaps.mdAvailable || mdBusy}
+                                          aria-busy={mdBusy || undefined}
+                                          title={
+                                            cvCaps.mdAvailable
+                                              ? cvOutcome.downloadQualityTag
+                                                ? `Download Markdown (${cvOutcome.downloadQualityTag})`
+                                                : undefined
+                                              : cvCaps.mdUnavailableReason
+                                          }
+                                          aria-describedby={
+                                            [
+                                              cvDownloadErrorId,
+                                              !cvCaps.mdAvailable ? unavailableNoteId : downloadQualityNoteId,
+                                            ]
+                                              .filter(Boolean)
+                                              .join(" ") || undefined
+                                          }
+                                          aria-label={
+                                            cvCaps.mdAvailable
+                                              ? `MD download for ${jobTitle}`
+                                              : `MD unavailable for ${jobTitle}`
+                                          }
                                         >
-                                          Regenerate CV
+                                          MD
                                         </button>
+                                        <button
+                                          type="button"
+                                          className="small-action"
+                                          onClick={() => handleDownloadCvArchive(item)}
+                                          disabled={!cvCaps.zipAvailable || zipBusy}
+                                          aria-busy={zipBusy || undefined}
+                                          title={
+                                            cvCaps.zipAvailable
+                                              ? cvOutcome.downloadQualityTag
+                                                ? `Download ZIP archive (${cvOutcome.downloadQualityTag})`
+                                                : undefined
+                                              : cvCaps.zipUnavailableReason
+                                          }
+                                          aria-describedby={
+                                            [
+                                              cvDownloadErrorId,
+                                              !cvCaps.zipAvailable ? unavailableNoteId : downloadQualityNoteId,
+                                            ]
+                                              .filter(Boolean)
+                                              .join(" ") || undefined
+                                          }
+                                          aria-label={
+                                            cvCaps.zipAvailable
+                                              ? `ZIP archive for ${jobTitle}`
+                                              : `ZIP unavailable for ${jobTitle}`
+                                          }
+                                        >
+                                          ZIP
+                                        </button>
+                                        {cvCaps.retryPdfAvailable && (
+                                          <button
+                                            type="button"
+                                            className="small-action small-action-secondary"
+                                            data-retry-pdf-job={item.run_job_id}
+                                            onClick={() => handleRetryPdf(item)}
+                                            disabled={retryingPdf}
+                                            aria-busy={retryingPdf || undefined}
+                                            title="Retry PDF rendering from stored Markdown without regenerating CV content"
+                                            aria-describedby={pdfRetryErrorId ?? unavailableNoteId}
+                                            aria-label={
+                                              retryingPdf
+                                                ? `Retrying PDF for ${jobTitle}`
+                                                : `Retry PDF for ${jobTitle}`
+                                            }
+                                          >
+                                            {retryingPdf ? "Retrying PDF..." : "Retry PDF"}
+                                          </button>
+                                        )}
+                                        {cvCaps.regenerateAvailable && (
+                                          <button
+                                            type="button"
+                                            className="small-action small-action-secondary"
+                                            onClick={() => handleOpenRegenerate(item)}
+                                            aria-label={`Regenerate CV for ${jobTitle}`}
+                                          >
+                                            Regenerate CV
+                                          </button>
+                                        )}
+                                        {cvCaps.generateAvailable && (
+                                          <button
+                                            type="button"
+                                            className="small-action small-action-secondary"
+                                            onClick={() => handleOpenManualGenerate(item)}
+                                            aria-label={`Generate CV for ${jobTitle}`}
+                                          >
+                                            Generate CV
+                                          </button>
+                                        )}
+                                      </div>
+                                      <div
+                                        className="job-action-availability"
+                                        data-cv-artifacts={`md:${mdAvailabilityState},pdf:${pdfAvailabilityState},zip:${zipAvailabilityState}`}
+                                      >
+                                        API artifacts: MD {mdAvailabilityState} · PDF {pdfAvailabilityState} · ZIP {zipAvailabilityState}
+                                      </div>
+                                      {cvDownloadError && (
+                                        <div id={cvDownloadErrorId} className="job-action-retry-error" role="alert">
+                                          {cvDownloadError}
+                                        </div>
                                       )}
-                                    </div>
+                                      {pdfRetryError && (
+                                        <div id={pdfRetryErrorId} className="job-action-retry-error" role="alert">
+                                          {pdfRetryError}
+                                        </div>
+                                      )}
+                                      {downloadQualityNote && (
+                                        <div id={downloadQualityNoteId} className="job-action-quality-note">
+                                          {downloadQualityNote}
+                                        </div>
+                                      )}
+                                      {unavailableNote && (
+                                        <div id={unavailableNoteId} className="job-action-unavailable-note">
+                                          {unavailableNote}
+                                        </div>
+                                      )}
+                                    </>
                                   )}
                                 </div>
                               </td>
@@ -1578,7 +2752,11 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
                               <td>{renderJobAttributes(item)}</td>
                               <td>{renderSkillChips(item)}</td>
                               <td>
-                                <PipelineOutcome item={item} showReviewTag />
+                                <PipelineOutcome
+                                  item={item}
+                                  showReviewTag
+                                  mode={stageFilter === "cv-generation" ? "cv-generation" : "default"}
+                                />
                               </td>
                             </tr>
                           );
@@ -1684,133 +2862,38 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
           <EventConsole
             events={events}
             isLive={isPollingActive}
-            onRefresh={pollEvents}
+            onRefresh={() => {
+              void pollEvents(undefined, eventsSessionRef.current);
+            }}
             runId={run.run_id}
             onDownloadDebugBundle={run.debug_bundle?.status === "available" ? handleDownloadDebugBundle : undefined}
+            loading={eventsLoading}
+            hasLoaded={eventsHasLoaded}
+            error={eventsError}
+            refreshing={eventsRefreshing}
+            onRetry={() => {
+              if (eventsHasLoadedRef.current) {
+                void pollEvents(undefined, eventsSessionRef.current);
+              } else {
+                void loadRecentEvents({ isInitial: true, session: eventsSessionRef.current });
+              }
+            }}
+            hasMoreBefore={hasMoreBefore}
+            loadingOlder={loadingOlderEvents}
+            olderError={olderEventsError}
+            onLoadOlder={() => {
+              void loadOlderEvents();
+            }}
+            totalCount={eventsTotalCount}
+            pendingRecoveryCount={pendingRecoveryCount}
+            integrityConflicts={integrityConflictsCount}
+            recoveringEvents={recoveringEvents}
+            onRecoverEvents={() => {
+              void recoverPendingEvents(eventsSessionRef.current, { force: true });
+            }}
           />
         </div>
       </details>
-
-      {/* CV Preview Dialog */}
-      <Dialog
-        open={previewOpen}
-        onClose={() => setPreviewOpen(false)}
-        title={previewTitle || "CV Preview"}
-        description="Review generated content without downloading a file."
-        footer={
-          <Button variant="primary" onClick={() => setPreviewOpen(false)}>
-            Close
-          </Button>
-        }
-      >
-        {previewLoading && <LoadingState message="Loading CV preview..." />}
-        {previewError && <div className="notice error">{previewError}</div>}
-        {!previewLoading && !previewError && (
-          <pre
-            style={{
-              padding: 16,
-              background: "var(--surface-2)",
-              border: "1px solid var(--border)",
-              borderRadius: "var(--radius-md)",
-              fontFamily: "var(--font-mono)",
-              fontSize: 13,
-              whiteSpace: "pre-wrap",
-              maxHeight: "60vh",
-              overflowY: "auto",
-            }}
-          >
-            {previewContent}
-          </pre>
-        )}
-      </Dialog>
-
-      <Dialog
-        open={cvReviewJob !== null}
-        onClose={() => setCvReviewJob(null)}
-        title={cvReviewJob ? `CV Review · ${cvReviewJob.title || "Job"}` : "CV Review"}
-        description="Backend-owned lifecycle, uncertainty, and final-artifact evidence."
-        footer={<Button variant="primary" onClick={() => setCvReviewJob(null)}>Close</Button>}
-      >
-        {cvReviewLoading && <LoadingState message="Loading CV review..." />}
-        {cvReviewError && <div className="notice error" role="alert">{cvReviewError}</div>}
-        {!cvReviewLoading && cvReview && (
-          <div style={{ display: "grid", gap: 12 }}>
-            <div role="status" aria-live="polite"><strong>Status: </strong>{cvReview.status.replaceAll("_", " ")}</div>
-            {cvReview.final_artifact_evidence && (
-              <div role="status" aria-label="Final artifact proof">
-                <strong>Final artifact: </strong>
-                {hasVerifiedNativeOnePageRender(cvReview.final_artifact_evidence, {
-                  artifactVersionId: cvReview.cv_version_id,
-                  contentChecksum: cvReview.cv_version?.content_checksum,
-                })
-                  ? "verified · 1 page · native render passed"
-                  : "proof unavailable or not accepted"}
-              </div>
-            )}
-            {cvReview.uncertainties.length > 0 && (
-              <section aria-label="Qualification evidence">
-                <strong>Qualification evidence</strong>
-                <ul style={{ margin: "6px 0 0", paddingLeft: 20 }}>
-                  {cvReview.uncertainties.map((uncertainty, index) => (
-                    <li key={uncertainty.uncertainty_id || `${uncertainty.resolution_key}-${index}`}>
-                      <label style={{ display: "grid", gap: 4 }}>
-                        <span style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
-                          <input
-                            type="radio"
-                            name="cv-review-uncertainty"
-                            checked={uncertainty.uncertainty_id === cvReviewUncertaintyId}
-                            disabled={uncertainty.is_actionable === false}
-                            onChange={() => {
-                              setCvReviewUncertaintyId(uncertainty.uncertainty_id || null);
-                              setCvReviewAnswer("");
-                            }}
-                          />
-                          <strong>{uncertainty.affected_fact || uncertainty.qualifier || "Unresolved requirement"}</strong>
-                        </span>
-                        <span>{uncertainty.question || uncertainty.message || "Question unavailable"}</span>
-                        {uncertainty.is_actionable === false && (
-                          <span role="status" style={{ color: "var(--muted)" }}>
-                            Resolved: {uncertainty.resolution_status || uncertainty.resolution_action || "read-only"}
-                          </span>
-                        )}
-                        {uncertainty.recommended_disposition && (
-                          <span style={{ color: "var(--muted)" }}>Recommended: {uncertainty.recommended_disposition}</span>
-                        )}
-                      </label>
-                    </li>
-                  ))}
-                </ul>
-              </section>
-            )}
-            {((cvReview.uncertainties.find((item) => item.uncertainty_id === cvReviewUncertaintyId)?.allowed_actions)
-              || getPendingCvReviewUncertainty(cvReview.uncertainties)?.allowed_actions
-              || cvReview.allowed_actions).includes("RESOLVE_WITH_ANSWER") && (
-              <Field
-                label="Answer"
-                value={cvReviewAnswer}
-                onChange={(event) => setCvReviewAnswer(event.target.value)}
-                placeholder="Provide evidence-backed answer"
-                disabled={cvReviewSubmitting}
-              />
-            )}
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-              {(cvReview.uncertainties.find((item) => item.uncertainty_id === cvReviewUncertaintyId)?.allowed_actions
-                || getPendingCvReviewUncertainty(cvReview.uncertainties)?.allowed_actions
-                || cvReview.allowed_actions).map((action) => (
-                <Button
-                  key={action}
-                  variant={action === "OVERRIDE_BLOCK" ? "danger" : "secondary"}
-                  onClick={() => handleCvReviewAction(action)}
-                  loading={cvReviewSubmitting}
-                  disabled={cvReviewSubmitting}
-                >
-                  {action === "RESOLVE_WITH_ANSWER" ? "Resolve with answer" : action === "CONFIRM_OMIT" ? "Confirm omit" : "Override block"}
-                </Button>
-              ))}
-            </div>
-          </div>
-        )}
-      </Dialog>
 
       {/* CV Regenerate Prompt Dialog */}
       <Dialog
@@ -1835,6 +2918,51 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
             placeholder="Focus on data engineering and Python architecture experience..."
             value={regeneratePrompt}
             onChange={(e) => setRegeneratePrompt(e.target.value)}
+          />
+        </div>
+      </Dialog>
+
+      {/* Manual Stage 7 CV Generation Dialog (outside final Top N) */}
+      <Dialog
+        open={manualGenerateJob !== null}
+        onClose={() => setManualGenerateJob(null)}
+        title={manualGenerateJob ? "Generate CV for " + manualGenerateJob.title : "Generate CV"}
+        description={
+          manualGenerateJob
+            ? `Runs Stage 7 CV generation directly for rank #${
+                manualGenerateJob.final_rank ?? manualGenerateJob.baseline_rank ?? "?"
+              }${
+                manualGenerateJob.final_top_n ? ` (outside Top ${manualGenerateJob.final_top_n})` : ""
+              }. Authoritative AI score and ranking order stay unchanged.`
+            : undefined
+        }
+        footer={
+          <div style={{ display: "flex", gap: 10, justifyContent: "flex-end", width: "100%" }}>
+            <Button variant="secondary" onClick={() => setManualGenerateJob(null)} disabled={manualGenerating}>
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              onClick={handleConfirmManualGenerate}
+              disabled={!manualGenerateReason.trim() || manualGenerating}
+              loading={manualGenerating}
+            >
+              Generate CV
+            </Button>
+          </div>
+        }
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <label htmlFor="manualCvReasonInput" style={{ fontWeight: 600, fontSize: 13 }}>
+            Reason for manual selection (required)
+          </label>
+          <textarea
+            id="manualCvReasonInput"
+            rows={3}
+            placeholder="Explain why you want a tailored CV for this job outside Top N..."
+            value={manualGenerateReason}
+            onChange={(e) => setManualGenerateReason(e.target.value)}
+            style={{ width: "100%", padding: 8, borderRadius: 6, border: "1px solid var(--border)" }}
           />
         </div>
       </Dialog>
@@ -1889,11 +3017,6 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
         </div>
       </Dialog>
 
-      <FitEvidenceDrawer
-        job={inspectingJob}
-        open={inspectingJob !== null}
-        onClose={() => setInspectingJob(null)}
-      />
     </div>
   );
 };

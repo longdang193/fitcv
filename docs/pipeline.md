@@ -14,9 +14,9 @@ explains:
 
 # Pipeline
 
-Stage order:
-
-`normalize -> enrich -> rule_filter -> shortlist -> ranking -> cv_analysis -> cv_generation`
+Current runs use one workflow: `normalize -> enrich -> rule_filter -> shortlist -> ranking -> cv_generation`.
+Historical CV Analysis artifacts remain readable and are not rewritten; continuation
+from an older checkpoint uses the current workflow.
 
 This page is a cross-cutting summary of runtime behavior and ownership.
 
@@ -29,8 +29,7 @@ Input jobs contract and normalization: [job-data-input.md](job-data-input.md).
 - `rule_filter`: evaluate symmetric location/language factors, project policy modes, and apply deterministic gating before expensive steps
 - `shortlist`: strategy-controlled admission; `legacy_retrieval_v1` keeps retrieval admission, while `core_pareto_evidence_v1` assesses job-specific requirement coverage, builds core Pareto fronts, and applies deterministic evidence tie-breaking
 - `ranking`: authoritative fit scoring and decision labels
-- `cv_analysis`: one canonical per-job analyzer owns evidence selection, gap, fit-gate, reuse validity, and generation readiness; pipeline owns batch invocation, persistence, and observations
-- `cv_generation`: one canonical `generate_from_analysis` contract owns fingerprints, reuse validity, structured generation, validation, repair, acceptance/review meaning, and result shape; pipeline persists canonical `accepted` results only
+- `cv_generation`: consumes authoritative Ranking handoffs, prepares optional evidence, and runs the LangGraph Researcher → Composer → Validator workflow; fit labels and optional evidence are advisory, while identity, provenance, and evidence attribution remain validated
 
 ### Experience Evidence Strictness
 
@@ -40,7 +39,7 @@ for professional context; it does not change hard eligibility filters or the
 authority of `requirement_coverage`.
 
 - `loose` can route a concrete project capability into CV analysis as a
-  `stretch` recommendation when a professional qualifier is not proven.
+  advisory fit recommendation when a professional qualifier is not proven.
 - `full` preserves the baseline behavior: a project can directly support the
   requirement it demonstrates, while commercial, production, duration, or
   ownership claims remain unverified unless evidenced.
@@ -69,14 +68,24 @@ Ranking owns the immutable `ranking_cv_handoff_v1` for each ranked job. The
 handoff is persisted at
 `stage_transition_artifacts_json.artifacts.stages.ranking.ranking_cv_handoff`
 and includes canonical job identity, qualifiers, baseline rank and score, score
-state, evidence IDs, confirmed gaps/unknowns, candidate-profile revision, ranking
-versions, source provenance, and `handoff_fingerprint`.
+state, evidence IDs, confirmed gaps/unknowns, candidate-profile revision (using
+`checksum:<canonical_candidate_checksum>` fallback when explicit `revision` is
+omitted), ranking versions, source provenance, and `handoff_fingerprint`.
 
-CV analysis consumes the matching persisted handoff at the worker boundary. A
-valid handoff fingerprint participates in analysis reuse identity; a checksum
-mismatch fails closed. Runs without a ranking handoff retain compatibility with
-the historical reconstruction path, while new complete ranking artifacts are not
-silently overwritten by current ranking defaults.
+CV generation consumes the matching persisted handoff directly from Ranking
+without a separate CV Analysis stage or fit-classification gate, admitting only
+validly AI-scored jobs within configured `final_top_n` in canonical AI order
+while restoring job-specific canonical evidence IDs, clauses, and qualifiers omitted
+from bounded Ranking prompts. Missing attributable candidate claim facts yield an
+item-level insufficient-evidence failure (`insufficient_attributable_evidence`)
+without fabricating unsupported claims or suppressing unrelated jobs. Outside-cutoff
+manual generation honors persisted `final_rank` and the accepted `final_top_n`
+snapshot, separates artifact persistence failures (`artifact_persistence_failed`)
+from immutable lifecycle persistence failures (`lifecycle_persistence_failed` /
+`lifecycle_unresolved`), and emits worker success events only when both generation
+and terminal lifecycle persistence succeed. Non-valid ranking states
+(`shortlisted_not_scored`, `ranking_unavailable`, `unscored`, `invalid`,
+`scoring_failed`) project distinctly in API and UI views and never render as passed.
 
 ### CV Lifecycle and Rendering
 
@@ -151,9 +160,9 @@ broader reviewed labels.
 - targeted repair replaces only requested structured section keys, then renders and validates the complete merged CV once; unknown section keys fail closed.
 - requirement support is annotated once per retrieval bundle and reused by channel selection, recovery, export, and diagnostics.
 
-### CV-analysis Retrieval Diagnostics
+### CV Evidence Retrieval Diagnostics
 
-- `cv_analysis.semantic_alignment.enabled` controls CV-analysis channel scoring only; it does not change shortlist embedding behavior
+- `cv_analysis.semantic_alignment.enabled` controls optional evidence channel scoring only; it does not change shortlist embedding behavior or create a CV Analysis stage
 - when enabled, diagnostics identify actual backend, model revision, preprocessing version, dimension, and contract fingerprint
 - shortlist retrieval defaults to `sqlite_deterministic_local`; multilingual `sentence_transformers` is optional and benchmark-only unless separately configured
 - embedding cache identity includes backend contract, model revision, preprocessing version, and dimension; changed contracts invalidate SQLite reuse
@@ -308,12 +317,51 @@ Phase 2 requests vector retrieval and preserves that requested strategy in diagn
 `pipeline.shortlist_strategy` is independent from `pipeline.retrieval_strategy`.
 The production default is `core_pareto_evidence_v1`; it retains all
 evaluation-pool rows in the admission ledger and admits at most 50. Retrieval
-finds candidate evidence only; it does not decide admission. Each decision
-records `shortlist_strategy`, `eligibility_policy`, `policy_version`,
-`evaluation_pool_id`, `assessment_fingerprint`, `pareto_front`,
-`admission_rank`, `coverage`, and the admission or exclusion reason. Use
+relevance finds candidate evidence only; it does not establish candidate support
+or decide admission. Each decision records `shortlist_strategy`,
+`eligibility_policy`, `policy_version`, `evaluation_pool_id`,
+`assessment_fingerprint`, `pareto_front`, `support_tier`, `admission_rank`,
+`coverage`, and the admission or exclusion reason (`pareto_front_<n>`,
+`capacity_exceeded`, or `hard_screening_exclusion`). Use
 `query_shortlist_admission_decisions()` for complete admitted and non-admitted
 operator records; bounded stage samples remain diagnostic only.
+
+Coverage uses `S` for verified qualified support, `P` for attributable partial
+fulfillment, missing qualifiers (such as academic or project evidence for
+professional or duration qualifiers, recorded in `unmet_qualifiers`), or
+verified transferable support, `E` only for an occurrence-matched no-support
+result with explicit review provenance (`reviewed=true` or equivalent
+completed `review_status`), and `U` when assessment is missing, unresolved,
+failed, or `relevant_unverified`. Lexical/semantic relevance cannot upgrade `U`
+or overwrite verified, partial, qualifier-failed, or contradicted states.
+
+Canonical concepts are kept separate from job-specific JD occurrences: each
+clause occurrence preserves its source wording, `AND`/`OR` compound structure,
+and material qualifiers (`unmet_child_ids` / `unmet_parts`), and multiple
+attributable evidence facts combine against that single occurrence without
+inflating the coverage denominator or leaking across conflicting qualified
+identities.
+
+Unresolved `U` occurrences expose `unknown_classification` and `retry_reason`:
+only retryable failures or incomplete supported-assessor runs with remaining
+attempt budget (`retryable_failure`, `retryable_unassessed`, `retryable_pending`)
+are `retry_eligible=true` for bounded reassessment (`max_attempts=2` default),
+which re-enters selection without expanding admission capacity. Structural
+categories without a supported assessor (`structurally_unassessed`,
+`unsupported_assessor`), `relevant_unverified` items without a retryable
+failure, `legacy_unreviewed` items missing review provenance, and
+`attempt_budget_exhausted` items remain `U` with `retry_eligible=false`.
+
+After authoritative Screening hard exclusions (`hard_screening_exclusion`) and
+applicable bounded reassessment, global capacity admission orders eligible jobs
+by `support_tier` (`positive_support` for core `S`/`P` -> `unresolved` for core
+`U` -> `reviewed_no_support` for reviewed core `E`), then `pareto_front`, then
+deterministic evidence tie-breakers (`evidence_validity_provenance`,
+`confirmed_critical_gaps`, `preferred` ratio, `canonical_job_identity`),
+preserving original `pareto_front` diagnostics and `N/A` category masks. The
+complete admission ledger preserves `capacity_exceeded`, rank, policy identity,
+and raw-hit presence so capacity exclusion is distinguishable from a retrieval
+miss.
 
 `pipeline.shortlist_shadow_enabled` records a comparison without changing the
 legacy downstream shortlist. Shadow retrieval and requirement-aware assessment
@@ -366,7 +414,7 @@ strategy.
 
 Phase 3 uses one path for every admissible scored job:
 
-`holistic AI scalar -> baseline_fit -> baseline_fit_label -> global baseline_rank -> Final Top 15`
+`holistic AI scalar -> baseline_fit -> baseline_fit_label -> global baseline_rank -> configured Final Top N (default 15)`
 
 - `config/policy/ranking.yaml` owns one exact, versioned policy; production accepts only `holistic_ai_only`
 - AI scoring emits `ai_score` plus diagnostics; model-authored labels have no ranking authority
@@ -381,6 +429,8 @@ Phase 3 uses one path for every admissible scored job:
 - checkpoint schema remains v1; centralized adapters read old ranking aliases and reject canonical/legacy conflicts
 - stage-transition artifacts use v8 and preserve full-run/resume parity
 - CV analysis consumes persisted baseline truth only; gap findings, vector evidence, and AI diagnostics do not override ranking qualification
+- A user may manually start Stage 7 for a validly scored job outside Final Top N with a recorded reason; this does not change score, rank, or the canonical ranking order
+- Stage 7 readiness uses usable source JD text and attributable candidate evidence; the enrichment `description_complete` flag is diagnostic and does not block generation
 
 ## CV validation diagnostics and finalization
 

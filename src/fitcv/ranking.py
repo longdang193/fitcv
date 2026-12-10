@@ -20,7 +20,12 @@ from typing import Any
 
 from fitcv.candidate import canonicalize_role_title, infer_role_family
 from fitcv.preference_policy import ResolvedPreferencePolicy, project_personalized_score
-from fitcv.ranking_contract import SCORE_STATUS_VALID, STRUCTURED_FACTOR_IDS, normalize_score_state
+from fitcv.ranking_contract import (
+    AI_ONLY_RANKING_ORDER_VERSION,
+    SCORE_STATUS_VALID,
+    STRUCTURED_FACTOR_IDS,
+    normalize_score_state,
+)
 from fitcv.semantic_snapshot import compile_semantic_policy, resolve_semantic_value
 
 SUPPORTED_RANKING_FEATURES = STRUCTURED_FACTOR_IDS
@@ -349,6 +354,11 @@ def rank_jobs(
             str(j.get("job_url") or ""),
         ),
     )
+    preference_policy = (
+        None
+        if ranking_order_version == AI_ONLY_RANKING_ORDER_VERSION
+        else resolved_preference_policy
+    )
 
     for index, job in enumerate(sorted_jobs, start=1):
         job["baseline_rank"] = index
@@ -360,15 +370,15 @@ def rank_jobs(
         raw_score = baseline_fit
         display_score = baseline_fit
         clipped = False
-        if resolved_preference_policy is not None:
+        if preference_policy is not None:
             embedding = job.get("normalized_embedding")
-            if not isinstance(embedding, list) and any(resolved_preference_policy.preference_vector):
+            if not isinstance(embedding, list) and any(preference_policy.preference_vector):
                 raise ValueError("ranking row requires normalized_embedding for personalization")
             if isinstance(embedding, list):
                 projection = project_personalized_score(
-                    runtime_contract=resolved_preference_policy.runtime_contract,
+                    runtime_contract=preference_policy.runtime_contract,
                     baseline_fit=baseline_fit,
-                    preference_vector=resolved_preference_policy.preference_vector,
+                    preference_vector=preference_policy.preference_vector,
                     normalized_embedding=tuple(float(value) for value in embedding),
                 )
                 residual = projection.preference_residual
@@ -380,21 +390,21 @@ def rank_jobs(
         job["personalized_display_score"] = display_score
         job["score_was_clipped"] = clipped
         job["preference_policy_snapshot_id"] = (
-            resolved_preference_policy.policy_snapshot_id if resolved_preference_policy else None
+            preference_policy.policy_snapshot_id if preference_policy else None
         )
         job["preference_vector_fingerprint"] = (
-            resolved_preference_policy.preference_vector_fingerprint
-            if resolved_preference_policy
+            preference_policy.preference_vector_fingerprint
+            if preference_policy
             else None
         )
         job["preference_runtime_contract_fingerprint"] = (
-            resolved_preference_policy.runtime_contract.runtime_contract_fingerprint
-            if resolved_preference_policy
+            preference_policy.runtime_contract.runtime_contract_fingerprint
+            if preference_policy
             else None
         )
         job["preference_policy_resolution_status"] = (
-            resolved_preference_policy.resolution_status
-            if resolved_preference_policy
+            preference_policy.resolution_status
+            if preference_policy
             else "zero_residual_no_active"
         )
 

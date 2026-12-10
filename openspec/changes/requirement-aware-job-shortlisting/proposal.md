@@ -2,7 +2,7 @@
 
 ## Why
 
-FitCV currently admits jobs through bounded vector/lexical retrieval before requirement-specific candidate evidence is evaluated. A relevant job can therefore be excluded because its strongest match is contained in a specific responsibility, project, or qualified requirement rather than the compressed global retrieval query. The existing downstream evidence and requirement-coverage contracts already provide reusable grounding primitives, so the smallest safe change is to replace only the shortlist admission policy while preserving later ranking, analysis, generation, persistence, and inspection behavior.
+FitCV currently admits jobs through bounded vector/lexical retrieval before requirement-specific candidate evidence is evaluated. A relevant job can therefore be excluded because its strongest match is contained in a specific responsibility, project, or qualified requirement rather than the compressed global retrieval query. The existing downstream evidence and requirement-coverage contracts already provide reusable grounding primitives, so the smallest safe change is to replace only the shortlist admission policy while preserving later ranking, analysis, generation, persistence, and inspection behavior. A later production run exposed false-negative paths in the promoted selector: two jobs passed hard filters but were cut before AI scoring, while unassessed duty requirements and incomplete coverage masks distorted the capacity order.
 
 ## What Changes
 
@@ -16,10 +16,15 @@ FitCV currently admits jobs through bounded vector/lexical retrieval before requ
 - Add a versioned shortlist strategy and explainable coverage/admission/exclusion fields so old and new decisions remain inspectable during migration.
 - Run the new selector in shadow mode against a shared recall-safe evaluation pool while preserving the legacy production eligibility policy and recording its exclusions separately. Promote only when evidence correctness, permitted unknown rate, exact determinism, Recall@50, latency, and estimated cost all pass documented thresholds.
 - Do not treat missing evidence as proof that a candidate lacks the skill, and do not turn uncertain metadata into a hard rejection unless the rule is a confirmed hard constraint.
+- Assess education, languages, qualifications/certifications, skills, responsibilities, and technical requirements through the appropriate existing evidence mechanisms; represent structurally unassessed requirements as unknown rather than completed no-support.
+- Distinguish duplicate extraction of the same authoritative source occurrence from distinct repeated clauses, preserve source-backed qualifiers, and avoid inflating coverage denominators with duplicate extraction records.
+- Make partial and transferable support a positive but distinct shortlist signal from completed no-support, while keeping assessment-unknown separate and avoiding unmeasured numeric weights.
+- Prevent an incomplete active-core mask from granting earlier capacity priority solely through Pareto incomparability; preserve `N/A` without converting it to zero or full coverage.
+- Preserve the shortlist's actual exclusion reason, rank, and policy identity through operator-facing run data and exports.
 
 ## Scope of this refinement
 
-This refinement is limited to functional correctness of requirement-aware shortlist composition: occurrence isolation, compound-clause semantics and provenance, clause-level `S/P/E/U` coverage, canonical Pareto overflow ordering, bounded admission, and decision traceability. It does not authorize promotion-readiness, Recall@50, latency, cost, shadow-rollout, or production-switch validation; those remain separate follow-up work under the existing rollout requirements.
+This refinement covers functional correctness and measured recall of requirement-aware shortlist composition: occurrence isolation, complete category assessment, compound-clause semantics and provenance, clause-level `S/P/E/U` coverage, active-mask-safe Pareto overflow ordering, bounded admission, and faithful decision traceability. The separately tracked frozen-pool Recall@50, evidence-correctness, latency, cost, and shadow-evaluation gates remain required; this run is diagnostic evidence, not a promotion benchmark.
 
 ## Capabilities
 

@@ -25,9 +25,9 @@ _REVISION_KEYS = (
 )
 
 _FIRST_AFFECTED_STAGE = {
-    "handoff_fingerprint": "cv_analysis",
+    "handoff_fingerprint": "cv_generation",
     "contract_revision": "shortlist",
-    "policy_revision": "cv_analysis",
+    "policy_revision": "cv_generation",
     "profile_revision": "enrich",
     "jd_revision": "shortlist",
     "requirement_contract_revision": "shortlist",
@@ -118,7 +118,7 @@ def decide_resume_invalidation(
         _first_value(contract.get("analysis_status"), contract.get("status")) or ""
     ).strip()
     if legacy_status in {"skipped_fit_gate", "blocked_by_reranker_fit"} and contract.get("valid_current_handoff", True):
-        boundary = "cv_analysis"
+        boundary = "cv_generation"
         return {
             "status": "recompute",
             "decision_owner": "stage7_policy",
@@ -208,12 +208,17 @@ def decide_resume_invalidation(
         }
 
     if contract.get("display_metadata_changed"):
+        metadata_dependent_stages = [
+            stage
+            for stage in contract.get("metadata_dependent_stages") or []
+            if stage in PIPELINE_STAGE_SEQUENCE
+        ]
         return {
             "status": "metadata_refresh",
             "decision_owner": "active_contract",
             "resume_boundary": _first_value(contract.get("next_stage"), contract.get("current_stage")),
             "restart_boundary": None,
-            "invalidated_stages": list(contract.get("metadata_dependent_stages") or []),
+            "invalidated_stages": metadata_dependent_stages,
             "reason_code": "display_metadata_changed_only",
             "terminal": False,
             "retryable": False,

@@ -6,6 +6,8 @@ import {
   RunJobItem,
   RunEventsPage,
   RunEventRecord,
+  RunReconcileResult,
+  RunEventRecoveryResult,
   DeleteArchivedRunsPreview,
   RunLifecycle,
   RunsPaginationMeta,
@@ -225,15 +227,36 @@ export async function fetchRunJobs(
   };
 }
 
+export interface FetchRunEventsOptions {
+  cursor?: string | null;
+  limit?: number;
+  direction?: "after" | "before";
+  signal?: AbortSignal;
+}
+
 export async function fetchRunEvents(
   runId: string,
-  cursor?: string | null,
-  limit = 100,
-  signal?: AbortSignal
+  cursorOrOptions?: string | null | FetchRunEventsOptions,
+  limitArg = 100,
+  signalArg?: AbortSignal
 ): Promise<RunEventsPage> {
+  const opts: FetchRunEventsOptions =
+    cursorOrOptions !== null && typeof cursorOrOptions === "object"
+      ? cursorOrOptions
+      : {
+          cursor: cursorOrOptions,
+          limit: limitArg,
+          signal: signalArg,
+        };
+  const cursor = opts.cursor ?? null;
+  const limit = opts.limit ?? limitArg ?? 100;
+  const direction = opts.direction;
+  const signal = opts.signal ?? signalArg;
+
   const query = new URLSearchParams();
   if (cursor) query.set("cursor", cursor);
   if (limit) query.set("limit", String(limit));
+  if (direction === "before") query.set("direction", "before");
 
   const qs = query.toString();
   const path = `/runs/${encodeURIComponent(runId)}/events${qs ? `?${qs}` : ""}`;
@@ -245,6 +268,14 @@ export async function fetchRunEvents(
   if (!data || !Array.isArray(data.data) || !meta) throw new Error("Invalid events response.");
   if (
     (meta.next_cursor !== null && meta.next_cursor !== undefined && typeof meta.next_cursor !== "string") ||
+    (meta.before_cursor !== null && meta.before_cursor !== undefined && typeof meta.before_cursor !== "string") ||
+    (meta.after_cursor !== null && meta.after_cursor !== undefined && typeof meta.after_cursor !== "string") ||
+    (meta.has_more_before !== undefined && typeof meta.has_more_before !== "boolean") ||
+    (meta.has_more_after !== undefined && typeof meta.has_more_after !== "boolean") ||
+    (meta.pending_recovery_count !== undefined &&
+      (typeof meta.pending_recovery_count !== "number" ||
+        !Number.isInteger(meta.pending_recovery_count) ||
+        meta.pending_recovery_count < 0)) ||
     typeof meta.total_count !== "number" ||
     !Number.isInteger(meta.total_count) ||
     typeof meta.integrity_conflicts !== "number" ||
@@ -256,8 +287,64 @@ export async function fetchRunEvents(
   return {
     events: data.data as RunEventRecord[],
     next_cursor: (meta.next_cursor as string | null) ?? null,
+    before_cursor: (meta.before_cursor as string | null) ?? null,
+    after_cursor: (meta.after_cursor as string | null) ?? null,
+    has_more_before: Boolean(meta.has_more_before),
+    has_more_after: Boolean(meta.has_more_after),
+    pending_recovery_count:
+      typeof meta.pending_recovery_count === "number" ? meta.pending_recovery_count : 0,
     integrity_conflicts: meta.integrity_conflicts,
     total_count: meta.total_count,
+  };
+}
+
+export async function reconcileRun(
+  runId: string,
+  signal?: AbortSignal
+): Promise<RunReconcileResult> {
+  const path = `/runs/${encodeURIComponent(runId)}/reconcile`;
+  const res = signal
+    ? await apiClient.post<{ data: PipelineRunResource; meta?: { reconciliation?: string } }>(
+        path,
+        undefined,
+        { signal }
+      )
+    : await apiClient.post<{ data: PipelineRunResource; meta?: { reconciliation?: string } }>(path);
+  const payload = isRecord(res.data) ? res.data : null;
+  if (!payload || !isRecord(payload.data)) {
+    throw new Error("Invalid reconcile response.");
+  }
+  const meta = isRecord(payload.meta) ? payload.meta : null;
+  return {
+    run: payload.data as unknown as PipelineRunResource,
+    reconciliation: typeof meta?.reconciliation === "string" ? meta.reconciliation : "checked",
+  };
+}
+
+export async function recoverRunEvents(
+  runId: string,
+  signal?: AbortSignal
+): Promise<RunEventRecoveryResult> {
+  const path = `/runs/${encodeURIComponent(runId)}/events/recover`;
+  const res = signal
+    ? await apiClient.post<{ data: RunEventRecoveryResult }>(path, undefined, { signal })
+    : await apiClient.post<{ data: RunEventRecoveryResult }>(path);
+  const payload = isRecord(res.data) ? res.data : null;
+  const data: Record<string, unknown> | null =
+    payload && isRecord(payload.data) ? payload.data : payload;
+  if (
+    !data ||
+    typeof data.recovered !== "number" ||
+    typeof data.pending !== "number"
+  ) {
+    throw new Error("Invalid event recovery response.");
+  }
+  return {
+    recovered: data.recovered,
+    pending: data.pending,
+    diagnostics: Array.isArray(data.diagnostics)
+      ? (data.diagnostics as Array<{ conflict_id?: string; reason?: string }>)
+      : undefined,
   };
 }
 

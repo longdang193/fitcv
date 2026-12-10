@@ -3,8 +3,38 @@ import React, { useState, useEffect, useCallback, useMemo, useRef } from "react"
 import { Button, LoadingState, ErrorState } from "../../components";
 import { apiClient } from "../../lib/api-client";
 import { notificationStore } from "../../lib/notifications";
-import { PipelineSectionId } from "./types";
+import { PipelineFieldDef, PipelineSectionId } from "./types";
 import { PIPELINE_SECTIONS, buildFallbackDefaults } from "./sections-def";
+
+export function normalizePipelineSectionId(sectionId?: PipelineSectionId): PipelineSectionId {
+  if (sectionId === "cv-analysis") return "cv-generation";
+  return sectionId || "overview";
+}
+
+export function validatePipelineSettingField(field: PipelineFieldDef, value: unknown): string | null {
+  if (field.type !== "number") return null;
+  if (value === "" || value === null || value === undefined) {
+    return `${field.label} must be a valid number.`;
+  }
+  const num = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(num)) {
+    return `${field.label} must be a valid number.`;
+  }
+  if (field.integer && !Number.isInteger(num)) {
+    return `${field.label} must be a whole integer.`;
+  }
+  if (field.min !== undefined && num < field.min) {
+    return `${field.label} must be at least ${field.min}.`;
+  }
+  if (field.max !== undefined && num > field.max) {
+    return `${field.label} must be at most ${field.max}.`;
+  }
+  return null;
+}
+
+export function resolveEffectiveCvWorkflowLabel(data: any): string | undefined {
+  return data ? "LangGraph (Researcher → Composer → Validator)" : undefined;
+}
 
 export interface PipelineSettingsDialogProps {
   open: boolean;
@@ -24,11 +54,22 @@ export function isExplicitOfflineOrMock(explicitFlag?: boolean): boolean {
   return false;
 }
 
+export const INCLUDED_SECTIONS_MANAGED_GROUP_KEYS: readonly string[] = [
+  "cv_summary_enabled",
+  "cv_education_enabled",
+  "cv_experience_enabled",
+  "cv_skills_enabled",
+  "cv_certifications_enabled",
+  "cv_projects_enabled",
+  "cv_publications_enabled",
+  "cv_languages_enabled",
+];
+
 function valuesEqual(left: unknown, right: unknown): boolean {
   return Array.isArray(left) || Array.isArray(right) ? JSON.stringify(left) === JSON.stringify(right) : left === right;
 }
 
-function getDirtyChanges(baseValues: Record<string, any>, draftValues: Record<string, any>): Record<string, any> {
+export function getDirtyChanges(baseValues: Record<string, any>, draftValues: Record<string, any>): Record<string, any> {
   const changes: Record<string, any> = {};
   for (const section of PIPELINE_SECTIONS) {
     for (const key of section.ownedKeys) {
@@ -41,6 +82,73 @@ function getDirtyChanges(baseValues: Record<string, any>, draftValues: Record<st
   return changes;
 }
 
+function toUniqueStrings(keys: unknown): string[] {
+  if (!Array.isArray(keys) || keys.length === 0) return [];
+  return [...new Set(keys.map((key) => String(key)))];
+}
+
+/**
+ * Extracts managed setting groups from the backend `/settings/pipeline` schema
+ * projection, falling back to the explicit CV Included Sections group when
+ * schema group metadata is unavailable.
+ */
+export function extractManagedGroupsFromSchema(schema: unknown): string[][] {
+  const groups: string[][] = [];
+  const pages = (schema as any)?.pages;
+  if (Array.isArray(pages)) {
+    for (const page of pages) {
+      const sections = page?.sections;
+      if (!Array.isArray(sections)) continue;
+      for (const section of sections) {
+        const rows = section?.rows;
+        if (!Array.isArray(rows)) continue;
+        for (const row of rows) {
+          if (row?.kind === "manage") {
+            const rowKeys = toUniqueStrings(row.keys);
+            if (rowKeys.length > 0) groups.push(rowKeys);
+          }
+          if (Array.isArray(row?.details_groups)) {
+            for (const detailsGroup of row.details_groups) {
+              const detailKeys = toUniqueStrings(detailsGroup?.keys);
+              if (detailKeys.length > 0) groups.push(detailKeys);
+            }
+          }
+        }
+      }
+    }
+  }
+  return groups.length > 0 ? groups : [[...INCLUDED_SECTIONS_MANAGED_GROUP_KEYS]];
+}
+
+/**
+ * Expands dirty changes with current values for every key in any touched
+ * managed group so `/settings/pipeline` receives complete groups without
+ * submitting unrelated groups or untouched settings.
+ */
+export function buildPipelinePatchChanges(
+  dirtyChanges: Record<string, any>,
+  currentValues: Record<string, any>,
+  managedGroups: readonly (readonly string[])[] = [INCLUDED_SECTIONS_MANAGED_GROUP_KEYS]
+): Record<string, any> {
+  const patchChanges: Record<string, any> = { ...dirtyChanges };
+  const dirtyKeys = new Set(Object.keys(dirtyChanges));
+
+  for (const groupKeys of managedGroups) {
+    if (!groupKeys.some((key) => dirtyKeys.has(key))) {
+      continue;
+    }
+    for (const key of groupKeys) {
+      if (Object.prototype.hasOwnProperty.call(dirtyChanges, key)) {
+        patchChanges[key] = dirtyChanges[key];
+      } else if (currentValues[key] !== undefined) {
+        patchChanges[key] = currentValues[key];
+      }
+    }
+  }
+
+  return patchChanges;
+}
+
 export const PipelineSettingsDialog: React.FC<PipelineSettingsDialogProps> = ({
   open,
   onClose,
@@ -48,7 +156,9 @@ export const PipelineSettingsDialog: React.FC<PipelineSettingsDialogProps> = ({
   initialSection = "overview",
   allowOfflineFallback,
 }) => {
-  const [activeSectionId, setActiveSectionId] = useState<PipelineSectionId>(initialSection);
+  const [activeSectionId, setActiveSectionId] = useState<PipelineSectionId>(() =>
+    normalizePipelineSectionId(initialSection)
+  );
   const [baseValues, setBaseValues] = useState<Record<string, any>>({});
   const [, setLatestServerValues] = useState<Record<string, any>>({});
   const [draftValues, setDraftValues] = useState<Record<string, any>>({});
@@ -67,6 +177,7 @@ export const PipelineSettingsDialog: React.FC<PipelineSettingsDialogProps> = ({
   const baseValuesRef = useRef<Record<string, any>>({});
   const draftValuesRef = useRef<Record<string, any>>({});
   const revisionRef = useRef("");
+  const managedGroupsRef = useRef<string[][]>([[...INCLUDED_SECTIONS_MANAGED_GROUP_KEYS]]);
   const loadedRef = useRef(false);
   const loadRef = useRef({ id: 0, controller: null as AbortController | null });
 
@@ -215,9 +326,17 @@ export const PipelineSettingsDialog: React.FC<PipelineSettingsDialogProps> = ({
       const vals = data.values || {};
       const defs = data.defaults || {};
       const rev = data.revision || "";
+      managedGroupsRef.current = extractManagedGroupsFromSchema(data.schema);
 
       const mergedDefaults = { ...buildFallbackDefaults(), ...defs };
-      const initialValues: Record<string, any> = { ...mergedDefaults, ...vals };
+      const effectiveWorkflowLabel = resolveEffectiveCvWorkflowLabel(data);
+      const initialValues: Record<string, any> = {
+        ...mergedDefaults,
+        ...vals,
+        ...(effectiveWorkflowLabel
+          ? { "cv.workflow.effective_workflow": effectiveWorkflowLabel }
+          : {}),
+      };
 
       const isDirty = Object.keys(getDirtyChanges(baseValuesRef.current, draftValuesRef.current)).length > 0;
       const remoteChanged =
@@ -237,6 +356,7 @@ export const PipelineSettingsDialog: React.FC<PipelineSettingsDialogProps> = ({
       if (request.id !== requestId || err?.name === "AbortError") return;
       if (isExplicitOfflineOrMock(allowOfflineFallback)) {
         const fallback = buildFallbackDefaults();
+        managedGroupsRef.current = [[...INCLUDED_SECTIONS_MANAGED_GROUP_KEYS]];
         setBaseValues(fallback);
         setDraftValues(fallback);
         setLatestServerValues(fallback);
@@ -255,7 +375,7 @@ export const PipelineSettingsDialog: React.FC<PipelineSettingsDialogProps> = ({
     if (open) {
       void loadSettings();
       if (initialSection) {
-        setActiveSectionId(initialSection);
+        setActiveSectionId(normalizePipelineSectionId(initialSection));
       }
     }
     return () => {
@@ -339,6 +459,21 @@ export const PipelineSettingsDialog: React.FC<PipelineSettingsDialogProps> = ({
       return;
     }
 
+    for (const section of PIPELINE_SECTIONS) {
+      for (const grp of section.groups) {
+        for (const field of grp.fields) {
+          if (field.key in dirtyChanges) {
+            const validationError = validatePipelineSettingField(field, draftValuesRef.current[field.key]);
+            if (validationError) {
+              setError(validationError);
+              setActiveSectionId(section.id);
+              return;
+            }
+          }
+        }
+      }
+    }
+
     setSaving(true);
     setError(null);
     setConflictNotice(null);
@@ -347,10 +482,11 @@ export const PipelineSettingsDialog: React.FC<PipelineSettingsDialogProps> = ({
     const saveRequestId = loadRef.current.id;
     const saveRevision = revisionRef.current;
     const saveDraft = { ...draftValuesRef.current };
+    const patchChanges = buildPipelinePatchChanges(dirtyChanges, saveDraft, managedGroupsRef.current);
 
     try {
       const res = await apiClient.patch<any>("/settings/pipeline", {
-        changes: dirtyChanges,
+        changes: patchChanges,
         expected_revision: saveRevision || undefined,
       });
       if (loadRef.current.id !== saveRequestId) return;
@@ -392,7 +528,7 @@ export const PipelineSettingsDialog: React.FC<PipelineSettingsDialogProps> = ({
   if (!open) return null;
 
   const isSemanticDisabled =
-    activeSection.id === "cv-analysis" &&
+    activeSection.id === "cv-generation" &&
     draftValues["cv_analysis.semantic_alignment.enabled"] === false;
 
   return (
@@ -513,7 +649,7 @@ export const PipelineSettingsDialog: React.FC<PipelineSettingsDialogProps> = ({
               <div className="pipeline-groups-stack">
                 {activeSection.groups.map((grp) => {
                   const groupIsDisabled =
-                    activeSection.id === "cv-analysis" &&
+                    activeSection.id === "cv-generation" &&
                     grp.title === "Match Methods" &&
                     isSemanticDisabled;
 
@@ -521,11 +657,16 @@ export const PipelineSettingsDialog: React.FC<PipelineSettingsDialogProps> = ({
                     <details
                       key={grp.title}
                       className="section-card collapsible-section setting-section"
-                      open
+                      open={grp.defaultOpen ?? true}
                     >
                       <summary>
                         <span className="section-heading">
-                          <strong>{grp.title}</strong>
+                          <strong>
+                            {grp.title}
+                            {grp.badge && (
+                              <span className="setting-section-badge">{grp.badge}</span>
+                            )}
+                          </strong>
                           {grp.description && <span>{grp.description}</span>}
                         </span>
                       </summary>
@@ -607,9 +748,15 @@ export const PipelineSettingsDialog: React.FC<PipelineSettingsDialogProps> = ({
                                     step={field.step}
                                     value={numVal}
                                     disabled={isFieldDisabled}
+                                    aria-invalid={validatePipelineSettingField(field, numVal) ? "true" : undefined}
                                     onChange={(e) => {
-                                      const v = parseFloat(e.target.value);
-                                      handleFieldChange(field.key, isNaN(v) ? e.target.value : v);
+                                      const raw = e.target.value;
+                                      if (raw === "") {
+                                        handleFieldChange(field.key, "");
+                                        return;
+                                      }
+                                      const v = Number(raw);
+                                      handleFieldChange(field.key, Number.isFinite(v) ? v : raw);
                                     }}
                                     aria-label={field.label}
                                   />

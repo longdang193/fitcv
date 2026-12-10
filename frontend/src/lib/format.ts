@@ -52,8 +52,11 @@ export function formatSynonymIssueLocation(lines?: number[] | null): string {
 }
 
 export function formatOutcomeCode(value: string | null | undefined): string {
-  if (value === "advanced") return "Advanced to next stage";
-  return value || "";
+  if (!value) return "";
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  if (trimmed === "advanced") return "Advanced to next stage";
+  return STATUS_VALUE_MAP[trimmed.toLowerCase()] || trimmed;
 }
 
 const STATUS_VALUE_MAP: Record<string, string> = {
@@ -63,14 +66,26 @@ const STATUS_VALUE_MAP: Record<string, string> = {
   blocked_by_reranker_fit: "Blocked by reranker fit",
   reranker_fit_below_threshold: "Reranker fit below threshold",
   scored_not_ranked: "Scored not ranked",
+  shortlisted_not_scored: "Shortlisted not scored",
   ranked_skipped_fit_gate: "Skipped fit gate",
   valid: "Score valid",
   unscored: "Score unavailable",
   invalid: "Score invalid",
   ranking_unavailable: "Ranking unavailable",
+  scoring_failed: "Scoring failed",
+  ranking_failed: "Ranking failed",
   provider_failure: "Scoring provider failed",
   timeout: "Scoring timed out",
   validation_failure: "Scoring validation failed",
+  enqueue_uncertain: "Enqueue uncertain",
+  manual_cv_enqueue_uncertain: "Manual enqueue uncertain",
+  lifecycle_unresolved: "Lifecycle persistence unresolved",
+  lifecycle_persistence_failed: "Lifecycle persistence failed",
+  artifact_persistence_failed: "Artifact persistence failed",
+  insufficient_attributable_evidence: "Insufficient attributable evidence",
+  manual_cv_rank_unavailable: "Final rank unavailable",
+  manual_selection_rank_unavailable: "Final rank unavailable",
+  manual_cv_persistence_failed: "Persistence failed",
 };
 
 const FACTOR_LABEL_MAP: Record<string, string> = {
@@ -114,7 +129,16 @@ export function formatFactorValue(val: unknown): FormattedFactorValue {
     const trimmed = val.trim();
     const formatted = STATUS_VALUE_MAP[trimmed.toLowerCase()] || formatOutcomeReason(trimmed) || trimmed;
     const lower = trimmed.toLowerCase();
-    const isDanger = lower.includes("blocked") || lower.includes("rejected") || lower.includes("below");
+    const isDanger =
+      lower.includes("blocked") ||
+      lower.includes("rejected") ||
+      lower.includes("below") ||
+      lower.includes("failed") ||
+      lower.includes("invalid") ||
+      lower.includes("unavailable") ||
+      lower.includes("not_scored") ||
+      lower.includes("unscored") ||
+      lower.includes("unresolved");
     const isSuccess = lower.includes("passed") || lower.includes("with_cv") || lower === "ranked";
     return {
       label: formatted,
@@ -144,7 +168,16 @@ export function formatFactorValue(val: unknown): FormattedFactorValue {
       const statusStr = String(obj.status).trim();
       const formatted = STATUS_VALUE_MAP[statusStr.toLowerCase()] || formatOutcomeReason(statusStr) || statusStr;
       const lower = statusStr.toLowerCase();
-      const isDanger = lower.includes("blocked") || lower.includes("rejected") || lower.includes("below");
+      const isDanger =
+      lower.includes("blocked") ||
+      lower.includes("rejected") ||
+      lower.includes("below") ||
+      lower.includes("failed") ||
+      lower.includes("invalid") ||
+      lower.includes("unavailable") ||
+      lower.includes("not_scored") ||
+      lower.includes("unscored") ||
+      lower.includes("unresolved");
       const isSuccess = lower.includes("passed") || lower.includes("with_cv") || lower === "ranked";
       return {
         label: formatted,

@@ -522,19 +522,24 @@ the non-secret routing overlay.
   eligibility; prompts, model output, job text, and profile content are excluded.
 - Runtime profiles without an explicit revision receive a deterministic
   checksum-backed revision so ranking-to-CV handoffs remain identity-safe.
-- The external `mycvs_external_render_v1` converter remains disabled by default until its
-  converter revision and stylesheet/template revision are pinned and reproducible.
-  Without that evidence, the native Europass path remains the safe default.
-- For a controlled local render, the adapter reads `cv.renderer.external` or the
-  runtime variables `FITCV_MYCVS_EXTERNAL_RENDER_ENABLED`,
+- When `cv.renderer.strategy` is `mycvs_v1`, the release-pinned bundled
+  `mycvs_external_render_v1` converter is mandatory; no environment opt-in is
+  required. Missing or mismatched converter/stylesheet assets fail closed and
+  never fall back to native Pandoc/XeLaTeX. Other strategies retain their existing
+  renderer behavior.
+- The adapter reads `cv.renderer.external` or runtime overrides
   `FITCV_MYCVS_CONVERTER_PATH`, `FITCV_MYCVS_STYLESHEET_PATH`,
-  `FITCV_MYCVS_INTER_REGULAR_PATH`, and `FITCV_MYCVS_INTER_BOLD_PATH`. It writes
-  the canonical Markdown input before invoking the converter and records converter
-  and stylesheet SHA-256 revisions in the render proof. A reference PDF may be configured
+  `FITCV_MYCVS_INTER_REGULAR_PATH`, and `FITCV_MYCVS_INTER_BOLD_PATH`. The
+  legacy `FITCV_MYCVS_EXTERNAL_RENDER_ENABLED` flag does not disable `mycvs_v1`.
+  FitCV writes the canonical Markdown input before invoking the converter and
+  records converter and stylesheet SHA-256 revisions in render proof; font files
+  are passed to the renderer but are not covered by the release manifest. A
+  reference PDF may be configured
   with `cv.renderer.reference_pdf_path`, `cv.renderer.external.reference_pdf_path`, or
   `FITCV_MYCVS_REFERENCE_PDF_PATH`; when set, the rendered PDF must pass the bundled
   geometry/font/heading/alignment/bounds comparison before acceptance. A missing or
   materially mismatched configured reference fails closed. If no reference is configured,
   the existing one-page/render-proof behavior remains unchanged.
-  When the external adapter is enabled without explicit paths, it uses the checked-in
-  renderer under `scripts/renderers/mycvs_v1/`; explicit paths still take precedence.
+  `mycvs_v1` uses the checked-in renderer under `scripts/renderers/mycvs_v1/`
+  unless explicit paths override it; overridden converter and stylesheet must
+  match the release manifest.
