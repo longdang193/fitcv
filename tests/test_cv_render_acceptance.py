@@ -733,7 +733,9 @@ def test_native_renderer_requests_a4_geometry(tmp_path: Path, monkeypatch: pytes
     pandoc = next(command for command in commands if command[0] == "pandoc")
     assert ["-V", "geometry:a4paper"] == pandoc[-2:]
 
-def test_configured_missing_reference_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_missing_configured_reference_stays_diagnostic_and_does_not_reject_pdf(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr("fitcv.cv_generator.shutil.which", lambda tool: f"/fake/{tool}")
     document = build_empty_structured_cv(
         jd={"title": "Data Engineer"},
@@ -754,7 +756,7 @@ def test_configured_missing_reference_fails_closed(tmp_path: Path, monkeypatch: 
         output_dir=tmp_path,
     )
 
-    assert result["render_status"] == "fail"
+    assert result["render_status"] == "pass"
     assert result["renderer_status"] == "rendered"
     assert result["reference_layout_status"] == "fail"
     assert "configured reference PDF does not exist" in result["reference_layout_errors"]

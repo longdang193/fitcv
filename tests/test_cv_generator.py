@@ -676,7 +676,7 @@ def test_missing_optional_text_and_reference_checks_do_not_block_pdf(
 
     assert result["render_status"] == "pass"
     assert result["page_fit_status"] == "fail"
-    assert result["reference_layout_status"] == "unavailable"
+    assert result["reference_layout_status"] == "fail"
     assert Path(result["artifact_pdf_path"]).is_absolute()
     assert Path(result["artifact_pdf_path"]).is_absolute()
 

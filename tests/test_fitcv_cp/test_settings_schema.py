@@ -136,7 +136,7 @@ def test_settings_schema_rows_own_stage_and_surface_metadata_for_stage_exception
     schema_by_key = {entry["key"]: entry for entry in SETTINGS_SCHEMA}
     assert schema_by_key["pipeline.vector_search_top_n"]["stage"] == "shortlist"
     assert schema_by_key["pipeline.ai_score_top_n"]["stage"] == "ranking"
-    assert schema_by_key["pipeline.evidence_top_k"]["stage"] == "cv_analysis"
+    assert schema_by_key["pipeline.evidence_top_k"]["stage"] == "cross_stage"
     assert schema_by_key["cv_analysis.semantic_alignment.enabled"]["control_surface"] == "agentic_runtime"
 
 
@@ -197,8 +197,15 @@ def test_settings_ia_contract_canonical_timing_keys_are_throughput_runtime_used(
 def test_settings_ia_contract_timing_workflow_stages_cover_late_agentic_stages() -> None:
     contract = settings_ia_contract_for_key("llm_runtime.request_start_interval_secs")
     workflow_stages = set(contract["workflow_stages"])
-    assert "cv_analysis" in workflow_stages
+    assert "cv_analysis" not in workflow_stages
+    assert "cross_stage" in workflow_stages
     assert "cv_generation" in workflow_stages
+
+
+def test_deprecated_cv_analysis_settings_project_as_cross_stage_metadata() -> None:
+    metadata = settings_ia_metadata_by_key()
+    assert metadata["cv_analysis.semantic_alignment.enabled"]["stage"] == "cross_stage"
+    assert "cv_analysis" not in metadata["cv_analysis.semantic_alignment.enabled"]["workflow_stages"]
 
 def test_danger_zone_settings_keys_contains_high_risk_groups() -> None:
     keys = set(danger_zone_settings_keys())
@@ -719,7 +726,7 @@ def test_experience_evidence_mode_is_an_enum_with_explicit_runtime_metadata() ->
     assert entry["type"] == "str"
     assert entry["default"] == "full"
     assert entry["options"] == ["loose", "full", "strict"]
-    assert entry["stage"] == "cv_analysis"
+    assert entry["stage"] == "cross_stage"
     assert entry["control_surface"] == "agentic_runtime"
     assert entry["agentic_section"] == "agentic-core"
 
@@ -1051,7 +1058,6 @@ def test_build_settings_page_spec_exposes_canonical_sections_and_filters() -> No
         "rule_filter",
         "shortlist",
         "ranking",
-        "cv_analysis",
         "cv_generation",
         "cross_stage",
     ]

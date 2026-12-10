@@ -443,6 +443,84 @@ def test_fallback_enrichment_with_usable_raw_jd_and_identity_is_scorable() -> No
     assert "missing_structured_fields" in request["request"].prompt
 
 
+def test_fallback_raw_jd_is_bounded_and_preserves_both_source_ends() -> None:
+    description = "Opening requirement. " + ("Middle description. " * 900) + "Final required qualification."
+    ranking_input = build_ranking_job_input(
+        {
+            "job_url": "https://example.com/jobs/fallback-long",
+            "title": "Applied AI Working Student",
+            "enrich_reuse_status": "enrichment_fallback",
+            "description": description,
+        },
+        {"skills": [{"name": "Python"}]},
+    )
+
+    requirements = json.loads(ranking_input["job_requirements"])
+    source_text = requirements["source_job_description"]
+    assert len(source_text) <= ai_score_module.RANKING_RAW_JD_MAX_CHARS
+    assert source_text.startswith("Opening requirement.")
+    assert "Final required qualification." in source_text
+    assert "Middle of source job description omitted" in source_text
+    assert requirements["source_job_description_truncated"] is True
+    route = SimpleNamespace(
+        provider="openai_compatible",
+        base_url="https://provider.example/v1",
+        wire_api="responses",
+        model="test-model",
+        timeout_seconds=12.0,
+        request_start_interval_secs=0.0,
+        auth_mode="env",
+        temperature=0.0,
+        model_record_id="model-record",
+        configuration_revision="config-revision",
+    )
+    request = build_ranking_request(
+        {},
+        ranking_input["candidate_summary"],
+        [],
+        {},
+        ranking_input=ranking_input,
+        resolved_route=route,
+    )
+    assert "Final required qualification." in request["request"].prompt
+    assert "Middle of source job description omitted" in request["request"].prompt
+
+
+def test_ranking_input_preserves_complementary_evidence_for_request_budgeting(monkeypatch) -> None:
+    pool = [{"evidence_id": f"ev-{index}", "text": f"Candidate evidence {index}"} for index in range(40)]
+    observed: dict = {}
+
+    monkeypatch.setattr(ai_score_module, "project_candidate_evidence", lambda _profile: pool)
+
+    def select(evidence_pool, _job, *, limit, semantic_policy=None):
+        observed["pool_count"] = len(evidence_pool)
+        observed["limit"] = limit
+        return evidence_pool if limit is None else evidence_pool[:limit]
+
+    monkeypatch.setattr(ai_score_module, "select_ranking_evidence", select)
+    ranking_input = build_ranking_job_input(
+        {
+            "job_url": "https://example.com/jobs/evidence-bound",
+            "title": "Applied AI Working Student",
+            "description": "Build applied AI prototypes with Python.",
+        },
+        {"skills": ["Python"]},
+        {
+            "semantic_policy": {
+                "schema_version": "semantic_policy_v2",
+                "resolver_contract_version": "semantic_resolver_v2",
+                "maps": {"skill": {}, "domain": {}, "role_family": {}},
+            }
+        },
+    )
+
+    assert observed == {
+        "pool_count": 40,
+        "limit": None,
+    }
+    assert len(ranking_input["candidate_evidence"]) == 40
+
+
 def test_fallback_enrichment_without_usable_jd_or_identity_is_unscored() -> None:
     missing_jd_input = build_ranking_job_input(
         {
@@ -2318,6 +2396,7 @@ def test_ranking_prompt_keeps_mixed_requirement_support_and_contradiction() -> N
                 "requirement-1": {
                     "requirement": "Python experience",
                     "canonical_match": True,
+                    "coverage_state": "P",
                     "qualifier_status": "supported",
                     "supporting_qualifiers": ["context:academic project"],
                     "contradicting_qualifiers": [],
@@ -2344,6 +2423,7 @@ def test_ranking_prompt_keeps_mixed_requirement_support_and_contradiction() -> N
 
     assert "Python experience" in prompt
     assert '"qualifier_status": "supported"' in prompt
+    assert '"coverage_state": "P"' in prompt
     assert "Professional industry experience" in prompt
     assert '"qualifier_status": "contradicted"' in prompt
     assert "context:professional" in prompt

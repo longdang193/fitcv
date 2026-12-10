@@ -1002,22 +1002,18 @@ _GROUP_TO_WORKFLOW_STAGES: dict[str, tuple[str, ...]] = {
         _WORKFLOW_STAGE_RULE_FILTER,
         _WORKFLOW_STAGE_SHORTLIST,
         _WORKFLOW_STAGE_RANKING,
-        _WORKFLOW_STAGE_CV_ANALYSIS,
         _WORKFLOW_STAGE_CV_GENERATION,
     ),
     "ranking": (
         _WORKFLOW_STAGE_SHORTLIST,
         _WORKFLOW_STAGE_RANKING,
-        _WORKFLOW_STAGE_CV_ANALYSIS,
     ),
     "timing": (
         _WORKFLOW_STAGE_ENRICH,
         _WORKFLOW_STAGE_RANKING,
-        _WORKFLOW_STAGE_CV_ANALYSIS,
         _WORKFLOW_STAGE_CV_GENERATION,
     ),
     "agentic": (
-        _WORKFLOW_STAGE_CV_ANALYSIS,
         _WORKFLOW_STAGE_CV_GENERATION,
     ),
     "cv_composition": (
@@ -1027,7 +1023,6 @@ _GROUP_TO_WORKFLOW_STAGES: dict[str, tuple[str, ...]] = {
         _WORKFLOW_STAGE_CV_GENERATION,
     ),
     "cv_preset": (
-        _WORKFLOW_STAGE_CV_ANALYSIS,
         _WORKFLOW_STAGE_CV_GENERATION,
     ),
 }
@@ -1053,6 +1048,10 @@ _CONTROL_SURFACE_SHARED = "shared"
 
 def _seed_schema_entry_metadata(entry: dict[str, Any]) -> None:
     key = str(entry.get("key") or "")
+    # Keep deprecated configuration readable while projecting it as cross-stage
+    # compatibility metadata rather than exposing CV Analysis as an active stage.
+    if str(entry.get("stage") or "").strip() == _WORKFLOW_STAGE_CV_ANALYSIS:
+        entry["stage"] = _STAGE_CROSS_STAGE
     if key == "pipeline.vector_search_top_n":
         entry.setdefault("stage", _WORKFLOW_STAGE_SHORTLIST)
         entry.setdefault("control_surface", _CONTROL_SURFACE_STANDARD_PIPELINE)
@@ -1062,11 +1061,11 @@ def _seed_schema_entry_metadata(entry: dict[str, Any]) -> None:
         entry.setdefault("control_surface", _CONTROL_SURFACE_STANDARD_PIPELINE)
         return
     if key == "pipeline.evidence_top_k":
-        entry.setdefault("stage", _WORKFLOW_STAGE_CV_ANALYSIS)
+        entry.setdefault("stage", _STAGE_CROSS_STAGE)
         entry.setdefault("control_surface", _CONTROL_SURFACE_STANDARD_PIPELINE)
         return
     if key.startswith("cv_analysis.semantic_alignment."):
-        entry.setdefault("stage", _WORKFLOW_STAGE_CV_ANALYSIS)
+        entry.setdefault("stage", _STAGE_CROSS_STAGE)
         entry.setdefault("control_surface", _CONTROL_SURFACE_AGENTIC_RUNTIME)
 
 for _schema_entry in SETTINGS_SCHEMA:
@@ -1147,7 +1146,11 @@ def _default_stage_id(entry: dict[str, Any]) -> str:
     return _STAGE_CROSS_STAGE
 
 def _default_workflow_stages(entry: dict[str, Any], stage_id: str) -> list[str]:
-    explicit_stages = [str(item).strip() for item in list(entry.get("workflow_stages") or []) if str(item).strip()]
+    explicit_stages = [
+        _STAGE_CROSS_STAGE if str(item).strip() == _WORKFLOW_STAGE_CV_ANALYSIS else str(item).strip()
+        for item in list(entry.get("workflow_stages") or [])
+        if str(item).strip()
+    ]
     if explicit_stages:
         if stage_id not in explicit_stages:
             explicit_stages.append(stage_id)
@@ -1364,7 +1367,6 @@ def build_settings_page_spec() -> dict[str, Any]:
         "rule_filter": "Rule Filter",
         "shortlist": "Shortlist",
         "ranking": "Ranking",
-        "cv_analysis": "CV Analysis",
         "cv_generation": "CV Generation",
     }
     stage_titles = {

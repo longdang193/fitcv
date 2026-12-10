@@ -5017,6 +5017,7 @@ def test_execute_manual_cv_generation_runs_stage7_preserves_ranking_and_persists
     source_job = {
         "run_job_id": "run-job-16",
         "job_url": "https://example.com/job-16",
+        "final_rank": 17,
         "title": "Applied AI Engineer",
         "company_name": "Acme",
         "description": "Build applied ML and Python data workflows.",
@@ -5028,6 +5029,7 @@ def test_execute_manual_cv_generation_runs_stage7_preserves_ranking_and_persists
             "canonical_job_identity": raw_fp,
             "job_qualifiers": {"title": "Applied AI Engineer"},
             "baseline_rank": 16,
+            "final_rank": 16,
             "baseline_score": 0.67,
             "ai_score": 0.67,
             "baseline_fit": 0.67,
@@ -5150,6 +5152,7 @@ def test_execute_manual_cv_generation_runs_stage7_preserves_ranking_and_persists
 
     mock_regen.assert_called_once()
     assert mock_regen.call_args.kwargs["ranking_cv_handoff"]["baseline_rank"] == 16
+    assert mock_regen.call_args.kwargs["target_record"]["final_rank"] == 17
     assert mock_regen.call_args.kwargs["ranking_cv_handoff"]["baseline_score"] == 0.67
     assert captured_analysis[0]["manual_selection"]["selected"] is True
     assert captured_analysis[0]["manual_selection"]["reason"] == "Relevant research engineer overlap"
@@ -5163,7 +5166,7 @@ def test_execute_manual_cv_generation_runs_stage7_preserves_ranking_and_persists
 
 
 def test_execute_manual_cv_generation_uses_persisted_source_url_for_unranked_identity() -> None:
-    from fitcv_cp.worker_job import execute_manual_cv_generation
+    from fitcv_cp.worker_job import _manual_job_source_url, execute_manual_cv_generation
 
     now = datetime.datetime.now(datetime.timezone.utc)
     run = PipelineRun(
@@ -5217,6 +5220,101 @@ def test_execute_manual_cv_generation_uses_persisted_source_url_for_unranked_ide
     assert observed["ai_score"] is None
     assert observed["score_status"] == "unscored"
     assert observed["manual_selection"]["unranked"] is True
+    assert _manual_job_source_url({"job_url": job_url}) == _manual_job_source_url(source_job)
+
+
+def test_manual_source_only_identity_survives_stage7_handoff_validation(monkeypatch, tmp_path) -> None:
+    from fitcv_cp import worker_job
+    from fitcv import pipeline as pipeline_module
+
+    source_url = "https://example.com/jobs/source-only-stage7"
+    target_record = {
+        "run_job_id": "rj-source-only",
+        "source_snapshot": {"url": source_url},
+        "manual_selection": {"selected": True},
+    }
+    job = {"run_job_id": "rj-source-only", "source_url": source_url}
+    analysis = {
+        "job_snapshot": {"source_url": source_url},
+        "evidence_used": [],
+        "evidence_selection_summary": {},
+        "analysis_input_summary": {},
+        "analysis_grounding": None,
+        "gap_summary": {},
+        "fit_classification": "strong",
+    }
+    workflow_calls: list[dict] = []
+
+    monkeypatch.setattr(pipeline_module, "_build_direct_cv_generation_inputs", lambda *_args, **_kwargs: ([analysis], []))
+    monkeypatch.setattr(
+        pipeline_module,
+        "_run_cv_workflow_generation",
+        lambda **kwargs: workflow_calls.append(kwargs) or {"status": "accepted"},
+    )
+    monkeypatch.setattr(pipeline_module, "_adapt_cv_workflow_result", lambda *_args, **_kwargs: {"status": "accepted"})
+
+    result = worker_job._run_langgraph_regeneration(
+        run_job_id="rj-source-only",
+        target_record=target_record,
+        job=job,
+        profile={"skills": ["Python"]},
+        config={},
+        ranking_cv_handoff=None,
+        artifact_dir=tmp_path,
+    )
+
+    assert result[0] is analysis
+    assert workflow_calls[0]["job"]["source_url"] == source_url
+
+
+def test_manual_rank_does_not_substitute_baseline_for_missing_final_rank() -> None:
+    from fitcv_cp.worker_job import execute_manual_cv_generation
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    job_url = "https://example.com/jobs/final-rank-missing"
+    run = PipelineRun(
+        run_id="run-manual-final-rank-missing",
+        status=RunStatus.SUCCEEDED,
+        triggered_by="admin",
+        trigger_source="web",
+        jobs_path="jobs.json",
+        config_path=".env.yaml",
+        created_at=now,
+        candidate_profile_json=json.dumps({"revision": "profile-v1", "skills": ["Python"]}),
+        effective_settings_json=json.dumps({"pipeline": {"final_top_n": 15}}),
+    )
+    job = {
+        "run_job_id": "rj-final-rank-missing",
+        "job_url": job_url,
+        "title": "Working Student, AI Strategy",
+        "description": "Support AI strategy research.",
+        "baseline_rank": 22,
+    }
+    handoff = {"score_status": "valid", "baseline_score": 0.8, "baseline_rank": 22}
+
+    def invoke_target_loader(**kwargs):
+        return kwargs["target_record_loader"](
+            run=run,
+            job=job,
+            run_job_id=job["run_job_id"],
+            normalized_job_url=job_url,
+            config={"pipeline": {"final_top_n": 15}},
+            ranking_cv_handoff=handoff,
+        )
+
+    with patch("fitcv_cp.worker_job.get_run", return_value=run), \
+         patch("fitcv_cp.worker_job.list_run_structured_jobs", return_value=[job]), \
+         patch("fitcv_cp.worker_job.get_run_job", return_value=None), \
+         patch("fitcv_cp.worker_job.list_cv_versions", return_value=[]), \
+         patch("fitcv_cp.worker_job._execute_single_job_stage7", side_effect=invoke_target_loader):
+        with pytest.raises(ValueError, match="manual_selection_rank_unavailable"):
+            execute_manual_cv_generation(
+                run_id=run.run_id,
+                run_job_id=job["run_job_id"],
+                job_url=job_url,
+                reason="Review suitable student role",
+                actor="operator",
+            )
 
 
 def test_execute_manual_cv_generation_rejects_missing_reason_or_invalid_score() -> None:
@@ -5240,7 +5338,6 @@ def test_execute_manual_cv_generation_rejects_missing_reason_or_invalid_score() 
          patch("fitcv_cp.worker_job.list_run_structured_jobs", return_value=[
              {
                  "run_job_id": "run-job-no-id",
-                 "job_url": "https://example.com/job-no-id",
                  "title": "Applied AI Engineer",
                  "description": "Build ML systems.",
              },
@@ -5267,7 +5364,7 @@ def test_execute_manual_cv_generation_rejects_missing_reason_or_invalid_score() 
             execute_manual_cv_generation(
                 run_id="run-manual-reject",
                 run_job_id="run-job-no-id",
-                job_url="https://example.com/job-no-id",
+                job_url="",
                 reason="  ",
                 actor="operator",
             )
@@ -5275,7 +5372,7 @@ def test_execute_manual_cv_generation_rejects_missing_reason_or_invalid_score() 
             execute_manual_cv_generation(
                 run_id="run-manual-reject",
                 run_job_id="run-job-no-id",
-                job_url="https://example.com/job-no-id",
+                job_url="",
                 reason="Valid reason",
                 actor="operator",
             )

@@ -45,7 +45,11 @@ def test_live_openai_compatible_routes_use_supported_model() -> None:
     cfg = load_control_plane_config()
 
     parts = cfg["model_routing"]["parts"]
-    assert {part["model"] for part in parts.values()} == {"cx/gpt-6-luna"}
+    expected_models = {
+        part["model"]
+        for part in _CANONICAL_CONTROL_PLANE["model_routing"]["parts"].values()
+    }
+    assert {part["model"] for part in parts.values()} == expected_models
 
 def test_load_control_plane_config_ignores_deprecated_route_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("FITCV_CP_OPENAI_COMPATIBLE_BASE_URL", "http://override.local/v1")

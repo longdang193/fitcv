@@ -27,6 +27,7 @@ def accepted_cv_artifact_event_v1(**kwargs):
             "render_status": "pass",
             "renderer_status": "rendered",
             "page_count": 1,
+            "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
             "page_fit_status": "pass",
             "artifact_checksum": hashlib.sha256(PDF_BYTES).hexdigest(),
             "content_sha256": "b" * 64,

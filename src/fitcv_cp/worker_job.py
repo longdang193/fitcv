@@ -23,7 +23,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 import yaml
 
@@ -1006,7 +1006,7 @@ def _run_langgraph_regeneration(
         **(dict(job_snapshot) if isinstance(job_snapshot, dict) else {}),
         **job,
     }
-    if str(target_record.get("job_url") or "").strip() != str(job.get("job_url") or "").strip():
+    if _manual_job_source_url(target_record) != _manual_job_source_url(job):
         raise ValueError("ranking_handoff_job_identity_conflict")
     if ranking_cv_handoff is not None:
         ranked_job.update(
@@ -1014,7 +1014,11 @@ def _run_langgraph_regeneration(
                 "canonical_job_identity": ranking_cv_handoff.get("canonical_job_identity"),
                 "job_qualifiers": ranking_cv_handoff.get("job_qualifiers"),
                 "baseline_rank": ranking_cv_handoff.get("baseline_rank"),
-                "final_rank": target_record.get("final_rank") or ranking_cv_handoff.get("baseline_rank"),
+                "final_rank": (
+                    target_record.get("final_rank")
+                    if "final_rank" in target_record
+                    else ranking_cv_handoff.get("final_rank")
+                ),
                 "baseline_fit": ranking_cv_handoff.get("baseline_score"),
                 "ai_score": ranking_cv_handoff.get("baseline_score"),
                 "baseline_fit_label": target_record.get("fit_classification") or target_record.get("ranking_fit_label"),
@@ -1063,6 +1067,26 @@ def _run_langgraph_regeneration(
     )
     analysis["run_job_id"] = run_job_id
     return analysis, generation
+
+def _manual_job_source_url(job: Mapping[str, Any]) -> str:
+    snapshot = job.get("source_snapshot") if isinstance(job.get("source_snapshot"), Mapping) else {}
+    return str(
+        job.get("job_url")
+        or job.get("source_url")
+        or job.get("jobUrl")
+        or job.get("url")
+        or snapshot.get("job_url")
+        or snapshot.get("jobUrl")
+        or snapshot.get("url")
+        or ""
+    ).strip()
+
+
+def _valid_manual_rank(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return None
+    return value
+
 
 def _execute_single_job_stage7(
     *,
@@ -1740,7 +1764,7 @@ def execute_manual_cv_generation(
         elif ranking_cv_handoff is not None and "final_rank" in ranking_cv_handoff:
             final_rank = ranking_cv_handoff.get("final_rank")
         elif ranking_cv_handoff is not None:
-            final_rank = ranking_cv_handoff.get("baseline_rank")
+            final_rank = None
         else:
             final_rank = None
 
@@ -1749,21 +1773,20 @@ def execute_manual_cv_generation(
                 raise ValueError("manual_selection_invalid_ai_score")
             baseline_score = ranking_cv_handoff.get("baseline_score")
             baseline_rank = ranking_cv_handoff.get("baseline_rank")
-            if baseline_score is None or isinstance(baseline_rank, bool) or not isinstance(baseline_rank, int) or baseline_rank < 1:
+            if baseline_score is None or (
+                baseline_rank is not None and _valid_manual_rank(baseline_rank) is None
+            ):
                 raise ValueError("manual_selection_ranking_state_invalid")
-            if isinstance(final_rank, bool) or not isinstance(final_rank, int) or final_rank < 1:
+            if _valid_manual_rank(final_rank) is None:
                 raise ValueError("manual_selection_rank_unavailable")
             if final_rank <= final_top_n:
                 raise ValueError("manual_selection_not_outside_cutoff")
-            persisted_baseline_rank = (
-                accepted_snapshot_manual.get("baseline_rank")
-                if isinstance(accepted_snapshot_manual.get("baseline_rank"), int)
-                and not isinstance(accepted_snapshot_manual.get("baseline_rank"), bool)
-                else job.get("baseline_rank")
-                if isinstance(job.get("baseline_rank"), int)
-                and not isinstance(job.get("baseline_rank"), bool)
-                else baseline_rank
-            )
+            if "baseline_rank" in accepted_snapshot_manual:
+                persisted_baseline_rank = _valid_manual_rank(accepted_snapshot_manual.get("baseline_rank"))
+            elif "baseline_rank" in job:
+                persisted_baseline_rank = _valid_manual_rank(job.get("baseline_rank"))
+            else:
+                persisted_baseline_rank = _valid_manual_rank(baseline_rank)
             manual_meta = {
                 **initial_selection,
                 **{

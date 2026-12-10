@@ -14379,7 +14379,7 @@ def create_app(
         export_has_ranked_baseline = isinstance(export_scores.get("baseline_rank"), int) and not isinstance(
             export_scores.get("baseline_rank"), bool
         )
-        if final_rank is None and export_has_ranked_baseline:
+        if final_rank is None and (has_valid_score or export_has_ranked_baseline):
             _fail_and_raise(
                 409,
                 "manual_cv_rank_unavailable",
@@ -14436,10 +14436,13 @@ def create_app(
             )
 
         is_ranked_outside_top_n = bool(has_valid_score and final_rank is not None and final_rank > final_top_n)
+        export_baseline_rank = export_scores.get("baseline_rank")
         persisted_baseline_rank = (
             baseline_rank
-            if isinstance(baseline_rank, int) and not isinstance(baseline_rank, bool)
-            else final_rank
+            if isinstance(baseline_rank, int) and not isinstance(baseline_rank, bool) and baseline_rank >= 1
+            else export_baseline_rank
+            if isinstance(export_baseline_rank, int) and not isinstance(export_baseline_rank, bool) and export_baseline_rank >= 1
+            else None
         )
         selected_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
         manual_selection = {

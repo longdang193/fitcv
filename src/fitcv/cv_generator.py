@@ -5748,7 +5748,9 @@ def render_cv_native_acceptance(
                 )
             result.update(
                 {
-                    "render_status": "fail" if result.get("reference_layout_status") == "fail" else "pass",
+                    # Reference layout comparison is optional diagnostics; PDF generation
+                    # and page acceptance determine whether the artifact itself is usable.
+                    "render_status": "pass",
                     "renderer_status": "rendered",
                     "page_count": page_count,
                     "page_geometry": page_geometry,

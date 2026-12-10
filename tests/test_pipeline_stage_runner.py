@@ -2,6 +2,115 @@ from fitcv.contracts import build_stage_6_to_7_handoff, deserialize_stage_6_to_7
 from fitcv import pipeline_stage_runner
 
 
+def test_ranking_preparation_checks_cancellation_between_jobs(monkeypatch) -> None:
+    from contextlib import nullcontext
+
+    calls = 0
+
+    def cancellation_check() -> bool:
+        nonlocal calls
+        calls += 1
+        return calls == 2
+
+    try:
+        pipeline_stage_runner.execute_ranking_stage(
+            run_id="run-ranking-cancel-preparation",
+            state={},
+            shortlist=[{"job_url": "https://example.test/one"}],
+            candidate_summary="candidate",
+            profile={"skills": ["Python"]},
+            config={"pipeline": {"ai_score_top_n": 1}, "semantic_policy": {}},
+            final_top_n=1,
+            reporter=None,
+            pipeline_store=None,
+            observe_span=lambda *args, **kwargs: nullcontext(),
+            set_span_attributes=lambda attributes: None,
+            cancellation_check=cancellation_check,
+            cancellation_error_cls=RuntimeError,
+            ranking_ai_score_reuse_index={},
+            build_ai_score_input_fingerprint=lambda *args, **kwargs: {},
+            extract_job_url=lambda job: job["job_url"],
+            run_ai_scoring=lambda *args, **kwargs: [],
+            build_ranking_features=lambda *args, **kwargs: [],
+            rank_jobs=lambda *args, **kwargs: [],
+            evidence_projection={"items": []},
+            resolve_llm_routing_callback=lambda *args, **kwargs: None,
+        )
+    except RuntimeError as exc:
+        assert str(exc) == "Cancelled during AI scoring preparation"
+    else:
+        raise AssertionError("ranking preparation ignored cancellation between jobs")
+
+
+def test_ranking_stage_does_not_apply_a_fixed_evidence_count_limit(monkeypatch) -> None:
+    from contextlib import nullcontext
+
+    observed: dict = {}
+
+    class SelectionReached(Exception):
+        pass
+
+    def select(_pool, _job, *, limit, semantic_policy=None):
+        observed["limit"] = limit
+        raise SelectionReached
+
+    monkeypatch.setattr(pipeline_stage_runner, "select_ranking_evidence", select)
+    try:
+        pipeline_stage_runner.execute_ranking_stage(
+            run_id="run-ranking-bounded-evidence",
+            state={},
+            shortlist=[{"job_url": "https://example.test/one"}],
+            candidate_summary="candidate",
+            profile={"skills": ["Python"]},
+            config={"pipeline": {"ai_score_top_n": 1}, "semantic_policy": {}},
+            final_top_n=1,
+            reporter=None,
+            pipeline_store=None,
+            observe_span=lambda *args, **kwargs: nullcontext(),
+            set_span_attributes=lambda attributes: None,
+            cancellation_check=lambda: False,
+            cancellation_error_cls=RuntimeError,
+            ranking_ai_score_reuse_index={},
+            build_ai_score_input_fingerprint=lambda *args, **kwargs: {},
+            extract_job_url=lambda job: job["job_url"],
+            run_ai_scoring=lambda *args, **kwargs: [],
+            build_ranking_features=lambda *args, **kwargs: [],
+            rank_jobs=lambda *args, **kwargs: [],
+            evidence_projection={"items": []},
+            resolve_llm_routing_callback=lambda *args, **kwargs: None,
+        )
+    except SelectionReached:
+        pass
+    else:
+        raise AssertionError("ranking stage did not reach evidence selection")
+
+    assert observed["limit"] is None
+
+
+def test_ranking_evidence_receives_current_shortlist_requirement_assessments() -> None:
+    evidence = [{"evidence_id": "ev-1", "support_state": "unverified"}]
+    coverage = {
+        "states": [
+            {"occurrence_id": "req-s", "source_wording": "Python", "state": "S", "evidence_ids": ["ev-1"]},
+            {"occurrence_id": "req-p", "source_wording": "Strategy", "state": "P", "evidence_ids": ["ev-1"], "unmet_qualifiers": ["professional experience"]},
+            {"occurrence_id": "req-u", "source_wording": "German", "state": "U", "evidence_ids": ["ev-1"]},
+            {"occurrence_id": "req-e", "source_wording": "Master's degree", "state": "E", "evidence_ids": ["ev-1"], "contradiction": True},
+        ]
+    }
+
+    annotated = pipeline_stage_runner._annotate_ranking_evidence_from_shortlist_coverage(evidence, coverage)
+
+    assessments = annotated[0]["requirement_assessments"]
+    assert {key: value["coverage_state"] for key, value in assessments.items()} == {
+        "req-s": "S", "req-p": "P", "req-u": "U", "req-e": "E"
+    }
+    assert assessments["req-s"]["qualifier_status"] == "supported"
+    assert assessments["req-p"]["qualifier_status"] == "partial"
+    assert assessments["req-u"]["qualifier_status"] == "unverified"
+    assert assessments["req-e"]["qualifier_status"] == "contradicted"
+    assert annotated[0]["support_state"] == "unverified"
+
+
 def test_requirement_aware_shortlist_does_not_use_vector_shortlist_store(monkeypatch) -> None:
     monkeypatch.setattr(
         pipeline_stage_runner,

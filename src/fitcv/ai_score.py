@@ -51,7 +51,12 @@ from fitcv.llm_runtime import (
 from fitcv.runtime_routing import LlmRouting, resolve_llm_routing
 from fitcv.persistence import get_local_sqlite_path, sqlite_connection
 from fitcv.pipeline_stages.common import job_identity_index_keys, job_identity_keys, primary_job_identity_key
-from fitcv.evidence import bounded_term_values, build_evidence_excerpt, project_candidate_evidence, select_ranking_evidence
+from fitcv.evidence import (
+    bounded_term_values,
+    build_evidence_excerpt,
+    project_candidate_evidence,
+    select_ranking_evidence,
+)
 from fitcv.candidate import flatten_rankable_skills
 from fitcv.semantic_snapshot import compile_semantic_policy, resolve_semantic_value
 from fitcv.prompts import render_prompt
@@ -67,6 +72,7 @@ logger = logging.getLogger(__name__)
 
 RANKING_INPUT_CONTRACT_VERSION = "ranking_input_v3"
 RANKING_REQUEST_MAX_CHARS = 25_000
+RANKING_RAW_JD_MAX_CHARS = 10_000
 RANKING_TERM_MAX_CHARS = 160
 RANKING_EVIDENCE_TEXT_MAX_CHARS = 400
 RANKING_MAX_SKILLS = 8
@@ -125,6 +131,17 @@ def _job_raw_description(job: dict[str, Any]) -> str:
         or job.get("raw_description")
         or ""
     ).strip()
+
+
+def _bound_raw_job_description(text: str) -> tuple[str, bool]:
+    normalized = str(text or "").strip()
+    if len(normalized) <= RANKING_RAW_JD_MAX_CHARS:
+        return normalized, False
+    marker = "\n[Middle of source job description omitted to fit Ranking context.]\n"
+    retained = RANKING_RAW_JD_MAX_CHARS - len(marker)
+    head = (retained + 1) // 2
+    tail = retained - head
+    return f"{normalized[:head]}{marker}{normalized[-tail:]}", True
 
 
 def _has_mandatory_job_identity(job: dict[str, Any]) -> bool:
@@ -981,6 +998,7 @@ def build_ranking_job_input(
                     continue
                 visible_assessments.append({
                     "requirement": requirement,
+                    "coverage_state": _bounded_text(assessment.get("coverage_state"), 1),
                     "qualifier_status": _bounded_text(
                         assessment.get("qualifier_status"), RANKING_TERM_MAX_CHARS
                     ),
@@ -990,6 +1008,12 @@ def build_ranking_job_input(
                     "contradicting_qualifiers": _bounded_values(
                         assessment.get("contradicting_qualifiers"), limit=RANKING_MAX_SKILLS
                     ),
+                    "contradiction": bool(assessment.get("contradiction")),
+                    "qualifier_failure": bool(assessment.get("qualifier_failure")),
+                    "unmet_qualifiers": _bounded_values(
+                        assessment.get("unmet_qualifiers"), limit=RANKING_MAX_SKILLS
+                    ),
+                    "unmet_parts": _bounded_values(assessment.get("unmet_parts"), limit=RANKING_MAX_SKILLS),
                     "professional_evidence_required": bool(
                         assessment.get("professional_evidence_required")
                     ),
@@ -1082,6 +1106,7 @@ def build_ranking_job_input(
         all_candidate_employment.append(emp_record)
     employment = all_candidate_employment
     raw_jd_text = _job_raw_description(job)
+    bounded_raw_jd_text, raw_jd_truncated = _bound_raw_job_description(raw_jd_text)
     job_context_terms = [
         *all_required_skills,
         *all_technology_requirements,
@@ -1290,7 +1315,8 @@ def build_ranking_job_input(
     if is_enrichment_fallback and not fallback_unusable:
         requirements["enrichment_status"] = "enrichment_fallback"
         requirements["missing_structured_fields"] = _missing_structured_job_fields(requirements)
-        requirements["source_job_description"] = raw_jd_text
+        requirements["source_job_description"] = bounded_raw_jd_text
+        requirements["source_job_description_truncated"] = raw_jd_truncated
     candidate = {
         "skills": candidate_skills,
         "years_experience": profile.get("years_experience"),

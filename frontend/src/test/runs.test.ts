@@ -249,8 +249,7 @@ describe("runs feature route and api slice", () => {
           { stage_id: "screening", label: "Screening", ordinal: 2, status: "succeeded" },
           { stage_id: "shortlisting", label: "Shortlisting", ordinal: 3, status: "succeeded" },
           { stage_id: "ranking", label: "Ranking", ordinal: 4, status: "succeeded" },
-          { stage_id: "cv-analysis", label: "CV Analysis", ordinal: 5, status: "succeeded" },
-          { stage_id: "cv-generation", label: "CV Generation", ordinal: 6, status: "succeeded" },
+          { stage_id: "cv-generation", label: "CV Generation", ordinal: 5, status: "succeeded" },
         ],
       },
       status: 200,
@@ -261,7 +260,7 @@ describe("runs feature route and api slice", () => {
     const res = await fetchRun("run-002");
     expect(getSpy).toHaveBeenCalledWith("/runs/run-002");
     expect(res.run_id).toBe("run-002");
-    expect(res.stages?.length).toBe(6);
+    expect(res.stages?.length).toBe(5);
   });
 
   it("fetches run stages endpoint", async () => {

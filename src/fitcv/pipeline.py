@@ -355,11 +355,16 @@ def _materialize_scoring_shortlist(
         if passed_job is None:
             continue
         seen_urls.add(job_url)
+        normalized_row = normalize_shortlist_row(row)
+        if isinstance(row.get("coverage"), dict):
+            normalized_row["coverage"] = row["coverage"]
+        elif isinstance(row.get("coverage_summary"), dict):
+            normalized_row["coverage"] = row["coverage_summary"]
         scoring_shortlist.append(
             {
                 **passed_job,
                 "job_url": job_url,
-                **normalize_shortlist_row(row),
+                **normalized_row,
                 "shortlist_origin": str(row.get("shortlist_origin") or "vector_search"),
             }
         )

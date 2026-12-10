@@ -33,7 +33,11 @@ from fitcv.config import (
     resolve_shortlist_strategy,
 )
 from fitcv.ai_score import build_ranking_input_diagnostics, build_ranking_job_input
-from fitcv.evidence import build_evidence_projection, retrieve_evidence_bundle, select_ranking_evidence
+from fitcv.evidence import (
+    build_evidence_projection,
+    retrieve_evidence_bundle,
+    select_ranking_evidence,
+)
 from fitcv.semantic_snapshot import compile_semantic_policy
 from fitcv.pipeline_stages.common import primary_job_identity_key
 from fitcv.rule_filter import (
@@ -64,6 +68,53 @@ def _reuse_stage_enabled(config: dict[str, Any], stage: str) -> bool:
     reuse_block = dict(config.get("reuse") or {})
     stage_block = dict(reuse_block.get(str(stage or "").strip()) or {})
     return bool(stage_block.get("enabled", True))
+
+
+def _annotate_ranking_evidence_from_shortlist_coverage(
+    evidence: list[dict[str, Any]], coverage: Mapping[str, Any] | None
+) -> list[dict[str, Any]]:
+    """Carry current Stage 5 assessments onto the matching evidence sent to Ranking."""
+    state_to_status = {"S": "supported", "P": "partial", "U": "unverified", "E": "unsupported"}
+    states = (coverage or {}).get("states") or []
+    by_evidence_id: dict[str, dict[str, dict[str, Any]]] = {}
+    for state in states:
+        if not isinstance(state, Mapping):
+            continue
+        state_code = str(state.get("state") or "").strip().upper()
+        occurrence_id = str(state.get("occurrence_id") or "").strip()
+        requirement = str(state.get("source_wording") or state.get("requirement") or "").strip()
+        if state_code not in state_to_status or not occurrence_id or not requirement:
+            continue
+        assessment = {
+            "requirement": requirement,
+            "canonical_match": True,
+            "coverage_state": state_code,
+            "qualifier_status": "contradicted" if state.get("contradiction") else state_to_status[state_code],
+            "contradiction": bool(state.get("contradiction")),
+            "qualifier_failure": bool(state.get("qualifier_failure")),
+            "unmet_qualifiers": list(state.get("unmet_qualifiers") or []),
+            "unmet_parts": list(state.get("unmet_parts") or []),
+        }
+        for evidence_id in state.get("evidence_ids") or []:
+            normalized_id = str(evidence_id or "").strip()
+            if normalized_id:
+                by_evidence_id.setdefault(normalized_id, {})[occurrence_id] = assessment
+    annotated: list[dict[str, Any]] = []
+    for item in evidence:
+        projected = dict(item)
+        evidence_id = str(projected.get("evidence_id") or "").strip()
+        assessments = by_evidence_id.get(evidence_id)
+        if assessments:
+            projected["requirement_assessments"] = {
+                **(
+                    dict(projected.get("requirement_assessments"))
+                    if isinstance(projected.get("requirement_assessments"), Mapping)
+                    else {}
+                ),
+                **assessments,
+            }
+        annotated.append(projected)
+    return annotated
 
 
 def _stage5_evidence_payload(
@@ -1086,11 +1137,18 @@ def execute_ranking_stage(
         ranking_input_diagnostics_by_identity: dict[str, dict[str, Any]] = {}
         ranking_admission_rows: dict[str, dict[str, Any]] = {}
         for shortlisted_job in ai_score_candidates:
+            if cancellation_check and cancellation_check():
+                raise cancellation_error_cls("Cancelled during AI scoring preparation")
             selected_evidence = select_ranking_evidence(
                 profile_evidence_pool,
                 shortlisted_job,
                 limit=None,
                 semantic_policy=semantic_policy,
+            )
+            coverage = shortlisted_job.get("coverage") or shortlisted_job.get("coverage_summary")
+            selected_evidence = _annotate_ranking_evidence_from_shortlist_coverage(
+                selected_evidence,
+                coverage if isinstance(coverage, Mapping) else None,
             )
             ranking_profile = {**profile, "_projected_evidence_pool": selected_evidence}
             ranking_input = build_ranking_job_input(shortlisted_job, ranking_profile, config)

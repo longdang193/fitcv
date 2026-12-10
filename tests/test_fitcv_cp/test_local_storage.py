@@ -573,7 +573,7 @@ def test_integration_migration_materializes_canonical_route_and_env_credential(
     assert connection["base_url"] == "http://127.0.0.1:20128/v1"
     assert connection["api_type"] == "responses"
     assert len(models) == 1
-    assert models[0]["model_id"] == "cx/gpt-6-luna"
+    assert models[0]["model_id"] == "cx/gpt-5.6-luna"
     assert llm["default_model_ref"] == models[0]["model_record_id"]
     assert llm["tasks"]["cv_generation_structured_write"]["model_ref"] == models[0]["model_record_id"]
     assert credentials == {target_provider_id: "env-key-canary"}
