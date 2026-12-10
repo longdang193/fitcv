@@ -2,33 +2,32 @@
 
 ## Why
 
-The existing strong-fit shortlist and ranking-to-CV plans define the intended behavior, but the pinned implementation review reported additional edge cases in evidence-state mapping, request-budget fallback, and manual-generation lifecycle projections. These cases need explicit regression contracts so uncertain evidence does not crowd or suppress strong fits, optional context cannot prevent scoring, and user-facing stage outcomes remain consistent with persisted work.
+The strong-fit review identified underspecified cases where unresolved evidence can lose shortlist capacity, optional ranking evidence can suppress scoring, and manual CV-generation records can disagree across queue, worker, and user-visible outcomes. The follow-up must close these contracts while using FitCV's current five-stage flow, where CV Analysis is deprecated as a separate stage and CV Generation follows Ranking directly.
 
 ## What Changes
 
-- Keep `relevant_unverified` and unreviewed no-support as `U`; reserve `P` for actual attributable partial or verified transferable support and `E` for explicit reviewed no-support.
-- Preserve authoritative candidate evidence verification/contradiction state independently from lexical retrieval relevance.
-- Allow ranking to proceed with no optional evidence when required JD and candidate facts fit the existing request budget; retain context-first, complementary selection and omission diagnostics.
-- Make manual CV generation use one immutable authoritative rank/cutoff snapshot and the same canonical profile-revision fallback as normal Stage 7 handoff construction.
-- Require attributable candidate facts for `ready_for_generation`, or keep the row explicitly not-ready with a diagnostic.
-- Keep CV reservation, Stage 7 outcome, queue result, worker event, and idempotent replay/retry state consistent across failures.
-- Expose unscored/unavailable Ranking outcomes as unavailable or failed rather than passed.
-- Add boundary-level regression coverage. Existing role-sensitive ranking, configurable Top N, raw-JD fallback, factual CV, and direct-selection requirements remain in force.
+- Define a deterministic shortlist order that distinguishes verified positive support, unresolved assessment, and reviewed no-support; keep hard Screening exclusions authoritative and use only bounded, applicable reassessment before final capacity exclusion.
+- Preserve evidence verification, qualifier, and contradiction state through the final Ranking request, separately from retrieval relevance.
+- Define the minimum semantic Ranking context envelope and deterministic budget priority; allow zero optional evidence when the mandatory job and candidate context fits the existing 12,000-character limit.
+- Carry an immutable authoritative `final_rank` and Final Top N snapshot into manual outside-cutoff CV Generation; define the unavailable outcome when the rank is missing.
+- Keep final ranked jobs on the direct Ranking-to-CV Generation path. Do not introduce a separate CV Analysis stage or a new fit/readiness gate.
+- Define monotonic, idempotent manual-generation attempt outcomes and recovery for uncertain enqueue or lifecycle-record persistence, without adding a new queue or persistence service.
+- Add both normal-path strong-fit advancement and manual-selection regression coverage across the current five-stage pipeline.
 
 ## Capabilities
 
 ### New Capabilities
-- `job-shortlisting`: Support-aware admission, qualifier-safe occurrence matching, and truthful `S/P/E/U` semantics.
-- `ai-ranking`: Verification-preserving evidence selection and bounded ranking that can proceed without optional evidence.
-- `cv-analysis-generation`: Reliable manual selection, handoff, generation lifecycle, and truthful user-visible stage outcomes.
+- `job-shortlisting`: Support-aware admission, bounded reassessment, qualifier-safe occurrence matching, and truthful `S/P/E/U` semantics.
+- `ai-ranking`: Verification-preserving evidence selection and a usable bounded ranking request with optional-evidence fallback.
+- `end-to-end-cv-generation`: Manual selection, direct ranked-job handoff, and consistent generation lifecycle outcomes within the existing five-stage flow.
 
 ### Modified Capabilities
 
-None. The OpenSpec root currently has no archived capability specs; these capability paths are introduced as change deltas and align with the existing active change artifacts.
+None. The OpenSpec root has no archived capability specs; the generation capability path matches the active `deprecate-cv-analysis-stage` contract.
 
 ## Impact
 
 - Shortlist assessment and selection: `src/fitcv/shortlist_selection.py`, `src/fitcv/evidence.py`, and focused selector/evidence tests.
 - Ranking request construction and status normalization: `src/fitcv/ai_score.py`, ranking tests, and request diagnostics.
-- Manual CV API, handoff, readiness, queue, worker, persistence, and stage projection: `src/fitcv_cp/app.py`, `src/fitcv_cp/worker_job.py`, `src/fitcv/pipeline.py`, affected store/queue projections, and operator UI.
-- No new service, provider, ranking strategy, or fixed evidence-item cap is introduced.
+- Ranking-to-CV Generation handoff, queue, worker, persistence, stage projection, and UI: `src/fitcv_cp/app.py`, `src/fitcv_cp/worker_job.py`, `src/fitcv/pipeline.py`, affected store/queue projections, and operator UI.
+- No new service, provider, ranking strategy, separate CV Analysis stage, or fixed evidence-item cap is introduced.

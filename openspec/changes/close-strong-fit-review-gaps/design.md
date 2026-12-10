@@ -2,68 +2,72 @@
 
 ## Context
 
-See `proposal.md` for motivation and scope. The source boundaries are the shortlist occurrence assessor and selector, ranking evidence selector and request builder, manual-generation API, ranking-to-CV handoff, worker entry point, queue adapter, persisted Stage 7/CV-version projections, and Ranking stage UI. The existing ranking request budget is 12,000 characters, and the saved AI ranking remains authoritative when a job is manually selected outside Final Top N.
+See `proposal.md` for motivation and the three capability deltas for observable requirements. The current pipeline has five visible stages and sends final authoritative Ranking output directly to CV Generation. The CV Analysis stage is deprecated; historical records remain readable but do not authorize a new attempt. The Ranking request remains bounded at 12,000 characters, and the saved AI order remains authoritative when a job is manually selected outside Final Top N.
 
 ## Goals / Non-Goals
 
 **Goals:**
 
-- Keep relevance, candidate support, verification, qualifiers, and contradiction as distinct evidence facts.
-- Preserve truthful `S/P/E/U` state and give positive support a deterministic opportunity under shortlist capacity.
-- Keep ranking usable when optional evidence does not fit, while preserving required role and candidate context.
-- Make manual selection, profile revision, rank/cutoff snapshot, reservation, queue, worker, persisted outcome, and user-facing projection agree.
+- Preserve evidence relevance, candidate support, review status, qualifier, and contradiction as distinct facts.
+- Give verified support, unresolved assessment, and reviewed no-support distinct deterministic admission priority under capacity.
+- Ensure optional ranking evidence cannot make a request unscored when its mandatory semantic context fits.
+- Carry one immutable rank/cutoff and attempt identity through manual selection, queue, worker, persistence, and user-facing outcomes.
+- Test strong-fit progression through the normal five-stage path without live model/provider dependencies.
 
 **Non-Goals:**
 
-- Replace the shortlist strategy, Pareto coverage metrics, ranking model, request budget, queue, or persistence store.
-- Add numeric weights for `P`, create a second ranking order, or impose a fixed ranking evidence count.
-- Weaken factual CV requirements or permit generation without attributable candidate facts.
+- Reintroduce a CV Analysis stage, a second suitability/readiness gate, another ranking order, or a new queue/persistence service.
+- Add numeric weights for `P`, unlimited assessment retries, or a fixed evidence-item count.
+- Change accepted CV factual-integrity, human-review, PDF-proof, or artifact authorization contracts.
 - Treat reported review text as proof without reproducing cases in focused verification.
 
 ## Decisions
 
-### Preserve evidence truth independently from retrieval relevance
+### Keep relevance separate from evidence support
 
-Keep lexical/semantic channel relevance as a retrieval or selection signal. Preserve the authoritative support, verification, qualifier, and contradiction fields when projecting evidence into Ranking. Map `relevant_unverified` to `U`; use `P` only when attributable evidence establishes partial fulfillment, a missing qualifier, or verified transferable support. Require explicit review provenance for `E`; absent `reviewed` metadata is false. This prevents a retrieval match or a default from turning uncertainty into support or a confirmed gap. The alternative—letting relevance or a missing boolean determine support—collapses distinct facts and can distort both admission and ranking.
+Lexical/semantic relevance can select or order a retrieval candidate but cannot upgrade `U`, `P`, or contradiction state. Map `relevant_unverified` to `U`; use `P` only for attributable partial fulfillment, a missing source-backed qualifier, or verified transferable support. Emit `E` only for explicit reviewed no-support; absent review metadata is not reviewed. Preserve these fields through the final ranking serializer. This avoids converting mention overlap into candidate capability or missing metadata into a confirmed gap.
 
-### Apply positive-support tier across the bounded admission pool
+### Apply eligible-pool tiers before capacity
 
-Compute a deterministic tier from actual `S` or `P` on an active required/duties occurrence, apply it across the full pool before capacity truncation, and preserve Pareto diagnostics and the existing deterministic order within tiers. `U` and `E` do not count as positive support. Keep `N/A` inactive and do not assign a numeric partial-support weight. The alternative—prioritizing support only inside each Pareto front—allows an unsupported earlier front to consume capacity ahead of a supported later front.
+Apply existing Screening hard exclusions first. Within the eligible pool, run only applicable assessment attempts that fit the existing bounded execution/retry policy, then order positive `S/P`, unresolved `U`, and reviewed no-support `E` tiers before capacity truncation. Preserve Pareto fronts, `N/A`, reasons, and the deterministic comparator within tiers; do not numerically weight partial support. If `U` remains after the applicable bounded attempt, it stays distinguishable and ahead of `E`, but it is not represented as positive support. The alternative—treating `U` and `E` identically—can irreversibly discard potentially suitable jobs when assessment failed.
 
-### Keep ranking request usable without optional evidence
+### Define a semantic minimum for Ranking
 
-Keep the 12,000-character contract. Preserve required identity/provenance, substantive JD requirements, and compact candidate facts; remove redundant/low-contribution evidence before shortening useful context. Try complementary evidence selection deterministically, including the zero-optional-evidence case, before reporting a budget failure. If mandatory context itself exceeds the bound, preserve the explicit bounded-input failure. The alternative—requiring at least one evidence item—can make an otherwise valid ranking request permanently unscored because optional evidence did not fit.
+The mandatory request floor consists of: stable job identity and source/JD snapshot reference; a usable source-backed role representation retaining available role intent, requirements, responsibilities, and material qualifiers; candidate profile identity/revision; and a concise, truthful representation of available relevant candidate facts that retains source type and material qualifiers. When source content includes project objective, method, or outcome, preserve that context when relevant. Retrieved complementary evidence and diagnostics are optional. The alternative—describing the floor only as “substantive context”—leaves different implementations free to score materially different requests.
 
-### Carry one manual-selection rank and cutoff snapshot
+### Reduce optional request content deterministically
 
-Use persisted `final_rank` as the authoritative rank and carry its value, source, and configured cutoff in the immutable manual action snapshot. The worker validates that accepted snapshot, not a separately recomputed `baseline_rank`. Retain both rank fields and score for audit, and do not rewrite the ranking order. The alternative—rechecking different rank fields at API and worker boundaries—can accept then reject the same selection.
+Within 12,000 characters, preserve the semantic floor first, then select complementary retrieved evidence for distinct job dimensions. Remove duplicate and low-contribution evidence before compacting optional context or diagnostics; attempt zero retrieved evidence before reporting bounded-input unavailable. If the floor itself does not fit, report an explicit unavailable outcome rather than submitting a misleading request. Diagnostics must reflect the final serialized request, including evidence state and qualifiers, not only intermediate selection. This avoids losing candidate context just to include redundant evidence.
 
-### Reuse canonical profile revision and require attributable generation facts
+### Carry an immutable manual rank snapshot
 
-Build manual ranking handoffs with the same profile revision resolution and stable checksum fallback as normal Stage 7 handoffs. Independently require at least one attributable projected candidate fact before labeling input ready for generation; raw profile shape alone is not evidence. The alternative—requiring an explicit revision field can reject a normal-flow-valid profile, while treating any non-empty profile section as sufficient can call an empty evidence projection ready.
+Use persisted `final_rank` and the run's effective `final_top_n` as the only outside-cutoff eligibility inputs. Carry both in the accepted action and validate those exact values in the worker. A missing or invalid final rank returns a rank-unavailable outcome without reservation; do not substitute `baseline_rank` or recompute historical rank. A later configuration change does not alter an accepted snapshot. This keeps API and worker decisions consistent and preserves the original AI order.
 
-### Close one reservation and all outcomes
+### Keep CV Generation direct and factually grounded
 
-The API-owned CV version/action identity travels into the worker before job or handoff validation. Every terminal path updates that version and Stage 7 outcome. Queue failure changes the previously pending stage outcome to terminal failure and makes the failed reservation non-active for a new idempotency key. Resolve same-key replay after request fingerprinting but before mutable pending checks. Emit a success event only for successful generation; otherwise emit a failure or neutral terminal event with the actual status. The queue is external to persistence, so do not claim a cross-system atomic transaction; reconcile known outcomes through existing durable action/version/stage records.
+Final authoritative ranked jobs proceed directly into the existing CV Generation stage. Do not create a separate CV Analysis record or a one-fact readiness gate. Essential identity, provenance, usable-input, and evidence-grounding checks remain per-job correctness checks; lack of support cannot create a new job-fit exclusion. If no attributable facts support a CV claim, produce a visible item-level insufficient-evidence outcome and no fabricated claims; do not suppress unrelated jobs. Manual handoff uses the same canonical profile-revision/checksum fallback as the normal handoff.
 
-### Project stage status from score truth
+### Use durable attempt identity and monotonic lifecycle states
 
-Map valid scored/ranked rows to success; map `ranking_unavailable`, `shortlisted_not_scored`, and equivalent status-only outcomes to unavailable/failed with their reason. The UI projection must not infer a passed Ranking stage from the absence of one special failure label. Keep stage outcome vocabulary sourced from persisted contracts. The alternative—defaulting unknown statuses to passed hides scoring gaps from the user.
+Create/reuse the existing idempotent action and CV-version identity before enqueue and carry them in the queue message and worker. State transitions are monotonic: API writes cannot move a running or terminal attempt back to queued/pending. For uncertain enqueue acceptance, retain the attempt as unresolved and reconcile using the same identity; do not mark confirmed failure or allow duplicate generation until queue state is known. A confirmed enqueue failure is terminal and can be retried under a new key. Distinguish CV artifact persistence failure from lifecycle-record persistence failure. When lifecycle persistence fails, report only the last durable state and reconcile the same attempt after storage recovers; never claim an unpersisted terminal result. The queue and store are not atomic, so this uses existing idempotency, action, version, and settlement boundaries instead of a new distributed transaction system.
+
+### Project success only from authoritative stage outcomes
+
+Ranking is passed only for valid scored/ranked results. CV Generation and worker success events require a successful generation result and durable terminal outcome. Unavailable scores, failed generation, or unresolved lifecycle persistence remain visible as their actual outcomes. Keep historical CV Analysis records readable without projecting them as a current executable stage.
 
 ## Risks / Trade-offs
 
-- **Support tier changes the admitted set** → preserve Pareto diagnostics and add cross-front capacity fixtures with `S/P/E/U/N/A` coverage.
-- **Preserving evidence state can reduce apparently positive matches** → test lexical relevance separately from verified support and keep valid exact/verified-transfer cases.
-- **Zero-evidence ranking can have less context** → retain mandatory candidate and job facts and explicitly report omitted evidence.
-- **Historic handoffs may lack `final_rank` or profile revision** → keep legacy reads explicit; do not silently rewrite artifacts or use an unrelated rank as fallback for new manual actions.
-- **Queue and database cannot commit atomically** → persist accepted/failed action states and reconcile terminal version and Stage 7 outcomes through existing recovery paths.
-- **A stricter generation readiness state can expose evidence gaps earlier** → include academic, independent-project, and professional facts as valid attributable evidence and show an actionable diagnostic when none project.
+- **Unknown tier can retain weak jobs ahead of reviewed negatives** → keep `U` visible, use only applicable bounded attempts, and preserve explicit source/reason diagnostics.
+- **A strict request floor can still be too large** → test its semantic contents and final serialized boundary; fail explicitly only when the floor itself cannot fit.
+- **Queue acceptance and persistence can disagree temporarily** → use the same durable attempt identity for idempotent reconciliation and block duplicate execution while acceptance is unresolved.
+- **Historic handoffs may lack `final_rank` or profile revision** → keep history readable, return explicit rank unavailability for new manual actions, and use only the established canonical profile-revision fallback.
+- **Generation evidence gaps can yield per-job failures** → preserve the job's place and reason in CV Generation and never fabricate facts or silently drop unrelated jobs.
 
 ## Migration Plan
 
-1. Add regression cases for evidence-state mapping, review defaults, qualifier isolation, and cross-front admission before changing shortlist behavior.
-2. Add request-boundary tests for context preservation and zero optional evidence before changing truncation behavior.
-3. Add manual-generation tests for rank/cutoff snapshots, profile revision fallback, attributable readiness, early worker failure, queue failure/retry, and idempotent replay.
-4. Correct Ranking and worker event projections and verify status labels against persisted outcomes.
-5. Implement fixes within existing owners; preserve historical records and add fields compatibly.
-6. Run focused boundary and integration tests and update operator/pipeline documentation for changed outcomes.
+1. Add shortlist state, retry-boundary, qualifier, and hard-exclusion regression cases before changing state mapping or ordering.
+2. Add request-floor and final-prompt evidence-preservation tests before changing budget reduction.
+3. Add manual rank snapshot, profile revision, uncertain-enqueue, lifecycle persistence, and monotonic-transition tests around current action/version/queue contracts.
+4. Verify five-stage projection and historical CV Analysis read compatibility separately from normal CV Generation execution.
+5. Add a deterministic normal-path integration case and update the focused operator documentation.
+6. Run the affected tests; do not introduce a separate activation gate, benchmark platform, or live-provider dependency for these regressions.

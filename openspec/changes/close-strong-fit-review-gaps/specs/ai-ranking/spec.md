@@ -2,47 +2,58 @@
 
 ## Purpose
 
-Defines holistic AI ranking that uses the existing bounded request to compare job requirements with complementary, source-grounded candidate evidence and context.
+Defines holistic AI ranking that uses a bounded request containing usable role context and truthful, source-grounded candidate facts.
 
 ## ADDED Requirements
 
-### Requirement: Ranking budget preserves substantive context
-When the ranking request exceeds its configured character budget, the system SHALL reduce redundant or lower-contribution evidence before discarding substantive job requirements or concise candidate project and professional context. Evidence selection SHALL favor complementary support across distinct job dimensions, and SHALL NOT impose a fixed evidence-item count.
+### Requirement: Ranking request preserves a mandatory semantic floor
+Every submitted Ranking request SHALL retain job identity and source/JD reference, usable source-backed role context with available requirements and qualifiers, candidate profile identity/revision, and a concise representation of available relevant candidate facts that preserves source type and material qualifiers. Project objectives, methods, and outcomes SHALL be retained when present and relevant.
 
-#### Scenario: Repeated evidence does not displace job context
-- **WHEN** many candidate evidence fragments repeat support for the same technology while the request exceeds budget
-- **THEN** the request builder reduces redundant evidence before removing substantive responsibilities, requirements, project summaries, or relevant professional context.
+#### Scenario: Optional evidence is removed before mandatory context
+- **WHEN** a request exceeds the configured budget because retrieved evidence or optional diagnostics were added
+- **THEN** the request builder removes redundant or lower-contribution optional content before compacting the mandatory role and candidate context.
 
-#### Scenario: Complementary evidence fits within budget
-- **WHEN** multiple evidence items support distinct job dimensions and fit within the request budget with required job and candidate context
-- **THEN** the selected request may include those complementary items without applying a fixed item cap.
+#### Scenario: Zero-evidence fallback retains the semantic floor
+- **WHEN** every optional evidence item is omitted to fit the request
+- **THEN** the submitted request still contains the mandatory role, candidate, identity, source, and available relevant-fact context needed for holistic scoring.
 
-#### Scenario: Omission remains auditable
-- **WHEN** the request budget requires omitting candidate evidence or truncating optional context
-- **THEN** diagnostics identify what was selected, truncated, or omitted, while the persisted canonical evidence remains intact.
+#### Scenario: Mandatory semantic floor cannot fit
+- **WHEN** the mandatory request content cannot fit within the existing request budget after optional evidence and diagnostics are removed
+- **THEN** the job receives an explicit bounded-input unavailable outcome and is not submitted with a materially incomplete or misleading context.
+
+### Requirement: Optional evidence cannot prevent a valid Ranking request
+When the mandatory semantic floor fits within the configured request budget, the system SHALL be able to submit a Ranking request with zero optional evidence items rather than marking the job unscored solely because optional evidence does not fit.
+
+#### Scenario: Zero optional evidence remains rankable
+- **WHEN** all non-empty optional-evidence selections exceed the budget but mandatory context fits
+- **THEN** the system submits with no optional evidence and records omitted evidence in diagnostics.
 
 #### Scenario: Existing request budget remains authoritative
-- **WHEN** complementary evidence selection is expanded
-- **THEN** the serialized ranking request remains within the existing configured character budget and uses the existing deterministic truncation contract.
+- **WHEN** evidence selection or compaction is expanded
+- **THEN** the serialized Ranking request remains within the existing 12,000-character limit and follows deterministic truncation rules without adding a fixed evidence-item count.
 
 ### Requirement: Ranking preserves authoritative evidence state
-Ranking evidence selection SHALL preserve each candidate evidence item's authoritative support, verification, qualifier, and contradiction state separately from lexical or semantic relevance used to retrieve or select it.
+Ranking evidence selection and serialization SHALL preserve support, verification, qualifier, and contradiction state separately from lexical or semantic relevance.
 
 #### Scenario: Lexical relevance does not verify candidate capability
-- **WHEN** job terms appear in an evidence item's text but the item's authoritative state is unverified or partial
-- **THEN** ranking may use the item as relevant context but does not relabel its support as verified.
+- **WHEN** job terms occur in an evidence item's text but its authoritative state is unverified or partial
+- **THEN** the final serialized request may use the item as relevant context but does not relabel it as verified support.
 
-#### Scenario: Contradictory evidence remains visible as contradictory
-- **WHEN** lexical job-term matching selects an evidence item that has an authoritative contradiction or failed qualifier
-- **THEN** the ranking input preserves that state and does not present the item as supported evidence.
+#### Scenario: Contradiction and qualifier failure survive serialization
+- **WHEN** a selected evidence item has an authoritative contradiction or failed qualifier
+- **THEN** those facts remain visible in the final serialized request and the item is not presented as supported evidence.
 
-### Requirement: Optional evidence cannot prevent a valid ranking request
-When required job and candidate facts fit within the configured request budget, the system SHALL be able to submit a ranking request with zero optional evidence items rather than marking the job unscored solely because optional evidence does not fit.
+#### Scenario: Final prompt retains mixed evidence meaning
+- **WHEN** selected evidence includes verified support, partial support, relevant-unverified evidence, and contradictory evidence
+- **THEN** the final rendered request preserves each item's distinct state and relevant source-backed qualifiers after compaction and truncation.
 
-#### Scenario: Zero-evidence fallback fits mandatory context
-- **WHEN** every non-empty evidence selection exceeds the request budget but mandatory job and candidate context fits
-- **THEN** the system submits the request with no optional evidence and records the omitted evidence in diagnostics.
+### Requirement: Ranking request reduction is deterministic and auditable
+The system SHALL select complementary evidence for distinct job dimensions, reduce redundant retrieved evidence before substantive context, and record selected, compacted, and omitted content without changing canonical stored evidence.
 
-#### Scenario: Mandatory context itself exceeds budget
-- **WHEN** the required identity, source, or candidate facts cannot fit even after all optional evidence is removed
-- **THEN** the system records an explicit bounded-input status and does not submit a malformed request.
+#### Scenario: Complementary evidence fits within budget
+- **WHEN** multiple evidence items support distinct job dimensions and fit after required context is preserved
+- **THEN** the request may include those complementary items without a fixed item cap.
+
+#### Scenario: Omission remains auditable
+- **WHEN** the budget requires omission or compaction
+- **THEN** diagnostics identify the selected and omitted evidence and any compacted optional content while canonical evidence remains intact.
