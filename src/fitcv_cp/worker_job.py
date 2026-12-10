@@ -28,7 +28,7 @@ from typing import Any
 import yaml
 
 from fitcv.decision_feedback import build_decision_feedback_source
-from fitcv.candidate import runtime_profile_value
+from fitcv.candidate import canonical_candidate_checksum, runtime_profile_value
 from fitcv.cv_generator import (
     build_markdown_render_proof_identity,
     build_render_proof_identity,
@@ -93,6 +93,7 @@ from fitcv_cp.sqlite_store import (
     list_run_job_ids_for_run,
     insert_cv_evaluation_row,
     insert_cv_review_event,
+    list_cv_versions,
     list_runs,
     list_run_structured_jobs,
     persist_pipeline_snapshot,
@@ -859,7 +860,11 @@ def _reconstruct_outside_cutoff_handoff_from_export(
     score_state = normalize_score_state(merged_score)
     if score_state["score_status"] != SCORE_STATUS_VALID or score_state["ai_score"] is None:
         return None
-    baseline_rank = merged_score.get("baseline_rank") or merged_score.get("rank")
+    baseline_rank = (
+        merged_score.get("baseline_rank")
+        or merged_score.get("rank")
+        or merged_score.get("final_rank")
+    )
     if isinstance(baseline_rank, bool) or not isinstance(baseline_rank, int) or baseline_rank < 1:
         return None
     raw_fp = str(
@@ -873,8 +878,18 @@ def _reconstruct_outside_cutoff_handoff_from_export(
     profile_revision = str(
         profile.get("candidate_profile_revision")
         or profile.get("revision")
+        or runtime_profile_value(profile, "revision")
         or ""
     ).strip()
+    if not profile_revision and profile:
+        profile_checksum = str(
+            profile.get("checksum")
+            or runtime_profile_value(profile, "checksum")
+            or canonical_candidate_checksum(profile)
+            or ""
+        ).strip()
+        if profile_checksum:
+            profile_revision = f"checksum:{profile_checksum}"
     if not profile_revision:
         return None
     decision_summary = (
@@ -1052,9 +1067,15 @@ def _execute_single_job_stage7(
     client = None
     delivery_loop = ProcessEventDeliveryLoop(limit=20).start()
     now = datetime.datetime.now(datetime.timezone.utc)
-    reserved_version_id: str | None = None
+    reserved_version_id: str | None = str(cv_version_id or "").strip() or None
     evaluation_id: str | None = None
     resolved_run_job_id = str(requested_run_job_id or "").strip() or None
+    terminal_version_persisted = False
+    lifecycle_phase = "generation"
+    effective_manual_selection: dict[str, Any] | None = (
+        dict(manual_selection) if isinstance(manual_selection, dict) else None
+    )
+    evaluation_succeeded = False
 
     append_event(
         RunEvent(
@@ -1212,6 +1233,7 @@ def _execute_single_job_stage7(
                 "experience_evidence_summary": analysis.get("experience_evidence_summary") or {},
             },
         )
+        evaluation_succeeded = True
         generation_status = {
             "accepted": "generated",
             "review_required": "review_required",
@@ -1294,6 +1316,7 @@ def _execute_single_job_stage7(
                 }.items()
                 if value is not None
             }
+        lifecycle_phase = "artifact_persistence"
         terminal = update_cv_version(
             reserved_version_id,
             generation_status=generation_status,
@@ -1321,9 +1344,14 @@ def _execute_single_job_stage7(
                 "pdf_content_checksum": hashlib.sha256(pdf_content).hexdigest() if pdf_content is not None else None,
                 "pdf_content_blob": pdf_content,
             },
-            error_code=(str((generation.get("error") or {}).get("stage") or "") or None),
+            error_code=(
+                str((generation.get("error") or {}).get("code") or (generation.get("error") or {}).get("stage") or "")
+                or None
+            ),
             error_message=(str((generation.get("error") or {}).get("message") or "") or None),
         )
+        terminal_version_persisted = True
+        lifecycle_phase = "lifecycle_persistence"
         if review_state != "none":
             insert_cv_review_event(
                 row={
@@ -1365,13 +1393,18 @@ def _execute_single_job_stage7(
                 generation=generation,
                 resolution_job_id=normalized_action_id,
             )
+        generation_succeeded = generation_status in {"generated", "review_required", "not_validated", "pdf_failed"}
         append_event(
             RunEvent(
                 run_id=run_id,
                 event_id=str(uuid.uuid4()),
-                stage=succeeded_stage,
-                level="info",
-                message=succeeded_message,
+                stage=succeeded_stage if generation_succeeded else failed_stage,
+                level="info" if generation_succeeded else "error",
+                message=(
+                    succeeded_message
+                    if generation_succeeded
+                    else f"{failed_message_prefix}: {generation_status}"
+                ),
                 created_at=datetime.datetime.now(datetime.timezone.utc),
                 payload_json=json.dumps(
                     {
@@ -1380,9 +1413,19 @@ def _execute_single_job_stage7(
                         "actor": actor,
                         "note": note,
                         "cv_version_id": reserved_version_id,
+                        "action_id": normalized_action_id,
                         "generation_status": terminal.get("generation_status"),
                         "content_checksum": terminal.get("content_checksum"),
                         "review_state": review_state,
+                        **(
+                            {
+                                "error_code": (
+                                    str((generation.get("error") or {}).get("code") or generation_status)
+                                )
+                            }
+                            if not generation_succeeded
+                            else {}
+                        ),
                         **({"manual_selection": effective_manual_selection} if effective_manual_selection else {}),
                     },
                     ensure_ascii=False,
@@ -1391,7 +1434,48 @@ def _execute_single_job_stage7(
             client=client,
         )
     except Exception as exc:
-        if evaluation_id is not None:
+        if terminal_version_persisted:
+            manual_ctx = effective_manual_selection or manual_selection
+            append_event(
+                RunEvent(
+                    run_id=run_id,
+                    event_id=str(uuid.uuid4()),
+                    stage=failed_stage,
+                    level="error",
+                    message=f"{failed_message_prefix}: lifecycle persistence failed: {exc}",
+                    created_at=datetime.datetime.now(datetime.timezone.utc),
+                    payload_json=json.dumps(
+                        {
+                            "run_job_id": resolved_run_job_id,
+                            "job_url": job_url,
+                            "actor": actor,
+                            "note": note,
+                            "cv_version_id": reserved_version_id,
+                            "action_id": action_id,
+                            "error": str(exc),
+                            "error_code": "lifecycle_persistence_failed",
+                            "lifecycle_unresolved": True,
+                            **({"manual_selection": manual_ctx} if manual_ctx else {}),
+                        },
+                        ensure_ascii=False,
+                    ),
+                ),
+                client=client,
+            )
+            raise
+        failure_generation_status = (
+            "persistence_failed" if lifecycle_phase == "artifact_persistence" else "generation_failed"
+        )
+        failure_error_code = (
+            "artifact_persistence_failed"
+            if lifecycle_phase == "artifact_persistence"
+            else (
+                "cv_regeneration_failed"
+                if (effective_manual_selection or manual_selection) is None
+                else "manual_cv_generation_failed"
+            )
+        )
+        if evaluation_id is not None and not evaluation_succeeded:
             try:
                 update_cv_evaluation(
                     evaluation_id,
@@ -1406,21 +1490,26 @@ def _execute_single_job_stage7(
             try:
                 update_cv_version(
                     reserved_version_id,
-                    generation_status="generation_failed",
-                    error_code="cv_regeneration_failed" if manual_selection is None else "manual_cv_generation_failed",
+                    generation_status=failure_generation_status,
+                    error_code=failure_error_code,
                     error_message=str(exc),
                 )
             except Exception:
                 pass
-        if manual_selection is not None and resolved_run_job_id is not None and reserved_version_id is not None:
+        manual_ctx = effective_manual_selection or manual_selection
+        if manual_ctx is not None and resolved_run_job_id is not None and reserved_version_id is not None:
             try:
                 record_manual_cv_stage_result(
                     run_id=run_id,
                     run_job_id=resolved_run_job_id,
-                    status="generation_failed",
-                    outcome_code="manual_cv_generation_failed",
+                    status=failure_generation_status,
+                    outcome_code=(
+                        "manual_cv_persistence_failed"
+                        if failure_generation_status == "persistence_failed"
+                        else "manual_cv_generation_failed"
+                    ),
                     reason_code="manual_outside_top_n",
-                    manual_selection={**manual_selection, "cv_version_id": reserved_version_id},
+                    manual_selection={**manual_ctx, "cv_version_id": reserved_version_id},
                 )
             except Exception:
                 pass
@@ -1438,7 +1527,14 @@ def _execute_single_job_stage7(
                         "job_url": job_url,
                         "actor": actor,
                         "note": note,
+                        "cv_version_id": reserved_version_id,
+                        "action_id": action_id,
                         "error": str(exc),
+                        "error_code": (
+                            failure_error_code
+                            if lifecycle_phase == "artifact_persistence"
+                            else str(exc) or failure_error_code
+                        ),
                     },
                     ensure_ascii=False,
                 ),
@@ -1545,7 +1641,7 @@ def execute_manual_cv_generation(
         config: dict[str, Any],
         ranking_cv_handoff: dict[str, Any] | None,
     ) -> dict[str, Any]:
-        del run, normalized_job_url
+        del normalized_job_url
         if not normalized_reason:
             raise ValueError("manual_selection_reason_required")
         if ranking_cv_handoff is None:
@@ -1556,22 +1652,104 @@ def execute_manual_cv_generation(
         baseline_rank = ranking_cv_handoff.get("baseline_rank")
         if baseline_score is None or isinstance(baseline_rank, bool) or not isinstance(baseline_rank, int) or baseline_rank < 1:
             raise ValueError("manual_selection_ranking_state_invalid")
-        final_top_n = int((config.get("pipeline") or {}).get("final_top_n", 15))
-        if baseline_rank <= final_top_n:
+
+        accepted_snapshot_manual: dict[str, Any] = {}
+        target_version_id = str(cv_version_id or "").strip()
+        if target_version_id:
+            try:
+                existing_versions = list_cv_versions(run_job_id) or []
+            except Exception:
+                existing_versions = []
+            for ver in existing_versions:
+                if isinstance(ver, dict) and str(ver.get("version_id") or "").strip() == target_version_id:
+                    candidate_manual = ver.get("manual_selection")
+                    if not isinstance(candidate_manual, dict):
+                        decoded_snap = decode_json_object_or_none(str(ver.get("input_snapshot_json") or "")) or {}
+                        candidate_manual = decoded_snap.get("manual_selection")
+                    if isinstance(candidate_manual, dict):
+                        accepted_snapshot_manual = dict(candidate_manual)
+                    break
+
+        snapshot_cutoff = accepted_snapshot_manual.get("configured_final_top_n")
+        if not isinstance(snapshot_cutoff, bool) and isinstance(snapshot_cutoff, int) and snapshot_cutoff >= 1:
+            final_top_n = snapshot_cutoff
+        else:
+            final_top_n = int((config.get("pipeline") or {}).get("final_top_n", 15))
+
+        snapshot_final_rank = accepted_snapshot_manual.get("final_rank")
+        if "final_rank" in accepted_snapshot_manual:
+            final_rank = snapshot_final_rank
+        elif "final_rank" in job:
+            final_rank = job.get("final_rank")
+        else:
+            raw_export = str(getattr(run, "results_export_json", "") or "").strip()
+            export_payload = decode_json_object_or_none(raw_export) or {}
+            export_results = export_payload.get("results")
+            matched_export: dict[str, Any] | None = None
+            if isinstance(export_results, list):
+                identity_values = {
+                    str(job.get(key) or "").strip()
+                    for key in ("canonical_job_identity", "job_identity", "raw_job_fingerprint", "job_url", "url")
+                    if str(job.get(key) or "").strip()
+                }
+                for row in export_results:
+                    if not isinstance(row, dict):
+                        continue
+                    row_ids = {
+                        str(row.get(key) or "").strip()
+                        for key in ("canonical_job_identity", "raw_job_fingerprint", "job_url", "source_job_url")
+                        if str(row.get(key) or "").strip()
+                    }
+                    if identity_values & row_ids:
+                        matched_export = row
+                        break
+            if matched_export is not None:
+                export_scores = dict(matched_export.get("scores") or {})
+                if "final_rank" in export_scores:
+                    final_rank = export_scores.get("final_rank")
+                elif "final_rank" in matched_export:
+                    final_rank = matched_export.get("final_rank")
+                elif "rank" in matched_export:
+                    final_rank = matched_export.get("rank")
+                else:
+                    final_rank = None
+            elif "final_rank" in ranking_cv_handoff:
+                final_rank = ranking_cv_handoff.get("final_rank")
+            else:
+                final_rank = baseline_rank
+
+        if isinstance(final_rank, bool) or not isinstance(final_rank, int) or final_rank < 1:
+            raise ValueError("manual_selection_rank_unavailable")
+        if final_rank <= final_top_n:
             raise ValueError("manual_selection_not_outside_cutoff")
+        persisted_baseline_rank = (
+            accepted_snapshot_manual.get("baseline_rank")
+            if isinstance(accepted_snapshot_manual.get("baseline_rank"), int)
+            and not isinstance(accepted_snapshot_manual.get("baseline_rank"), bool)
+            else job.get("baseline_rank")
+            if isinstance(job.get("baseline_rank"), int)
+            and not isinstance(job.get("baseline_rank"), bool)
+            else baseline_rank
+        )
         manual_meta = {
             **initial_selection,
+            **{
+                key: value
+                for key, value in accepted_snapshot_manual.items()
+                if key in {"selected_at", "actor", "reason", "trigger", "selected", "outside_final_top_n"}
+                and value is not None
+            },
             "configured_final_top_n": final_top_n,
-            "baseline_rank": baseline_rank,
-            "final_rank": baseline_rank,
+            "baseline_rank": persisted_baseline_rank,
+            "final_rank": final_rank,
             "ai_score": baseline_score,
             "score_status": SCORE_STATUS_VALID,
         }
         return {
             "run_job_id": run_job_id,
             "job_url": str(job.get("job_url") or job_url or "").strip(),
-            "baseline_rank": baseline_rank,
-            "final_rank": baseline_rank,
+            "baseline_rank": persisted_baseline_rank,
+            "final_rank": final_rank,
             "ai_score": baseline_score,
             "baseline_fit": baseline_score,
             "score_status": SCORE_STATUS_VALID,

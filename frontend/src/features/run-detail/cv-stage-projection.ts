@@ -700,6 +700,9 @@ const FAILED_JOB_LIFECYCLE_STATUSES = new Set([
   "generation_failed",
   "validation_failed",
   "persistence_failed",
+  "scoring_failed",
+  "ranking_unavailable",
+  "shortlisted_not_scored",
 ]);
 
 const PRESERVED_PREVIOUS_REASONS = new Set([
@@ -925,15 +928,36 @@ export function resolveJobCvOutcome(job: RunJobItem): ResolvedJobCvOutcome {
   ).trim();
   const caps = resolveJobCvCapabilities(job);
   const hasUsableMd = caps.mdAvailable;
+  const attemptStatus = normalizeStatus((job as any).latest_cv_attempt_status);
+  const outcomeCode = normalizeStatus(job.outcome_code);
+  const reasonCode = normalizeStatus(job.reason_code);
+  const scoreStatus = normalizeStatus((job as any).score_status);
+  const isRankingUnavailableOrUnscored =
+    outcomeCode === "ranking_unavailable" ||
+    outcomeCode === "shortlisted_not_scored" ||
+    reasonCode === "ranking_unavailable" ||
+    reasonCode === "shortlisted_not_scored" ||
+    scoreStatus === "unscored" ||
+    scoreStatus === "invalid";
+  const isUnresolvedAttempt =
+    attemptStatus === "enqueue_uncertain" ||
+    attemptStatus === "lifecycle_unresolved" ||
+    outcomeCode === "manual_cv_enqueue_uncertain" ||
+    outcomeCode === "enqueue_uncertain" ||
+    outcomeCode === "lifecycle_unresolved" ||
+    Boolean((job as any).lifecycle_unresolved);
   const isRunOrAttemptActive =
     ACTIVE_JOB_LIFECYCLE_STATUSES.has(status) || ACTIVE_JOB_LIFECYCLE_STATUSES.has(genStatus);
   const isRunOrAttemptFailed =
-    FAILED_JOB_LIFECYCLE_STATUSES.has(status) || FAILED_JOB_LIFECYCLE_STATUSES.has(genStatus);
+    FAILED_JOB_LIFECYCLE_STATUSES.has(status) ||
+    FAILED_JOB_LIFECYCLE_STATUSES.has(genStatus) ||
+    isRankingUnavailableOrUnscored;
   const preservedPreviousSignal =
     Boolean(lastAttemptError) || PRESERVED_PREVIOUS_REASONS.has(terminationReason);
   const hasKnownUsableQuality =
-    hasUsableMd ||
-    (USABLE_EXPLICIT_QUALITIES.has(explicitQuality) && job.capabilities?.download_md !== false);
+    !isRankingUnavailableOrUnscored &&
+    (hasUsableMd ||
+      (USABLE_EXPLICIT_QUALITIES.has(explicitQuality) && job.capabilities?.download_md !== false));
 
   let contentQuality: CvContentQuality;
   if (hasKnownUsableQuality) {
@@ -1053,6 +1077,13 @@ export function resolveJobCvOutcome(job: RunJobItem): ResolvedJobCvOutcome {
     lifecycleContext = formattedDetail
       ? `Later attempt failed (${formattedDetail}); preserved prior ${qualityNoun} version`
       : `Later attempt failed; preserved prior ${qualityNoun} version`;
+  } else if (isUnresolvedAttempt) {
+    lifecycleLabel = attemptStatus === "enqueue_uncertain" ? "Enqueue uncertain" : "Lifecycle unresolved";
+    lifecycleVariant = "warn";
+    lifecycleContext =
+      attemptStatus === "enqueue_uncertain"
+        ? "Queue acceptance uncertain; awaiting reconciliation"
+        : "Artifact or lifecycle persistence requires reconciliation";
   }
 
   let pdfOutcome: CvPdfOutcome = "none";

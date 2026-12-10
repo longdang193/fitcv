@@ -20682,3 +20682,233 @@ def test_cv_artifact_downloads_and_zip_across_all_quality_states(
 
     assert client.get(f"/runs/run-quality-matrix/jobs/{job_ids[2]}/cvs.zip").status_code == 409
     assert client.get(f"/runs/run-quality-matrix/jobs/{job_ids[4]}/cvs.zip").status_code == 404
+
+
+def test_manual_cv_generate_rank_cutoff_idempotency_and_enqueue_contracts() -> None:
+    app = _app()
+    now = datetime.datetime.now(datetime.timezone.utc)
+    final_top_n_box = {"value": 15}
+    current_ver_box: dict[str, str | None] = {"id": None, "status": None}
+
+    def _build_run(run_id: str, export_results: list[dict[str, Any]] | None = None) -> PipelineRun:
+        return PipelineRun(
+            run_id=run_id,
+            status=RunStatus.SUCCEEDED,
+            triggered_by="admin",
+            trigger_source="web",
+            jobs_path="data/sample_jobs.json",
+            config_path=".env.yaml",
+            created_at=now,
+            candidate_profile_json=json.dumps({"candidate_profile_id": "prof-1", "skills": ["Python", "SQL"]}),
+            effective_settings_json=json.dumps({"pipeline": {"final_top_n": final_top_n_box["value"]}}),
+            results_export_json=json.dumps({"results": export_results}) if export_results is not None else "",
+        )
+
+    runs = {
+        "run-real-1": _build_run(
+            "run-real-1",
+            export_results=[
+                {
+                    "canonical_job_identity": "fp-missing-rank",
+                    "raw_job_fingerprint": "fp-missing-rank",
+                    "job_url": "https://example.com/missing-rank",
+                    "scores": {"ai_score": 0.72, "score_status": "valid", "baseline_rank": 19},
+                },
+                {
+                    "canonical_job_identity": "fp-cutoff-eq",
+                    "raw_job_fingerprint": "fp-cutoff-eq",
+                    "job_url": "https://example.com/cutoff-eq",
+                    "scores": {"ai_score": 0.75, "score_status": "valid", "baseline_rank": 21, "final_rank": 15},
+                },
+                {
+                    "canonical_job_identity": "fp-hist-16",
+                    "raw_job_fingerprint": "fp-hist-16",
+                    "job_url": "https://example.com/hist-16",
+                    "scores": {"ai_score": 0.71, "score_status": "valid", "baseline_rank": 30, "final_rank": 16},
+                },
+            ],
+        ),
+        "run-real-2": _build_run("run-real-2"),
+    }
+    sqlite_store.insert_run(runs["run-real-1"])
+    sqlite_store.insert_run(runs["run-real-2"])
+
+    def _job_row(run_id: str, run_job_id: str, url: str, fp: str, *, baseline_rank: int, final_rank: int | None) -> dict[str, Any]:
+        return {
+            "run_id": run_id,
+            "run_job_id": run_job_id,
+            "source_url": url,
+            "canonical_job_identity": fp,
+            "raw_job_fingerprint": fp,
+            "title": f"Role {run_job_id}",
+            "ai_score": 0.71,
+            "score_status": "valid",
+            "baseline_rank": baseline_rank,
+            "final_rank": final_rank,
+            "final_top_n": final_top_n_box["value"],
+            "outside_final_top_n": bool(final_rank and final_rank > final_top_n_box["value"]),
+            "current_cv_version_id": current_ver_box["id"],
+            "latest_cv_attempt_status": current_ver_box["status"],
+            "source_snapshot": {
+                "job_url": url,
+                "canonical_job_identity": fp,
+                "raw_job_fingerprint": fp,
+                "title": f"Role {run_job_id}",
+                "description": "Build SQL and Python analytics systems.",
+            },
+        }
+
+    jobs_by_pair = {
+        ("run-real-1", "job-missing-rank"): _job_row(
+            "run-real-1", "job-missing-rank", "https://example.com/missing-rank", "fp-missing-rank", baseline_rank=19, final_rank=19
+        ),
+        ("run-real-1", "job-cutoff-eq"): _job_row(
+            "run-real-1", "job-cutoff-eq", "https://example.com/cutoff-eq", "fp-cutoff-eq", baseline_rank=21, final_rank=15
+        ),
+        ("run-real-1", "job-hist-16"): _job_row(
+            "run-real-1", "job-hist-16", "https://example.com/hist-16", "fp-hist-16", baseline_rank=30, final_rank=16
+        ),
+        ("run-real-2", "job-real2-hist-16"): _job_row(
+            "run-real-2", "job-real2-hist-16", "https://example.com/hist-16", "fp-hist-16", baseline_rank=30, final_rank=16
+        ),
+    }
+    app.state.run_store.get_run_fn = lambda run_id: runs.get(run_id)
+    app.state.run_store.get_run_job_fn = lambda run_id, run_job_id: jobs_by_pair.get((run_id, run_job_id))
+    with sqlite_store._sqlite_connection(Path(os.environ["FITCV_CP_SQLITE_PATH"])) as conn:
+        for idx, ((r_id, rj_id), j) in enumerate(jobs_by_pair.items()):
+            conn.execute(
+                """INSERT INTO run_jobs (run_job_id, run_id, source_index, source_fingerprint, source_snapshot_json, source_url, title)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (rj_id, r_id, idx, j["canonical_job_identity"], json.dumps(j["source_snapshot"]), j["source_url"], j["title"]),
+            )
+        conn.commit()
+
+    client = TestClient(app)
+
+    missing_rank = client.post(
+        "/runs/run-real-1/jobs/job-missing-rank/cvs/actions/generate",
+        headers={"Idempotency-Key": "key-missing-rank"},
+        json={"reason": "Try without final_rank"},
+    )
+    assert missing_rank.status_code == 409
+    assert missing_rank.json()["error"]["code"] == "manual_cv_rank_unavailable"
+    assert sqlite_store.list_cv_versions("job-missing-rank") == []
+
+    at_cutoff = client.post(
+        "/runs/run-real-1/jobs/job-cutoff-eq/cvs/actions/generate",
+        headers={"Idempotency-Key": "key-at-cutoff"},
+        json={"reason": "At cutoff boundary"},
+    )
+    assert at_cutoff.status_code == 409
+    assert sqlite_store.list_cv_versions("job-cutoff-eq") == []
+
+    with patch("fitcv_cp.app.enqueue_manual_cv_generation_with_job_id", side_effect=TimeoutError("queue timed out after send")):
+        uncertain = client.post(
+            "/runs/run-real-1/jobs/job-hist-16/cvs/actions/generate",
+            headers={"Idempotency-Key": "key-uncertain-1"},
+            json={"reason": "Uncertain timeout test"},
+        )
+    assert uncertain.status_code == 503
+    assert uncertain.json()["error"]["code"] == "manual_cv_enqueue_uncertain"
+    uncertain_data = uncertain.json()["data"]
+    assert uncertain_data["cv_version_id"]
+    assert uncertain_data["action_id"]
+
+    blocked_new_key = client.post(
+        "/runs/run-real-1/jobs/job-hist-16/cvs/actions/generate",
+        headers={"Idempotency-Key": "key-competing-1"},
+        json={"reason": "Should not duplicate"},
+    )
+    assert blocked_new_key.status_code == 409
+
+    sqlite_store.update_cv_version(
+        uncertain_data["cv_version_id"],
+        generation_status="running",
+    )
+    reconciled = client.post(
+        "/runs/run-real-1/jobs/job-hist-16/cvs/actions/generate",
+        headers={"Idempotency-Key": "key-uncertain-1"},
+        json={"reason": "Uncertain timeout test"},
+    )
+    assert reconciled.status_code == 202
+    assert reconciled.json()["data"]["cv_version"]["generation_status"] == "running"
+
+    current_ver_box["id"] = uncertain_data["cv_version_id"]
+    current_ver_box["status"] = "running"
+    final_top_n_box["value"] = 50
+    replayed_after_drift = client.post(
+        "/runs/run-real-1/jobs/job-hist-16/cvs/actions/generate",
+        headers={"Idempotency-Key": "key-uncertain-1"},
+        json={"reason": "Uncertain timeout test"},
+    )
+    assert replayed_after_drift.status_code == 202
+    assert replayed_after_drift.json()["data"]["cv_version"]["version_id"] == uncertain_data["cv_version_id"]
+
+    for url_target, payload in (
+        ("/runs/run-real-1/jobs/job-cutoff-eq/cvs/actions/generate", {"reason": "Uncertain timeout test"}),
+        ("/runs/run-real-2/jobs/job-real2-hist-16/cvs/actions/generate", {"reason": "Uncertain timeout test"}),
+        ("/runs/run-real-1/jobs/job-hist-16/cvs/actions/generate", {"reason": "Different reason"}),
+    ):
+        conflict = client.post(
+            url_target,
+            headers={"Idempotency-Key": "key-uncertain-1"},
+            json=payload,
+        )
+        assert conflict.status_code == 409
+        assert conflict.json()["error"]["code"] == "idempotency_conflict"
+
+    current_ver_box["id"] = None
+    current_ver_box["status"] = None
+    final_top_n_box["value"] = 15
+    with patch("fitcv_cp.app.enqueue_manual_cv_generation_with_job_id", side_effect=RuntimeError("queue unavailable")):
+        confirmed_fail = client.post(
+            "/runs/run-real-2/jobs/job-real2-hist-16/cvs/actions/generate",
+            headers={"Idempotency-Key": "key-confirmed-fail-1"},
+            json={"reason": "Direct referral"},
+        )
+    assert confirmed_fail.status_code == 503
+    assert confirmed_fail.json()["error"]["code"] == "manual_cv_generation_failed"
+    with patch("fitcv_cp.app.enqueue_manual_cv_generation_with_job_id", return_value="queue-ok-2"):
+        retry_ok = client.post(
+            "/runs/run-real-2/jobs/job-real2-hist-16/cvs/actions/generate",
+            headers={"Idempotency-Key": "key-retry-new-2"},
+            json={"reason": "Direct referral"},
+        )
+    assert retry_ok.status_code == 202
+    assert retry_ok.json()["data"]["manual_selection"]["baseline_rank"] == 30
+    assert retry_ok.json()["data"]["manual_selection"]["final_rank"] == 16
+
+
+def test_ranking_projection_marks_non_valid_and_unavailable_states_not_passed() -> None:
+    from fitcv_cp.app import (
+        _legacy_pipeline_outcome_evidence_from_stage_artifacts,
+        _pipeline_stage_result,
+    )
+
+    sample_rows = [
+        {"job_url": "https://example.com/u1", "change_type": "shortlisted_not_scored", "score_status": "unscored"},
+        {"job_url": "https://example.com/u2", "change_type": "ranking_unavailable", "score_status": "unscored"},
+        {"job_url": "https://example.com/u3", "change_type": "scored_not_ranked", "score_status": "valid"},
+        {"job_url": "https://example.com/u4", "change_type": "invalid", "score_status": "invalid"},
+    ]
+    run = PipelineRun(
+        run_id="run-proj-parity",
+        status=RunStatus.SUCCEEDED,
+        triggered_by="admin",
+        trigger_source="web",
+        jobs_path="data/sample_jobs.json",
+        config_path=".env.yaml",
+        created_at=datetime.datetime.now(datetime.timezone.utc),
+        stage_transition_artifacts_json=json.dumps(
+            {"artifacts": {"stages": {"ranking": {"dropped_or_changed_sample": sample_rows}}}}
+        ),
+    )
+    outcomes = _legacy_pipeline_outcome_evidence_from_stage_artifacts(
+        run,
+        filter_results=[{"job_url": r["job_url"], "passed": True} for r in sample_rows],
+    )
+    for row in sample_rows:
+        projected = outcomes[row["job_url"]]
+        included, passed, _detail = _pipeline_stage_result("ranking", {"passed": True}, projected)
+        assert included is True
+        assert passed is False

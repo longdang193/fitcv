@@ -68,14 +68,24 @@ Ranking owns the immutable `ranking_cv_handoff_v1` for each ranked job. The
 handoff is persisted at
 `stage_transition_artifacts_json.artifacts.stages.ranking.ranking_cv_handoff`
 and includes canonical job identity, qualifiers, baseline rank and score, score
-state, evidence IDs, confirmed gaps/unknowns, candidate-profile revision, ranking
-versions, source provenance, and `handoff_fingerprint`.
+state, evidence IDs, confirmed gaps/unknowns, candidate-profile revision (using
+`checksum:<canonical_candidate_checksum>` fallback when explicit `revision` is
+omitted), ranking versions, source provenance, and `handoff_fingerprint`.
 
-CV analysis consumes the matching persisted handoff at the worker boundary. A
-valid handoff fingerprint participates in analysis reuse identity; a checksum
-mismatch fails closed. Runs without a ranking handoff retain compatibility with
-the historical reconstruction path, while new complete ranking artifacts are not
-silently overwritten by current ranking defaults.
+CV generation consumes the matching persisted handoff directly from Ranking
+without a separate CV Analysis stage or fit-classification gate, admitting only
+validly AI-scored jobs within configured `final_top_n` in canonical AI order
+while restoring job-specific canonical evidence IDs, clauses, and qualifiers omitted
+from bounded Ranking prompts. Missing attributable candidate claim facts yield an
+item-level insufficient-evidence failure (`insufficient_attributable_evidence`)
+without fabricating unsupported claims or suppressing unrelated jobs. Outside-cutoff
+manual generation honors persisted `final_rank` and the accepted `final_top_n`
+snapshot, separates artifact persistence failures (`artifact_persistence_failed`)
+from immutable lifecycle persistence failures (`lifecycle_persistence_failed` /
+`lifecycle_unresolved`), and emits worker success events only when both generation
+and terminal lifecycle persistence succeed. Non-valid ranking states
+(`shortlisted_not_scored`, `ranking_unavailable`, `unscored`, `invalid`,
+`scoring_failed`) project distinctly in API and UI views and never render as passed.
 
 ### CV Lifecycle and Rendering
 
@@ -307,24 +317,51 @@ Phase 2 requests vector retrieval and preserves that requested strategy in diagn
 `pipeline.shortlist_strategy` is independent from `pipeline.retrieval_strategy`.
 The production default is `core_pareto_evidence_v1`; it retains all
 evaluation-pool rows in the admission ledger and admits at most 50. Retrieval
-finds candidate evidence only; it does not decide admission. Each decision
-records `shortlist_strategy`, `eligibility_policy`, `policy_version`,
-`evaluation_pool_id`, `assessment_fingerprint`, `pareto_front`,
-`admission_rank`, `coverage`, and the admission or exclusion reason. Use
+relevance finds candidate evidence only; it does not establish candidate support
+or decide admission. Each decision records `shortlist_strategy`,
+`eligibility_policy`, `policy_version`, `evaluation_pool_id`,
+`assessment_fingerprint`, `pareto_front`, `support_tier`, `admission_rank`,
+`coverage`, and the admission or exclusion reason (`pareto_front_<n>`,
+`capacity_exceeded`, or `hard_screening_exclusion`). Use
 `query_shortlist_admission_decisions()` for complete admitted and non-admitted
 operator records; bounded stage samples remain diagnostic only.
 
-Coverage uses `S` for supported, `P` for partial or qualifier-only support,
-`E` only for an occurrence-matched reviewed no-support result, and `U` when
-assessment is missing, unresolved, or failed. Education, language,
-qualification, certification, technical, skill, responsibility, and mandatory
-requirements share the occurrence contract; source identity and spans collapse
-duplicate extraction records while distinct source clauses and qualifiers stay
-separate. Across incomparable active masks, any positive core support (`S` or
-`P`) takes priority over zero positive support without assigning partial
-support a numeric weight. The complete admission ledger preserves
-`capacity_exceeded`, rank, policy identity, and raw-hit presence so capacity
-exclusion is distinguishable from a retrieval miss.
+Coverage uses `S` for verified qualified support, `P` for attributable partial
+fulfillment, missing qualifiers (such as academic or project evidence for
+professional or duration qualifiers, recorded in `unmet_qualifiers`), or
+verified transferable support, `E` only for an occurrence-matched no-support
+result with explicit review provenance (`reviewed=true` or equivalent
+completed `review_status`), and `U` when assessment is missing, unresolved,
+failed, or `relevant_unverified`. Lexical/semantic relevance cannot upgrade `U`
+or overwrite verified, partial, qualifier-failed, or contradicted states.
+
+Canonical concepts are kept separate from job-specific JD occurrences: each
+clause occurrence preserves its source wording, `AND`/`OR` compound structure,
+and material qualifiers (`unmet_child_ids` / `unmet_parts`), and multiple
+attributable evidence facts combine against that single occurrence without
+inflating the coverage denominator or leaking across conflicting qualified
+identities.
+
+Unresolved `U` occurrences expose `unknown_classification` and `retry_reason`:
+only retryable failures or incomplete supported-assessor runs with remaining
+attempt budget (`retryable_failure`, `retryable_unassessed`, `retryable_pending`)
+are `retry_eligible=true` for bounded reassessment (`max_attempts=2` default),
+which re-enters selection without expanding admission capacity. Structural
+categories without a supported assessor (`structurally_unassessed`,
+`unsupported_assessor`), `relevant_unverified` items without a retryable
+failure, `legacy_unreviewed` items missing review provenance, and
+`attempt_budget_exhausted` items remain `U` with `retry_eligible=false`.
+
+After authoritative Screening hard exclusions (`hard_screening_exclusion`) and
+applicable bounded reassessment, global capacity admission orders eligible jobs
+by `support_tier` (`positive_support` for core `S`/`P` -> `unresolved` for core
+`U` -> `reviewed_no_support` for reviewed core `E`), then `pareto_front`, then
+deterministic evidence tie-breakers (`evidence_validity_provenance`,
+`confirmed_critical_gaps`, `preferred` ratio, `canonical_job_identity`),
+preserving original `pareto_front` diagnostics and `N/A` category masks. The
+complete admission ledger preserves `capacity_exceeded`, rank, policy identity,
+and raw-hit presence so capacity exclusion is distinguishable from a retrieval
+miss.
 
 `pipeline.shortlist_shadow_enabled` records a comparison without changing the
 legacy downstream shortlist. Shadow retrieval and requirement-aware assessment

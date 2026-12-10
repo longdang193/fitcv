@@ -66,11 +66,12 @@ from fitcv.ranking_contract import (
 logger = logging.getLogger(__name__)
 
 RANKING_INPUT_CONTRACT_VERSION = "ranking_input_v3"
-RANKING_REQUEST_MAX_CHARS = 12_000
+RANKING_REQUEST_MAX_CHARS = 25_000
 RANKING_TERM_MAX_CHARS = 160
 RANKING_EVIDENCE_TEXT_MAX_CHARS = 400
 RANKING_MAX_SKILLS = 8
 RANKING_MAX_REQUIREMENT_IDS = 32
+_RESOLVED_RANKING_REQUEST_KEY = "_resolved_ranking_request"
 
 
 class RankingInputBudgetExceeded(ValueError):
@@ -270,6 +271,20 @@ def build_ai_score_input_fingerprint(
         "contract_fingerprint": build_ai_score_contract_fingerprint(config, resolved_route=resolved_route)["fingerprint"],
         "input_contract_version": RANKING_INPUT_CONTRACT_VERSION,
     }
+    if isinstance(ranking_input, dict):
+        ranking_input[_RESOLVED_RANKING_REQUEST_KEY] = {
+            key: request_record[key]
+            for key in (
+                "request_payload",
+                "route_payload",
+                "bounded_ranking_input",
+                "canonical_checksums",
+                "prompt_truncated",
+                "prompt_truncation_steps",
+                "visibility_manifest",
+                "fingerprint",
+            )
+        }
     return {
         "payload": payload,
         "fingerprint": _stable_json_fingerprint(payload),
@@ -575,6 +590,8 @@ def build_ranking_request(
         return " | ".join(value for value in fields if value)
 
     route = resolved_route or resolve_llm_routing("ranking_ai_score", runtime_config=config)
+    prompt_id = get_ranking_prompt_id(config or {})
+    replacement_text = get_prompt_replacement("ranking_ai_score", config)
     base_request_payload = {
         "routing_part": "ranking_ai_score",
         "prompt": "",
@@ -593,7 +610,14 @@ def build_ranking_request(
         truncation_steps.append("candidate_facts:field_aware_bound")
 
     def render_prompt(current_jd: str, current_candidate: str, current_evidence: list[str]) -> str:
-        return build_scoring_prompt(current_jd, current_candidate, current_evidence, config=config)
+        return build_scoring_prompt(
+            current_jd,
+            current_candidate,
+            current_evidence,
+            config=config,
+            _resolved_prompt_id=prompt_id,
+            _resolved_replacement_text=replacement_text,
+        )
 
     selected_job = jd_summary
     selected_candidate = candidate_text
@@ -609,7 +633,7 @@ def build_ranking_request(
         for candidate_variant in candidate_variants[1:]:
             attempts.append((_serialize_payload(job_variant), _serialize_payload(candidate_variant), selected_evidence, "optional"))
     base_attempts = list(attempts)
-    evidence_counts = range(len(evidence) - 1, 0, -1) if len(evidence) > 1 else ()
+    evidence_counts = range(len(evidence) - 1, -1, -1)
     for evidence_count in evidence_counts:
         attempts.extend(
             (job_value, candidate_value, selected_evidence[:evidence_count], f"candidate_evidence:{len(evidence)}->{evidence_count}")
@@ -816,28 +840,18 @@ def build_ranking_input_diagnostics(
 
 # ── prompt construction ────────────────────────────────────────────────────────
 
-def build_scoring_prompt(
+def _render_scoring_prompt(
     jd_summary: str,
     candidate_summary: str,
     top_evidence: list[str],
     *,
-    config: dict[str, Any] | None = None,
+    prompt_id: str,
+    replacement_text: str | None,
 ) -> str:
-    """Build the structured reranking prompt for one job.
-
-    Inputs:
-        jd_summary        : labelled-section text from build_job_summary_text()
-        candidate_summary : brief candidate paragraph (skills, experience level)
-        top_evidence      : optional top 0-2 candidate evidence chunk_text strings
-
-    Returns:
-        A prompt string with rubric embedded. Model must return JSON only.
-    """
     evidence_section = ""
     if top_evidence:
         bullets = "\n".join(f"  - {e}" for e in top_evidence)
         evidence_section = f"\n\nTop matched candidate evidence:\n{bullets}"
-    prompt_id = get_ranking_prompt_id(config or {})
     return render_prompt(
         prompt_id,
         {
@@ -845,8 +859,33 @@ def build_scoring_prompt(
             "candidate_summary": candidate_summary,
             "evidence_section": evidence_section,
         },
-        replacement_text=get_prompt_replacement("ranking_ai_score", config),
+        replacement_text=replacement_text,
     ).text
+
+
+def build_scoring_prompt(
+    jd_summary: str,
+    candidate_summary: str,
+    top_evidence: list[str],
+    *,
+    config: dict[str, Any] | None = None,
+    _resolved_prompt_id: str | None = None,
+    _resolved_replacement_text: str | None = None,
+) -> str:
+    """Build the structured reranking prompt for one job."""
+    prompt_id = _resolved_prompt_id or get_ranking_prompt_id(config or {})
+    replacement_text = (
+        _resolved_replacement_text
+        if _resolved_prompt_id is not None
+        else get_prompt_replacement("ranking_ai_score", config)
+    )
+    return _render_scoring_prompt(
+        jd_summary,
+        candidate_summary,
+        top_evidence,
+        prompt_id=prompt_id,
+        replacement_text=replacement_text,
+    )
 
 
 # ── response parsing ──────────────────────────────────────────────────────────
@@ -1579,26 +1618,40 @@ def run_ai_scoring(
     transport_pool = transport_pool or get_ranking_transport_pool()
 
     def _score_single(input_index: int, job: dict[str, Any]) -> dict[str, Any]:
-        ranking_input = dict(job.get("ranking_input") or {})
-        if not ranking_input and ranking_inputs:
+        ranking_input_source = job.get("ranking_input") or {}
+        if not ranking_input_source and ranking_inputs:
             identity_keys = job_identity_index_keys(job)
-            ranking_input = dict(
-                next(
-                    (
-                        ranking_inputs[key]
-                        for key in identity_keys
-                        if key in ranking_inputs
-                    ),
-                    {},
-                )
+            ranking_input_source = next(
+                (
+                    ranking_inputs[key]
+                    for key in identity_keys
+                    if key in ranking_inputs
+                ),
+                {},
             )
+        ranking_input = dict(ranking_input_source)
+        resolved_request_snapshot = ranking_input_source.pop(_RESOLVED_RANKING_REQUEST_KEY, None)
+        ranking_input.pop(_RESOLVED_RANKING_REQUEST_KEY, None)
         if "candidate_evidence" in ranking_input:
             top_evidence = list(ranking_input.get("candidate_evidence") or [])
         else:
             top_evidence = list(job.get("top_evidence", []) or [])
         scoring_candidate_summary = str(ranking_input.get("candidate_summary") or candidate_summary)
         try:
-            request_record = build_ranking_request(job, scoring_candidate_summary, top_evidence, config, ranking_input=ranking_input, resolved_route=resolved_route)
+            if isinstance(resolved_request_snapshot, dict):
+                request_payload = dict(resolved_request_snapshot["request_payload"])
+                route_payload = dict(resolved_request_snapshot["route_payload"])
+                request_record = {
+                    **resolved_request_snapshot,
+                    "request": LlmTaskRequest(
+                        routing_part=str(request_payload["routing_part"]),
+                        prompt=str(request_payload["prompt"]),
+                        response_mode=str(request_payload["response_mode"]),
+                    ),
+                    "route": LlmRouting(**route_payload),
+                }
+            else:
+                request_record = build_ranking_request(job, scoring_candidate_summary, top_evidence, config, ranking_input=ranking_input, resolved_route=resolved_route)
             if runtime_observation_callback is None:
                 score_row = score_job(
                     job=job,
@@ -1606,7 +1659,7 @@ def run_ai_scoring(
                     top_evidence=top_evidence,
                     config=config,
                     ranking_request=request_record,
-                    resolved_route=resolved_route,
+                    resolved_route=request_record["route"],
                     transport_pool=transport_pool,
                 )
                 score_row["ranking_input_diagnostics"] = build_ranking_input_diagnostics(

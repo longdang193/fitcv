@@ -63,12 +63,35 @@ The system SHALL keep `U` distinct from `E` and SHALL mark an occurrence retry-e
 - **THEN** the occurrence remains `U`, its retry reason is exposed, and the system does not retry it automatically without limit.
 
 ### Requirement: Requirement identity and qualifiers constrain evidence matching
-The system SHALL prefer authoritative occurrence identities when matching evidence and SHALL NOT use a generic skill reference to transfer evidence between distinct requirements with incompatible source-backed qualifiers.
+The system SHALL distinguish reusable canonical concept identities from job-specific requirement occurrences. Each occurrence SHALL retain its source JD clause and material qualifiers; clause-level assessment SHALL preserve AND/OR structure and produce one verdict per occurrence. Concepts and evidence items SHALL NOT inflate the coverage denominator.
+
+#### Scenario: Composite AND clause receives partial support
+- **WHEN** a JD occurrence requires Python AND REST APIs but attributable candidate evidence supports only Python
+- **THEN** the single occurrence is `P`, the REST APIs portion remains unmet, and the occurrence is not counted as fully satisfied.
+
+#### Scenario: Alternative OR clause is satisfied by one supported alternative
+- **WHEN** a JD occurrence requires Power BI OR Tableau and attributable evidence supports Tableau
+- **THEN** the single occurrence is `S` without creating a separate denominator item for each canonical concept.
+
+#### Scenario: Multiple evidence items support one occurrence
+- **WHEN** distinct attributable candidate facts jointly support different parts of one JD clause
+- **THEN** the assessment combines those facts against that one occurrence without multiplying the requirement denominator or losing fact-level provenance.
 
 #### Scenario: Qualified occurrences do not share evidence
-- **WHEN** a job has separate requirements for academic Python project experience and professional Python experience, and evidence is linked only to the academic occurrence
-- **THEN** that evidence does not satisfy or partially satisfy the professional occurrence unless separately assessed evidence supports its professional qualifier.
+- **WHEN** a job has separate academic-project and professional Python occurrences, and evidence is linked only to the academic occurrence
+- **THEN** that evidence does not satisfy the professional qualifier; it may establish only assessed partial Python capability for the professional occurrence and SHALL NOT upgrade that occurrence to `S`.
 
 #### Scenario: Generic fallback respects conflicting identities
 - **WHEN** evidence has a generic skill reference and the target occurrence has a distinct authoritative identity or incompatible qualifier
 - **THEN** generic matching does not override the identity or qualifier conflict, and the occurrence is assessed independently.
+
+### Requirement: Partial support preserves unmet clause conditions
+`P` SHALL represent attributable but incomplete support for a job-specific occurrence. It SHALL NOT imply that an unmet qualifier or unsatisfied AND clause is fully satisfied.
+
+#### Scenario: Technical support does not satisfy a professional qualifier
+- **WHEN** a JD occurrence requires professional Azure deployment experience with a two-year qualifier and evidence describes an Azure student project without establishing professional experience or duration
+- **THEN** the occurrence may be `P` for attributable Azure technical support, the professional and duration qualifiers remain explicitly unmet or unresolved, and the occurrence is not `S`.
+
+#### Scenario: Academic evidence remains partial for a professional occurrence
+- **WHEN** a professional Python occurrence has attributable academic-project evidence but no evidence establishing professional experience
+- **THEN** the occurrence may be `P` for assessed Python capability while its professional qualifier remains unmet or unresolved.

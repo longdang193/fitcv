@@ -2013,11 +2013,17 @@ def _adapt_cv_workflow_result(
 ) -> dict[str, Any]:
     outcome = str(workflow_result.get("outcome") or "technical_failure")
     verdict = str(workflow_result.get("verdict") or "").upper()
-    markdown = str(workflow_result.get("cv_markdown") or "")
+    raw_reason = str(workflow_result.get("reason") or "").strip()
+    insufficient_evidence = outcome == "insufficient_evidence" or raw_reason in {
+        "insufficient_evidence",
+        "insufficient_attributable_evidence",
+    }
+    markdown = "" if insufficient_evidence else str(workflow_result.get("cv_markdown") or "")
     checks = list(workflow_result.get("check_errors") or [])
     pdf_status = str(workflow_result.get("pdf_status") or "not_started")
     status = (
-        "accepted" if outcome == "accepted" and pdf_status == "accepted"
+        "generation_failed" if insufficient_evidence
+        else "accepted" if outcome == "accepted" and pdf_status == "accepted"
         else "pdf_failed" if outcome == "accepted"
         else "review_required" if outcome == "review_required"
         else "not_validated" if outcome == "not_validated" and markdown.strip()
@@ -2033,7 +2039,8 @@ def _adapt_cv_workflow_result(
     termination_reason = str(workflow_result.get("termination_reason") or "").strip()
     if not termination_reason:
         termination_reason = (
-            "validator_pass" if outcome == "accepted"
+            "insufficient_attributable_evidence" if insufficient_evidence
+            else "validator_pass" if outcome == "accepted"
             else "validator_review_required" if verdict == "REVIEW_REQUIRED"
             else "budget_exhausted"
             if outcome == "review_required"
@@ -2112,8 +2119,22 @@ def _adapt_cv_workflow_result(
         "cv_generation_input_fingerprint": workflow_result.get("input_fingerprint"),
         "cv_generation_reuse_status": "reused_artifact" if workflow_result.get("reused") else "fresh_compute",
         "error": (
-            {"stage": "cv_workflow", "code": str(workflow_result.get("reason") or workflow_result.get("error") or "workflow_technical_failure")}
-            if status in {"generation_failed", "not_validated"} and (workflow_result.get("reason") or workflow_result.get("error") or status == "generation_failed") else None
+            {
+                "stage": "cv_workflow",
+                "code": (
+                    "insufficient_attributable_evidence"
+                    if insufficient_evidence
+                    else str(workflow_result.get("reason") or workflow_result.get("error") or "workflow_technical_failure")
+                ),
+            }
+            if status in {"generation_failed", "not_validated"}
+            and (
+                insufficient_evidence
+                or workflow_result.get("reason")
+                or workflow_result.get("error")
+                or status == "generation_failed"
+            )
+            else None
         ),
         "llm_runtime_observations": [],
         "cv_generation_trace": None,
@@ -2212,14 +2233,30 @@ def _build_validation_grounding_payload(
     evidence_selection_summary: dict[str, Any] | None,
     analysis_input_summary: dict[str, Any] | None,
     requirement_coverage: list[dict[str, Any]] | None = None,
+    clause_coverage: dict[str, Any] | None = None,
+    qualifiers: dict[str, Any] | None = None,
+    selection_reason: Any = None,
+    authoritative_score: Any = None,
+    authoritative_rank: Any = None,
 ) -> AnalysisGroundingPayload:
-    return {
+    payload: dict[str, Any] = {
         "evidence_payload": list(evidence_payload),
         "evidence_used": list(evidence_used),
         "evidence_selection_summary": dict(evidence_selection_summary or {}),
         "analysis_input_summary": dict(analysis_input_summary or {}),
         "requirement_coverage": list(requirement_coverage or []),
     }
+    if clause_coverage:
+        payload["clause_coverage"] = dict(clause_coverage)
+    if qualifiers:
+        payload["qualifiers"] = dict(qualifiers)
+    if selection_reason not in (None, ""):
+        payload["selection_reason"] = selection_reason
+    if authoritative_score is not None:
+        payload["authoritative_score"] = authoritative_score
+    if authoritative_rank is not None:
+        payload["authoritative_rank"] = authoritative_rank
+    return cast(AnalysisGroundingPayload, payload)
 
 
 def _resolve_layer4_fit(
@@ -2281,6 +2318,48 @@ def _build_ranking_cv_handoff_for_analysis(
     )
 
 
+def _extract_canonical_handoff_evidence_ids(
+    job: Mapping[str, Any],
+    ranking_handoff: Mapping[str, Any],
+    validated_handoff: Mapping[str, Any],
+) -> list[str]:
+    ordered: list[str] = []
+    seen: set[str] = set()
+
+    def _add(value: Any) -> None:
+        token = str(value or "").strip()
+        if token and token not in seen:
+            seen.add(token)
+            ordered.append(token)
+
+    for source in (ranking_handoff.get("evidence_ids"), validated_handoff.get("evidence_ids")):
+        for item in list(source or []):
+            _add(item)
+    for collection in (
+        job.get("stage5_evidence"),
+        job.get("requirement_coverage"),
+        validated_handoff.get("stage5_evidence"),
+    ):
+        for entry in list(collection or []):
+            if not isinstance(entry, Mapping):
+                continue
+            _add(entry.get("evidence_id"))
+            for eid in list(entry.get("evidence_ids") or []):
+                _add(eid)
+    clause_cov = job.get("clause_coverage") or validated_handoff.get("clause_coverage")
+    if isinstance(clause_cov, Mapping):
+        for bucket in (clause_cov.get("states"), clause_cov.get("clauses")):
+            entries = list(bucket.values()) if isinstance(bucket, Mapping) else list(bucket or [])
+            for entry in entries:
+                if not isinstance(entry, Mapping):
+                    continue
+                _add(entry.get("evidence_id"))
+                for key in ("evidence_ids", "supporting_evidence_ids", "contradicting_evidence_ids"):
+                    for eid in list(entry.get(key) or []):
+                        _add(eid)
+    return ordered
+
+
 def _build_direct_cv_generation_inputs(
     ranked_jobs: list[dict[str, Any]],
     profile: dict[str, Any],
@@ -2292,11 +2371,12 @@ def _build_direct_cv_generation_inputs(
     failures: list[dict[str, Any]] = []
     top_k = int((config.get("pipeline") or {}).get("evidence_top_k") or 8)
     resolved_evidence_projection = evidence_projection or build_evidence_projection(profile)
-    profile_evidence_ids = {
-        str(item.get("evidence_id") or "").strip()
+    profile_evidence_by_id = {
+        str(item.get("evidence_id") or "").strip(): dict(item)
         for item in list(resolved_evidence_projection.get("items") or [])
         if isinstance(item, Mapping) and str(item.get("evidence_id") or "").strip()
     }
+    profile_evidence_ids = set(profile_evidence_by_id.keys())
     for ranked_job in ranked_jobs:
         job = dict(ranked_job)
         fit = resolve_ranked_job_fit(job, config)
@@ -2397,10 +2477,69 @@ def _build_direct_cv_generation_inputs(
             }
             if len(selected_evidence_ids) != len(selected_evidence) or not selected_evidence_ids.issubset(profile_evidence_ids):
                 raise ValueError("selected_evidence_unattributable")
+            canonical_handoff_evidence_ids = _extract_canonical_handoff_evidence_ids(
+                job, ranking_handoff, validated_handoff
+            )
+            if any(eid not in profile_evidence_ids for eid in canonical_handoff_evidence_ids):
+                raise ValueError("ranking_handoff_evidence_unattributable")
+            handoff_restored_evidence_ids: list[str] = []
+            for eid in canonical_handoff_evidence_ids:
+                if eid not in selected_evidence_ids and eid in profile_evidence_by_id:
+                    selected_evidence.append(dict(profile_evidence_by_id[eid]))
+                    selected_evidence_ids.add(eid)
+                    handoff_restored_evidence_ids.append(eid)
         except (TypeError, ValueError, KeyError) as exc:
             failures.append({"job": job, "code": str(exc) or "ranking_handoff_invalid"})
             continue
         evidence = selected_evidence
+        selection_summary = dict(evidence_bundle.get("evidence_selection_summary") or {})
+        if handoff_restored_evidence_ids:
+            selection_summary["handoff_restored_evidence_ids"] = list(handoff_restored_evidence_ids)
+        clause_coverage = (
+            dict(job.get("clause_coverage"))
+            if isinstance(job.get("clause_coverage"), Mapping)
+            else dict(validated_handoff.get("clause_coverage"))
+            if isinstance(validated_handoff.get("clause_coverage"), Mapping)
+            else {}
+        )
+        qualifiers = (
+            dict(job.get("qualifiers"))
+            if isinstance(job.get("qualifiers"), Mapping)
+            else dict(ranking_handoff.get("job_qualifiers") or {})
+            if isinstance(ranking_handoff.get("job_qualifiers"), Mapping)
+            else {}
+        )
+        selection_reason = (
+            ranking_handoff.get("selection_reason")
+            or job.get("admission_reason")
+            or validated_handoff.get("selection_reason")
+        )
+        authoritative_score = (
+            job.get("ai_score")
+            if job.get("ai_score") is not None
+            else ranking_handoff.get("baseline_score")
+        )
+        authoritative_rank = (
+            job.get("final_rank")
+            if job.get("final_rank") is not None
+            else ranking_handoff.get("baseline_rank")
+        )
+        requirement_coverage = [
+            dict(item)
+            for item in list(
+                job.get("requirement_coverage")
+                or job.get("stage5_evidence")
+                or validated_handoff.get("stage5_evidence")
+                or []
+            )
+            if isinstance(item, Mapping)
+        ]
+        gap_summary: dict[str, Any] = {
+            "confirmed_gaps": list(job.get("confirmed_gaps") or job.get("gaps") or []),
+            "confirmed_unknowns": list(job.get("confirmed_unknowns") or job.get("unknowns") or []),
+        }
+        if clause_coverage:
+            gap_summary["clause_coverage"] = clause_coverage
         ready.append(
             {
                 "status": "ready_for_generation",
@@ -2409,16 +2548,14 @@ def _build_direct_cv_generation_inputs(
                 "ranking_cv_handoff": ranking_handoff,
                 "evidence_payload": evidence,
                 "evidence_used": evidence,
-                "evidence_selection_summary": dict(evidence_bundle.get("evidence_selection_summary") or {}),
-                "requirement_coverage": [
-                    dict(item)
-                    for item in list(job.get("requirement_coverage") or job.get("stage5_evidence") or [])
-                    if isinstance(item, Mapping)
-                ],
-                "gap_summary": {
-                    "confirmed_gaps": list(job.get("confirmed_gaps") or job.get("gaps") or []),
-                    "confirmed_unknowns": list(job.get("confirmed_unknowns") or job.get("unknowns") or []),
-                },
+                "evidence_selection_summary": selection_summary,
+                "requirement_coverage": requirement_coverage,
+                "clause_coverage": clause_coverage,
+                "qualifiers": qualifiers,
+                "selection_reason": selection_reason,
+                "authoritative_score": authoritative_score,
+                "authoritative_rank": authoritative_rank,
+                "gap_summary": gap_summary,
             }
         )
     return ready, failures
@@ -4556,6 +4693,24 @@ def run_pipeline(
         ranking_inputs = list(state["ranking_inputs"])
         ranked = list(state["ranked"])
 
+        def _is_valid_top_n_cv_candidate(row: Mapping[str, Any]) -> tuple[bool, int]:
+            score_state = normalize_score_state(row)
+            if score_state.get("score_status") != SCORE_STATUS_VALID:
+                return False, 10**9
+            raw_rank = row.get("final_rank") if "final_rank" in row else row.get("baseline_rank")
+            if isinstance(raw_rank, bool) or not isinstance(raw_rank, int) or raw_rank < 1:
+                return False, 10**9
+            if raw_rank > int(final_top_n):
+                return False, raw_rank
+            return True, raw_rank
+
+        admitted_ranked = [
+            (rank_pos, idx, job)
+            for idx, job in enumerate(ranked)
+            for allowed, rank_pos in (_is_valid_top_n_cv_candidate(job),)
+            if allowed
+        ]
+        admitted_ranked.sort(key=lambda item: (item[0], item[1]))
         enriched_by_url = {
             str(job.get("job_url") or ""): job
             for job in enriched
@@ -4563,7 +4718,7 @@ def run_pipeline(
         }
         ranked_jobs_for_cv = [
             _merge_ranked_job_with_enriched_context(job, enriched_by_url)
-            for job in ranked
+            for _, _, job in admitted_ranked
         ]
         cv_generation_prompt_runtime = _prompt_runtime_metadata(
             config,
@@ -4639,7 +4794,17 @@ def run_pipeline(
                     evidence_selection_summary=evidence_selection_summary,
                     analysis_input_summary=analysis_input_summary,
                     requirement_coverage=list(analysis_record.get("requirement_coverage") or []),
+                    clause_coverage=dict(analysis_record.get("clause_coverage") or {}),
+                    qualifiers=dict(analysis_record.get("qualifiers") or {}),
+                    selection_reason=analysis_record.get("selection_reason"),
+                    authoritative_score=analysis_record.get("authoritative_score"),
+                    authoritative_rank=analysis_record.get("authoritative_rank"),
                 ),
+                "clause_coverage": dict(analysis_record.get("clause_coverage") or {}),
+                "qualifiers": dict(analysis_record.get("qualifiers") or {}),
+                "selection_reason": analysis_record.get("selection_reason"),
+                "authoritative_score": analysis_record.get("authoritative_score"),
+                "authoritative_rank": analysis_record.get("authoritative_rank"),
                 "gap": analysis_record.get("gap_summary"),
                 "fit": str(analysis_record.get("fit_classification") or "skip"),
                 "generation_worker_slot": generation_index % cv_generation_effective_concurrency,
@@ -5359,6 +5524,11 @@ def run_pipeline(
                         "analysis_input_summary": dict(generation_state.get("analysis_input_summary") or {}),
                         "analysis_grounding": generation_state.get("analysis_grounding"),
                         "gap_summary": generation_state.get("gap"),
+                        "clause_coverage": dict(generation_state.get("clause_coverage") or {}),
+                        "qualifiers": dict(generation_state.get("qualifiers") or {}),
+                        "selection_reason": generation_state.get("selection_reason"),
+                        "authoritative_score": generation_state.get("authoritative_score"),
+                        "authoritative_rank": generation_state.get("authoritative_rank"),
                     },
                     artifact_dir=candidate_dir,
                     force_regenerate=workflow_settings.get("regenerate") is True,

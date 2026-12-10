@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import defaultdict
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 from fitcv.contracts import (
     SHORTLIST_REQUIREMENT_CONTRACT_VERSION,
@@ -17,45 +17,383 @@ from fitcv.contracts import (
 
 COVERAGE_STATES = frozenset({"S", "P", "E", "U"})
 ADMISSION_CAPACITY = 50
+DEFAULT_MAX_ASSESSMENT_ATTEMPTS = 2
 SHORTLIST_POLICY_VERSION = "shortlist_policy_v1"
+SUPPORT_TIER_LABELS = {
+    0: "positive_support",
+    1: "unresolved",
+    2: "reviewed_no_support",
+}
+_UNASSESSED_STRUCTURAL_SOURCES = frozenset(
+    {
+        "education",
+        "language",
+        "qualification",
+        "certification",
+        "technical",
+        "mandatory_clause",
+        "other_requirement",
+    }
+)
+_UNASSESSED_STRUCTURAL_FIELDS = (
+    "education_requirements",
+    "required_education",
+    "education",
+    "required_languages",
+    "language_requirements",
+    "qualification_requirements",
+    "required_qualifications",
+    "qualifications",
+    "certification_requirements",
+    "required_certifications",
+    "certifications",
+    "technical_requirements",
+    "required_technical_skills",
+    "mandatory_clauses",
+    "other_requirements",
+)
+_ASSESSED_SOURCE_FIELDS = (
+    "required_skill_entities",
+    "required_skills",
+    "required_skills_canonical",
+    "responsibility_entities",
+    "responsibilities",
+    "preferred_skill_entities",
+    "preferred_skills",
+    "preferred_skills_canonical",
+    "requirement_occurrences",
+)
+_PROFESSIONAL_CONTEXT_VALUES = frozenset(
+    {"professional", "commercial", "production", "industry", "work", "enterprise", "employment"}
+)
+_ACADEMIC_PROJECT_VALUES = frozenset(
+    {"academic", "student_project", "student", "project", "projects", "education", "classroom", "coursework", "volunteering"}
+)
+_HARD_SCREENING_DISPOSITIONS = frozenset(
+    {"hard_exclusion", "hard_filter_exclusion", "screening_excluded", "hard_excluded"}
+)
+_HARD_SCREENING_STATUSES = frozenset(
+    {"excluded", "hard_excluded", "hard_exclusion", "rejected", "failed"}
+)
 
 
 def _norm(value: Any) -> str:
     return str(value or "").strip().lower().replace("-", "_").replace(" ", "_")
 
 
-def _state_for_evidence(item: Mapping[str, Any]) -> str:
+def _has_explicit_review(item: Mapping[str, Any], status: str) -> bool:
+    """Return True only when explicit review provenance confirms completion."""
+    if item.get("reviewed") is False:
+        return False
+    if item.get("reviewed") is True:
+        return True
+    if _norm(item.get("review_status")) in {"reviewed", "completed", "complete"}:
+        return True
+    if item.get("assessment_complete") is True:
+        return True
+    if status == "reviewed_no_support" and item.get("reviewed") is None:
+        return True
+    return False
+
+
+def _extract_duration_months(value: Any) -> tuple[int | None, str]:
+    if isinstance(value, Mapping):
+        months = value.get("months")
+        if months is None and value.get("years") is not None:
+            try:
+                months = int(round(float(value["years"]) * 12))
+            except (TypeError, ValueError):
+                months = None
+        try:
+            parsed = int(months) if months is not None else None
+        except (TypeError, ValueError):
+            parsed = None
+        return parsed, _norm(value.get("comparator") or "gte") or "gte"
+    try:
+        return (int(value), "gte") if value is not None else (None, "gte")
+    except (TypeError, ValueError):
+        return (None, "gte")
+
+
+def _duration_satisfies(required_months: int, comparator: str, actual_months: int) -> bool:
+    if comparator == "gt":
+        return actual_months > required_months
+    if comparator == "lt":
+        return actual_months < required_months
+    if comparator == "lte":
+        return actual_months <= required_months
+    return actual_months >= required_months
+
+
+def _requires_professional_context(qualifiers: Mapping[str, Any]) -> bool:
+    if qualifiers.get("professional") is True:
+        return True
+    for key in ("experience_context", "context", "environment", "setting", "work_context"):
+        value = qualifiers.get(key)
+        if isinstance(value, Mapping):
+            terms = {_norm(v) for v in (value.get("all_of") or value.get("any_of") or [])}
+            if terms & _PROFESSIONAL_CONTEXT_VALUES:
+                return True
+        elif isinstance(value, (list, tuple, set)):
+            if {_norm(v) for v in value} & _PROFESSIONAL_CONTEXT_VALUES:
+                return True
+        elif _norm(value) in _PROFESSIONAL_CONTEXT_VALUES:
+            return True
+    for key in ("all_of",):
+        value = qualifiers.get(key)
+        if isinstance(value, (list, tuple, set)) and ({_norm(v) for v in value} & _PROFESSIONAL_CONTEXT_VALUES):
+            return True
+    return False
+
+
+def _evaluate_qualifiers(
+    item: Mapping[str, Any],
+    occurrence: RequirementOccurrence | None,
+) -> tuple[bool, list[str], bool]:
+    """Evaluate clause qualifiers against an evidence item without upgrading unmet qualifiers."""
+    qualifier_status = _norm(item.get("qualifier_status"))
+    unmet: list[str] = [
+        str(q) for q in (item.get("unmet_qualifiers") or []) if str(q).strip()
+    ]
+    contradicting = [
+        str(q) for q in (item.get("contradicting_qualifiers") or []) if str(q).strip()
+    ]
+    unmet.extend(contradicting)
+    qualifier_contradiction = qualifier_status == "contradicted" or bool(contradicting)
+
+    if qualifier_status in {
+        "qualifier_only",
+        "qualifier_only_support",
+        "unverified",
+        "unmet",
+        "missing",
+        "not_met",
+        "partial",
+        "qualifier_failure",
+        "failed",
+        "contradicted",
+    }:
+        if not unmet:
+            unmet.append("qualifier")
+
+    occ_qualifiers = dict(occurrence.qualifiers or {}) if occurrence is not None else {}
+    if not occ_qualifiers:
+        deduped = list(dict.fromkeys(unmet))
+        return (not deduped and not qualifier_contradiction, deduped, qualifier_contradiction)
+
+    explicit_verified = qualifier_status in {"verified", "satisfied", "supported", "confirmed"}
+    supporting_qualifiers = {_norm(q) for q in (item.get("supporting_qualifiers") or []) if str(q).strip()}
+    item_qualifiers = item.get("qualifiers") if isinstance(item.get("qualifiers"), Mapping) else {}
+
+    item_source = _norm(item.get("source_section") or item.get("source_type"))
+    item_context = _norm(
+        item.get("evidence_context")
+        or item.get("experience_context")
+        or item.get("context")
+        or item_qualifiers.get("experience_context")
+        or item_qualifiers.get("context")
+    )
+    is_academic_or_project = bool(
+        item.get("academic_only")
+        or item.get("project_only")
+        or item_source in _ACADEMIC_PROJECT_VALUES
+        or item_context in _ACADEMIC_PROJECT_VALUES
+    )
+    is_professional_item = bool(
+        item.get("professional_verified") is True
+        or item_context in _PROFESSIONAL_CONTEXT_VALUES
+        or item_source in {"experience", "employment", "work", "professional"}
+    )
+
+    if _requires_professional_context(occ_qualifiers):
+        if is_academic_or_project or not (is_professional_item or (explicit_verified and not is_academic_or_project)):
+            unmet.append("professional")
+
+    req_duration_raw = (
+        occ_qualifiers.get("duration")
+        if occ_qualifiers.get("duration") is not None
+        else occ_qualifiers.get("duration_months")
+    )
+    req_months, req_comp = _extract_duration_months(req_duration_raw)
+    if req_months is None and (occ_qualifiers.get("min_years") is not None or occ_qualifiers.get("years") is not None):
+        try:
+            years_val = float(occ_qualifiers.get("min_years") or occ_qualifiers.get("years") or 0)
+            if years_val > 0:
+                req_months = int(round(years_val * 12))
+                req_comp = "gte"
+        except (TypeError, ValueError):
+            req_months = None
+    if req_months is not None and req_months > 0:
+        actual_raw = (
+            item.get("duration_months")
+            if item.get("duration_months") is not None
+            else item.get("experience_months")
+            if item.get("experience_months") is not None
+            else item_qualifiers.get("duration")
+            if item_qualifiers.get("duration") is not None
+            else item_qualifiers.get("duration_months")
+        )
+        actual_months, _ = _extract_duration_months(actual_raw)
+        if actual_months is None and item.get("years") is not None:
+            try:
+                actual_months = int(round(float(item["years"]) * 12))
+            except (TypeError, ValueError):
+                actual_months = None
+        if actual_months is not None:
+            if not _duration_satisfies(req_months, req_comp, actual_months):
+                unmet.append("duration")
+                qualifier_contradiction = True
+        elif not (explicit_verified or "duration" in supporting_qualifiers):
+            unmet.append("duration")
+
+    if "level" in occ_qualifiers:
+        req_lvl_raw = occ_qualifiers["level"]
+        req_lvl = _norm(req_lvl_raw.get("value") if isinstance(req_lvl_raw, Mapping) else req_lvl_raw)
+        actual_lvl = _norm(item.get("level") or item_qualifiers.get("level"))
+        if actual_lvl:
+            if req_lvl and actual_lvl != req_lvl:
+                unmet.append("level")
+        elif req_lvl and not (explicit_verified or "level" in supporting_qualifiers):
+            unmet.append("level")
+
+    handled_keys = {
+        "professional",
+        "experience_context",
+        "context",
+        "environment",
+        "setting",
+        "work_context",
+        "all_of",
+        "parts",
+        "required_parts",
+        "duration",
+        "duration_months",
+        "min_years",
+        "years",
+        "level",
+    }
+    for key, val in occ_qualifiers.items():
+        norm_key = _norm(key)
+        if norm_key in handled_keys:
+            continue
+        if norm_key in {_norm(u) for u in unmet}:
+            continue
+        item_val = item.get(key) if item.get(key) is not None else item_qualifiers.get(key)
+        if item_val is not None:
+            if _norm(item_val) != _norm(val):
+                unmet.append(str(key))
+        elif not (explicit_verified or norm_key in supporting_qualifiers):
+            unmet.append(str(key))
+
+    deduped = list(dict.fromkeys(unmet))
+    if qualifier_status in {"qualifier_failure", "failed", "contradicted"} and not deduped:
+        deduped.append("qualifier")
+    return (not deduped and not qualifier_contradiction, deduped, qualifier_contradiction)
+
+
+def _assess_evidence_item(
+    item: Mapping[str, Any],
+    occurrence: RequirementOccurrence | None = None,
+) -> tuple[str, list[str], bool]:
+    """Map one evidence item to (S/P/E/U, unmet_qualifiers, qualifier_contradiction)."""
     support_status = _norm(item.get("support_status") or item.get("support_state"))
     qualifier_status = _norm(item.get("qualifier_status"))
-    status = _norm(item.get("coverage_state") or item.get("shortlist_state") or support_status or item.get("status"))
-    if status in {"transferable", "transferable_support", "transferable_evidence", "relevant_unverified"}:
-        return "P"
-    if status == "not_selected" and (
+    coverage_state = _norm(item.get("coverage_state") or item.get("shortlist_state"))
+    raw_status = _norm(item.get("status"))
+    selected_support = _norm(item.get("selected_support"))
+    status = coverage_state or support_status or raw_status or selected_support
+
+    if (
+        item.get("assessment_failed")
+        or item.get("retrieval_failed")
+        or item.get("failure_derived")
+        or item.get("provider_failure")
+    ):
+        return "U", [], False
+    if item.get("unsupported_assessor") or item.get("assessor_supported") is False:
+        return "U", [], False
+    if status in {
+        "u",
+        "unknown",
+        "pending",
+        "unresolved",
+        "assessment_failed",
+        "retrieval_failed",
+        "failure",
+        "provider_failure",
+        "unsupported_assessor",
+        "relevant_unverified",
+        "relevance_only",
+        "lexical_match",
+        "lexical_only",
+    }:
+        return "U", [], False
+    if status == "unverified":
+        if item.get("canonical_match") or item.get("attributable_support") or item.get("partial_capability"):
+            _, unmet, q_contradiction = _evaluate_qualifiers(item, occurrence)
+            return "P", unmet, q_contradiction
+        return "U", [], False
+    if item.get("pending") or item.get("unresolved"):
+        return "U", [], False
+    if (item.get("lexical_only") or item.get("relevance_only")) and not (
         item.get("verified")
         or item.get("verified_support")
-        or support_status in {"verified", "supported", "qualified", "confirmed"}
+        or item.get("canonical_match")
+        or support_status
+        in {"supported", "verified", "qualified", "confirmed", "partial", "transferable", "transferable_support", "transferable_evidence"}
     ):
-        return "S"
-    if qualifier_status in {"qualifier_only", "qualifier_only_support", "unverified"} and support_status in {
-        "supported",
-        "verified",
-        "qualified",
-        "confirmed",
-    }:
-        return "P"
+        return "U", [], False
+
+    if status in {"e", "unsupported", "no_support", "not_evidenced", "reviewed_no_support", "absent", "contradicted", "contradiction"} or item.get("no_support"):
+        if _has_explicit_review(item, status):
+            return "E", [], status in {"contradicted", "contradiction"}
+        return "U", [], False
+
+    if status == "not_selected":
+        if (
+            item.get("verified")
+            or item.get("verified_support")
+            or support_status in {"verified", "supported", "qualified", "confirmed"}
+        ):
+            status = "supported"
+        else:
+            return "U", [], False
+
+    if status in {"transferable", "transferable_support", "transferable_evidence"}:
+        if item.get("verified") is False or item.get("transferability_verified") is False:
+            return "U", [], False
+        _, unmet, q_contradiction = _evaluate_qualifiers(item, occurrence)
+        return "P", unmet, q_contradiction
+
+    if status in {"p", "partial", "qualifier_only", "qualifier_only_support", "partial_support", "technical_partial"}:
+        if item.get("reviewed") is False and not (
+            item.get("verified") or item.get("canonical_match") or item.get("evidence_id")
+        ):
+            return "U", [], False
+        _, unmet, q_contradiction = _evaluate_qualifiers(item, occurrence)
+        return "P", unmet, q_contradiction
+
     if status in {"s", "supported", "verified", "qualified", "confirmed"}:
-        return "S"
-    if status in {"p", "partial", "qualifier_only", "qualifier_only_support", "unverified"}:
-        return "P"
-    if status in {"u", "unknown", "pending", "unresolved", "assessment_failed", "retrieval_failed", "failure"}:
-        return "U"
-    if status in {"e", "unsupported", "no_support", "not_evidenced", "reviewed_no_support", "absent"}:
-        return "E" if bool(item.get("reviewed", True)) else "U"
-    if item.get("assessment_failed") or item.get("pending") or item.get("unresolved"):
-        return "U"
+        all_met, unmet, q_contradiction = _evaluate_qualifiers(item, occurrence)
+        if not all_met or item.get("contradiction") or item.get("contradicted") or qualifier_status in {
+            "qualifier_failure",
+            "failed",
+            "contradicted",
+        }:
+            return "P", unmet, q_contradiction
+        return "S", [], False
+
     if item.get("reviewed") and item.get("no_support"):
-        return "E"
-    return "U"
+        return "E", [], False
+    return "U", [], False
+
+
+def _state_for_evidence(
+    item: Mapping[str, Any],
+    occurrence: RequirementOccurrence | None = None,
+) -> str:
+    state, _, _ = _assess_evidence_item(item, occurrence)
+    return state
 
 
 def _is_contradiction(item: Mapping[str, Any]) -> bool:
@@ -64,6 +402,7 @@ def _is_contradiction(item: Mapping[str, Any]) -> bool:
         or item.get("contradicted")
         or _norm(item.get("qualifier_status")) in {"contradicted", "qualifier_failure", "failed"}
         or _norm(item.get("support_status")) in {"contradicted", "qualifier_failure"}
+        or _norm(item.get("status")) in {"contradicted", "contradiction"}
     )
 
 
@@ -89,11 +428,11 @@ def _requirement_reference_variants(value: Any) -> set[str]:
     return variants
 
 
+_INSTANCE_ID_FIELDS = ("occurrence_id", "requirement_instance_id")
+_SOURCE_ID_FIELDS = ("source_requirement_id", "requirement_id")
 _AUTHORITATIVE_ID_FIELDS = (
-    "occurrence_id",
-    "requirement_id",
-    "source_requirement_id",
-    "requirement_instance_id",
+    *_INSTANCE_ID_FIELDS,
+    *_SOURCE_ID_FIELDS,
 )
 _RELATED_ID_FIELDS = (
     "requirement_ids",
@@ -102,14 +441,14 @@ _RELATED_ID_FIELDS = (
 )
 
 
-def _authoritative_reference_variants(item: Mapping[str, Any]) -> set[str]:
-    values: list[Any] = [item.get(key) for key in _AUTHORITATIVE_ID_FIELDS]
-    for key in _RELATED_ID_FIELDS:
-        related = item.get(key)
-        if isinstance(related, (list, tuple, set)):
-            values.extend(related)
-        elif related:
-            values.append(related)
+def _field_variants(item: Mapping[str, Any], fields: tuple[str, ...]) -> set[str]:
+    values: list[Any] = []
+    for key in fields:
+        raw = item.get(key)
+        if isinstance(raw, (list, tuple, set)):
+            values.extend(raw)
+        elif raw:
+            values.append(raw)
     return {
         variant
         for value in values
@@ -117,25 +456,61 @@ def _authoritative_reference_variants(item: Mapping[str, Any]) -> set[str]:
     }
 
 
+def _authoritative_reference_variants(item: Mapping[str, Any]) -> set[str]:
+    return _field_variants(item, (*_AUTHORITATIVE_ID_FIELDS, *_RELATED_ID_FIELDS))
+
+
 def _matches(
     item: Mapping[str, Any],
     occurrence: RequirementOccurrence,
     *,
     wording_is_unique: bool = False,
+    all_occurrence_ids: set[str] | None = None,
 ) -> bool:
-    item_reference_variants = _authoritative_reference_variants(item)
-    occurrence_ids = {occurrence.occurrence_id, occurrence.source_requirement_id or ""}
-    occurrence_reference_variants = {
-        variant
-        for occurrence_id in occurrence_ids
-        if occurrence_id
-        for variant in _requirement_reference_variants(occurrence_id)
-    }
-    if item_reference_variants & occurrence_reference_variants:
-        return True
-    # An explicit but unrelated identity is authoritative; wording must not leak it.
-    if item_reference_variants:
+    occ_instance_variants = _requirement_reference_variants(occurrence.occurrence_id)
+    occ_source_variants = (
+        _requirement_reference_variants(occurrence.source_requirement_id)
+        if occurrence.source_requirement_id
+        else set()
+    )
+    occ_all_variants = occ_instance_variants | occ_source_variants
+
+    instance_variants = _field_variants(item, _INSTANCE_ID_FIELDS)
+    if instance_variants:
+        if instance_variants & occ_instance_variants:
+            return True
+        known_instances = {
+            variant
+            for occ_id in (all_occurrence_ids or set())
+            for variant in _requirement_reference_variants(occ_id)
+        }
+        # An occurrence-specific ID belonging to another occurrence or distinct from
+        # this occurrence's authoritative ID must not leak via generic concept refs.
+        if (
+            not (instance_variants & known_instances)
+            and (instance_variants & occ_source_variants)
+            and (
+                occurrence.occurrence_id.startswith("req-occ:")
+                or not bool(known_instances & instance_variants)
+            )
+        ):
+            # When the item's explicit occurrence_id is actually a generic skill/source ref
+            # (e.g., pipeline_stage_runner sets occurrence_id=requirement_id="required_skill:x"),
+            # allow matching only if no distinct occurrence claimed that exact ID.
+            return True
         return False
+
+    source_variants = _field_variants(item, _SOURCE_ID_FIELDS)
+    if source_variants:
+        if source_variants & occ_all_variants:
+            return True
+        # An explicit non-matching source/requirement identity must not fall back to generic concepts.
+        return False
+
+    related_variants = _field_variants(item, _RELATED_ID_FIELDS)
+    if related_variants:
+        return bool(related_variants & occ_all_variants)
+
     wording = _norm(item.get("requirement") or item.get("source_wording"))
     return bool(wording_is_unique and wording and wording == _norm(occurrence.source_wording))
 
@@ -146,10 +521,10 @@ def _combine(states: list[str], operator: str | None) -> str:
     if operator == "AND":
         if all(state == "S" for state in states):
             return "S"
-        if any(state == "U" for state in states):
-            return "U"
         if any(state in {"S", "P"} for state in states):
             return "P"
+        if any(state == "U" for state in states):
+            return "U"
         return "E"
     if operator == "OR":
         if any(state == "S" for state in states):
@@ -168,6 +543,139 @@ def _combine(states: list[str], operator: str | None) -> str:
     return "E"
 
 
+def _is_structurally_unsupported(
+    occurrence: RequirementOccurrence,
+    unsupported_occurrence_ids: set[str],
+) -> bool:
+    if occurrence.occurrence_id in unsupported_occurrence_ids:
+        return True
+    source_id = _norm(occurrence.source_requirement_id)
+    if source_id in _UNASSESSED_STRUCTURAL_SOURCES:
+        return True
+    return any(source_id.startswith(f"{prefix}:") for prefix in _UNASSESSED_STRUCTURAL_SOURCES)
+
+
+def _classify_unknown(
+    *,
+    occurrence: RequirementOccurrence,
+    matches: list[Mapping[str, Any]],
+    item_failure: bool,
+    assessment_complete: bool,
+    retry_eligible: bool | None,
+    attempts_used: int,
+    max_attempts: int,
+    unsupported_occurrence_ids: set[str],
+) -> tuple[bool, str, str]:
+    """Classify an unresolved U occurrence into retryable vs structural/legacy/exhausted."""
+    structurally_unsupported = _is_structurally_unsupported(occurrence, unsupported_occurrence_ids)
+    explicit_unsupported = any(
+        bool(item.get("unsupported_assessor"))
+        or item.get("assessor_supported") is False
+        or _norm(item.get("status") or item.get("support_status")) == "unsupported_assessor"
+        for item in matches
+    )
+    if explicit_unsupported or (structurally_unsupported and not matches and not item_failure):
+        return False, "structurally_unassessed", "unsupported_assessor"
+
+    explicit_exhausted = any(
+        bool(item.get("retry_exhausted"))
+        or (item.get("attempts_remaining") is not None and int(item.get("attempts_remaining") or 0) <= 0)
+        for item in matches
+    )
+    if explicit_exhausted or (item_failure and attempts_used >= max_attempts):
+        return False, "attempt_budget_exhausted", "attempt_budget_exhausted"
+
+    if item_failure:
+        if any(item.get("retryable") is False or item.get("permanent_failure") for item in matches):
+            return False, "non_retryable_failure", "non_retryable_failure"
+        if retry_eligible is False:
+            return False, "attempt_budget_exhausted", "attempt_budget_exhausted"
+        reason = next(
+            (
+                str(item.get("failure_reason") or item.get("error_code") or "").strip()
+                for item in matches
+                if item.get("failure_reason") or item.get("error_code")
+            ),
+            "",
+        )
+        if not reason and any(bool(item.get("provider_failure")) for item in matches):
+            reason = "provider_failure"
+        return True, "retryable_failure", reason or "transient_assessment_failure"
+
+    if matches:
+        # Check for legacy/unreviewed items without a retryable failure.
+        for item in matches:
+            status = _norm(
+                item.get("coverage_state")
+                or item.get("shortlist_state")
+                or item.get("support_status")
+                or item.get("support_state")
+                or item.get("status")
+                or item.get("selected_support")
+            )
+            if status == "relevant_unverified" or item.get("lexical_only") or item.get("relevance_only"):
+                if item.get("retryable") is True and attempts_used < max_attempts:
+                    return True, "retryable_pending", "relevant_unverified_retryable"
+                return False, "relevant_unverified", "unverified_relevance"
+            if status in {"e", "unsupported", "no_support", "not_evidenced", "absent", "contradicted", "contradiction"} and not _has_explicit_review(item, status):
+                if item.get("retryable") is True and attempts_used < max_attempts:
+                    return True, "retryable_unreviewed", "missing_review_provenance"
+                return False, "legacy_unreviewed", "missing_review_provenance"
+            if status == "unverified":
+                if item.get("retryable") is True and attempts_used < max_attempts:
+                    return True, "retryable_unverified", "unverified_support"
+                return False, "legacy_unreviewed", "unverified_support"
+        if any(item.get("retryable") is False for item in matches):
+            return False, "non_retryable_unresolved", "non_retryable"
+        if attempts_used >= max_attempts:
+            return False, "attempt_budget_exhausted", "attempt_budget_exhausted"
+        if any(
+            _norm(item.get("status") or item.get("support_status")) in {"pending", "unresolved"}
+            or item.get("pending")
+            or item.get("unresolved")
+            or item.get("retryable") is True
+            for item in matches
+        ):
+            return True, "retryable_pending", "pending_assessment"
+        return False, "legacy_unreviewed", "unresolved_without_retryable_failure"
+
+    # No matching evidence item: retryable only when assessment did not complete and budget remains.
+    if retry_eligible is False:
+        return False, "structurally_unassessed", "no_assessment_evidence"
+    if (not assessment_complete or retry_eligible is True) and attempts_used < max_attempts:
+        return True, "retryable_unassessed", "assessment_not_completed"
+    if attempts_used >= max_attempts:
+        return False, "attempt_budget_exhausted", "attempt_budget_exhausted"
+    return False, "structurally_unassessed", "no_assessment_evidence"
+
+
+def _required_clause_parts(
+    occurrence: RequirementOccurrence,
+    matches: list[Mapping[str, Any]],
+) -> set[str]:
+    parts: set[str] = set()
+    raw_occ_parts = occurrence.qualifiers.get("parts") or occurrence.qualifiers.get("required_parts")
+    if isinstance(raw_occ_parts, (list, tuple, set)):
+        parts.update(_norm(p) for p in raw_occ_parts if _norm(p))
+    for item in matches:
+        raw_item_parts = item.get("required_parts")
+        if isinstance(raw_item_parts, (list, tuple, set)):
+            parts.update(_norm(p) for p in raw_item_parts if _norm(p))
+    return parts
+
+
+def _supported_clause_parts(matches: list[Mapping[str, Any]], item_states: list[str]) -> set[str]:
+    covered: set[str] = set()
+    for item, item_state in zip(matches, item_states):
+        if item_state not in {"S", "P"}:
+            continue
+        for part in item.get("supports_parts") or item.get("covered_parts") or []:
+            norm_part = _norm(part)
+            if norm_part:
+                covered.add(norm_part)
+    return covered
+
+
 def assess_requirement_occurrences(
     occurrences: Iterable[RequirementOccurrence],
     evidence: Iterable[Mapping[str, Any]],
@@ -175,10 +683,15 @@ def assess_requirement_occurrences(
     assessment_complete: bool = True,
     failure_derived: bool = False,
     retry_eligible: bool | None = None,
+    max_attempts: int = DEFAULT_MAX_ASSESSMENT_ATTEMPTS,
+    attempts_used: int | None = None,
+    unsupported_occurrence_ids: Iterable[str] | None = None,
 ) -> list[dict[str, Any]]:
     occurrence_list = list(occurrences)
     evidence_list = list(evidence)
+    unsupported_ids = {str(x).strip() for x in (unsupported_occurrence_ids or []) if str(x).strip()}
     by_id = {item.occurrence_id: item for item in occurrence_list}
+    all_occurrence_ids = set(by_id)
     compound_child_ids = {
         child_id
         for occurrence in occurrence_list
@@ -195,6 +708,7 @@ def assess_requirement_occurrences(
         if wording:
             wording_counts[wording] += 1
     results: dict[str, dict[str, Any]] = {}
+    bounded_max_attempts = max(1, int(max_attempts))
 
     def assess(occurrence: RequirementOccurrence, stack: tuple[str, ...] = ()) -> dict[str, Any]:
         if occurrence.occurrence_id in results:
@@ -222,13 +736,48 @@ def assess_requirement_occurrences(
             # failure-derived uncertainty from the full branch set.
             failure_results = satisfying_paths if state in {"S", "P"} else child_results
             child_failure = any(bool(result.get("failure_derived")) for result in failure_results)
+            unmet_child_ids = (
+                sorted(result["occurrence_id"] for result in child_results if result["state"] != "S")
+                if occurrence.compound_operator == "AND"
+                else []
+            )
+            unmet_qualifiers = sorted(
+                {
+                    q
+                    for result in satisfying_paths
+                    for q in (result.get("unmet_qualifiers") or [])
+                }
+            )
+            compound_retry_eligible = (
+                any(bool(result.get("retry_eligible")) for result in failure_results)
+                if state == "U" or child_failure
+                else False
+            )
+            retry_reason = (
+                next((result.get("retry_reason") for result in failure_results if result.get("retry_reason")), None)
+                if state == "U"
+                else None
+            )
+            unknown_classification = (
+                next(
+                    (result.get("unknown_classification") for result in failure_results if result.get("unknown_classification")),
+                    None,
+                )
+                if state == "U"
+                else None
+            )
             result = {
                 "occurrence_id": occurrence.occurrence_id,
                 "category": occurrence.category,
+                "source_wording": occurrence.source_wording,
+                "source_requirement_id": occurrence.source_requirement_id,
+                "qualifiers": dict(occurrence.qualifiers),
                 "state": state,
                 "evidence_ids": evidence_ids,
                 "contradiction": contradiction,
                 "qualifier_failure": any(result["qualifier_failure"] for result in satisfying_paths),
+                "unmet_qualifiers": unmet_qualifiers,
+                "unmet_child_ids": unmet_child_ids,
                 "provenance": provenance,
                 "compound_child": occurrence.occurrence_id in compound_child_ids,
                 "compound_operator": occurrence.compound_operator,
@@ -236,10 +785,14 @@ def assess_requirement_occurrences(
                 "display_representative_occurrence_id": min((result["occurrence_id"] for result in satisfying_paths), default=occurrence.occurrence_id),
                 "failure_derived": child_failure,
                 "assessment_complete": not child_failure and all(bool(result.get("assessment_complete", True)) for result in failure_results),
-                "retry_eligible": child_failure or any(bool(result.get("retry_eligible")) for result in failure_results),
+                "retry_eligible": compound_retry_eligible,
+                "retry_reason": retry_reason,
+                "unknown_classification": unknown_classification,
+                "attempts_used": max((int(result.get("attempts_used") or 0) for result in failure_results), default=0),
             }
             results[occurrence.occurrence_id] = result
             return result
+
         matches = [
             item
             for item in evidence_list
@@ -250,29 +803,101 @@ def assess_requirement_occurrences(
                     occurrence.occurrence_id not in compound_child_ids
                     and wording_counts.get(_norm(occurrence.source_wording), 0) == 1
                 ),
+                all_occurrence_ids=all_occurrence_ids,
             )
         ]
-        states = [_state_for_evidence(item) for item in matches]
-        item_failure = failure_derived or any(bool(item.get("failure_derived") or item.get("assessment_failed") or item.get("retrieval_failed")) for item in matches)
+        assessed_items = [_assess_evidence_item(item, occurrence) for item in matches]
+        states = [entry[0] for entry in assessed_items]
+        item_failure = failure_derived or any(
+            bool(
+                item.get("failure_derived")
+                or item.get("assessment_failed")
+                or item.get("retrieval_failed")
+                or item.get("provider_failure")
+            )
+            for item in matches
+        )
         # E requires an occurrence-matched, reviewed no-support result. A
         # missing category adapter or identity mismatch is not such a result.
-        state = "U" if item_failure or not matches else _combine(states, None)
+        if item_failure or not matches:
+            state = "U"
+        else:
+            state = _combine(states, None)
+
+        required_parts = _required_clause_parts(occurrence, matches)
+        covered_parts = _supported_clause_parts(matches, states)
+        unmet_parts = sorted(required_parts - covered_parts)
+        if required_parts and not item_failure and matches:
+            if covered_parts >= required_parts and not any(entry[1] for entry, st in zip(assessed_items, states) if st in {"S", "P"}):
+                state = "S"
+            elif covered_parts:
+                state = "P"
+
+        if state == "S":
+            unmet_qualifiers: list[str] = []
+        elif state == "P":
+            supporting_unmet = [entry[1] for entry, st in zip(assessed_items, states) if st == "P"]
+            unmet_qualifiers = sorted({q for sublist in supporting_unmet for q in sublist})
+        else:
+            unmet_qualifiers = sorted({q for entry in assessed_items for q in entry[1]})
+
+        item_attempts = max(
+            (int(item.get("attempt_count") or item.get("attempts_used") or 0) for item in matches),
+            default=0,
+        )
+        effective_attempts = (
+            attempts_used
+            if attempts_used is not None
+            else (item_attempts if item_attempts > 0 else (1 if (item_failure or matches or not assessment_complete) else 0))
+        )
+
+        if state in {"S", "P", "E"}:
+            occ_complete = True
+            occ_retry_eligible = False
+            unknown_classification: str | None = None
+            retry_reason: str | None = None
+        else:
+            occ_complete = False
+            occ_retry_eligible, unknown_classification, retry_reason = _classify_unknown(
+                occurrence=occurrence,
+                matches=matches,
+                item_failure=item_failure,
+                assessment_complete=assessment_complete,
+                retry_eligible=retry_eligible,
+                attempts_used=effective_attempts,
+                max_attempts=bounded_max_attempts,
+                unsupported_occurrence_ids=unsupported_ids,
+            )
+
+        provenance_items = (
+            [item for item, st in zip(matches, states) if st == state]
+            if state in {"S", "P"} and any(st == state for st in states)
+            else matches
+        )
         result = {
             "occurrence_id": occurrence.occurrence_id,
             "category": occurrence.category,
+            "source_wording": occurrence.source_wording,
+            "source_requirement_id": occurrence.source_requirement_id,
+            "qualifiers": dict(occurrence.qualifiers),
             "state": state,
             "evidence_ids": sorted({str(item.get("evidence_id") or "") for item in matches if item.get("evidence_id")}),
-            "contradiction": any(_is_contradiction(item) for item in matches),
-            "qualifier_failure": any(_norm(item.get("qualifier_status")) in {"contradicted", "qualifier_failure", "failed"} for item in matches),
-            "provenance": min((_provenance(item) for item in matches), default=0),
+            "contradiction": any(_is_contradiction(item) or entry[2] for item, entry in zip(matches, assessed_items)),
+            "qualifier_failure": any(
+                _norm(item.get("qualifier_status")) in {"contradicted", "qualifier_failure", "failed"}
+                or entry[2]
+                for item, entry in zip(matches, assessed_items)
+            ),
+            "unmet_qualifiers": unmet_qualifiers,
+            "unmet_parts": unmet_parts,
+            "provenance": min((_provenance(item) for item in provenance_items), default=0),
             "compound_child": occurrence.occurrence_id in compound_child_ids,
             "failure_derived": item_failure,
-            "assessment_complete": bool(assessment_complete and not item_failure and matches),
-            "retry_eligible": bool(
-                (retry_eligible if retry_eligible is not None else not assessment_complete)
-                or item_failure
-                or not matches
-            ),
+            "assessment_complete": bool(occ_complete and assessment_complete and not item_failure),
+            "retry_eligible": bool(occ_retry_eligible),
+            "retry_reason": retry_reason,
+            "unknown_classification": unknown_classification,
+            "attempts_used": effective_attempts,
         }
         results[occurrence.occurrence_id] = result
         return result
@@ -390,6 +1015,7 @@ def validate_shortlist_coverage_fingerprints(
         raise ValueError("coverage_fingerprints_missing")
     return validate_coverage_fingerprints(payload, expected_components=expected_components)
 
+
 def _category_summary(results: list[Mapping[str, Any]], category: str) -> dict[str, Any]:
     values = [
         result
@@ -424,6 +1050,20 @@ def build_coverage_summary(results: Iterable[Mapping[str, Any]]) -> dict[str, An
     failure_derived = any(bool(result.get("failure_derived")) for result in rows)
     assessment_complete = all(bool(result.get("assessment_complete", True)) for result in rows)
     retry_eligible = any(bool(result.get("retry_eligible")) for result in rows)
+    retry_reasons = sorted(
+        {
+            str(result["retry_reason"])
+            for result in top_level_rows
+            if result.get("retry_reason")
+        }
+    )
+    unknown_classifications = sorted(
+        {
+            str(result["unknown_classification"])
+            for result in top_level_rows
+            if result.get("unknown_classification")
+        }
+    )
     return {
         "required": categories["required"],
         "duties": categories["duties"],
@@ -434,6 +1074,8 @@ def build_coverage_summary(results: Iterable[Mapping[str, Any]]) -> dict[str, An
         "assessment_complete": assessment_complete,
         "failure_derived": failure_derived,
         "retry_eligible": retry_eligible,
+        "retry_reasons": retry_reasons,
+        "unknown_classifications": unknown_classifications,
         "unknown_rate": (unknown / total if total else 0.0),
         "evidence_validity_provenance": min((int(result.get("provenance") or 0) for result in top_level_rows if str(result.get("category") or "") in {"required", "duties"}), default=0),
         "confirmed_critical_gaps": len({
@@ -477,16 +1119,83 @@ def build_pareto_fronts(rows: Iterable[Mapping[str, Any]]) -> list[list[dict[str
     return fronts
 
 
+def _is_hard_screening_excluded(row: Mapping[str, Any]) -> bool:
+    """Return True if an authoritative Screening hard constraint excluded this job."""
+    if (
+        row.get("hard_excluded") is True
+        or row.get("screening_excluded") is True
+        or row.get("screening_hard_excluded") is True
+        or row.get("rule_filter_passed") is False
+        or row.get("screening_passed") is False
+    ):
+        return True
+    for key in (
+        "filter_disposition",
+        "shortlist_filter_disposition",
+        "eligibility_disposition",
+        "screening_disposition",
+        "evaluation_pool_reason",
+    ):
+        if _norm(row.get(key)) in _HARD_SCREENING_DISPOSITIONS:
+            return True
+    for key in ("screening_status", "rule_filter_status", "eligibility_status"):
+        if _norm(row.get(key)) in _HARD_SCREENING_STATUSES:
+            return True
+    return False
+
+
+def _support_tier(row: Mapping[str, Any]) -> tuple[int, str]:
+    """Return global support tier (0=positive S/P, 1=unresolved U, 2=reviewed E)."""
+    coverage = row.get("coverage") or row.get("coverage_summary") or {}
+    active_mask = coverage.get("active_core_mask") or {}
+    core_states = [
+        state
+        for state in (coverage.get("states") or [])
+        if isinstance(state, Mapping)
+        and not state.get("compound_child")
+        and str(state.get("category") or "required") in {"required", "duties"}
+    ]
+    if any(str(state.get("state") or "") in {"S", "P"} for state in core_states):
+        return 0, SUPPORT_TIER_LABELS[0]
+
+    for category in ("required", "duties"):
+        metric = coverage.get(category) or {}
+        if not isinstance(metric, Mapping):
+            continue
+        is_active = bool(active_mask.get(category)) if category in active_mask else (metric.get("ratio") is not None or int(metric.get("total") or 0) > 0)
+        if not is_active:
+            continue
+        if int(metric.get("supported") or 0) + int(metric.get("partial") or 0) > 0:
+            return 0, SUPPORT_TIER_LABELS[0]
+        ratio = metric.get("ratio")
+        if ratio is not None and float(ratio) > 0.0:
+            return 0, SUPPORT_TIER_LABELS[0]
+
+    if any(str(state.get("state") or "") == "U" for state in core_states):
+        return 1, SUPPORT_TIER_LABELS[1]
+    if coverage.get("assessment_complete") is False or bool(coverage.get("failure_derived")):
+        return 1, SUPPORT_TIER_LABELS[1]
+    if float(coverage.get("unknown_rate") or 0.0) > 0.0:
+        return 1, SUPPORT_TIER_LABELS[1]
+    for category in ("required", "duties"):
+        metric = coverage.get(category) or {}
+        if not isinstance(metric, Mapping):
+            continue
+        if int(metric.get("unknown") or 0) > 0:
+            return 1, SUPPORT_TIER_LABELS[1]
+        is_active = bool(active_mask.get(category)) if category in active_mask else (int(metric.get("total") or 0) > 0)
+        if is_active and int(metric.get("total") or 0) > 0 and int(metric.get("not_evidenced") or 0) == 0 and not any(
+            str(state.get("state") or "") == "E" for state in core_states
+        ):
+            return 1, SUPPORT_TIER_LABELS[1]
+
+    return 2, SUPPORT_TIER_LABELS[2]
+
+
 def _sort_key(row: Mapping[str, Any]) -> tuple[Any, ...]:
     coverage = row.get("coverage") or row.get("coverage_summary") or {}
     preferred = _ratio(coverage, "preferred")
-    has_positive_core_support = any(
-        int((coverage.get(category) or {}).get("supported") or 0)
-        + int((coverage.get(category) or {}).get("partial") or 0)
-        > 0
-        for category in ("required", "duties")
-        if bool((coverage.get("active_core_mask") or {}).get(category))
-    )
+    has_positive_core_support = _support_tier(row)[0] == 0
     return (
         -int(has_positive_core_support),
         -int(coverage.get("evidence_validity_provenance") or 0),
@@ -496,14 +1205,119 @@ def _sort_key(row: Mapping[str, Any]) -> tuple[Any, ...]:
     )
 
 
+def _exhaust_retry_budget(coverage: Mapping[str, Any]) -> dict[str, Any]:
+    """Mark any remaining retry-eligible U states as budget-exhausted without looping."""
+    updated_states: list[dict[str, Any]] = []
+    for state in coverage.get("states") or []:
+        if not isinstance(state, Mapping):
+            continue
+        entry = dict(state)
+        if str(entry.get("state") or "") == "U" and entry.get("retry_eligible"):
+            entry["retry_eligible"] = False
+            entry["retry_reason"] = "attempt_budget_exhausted"
+            entry["unknown_classification"] = "attempt_budget_exhausted"
+        updated_states.append(entry)
+    if updated_states:
+        rebuilt = build_coverage_summary([*updated_states, *(coverage.get("compound_diagnostics") or [])])
+        if isinstance(coverage.get("coverage_fingerprints"), Mapping):
+            rebuilt["coverage_fingerprints"] = dict(coverage["coverage_fingerprints"])
+        return rebuilt
+    copy = dict(coverage)
+    copy["retry_eligible"] = False
+    reasons = set(copy.get("retry_reasons") or [])
+    reasons.add("attempt_budget_exhausted")
+    copy["retry_reasons"] = sorted(reasons)
+    return copy
+
+
+def _apply_bounded_reassessment_to_row(
+    row: dict[str, Any],
+    reassess_fn: Callable[[dict[str, Any], list[dict[str, Any]], int], Any],
+    *,
+    max_attempts: int,
+) -> dict[str, Any]:
+    """Run bounded reassessment on a single row without expanding capacity or looping."""
+    current = dict(row)
+    bounded_max = max(1, int(max_attempts))
+    coverage = current.get("coverage") or current.get("coverage_summary") or {}
+    initial_states = [s for s in (coverage.get("states") or []) if isinstance(s, Mapping)]
+    attempts = max(
+        [
+            int(current.get("reassessment_attempts") or 0),
+            *(int(s.get("attempts_used") or 0) for s in initial_states),
+        ]
+    )
+    while attempts < bounded_max:
+        coverage = current.get("coverage") or current.get("coverage_summary") or {}
+        states = [dict(s) for s in (coverage.get("states") or []) if isinstance(s, Mapping)]
+        retryable_states = [
+            s
+            for s in states
+            if str(s.get("state") or "") == "U"
+            and bool(s.get("retry_eligible"))
+            and int(s.get("attempts_used") or 0) < bounded_max
+        ]
+        if not retryable_states and not bool(coverage.get("retry_eligible")):
+            break
+        attempts += 1
+        outcome = reassess_fn(current, retryable_states, attempts)
+        if outcome is None:
+            continue
+        if isinstance(outcome, Mapping) and isinstance(outcome.get("coverage"), Mapping):
+            current = {**current, **dict(outcome), "coverage": dict(outcome["coverage"])}
+        elif isinstance(outcome, Mapping) and "states" in outcome and "required" in outcome:
+            current["coverage"] = dict(outcome)
+        elif isinstance(outcome, (list, tuple)) or (isinstance(outcome, Mapping) and isinstance(outcome.get("evidence"), list)):
+            evidence_items = list(outcome["evidence"]) if isinstance(outcome, Mapping) else list(outcome)
+            identity = str(current.get("canonical_job_identity") or current.get("job_url") or current.get("source_job_id") or "").strip()
+            occurrences = build_requirement_occurrences(current, job_identity=identity)
+            assessments = assess_requirement_occurrences(
+                occurrences,
+                evidence_items,
+                assessment_complete=True,
+                failure_derived=False,
+                retry_eligible=False,
+                max_attempts=bounded_max,
+                attempts_used=attempts,
+            )
+            current["coverage"] = build_coverage_summary(assessments)
+        current["reassessment_attempts"] = attempts
+        new_cov = current.get("coverage") or {}
+        if not bool(new_cov.get("retry_eligible")):
+            break
+    final_cov = current.get("coverage") or current.get("coverage_summary") or {}
+    if bool(final_cov.get("retry_eligible")) and attempts >= bounded_max:
+        current["coverage"] = _exhaust_retry_budget(final_cov)
+    current["reassessment_attempts"] = attempts
+    return current
+
+
 def select_requirement_aware_jobs(
     rows: Iterable[Mapping[str, Any]],
     *,
     capacity: int = ADMISSION_CAPACITY,
+    reassess_fn: Callable[[dict[str, Any], list[dict[str, Any]], int], Any] | None = None,
+    max_attempts: int = DEFAULT_MAX_ASSESSMENT_ATTEMPTS,
 ) -> dict[str, Any]:
     if capacity < 0:
         raise ValueError("capacity must be non-negative")
+    if max_attempts < 1:
+        raise ValueError("max_attempts must be at least 1")
     source_rows = [dict(row) for row in rows]
+    hard_excluded_rows: list[dict[str, Any]] = []
+    eligible_rows: list[dict[str, Any]] = []
+    for row in source_rows:
+        if _is_hard_screening_excluded(row):
+            hard_excluded_rows.append(row)
+        else:
+            eligible_rows.append(row)
+
+    if reassess_fn is not None:
+        eligible_rows = [
+            _apply_bounded_reassessment_to_row(row, reassess_fn, max_attempts=max_attempts)
+            for row in eligible_rows
+        ]
+
     evaluation_pool_id = hashlib.sha256(
         json.dumps(
             sorted(
@@ -512,7 +1326,7 @@ def select_requirement_aware_jobs(
                         "canonical_job_identity": row.get("canonical_job_identity") or row.get("job_url"),
                         "job_url": row.get("job_url"),
                     }
-                    for row in source_rows
+                    for row in eligible_rows
                 ),
                 key=lambda item: (str(item["canonical_job_identity"] or ""), str(item["job_url"] or "")),
             ),
@@ -520,19 +1334,38 @@ def select_requirement_aware_jobs(
             separators=(",", ":"),
         ).encode("utf-8")
     ).hexdigest()
-    fronts = build_pareto_fronts(source_rows)
-    ordered: list[dict[str, Any]] = []
+    fronts = build_pareto_fronts(eligible_rows)
+    with_front: list[dict[str, Any]] = []
     for front_number, front in enumerate(fronts, start=1):
-        for row in sorted(front, key=_sort_key):
+        for row in front:
+            tier_index, tier_label = _support_tier(row)
             row["pareto_front"] = front_number
-            ordered.append(row)
-    admitted = ordered[:capacity]
+            row["support_tier"] = tier_label
+            row["_support_tier_index"] = tier_index
+            with_front.append(row)
+
+    ordered_eligible = sorted(
+        with_front,
+        key=lambda row: (int(row.pop("_support_tier_index")), int(row["pareto_front"]), *_sort_key(row)),
+    )
+    admitted = ordered_eligible[:capacity]
     admitted_ids = {id(row) for row in admitted}
-    for rank, row in enumerate(ordered, start=1):
+    for rank, row in enumerate(ordered_eligible, start=1):
         row["admission_rank"] = rank
         row["admitted"] = id(row) in admitted_ids
         row["admission_reason"] = f"pareto_front_{row['pareto_front']}" if row["admitted"] else None
         row["exclusion_reason"] = None if row["admitted"] else "capacity_exceeded"
+
+    hard_excluded_rows.sort(key=lambda row: str(row.get("canonical_job_identity") or row.get("job_url") or ""))
+    for row in hard_excluded_rows:
+        row["pareto_front"] = None
+        row["support_tier"] = "hard_screening_exclusion"
+        row["admission_rank"] = None
+        row["admitted"] = False
+        row["admission_reason"] = None
+        row["exclusion_reason"] = "hard_screening_exclusion"
+
+    ordered = [*ordered_eligible, *hard_excluded_rows]
     assessment_payload = [
         {
             "canonical_job_identity": row.get("canonical_job_identity") or row.get("job_url"),
@@ -550,7 +1383,10 @@ def select_requirement_aware_jobs(
         json.dumps(assessment_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
     fingerprint_payload = [
-        {key: row.get(key) for key in ("canonical_job_identity", "job_url", "admitted", "admission_rank", "pareto_front")}
+        {
+            key: row.get(key)
+            for key in ("canonical_job_identity", "job_url", "admitted", "admission_rank", "pareto_front", "support_tier", "exclusion_reason")
+        }
         for row in ordered
     ]
     fingerprint = hashlib.sha256(json.dumps(fingerprint_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
@@ -569,14 +1405,55 @@ def select_requirement_aware_jobs(
     }
 
 
+def _structural_unsupported_occurrence_ids(job: Mapping[str, Any], identity: str) -> set[str]:
+    """Identify occurrences originating solely from unassessed structural job adapters."""
+    structural_subset = {
+        field: job[field]
+        for field in _UNASSESSED_STRUCTURAL_FIELDS
+        if job.get(field) is not None
+    }
+    if not structural_subset:
+        return set()
+    assessed_subset = {
+        field: job[field]
+        for field in _ASSESSED_SOURCE_FIELDS
+        if job.get(field) is not None
+    }
+    assessed_keys = {
+        (occ.source_requirement_id or "", _norm(occ.source_wording))
+        for occ in build_requirement_occurrences(assessed_subset, job_identity=identity)
+    }
+    unsupported: set[str] = set()
+    for occ in build_requirement_occurrences(structural_subset, job_identity=identity):
+        if (occ.source_requirement_id or "", _norm(occ.source_wording)) in assessed_keys:
+            continue
+        unsupported.add(occ.occurrence_id)
+    # Re-map by (category, source_requirement_id, source_wording) onto the full job occurrence IDs
+    # because _stable_requirement_occurrence_id includes index.
+    structural_keys = {
+        (occ.category, occ.source_requirement_id or "", _norm(occ.source_wording), json.dumps(occ.qualifiers, sort_keys=True, default=str))
+        for occ in build_requirement_occurrences(structural_subset, job_identity=identity)
+        if occ.occurrence_id in unsupported
+    }
+    full_occurrences = build_requirement_occurrences(job, job_identity=identity)
+    return {
+        occ.occurrence_id
+        for occ in full_occurrences
+        if (occ.category, occ.source_requirement_id or "", _norm(occ.source_wording), json.dumps(occ.qualifiers, sort_keys=True, default=str)) in structural_keys
+    }
+
+
 def build_requirement_aware_rows(
     jobs: Iterable[Mapping[str, Any]],
     evidence_by_job: Mapping[str, Iterable[Mapping[str, Any]]] | None = None,
     *,
     assessment_complete: bool = True,
+    reassess_fn: Callable[[Mapping[str, Any], list[dict[str, Any]], int], Any] | None = None,
+    max_attempts: int = DEFAULT_MAX_ASSESSMENT_ATTEMPTS,
 ) -> list[dict[str, Any]]:
     evidence_map = evidence_by_job or {}
     rows: list[dict[str, Any]] = []
+    bounded_max = max(1, int(max_attempts))
     for job in jobs:
         identity = str(job.get("canonical_job_identity") or job.get("job_url") or job.get("source_job_id") or "").strip()
         existing_coverage = job.get("coverage") or job.get("coverage_summary")
@@ -584,6 +1461,7 @@ def build_requirement_aware_rows(
             rows.append({**dict(job), "canonical_job_identity": identity, "coverage": dict(existing_coverage)})
             continue
         occurrences = build_requirement_occurrences(job, job_identity=identity)
+        unsupported_ids = _structural_unsupported_occurrence_ids(job, identity)
         job_evidence = list(evidence_map.get(identity, []))
         if isinstance(job.get("requirement_coverage"), list):
             for item in job.get("requirement_coverage"):
@@ -595,9 +1473,19 @@ def build_requirement_aware_rows(
                     or item.get("requirement_id")
                     or item.get("source_requirement_id")
                 )
-                status = _norm(item.get("selected_support") or item.get("status") or item.get("support_status"))
-                if status in {"relevant_unverified", "qualifier_only"}:
-                    support_status = "partial"
+                explicit_status = _norm(
+                    item.get("coverage_state")
+                    or item.get("shortlist_state")
+                    or item.get("support_status")
+                    or item.get("support_state")
+                    or item.get("status")
+                )
+                selected_support = _norm(item.get("selected_support"))
+                status = explicit_status or selected_support
+                if status in {"qualifier_only", "qualifier_only_support"}:
+                    support_status = "qualifier_only"
+                elif status == "relevant_unverified":
+                    support_status = "relevant_unverified"
                 else:
                     support_status = status or "unknown"
                 evidence_ids = [
@@ -610,30 +1498,115 @@ def build_requirement_aware_rows(
                     if str(evidence_id).strip()
                 ] or [str(item.get("evidence_id") or "").strip()]
                 for evidence_id in dict.fromkeys(evidence_ids):
-                    job_evidence.append(
-                        {
-                            "occurrence_id": requirement_id,
-                            "requirement_id": item.get("requirement_id"),
-                            "support_status": support_status,
-                            "qualifier_status": item.get("qualifier_status"),
-                            "evidence_id": evidence_id or None,
-                            "reviewed": item.get("reviewed", True),
-                            "verified": status in {"verified", "not_selected"},
-                            "contradiction": item.get("contradicted") or item.get("contradiction"),
-                        }
-                    )
+                    projected: dict[str, Any] = {
+                        "occurrence_id": requirement_id,
+                        "requirement_id": item.get("requirement_id"),
+                        "support_status": support_status,
+                        "qualifier_status": item.get("qualifier_status"),
+                        "evidence_id": evidence_id or None,
+                        "reviewed": item.get("reviewed"),
+                        "verified": item.get("verified") if "verified" in item else status in {"verified", "not_selected"},
+                        "contradiction": item.get("contradicted") or item.get("contradiction"),
+                    }
+                    for passthrough_key in (
+                        "review_status",
+                        "assessment_complete",
+                        "canonical_match",
+                        "qualified_support",
+                        "qualifiers",
+                        "supporting_qualifiers",
+                        "unmet_qualifiers",
+                        "contradicting_qualifiers",
+                        "source_section",
+                        "source_type",
+                        "evidence_context",
+                        "experience_context",
+                        "duration_months",
+                        "years",
+                        "level",
+                        "supports_parts",
+                        "required_parts",
+                        "retryable",
+                        "attempt_count",
+                        "attempts_used",
+                        "retry_exhausted",
+                        "unsupported_assessor",
+                        "assessor_supported",
+                        "failure_derived",
+                        "assessment_failed",
+                        "retrieval_failed",
+                        "provider_failure",
+                        "failure_reason",
+                    ):
+                        if passthrough_key in item:
+                            projected[passthrough_key] = item.get(passthrough_key)
+                    job_evidence.append(projected)
         row_complete = bool(job.get("_assessment_complete", assessment_complete))
         row_failure = bool(job.get("_failure_derived", False))
+        row_retry = job.get("_retry_eligible", None if row_complete else True)
+        row_attempts = job.get("_assessment_attempts")
         assessments = assess_requirement_occurrences(
             occurrences,
             job_evidence,
             assessment_complete=row_complete,
             failure_derived=row_failure,
-            retry_eligible=bool(job.get("_retry_eligible", not row_complete)),
+            retry_eligible=bool(row_retry) if row_retry is not None else None,
+            max_attempts=bounded_max,
+            attempts_used=int(row_attempts) if row_attempts is not None else None,
+            unsupported_occurrence_ids=unsupported_ids,
         )
+        attempts = (
+            int(row_attempts)
+            if row_attempts is not None
+            else max((int(s.get("attempts_used") or 0) for s in assessments), default=0)
+        )
+        if reassess_fn is not None:
+            while attempts < bounded_max:
+                retryable = [
+                    state
+                    for state in assessments
+                    if not state.get("compound_child")
+                    and str(state.get("state") or "") == "U"
+                    and bool(state.get("retry_eligible"))
+                ]
+                if not retryable:
+                    break
+                attempts += 1
+                reassessed = reassess_fn(job, retryable, attempts)
+                if reassessed is None:
+                    assessments = assess_requirement_occurrences(
+                        occurrences,
+                        job_evidence,
+                        assessment_complete=row_complete,
+                        failure_derived=row_failure,
+                        retry_eligible=bool(row_retry) if row_retry is not None else None,
+                        max_attempts=bounded_max,
+                        attempts_used=attempts,
+                        unsupported_occurrence_ids=unsupported_ids,
+                    )
+                    continue
+                if isinstance(reassessed, (list, tuple)):
+                    job_evidence = [*job_evidence, *[dict(item) for item in reassessed if isinstance(item, Mapping)]]
+                elif isinstance(reassessed, Mapping) and isinstance(reassessed.get("evidence"), list):
+                    job_evidence = [*job_evidence, *[dict(item) for item in reassessed["evidence"] if isinstance(item, Mapping)]]
+                assessments = assess_requirement_occurrences(
+                    occurrences,
+                    job_evidence,
+                    assessment_complete=True,
+                    failure_derived=False,
+                    retry_eligible=False,
+                    max_attempts=bounded_max,
+                    attempts_used=attempts,
+                    unsupported_occurrence_ids=unsupported_ids,
+                )
         coverage = build_coverage_summary(assessments)
+        if attempts >= bounded_max and coverage.get("retry_eligible"):
+            coverage = _exhaust_retry_budget(coverage)
         coverage_fingerprints = job.get("coverage_fingerprints")
         if isinstance(coverage_fingerprints, Mapping):
             coverage["coverage_fingerprints"] = dict(coverage_fingerprints)
-        rows.append({**dict(job), "canonical_job_identity": identity, "coverage": coverage})
+        row_out = {**dict(job), "canonical_job_identity": identity, "coverage": coverage}
+        if attempts > 0:
+            row_out["reassessment_attempts"] = attempts
+        rows.append(row_out)
     return rows

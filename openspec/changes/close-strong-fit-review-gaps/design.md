@@ -2,22 +2,23 @@
 
 ## Context
 
-See `proposal.md` for motivation and the three capability deltas for observable requirements. The current pipeline has five visible stages and sends final authoritative Ranking output directly to CV Generation. The CV Analysis stage is deprecated; historical records remain readable but do not authorize a new attempt. The Ranking request remains bounded at 12,000 characters, and the saved AI order remains authoritative when a job is manually selected outside Final Top N.
+See `proposal.md` for motivation and the three capability deltas for observable requirements. The current pipeline has five visible stages and sends only the configured Final Top N of validly AI-scored jobs automatically from Ranking to CV Generation. Eligible jobs outside that cutoff require explicit manual selection. The CV Analysis stage is deprecated; historical records remain readable but do not authorize a new attempt. New-run order is determined only by valid AI scores, while historical rank snapshots remain unchanged. The Ranking request is bounded at 25,000 characters.
 
 ## Goals / Non-Goals
 
 **Goals:**
 
 - Preserve evidence relevance, candidate support, review status, qualifier, and contradiction as distinct facts.
-- Give verified support, unresolved assessment, and reviewed no-support distinct deterministic admission priority under capacity.
+- Preserve the global shortlist admission order: positive `S/P` before unresolved `U` before reviewed no-support `E`, after hard Screening exclusions and applicable bounded attempts.
 - Ensure optional ranking evidence cannot make a request unscored when its mandatory semantic context fits.
+- Preserve canonical job-specific evidence and requirement assessments across prompt compaction and the direct Ranking-to-CV Generation handoff.
 - Carry one immutable rank/cutoff and attempt identity through manual selection, queue, worker, persistence, and user-facing outcomes.
 - Test strong-fit progression through the normal five-stage path without live model/provider dependencies.
 
 **Non-Goals:**
 
 - Reintroduce a CV Analysis stage, a second suitability/readiness gate, another ranking order, or a new queue/persistence service.
-- Add numeric weights for `P`, unlimited assessment retries, or a fixed evidence-item count.
+- Add numeric weights for `P`, unlimited assessment retries, or an arbitrary evidence-item count cap.
 - Change accepted CV factual-integrity, human-review, PDF-proof, or artifact authorization contracts.
 - Treat reported review text as proof without reproducing cases in focused verification.
 
@@ -27,25 +28,29 @@ See `proposal.md` for motivation and the three capability deltas for observable 
 
 Lexical/semantic relevance can select or order a retrieval candidate but cannot upgrade `U`, `P`, or contradiction state. Map `relevant_unverified` to `U`; use `P` only for attributable partial fulfillment, a missing source-backed qualifier, or verified transferable support. Emit `E` only for explicit reviewed no-support; absent review metadata is not reviewed. Preserve these fields through the final ranking serializer. This avoids converting mention overlap into candidate capability or missing metadata into a confirmed gap.
 
-### Apply eligible-pool tiers before capacity
+### Apply the global support tiers before capacity
 
-Apply existing Screening hard exclusions first. Within the eligible pool, run only applicable assessment attempts that fit the existing bounded execution/retry policy, then order positive `S/P`, unresolved `U`, and reviewed no-support `E` tiers before capacity truncation. Preserve Pareto fronts, `N/A`, reasons, and the deterministic comparator within tiers; do not numerically weight partial support. If `U` remains after the applicable bounded attempt, it stays distinguishable and ahead of `E`, but it is not represented as positive support. The alternative—treating `U` and `E` identically—can irreversibly discard potentially suitable jobs when assessment failed.
+Apply existing Screening hard exclusions first. Within the eligible pool, run only applicable assessment attempts that fit the existing bounded execution/retry policy, then apply the global admission order positive `S/P` → unresolved `U` → reviewed no-support `E` before capacity truncation. This order intentionally takes precedence over Pareto front when fronts compete for the last admission slot; preserve Pareto diagnostics, `N/A`, reasons, and the deterministic comparator within each support tier. Do not numerically weight partial support. A `P` occurrence is positive but incomplete attributable support; `U` is unresolved and remains ahead of `E` without being represented as capability evidence.
 
 ### Define a semantic minimum for Ranking
 
-The mandatory request floor consists of: stable job identity and source/JD snapshot reference; a usable source-backed role representation retaining available role intent, requirements, responsibilities, and material qualifiers; candidate profile identity/revision; and a concise, truthful representation of available relevant candidate facts that retains source type and material qualifiers. When source content includes project objective, method, or outcome, preserve that context when relevant. Retrieved complementary evidence and diagnostics are optional. The alternative—describing the floor only as “substantive context”—leaves different implementations free to score materially different requests.
+The mandatory request floor consists of: stable job identity and source/JD snapshot reference; a usable source-backed role representation retaining available role intent, requirements, responsibilities, and material qualifiers; candidate profile identity/revision; and a concise, truthful representation of available relevant candidate facts that retains source type and material qualifiers. When source content includes project objective, method, or outcome, preserve that context when relevant. Retrieved complementary evidence and diagnostics are optional prompt projections; canonical job-specific assessments and evidence remain available separately for downstream use. The alternative—describing the floor only as “substantive context”—leaves different implementations free to score materially different requests.
 
 ### Reduce optional request content deterministically
 
-Within 12,000 characters, preserve the semantic floor first, then select complementary retrieved evidence for distinct job dimensions. Remove duplicate and low-contribution evidence before compacting optional context or diagnostics; attempt zero retrieved evidence before reporting bounded-input unavailable. If the floor itself does not fit, report an explicit unavailable outcome rather than submitting a misleading request. Diagnostics must reflect the final serialized request, including evidence state and qualifiers, not only intermediate selection. This avoids losing candidate context just to include redundant evidence.
+Within 25,000 characters, preserve the semantic floor first, then select complementary retrieved evidence for distinct job dimensions. Do not impose an arbitrary item-count cap; stop selection when remaining request budget cannot fit another useful item. Prepare normalized evidence text and token sets once per selection invocation, then update accumulated coverage incrementally as complementary items are chosen. This avoids repeating normalization and pairwise similarity work over the full candidate pool for every selected item while retaining the existing deterministic relevance and diversity behavior. Remove duplicate and low-contribution evidence before compacting optional context or diagnostics; attempt zero retrieved evidence before reporting bounded-input unavailable. If the floor itself does not fit, report an explicit unavailable outcome rather than submitting a misleading request. Resolve Ranking prompt configuration once for the finalized request and pass the same serialized request to fingerprinting and scoring, including after any budget reduction. Diagnostics must reflect the final serialized request, including evidence state and qualifiers, not only intermediate selection. Omitting an item from the Ranking prompt does not remove its canonical record or make it unavailable to CV Generation.
+
+### Keep new-run Ranking AI-only and preserve historical order
+
+For new runs, only valid AI scores determine canonical order: valid score → canonical AI order → `baseline_rank` → `final_rank`, with `final_rank = baseline_rank`. Manual selection, preferences, and structured-fit diagnostics do not rerank or change this order. Historical runs retain their persisted rank fields for audit and compatibility; do not silently rewrite them to satisfy the new-run invariant. The immutable manual action captures the applicable rank and cutoff snapshot from its run.
 
 ### Carry an immutable manual rank snapshot
 
-Use persisted `final_rank` and the run's effective `final_top_n` as the only outside-cutoff eligibility inputs. Carry both in the accepted action and validate those exact values in the worker. A missing or invalid final rank returns a rank-unavailable outcome without reservation; do not substitute `baseline_rank` or recompute historical rank. A later configuration change does not alter an accepted snapshot. This keeps API and worker decisions consistent and preserves the original AI order.
+Use persisted `final_rank` and the run's effective `final_top_n` as the only outside-cutoff eligibility inputs. For new runs, `final_rank` equals canonical AI `baseline_rank`; historical runs use their persisted authoritative rank without rewriting. Carry both rank and cutoff in the accepted action and validate those exact values in the worker. A missing or invalid final rank returns a rank-unavailable outcome without reservation; do not substitute another rank or recompute historical rank. A later configuration change does not alter an accepted snapshot. This keeps API and worker decisions consistent and preserves the applicable original order.
 
 ### Keep CV Generation direct and factually grounded
 
-Final authoritative ranked jobs proceed directly into the existing CV Generation stage. Do not create a separate CV Analysis record or a one-fact readiness gate. Essential identity, provenance, usable-input, and evidence-grounding checks remain per-job correctness checks; lack of support cannot create a new job-fit exclusion. If no attributable facts support a CV claim, produce a visible item-level insufficient-evidence outcome and no fabricated claims; do not suppress unrelated jobs. Manual handoff uses the same canonical profile-revision/checksum fallback as the normal handoff.
+Only the configured Final Top N of validly AI-scored jobs are admitted automatically to CV Generation, in canonical AI order. Eligible outside-cutoff jobs proceed only through explicit manual selection. Do not create a separate CV Analysis record or a one-fact readiness gate. The handoff carries or references the canonical run, job, JD, candidate-profile revision, job-specific requirement clauses and qualifiers, evidence IDs and attributable facts, support/contradiction/unresolved assessments, authoritative score/rank, and selection reason. CV Generation's Researcher resolves these canonical records, not only the compacted Ranking prompt; do not add an intermediate artifact or mandatory analysis process. Essential identity, provenance, usable-input, and factual-grounding checks remain per-job correctness checks; lack of support cannot create a new job-fit exclusion. If no attributable facts support a CV claim, produce a visible item-level insufficient-evidence outcome and no fabricated claims; do not suppress unrelated jobs. Manual handoff uses the same canonical profile-revision/checksum fallback as the normal handoff.
 
 ### Use durable attempt identity and monotonic lifecycle states
 

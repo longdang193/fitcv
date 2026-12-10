@@ -5179,15 +5179,33 @@ def _legacy_pipeline_outcome_evidence_from_stage_artifacts(
     for row in list(ranking_stage.get("dropped_or_changed_sample") or []):
         if not isinstance(row, dict):
             continue
-        if str(row.get("change_type") or "").strip().lower() != "scored_not_ranked":
+        change_type = str(row.get("change_type") or "").strip().lower()
+        if change_type not in {
+            "scored_not_ranked",
+            "shortlisted_not_scored",
+            "ranking_unavailable",
+            "unscored",
+            "invalid",
+            "scoring_failed",
+        }:
             continue
-        _store(
-            row.get("job_url"),
-            {
-                "status": "scored_not_ranked",
-                "pipeline_status": "scored_not_ranked",
-            },
-        )
+        stored_row: dict[str, Any] = {
+            "status": change_type,
+            "pipeline_status": change_type,
+        }
+        if row.get("score_status"):
+            stored_row["score_status"] = str(row.get("score_status"))
+        if row.get("reason_code"):
+            stored_row["reason_code"] = str(row.get("reason_code"))
+        if change_type in {
+            "shortlisted_not_scored",
+            "ranking_unavailable",
+            "unscored",
+            "invalid",
+            "scoring_failed",
+        }:
+            stored_row["outcome"] = "rejected"
+        _store(row.get("job_url"), stored_row)
 
     cv_analysis_stage = dict(stage_artifacts.get("cv_analysis") or {})
     for row in list(cv_analysis_stage.get("outputs_sample") or []):
@@ -5446,7 +5464,25 @@ def _pipeline_stage_result(
     if status == "not_shortlisted":
         return False, False, detail
     if stage == "ranking":
-        return True, status not in {"scored_not_ranked"}, detail
+        score_status_val = str(outcome.get("score_status") or "").strip().lower()
+        reason_val = str(
+            outcome.get("reason_code") or outcome.get("stage_owned_subreason") or ""
+        ).strip().lower()
+        non_passed_ranking_states = {
+            "scored_not_ranked",
+            "shortlisted_not_scored",
+            "ranking_unavailable",
+            "unscored",
+            "invalid",
+            "scoring_failed",
+            "ranking_failed",
+        }
+        passed_ranking = (
+            status not in non_passed_ranking_states
+            and score_status_val not in {"unscored", "invalid"}
+            and reason_val not in non_passed_ranking_states
+        )
+        return True, passed_ranking, detail
     reached_late_stage = status in {
         "ranked_with_cv",
         "ranked_no_cv",
@@ -14012,6 +14048,106 @@ def create_app(
         store.complete_idempotent_action(str(action["action_id"]), response)
         return JSONResponse(status_code=202, content=_data_response(response))
 
+    def _extract_manual_final_rank(run: Any, job: dict[str, Any]) -> int | None:
+        raw_export = str(getattr(run, "results_export_json", "") or "").strip()
+        if raw_export:
+            export_payload = _load_json_object(raw_export) or {}
+            export_results = export_payload.get("results")
+            if isinstance(export_results, list):
+                snapshot = job.get("source_snapshot") if isinstance(job.get("source_snapshot"), dict) else {}
+                identity_values = {
+                    str(value or "").strip()
+                    for value in (
+                        job.get("canonical_job_identity"),
+                        job.get("raw_job_fingerprint"),
+                        job.get("source_url"),
+                        job.get("job_url"),
+                        snapshot.get("canonical_job_identity"),
+                        snapshot.get("raw_job_fingerprint"),
+                        snapshot.get("job_url"),
+                        snapshot.get("url"),
+                    )
+                    if str(value or "").strip()
+                }
+                for row in export_results:
+                    if not isinstance(row, dict):
+                        continue
+                    row_ids = {
+                        str(row.get(k) or "").strip()
+                        for k in ("canonical_job_identity", "raw_job_fingerprint", "job_url", "source_job_url")
+                        if str(row.get(k) or "").strip()
+                    }
+                    if identity_values & row_ids:
+                        export_scores = row.get("scores") if isinstance(row.get("scores"), dict) else {}
+                        if "final_rank" in export_scores:
+                            candidate_rank = export_scores.get("final_rank")
+                        elif "final_rank" in row:
+                            candidate_rank = row.get("final_rank")
+                        elif "rank" in row:
+                            candidate_rank = row.get("rank")
+                        else:
+                            candidate_rank = None
+                        if isinstance(candidate_rank, bool) or not isinstance(candidate_rank, int) or candidate_rank < 1:
+                            return None
+                        return candidate_rank
+        candidate_rank = job.get("final_rank")
+        if isinstance(candidate_rank, bool) or not isinstance(candidate_rank, int) or candidate_rank < 1:
+            return None
+        return candidate_rank
+
+    def _is_uncertain_enqueue_error(exc: BaseException) -> bool:
+        if getattr(exc, "uncertain", False) is True:
+            return True
+        if isinstance(exc, (TimeoutError, ConnectionResetError, BrokenPipeError)):
+            return True
+        msg = str(exc).casefold()
+        return any(token in msg for token in ("uncertain", "timed out", "timeout", "connection reset", "lost after send"))
+
+    def _find_cv_version_for_action(
+        store: Any,
+        run_job_id: str,
+        action_id: str,
+        version_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        try:
+            versions = list(store.list_cv_versions(run_job_id) or [])
+        except Exception:
+            versions = []
+        for ver in versions:
+            if not isinstance(ver, dict):
+                continue
+            if version_id and str(ver.get("version_id") or "").strip() == str(version_id).strip():
+                return dict(ver)
+            if action_id and str(ver.get("action_id") or "").strip() == str(action_id).strip():
+                return dict(ver)
+        return None
+
+    def _classify_manual_attempt_block(store: Any, run_job_id: str, job: dict[str, Any]) -> str | None:
+        try:
+            versions = list(store.list_cv_versions(run_job_id) or [])
+        except Exception:
+            versions = []
+        usable_statuses = {"generated", "review_required", "not_validated", "pdf_failed"}
+        for ver in versions:
+            if not isinstance(ver, dict):
+                continue
+            gen_status = str(ver.get("generation_status") or "").strip().lower()
+            err_code = str(ver.get("error_code") or "").strip().lower()
+            if gen_status in usable_statuses:
+                return "CV generation already exists for this job."
+            if gen_status == "pending" and err_code == "enqueue_uncertain":
+                return "An uncertain manual CV enqueue attempt is awaiting reconciliation."
+            if gen_status in {"pending", "running"}:
+                return "CV generation is already in progress for this job."
+        latest_status = str(job.get("latest_cv_attempt_status") or "").strip().lower()
+        if job.get("current_cv_version_id") and (
+            not versions or any(str(v.get("version_id") or "") == str(job.get("current_cv_version_id")) for v in versions)
+        ):
+            return "CV generation already exists or is in progress for this job."
+        if latest_status in {"pending", "running", "enqueue_uncertain", "lifecycle_unresolved"}:
+            return "CV generation is already in progress or awaiting reconciliation for this job."
+        return None
+
     @app.post("/runs/{run_id}/jobs/{run_job_id}/cvs/actions/generate")
     def generate_manual_outside_cutoff_cv(
         run_id: str,
@@ -14058,6 +14194,120 @@ def create_app(
                 action="Return to Runs and select an existing Run.",
             )
         job = _require_canonical_run_job(run_id, run_job_id)
+        key = _required_idempotency_key(request)
+        actor = str(body.actor or "admin").strip() or "admin"
+        fingerprint = _request_fingerprint(
+            {
+                "run_id": run_id,
+                "run_job_id": run_job_id,
+                "reason": reason,
+                "actor": actor,
+                "trigger": "manual_outside_top_n",
+            }
+        )
+        try:
+            action = store.reserve_idempotent_action(
+                "cv.manual_generate", key, fingerprint
+            )
+        except ValueError as exc:
+            raise ApiError(
+                409,
+                "idempotency_conflict",
+                "Idempotency key was already used for a different request.",
+                action="Retry with a new Idempotency-Key.",
+            ) from exc
+
+        action_id = str(action["action_id"])
+        if action.get("replayed"):
+            stored_resp = dict(action["response"]) if isinstance(action.get("response"), dict) else None
+            stored_version_id = (
+                str((stored_resp.get("cv_version") or {}).get("version_id") or stored_resp.get("cv_version_id") or "").strip()
+                if stored_resp
+                else None
+            )
+            live_ver = _find_cv_version_for_action(store, run_job_id, action_id, stored_version_id)
+            if stored_resp is not None:
+                if live_ver is not None:
+                    live_status = str(live_ver.get("generation_status") or "").strip().lower()
+                    if stored_resp.get("status") in {"failed", "uncertain"} and live_status not in {"", "generation_failed", "pending"}:
+                        reconciled = {
+                            **stored_resp,
+                            "status": "queued" if live_status == "running" else live_status,
+                            "cv_version": live_ver,
+                        }
+                        try:
+                            store.complete_idempotent_action(action_id, reconciled)
+                        except Exception:
+                            pass
+                        return JSONResponse(status_code=202, content=_data_response(reconciled))
+                    if stored_resp.get("status") == "queued" and live_status != "generation_failed":
+                        reconciled = {**stored_resp, "cv_version": live_ver}
+                        return JSONResponse(status_code=202, content=_data_response(reconciled))
+                if stored_resp.get("status") == "failed":
+                    raise ApiError(
+                        503,
+                        "manual_cv_generation_failed",
+                        "Manual CV generation could not be queued.",
+                        retryable=True,
+                        action="Retry with a new Idempotency-Key when queue service is available.",
+                        data=stored_resp,
+                    )
+                if stored_resp.get("status") == "uncertain":
+                    raise ApiError(
+                        503,
+                        "manual_cv_enqueue_uncertain",
+                        "Manual CV generation enqueue outcome is uncertain and requires reconciliation.",
+                        retryable=True,
+                        action="Retry with the same Idempotency-Key or inspect CV version status before retrying.",
+                        data=stored_resp,
+                    )
+                return JSONResponse(status_code=202, content=_data_response(stored_resp))
+            if live_ver is not None:
+                live_status = str(live_ver.get("generation_status") or "").strip().lower()
+                live_err = str(live_ver.get("error_code") or "").strip().lower()
+                manual_meta = dict(live_ver.get("manual_selection") or {})
+                reconciled_payload = {
+                    "action_id": action_id,
+                    "cv_version_id": str(live_ver.get("version_id") or ""),
+                    "cv_version": live_ver,
+                    "manual_selection": manual_meta,
+                }
+                if live_status == "pending" and live_err == "enqueue_uncertain":
+                    raise ApiError(
+                        503,
+                        "manual_cv_enqueue_uncertain",
+                        "Manual CV generation enqueue outcome is uncertain and requires reconciliation.",
+                        retryable=True,
+                        action="Retry with the same Idempotency-Key or inspect CV version status before retrying.",
+                        data={**reconciled_payload, "status": "uncertain", "queue_job_id": None},
+                    )
+                if live_status == "generation_failed" and live_err == "enqueue_failed":
+                    raise ApiError(
+                        503,
+                        "manual_cv_generation_failed",
+                        "Manual CV generation could not be queued.",
+                        retryable=True,
+                        action="Retry with a new Idempotency-Key when queue service is available.",
+                        data={**reconciled_payload, "status": "failed", "queue_job_id": None},
+                    )
+                return JSONResponse(
+                    status_code=202,
+                    content=_data_response({**reconciled_payload, "status": "queued" if live_status in {"pending", "running"} else live_status}),
+                )
+
+        def _fail_and_raise(
+            status_code: int,
+            code: str,
+            message: str,
+            *,
+            action_text: str,
+        ) -> Any:
+            try:
+                store.fail_idempotent_action(action_id)
+            except Exception:
+                pass
+            raise ApiError(status_code, code, message, action=action_text)
+
         snapshot = job.get("source_snapshot") if isinstance(job.get("source_snapshot"), dict) else {}
         job_url = str(
             job.get("source_url")
@@ -14075,19 +14325,19 @@ def create_app(
             or ""
         ).strip()
         if not job_url or not identity:
-            raise ApiError(
+            _fail_and_raise(
                 409,
                 "manual_cv_selection_ineligible",
                 "Job identity or source provenance is missing.",
-                action="Select a job with valid canonical identity and source URL.",
+                action_text="Select a job with valid canonical identity and source URL.",
             )
         score_state = normalize_score_state(job)
         if score_state["score_status"] != "valid" or score_state["ai_score"] is None:
-            raise ApiError(
+            _fail_and_raise(
                 409,
                 "manual_cv_selection_ineligible",
                 "Job does not have a valid usable AI score.",
-                action="Select a validly scored ranked job outside Final Top N.",
+                action_text="Select a validly scored ranked job outside Final Top N.",
             )
         effective_cfg = _load_run_effective_config_snapshot(run)
         final_top_n = int(
@@ -14095,18 +14345,20 @@ def create_app(
             or (effective_cfg.get("pipeline") or {}).get("final_top_n", 15)
         )
         baseline_rank = job.get("baseline_rank")
-        final_rank = job.get("final_rank") or baseline_rank
-        if (
-            isinstance(final_rank, bool)
-            or not isinstance(final_rank, int)
-            or final_rank < 1
-            or final_rank <= final_top_n
-        ):
-            raise ApiError(
+        final_rank = _extract_manual_final_rank(run, job)
+        if final_rank is None:
+            _fail_and_raise(
+                409,
+                "manual_cv_rank_unavailable",
+                "Persisted authoritative final_rank is unavailable for this job.",
+                action_text="Ensure ranking completed with a persisted final_rank before manual selection.",
+            )
+        if final_rank <= final_top_n:
+            _fail_and_raise(
                 409,
                 "manual_cv_selection_ineligible",
                 "Only validly scored jobs ranked outside configured Final Top N can be manually started here.",
-                action="Use Regenerate CV for Final Top N jobs or select an outside-cutoff scored job.",
+                action_text="Use Regenerate CV for Final Top N jobs or select an outside-cutoff scored job.",
             )
         has_description = any(
             str(source.get(field) or "").strip()
@@ -14124,62 +14376,32 @@ def create_app(
             for field in ("required_skills", "responsibilities", "requirements")
         )
         if not has_description and not (has_title and has_requirements):
-            raise ApiError(
+            _fail_and_raise(
                 409,
                 "manual_cv_selection_ineligible",
                 "Job is missing required description or requirement inputs for CV generation.",
-                action="Select a job with complete source description inputs.",
+                action_text="Select a job with complete source description inputs.",
             )
         profile_payload = _load_json_object(getattr(run, "candidate_profile_json", None)) or {}
         if not any(
             profile_payload.get(key)
             for key in ("skills", "experiences", "education", "projects", "achievements", "certifications")
         ):
-            raise ApiError(
+            _fail_and_raise(
                 409,
                 "manual_cv_selection_ineligible",
                 "Run candidate profile evidence is unavailable.",
-                action="Ensure the Run retains valid candidate profile evidence.",
+                action_text="Ensure the Run retains valid candidate profile evidence.",
             )
-        if job.get("current_cv_version_id") or str(job.get("latest_cv_attempt_status") or "").strip().lower() in {"pending", "running"}:
-            raise ApiError(
+        block_message = _classify_manual_attempt_block(store, run_job_id, job)
+        if block_message is not None:
+            _fail_and_raise(
                 409,
                 "cv_regeneration_not_allowed",
-                "CV generation already exists or is in progress for this job.",
-                action="Use Regenerate CV or wait for the active generation to finish.",
+                block_message,
+                action_text="Use Regenerate CV or wait for the active generation or reconciliation to finish.",
             )
-        key = _required_idempotency_key(request)
-        actor = str(body.actor or "admin").strip() or "admin"
-        fingerprint = _request_fingerprint(
-            {
-                "run_id": run_id,
-                "run_job_id": run_job_id,
-                "reason": reason,
-                "actor": actor,
-                "trigger": "manual_outside_top_n",
-            }
-        )
-        try:
-            action = store.reserve_idempotent_action(
-                f"cv.manual_generate:{run_job_id}", key, fingerprint
-            )
-        except ValueError as exc:
-            raise ApiError(
-                409,
-                "idempotency_conflict",
-                "Idempotency key was already used for a different request.",
-                action="Retry with a new Idempotency-Key.",
-            ) from exc
-        if action.get("replayed") and action.get("response") is not None:
-            if action["response"].get("status") == "failed":
-                raise ApiError(
-                    503,
-                    "manual_cv_generation_failed",
-                    "Manual CV generation could not be queued.",
-                    retryable=True,
-                    action="Retry with a new Idempotency-Key when queue service is available.",
-                )
-            return JSONResponse(status_code=202, content=_data_response(action["response"]))
+
         selected_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
         manual_selection = {
             "selected": True,
@@ -14189,11 +14411,11 @@ def create_app(
             "selected_at": selected_at,
             "outside_final_top_n": True,
             "configured_final_top_n": final_top_n,
-            "baseline_rank": baseline_rank or final_rank,
+            "baseline_rank": baseline_rank if baseline_rank is not None else final_rank,
             "final_rank": final_rank,
             "ai_score": score_state["ai_score"],
             "score_status": "valid",
-            "action_id": str(action["action_id"]),
+            "action_id": action_id,
             "idempotency_key": key,
         }
         version_id = str(uuid.uuid4())
@@ -14202,19 +14424,19 @@ def create_app(
                 run_job_id,
                 version_id=version_id,
                 idempotency_key=key,
-                action_id=str(action["action_id"]),
+                action_id=action_id,
                 input_snapshot={**job, "manual_selection": manual_selection},
                 parent_cv_version_id=None,
             )
         except ValueError as exc:
             message = str(exc)
             code = "cv_regeneration_not_allowed" if message.startswith("cv_regeneration_not_allowed") else "manual_cv_generation_failed"
-            raise ApiError(
+            _fail_and_raise(
                 409,
                 code,
                 "Manual CV generation could not be started.",
-                action="Refresh Run details and retry when CV generation is available.",
-            ) from exc
+                action_text="Refresh Run details and retry when CV generation is available.",
+            )
         reserved_version_id = str(version.get("version_id") or version_id)
         try:
             store.record_manual_cv_stage_result(
@@ -14241,6 +14463,7 @@ def create_app(
                             "run_job_id": run_job_id,
                             "job_url": job_url,
                             "cv_version_id": reserved_version_id,
+                            "action_id": action_id,
                             "manual_selection": manual_selection,
                         },
                         ensure_ascii=False,
@@ -14259,40 +14482,145 @@ def create_app(
                 redis_url=redis_url,
                 cv_version_id=reserved_version_id,
                 idempotency_key=key,
-                action_id=str(action["action_id"]),
+                action_id=action_id,
             )
         except Exception as exc:
-            failed_version = store.update_cv_version(
-                reserved_version_id,
-                generation_status="generation_failed",
-                error_code="enqueue_failed",
-                error_message=str(exc),
-            )
-            store.complete_idempotent_action(
-                str(action["action_id"]),
-                {
-                    "action_id": action["action_id"],
-                    "status": "failed",
+            live_ver = _find_cv_version_for_action(store, run_job_id, action_id, reserved_version_id)
+            live_status = str((live_ver or {}).get("generation_status") or "").strip().lower()
+            if live_ver is not None and live_status not in {"", "pending"}:
+                reconciled = {
+                    "action_id": action_id,
+                    "status": "queued" if live_status == "running" else live_status,
                     "queue_job_id": None,
-                    "cv_version": failed_version,
-                    "manual_selection": manual_selection,
-                },
-            )
+                    "cv_version": live_ver,
+                    "manual_selection": {**manual_selection, "cv_version_id": reserved_version_id},
+                }
+                try:
+                    store.complete_idempotent_action(action_id, reconciled)
+                except Exception:
+                    pass
+                return JSONResponse(status_code=202, content=_data_response(reconciled))
+
+            if _is_uncertain_enqueue_error(exc):
+                uncertain_version = live_ver or version
+                try:
+                    uncertain_version = store.update_cv_version(
+                        reserved_version_id,
+                        generation_status="pending",
+                        error_code="enqueue_uncertain",
+                        error_message=str(exc),
+                    )
+                except ValueError:
+                    live_after = _find_cv_version_for_action(store, run_job_id, action_id, reserved_version_id)
+                    if live_after is not None and str(live_after.get("generation_status") or "") not in {"", "pending"}:
+                        reconciled = {
+                            "action_id": action_id,
+                            "status": "queued",
+                            "queue_job_id": None,
+                            "cv_version": live_after,
+                            "manual_selection": {**manual_selection, "cv_version_id": reserved_version_id},
+                        }
+                        return JSONResponse(status_code=202, content=_data_response(reconciled))
+                except Exception:
+                    pass
+                try:
+                    store.record_manual_cv_stage_result(
+                        run_id=run_id,
+                        run_job_id=run_job_id,
+                        status="enqueue_uncertain",
+                        outcome_code="manual_cv_enqueue_uncertain",
+                        reason_code="manual_outside_top_n",
+                        manual_selection={**manual_selection, "cv_version_id": reserved_version_id},
+                    )
+                except Exception:
+                    pass
+                uncertain_response = {
+                    "action_id": action_id,
+                    "status": "uncertain",
+                    "queue_job_id": None,
+                    "cv_version_id": reserved_version_id,
+                    "cv_version": uncertain_version,
+                    "manual_selection": {**manual_selection, "cv_version_id": reserved_version_id},
+                }
+                try:
+                    store.complete_idempotent_action(action_id, uncertain_response)
+                except Exception:
+                    pass
+                raise ApiError(
+                    503,
+                    "manual_cv_enqueue_uncertain",
+                    "Manual CV generation enqueue outcome is uncertain and requires reconciliation.",
+                    retryable=True,
+                    action="Retry with the same Idempotency-Key or inspect CV version status before starting a new request.",
+                    data=uncertain_response,
+                ) from exc
+
+            try:
+                failed_version = store.update_cv_version(
+                    reserved_version_id,
+                    generation_status="generation_failed",
+                    error_code="enqueue_failed",
+                    error_message=str(exc),
+                )
+            except ValueError:
+                live_after = _find_cv_version_for_action(store, run_job_id, action_id, reserved_version_id)
+                if live_after is not None and str(live_after.get("generation_status") or "") not in {"", "pending", "generation_failed"}:
+                    return JSONResponse(
+                        status_code=202,
+                        content=_data_response({
+                            "action_id": action_id,
+                            "status": "queued",
+                            "queue_job_id": None,
+                            "cv_version": live_after,
+                            "manual_selection": {**manual_selection, "cv_version_id": reserved_version_id},
+                        }),
+                    )
+                failed_version = live_after or version
+            try:
+                store.record_manual_cv_stage_result(
+                    run_id=run_id,
+                    run_job_id=run_job_id,
+                    status="generation_failed",
+                    outcome_code="manual_cv_generation_failed",
+                    reason_code="manual_outside_top_n",
+                    manual_selection={**manual_selection, "cv_version_id": reserved_version_id},
+                )
+            except Exception:
+                pass
+            failed_response = {
+                "action_id": action_id,
+                "status": "failed",
+                "queue_job_id": None,
+                "cv_version_id": reserved_version_id,
+                "cv_version": failed_version,
+                "manual_selection": {**manual_selection, "cv_version_id": reserved_version_id},
+            }
+            try:
+                store.complete_idempotent_action(action_id, failed_response)
+            except Exception:
+                pass
             raise ApiError(
                 503,
                 "manual_cv_generation_failed",
                 "Manual CV generation could not be queued.",
                 retryable=True,
                 action="Retry with a new Idempotency-Key when queue service is available.",
+                data=failed_response,
             ) from exc
+
+        live_after_enqueue = _find_cv_version_for_action(store, run_job_id, action_id, reserved_version_id)
+        effective_version = live_after_enqueue if live_after_enqueue is not None else version
         response = {
-            "action_id": action["action_id"],
+            "action_id": action_id,
             "status": "queued",
             "queue_job_id": queue_job_id,
-            "cv_version": version,
+            "cv_version": effective_version,
             "manual_selection": {**manual_selection, "cv_version_id": reserved_version_id},
         }
-        store.complete_idempotent_action(str(action["action_id"]), response)
+        try:
+            store.complete_idempotent_action(action_id, response)
+        except Exception:
+            pass
         return JSONResponse(status_code=202, content=_data_response(response))
 
     @app.get("/runs/{run_id}/events")

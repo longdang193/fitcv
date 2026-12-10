@@ -2860,8 +2860,28 @@ def test_production_evidence_selection_preserves_support_state_across_newlines()
 
     selected = select_ranking_evidence([item], {"required_skills": ["Python"]}, limit=1)
 
-    assert selected[0]["support_state"] == "supported"
+    assert selected[0]["support_state"] == "unverified"
+    assert selected[0]["relevance_state"] == "relevant"
     assert selected[0]["channel_coverage"]["required"] == ["Python"]
+
+
+@pytest.mark.parametrize("support_state", ["unverified", "partial", "contradicted"])
+def test_lexical_ranking_relevance_does_not_upgrade_authoritative_support(
+    support_state: str,
+) -> None:
+    item = {
+        "evidence_id": "ev-python",
+        "text": "Built Python pipelines in production.",
+        "support_state": support_state,
+    }
+
+    scored = score_evidence_item_by_channel(item, {"required_skills": ["Python"]})
+    selected = select_ranking_evidence([item], {"required_skills": ["Python"]}, limit=1)
+
+    assert scored["relevance_state"] == "relevant"
+    assert scored["support_state"] == support_state
+    assert selected[0]["relevance_state"] == "relevant"
+    assert selected[0]["support_state"] == support_state
 
 
 def test_residual_evidence_preserves_document_locator_provenance() -> None:
@@ -3037,3 +3057,186 @@ def test_select_ranking_evidence_uses_raw_description_context_on_enrichment_fall
     selected = select_ranking_evidence(pool, job, limit=1)
 
     assert selected[0]["evidence_id"] == "ev-relevant"
+
+
+def test_select_ranking_evidence_caches_text_tokens_and_channels_without_pairwise_rework() -> None:
+    pool = [
+        {
+            "evidence_id": f"ev-{index:03d}",
+            "source_section": "experiences" if index % 2 == 0 else "projects",
+            "parent_id": f"parent-{index % 5}",
+            "title": f"Work item {index}",
+            "text": (
+                f"Built Python and SQL services with FastAPI and Kubernetes module {index}"
+                if index % 3 == 0
+                else f"Operated PostgreSQL and Docker pipelines for analytics team {index}"
+            ),
+            "scoring_context": f"Python SQL FastAPI Kubernetes PostgreSQL Docker {index}",
+            "skills": ["Python", "SQL"] if index % 2 == 0 else ["Docker", "PostgreSQL"],
+        }
+        for index in range(40)
+    ]
+    job = {
+        "title": "Data Platform Engineer",
+        "required_skills": ["Python", "SQL", "FastAPI", "Kubernetes"],
+        "tech_stack": ["PostgreSQL", "Docker"],
+        "responsibilities": ["Operated PostgreSQL and Docker pipelines"],
+    }
+    policy = {"maps": {"skill": {"py": "python"}, "domain": {}, "role_family": {}}}
+
+    with (
+        patch.object(
+            evidence_module,
+            "_evidence_search_text",
+            wraps=evidence_module._evidence_search_text,
+        ) as search_text_spy,
+        patch.object(
+            evidence_module,
+            "_tokenize",
+            wraps=evidence_module._tokenize,
+        ) as tokenize_spy,
+        patch.object(
+            evidence_module,
+            "_jaccard_tokens",
+            wraps=evidence_module._jaccard_tokens,
+        ) as jaccard_spy,
+        patch.object(
+            evidence_module,
+            "_ranking_requirement_channels",
+            wraps=evidence_module._ranking_requirement_channels,
+        ) as channels_spy,
+    ):
+        limited = select_ranking_evidence(pool, job, limit=1, semantic_policy=policy)
+        limit1_search_calls = search_text_spy.call_count
+        limit1_tokenize_calls = tokenize_spy.call_count
+        limit1_channel_calls = channels_spy.call_count
+
+        search_text_spy.reset_mock()
+        tokenize_spy.reset_mock()
+        jaccard_spy.reset_mock()
+        channels_spy.reset_mock()
+
+        unlimited = select_ranking_evidence(pool, job, limit=None, semantic_policy=policy)
+
+    assert len(limited) == 1
+    assert len(unlimited) == len(pool)
+    assert unlimited[0] == limited[0]
+    assert search_text_spy.call_count == len(pool)
+    assert limit1_search_calls == len(pool)
+    assert tokenize_spy.call_count == limit1_tokenize_calls
+    assert channels_spy.call_count == 1
+    assert limit1_channel_calls == 1
+    assert jaccard_spy.call_count == 0
+
+
+def test_select_ranking_evidence_incremental_coverage_preserves_order_and_states() -> None:
+    pool = [
+        {
+            "evidence_id": "ev-01-core",
+            "source_section": "experiences",
+            "parent_id": "exp-1",
+            "title": "Core Python SQL",
+            "text": "Built Python and SQL data pipelines in production.",
+            "scoring_context": "Built Python and SQL data pipelines in production.",
+            "skills": ["Python", "SQL"],
+            "support_state": "supported",
+        },
+        {
+            "evidence_id": "ev-02-dup-text",
+            "source_section": "experiences",
+            "parent_id": "exp-1",
+            "title": "Core Python SQL",
+            "text": "Built Python and SQL data pipelines in production.",
+            "scoring_context": "Built Python and SQL data pipelines in production.",
+            "skills": ["Python", "SQL"],
+            "support_state": "unverified",
+        },
+        {
+            "evidence_id": "ev-03-fastapi",
+            "source_section": "projects",
+            "parent_id": "proj-1",
+            "title": "API Service",
+            "text": "Shipped FastAPI service with Node.js gateway.",
+            "scoring_context": "Shipped FastAPI service with Node.js gateway.",
+            "skills": ["FastAPI", "Node.js"],
+            "support_state": "partial",
+        },
+        {
+            "evidence_id": "ev-04-negated-python",
+            "source_section": "certifications",
+            "parent_id": "  ",
+            "title": "Ops",
+            "text": "No Python used. Built Kubernetes deployment automation.",
+            "scoring_context": "No Python used. Built Kubernetes deployment automation.",
+            "skills": ["Kubernetes"],
+            "support_state": "contradicted",
+        },
+        {
+            "evidence_id": "ev-05-empty",
+            "source_section": " ",
+            "parent_id": "",
+            "title": "",
+            "text": "",
+            "scoring_context": "",
+            "skills": [],
+        },
+    ]
+    job = {
+        "title": "Platform Engineer",
+        "required_skills": ["Python", "SQL", "FastAPI", "Kubernetes"],
+        "tech_stack": ["Node.js"],
+        "responsibilities": ["Built Kubernetes deployment automation"],
+    }
+
+    full = select_ranking_evidence(pool, job, limit=None)
+    prefix = select_ranking_evidence(pool, job, limit=3)
+
+    assert len(full) == len(pool)
+    assert prefix == full[:3]
+    assert [item["evidence_id"] for item in full] == [
+        "ev-01-core",
+        "ev-03-fastapi",
+        "ev-04-negated-python",
+        "ev-05-empty",
+        "ev-02-dup-text",
+    ]
+    by_id = {item["evidence_id"]: item for item in full}
+    assert by_id["ev-01-core"]["support_state"] == "supported"
+    assert by_id["ev-02-dup-text"]["support_state"] == "unverified"
+    assert by_id["ev-03-fastapi"]["support_state"] == "partial"
+    assert by_id["ev-04-negated-python"]["support_state"] == "contradicted"
+    assert by_id["ev-04-negated-python"]["channel_coverage"]["required"] == ["Kubernetes"]
+    assert by_id["ev-05-empty"]["support_state"] == "unverified"
+    assert by_id["ev-05-empty"]["relevance_state"] == "unmatched"
+
+
+def test_select_ranking_evidence_large_pool_has_no_cap_and_is_deterministic() -> None:
+    pool = [
+        {
+            "evidence_id": f"ev-large-{index:03d}",
+            "source_section": ("experiences", "projects", "education", "certifications")[index % 4],
+            "parent_id": f"parent-{index % 12}",
+            "title": f"Evidence {index}",
+            "text": f"Delivered py automation and SQL reporting slice {index}.",
+            "scoring_context": f"Delivered py automation and SQL reporting slice {index}.",
+            "skills": ["Python"] if index % 2 == 0 else ["SQL"],
+            "support_state": "partial" if index % 3 == 0 else "unverified",
+        }
+        for index in range(120)
+    ]
+    job = {
+        "title": "Analytics Engineer",
+        "required_skills": ["Python", "SQL"],
+        "responsibilities": ["Delivered Python automation"],
+    }
+    policy = {"maps": {"skill": {"py": "python"}, "domain": {}, "role_family": {}}}
+
+    first = select_ranking_evidence(pool, job, limit=None, semantic_policy=policy)
+    second = select_ranking_evidence(pool, job, limit=None, semantic_policy=policy)
+
+    assert len(first) == 120
+    assert first == second
+    assert all(
+        item["support_state"] == ("partial" if int(item["evidence_id"].rsplit("-", 1)[1]) % 3 == 0 else "unverified")
+        for item in first
+    )

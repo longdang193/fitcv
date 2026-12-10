@@ -479,6 +479,27 @@ failure persists `generation_failed` and returns retryable
 `503 cv_regeneration_failed`. Evaluation and `stretch` review are separate
 persisted state; generation success never implies evaluation acceptance.
 
+### `POST /runs/{run_id}/jobs/{run_job_id}/cvs/actions/generate`
+
+Requires `Idempotency-Key` (global manual generation scope; cross-job, cross-run, or
+cross-reason key reuse returns `409 idempotency_conflict`). Body requires non-empty
+`reason` (`<= 1000` chars) and optional `actor`.
+
+Eligibility and state rules:
+- Idempotent replay resolves before mutable availability/cutoff checks (`current_cv_version_id`,
+  `latest_cv_attempt_status`, or `final_top_n` drift) and reconciles live monotonic
+  `cv_version` state without downgrading an already-running or terminal worker attempt.
+- Outside-cutoff checks use persisted authoritative `final_rank` and the accepted
+  `configured_final_top_n` snapshot (without substituting `baseline_rank`); missing
+  `final_rank` returns `409 manual_cv_rank_unavailable` without reserving a CV version.
+- Confirmed queue rejection marks `generation_failed` (`error_code = "enqueue_failed"`),
+  returns retryable `503 manual_cv_generation_failed`, and permits retry with a new
+  `Idempotency-Key`.
+- Uncertain queue acceptance (timeout or post-enqueue connection drop) preserves the
+  unresolved attempt with the same `action_id` and `cv_version_id`
+  (`error_code = "enqueue_uncertain"`), returns retryable `503 manual_cv_enqueue_uncertain`,
+  and blocks competing keys until reconciled.
+
 ## Console And Diagnostics
 
 ### `GET /runs/{run_id}/events`

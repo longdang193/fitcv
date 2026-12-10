@@ -29,11 +29,49 @@ export const PipelineOutcome: React.FC<PipelineOutcomeProps> = ({
   showReviewTag = false,
   mode = "default",
 }) => {
-  const isPassed = item.result_bucket === "passed" || item.status === "passed";
-  const isRejected = item.result_bucket === "rejected" || item.status === "rejected";
-  const isSkipped = item.result_bucket === "skipped" || item.status === "skipped";
+  const normalizedOutcomeCode = String(item.outcome_code ?? "").trim().toLowerCase();
+  const normalizedReasonCode = String(item.reason_code ?? "").trim().toLowerCase();
+  const normalizedScoreStatus = String((item as any).score_status ?? "").trim().toLowerCase();
+  const normalizedAttemptStatus = String((item as any).latest_cv_attempt_status ?? "").trim().toLowerCase();
+  const nonPassedRankingCodes = new Set([
+    "ranking_unavailable",
+    "shortlisted_not_scored",
+    "scored_not_ranked",
+    "scoring_failed",
+    "ranking_failed",
+    "unscored",
+    "invalid",
+  ]);
+  const isUnresolvedLifecycle =
+    normalizedOutcomeCode === "manual_cv_enqueue_uncertain" ||
+    normalizedOutcomeCode === "enqueue_uncertain" ||
+    normalizedOutcomeCode === "lifecycle_unresolved" ||
+    normalizedOutcomeCode === "lifecycle_persistence_failed" ||
+    normalizedAttemptStatus === "enqueue_uncertain" ||
+    normalizedAttemptStatus === "lifecycle_unresolved" ||
+    Boolean((item as any).lifecycle_unresolved);
+  const isNonPassedScoreState =
+    nonPassedRankingCodes.has(normalizedOutcomeCode) ||
+    nonPassedRankingCodes.has(normalizedReasonCode) ||
+    normalizedScoreStatus === "unscored" ||
+    normalizedScoreStatus === "invalid";
 
-  const badgeStatus: StatusVariant = isPassed
+  const isPassed =
+    !isNonPassedScoreState &&
+    !isUnresolvedLifecycle &&
+    (item.result_bucket === "passed" || item.status === "passed");
+  const isRejected =
+    isNonPassedScoreState ||
+    item.result_bucket === "rejected" ||
+    item.status === "rejected" ||
+    item.status === "failed" ||
+    item.status === "generation_failed" ||
+    item.status === "persistence_failed";
+  const isSkipped = !isRejected && !isUnresolvedLifecycle && (item.result_bucket === "skipped" || item.status === "skipped");
+
+  const badgeStatus: StatusVariant = isUnresolvedLifecycle
+    ? "warn"
+    : isPassed
     ? "success"
     : isRejected
     ? "danger"
@@ -45,7 +83,11 @@ export const PipelineOutcome: React.FC<PipelineOutcomeProps> = ({
 
   const label =
     formatOutcomeCode(item.outcome_code) ||
-    (isPassed
+    (isUnresolvedLifecycle
+      ? formatOutcomeCode(normalizedAttemptStatus || "lifecycle_unresolved")
+      : isNonPassedScoreState
+      ? formatOutcomeCode(normalizedReasonCode || normalizedScoreStatus || "ranking_unavailable")
+      : isPassed
       ? "Passed"
       : isRejected
       ? "Rejected"

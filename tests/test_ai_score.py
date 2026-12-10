@@ -718,7 +718,7 @@ def test_ranking_input_diagnostics_are_bounded_and_track_the_final_request() -> 
     assert diagnostics["omitted_evidence_ids"] == []
     assert diagnostics["candidate_skill_count"] == 9
     assert diagnostics["request_within_budget"] is True
-    assert ai_score_module.RANKING_REQUEST_MAX_CHARS == 12_000
+    assert ai_score_module.RANKING_REQUEST_MAX_CHARS == 25_000
     assert len(json.dumps(request["request_payload"], ensure_ascii=False)) <= ai_score_module.RANKING_REQUEST_MAX_CHARS
 
 
@@ -864,7 +864,7 @@ def test_ranking_request_keeps_candidate_skills_and_languages_when_facts_overflo
     assert len(json.dumps(request["request_payload"], ensure_ascii=False)) <= ai_score_module.RANKING_REQUEST_MAX_CHARS
 
 
-def test_ranking_request_rejects_prompt_exceeding_12000_char_contract(
+def test_ranking_request_rejects_prompt_exceeding_25000_char_contract(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     route = SimpleNamespace(
@@ -872,10 +872,10 @@ def test_ranking_request_rejects_prompt_exceeding_12000_char_contract(
         model="test-model", timeout_seconds=12.0, request_start_interval_secs=0.0,
         auth_mode="env", temperature=0.0, model_record_id="model-record", configuration_revision="configuration",
     )
-    assert ai_score_module.RANKING_REQUEST_MAX_CHARS == 12_000
-    monkeypatch.setattr(ai_score_module, "build_scoring_prompt", lambda *args, **kwargs: "x" * 12_001)
+    assert ai_score_module.RANKING_REQUEST_MAX_CHARS == 25_000
+    monkeypatch.setattr(ai_score_module, "build_scoring_prompt", lambda *args, **kwargs: "x" * 25_001)
 
-    with pytest.raises(RankingInputBudgetExceeded, match="12,000"):
+    with pytest.raises(RankingInputBudgetExceeded, match="25,000"):
         build_ranking_request(
             {},
             "candidate",
@@ -884,6 +884,181 @@ def test_ranking_request_rejects_prompt_exceeding_12000_char_contract(
             ranking_input={"job_requirements": "job", "candidate_summary": "candidate", "candidate_evidence": []},
             resolved_route=route,
         )
+
+
+def test_ranking_request_resolves_custom_prompt_once_across_budget_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fitcv.prompts.loader import load_prompt_template
+    from fitcv.prompts.registry import get_prompt_definition
+
+    route = SimpleNamespace(
+        provider="openai_compatible", base_url="https://provider.example/v1", wire_api="responses",
+        model="test-model", timeout_seconds=12.0, request_start_interval_secs=0.0,
+        auth_mode="env", temperature=0.0, model_record_id="model-record", configuration_revision="config",
+    )
+    default_text = load_prompt_template(
+        get_prompt_definition("ranking.ai_score.v2").template_path
+    )
+    replacement = default_text.replace(
+        "Return JSON only", "Apply the customized ranking guidance.\n\nReturn JSON only", 1
+    )
+    prompt_config = {
+        "prompts": {"ranking": {"ai_score": {"prompt_id": "ranking.ai_score.v2"}}}
+    }
+    monkeypatch.setattr(ai_score_module, "RANKING_REQUEST_MAX_CHARS", 3_000)
+    rendered_prompts: list[str] = []
+    original_renderer = ai_score_module.render_prompt
+
+    def track_render(*args: Any, **kwargs: Any) -> Any:
+        rendered = original_renderer(*args, **kwargs)
+        rendered_prompts.append(rendered.text)
+        return rendered
+
+    with patch("fitcv.ai_score.get_prompt_replacement", return_value=replacement) as replacement_lookup, patch(
+        "fitcv.ai_score.get_ranking_prompt_id", wraps=ai_score_module.get_ranking_prompt_id
+    ) as prompt_id_lookup, patch(
+        "fitcv.ai_score.render_prompt", side_effect=track_render
+    ) as prompt_renderer:
+        request = build_ranking_request(
+            {"job_url": "https://example.com/job"},
+            "candidate summary",
+            [],
+            prompt_config,
+            ranking_input={
+                "job_requirements": "Role requirements",
+                "candidate_summary": "Candidate identity and experience",
+                "candidate_evidence": [
+                    {"evidence_id": f"ev-{index}", "text": "relevant evidence " * 24}
+                    for index in range(10)
+                ],
+            },
+            resolved_route=route,
+        )
+
+    assert request["request"].prompt.count("Apply the customized ranking guidance.") == 1
+    assert request["request"].prompt == rendered_prompts[-1]
+    assert request["prompt_truncated"] is True
+    assert len(request["visibility_manifest"]["evidence"]["selected_ids"]) < 10
+    assert prompt_renderer.call_count > 1
+    assert all(call.kwargs["replacement_text"] == replacement for call in prompt_renderer.call_args_list)
+    assert replacement_lookup.call_count == 1
+    assert prompt_id_lookup.call_count == 1
+
+
+def test_ranking_request_falls_back_to_zero_optional_evidence_and_keeps_canonical_records(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    route = SimpleNamespace(
+        provider="openai_compatible", base_url="https://provider.example/v1", wire_api="responses",
+        model="test-model", timeout_seconds=12.0, request_start_interval_secs=0.0,
+        auth_mode="env", temperature=0.0, model_record_id="model-record", configuration_revision="config",
+    )
+    canonical_evidence = [
+        {"evidence_id": "ev-first", "text": "First canonical fact", "support_state": "supported"},
+        {"evidence_id": "ev-second", "text": "Second canonical fact", "support_state": "partial"},
+    ]
+    rendered_contexts: list[tuple[str, str, list[str]]] = []
+
+    def render_prompt(jd: str, candidate: str, evidence: list[str], **_kwargs: Any) -> str:
+        rendered_contexts.append((jd, candidate, evidence))
+        return "x" * 25_001 if evidence else "MANDATORY_ROLE_CANDIDATE_IDENTITY_SOURCE_CONTEXT"
+
+    monkeypatch.setattr(
+        ai_score_module,
+        "build_scoring_prompt",
+        render_prompt,
+    )
+
+    request = build_ranking_request(
+        {"job_url": "https://example.com/job"},
+        "candidate",
+        [],
+        {},
+        ranking_input={
+            "job_requirements": "Role and mandatory skills",
+            "candidate_summary": "Candidate identity and relevant facts",
+            "candidate_evidence": canonical_evidence,
+        },
+        resolved_route=route,
+    )
+    diagnostics = build_ranking_input_diagnostics(
+        {"candidate_evidence": canonical_evidence}, request,
+    )
+
+    assert request["request"].prompt == "MANDATORY_ROLE_CANDIDATE_IDENTITY_SOURCE_CONTEXT"
+    assert (
+        "Role and mandatory skills",
+        "Candidate identity and relevant facts",
+        [],
+    ) in rendered_contexts
+    assert request["bounded_ranking_input"]["candidate_evidence"] == canonical_evidence
+    assert diagnostics["omitted_evidence_ids"] == ["ev-first", "ev-second"]
+
+
+def test_fingerprint_request_is_reused_for_scoring_after_budget_reduction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    route = SimpleNamespace(
+        provider="openai_compatible",
+        base_url="https://provider.example/v1",
+        wire_api="responses",
+        model="test-model",
+        timeout_seconds=12.0,
+        request_start_interval_secs=0.0,
+        auth_mode="env",
+        temperature=0.0,
+        model_record_id="model-record",
+        configuration_revision="config-revision",
+    )
+    ranking_input = {
+        "job_requirements": json.dumps({"title": "AI Engineer", "required_skills": ["Python"]}),
+        "candidate_summary": json.dumps({"skills": ["Python"], "projects": [{"name": "A"}, {"name": "B"}]}),
+        "candidate_evidence": [{"evidence_id": "ev-1", "text": "Relevant evidence"}],
+    }
+    render_calls: list[tuple[str, str, list[str]]] = []
+
+    def render(jd: str, candidate: str, evidence: list[str], **_kwargs: Any) -> str:
+        render_calls.append((jd, candidate, evidence))
+        if len(render_calls) == 1:
+            return "x" * 1_001
+        return f"resolved-{len(render_calls)}:{jd}:{candidate}:{'|'.join(evidence)}"
+
+    monkeypatch.setattr(ai_score_module, "build_scoring_prompt", render)
+    monkeypatch.setattr(ai_score_module, "RANKING_REQUEST_MAX_CHARS", 1_000)
+    fingerprint_record = ai_score_module.build_ai_score_input_fingerprint(
+        {"job_url": "https://example.com/job"},
+        "candidate",
+        [],
+        {},
+        ranking_input=ranking_input,
+        resolved_route=route,
+    )
+    serialized_prompt = fingerprint_record["payload"]["prompt"]
+    serialized_request = fingerprint_record["payload"]["request"]
+    scored_prompts: list[str] = []
+    scored_requests: list[dict[str, Any]] = []
+
+    def score_job(*, ranking_request: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
+        scored_prompts.append(ranking_request["request"].prompt)
+        scored_requests.append(ranking_request["request_payload"])
+        return {"job_url": "https://example.com/job", "ai_score": 0.8, "score_status": "valid"}
+
+    monkeypatch.setattr(ai_score_module, "score_job", score_job)
+    rows = ai_score_module.run_ai_scoring(
+        [{"job_url": "https://example.com/job"}],
+        "candidate",
+        {},
+        ranking_inputs={"url:https://example.com/job": ranking_input},
+        resolved_route=route,
+    )
+
+    assert len(render_calls) > 1  # The resolver exercised its budget-reduction path.
+    assert scored_prompts == [serialized_prompt]
+    assert scored_requests == [serialized_request]
+    assert "_resolved_ranking_request" not in ranking_input
+    assert rows[0]["score_status"] == "valid"
+
 
 def test_ranking_request_rejects_unbounded_custom_prompt_overflow(monkeypatch: pytest.MonkeyPatch) -> None:
     route = SimpleNamespace(
@@ -1893,12 +2068,12 @@ def test_build_ranking_job_input_and_request_preserve_more_than_two_complementar
     assert diagnostics["selected_evidence_count"] == 4
     assert len(diagnostics["selected_evidence_ids"]) == 4
     assert diagnostics["omitted_evidence_ids"] == []
-    assert len(json.dumps(request["request_payload"], ensure_ascii=False)) <= 12_000
+    assert len(json.dumps(request["request_payload"], ensure_ascii=False)) <= 25_000
     assert "Automate customer support triage" in request["request"].prompt
     assert "Cut manual triage latency by 45%" in request["request"].prompt
 
 
-def test_ranking_request_truncation_diagnostics_identify_omitted_evidence_under_12000_budget() -> None:
+def test_ranking_request_truncation_diagnostics_identify_omitted_evidence_under_25000_budget() -> None:
     route = SimpleNamespace(
         provider="openai_compatible",
         base_url="https://provider.example/v1",
@@ -1919,7 +2094,7 @@ def test_ranking_request_truncation_diagnostics_identify_omitted_evidence_under_
             "text": f"Evidence {idx} detail " + ("impact " * 55),
             "source_ref": f"projects[{idx}]",
         }
-        for idx in range(1, 35)
+        for idx in range(1, 81)
     ]
     ranking_input = {
         "job_requirements": json.dumps({"title": "AI Engineer", "required_skills": ["Python"]}),
@@ -1937,7 +2112,7 @@ def test_ranking_request_truncation_diagnostics_identify_omitted_evidence_under_
     )
     diagnostics = build_ranking_input_diagnostics(ranking_input, request)
 
-    assert len(json.dumps(request["request_payload"], ensure_ascii=False)) <= 12_000
+    assert len(json.dumps(request["request_payload"], ensure_ascii=False)) <= 25_000
     assert request["prompt_truncated"] is True
     assert request["visibility_manifest"]["evidence"]["omitted_count"] > 0
     assert len(request["visibility_manifest"]["evidence"]["omitted_ids"]) == request["visibility_manifest"]["evidence"]["omitted_count"]

@@ -1714,6 +1714,128 @@ def test_execute_ranking_stage_preserves_empty_evidence_ranking_input() -> None:
         == []
     )
 
+
+def test_execute_ranking_stage_prepares_many_large_evidence_requests_without_provider_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fitcv import ai_score as ai_score_module
+    from fitcv.pipeline_stage_runner import execute_ranking_stage
+    from fitcv.runtime_routing import LlmRouting
+
+    jobs = [
+        {
+            **_minimal_job(f"https://example.com/ranking-{index}"),
+            "required_skills": ["Python", "SQL", f"Capability {index % 5}"],
+            "run_job_id": f"run-job-{index}",
+            "raw_job_fingerprint": f"job-fingerprint-{index}",
+        }
+        for index in range(30)
+    ]
+    evidence_pool = [
+        {
+            "evidence_id": f"candidate-evidence-{index:03d}",
+            "kind": "project_achievement",
+            "source_section": "projects" if index % 2 else "experiences",
+            "parent_id": f"parent-{index % 12}",
+            "title": f"Applied data project {index}",
+            "text": (
+                f"Implemented Python SQL analytics and automation capability {index}. "
+                + (f"Measured business outcome and documented method {index}. " * 11)
+            ),
+            "scoring_context": (
+                f"Implemented Python SQL analytics and automation capability {index}. "
+                + (f"Measured business outcome and documented method {index}. " * 11)
+            ),
+            "skills": ["Python", "SQL", f"Capability {index % 5}"],
+            "support_state": "supported",
+            "source_refs": [{"document_id": "synthetic-test-profile"}],
+        }
+        for index in range(114)
+    ]
+    config = _minimal_config()
+    config["pipeline"]["ai_score_top_n"] = len(jobs)
+    route = LlmRouting("test", "https://test.example", "responses", "test-model", 10.0)
+    prepared_inputs: list[dict[str, Any]] = []
+    scoring_requests: list[dict[str, Any]] = []
+    provider_calls: list[dict[str, Any]] = []
+
+    original_select = __import__(
+        "fitcv.pipeline_stage_runner", fromlist=["select_ranking_evidence"]
+    ).select_ranking_evidence
+    original_build_request = ai_score_module.build_ranking_request
+
+    def capture_score(**kwargs: Any) -> dict[str, Any]:
+        provider_calls.append(kwargs)
+        request_record = kwargs["ranking_request"]
+        scoring_requests.append(request_record)
+        return {
+            "job_url": kwargs["job"]["job_url"],
+            "ai_score": 0.81,
+            "score_status": "valid",
+        }
+
+    monkeypatch.setattr(ai_score_module, "score_job", capture_score)
+    with (
+        patch(
+            "fitcv.pipeline_stage_runner.select_ranking_evidence",
+            wraps=original_select,
+        ) as select_spy,
+        patch.object(
+            ai_score_module,
+            "build_ranking_request",
+            wraps=original_build_request,
+        ) as request_spy,
+    ):
+        def capture_scoring_inputs(
+            shortlisted: list[dict[str, Any]],
+            candidate_summary: str,
+            runtime_config: dict[str, Any],
+            **kwargs: Any,
+        ) -> list[dict[str, Any]]:
+            prepared_inputs.extend((kwargs.get("ranking_inputs") or {}).values())
+            return ai_score_module.run_ai_scoring(
+                shortlisted,
+                candidate_summary,
+                runtime_config,
+                **kwargs,
+            )
+
+        scores, _ = execute_ranking_stage(
+            run_id="run-large-ranking-preparation",
+            state={},
+            shortlist=jobs,
+            candidate_summary="Synthetic candidate with applied Python and SQL project experience.",
+            profile=_minimal_profile(),
+            config=config,
+            final_top_n=5,
+            reporter=None,
+            pipeline_store=MagicMock(),
+            observe_span=lambda *_args, **_kwargs: nullcontext(),
+            set_span_attributes=lambda _attrs: None,
+            cancellation_check=None,
+            cancellation_error_cls=RuntimeError,
+            ranking_ai_score_reuse_index={},
+            build_ai_score_input_fingerprint=ai_score_module.build_ai_score_input_fingerprint,
+            extract_job_url=lambda job: str(job.get("job_url") or ""),
+            run_ai_scoring=capture_scoring_inputs,
+            build_ranking_features=lambda *_args, **_kwargs: [],
+            rank_jobs=lambda *_args, **_kwargs: [],
+            evidence_projection={"items": evidence_pool},
+            resolve_llm_routing_callback=lambda *_args, **_kwargs: route,
+        )
+
+    assert len(scores) == len(jobs)
+    assert len(provider_calls) == 30
+    assert select_spy.call_count == len(jobs)
+    assert request_spy.call_count == len(jobs)
+    assert len(prepared_inputs) == len(jobs)
+    assert all(len(item["candidate_evidence"]) == len(evidence_pool) for item in prepared_inputs)
+    assert all(
+        len(json.dumps(request["request_payload"], ensure_ascii=False)) <= 25_000
+        for request in scoring_requests
+    )
+    assert all(request["prompt_truncated"] for request in scoring_requests)
+
 def _minimal_runtime_evidence(
     *,
     adapter: str = "openai_compatible",
@@ -4115,3 +4237,324 @@ def test_normal_pipeline_preserves_ranking_top_n_to_researcher_composer_validato
 
     assert mock_store_cv_version.call_count == 2
     assert (tmp_path / "artifacts" / f"live_run_{run_id}").is_dir()
+
+
+def test_direct_cv_generation_restores_canonical_handoff_evidence_and_clauses() -> None:
+    profile = {
+        **_minimal_profile(),
+        "candidate_profile_id": "prof-canon-1",
+        "experiences": [
+            {
+                "role": "Staff Data Engineer",
+                "company": "Acme",
+                "start": "2021",
+                "end": "2024",
+                "evidence": [
+                    {
+                        "id": "ev-clause-sql",
+                        "kind": "achievement",
+                        "title": "SQL Warehouse Optimization",
+                        "text": "Reduced BigQuery warehouse compute cost by 42%.",
+                    },
+                    {
+                        "id": "ev-generic",
+                        "kind": "achievement",
+                        "title": "CI Automation",
+                        "text": "Maintained GitHub Actions test pipelines.",
+                    },
+                ],
+            }
+        ],
+    }
+    from fitcv.evidence import build_evidence_projection
+
+    projection = build_evidence_projection(profile)
+    ids_by_title = {
+        item.get("title"): item.get("evidence_id")
+        for item in projection["items"]
+        if item.get("evidence_id")
+    }
+    clause_eid = ids_by_title["SQL Warehouse Optimization"]
+    generic_eid = ids_by_title["CI Automation"]
+    job = {
+        **_minimal_job("https://example.com/jobs/canon-1"),
+        "raw_job_fingerprint": "canon-1",
+        "baseline_fit": 0.72,
+        "ai_score": 0.72,
+        "score_status": "valid",
+        "baseline_rank": 2,
+        "final_rank": 1,
+        "ranking_order_version": "ai_only_v1",
+        "ranking_policy_version": "policy-v1",
+        "evidence_ids": [clause_eid],
+        "admission_reason": "core_clause_support",
+        "qualifiers": {"seniority": "senior", "title": "Data Engineer"},
+        "clause_coverage": {
+            "states": [
+                {
+                    "clause_id": "req-sql",
+                    "state": "supported",
+                    "evidence_ids": [clause_eid],
+                }
+            ]
+        },
+        "stage5_evidence": [
+            {
+                "clause_id": "req-sql",
+                "evidence_id": clause_eid,
+                "support_state": "supported",
+            }
+        ],
+    }
+
+    with patch(
+        "fitcv.pipeline.retrieve_evidence_bundle",
+        return_value={
+            "selected_evidence": [item for item in projection["items"] if item["evidence_id"] == generic_eid],
+            "evidence_selection_summary": {"selected_evidence_count": 1},
+        },
+    ):
+        ready, failures = _build_direct_cv_generation_inputs(
+            [job], profile, _minimal_config(), evidence_projection=projection
+        )
+
+    assert failures == []
+    assert len(ready) == 1
+    item = ready[0]
+    used_ids = {ev["evidence_id"] for ev in item["evidence_used"]}
+    assert clause_eid in used_ids
+    assert generic_eid in used_ids
+    assert item["clause_coverage"]["states"][0]["clause_id"] == "req-sql"
+    assert item["qualifiers"]["seniority"] == "senior"
+    assert item["authoritative_rank"] == 1
+    assert item["authoritative_score"] == 0.72
+    assert item["selection_reason"] == "core_clause_support"
+    assert clause_eid in item["evidence_selection_summary"]["handoff_restored_evidence_ids"]
+
+
+def test_adapt_cv_workflow_result_maps_insufficient_evidence_and_preserves_other_jobs() -> None:
+    from fitcv.pipeline import _adapt_cv_workflow_result
+
+    adapted = _adapt_cv_workflow_result(
+        {
+            "outcome": "insufficient_evidence",
+            "reason": "insufficient_attributable_evidence",
+            "cv_markdown": "Should never leak fabricated claims",
+            "check_errors": [],
+            "pdf_status": "not_started",
+        },
+        fit_classification="skip",
+        selected_evidence=[],
+        gap_summary={"confirmed_gaps": ["Missing Kubernetes experience"]},
+    )
+    assert adapted["status"] == "generation_failed"
+    assert adapted["markdown_final"] == ""
+    assert adapted["termination_reason"] == "insufficient_attributable_evidence"
+    assert adapted["error"]["code"] == "insufficient_attributable_evidence"
+
+    # Multi-job direct handoff isolates missing profile facts per job when one fails handoff
+    job_ok = {
+        **_minimal_job("https://example.com/jobs/ok-1"),
+        "raw_job_fingerprint": "ok-1",
+        "baseline_fit": 0.85,
+        "ai_score": 0.85,
+        "score_status": "valid",
+        "baseline_rank": 1,
+        "final_rank": 1,
+        "ranking_order_version": "ai_only_v1",
+        "ranking_policy_version": "policy-v1",
+    }
+    job_no_jd = {
+        **_minimal_job("https://example.com/jobs/no-desc"),
+        "raw_job_fingerprint": "no-desc",
+        "description": "",
+        "description_cleaned": "",
+        "job_description": "",
+        "raw_description": "",
+        "required_skills": [],
+        "responsibilities": [],
+        "requirements": [],
+        "baseline_fit": 0.8,
+        "ai_score": 0.8,
+        "score_status": "valid",
+        "baseline_rank": 2,
+        "final_rank": 2,
+        "ranking_order_version": "ai_only_v1",
+        "ranking_policy_version": "policy-v1",
+    }
+    with patch(
+        "fitcv.pipeline.retrieve_evidence_bundle",
+        return_value={"selected_evidence": [], "evidence_selection_summary": {}},
+    ):
+        ready, failures = _build_direct_cv_generation_inputs(
+            [job_no_jd, job_ok], _minimal_profile(), _minimal_config()
+        )
+    assert [f["job"]["job_url"] for f in failures] == ["https://example.com/jobs/no-desc"]
+    assert [r["job_snapshot"]["job_url"] for r in ready] == ["https://example.com/jobs/ok-1"]
+
+
+@patch("fitcv.pipeline.store_cv_version")
+@patch("fitcv.pipeline.store_final_ranking")
+@patch("fitcv.pipeline.rank_jobs")
+@patch("fitcv.pipeline.build_ranking_features")
+@patch("fitcv.pipeline.run_ai_scoring")
+@patch("fitcv.pipeline.run_vector_search")
+@patch("fitcv.pipeline.embed_and_store_candidate")
+@patch("fitcv.pipeline.embed_and_store_jobs")
+@patch("fitcv.pipeline.store_filter_results")
+@patch("fitcv.pipeline.apply_rule_filters")
+@patch("fitcv.pipeline.load_candidate_profile")
+@patch("fitcv.pipeline.load_profile_yaml")
+@patch("fitcv.pipeline.load_structured_jobs")
+@patch("fitcv.pipeline.load_run_structured_jobs")
+@patch("fitcv.pipeline.enrich_batch")
+@patch("fitcv.pipeline.load_raw_jobs")
+@patch("fitcv.pipeline.normalize_batch")
+@patch("fitcv.pipeline.parse_jobs_file")
+@patch("fitcv.pipeline.load_config")
+def test_run_pipeline_cv_generation_enforces_valid_ai_score_and_top_n_order_without_fit_gate(
+    mock_config: MagicMock,
+    mock_parse: MagicMock,
+    mock_normalize: MagicMock,
+    mock_load_raw_jobs: MagicMock,
+    mock_enrich: MagicMock,
+    mock_load_run_structured: MagicMock,
+    mock_load_structured: MagicMock,
+    mock_load_profile: MagicMock,
+    mock_load_candidate_profile: MagicMock,
+    mock_apply_rule_filters: MagicMock,
+    mock_store_filter_results: MagicMock,
+    mock_embed_jobs: MagicMock,
+    mock_embed_candidate: MagicMock,
+    mock_run_vector_search: MagicMock,
+    mock_run_ai_scoring: MagicMock,
+    mock_build_ranking_features: MagicMock,
+    mock_rank_jobs: MagicMock,
+    mock_store_final_ranking: MagicMock,
+    mock_store_cv_version: MagicMock,
+) -> None:
+    config = {
+        **_minimal_config(),
+        "pipeline": {**_minimal_config()["pipeline"], "final_top_n": 2},
+    }
+    profile = _minimal_profile()
+    base_kwargs = {
+        "ranking_order_version": "ai_only_v1",
+        "ranking_policy_version": "policy-v1",
+        "ranking_contract_version": "ranking_score_v1",
+        "retrieval_strategy": "vector_cosine_v1",
+    }
+    job_skip_1 = {
+        **_minimal_job("https://example.com/jobs/rank-1"),
+        "raw_job_fingerprint": "fp-r1",
+        "ai_score": 0.91,
+        "baseline_fit": 0.91,
+        "final_score": 0.91,
+        "score_status": "valid",
+        "baseline_rank": 1,
+        "final_rank": 1,
+        "baseline_fit_label": "skip",
+        "fit_label": "skip",
+        **base_kwargs,
+    }
+    job_stretch_2 = {
+        **_minimal_job("https://example.com/jobs/rank-2"),
+        "raw_job_fingerprint": "fp-r2",
+        "ai_score": 0.77,
+        "baseline_fit": 0.77,
+        "final_score": 0.77,
+        "score_status": "valid",
+        "baseline_rank": 2,
+        "final_rank": 2,
+        "baseline_fit_label": "stretch",
+        "fit_label": "stretch",
+        **base_kwargs,
+    }
+    job_unscored = {
+        **_minimal_job("https://example.com/jobs/unscored"),
+        "raw_job_fingerprint": "fp-u",
+        "ai_score": None,
+        "baseline_fit": None,
+        "final_score": None,
+        "score_status": "unscored",
+        "baseline_rank": 1,
+        "final_rank": 1,
+        **base_kwargs,
+    }
+    job_outside = {
+        **_minimal_job("https://example.com/jobs/outside-3"),
+        "raw_job_fingerprint": "fp-r3",
+        "ai_score": 0.55,
+        "baseline_fit": 0.55,
+        "final_score": 0.55,
+        "score_status": "valid",
+        "baseline_rank": 3,
+        "final_rank": 3,
+        **base_kwargs,
+    }
+    all_jobs = [job_stretch_2, job_unscored, job_outside, job_skip_1]
+
+    mock_config.return_value = config
+    mock_parse.return_value = all_jobs
+    mock_normalize.return_value = all_jobs
+    mock_load_raw_jobs.return_value = all_jobs
+    mock_enrich.return_value = all_jobs
+    mock_load_run_structured.return_value = all_jobs
+    mock_load_structured.return_value = all_jobs
+    mock_load_profile.return_value = profile
+    mock_load_candidate_profile.return_value = profile
+    mock_apply_rule_filters.return_value = (all_jobs, [])
+    mock_embed_jobs.return_value = None
+    mock_embed_candidate.return_value = None
+    mock_run_vector_search.return_value = all_jobs
+    mock_run_ai_scoring.return_value = all_jobs
+    mock_build_ranking_features.return_value = all_jobs
+    # Pass even unsorted/invalid entries to verify pipeline.py strictly enforces cutoff + valid score
+    mock_rank_jobs.return_value = [job_stretch_2, job_unscored, job_outside, job_skip_1]
+
+    workflow_urls: list[str] = []
+
+    def _fake_workflow(*, job: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
+        workflow_urls.append(str(job["job_url"]))
+        return {
+            "outcome": "review_required",
+            "verdict": "REVIEW_REQUIRED",
+            "cv_markdown": f"# CV for {job['job_url']}\n## Summary\nTruthful weak-fit notes\n",
+            "check_errors": [],
+            "pdf_status": "not_started",
+            "render_acceptance": {},
+        }
+
+    with patch("fitcv.pipeline.retrieve_evidence_bundle", return_value={"selected_evidence": [], "evidence_selection_summary": {}}), \
+         patch("fitcv.pipeline.run_cv_workflow", side_effect=_fake_workflow), \
+         patch("fitcv.pipeline.analyze_ranked_job", create=True) as mock_cv_analysis:
+        result = run_pipeline(
+            "data/sample_jobs.json",
+            config_path=".env.yaml",
+            run_id="run-order-cutoff-1",
+            start_stage="cv_generation",
+            checkpoint_payload={
+                "last_completed_stage": "ranking",
+                "raw_jobs": all_jobs,
+                "enriched": all_jobs,
+                "deduplicated": all_jobs,
+                "pre_filter_rejected": [],
+                "candidate_filter_rejected": [],
+                "passed": all_jobs,
+                "raw_shortlist": all_jobs,
+                "shortlist": all_jobs,
+                "shortlist_diagnostics": {"retrieval_strategy": "vector_cosine_v1"},
+                "ai_scores": all_jobs,
+                "ranking_inputs": all_jobs,
+                "ranked": [job_stretch_2, job_unscored, job_outside, job_skip_1],
+                "cv_generation_debug_records": [],
+            },
+        )
+
+    mock_cv_analysis.assert_not_called()
+    assert "cv_analysis" not in result["stage_transition_artifacts"]["stages"]
+    assert workflow_urls == [
+        "https://example.com/jobs/rank-1",
+        "https://example.com/jobs/rank-2",
+    ]
+    mock_store_cv_version.assert_called()

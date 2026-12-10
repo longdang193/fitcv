@@ -28,6 +28,7 @@ from fitcv.ranking import (
     rank_jobs,
     store_final_ranking,
 )
+from fitcv.ranking_contract import AI_ONLY_RANKING_ORDER_VERSION
 
 
 
@@ -276,6 +277,56 @@ def test_rank_jobs_personalizes_order_without_changing_baseline_facts() -> None:
     assert ranked[0]["baseline_fit_label"] == "stretch"
     assert ranked[0]["personalized_rank"] == 1
     assert jobs[0]["baseline_rank"] == 1
+
+
+def test_new_run_ai_only_order_cannot_be_reranked_by_preferences() -> None:
+    runtime = PreferenceRuntimeContract.build(
+        domain_id="ranking_v1",
+        baseline_policy_fingerprint="baseline",
+        ranking_contract_fingerprint="ranking",
+        embedding_model="model",
+        embedding_dimension=2,
+        embedding_contract_fingerprint="embedding",
+        learned_alpha=0.05,
+        preference_vector_norm_bound=1.0,
+    )
+    vector = (-1.0, 0.0)
+    resolved = ResolvedPreferencePolicy(
+        schema_version="resolved_preference_policy_v1",
+        resolution_status="active",
+        runtime_contract=runtime,
+        policy_snapshot_id="snapshot",
+        preference_vector=vector,
+        preference_vector_fingerprint=preference_vector_fingerprint(vector),
+        payload_fingerprint="payload",
+        diagnostic_code=None,
+    )
+    jobs = [
+        {
+            "job_url": "u1", "raw_job_fingerprint": "f1", "baseline_fit": 0.9,
+            "normalized_embedding": [1.0, 0.0],
+            "manual_selected": False, "structured_fit": 0.0,
+        },
+        {
+            "job_url": "u2", "raw_job_fingerprint": "f2", "baseline_fit": 0.8,
+            "normalized_embedding": [-1.0, 0.0],
+            "manual_selected": True, "structured_fit": 1.0,
+        },
+    ]
+
+    ranked = rank_jobs(
+        jobs,
+        top_n=2,
+        resolved_preference_policy=resolved,
+        ranking_order_version=AI_ONLY_RANKING_ORDER_VERSION,
+    )
+
+    assert [row["job_url"] for row in ranked] == ["u1", "u2"]
+    assert [row["baseline_rank"] for row in ranked] == [1, 2]
+    assert [row["final_rank"] for row in ranked] == [1, 2]
+    assert [row["personalized_rank"] for row in ranked] == [1, 2]
+
+
 def test_compute_ranking_runtime_diagnostics_counts_fallback_and_taxonomy_drift() -> None:
     diagnostics = compute_ranking_runtime_diagnostics(
         [

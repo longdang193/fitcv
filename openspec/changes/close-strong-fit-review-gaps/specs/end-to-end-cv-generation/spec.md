@@ -7,11 +7,15 @@ Defines reliable direct progression from authoritative Ranking output into CV Ge
 ## ADDED Requirements
 
 ### Requirement: Final ranked jobs flow directly to CV Generation
-Final authoritative ranked jobs SHALL proceed directly to the existing CV Generation stage without a separate CV Analysis stage or a second fit/readiness admission gate. Essential identity, provenance, usable-input, and factual-grounding failures SHALL remain visible as per-job outcomes.
+Only the configured Final Top N of validly AI-scored jobs SHALL be admitted automatically to the existing CV Generation stage, in canonical AI order. Eligible jobs outside that cutoff SHALL require explicit manual selection. Admission SHALL proceed directly from Ranking without a separate CV Analysis stage or a second fit/readiness gate. Essential identity, provenance, usable-input, and factual-grounding failures SHALL remain visible as per-job outcomes.
 
 #### Scenario: Normal Ranking completes
-- **WHEN** Ranking produces a final authoritative order for valid run-jobs
-- **THEN** those run-jobs enter CV Generation in that order, with no CV Analysis stage record or checkpoint required or created.
+- **WHEN** Ranking produces a canonical AI order and the run has a configured Final Top N
+- **THEN** exactly the validly AI-scored jobs within that cutoff enter CV Generation automatically in AI order, with no CV Analysis stage record or checkpoint required or created.
+
+#### Scenario: Ranked job is outside Final Top N
+- **WHEN** a validly scored job is outside the configured Final Top N
+- **THEN** it does not enter CV Generation automatically and remains eligible for explicit manual selection under the manual-selection requirement.
 
 #### Scenario: Optional fit or evidence context is incomplete
 - **WHEN** a final ranked job has a weak-fit label, qualification gap, or missing optional research/evidence
@@ -25,12 +29,23 @@ Final authoritative ranked jobs SHALL proceed directly to the existing CV Genera
 - **WHEN** run/job/profile identity, required source inputs, or attributable evidence provenance is invalid
 - **THEN** the affected job receives an actionable item-level failure and independently valid ranked jobs continue.
 
-### Requirement: Manual selection uses an immutable authoritative rank snapshot
-Outside-Final-Top-N CV Generation SHALL use a persisted authoritative `final_rank` and the effective `final_top_n` snapshot from the run. The accepted action SHALL carry both values immutably through the worker and SHALL preserve baseline rank, final rank, score, and AI order.
+### Requirement: Canonical job-specific evidence survives the Ranking-to-CV Generation handoff
+The direct handoff SHALL reference existing run, job, JD, and candidate-profile identity; job-specific clause IDs and qualifiers; canonical evidence IDs and attributable facts; support, contradiction, and unresolved assessments; authoritative score/rank; and selection reason. CV Generation SHALL resolve these records independently of the Ranking prompt and SHALL NOT require a new artifact or analysis process.
 
-#### Scenario: Final rank controls eligibility when ranks differ
-- **WHEN** `baseline_rank` and `final_rank` fall on opposite sides of Final Top N
-- **THEN** API and worker eligibility follows `final_rank` consistently and retains both original values in the action and audit record.
+#### Scenario: Ranking prompt omits canonical evidence
+- **WHEN** an evidence item or assessment is omitted from the bounded Ranking prompt
+- **THEN** CV Generation can still resolve its canonical evidence and job-specific assessment from the direct handoff records for grounded research.
+
+#### Scenario: Handoff preserves requirement and evidence provenance
+- **WHEN** a ranked job proceeds to CV Generation
+- **THEN** its canonical job-specific clauses, qualifiers, evidence references, support states, and source-backed facts remain linked to the same run and job identity.
+
+### Requirement: Manual selection uses an immutable authoritative rank snapshot
+Outside-Final-Top-N CV Generation SHALL use a persisted authoritative `final_rank` and the effective `final_top_n` snapshot from the run. For new runs, `final_rank` SHALL equal canonical AI `baseline_rank`; historical runs SHALL retain their persisted rank values without silent rewrite. The accepted action SHALL carry the applicable rank and cutoff immutably through the worker and SHALL preserve baseline rank, final rank, score, and original order.
+
+#### Scenario: Historical persisted final rank controls eligibility
+- **WHEN** a historical run has `baseline_rank` and `final_rank` on opposite sides of Final Top N
+- **THEN** API and worker eligibility follows the persisted `final_rank` consistently and retains both original values without rewriting the historical order.
 
 #### Scenario: Cutoff boundary is consistent
 - **WHEN** `final_rank` equals configured Final Top N or is greater than it
