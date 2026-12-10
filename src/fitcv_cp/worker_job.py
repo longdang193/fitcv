@@ -1677,7 +1677,6 @@ def execute_manual_cv_generation(
         config: dict[str, Any],
         ranking_cv_handoff: dict[str, Any] | None,
     ) -> dict[str, Any]:
-        del normalized_job_url
         if not normalized_reason:
             raise ValueError("manual_selection_reason_required")
         matched_export = _find_export_row_for_job(run, job)
@@ -1798,6 +1797,7 @@ def execute_manual_cv_generation(
             or snapshot.get("canonical_job_identity")
             or snapshot.get("job_identity")
             or snapshot.get("raw_job_fingerprint")
+            or url_val
             or ""
         ).strip()
         if not url_val or not canonical_id:

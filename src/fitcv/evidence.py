@@ -3367,6 +3367,7 @@ def _assess_requirement_support(
         if str(skill).strip()
     )
     assessment: dict[str, Any] = {
+        "requirement": str(descriptor.get("requirement") or "").strip(),
         "canonical_match": canonical_match,
         "qualifier_status": "unverified",
         "qualified_support": False,

@@ -363,9 +363,6 @@ def build_ranking_request(
         for key in ("title", "seniority", "job_family", "domain", "experience_level", "contract_type", "company_name"):
             if key in bounded_payload:
                 bounded_payload[key] = _bounded_text(bounded_payload[key], RANKING_TERM_MAX_CHARS)
-        raw_desc_text = str(bounded_payload.get("source_job_description") or "").strip()
-        if "source_job_description" in bounded_payload:
-            bounded_payload["source_job_description"] = _bounded_text(raw_desc_text, 6_000)
         if isinstance(bounded_payload.get("location"), dict):
             bounded_payload["location"] = {
                 key: _bounded_text(value, RANKING_TERM_MAX_CHARS)
@@ -389,12 +386,6 @@ def build_ranking_request(
             if key in reduced:
                 reduced.pop(key)
                 variants.append(dict(reduced))
-        if raw_desc_text:
-            for desc_cap in (4_000, 2_500, 1_200, 600):
-                if len(str(reduced.get("source_job_description") or "")) > desc_cap:
-                    reduced = dict(reduced)
-                    reduced["source_job_description"] = _bounded_text(raw_desc_text, desc_cap)
-                    variants.append(dict(reduced))
         return _serialize_payload(bounded_payload), _serialize_payload(bounded_payload) != raw, metadata, variants
 
     def bound_candidate_summary(value: Any) -> tuple[str, bool, dict[str, Any], list[dict[str, Any]]]:
@@ -464,23 +455,6 @@ def build_ranking_request(
             ],
         }
         variants = [json.loads(serialize())]
-        for field_group in (
-            {"projects": {"context", "start", "end"}, "employment": {"start", "end"}},
-            {"projects": {"technologies"}},
-        ):
-            compacted = json.loads(serialize(variants[-1]))
-            changed_variant = False
-            for collection, fields in field_group.items():
-                records = compacted.get(collection)
-                if not isinstance(records, list):
-                    continue
-                for record in records:
-                    if not isinstance(record, dict):
-                        continue
-                    for field in fields:
-                        changed_variant = record.pop(field, None) is not None or changed_variant
-            if changed_variant:
-                variants.append(compacted)
         return serialize(), changed, metadata, variants
 
     fallback_omissions: dict[str, int] = {}
@@ -560,6 +534,9 @@ def build_ranking_request(
             _bounded_text(item.get("support_state"), RANKING_TERM_MAX_CHARS),
             _bounded_text(item.get("source_ref"), RANKING_TERM_MAX_CHARS),
         ]
+        requirement_assessments = item.get("requirement_assessments")
+        if isinstance(requirement_assessments, list) and requirement_assessments:
+            fields.append(json.dumps(requirement_assessments, ensure_ascii=False, sort_keys=True))
         return " | ".join(value for value in fields if value)
 
     route = resolved_route or resolve_llm_routing("ranking_ai_score", runtime_config=config)
@@ -625,13 +602,13 @@ def build_ranking_request(
             return prompt_by_evidence_count[evidence_count]
 
         full_count = len(context_evidence)
+        floor_prompt = prompt_for_count(0)
+        if serialized_request_size(floor_prompt) > RANKING_REQUEST_MAX_CHARS:
+            continue
         full_prompt = prompt_for_count(full_count)
         if serialized_request_size(full_prompt) <= RANKING_REQUEST_MAX_CHARS:
             chosen_count = full_count
         else:
-            floor_prompt = prompt_for_count(0)
-            if serialized_request_size(floor_prompt) > RANKING_REQUEST_MAX_CHARS:
-                continue
             low, high = 0, full_count
             while low < high:
                 middle = (low + high + 1) // 2
@@ -989,27 +966,51 @@ def build_ranking_job_input(
             limit=None,
             semantic_policy=policy,
         )
-    evidence = [{
-        "evidence_id": str(item.get("evidence_id") or ""),
-        "kind": str(item.get("kind") or ""),
-        "title": _bounded_text(item.get("title"), RANKING_TERM_MAX_CHARS),
-        "text": _bounded_text(
-            build_evidence_excerpt(item, job, semantic_policy=policy),
-            RANKING_EVIDENCE_TEXT_MAX_CHARS,
-        ),
-        "source_section": _bounded_text(item.get("source_section"), RANKING_TERM_MAX_CHARS),
-        "parent_id": _bounded_text(item.get("parent_id"), RANKING_TERM_MAX_CHARS),
-        "parent_title": _bounded_text(item.get("parent_title"), RANKING_TERM_MAX_CHARS),
-        "organization": _bounded_text(item.get("organization"), RANKING_TERM_MAX_CHARS),
-        "scoring_context": _bounded_text(
-            build_evidence_excerpt(item, job, semantic_policy=policy),
-            RANKING_EVIDENCE_TEXT_MAX_CHARS,
-        ),
-        "support_state": _bounded_text(item.get("support_state"), RANKING_TERM_MAX_CHARS),
-        "source_refs": _bounded_source_refs(item.get("source_refs"), limit=4),
-        "source_ref": _bounded_text(item.get("source_ref"), RANKING_TERM_MAX_CHARS),
-        "skills": _bounded_values(item.get("skills"), limit=RANKING_MAX_SKILLS),
-    } for item in projected_evidence if isinstance(item, dict)]
+    evidence: list[dict[str, Any]] = []
+    for item in projected_evidence:
+        if not isinstance(item, dict):
+            continue
+        requirement_assessments = item.get("requirement_assessments")
+        visible_assessments = []
+        if isinstance(requirement_assessments, dict):
+            for assessment in requirement_assessments.values():
+                if not isinstance(assessment, dict) or not assessment.get("canonical_match"):
+                    continue
+                requirement = _bounded_text(assessment.get("requirement"), RANKING_TERM_MAX_CHARS)
+                if not requirement:
+                    continue
+                visible_assessments.append({
+                    "requirement": requirement,
+                    "qualifier_status": _bounded_text(
+                        assessment.get("qualifier_status"), RANKING_TERM_MAX_CHARS
+                    ),
+                    "supporting_qualifiers": _bounded_values(
+                        assessment.get("supporting_qualifiers"), limit=RANKING_MAX_SKILLS
+                    ),
+                    "contradicting_qualifiers": _bounded_values(
+                        assessment.get("contradicting_qualifiers"), limit=RANKING_MAX_SKILLS
+                    ),
+                    "professional_evidence_required": bool(
+                        assessment.get("professional_evidence_required")
+                    ),
+                })
+        excerpt = build_evidence_excerpt(item, job, semantic_policy=policy)
+        evidence.append({
+            "evidence_id": str(item.get("evidence_id") or ""),
+            "kind": str(item.get("kind") or ""),
+            "title": _bounded_text(item.get("title"), RANKING_TERM_MAX_CHARS),
+            "text": _bounded_text(excerpt, RANKING_EVIDENCE_TEXT_MAX_CHARS),
+            "source_section": _bounded_text(item.get("source_section"), RANKING_TERM_MAX_CHARS),
+            "parent_id": _bounded_text(item.get("parent_id"), RANKING_TERM_MAX_CHARS),
+            "parent_title": _bounded_text(item.get("parent_title"), RANKING_TERM_MAX_CHARS),
+            "organization": _bounded_text(item.get("organization"), RANKING_TERM_MAX_CHARS),
+            "scoring_context": _bounded_text(excerpt, RANKING_EVIDENCE_TEXT_MAX_CHARS),
+            "support_state": _bounded_text(item.get("support_state"), RANKING_TERM_MAX_CHARS),
+            "requirement_assessments": visible_assessments,
+            "source_refs": _bounded_source_refs(item.get("source_refs"), limit=4),
+            "source_ref": _bounded_text(item.get("source_ref"), RANKING_TERM_MAX_CHARS),
+            "skills": _bounded_values(item.get("skills"), limit=RANKING_MAX_SKILLS),
+        })
     required_values = list(job.get("required_skills_canonical") or job.get("required_skills") or [])
     all_required_skills, required_canonical = canonical_values(
         required_values,

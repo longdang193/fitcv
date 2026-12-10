@@ -5656,7 +5656,7 @@ def render_cv_native_acceptance(
         if missing_tools:
             return result
         if reference_path is not None and not reference_path.is_file():
-            result.update({"reference_layout_status": "unavailable", "reference_layout_errors": ["configured reference PDF is unavailable"]})
+            result.update({"reference_layout_status": "fail", "reference_layout_errors": ["configured reference PDF does not exist"]})
         renderer_stage = "converter"
         try:
             if external_enabled:
@@ -5748,7 +5748,7 @@ def render_cv_native_acceptance(
                 )
             result.update(
                 {
-                    "render_status": "pass",
+                    "render_status": "fail" if result.get("reference_layout_status") == "fail" else "pass",
                     "renderer_status": "rendered",
                     "page_count": page_count,
                     "page_geometry": page_geometry,

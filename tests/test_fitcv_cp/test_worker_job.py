@@ -5162,6 +5162,63 @@ def test_execute_manual_cv_generation_runs_stage7_preserves_ranking_and_persists
     assert "cv_manual_generation_succeeded" in event_stages
 
 
+def test_execute_manual_cv_generation_uses_persisted_source_url_for_unranked_identity() -> None:
+    from fitcv_cp.worker_job import execute_manual_cv_generation
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    run = PipelineRun(
+        run_id="run-manual-url-identity",
+        status=RunStatus.SUCCEEDED,
+        triggered_by="admin",
+        trigger_source="web",
+        jobs_path="data/sample_jobs.json",
+        config_path=".env.yaml",
+        created_at=now,
+        candidate_profile_json=json.dumps({"revision": "profile-v1", "skills": ["Python"]}),
+        effective_settings_json=json.dumps({"pipeline": {"final_top_n": 15}}),
+    )
+    job_url = "https://example.com/jobs/manual-source-only"
+    source_job = {
+        "run_job_id": "run-job-manual-source-only",
+        "source_url": job_url,
+        "title": "Working Student, AI Strategy",
+        "description": "Support AI strategy research and evaluation.",
+    }
+    observed: dict[str, Any] = {}
+
+    def run_target_loader(**kwargs) -> None:
+        target = kwargs["target_record_loader"](
+            run=run,
+            job=source_job,
+            run_job_id=source_job["run_job_id"],
+            normalized_job_url=job_url,
+            config={"pipeline": {"final_top_n": 15}},
+            ranking_cv_handoff=None,
+        )
+        observed.update(target)
+
+    with patch("fitcv_cp.worker_job.get_run", return_value=run), \
+         patch("fitcv_cp.worker_job.list_run_structured_jobs", return_value=[source_job]), \
+         patch("fitcv_cp.worker_job.get_run_job", return_value=None), \
+         patch("fitcv_cp.worker_job.list_cv_versions", return_value=[]), \
+         patch("fitcv_cp.worker_job._execute_single_job_stage7", side_effect=run_target_loader):
+        execute_manual_cv_generation(
+            run_id=run.run_id,
+            run_job_id=source_job["run_job_id"],
+            job_url=job_url,
+            reason="Review suitable student role outside ranking cutoff",
+            actor="operator",
+            cv_version_id="cv-manual-source-only",
+        )
+
+    assert observed["canonical_job_identity"] == job_url
+    assert observed["job_url"] == job_url
+    assert observed["final_rank"] is None
+    assert observed["ai_score"] is None
+    assert observed["score_status"] == "unscored"
+    assert observed["manual_selection"]["unranked"] is True
+
+
 def test_execute_manual_cv_generation_rejects_missing_reason_or_invalid_score() -> None:
     from fitcv_cp.worker_job import execute_manual_cv_generation
 

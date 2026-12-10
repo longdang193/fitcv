@@ -755,7 +755,7 @@ def test_configured_missing_reference_fails_closed(tmp_path: Path, monkeypatch: 
     )
 
     assert result["render_status"] == "fail"
-    assert result["page_fit_status"] == "fail"
+    assert result["renderer_status"] == "rendered"
     assert result["reference_layout_status"] == "fail"
     assert "configured reference PDF does not exist" in result["reference_layout_errors"]
 

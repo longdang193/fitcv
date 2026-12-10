@@ -1023,7 +1023,7 @@ def test_fingerprint_request_is_reused_for_scoring_after_budget_reduction(
 
     def render(jd: str, candidate: str, evidence: list[str], **_kwargs: Any) -> str:
         render_calls.append((jd, candidate, evidence))
-        if len(render_calls) == 1:
+        if evidence:
             return "x" * 1_001
         return f"resolved-{len(render_calls)}:{jd}:{candidate}:{'|'.join(evidence)}"
 
@@ -1056,7 +1056,7 @@ def test_fingerprint_request_is_reused_for_scoring_after_budget_reduction(
         resolved_route=route,
     )
 
-    assert len(render_calls) > 1  # The resolver exercised its budget-reduction path.
+    assert len(render_calls) > 1  # The resolver removed optional evidence after preserving core context.
     assert scored_prompts == [serialized_prompt]
     assert scored_requests == [serialized_request]
     assert "_resolved_ranking_request" not in ranking_input
@@ -2245,6 +2245,110 @@ def test_ranking_request_reduces_optional_evidence_before_relevant_context(monke
         assert substantive_fact in prompt
 
 
+def test_ranking_request_keeps_late_source_responsibility_before_optional_evidence() -> None:
+    route = SimpleNamespace(
+        provider="openai_compatible", base_url="https://provider.example/v1", wire_api="responses",
+        model="test-model", timeout_seconds=12.0, request_start_interval_secs=0.0,
+        auth_mode="env", temperature=0.0, model_record_id="model-record", configuration_revision="configuration",
+    )
+    principal_responsibility = "Own the principal responsibility for AI strategy portfolio prioritization."
+    description = "Role overview and context. " + ("Source-backed job detail. " * 310) + principal_responsibility
+    job_requirements = {
+        "title": "Working Student, AI Strategy",
+        "required_skills": ["Python", "strategy"],
+        "source_job_description": description,
+    }
+    candidate_summary = {
+        "skills": ["Python", "strategy"],
+        "projects": [{
+            "name": "AI Strategy Project",
+            "objective": "Prioritize practical AI investments.",
+            "methods": ["stakeholder analysis", "cost modeling"],
+            "achievements": ["Produced a prioritized roadmap."],
+            "business_value": "Focused investment on feasible use cases.",
+        }],
+        "employment": [{
+            "role": "Analyst",
+            "company": "Example GmbH",
+            "highlights": ["Delivered a professional achievement in reporting."],
+        }],
+    }
+    evidence = [
+        {"evidence_id": f"retrieved-{index}", "title": f"Retrieved item {index}",
+         "text": "Optional retrieval detail. " * 150}
+        for index in range(32)
+    ]
+    ranking_input = {
+        "job_requirements": json.dumps(job_requirements),
+        "candidate_summary": json.dumps(candidate_summary),
+        "candidate_evidence": evidence,
+    }
+
+    request = build_ranking_request(
+        {"job_url": "https://example.com/jobs/ai-strategy"},
+        ranking_input["candidate_summary"], [], {},
+        ranking_input=ranking_input,
+        resolved_route=route,
+    )
+
+    prompt = request["request"].prompt
+    assert len(json.dumps(request["request_payload"], ensure_ascii=False)) <= 25_000
+    assert principal_responsibility in prompt
+    assert "AI Strategy Project" in prompt
+    assert "professional achievement in reporting" in prompt
+    assert request["visibility_manifest"]["evidence"]["omitted_ids"]
+
+
+def test_ranking_prompt_keeps_mixed_requirement_support_and_contradiction() -> None:
+    route = SimpleNamespace(
+        provider="openai_compatible", base_url="https://provider.example/v1", wire_api="responses",
+        model="test-model", timeout_seconds=12.0, request_start_interval_secs=0.0,
+        auth_mode="env", temperature=0.0, model_record_id="model-record", configuration_revision="configuration",
+    )
+    job = {"job_url": "https://example.com/mixed", "title": "Analyst", "required_skills": ["Python"]}
+    profile = {
+        "skills": ["Python"],
+        "_projected_evidence_pool": [{
+            "evidence_id": "ev-mixed",
+            "title": "Python project",
+            "text": "Applied Python in a university project without professional experience.",
+            "scoring_context": "Applied Python in a university project without professional experience.",
+            "support_state": "supported",
+            "requirement_assessments": {
+                "requirement-1": {
+                    "requirement": "Python experience",
+                    "canonical_match": True,
+                    "qualifier_status": "supported",
+                    "supporting_qualifiers": ["context:academic project"],
+                    "contradicting_qualifiers": [],
+                },
+                "requirement-2": {
+                    "requirement": "Professional industry experience",
+                    "canonical_match": True,
+                    "qualifier_status": "contradicted",
+                    "supporting_qualifiers": [],
+                    "contradicting_qualifiers": ["context:professional"],
+                },
+            },
+        }],
+    }
+    ranking_input = build_ranking_job_input(job, profile)
+
+    request = build_ranking_request(
+        job,
+        ranking_input["candidate_summary"], [], {},
+        ranking_input=ranking_input,
+        resolved_route=route,
+    )
+    prompt = request["request"].prompt
+
+    assert "Python experience" in prompt
+    assert '"qualifier_status": "supported"' in prompt
+    assert "Professional industry experience" in prompt
+    assert '"qualifier_status": "contradicted"' in prompt
+    assert "context:professional" in prompt
+
+
 def test_ranking_request_retains_all_selected_evidence_when_full_context_fits() -> None:
     route = SimpleNamespace(
         provider="openai_compatible", base_url="https://provider.example/v1", wire_api="responses",
@@ -2353,7 +2457,7 @@ def test_ranking_request_bounds_budget_reduction_variants(monkeypatch: pytest.Mo
     assert len(json.dumps(next_payload, ensure_ascii=False)) > ai_score_module.RANKING_REQUEST_MAX_CHARS
 
 
-def test_ranking_request_compacts_context_only_after_full_context_zero_evidence_fails(
+def test_ranking_request_preserves_context_before_adding_optional_evidence(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     route = SimpleNamespace(
@@ -2385,8 +2489,7 @@ def test_ranking_request_compacts_context_only_after_full_context_zero_evidence_
         resolved_route=route,
     )
 
-    assert render_calls[:2] == [(True, 5), (True, 0)]
-    assert render_calls[2][0] is False
+    assert render_calls[:3] == [(True, 0), (False, 0), (False, 5)]
     assert request["visibility_manifest"]["evidence"]["selected_ids"] == [item["evidence_id"] for item in evidence]
 
 

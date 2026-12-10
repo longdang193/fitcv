@@ -5290,8 +5290,9 @@ def test_central_workspace_pages_share_navigation_and_retire_legacy_labels() -> 
     assert "table-shell" in bookmark_html
     assert bookmark_html.index('class="page-head"') < bookmark_html.index('class="run-panel"')
     assert bookmark_html.index('id="bookmarkNotice"') < bookmark_html.index('id="bookmarkCount"') < bookmark_html.index('id="bookmarkTablePanel"')
-    for stage in ("enrichment", "screening", "shortlisting", "ranking", "cv-analysis", "cv-generation"):
+    for stage in ("enrichment", "screening", "shortlisting", "ranking", "cv-generation"):
         assert f'data-stage="{stage}"' in bookmark_html
+    assert 'data-stage="cv-analysis"' not in bookmark_html
     assert "Submitted" not in bookmark_html and "Archived" not in bookmark_html
     assert "Deferred" not in synonym_html and "Promote" not in synonym_html
     assert "Pending" in synonym_html and "Approved" in synonym_html and "Declined" in synonym_html
@@ -15514,6 +15515,7 @@ def test_run_detail_pipeline_results_use_prototype_controls() -> None:
     assert response.status_code == 200
     assert 'class="pipeline-stage-tabs"' in response.text
     assert 'data-pipeline-stage="shortlisting"' in response.text
+    assert 'data-pipeline-stage="cv-analysis"' not in response.text
     assert 'aria-selected="true"' in response.text
     assert 'id="jobResultsSearch"' in response.text
     assert 'placeholder="Search jobs, attributes, skills, or outcomes"' in response.text

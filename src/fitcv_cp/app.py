@@ -5398,7 +5398,6 @@ _PIPELINE_RESULTS_STAGE_IDS = (
     "screening",
     "shortlisting",
     "ranking",
-    "cv-analysis",
     "cv-generation",
 )
 
@@ -5995,7 +5994,6 @@ def _build_enriched_tab_context(
             ("screening", "Screening"),
             ("shortlisting", "Shortlisting"),
             ("ranking", "Ranking"),
-            ("cv-analysis", "CV Analysis"),
             ("cv-generation", "CV Generation"),
         ),
         "enriched_jobs": visible_rows,

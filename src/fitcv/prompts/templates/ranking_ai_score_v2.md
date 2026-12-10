@@ -15,6 +15,7 @@ Primary signals, in order:
 4. Role alignment
 
 Evidence interpretation rules:
+- Retrieved evidence support is assessed per requirement. Treat the aggregate `support_state` as a summary only; preserve each requirement's qualifier status and distinguish supported, unverified, and contradicted qualifiers. A contradiction applies to its stated requirement and must not erase unrelated supported capability.
 - When the JD explicitly allows academic work, independent projects, or transferable experience, evaluate those source-backed forms fairly without imposing unstated professional tenure or exact-tool requirements.
 - For explicit student, internship, working-student, or entry-level roles, do not treat uncertain or missing seniority metadata or lack of conventional full-time tenure as an automatic disqualifier; judge readiness from relevant projects, skills, and practical context.
 - When structured JD fields fell back (`enrichment_fallback`), evaluate holistically from `source_job_description` and keep `missing_structured_fields` as unknown without inventing unstated requirements.

@@ -236,7 +236,11 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           if [ -f requirements.txt ]; then python -m pip install -r requirements.txt; fi
+          python -m pip install -r scripts/renderers/mycvs_v1/requirements.txt
           python -m pip install -e ".[local]"
+
+      - name: Install Playwright Chromium
+        run: python -m playwright install --with-deps chromium
 
       - name: Run render acceptance
         run: python -m pytest -q tests/test_cv_render_acceptance.py -m render_acceptance
