@@ -385,7 +385,7 @@ def build_ranking_request(
         }
         variants: list[dict[str, Any]] = [dict(bounded_payload)]
         reduced = dict(bounded_payload)
-        for key in ("preferred_skills", "responsibilities", "domain", "job_family", "seniority"):
+        for key in ("preferred_skills", "domain", "job_family", "seniority"):
             if key in reduced:
                 reduced.pop(key)
                 variants.append(dict(reduced))
@@ -451,41 +451,7 @@ def build_ranking_request(
         def serialize(candidate_obj: dict[str, Any] | None = None) -> str:
             return _serialize_payload(bounded_payload if candidate_obj is None else candidate_obj)
 
-        changed = serialize() != raw
-        while len(serialize()) > 2_500:
-            removed = False
-            for key in ("certifications", "education", "projects"):
-                values = bounded_payload.get(key)
-                if isinstance(values, list) and len(values) > 1:
-                    values.pop()
-                    removed = True
-                    break
-            if removed:
-                changed = True
-                continue
-            for key in ("certifications", "education", "projects", "employment"):
-                values = bounded_payload.get(key)
-                if isinstance(values, list):
-                    shortened = False
-                    for value in values:
-                        if not isinstance(value, dict):
-                            continue
-                        for field, field_value in list(value.items()):
-                            if isinstance(field_value, list) and len(field_value) > 1:
-                                value[field] = field_value[:1]
-                                shortened = True
-                                break
-                            if isinstance(field_value, str) and len(field_value) > 48:
-                                value[field] = field_value[:48]
-                                shortened = True
-                                break
-                        if shortened:
-                            break
-                    if shortened:
-                        changed = True
-                        break
-            else:
-                break
+        changed = bounded_payload != payload
         selected_fields = [key for key in bounded_payload if key in payload]
         metadata = {
             "raw_fields": sorted(str(key) for key in payload),
@@ -497,17 +463,24 @@ def build_ranking_request(
                 key for key in selected_fields if bounded_payload.get(key) != payload.get(key)
             ],
         }
-        variants = [dict(bounded_payload)]
-        slim_candidate = {
-            key: [dict(item) if isinstance(item, dict) else item for item in val] if isinstance(val, list) else val
-            for key, val in bounded_payload.items()
-        }
-        if isinstance(slim_candidate.get("projects"), list) and len(slim_candidate["projects"]) > 1:
-            slim_candidate["projects"] = slim_candidate["projects"][:1]
-            variants.append({key: val for key, val in slim_candidate.items()})
-        if "projects" in slim_candidate:
-            slim_candidate = {k: v for k, v in slim_candidate.items() if k != "projects"}
-            variants.append(dict(slim_candidate))
+        variants = [json.loads(serialize())]
+        for field_group in (
+            {"projects": {"context", "start", "end"}, "employment": {"start", "end"}},
+            {"projects": {"technologies"}},
+        ):
+            compacted = json.loads(serialize(variants[-1]))
+            changed_variant = False
+            for collection, fields in field_group.items():
+                records = compacted.get(collection)
+                if not isinstance(records, list):
+                    continue
+                for record in records:
+                    if not isinstance(record, dict):
+                        continue
+                    for field in fields:
+                        changed_variant = record.pop(field, None) is not None or changed_variant
+            if changed_variant:
+                variants.append(compacted)
         return serialize(), changed, metadata, variants
 
     fallback_omissions: dict[str, int] = {}
@@ -619,37 +592,62 @@ def build_ranking_request(
             _resolved_replacement_text=replacement_text,
         )
 
+    prompt = ""
     selected_job = jd_summary
     selected_candidate = candidate_text
     selected_evidence = [evidence_text(item) for item in evidence]
-    attempts: list[tuple[str, str, list[str], str]] = [
-        (jd_summary, candidate_text, selected_evidence, "full"),
+    contexts: list[tuple[str, str, list[str], list[str]]] = [
+        (jd_summary, candidate_text, selected_evidence, []),
+        *[
+            (_serialize_payload(value), candidate_text, selected_evidence, ["job_optional"])
+            for value in job_variants[1:]
+        ],
+        *[
+            (
+                _serialize_payload(job_variants[-1]),
+                _serialize_payload(value),
+                selected_evidence,
+                ["candidate_optional"],
+            )
+            for value in candidate_variants[1:]
+        ],
     ]
-    for candidate_variant in candidate_variants[1:]:
-        attempts.append((jd_summary, _serialize_payload(candidate_variant), selected_evidence, "candidate_optional"))
-    for job_variant in job_variants[1:]:
-        attempts.append((_serialize_payload(job_variant), candidate_text, selected_evidence, "job_optional"))
-    for job_variant in job_variants[1:]:
-        for candidate_variant in candidate_variants[1:]:
-            attempts.append((_serialize_payload(job_variant), _serialize_payload(candidate_variant), selected_evidence, "optional"))
-    base_attempts = list(attempts)
-    evidence_counts = range(len(evidence) - 1, -1, -1)
-    for evidence_count in evidence_counts:
-        attempts.extend(
-            (job_value, candidate_value, selected_evidence[:evidence_count], f"candidate_evidence:{len(evidence)}->{evidence_count}")
-            for job_value, candidate_value, _evidence, _reason in base_attempts
-        )
-    prompt = ""
-    for job_value, candidate_value, evidence_value, reason in attempts:
-        candidate_prompt = render_prompt(job_value, candidate_value, evidence_value)
-        if serialized_request_size(candidate_prompt) <= RANKING_REQUEST_MAX_CHARS:
-            prompt = candidate_prompt
-            selected_job = job_value
-            selected_candidate = candidate_value
-            selected_evidence = evidence_value
-            if reason != "full":
-                truncation_steps.append(reason)
-            break
+    for job_value, candidate_value, context_evidence, context_steps in contexts:
+        prompt_by_evidence_count: dict[int, str] = {}
+
+        def prompt_for_count(evidence_count: int) -> str:
+            if evidence_count not in prompt_by_evidence_count:
+                prompt_by_evidence_count[evidence_count] = render_prompt(
+                    job_value,
+                    candidate_value,
+                    context_evidence[:evidence_count],
+                )
+            return prompt_by_evidence_count[evidence_count]
+
+        full_count = len(context_evidence)
+        full_prompt = prompt_for_count(full_count)
+        if serialized_request_size(full_prompt) <= RANKING_REQUEST_MAX_CHARS:
+            chosen_count = full_count
+        else:
+            floor_prompt = prompt_for_count(0)
+            if serialized_request_size(floor_prompt) > RANKING_REQUEST_MAX_CHARS:
+                continue
+            low, high = 0, full_count
+            while low < high:
+                middle = (low + high + 1) // 2
+                if serialized_request_size(prompt_for_count(middle)) <= RANKING_REQUEST_MAX_CHARS:
+                    low = middle
+                else:
+                    high = middle - 1
+            chosen_count = low
+        prompt = prompt_for_count(chosen_count)
+        selected_job = job_value
+        selected_candidate = candidate_value
+        selected_evidence = selected_evidence[:chosen_count]
+        truncation_steps.extend(context_steps)
+        if chosen_count != full_count:
+            truncation_steps.append(f"candidate_evidence:{full_count}->{chosen_count}")
+        break
     if not prompt:
         visibility_manifest = {
             "job": job_visibility,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections import defaultdict
 from typing import Any, Callable, Iterable, Mapping
 
@@ -75,6 +76,53 @@ _HARD_SCREENING_DISPOSITIONS = frozenset(
 _HARD_SCREENING_STATUSES = frozenset(
     {"excluded", "hard_excluded", "hard_exclusion", "rejected", "failed"}
 )
+_EARLY_CAREER_ROLE_PATTERN = re.compile(
+    r"\b(?:student|working[\s_-]+student|werkstudent|intern(?:ship)?|entry[\s_-]+level|graduate)\b",
+    re.IGNORECASE,
+)
+_DERIVED_COVERAGE_FIELDS = (
+    "coverage",
+    "coverage_summary",
+    "requirement_coverage",
+    "coverage_fingerprints",
+    "clause_coverage",
+    "stage5_evidence",
+    "gaps",
+    "unknowns",
+    "confirmed_gaps",
+    "confirmed_unknowns",
+    "qualifiers",
+)
+
+
+def is_explicit_student_or_entry_level_role(job: Mapping[str, Any]) -> bool:
+    """Return True when explicit job metadata identifies a student or entry-level role."""
+    role_text = " ".join(
+        str(job.get(field) or "")
+        for field in ("title", "job_title", "role_category", "employment_category", "contract_type", "experience_level")
+    ).replace("_", " ")
+    return bool(_EARLY_CAREER_ROLE_PATTERN.search(role_text))
+
+
+def shadow_rejected_derived_coverage(
+    job: Mapping[str, Any],
+    *,
+    reason: str | None = None,
+) -> dict[str, Any]:
+    """Shadow rejected derived coverage on a working copy while preserving historical records."""
+    clean = dict(job)
+    snapshot: dict[str, Any] = {}
+    if isinstance(clean.get("historical_coverage"), Mapping):
+        snapshot.update(dict(clean["historical_coverage"]))
+    for key in _DERIVED_COVERAGE_FIELDS:
+        if key in clean:
+            snapshot[key] = clean.pop(key)
+    if reason:
+        snapshot["rejection_reason"] = reason
+    if snapshot:
+        clean["historical_coverage"] = snapshot
+    clean["_coverage_reuse_rejected"] = True
+    return clean
 
 
 def _norm(value: Any) -> str:
@@ -467,6 +515,14 @@ def _matches(
     wording_is_unique: bool = False,
     all_occurrence_ids: set[str] | None = None,
 ) -> bool:
+    item_category = _norm(item.get("category") or item.get("source_category"))
+    if (
+        item_category == "duties"
+        or _norm(item.get("evidence_role")) == "responsibility"
+        or item.get("responsibility_only")
+    ) and occurrence.category == "required":
+        return False
+
     occ_instance_variants = _requirement_reference_variants(occurrence.occurrence_id)
     occ_source_variants = (
         _requirement_reference_variants(occurrence.source_requirement_id)
@@ -565,31 +621,36 @@ def _classify_unknown(
     attempts_used: int,
     max_attempts: int,
     unsupported_occurrence_ids: set[str],
+    failure_reason: str | None = None,
+    structural_failure: bool = False,
+    unsupported_assessor: bool = False,
 ) -> tuple[bool, str, str]:
     """Classify an unresolved U occurrence into retryable vs structural/legacy/exhausted."""
     structurally_unsupported = _is_structurally_unsupported(occurrence, unsupported_occurrence_ids)
-    explicit_unsupported = any(
+    explicit_unsupported = unsupported_assessor or any(
         bool(item.get("unsupported_assessor"))
         or item.get("assessor_supported") is False
         or _norm(item.get("status") or item.get("support_status")) == "unsupported_assessor"
         for item in matches
     )
     if explicit_unsupported or (structurally_unsupported and not matches and not item_failure):
-        return False, "structurally_unassessed", "unsupported_assessor"
+        return False, "structurally_unassessed", failure_reason or "unsupported_assessor"
 
     explicit_exhausted = any(
         bool(item.get("retry_exhausted"))
         or (item.get("attempts_remaining") is not None and int(item.get("attempts_remaining") or 0) <= 0)
         for item in matches
     )
-    if explicit_exhausted or (item_failure and attempts_used >= max_attempts):
-        return False, "attempt_budget_exhausted", "attempt_budget_exhausted"
-
     if item_failure:
-        if any(item.get("retryable") is False or item.get("permanent_failure") for item in matches):
-            return False, "non_retryable_failure", "non_retryable_failure"
-        if retry_eligible is False:
+        if structural_failure or any(
+            item.get("retryable") is False or item.get("permanent_failure") or item.get("structural_failure")
+            for item in matches
+        ):
+            return False, "non_retryable_failure", failure_reason or "non_retryable_failure"
+        if explicit_exhausted or attempts_used >= max_attempts:
             return False, "attempt_budget_exhausted", "attempt_budget_exhausted"
+        if retry_eligible is False:
+            return False, "non_retryable_failure", failure_reason or "non_retryable_failure"
         reason = next(
             (
                 str(item.get("failure_reason") or item.get("error_code") or "").strip()
@@ -600,7 +661,10 @@ def _classify_unknown(
         )
         if not reason and any(bool(item.get("provider_failure")) for item in matches):
             reason = "provider_failure"
-        return True, "retryable_failure", reason or "transient_assessment_failure"
+        return True, "retryable_failure", reason or failure_reason or "transient_assessment_failure"
+
+    if explicit_exhausted:
+        return False, "attempt_budget_exhausted", "attempt_budget_exhausted"
 
     if matches:
         # Check for legacy/unreviewed items without a retryable failure.
@@ -686,6 +750,9 @@ def assess_requirement_occurrences(
     max_attempts: int = DEFAULT_MAX_ASSESSMENT_ATTEMPTS,
     attempts_used: int | None = None,
     unsupported_occurrence_ids: Iterable[str] | None = None,
+    failure_reason: str | None = None,
+    structural_failure: bool = False,
+    unsupported_assessor: bool = False,
 ) -> list[dict[str, Any]]:
     occurrence_list = list(occurrences)
     evidence_list = list(evidence)
@@ -867,6 +934,9 @@ def assess_requirement_occurrences(
                 attempts_used=effective_attempts,
                 max_attempts=bounded_max_attempts,
                 unsupported_occurrence_ids=unsupported_ids,
+                failure_reason=failure_reason,
+                structural_failure=structural_failure,
+                unsupported_assessor=unsupported_assessor,
             )
 
         provenance_items = (
@@ -1095,16 +1165,33 @@ def _ratio(summary: Mapping[str, Any], category: str) -> float | None:
     return None if value is None else float(value)
 
 
+def _category_metrics(summary: Mapping[str, Any], category: str) -> tuple[float, float] | None:
+    """Return (full_support_ratio, positive_support_ratio) keeping S distinct from P."""
+    full = _ratio(summary, category)
+    if full is None:
+        return None
+    metric = summary.get(category) or {}
+    total = int(metric.get("total") or 0) if isinstance(metric, Mapping) else 0
+    if total > 0:
+        positive = (int(metric.get("supported") or 0) + int(metric.get("partial") or 0)) / total
+    else:
+        positive = full
+    return (full, max(full, positive))
+
+
 def dominates(lhs: Mapping[str, Any], rhs: Mapping[str, Any]) -> bool:
     left = lhs.get("coverage") or lhs.get("coverage_summary") or {}
     right = rhs.get("coverage") or rhs.get("coverage_summary") or {}
     if left.get("active_core_mask") != right.get("active_core_mask"):
         return False
-    metrics = [_ratio(left, category) for category in ("required", "duties") if _ratio(left, category) is not None]
-    other = [_ratio(right, category) for category in ("required", "duties") if _ratio(right, category) is not None]
+    metrics = [m for category in ("required", "duties") if (m := _category_metrics(left, category)) is not None]
+    other = [m for category in ("required", "duties") if (m := _category_metrics(right, category)) is not None]
     if not metrics or len(metrics) != len(other):
         return False
-    return all(a >= b for a, b in zip(metrics, other)) and any(a > b for a, b in zip(metrics, other))
+    return (
+        all(l_full >= r_full and l_pos >= r_pos for (l_full, l_pos), (r_full, r_pos) in zip(metrics, other))
+        and any(l_full > r_full or l_pos > r_pos for (l_full, l_pos), (r_full, r_pos) in zip(metrics, other))
+    )
 
 
 def build_pareto_fronts(rows: Iterable[Mapping[str, Any]]) -> list[list[dict[str, Any]]]:
@@ -1119,29 +1206,61 @@ def build_pareto_fronts(rows: Iterable[Mapping[str, Any]]) -> list[list[dict[str
     return fronts
 
 
+def _extract_exclusion_reasons(row: Mapping[str, Any]) -> list[str]:
+    reasons: list[str] = []
+    for key in (
+        "legacy_exclusion_reasons",
+        "exclusion_reasons",
+        "rejection_reasons",
+        "rule_filter_reasons",
+        "screening_exclusion_reasons",
+        "reasons",
+    ):
+        raw = row.get(key)
+        if isinstance(raw, (list, tuple, set)):
+            reasons.extend(str(item).strip() for item in raw if str(item).strip())
+    return reasons
+
+
 def _is_hard_screening_excluded(row: Mapping[str, Any]) -> bool:
     """Return True if an authoritative Screening hard constraint excluded this job."""
-    if (
+    excluded = bool(
         row.get("hard_excluded") is True
         or row.get("screening_excluded") is True
         or row.get("screening_hard_excluded") is True
         or row.get("rule_filter_passed") is False
         or row.get("screening_passed") is False
+    )
+    if not excluded:
+        for key in (
+            "filter_disposition",
+            "shortlist_filter_disposition",
+            "eligibility_disposition",
+            "screening_disposition",
+            "evaluation_pool_reason",
+        ):
+            if _norm(row.get(key)) in _HARD_SCREENING_DISPOSITIONS:
+                excluded = True
+                break
+    if not excluded:
+        for key in ("screening_status", "rule_filter_status", "eligibility_status"):
+            if _norm(row.get(key)) in _HARD_SCREENING_STATUSES:
+                excluded = True
+                break
+    if not excluded:
+        return False
+
+    if (
+        row.get("seniority_confirmed") is not True
+        and row.get("confirmed_eligibility_failed") is not True
+        and row.get("screening_confirmed_exclusion") is not True
+        and is_explicit_student_or_entry_level_role(row)
     ):
-        return True
-    for key in (
-        "filter_disposition",
-        "shortlist_filter_disposition",
-        "eligibility_disposition",
-        "screening_disposition",
-        "evaluation_pool_reason",
-    ):
-        if _norm(row.get(key)) in _HARD_SCREENING_DISPOSITIONS:
-            return True
-    for key in ("screening_status", "rule_filter_status", "eligibility_status"):
-        if _norm(row.get(key)) in _HARD_SCREENING_STATUSES:
-            return True
-    return False
+        reasons = [_norm(r) for r in _extract_exclusion_reasons(row)]
+        soft_or_seniority = {"seniority_mismatch", "missing_fit_context", "must_have_skill_missing", "domain_not_preferred"}
+        if reasons and "seniority_mismatch" in reasons and all(r in soft_or_seniority for r in reasons):
+            return False
+    return True
 
 
 def _support_tier(row: Mapping[str, Any]) -> tuple[int, str]:
@@ -1196,8 +1315,18 @@ def _sort_key(row: Mapping[str, Any]) -> tuple[Any, ...]:
     coverage = row.get("coverage") or row.get("coverage_summary") or {}
     preferred = _ratio(coverage, "preferred")
     has_positive_core_support = _support_tier(row)[0] == 0
+    req_metrics = _category_metrics(coverage, "required")
+    duties_metrics = _category_metrics(coverage, "duties")
+    core_full_sum = (req_metrics[0] if req_metrics is not None else 0.0) + (
+        duties_metrics[0] if duties_metrics is not None else 0.0
+    )
+    core_pos_sum = (req_metrics[1] if req_metrics is not None else 0.0) + (
+        duties_metrics[1] if duties_metrics is not None else 0.0
+    )
     return (
         -int(has_positive_core_support),
+        -core_full_sum,
+        -core_pos_sum,
         -int(coverage.get("evidence_validity_provenance") or 0),
         int(coverage.get("confirmed_critical_gaps") or 0),
         -(preferred if preferred is not None else -1.0),
@@ -1230,6 +1359,62 @@ def _exhaust_retry_budget(coverage: Mapping[str, Any]) -> dict[str, Any]:
     return copy
 
 
+def _is_reassessment_structural_exception(exc: Exception) -> tuple[bool, bool, str]:
+    is_unsupported = bool(
+        getattr(exc, "unsupported_assessor", False)
+        or getattr(exc, "assessor_supported", None) is False
+    )
+    retryable_attr = getattr(exc, "retryable", None)
+    if retryable_attr is True and not is_unsupported:
+        is_structural = False
+    elif (
+        retryable_attr is False
+        or getattr(exc, "permanent_failure", False)
+        or getattr(exc, "permanent", False)
+        or getattr(exc, "structural", False)
+        or is_unsupported
+        or isinstance(exc, (TypeError, ValueError, KeyError, AttributeError, LookupError, NotImplementedError))
+    ):
+        is_structural = True
+    else:
+        is_structural = False
+    reason = str(
+        getattr(exc, "failure_reason", None)
+        or getattr(exc, "error_code", None)
+        or type(exc).__name__
+    ).strip() or type(exc).__name__
+    return is_structural, is_unsupported, reason
+
+
+def _merge_reassessment_evidence(
+    prior_evidence: list[dict[str, Any]],
+    new_items: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Preserve prior non-failure evidence for unaffected requirements when adding reassessed items."""
+    if not prior_evidence:
+        return [dict(item) for item in new_items if isinstance(item, Mapping)]
+    replaced_refs: set[str] = set()
+    for item in new_items:
+        if isinstance(item, Mapping):
+            replaced_refs.update(_authoritative_reference_variants(item))
+    kept_prior = [
+        dict(item)
+        for item in prior_evidence
+        if isinstance(item, Mapping)
+        and not (
+            item.get("failure_derived")
+            or item.get("assessment_failed")
+            or item.get("retrieval_failed")
+            or item.get("provider_failure")
+        )
+        and (
+            not replaced_refs
+            or not (_authoritative_reference_variants(item) & replaced_refs)
+        )
+    ]
+    return [*kept_prior, *[dict(item) for item in new_items if isinstance(item, Mapping)]]
+
+
 def _apply_bounded_reassessment_to_row(
     row: dict[str, Any],
     reassess_fn: Callable[[dict[str, Any], list[dict[str, Any]], int], Any],
@@ -1238,6 +1423,7 @@ def _apply_bounded_reassessment_to_row(
 ) -> dict[str, Any]:
     """Run bounded reassessment on a single row without expanding capacity or looping."""
     current = dict(row)
+    prior_evidence = list(current.pop("_reassessment_prior_evidence", None) or [])
     bounded_max = max(1, int(max_attempts))
     coverage = current.get("coverage") or current.get("coverage_summary") or {}
     initial_states = [s for s in (coverage.get("states") or []) if isinstance(s, Mapping)]
@@ -1247,6 +1433,7 @@ def _apply_bounded_reassessment_to_row(
             *(int(s.get("attempts_used") or 0) for s in initial_states),
         ]
     )
+    identity = str(current.get("canonical_job_identity") or current.get("job_url") or current.get("source_job_id") or "").strip()
     while attempts < bounded_max:
         coverage = current.get("coverage") or current.get("coverage_summary") or {}
         states = [dict(s) for s in (coverage.get("states") or []) if isinstance(s, Mapping)]
@@ -1260,7 +1447,28 @@ def _apply_bounded_reassessment_to_row(
         if not retryable_states and not bool(coverage.get("retry_eligible")):
             break
         attempts += 1
-        outcome = reassess_fn(current, retryable_states, attempts)
+        try:
+            outcome = reassess_fn(current, retryable_states, attempts)
+        except Exception as exc:
+            is_structural, is_unsupported, reason = _is_reassessment_structural_exception(exc)
+            occurrences = build_requirement_occurrences(current, job_identity=identity)
+            assessments = assess_requirement_occurrences(
+                occurrences,
+                prior_evidence,
+                assessment_complete=False,
+                failure_derived=True,
+                retry_eligible=(not is_structural and not is_unsupported and attempts < bounded_max),
+                max_attempts=bounded_max,
+                attempts_used=attempts,
+                failure_reason=reason,
+                structural_failure=is_structural,
+                unsupported_assessor=is_unsupported,
+            )
+            current["coverage"] = build_coverage_summary(assessments)
+            current["reassessment_attempts"] = attempts
+            if is_structural or is_unsupported:
+                break
+            continue
         if outcome is None:
             continue
         if isinstance(outcome, Mapping) and isinstance(outcome.get("coverage"), Mapping):
@@ -1269,11 +1477,12 @@ def _apply_bounded_reassessment_to_row(
             current["coverage"] = dict(outcome)
         elif isinstance(outcome, (list, tuple)) or (isinstance(outcome, Mapping) and isinstance(outcome.get("evidence"), list)):
             evidence_items = list(outcome["evidence"]) if isinstance(outcome, Mapping) else list(outcome)
-            identity = str(current.get("canonical_job_identity") or current.get("job_url") or current.get("source_job_id") or "").strip()
+            merged_evidence = _merge_reassessment_evidence(prior_evidence, evidence_items)
+            prior_evidence = merged_evidence
             occurrences = build_requirement_occurrences(current, job_identity=identity)
             assessments = assess_requirement_occurrences(
                 occurrences,
-                evidence_items,
+                merged_evidence,
                 assessment_complete=True,
                 failure_derived=False,
                 retry_eligible=False,
@@ -1281,6 +1490,7 @@ def _apply_bounded_reassessment_to_row(
                 attempts_used=attempts,
             )
             current["coverage"] = build_coverage_summary(assessments)
+            current["_reassessed_evidence"] = merged_evidence
         current["reassessment_attempts"] = attempts
         new_cov = current.get("coverage") or {}
         if not bool(new_cov.get("retry_eligible")):
@@ -1317,6 +1527,9 @@ def select_requirement_aware_jobs(
             _apply_bounded_reassessment_to_row(row, reassess_fn, max_attempts=max_attempts)
             for row in eligible_rows
         ]
+    else:
+        for row in eligible_rows:
+            row.pop("_reassessment_prior_evidence", None)
 
     evaluation_pool_id = hashlib.sha256(
         json.dumps(
@@ -1443,6 +1656,79 @@ def _structural_unsupported_occurrence_ids(job: Mapping[str, Any], identity: str
     }
 
 
+def _coverage_is_valid_for_reuse(
+    job: Mapping[str, Any],
+    identity: str,
+    coverage: Mapping[str, Any] | None,
+    *,
+    expected_components: Mapping[str, Any] | None = None,
+) -> tuple[bool, str | None]:
+    """Validate stored coverage completeness, failure status, and fingerprints."""
+    if job.get("_coverage_reuse_rejected") or job.get("coverage_reuse_rejected"):
+        return False, "coverage_reuse_rejected"
+
+    fingerprints = job.get("coverage_fingerprints") or (
+        coverage.get("coverage_fingerprints") if isinstance(coverage, Mapping) else None
+    )
+    if expected_components is not None and fingerprints is None:
+        return False, "coverage_fingerprints_missing"
+    if fingerprints is not None:
+        if not isinstance(fingerprints, Mapping):
+            return False, "coverage_fingerprint_invalid"
+        try:
+            validate_coverage_fingerprints(fingerprints, expected_components=expected_components)
+        except (TypeError, ValueError) as exc:
+            return False, str(exc)
+        if expected_components is None:
+            components = fingerprints.get("components")
+            assessment_inputs = components.get("assessment_inputs") if isinstance(components, Mapping) else None
+            if isinstance(assessment_inputs, Mapping):
+                current_inputs = {
+                    "job_identity": identity,
+                    "requirements": job.get("required_skills") or [],
+                    "responsibilities": job.get("responsibilities") or [],
+                    "preferred_skills": job.get("preferred_skills") or [],
+                    "requirement_occurrences": job.get("requirement_occurrences") or [],
+                }
+                for key, current_value in current_inputs.items():
+                    if key in assessment_inputs and json.dumps(assessment_inputs.get(key), sort_keys=True, default=str) != json.dumps(current_value, sort_keys=True, default=str):
+                        return False, "coverage_fingerprint_assessment_inputs_stale"
+
+    if not isinstance(coverage, Mapping):
+        return False, "coverage_missing"
+    if "states" not in coverage or not isinstance(coverage.get("states"), list):
+        return False, "coverage_incomplete"
+    if not coverage.get("states") and build_requirement_occurrences(job, job_identity=identity):
+        return False, "coverage_incomplete"
+    if (
+        bool(coverage.get("failure_derived"))
+        or coverage.get("assessment_complete") is False
+        or bool(coverage.get("assessment_failed"))
+        or bool(coverage.get("retrieval_failed"))
+        or bool(coverage.get("provider_failure"))
+    ):
+        return False, "coverage_incomplete_or_failure_derived"
+    for state in coverage.get("states") or []:
+        if (
+            not isinstance(state, Mapping)
+            or state.get("assessment_complete") is False
+            or bool(state.get("failure_derived"))
+            or bool(state.get("assessment_failed"))
+            or bool(state.get("retrieval_failed"))
+            or bool(state.get("provider_failure"))
+        ):
+            return False, "coverage_incomplete_or_failure_derived"
+    for item in job.get("requirement_coverage") or []:
+        if isinstance(item, Mapping) and (
+            item.get("failure_derived")
+            or item.get("assessment_failed")
+            or item.get("retrieval_failed")
+            or item.get("provider_failure")
+        ):
+            return False, "coverage_incomplete_or_failure_derived"
+    return True, None
+
+
 def build_requirement_aware_rows(
     jobs: Iterable[Mapping[str, Any]],
     evidence_by_job: Mapping[str, Iterable[Mapping[str, Any]]] | None = None,
@@ -1450,21 +1736,51 @@ def build_requirement_aware_rows(
     assessment_complete: bool = True,
     reassess_fn: Callable[[Mapping[str, Any], list[dict[str, Any]], int], Any] | None = None,
     max_attempts: int = DEFAULT_MAX_ASSESSMENT_ATTEMPTS,
+    expected_components_by_job: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     evidence_map = evidence_by_job or {}
+    expected_map = expected_components_by_job or {}
     rows: list[dict[str, Any]] = []
     bounded_max = max(1, int(max_attempts))
     for job in jobs:
-        identity = str(job.get("canonical_job_identity") or job.get("job_url") or job.get("source_job_id") or "").strip()
-        existing_coverage = job.get("coverage") or job.get("coverage_summary")
+        working_job = dict(job)
+        identity = str(working_job.get("canonical_job_identity") or working_job.get("job_url") or working_job.get("source_job_id") or "").strip()
+        expected_components = expected_map.get(identity)
+        existing_coverage = (
+            working_job.get("coverage")
+            if isinstance(working_job.get("coverage"), Mapping)
+            else working_job.get("coverage_summary")
+        )
         if isinstance(existing_coverage, Mapping):
-            rows.append({**dict(job), "canonical_job_identity": identity, "coverage": dict(existing_coverage)})
-            continue
-        occurrences = build_requirement_occurrences(job, job_identity=identity)
-        unsupported_ids = _structural_unsupported_occurrence_ids(job, identity)
+            valid, rejection_reason = _coverage_is_valid_for_reuse(
+                working_job,
+                identity,
+                existing_coverage,
+                expected_components=expected_components,
+            )
+            if valid:
+                rows.append({**working_job, "canonical_job_identity": identity, "coverage": dict(existing_coverage)})
+                continue
+            working_job = shadow_rejected_derived_coverage(working_job, reason=rejection_reason)
+        elif (
+            working_job.get("_coverage_reuse_rejected")
+            or working_job.get("coverage_reuse_rejected")
+            or working_job.get("coverage_fingerprints") is not None
+        ):
+            valid, rejection_reason = _coverage_is_valid_for_reuse(
+                working_job,
+                identity,
+                None,
+                expected_components=expected_components,
+            )
+            if not valid and rejection_reason != "coverage_missing":
+                working_job = shadow_rejected_derived_coverage(working_job, reason=rejection_reason)
+
+        occurrences = build_requirement_occurrences(working_job, job_identity=identity)
+        unsupported_ids = _structural_unsupported_occurrence_ids(working_job, identity)
         job_evidence = list(evidence_map.get(identity, []))
-        if isinstance(job.get("requirement_coverage"), list):
-            for item in job.get("requirement_coverage"):
+        if isinstance(working_job.get("requirement_coverage"), list):
+            for item in working_job.get("requirement_coverage"):
                 if not isinstance(item, Mapping):
                     continue
                 requirement_id = (
@@ -1541,10 +1857,13 @@ def build_requirement_aware_rows(
                         if passthrough_key in item:
                             projected[passthrough_key] = item.get(passthrough_key)
                     job_evidence.append(projected)
-        row_complete = bool(job.get("_assessment_complete", assessment_complete))
-        row_failure = bool(job.get("_failure_derived", False))
-        row_retry = job.get("_retry_eligible", None if row_complete else True)
-        row_attempts = job.get("_assessment_attempts")
+        row_complete = bool(working_job.get("_assessment_complete", assessment_complete))
+        row_failure = bool(working_job.get("_failure_derived", False))
+        row_retry = working_job.get("_retry_eligible", None if row_complete else True)
+        row_attempts = working_job.get("_assessment_attempts")
+        row_failure_reason = str(working_job.get("assessment_failure_reason") or "").strip() or None
+        row_structural = bool(working_job.get("_structural_failure", False))
+        row_unsupported = bool(working_job.get("_unsupported_assessor", False))
         assessments = assess_requirement_occurrences(
             occurrences,
             job_evidence,
@@ -1554,6 +1873,9 @@ def build_requirement_aware_rows(
             max_attempts=bounded_max,
             attempts_used=int(row_attempts) if row_attempts is not None else None,
             unsupported_occurrence_ids=unsupported_ids,
+            failure_reason=row_failure_reason,
+            structural_failure=row_structural,
+            unsupported_assessor=row_unsupported,
         )
         attempts = (
             int(row_attempts)
@@ -1572,7 +1894,26 @@ def build_requirement_aware_rows(
                 if not retryable:
                     break
                 attempts += 1
-                reassessed = reassess_fn(job, retryable, attempts)
+                try:
+                    reassessed = reassess_fn(working_job, retryable, attempts)
+                except Exception as exc:
+                    is_structural, is_unsupported, reason = _is_reassessment_structural_exception(exc)
+                    assessments = assess_requirement_occurrences(
+                        occurrences,
+                        job_evidence,
+                        assessment_complete=False,
+                        failure_derived=True,
+                        retry_eligible=(not is_structural and not is_unsupported and attempts < bounded_max),
+                        max_attempts=bounded_max,
+                        attempts_used=attempts,
+                        unsupported_occurrence_ids=unsupported_ids,
+                        failure_reason=reason,
+                        structural_failure=is_structural,
+                        unsupported_assessor=is_unsupported,
+                    )
+                    if is_structural or is_unsupported:
+                        break
+                    continue
                 if reassessed is None:
                     assessments = assess_requirement_occurrences(
                         occurrences,
@@ -1583,12 +1924,15 @@ def build_requirement_aware_rows(
                         max_attempts=bounded_max,
                         attempts_used=attempts,
                         unsupported_occurrence_ids=unsupported_ids,
+                        failure_reason=row_failure_reason,
+                        structural_failure=row_structural,
+                        unsupported_assessor=row_unsupported,
                     )
                     continue
                 if isinstance(reassessed, (list, tuple)):
-                    job_evidence = [*job_evidence, *[dict(item) for item in reassessed if isinstance(item, Mapping)]]
+                    job_evidence = _merge_reassessment_evidence(job_evidence, list(reassessed))
                 elif isinstance(reassessed, Mapping) and isinstance(reassessed.get("evidence"), list):
-                    job_evidence = [*job_evidence, *[dict(item) for item in reassessed["evidence"] if isinstance(item, Mapping)]]
+                    job_evidence = _merge_reassessment_evidence(job_evidence, list(reassessed["evidence"]))
                 assessments = assess_requirement_occurrences(
                     occurrences,
                     job_evidence,
@@ -1602,11 +1946,13 @@ def build_requirement_aware_rows(
         coverage = build_coverage_summary(assessments)
         if attempts >= bounded_max and coverage.get("retry_eligible"):
             coverage = _exhaust_retry_budget(coverage)
-        coverage_fingerprints = job.get("coverage_fingerprints")
+        coverage_fingerprints = working_job.get("coverage_fingerprints")
         if isinstance(coverage_fingerprints, Mapping):
             coverage["coverage_fingerprints"] = dict(coverage_fingerprints)
-        row_out = {**dict(job), "canonical_job_identity": identity, "coverage": coverage}
+        row_out = {**working_job, "canonical_job_identity": identity, "coverage": coverage}
         if attempts > 0:
             row_out["reassessment_attempts"] = attempts
+        if coverage.get("retry_eligible") and job_evidence:
+            row_out["_reassessment_prior_evidence"] = [dict(item) for item in job_evidence if isinstance(item, Mapping)]
         rows.append(row_out)
     return rows

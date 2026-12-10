@@ -208,6 +208,7 @@ from fitcv.rule_filter import (
     DEFAULT_SELECTED_RULE_FILTERS,
     apply_pre_enrichment_global_filters,
     apply_rule_filters,
+    shortlist_filter_disposition,
     store_filter_results,
 )
 from fitcv.runtime_routing import validate_cv_generation_routing_ready
@@ -2152,8 +2153,30 @@ def _run_cv_workflow_generation(
     artifact_dir: Path,
     force_regenerate: bool = False,
 ) -> dict[str, Any]:
+    workflow_job = dict(job)
+    has_description = any(
+        str(workflow_job.get(key) or "").strip()
+        for key in ("job_description", "description", "description_cleaned", "raw_description")
+    )
+    if not has_description:
+        title = str(workflow_job.get("title") or workflow_job.get("job_title") or "").strip()
+        parts: list[str] = [f"Role: {title}"] if title else []
+        for field_name, label in (
+            ("required_skills", "Required Skills"),
+            ("responsibilities", "Responsibilities"),
+            ("requirements", "Requirements"),
+        ):
+            raw_val = workflow_job.get(field_name)
+            if isinstance(raw_val, (list, tuple)):
+                items = [str(item).strip() for item in raw_val if str(item).strip()]
+                if items:
+                    parts.append(f"{label}: " + "; ".join(items))
+            elif isinstance(raw_val, str) and raw_val.strip():
+                parts.append(f"{label}: {raw_val.strip()}")
+        if title and len(parts) > 1:
+            workflow_job["job_description"] = "\n".join(parts)
     return run_cv_workflow(
-        job=job,
+        job=workflow_job,
         profile=profile,
         config=config,
         selected_evidence=selected_evidence,
@@ -2269,12 +2292,86 @@ def _resolve_layer4_fit(
     return resolve_ranked_job_fit(job, config)
 
 
+def is_confirmed_screening_excluded(
+    job: Mapping[str, Any],
+    *,
+    snapshot: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True when Screening or confirmed eligibility constraints excluded this job."""
+    from fitcv.shortlist_selection import (
+        _is_hard_screening_excluded,
+        is_explicit_student_or_entry_level_role,
+    )
+
+    merged = {
+        **(dict(snapshot) if isinstance(snapshot, Mapping) else {}),
+        **dict(job),
+    }
+    if _is_hard_screening_excluded(merged):
+        return True
+    evidence = job.get("evidence") if isinstance(job.get("evidence"), Mapping) else {}
+    for source in (job, snapshot or {}, evidence):
+        if str(source.get("eligibility_decision") or "").strip().lower() == "reject":
+            return True
+    screening_stage_rejected = (
+        str(job.get("stage_id") or "").strip().lower() == "screening"
+        and str(job.get("status") or "").strip().lower() == "rejected"
+    )
+    later_progressed = False
+    stage_summaries = job.get("stage_summaries")
+    if isinstance(stage_summaries, list):
+        for entry in stage_summaries:
+            if not isinstance(entry, Mapping):
+                continue
+            sid = str(entry.get("stage_id") or "").strip().lower()
+            st = str(entry.get("status") or "").strip().lower()
+            if sid == "screening" and st == "rejected":
+                screening_stage_rejected = True
+            if sid in {"shortlisting", "ranking"} and st in {"passed", "admitted", "completed", "generated"}:
+                later_progressed = True
+    if screening_stage_rejected and not later_progressed:
+        reasons: list[str] = []
+        for raw_reasons in (
+            evidence.get("reasons"),
+            job.get("reject_reasons"),
+            job.get("rule_filter_reasons"),
+            job.get("reasons"),
+        ):
+            if isinstance(raw_reasons, (list, tuple, set)):
+                reasons.extend(str(item).strip() for item in raw_reasons if str(item).strip())
+        reason_code = str(job.get("reason_code") or "").strip()
+        if reason_code and reason_code not in reasons:
+            reasons.append(reason_code)
+        if not reasons:
+            return True
+        disposition = shortlist_filter_disposition(reasons)
+        protected_student_seniority = (
+            disposition != "soft_exclusion"
+            and "seniority_mismatch" in reasons
+            and shortlist_filter_disposition(
+                [r for r in reasons if r != "seniority_mismatch"] or ["missing_fit_context"]
+            )
+            == "soft_exclusion"
+            and is_explicit_student_or_entry_level_role(merged)
+            and merged.get("seniority_confirmed") is not True
+            and merged.get("confirmed_eligibility_failed") is not True
+            and merged.get("screening_confirmed_exclusion") is not True
+        )
+        if disposition != "soft_exclusion" and not protected_student_seniority:
+            return True
+    return False
+
+
 def _build_ranking_cv_handoff_for_analysis(
     job: dict[str, Any],
     profile: dict[str, Any],
     config: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    profile_revision = runtime_profile_value(profile, "revision")
+    profile_revision = runtime_profile_value(
+        profile,
+        "candidate_profile_revision",
+        runtime_profile_value(profile, "revision"),
+    )
     if not str(profile_revision or "").strip() and profile:
         profile_checksum = runtime_profile_value(profile, "checksum") or canonical_candidate_checksum(profile)
         profile_revision = f"checksum:{profile_checksum}"
@@ -2284,21 +2381,32 @@ def _build_ranking_cv_handoff_for_analysis(
     ranking_policy_version = str(
         job.get("ranking_policy_version")
         or (config or {}).get("ranking_policy", {}).get("policy_version")
+        or ((config or {}).get("ranking_contract") or {}).get("ranking_policy", {}).get("policy_version")
         or ""
     ).strip()
     ranking_contract_version = str(
         job.get("ranking_contract_version") or RANKING_SCORE_CONTRACT_VERSION
     ).strip()
+    score_state = normalize_score_state(job)
+    effective_baseline_rank = job.get("baseline_rank")
+    effective_baseline_fit = job.get("baseline_fit")
+    if score_state["score_status"] == SCORE_STATUS_VALID and score_state["ai_score"] is not None:
+        if effective_baseline_rank is None and job.get("final_rank") is not None:
+            effective_baseline_rank = job.get("final_rank")
+        if effective_baseline_fit is None:
+            effective_baseline_fit = score_state["ai_score"]
     if (
         not str(profile_revision or "").strip()
-        or job.get("baseline_rank") is None
-        or job.get("baseline_fit") is None
+        or effective_baseline_rank is None
+        or effective_baseline_fit is None
         or not ranking_order_version
         or not ranking_policy_version
     ):
         return None
     handoff_input = {
         **job,
+        "baseline_rank": effective_baseline_rank,
+        "baseline_fit": effective_baseline_fit,
         "ranking_order_version": ranking_order_version,
         "ranking_policy_version": ranking_policy_version,
         "ranking_contract_version": ranking_contract_version,
@@ -2370,7 +2478,8 @@ def _build_direct_cv_generation_inputs(
     ready: list[dict[str, Any]] = []
     failures: list[dict[str, Any]] = []
     top_k = int((config.get("pipeline") or {}).get("evidence_top_k") or 8)
-    resolved_evidence_projection = evidence_projection or build_evidence_projection(profile)
+    converged_profile = converge_candidate_profile_for_runtime(profile or {})
+    resolved_evidence_projection = evidence_projection or build_evidence_projection(converged_profile)
     profile_evidence_by_id = {
         str(item.get("evidence_id") or "").strip(): dict(item)
         for item in list(resolved_evidence_projection.get("items") or [])
@@ -2379,9 +2488,12 @@ def _build_direct_cv_generation_inputs(
     profile_evidence_ids = set(profile_evidence_by_id.keys())
     for ranked_job in ranked_jobs:
         job = dict(ranked_job)
+        if is_confirmed_screening_excluded(job):
+            failures.append({"job": job, "code": "screening_ineligible"})
+            continue
         fit = resolve_ranked_job_fit(job, config)
         if not any(
-            profile.get(key)
+            converged_profile.get(key) or profile.get(key)
             for key in ("skills", "experiences", "education", "projects", "achievements", "certifications")
         ):
             failures.append({"job": job, "code": "candidate_profile_evidence_unavailable"})
@@ -2399,49 +2511,103 @@ def _build_direct_cv_generation_inputs(
         if not has_job_description and not (has_job_title and has_job_requirements):
             failures.append({"job": job, "code": "job_description_unavailable"})
             continue
-        try:
-            ranking_handoff = _build_ranking_cv_handoff_for_analysis(job, profile, config)
-        except (TypeError, ValueError, KeyError) as exc:
-            failures.append({"job": job, "code": str(exc) or "ranking_handoff_invalid"})
-            continue
-        if not isinstance(ranking_handoff, dict):
-            failures.append({"job": job, "code": "ranking_handoff_unavailable"})
-            continue
-        job["ranking_cv_handoff"] = ranking_handoff
-        if not str(job.get("canonical_job_identity") or "").strip():
-            job["canonical_job_identity"] = str(ranking_handoff.get("canonical_job_identity") or "").strip()
-        if not isinstance(job.get("stage6_to_stage7_handoff"), Mapping):
-            legacy_baseline_skip = (
-                fit == "skip"
-                and "stage5_admission" not in job
-                and "final_rank" not in job
-            )
-            if not legacy_baseline_skip:
-                try:
-                    job["stage6_to_stage7_handoff"] = build_stage_6_to_7_handoff(job, profile=profile)
-                except (TypeError, ValueError, KeyError) as exc:
-                    failures.append({"job": job, "code": str(exc) or "ranking_handoff_invalid"})
+
+        manual_selection = (
+            dict(job["manual_selection"])
+            if isinstance(job.get("manual_selection"), Mapping)
+            else None
+        )
+        is_manual_selection = bool(manual_selection and manual_selection.get("selected") is True)
+        final_top_n = int((config.get("pipeline") or {}).get("final_top_n", 15))
+        score_state = normalize_score_state(job)
+        has_valid_ranking_score = (
+            score_state["score_status"] == SCORE_STATUS_VALID and score_state["ai_score"] is not None
+        )
+        raw_final_rank = job.get("final_rank")
+
+        if is_manual_selection:
+            if not str(manual_selection.get("reason") or "").strip():
+                failures.append({"job": job, "code": "handoff_manual_selection_reason_missing"})
+                continue
+            job_url_val = str(job.get("job_url") or job.get("source_url") or job.get("url") or "").strip()
+            identity_val = str(
+                job.get("canonical_job_identity")
+                or job.get("job_identity")
+                or job.get("raw_job_fingerprint")
+                or ""
+            ).strip()
+            if not job_url_val or not identity_val:
+                failures.append({"job": job, "code": "manual_cv_selection_ineligible"})
+                continue
+            if not str(job.get("job_url") or "").strip():
+                job["job_url"] = job_url_val
+            if not str(job.get("canonical_job_identity") or "").strip():
+                job["canonical_job_identity"] = identity_val
+            if raw_final_rank is not None:
+                if (
+                    isinstance(raw_final_rank, bool)
+                    or not isinstance(raw_final_rank, int)
+                    or raw_final_rank < 1
+                    or raw_final_rank <= final_top_n
+                ):
+                    failures.append({"job": job, "code": "handoff_final_rank_invalid"})
                     continue
+
+        ranking_handoff: dict[str, Any] | None = None
+        if not is_manual_selection or (has_valid_ranking_score and raw_final_rank is not None):
+            try:
+                ranking_handoff = _build_ranking_cv_handoff_for_analysis(job, converged_profile, config)
+            except (TypeError, ValueError, KeyError) as exc:
+                failures.append({"job": job, "code": str(exc) or "ranking_handoff_invalid"})
+                continue
+            if not is_manual_selection and not isinstance(ranking_handoff, dict):
+                failures.append({"job": job, "code": "ranking_handoff_unavailable"})
+                continue
+
+        validated_handoff: dict[str, Any] = {}
+        if isinstance(ranking_handoff, dict) and (not is_manual_selection or raw_final_rank is not None):
+            job["ranking_cv_handoff"] = ranking_handoff
+            if not str(job.get("canonical_job_identity") or "").strip():
+                job["canonical_job_identity"] = str(ranking_handoff.get("canonical_job_identity") or "").strip()
+            if not isinstance(job.get("stage6_to_stage7_handoff"), Mapping):
+                legacy_baseline_skip = (
+                    fit == "skip"
+                    and "stage5_admission" not in job
+                    and "final_rank" not in job
+                )
+                if not legacy_baseline_skip:
+                    try:
+                        job["stage6_to_stage7_handoff"] = build_stage_6_to_7_handoff(job, profile=converged_profile)
+                    except (TypeError, ValueError, KeyError) as exc:
+                        failures.append({"job": job, "code": str(exc) or "ranking_handoff_invalid"})
+                        continue
+            try:
+                validated_handoff = validate_stage_6_to_7_handoff(
+                    job.get("stage6_to_stage7_handoff") or {},
+                    job=job,
+                    profile=converged_profile,
+                    final_top_n=final_top_n,
+                )
+                profile_id = str(runtime_profile_value(converged_profile, "candidate_profile_id") or "").strip()
+                if profile_id and str(validated_handoff.get("candidate_profile_id") or "").strip() != profile_id:
+                    raise ValueError("handoff_profile_id_conflict")
+                ranking_evidence_ids = {
+                    str(evidence_id or "").strip()
+                    for evidence_id in list(ranking_handoff.get("evidence_ids") or [])
+                    if str(evidence_id or "").strip()
+                }
+                if not ranking_evidence_ids.issubset(profile_evidence_ids):
+                    raise ValueError("ranking_handoff_evidence_unattributable")
+            except (TypeError, ValueError, KeyError) as exc:
+                failures.append({"job": job, "code": str(exc) or "ranking_handoff_invalid"})
+                continue
+        else:
+            ranking_handoff = None
+
         try:
-            validated_handoff = validate_stage_6_to_7_handoff(
-                job.get("stage6_to_stage7_handoff") or {},
-                job=job,
-                profile=profile,
-                final_top_n=int((config.get("pipeline") or {}).get("final_top_n", 15)),
-            )
-            profile_id = str(runtime_profile_value(profile, "candidate_profile_id") or "").strip()
-            if profile_id and str(validated_handoff.get("candidate_profile_id") or "").strip() != profile_id:
-                raise ValueError("handoff_profile_id_conflict")
-            ranking_evidence_ids = {
-                str(evidence_id or "").strip()
-                for evidence_id in list(ranking_handoff.get("evidence_ids") or [])
-                if str(evidence_id or "").strip()
-            }
-            if not ranking_evidence_ids.issubset(profile_evidence_ids):
-                raise ValueError("ranking_handoff_evidence_unattributable")
             try:
                 evidence_bundle = retrieve_evidence_bundle(
-                    profile,
+                    converged_profile,
                     job,
                     top_k=top_k,
                     config=config,
@@ -2478,7 +2644,7 @@ def _build_direct_cv_generation_inputs(
             if len(selected_evidence_ids) != len(selected_evidence) or not selected_evidence_ids.issubset(profile_evidence_ids):
                 raise ValueError("selected_evidence_unattributable")
             canonical_handoff_evidence_ids = _extract_canonical_handoff_evidence_ids(
-                job, ranking_handoff, validated_handoff
+                job, ranking_handoff or {}, validated_handoff
             )
             if any(eid not in profile_evidence_ids for eid in canonical_handoff_evidence_ids):
                 raise ValueError("ranking_handoff_evidence_unattributable")
@@ -2505,24 +2671,25 @@ def _build_direct_cv_generation_inputs(
         qualifiers = (
             dict(job.get("qualifiers"))
             if isinstance(job.get("qualifiers"), Mapping)
-            else dict(ranking_handoff.get("job_qualifiers") or {})
-            if isinstance(ranking_handoff.get("job_qualifiers"), Mapping)
+            else dict((ranking_handoff or {}).get("job_qualifiers") or {})
+            if isinstance((ranking_handoff or {}).get("job_qualifiers"), Mapping)
             else {}
         )
         selection_reason = (
-            ranking_handoff.get("selection_reason")
+            (ranking_handoff or {}).get("selection_reason")
+            or (manual_selection or {}).get("reason")
             or job.get("admission_reason")
             or validated_handoff.get("selection_reason")
         )
         authoritative_score = (
             job.get("ai_score")
-            if job.get("ai_score") is not None
-            else ranking_handoff.get("baseline_score")
+            if has_valid_ranking_score and job.get("ai_score") is not None
+            else (ranking_handoff or {}).get("baseline_score")
         )
         authoritative_rank = (
             job.get("final_rank")
             if job.get("final_rank") is not None
-            else ranking_handoff.get("baseline_rank")
+            else (ranking_handoff or {}).get("baseline_rank")
         )
         requirement_coverage = [
             dict(item)
@@ -2556,6 +2723,7 @@ def _build_direct_cv_generation_inputs(
                 "authoritative_score": authoritative_score,
                 "authoritative_rank": authoritative_rank,
                 "gap_summary": gap_summary,
+                **({"manual_selection": manual_selection} if manual_selection is not None else {}),
             }
         )
     return ready, failures

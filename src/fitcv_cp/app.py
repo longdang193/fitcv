@@ -145,6 +145,7 @@ from fitcv.prompts.loader import load_prompt_template
 from fitcv.pipeline import (
     _infer_last_completed_stage_from_state,
     _restore_pipeline_state,
+    is_confirmed_screening_excluded,
     next_pipeline_stage,
 )
 from fitcv.late_stage_contract import (
@@ -14048,48 +14049,61 @@ def create_app(
         store.complete_idempotent_action(str(action["action_id"]), response)
         return JSONResponse(status_code=202, content=_data_response(response))
 
-    def _extract_manual_final_rank(run: Any, job: dict[str, Any]) -> int | None:
+    def _find_manual_export_row(run: Any, job: dict[str, Any]) -> dict[str, Any] | None:
         raw_export = str(getattr(run, "results_export_json", "") or "").strip()
-        if raw_export:
-            export_payload = _load_json_object(raw_export) or {}
-            export_results = export_payload.get("results")
-            if isinstance(export_results, list):
-                snapshot = job.get("source_snapshot") if isinstance(job.get("source_snapshot"), dict) else {}
-                identity_values = {
-                    str(value or "").strip()
-                    for value in (
-                        job.get("canonical_job_identity"),
-                        job.get("raw_job_fingerprint"),
-                        job.get("source_url"),
-                        job.get("job_url"),
-                        snapshot.get("canonical_job_identity"),
-                        snapshot.get("raw_job_fingerprint"),
-                        snapshot.get("job_url"),
-                        snapshot.get("url"),
-                    )
-                    if str(value or "").strip()
-                }
-                for row in export_results:
-                    if not isinstance(row, dict):
-                        continue
-                    row_ids = {
-                        str(row.get(k) or "").strip()
-                        for k in ("canonical_job_identity", "raw_job_fingerprint", "job_url", "source_job_url")
-                        if str(row.get(k) or "").strip()
-                    }
-                    if identity_values & row_ids:
-                        export_scores = row.get("scores") if isinstance(row.get("scores"), dict) else {}
-                        if "final_rank" in export_scores:
-                            candidate_rank = export_scores.get("final_rank")
-                        elif "final_rank" in row:
-                            candidate_rank = row.get("final_rank")
-                        elif "rank" in row:
-                            candidate_rank = row.get("rank")
-                        else:
-                            candidate_rank = None
-                        if isinstance(candidate_rank, bool) or not isinstance(candidate_rank, int) or candidate_rank < 1:
-                            return None
-                        return candidate_rank
+        if not raw_export:
+            return None
+        export_payload = _load_json_object(raw_export) or {}
+        export_results = export_payload.get("results")
+        if not isinstance(export_results, list):
+            return None
+        snapshot = job.get("source_snapshot") if isinstance(job.get("source_snapshot"), dict) else {}
+        identity_values = {
+            str(value or "").strip()
+            for value in (
+                job.get("canonical_job_identity"),
+                job.get("raw_job_fingerprint"),
+                job.get("source_url"),
+                job.get("job_url"),
+                snapshot.get("canonical_job_identity"),
+                snapshot.get("raw_job_fingerprint"),
+                snapshot.get("job_url"),
+                snapshot.get("url"),
+            )
+            if str(value or "").strip()
+        }
+        for row in export_results:
+            if not isinstance(row, dict):
+                continue
+            row_ids = {
+                str(row.get(k) or "").strip()
+                for k in ("canonical_job_identity", "raw_job_fingerprint", "job_url", "source_job_url")
+                if str(row.get(k) or "").strip()
+            }
+            if identity_values & row_ids:
+                return row
+        return None
+
+    def _extract_manual_final_rank(
+        run: Any,
+        job: dict[str, Any],
+        *,
+        export_row: dict[str, Any] | None = None,
+    ) -> int | None:
+        matched_row = export_row if export_row is not None else _find_manual_export_row(run, job)
+        if isinstance(matched_row, dict):
+            export_scores = matched_row.get("scores") if isinstance(matched_row.get("scores"), dict) else {}
+            if "final_rank" in export_scores:
+                candidate_rank = export_scores.get("final_rank")
+            elif "final_rank" in matched_row:
+                candidate_rank = matched_row.get("final_rank")
+            elif "rank" in matched_row:
+                candidate_rank = matched_row.get("rank")
+            else:
+                return None
+            if isinstance(candidate_rank, bool) or not isinstance(candidate_rank, int) or candidate_rank < 1:
+                return None
+            return candidate_rank
         candidate_rank = job.get("final_rank")
         if isinstance(candidate_rank, bool) or not isinstance(candidate_rank, int) or candidate_rank < 1:
             return None
@@ -14319,9 +14333,12 @@ def create_app(
         ).strip()
         identity = str(
             job.get("canonical_job_identity")
+            or job.get("job_identity")
             or job.get("raw_job_fingerprint")
             or snapshot.get("canonical_job_identity")
+            or snapshot.get("job_identity")
             or snapshot.get("raw_job_fingerprint")
+            or job_url
             or ""
         ).strip()
         if not job_url or not identity:
@@ -14331,34 +14348,52 @@ def create_app(
                 "Job identity or source provenance is missing.",
                 action_text="Select a job with valid canonical identity and source URL.",
             )
-        score_state = normalize_score_state(job)
-        if score_state["score_status"] != "valid" or score_state["ai_score"] is None:
+        export_row = _find_manual_export_row(run, job)
+        screening_candidate = (
+            {
+                **job,
+                **(
+                    {"reject_reasons": list(export_row.get("reject_reasons") or [])}
+                    if isinstance(export_row, dict) and export_row.get("reject_reasons") and not job.get("reject_reasons")
+                    else {}
+                ),
+            }
+            if isinstance(export_row, dict)
+            else job
+        )
+        if is_confirmed_screening_excluded(screening_candidate, snapshot=snapshot):
             _fail_and_raise(
                 409,
                 "manual_cv_selection_ineligible",
-                "Job does not have a valid usable AI score.",
-                action_text="Select a validly scored ranked job outside Final Top N.",
+                "Job was excluded by confirmed Screening eligibility constraints.",
+                action_text="Select an eligible overlooked job that was not rejected by Screening.",
             )
+        score_state = normalize_score_state(job)
+        has_valid_score = score_state["score_status"] == "valid" and score_state["ai_score"] is not None
         effective_cfg = _load_run_effective_config_snapshot(run)
         final_top_n = int(
             job.get("final_top_n")
             or (effective_cfg.get("pipeline") or {}).get("final_top_n", 15)
         )
         baseline_rank = job.get("baseline_rank")
-        final_rank = _extract_manual_final_rank(run, job)
-        if final_rank is None:
+        final_rank = _extract_manual_final_rank(run, job, export_row=export_row)
+        export_scores = export_row.get("scores") if isinstance(export_row, dict) and isinstance(export_row.get("scores"), dict) else {}
+        export_has_ranked_baseline = isinstance(export_scores.get("baseline_rank"), int) and not isinstance(
+            export_scores.get("baseline_rank"), bool
+        )
+        if final_rank is None and export_has_ranked_baseline:
             _fail_and_raise(
                 409,
                 "manual_cv_rank_unavailable",
                 "Persisted authoritative final_rank is unavailable for this job.",
                 action_text="Ensure ranking completed with a persisted final_rank before manual selection.",
             )
-        if final_rank <= final_top_n:
+        if final_rank is not None and final_rank <= final_top_n:
             _fail_and_raise(
                 409,
                 "manual_cv_selection_ineligible",
-                "Only validly scored jobs ranked outside configured Final Top N can be manually started here.",
-                action_text="Use Regenerate CV for Final Top N jobs or select an outside-cutoff scored job.",
+                "Only jobs outside configured Final Top N can be manually started here.",
+                action_text="Use Regenerate CV for Final Top N jobs or select an overlooked job outside Final Top N.",
             )
         has_description = any(
             str(source.get(field) or "").strip()
@@ -14385,7 +14420,7 @@ def create_app(
         profile_payload = _load_json_object(getattr(run, "candidate_profile_json", None)) or {}
         if not any(
             profile_payload.get(key)
-            for key in ("skills", "experiences", "education", "projects", "achievements", "certifications")
+            for key in ("skills", "experiences", "experience", "education", "projects", "achievements", "certifications")
         ):
             _fail_and_raise(
                 409,
@@ -14402,6 +14437,12 @@ def create_app(
                 action_text="Use Regenerate CV or wait for the active generation or reconciliation to finish.",
             )
 
+        is_ranked_outside_top_n = bool(has_valid_score and final_rank is not None and final_rank > final_top_n)
+        persisted_baseline_rank = (
+            baseline_rank
+            if isinstance(baseline_rank, int) and not isinstance(baseline_rank, bool)
+            else final_rank
+        )
         selected_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
         manual_selection = {
             "selected": True,
@@ -14411,10 +14452,11 @@ def create_app(
             "selected_at": selected_at,
             "outside_final_top_n": True,
             "configured_final_top_n": final_top_n,
-            "baseline_rank": baseline_rank if baseline_rank is not None else final_rank,
+            "baseline_rank": persisted_baseline_rank,
             "final_rank": final_rank,
-            "ai_score": score_state["ai_score"],
-            "score_status": "valid",
+            "ai_score": score_state["ai_score"] if has_valid_score else None,
+            "score_status": score_state["score_status"] or "unscored",
+            **({"unranked": True} if not is_ranked_outside_top_n else {}),
             "action_id": action_id,
             "idempotency_key": key,
         }
@@ -14456,7 +14498,11 @@ def create_app(
                     event_id=str(uuid.uuid4()),
                     stage="cv_manual_generation_requested",
                     level="info",
-                    message=f"Manual Stage 7 CV generation queued for rank #{final_rank} job outside Top {final_top_n}",
+                    message=(
+                        f"Manual Stage 7 CV generation queued for rank #{final_rank} job outside Top {final_top_n}"
+                        if final_rank is not None
+                        else f"Manual Stage 7 CV generation queued for overlooked unranked job outside Top {final_top_n}"
+                    ),
                     created_at=datetime.datetime.now(datetime.timezone.utc),
                     payload_json=_json.dumps(
                         {

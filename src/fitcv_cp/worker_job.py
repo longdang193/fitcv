@@ -56,7 +56,7 @@ from fitcv.contracts import (
     STAGE_TRANSITION_ARTIFACTS_RUN_SCHEMA_VERSION,
     SETTINGS_USED_SCHEMA_VERSION,
 )
-from fitcv.pipeline import PipelineCancelled, run_pipeline
+from fitcv.pipeline import PipelineCancelled, is_confirmed_screening_excluded, run_pipeline
 from fitcv.ranking_contract import (
     SCORE_STATUS_VALID,
     build_ranking_cv_handoff,
@@ -87,6 +87,7 @@ from fitcv_cp.sqlite_store import (
     apply_synonym_suggestion_action,
     get_events,
     get_run,
+    get_run_job,
     get_synonym_automation_checkpoint,
     ingest_synonym_suggestions,
     list_requirement_resolutions,
@@ -816,7 +817,21 @@ def _load_ranking_cv_handoff_for_job(
             continue
         if str(item.get("canonical_job_identity") or "").strip() not in identity_values:
             continue
-        canonical = validate_ranking_cv_handoff(item)
+        try:
+            canonical = validate_ranking_cv_handoff(item)
+        except ValueError as exc:
+            if (
+                allow_outside_cutoff_export_fallback
+                and str(exc) == "ranking_cv_handoff.job_qualifiers is required"
+            ):
+                reconstructed = _reconstruct_outside_cutoff_handoff_from_export(
+                    run,
+                    job,
+                    ranking=ranking,
+                )
+                if reconstructed is not None:
+                    return reconstructed
+            raise
         if str(item.get("handoff_fingerprint") or "") != ranking_cv_handoff_sha256(canonical):
             raise ValueError("ranking_cv_handoff_fingerprint_mismatch")
         return {**canonical, "handoff_fingerprint": item["handoff_fingerprint"]}
@@ -825,11 +840,9 @@ def _load_ranking_cv_handoff_for_job(
     return None
 
 
-def _reconstruct_outside_cutoff_handoff_from_export(
+def _find_export_row_for_job(
     run: Any,
     job: dict[str, Any],
-    *,
-    ranking: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     raw_export = str(getattr(run, "results_export_json", "") or "").strip()
     export_payload = decode_json_object_or_none(raw_export) or {}
@@ -838,10 +851,9 @@ def _reconstruct_outside_cutoff_handoff_from_export(
         return None
     identity_values = {
         str(job.get(key) or "").strip()
-        for key in ("canonical_job_identity", "job_identity", "raw_job_fingerprint", "job_url", "url")
+        for key in ("canonical_job_identity", "job_identity", "raw_job_fingerprint", "job_url", "source_url", "url")
         if str(job.get(key) or "").strip()
     }
-    matched_row: dict[str, Any] | None = None
     for row in results:
         if not isinstance(row, dict):
             continue
@@ -851,8 +863,17 @@ def _reconstruct_outside_cutoff_handoff_from_export(
             if str(row.get(key) or "").strip()
         }
         if identity_values & row_identities:
-            matched_row = row
-            break
+            return row
+    return None
+
+
+def _reconstruct_outside_cutoff_handoff_from_export(
+    run: Any,
+    job: dict[str, Any],
+    *,
+    ranking: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    matched_row = _find_export_row_for_job(run, job)
     if matched_row is None:
         return None
     scores = dict(matched_row.get("scores") or {})
@@ -877,6 +898,7 @@ def _reconstruct_outside_cutoff_handoff_from_export(
     profile = decode_json_object_or_none(str(getattr(run, "candidate_profile_json", "") or "{}")) or {}
     profile_revision = str(
         profile.get("candidate_profile_revision")
+        or runtime_profile_value(profile, "candidate_profile_revision")
         or profile.get("revision")
         or runtime_profile_value(profile, "revision")
         or ""
@@ -969,7 +991,9 @@ def _run_langgraph_regeneration(
         _run_cv_workflow_generation,
     )
 
-    if ranking_cv_handoff is None:
+    target_manual = target_record.get("manual_selection")
+    is_manual_selection = isinstance(target_manual, dict) and target_manual.get("selected") is True
+    if ranking_cv_handoff is None and not is_manual_selection:
         raise ValueError("ranking_cv_handoff_missing")
     expected_run_job_id = str(run_job_id or "").strip()
     for source in (target_record, job):
@@ -984,36 +1008,39 @@ def _run_langgraph_regeneration(
     }
     if str(target_record.get("job_url") or "").strip() != str(job.get("job_url") or "").strip():
         raise ValueError("ranking_handoff_job_identity_conflict")
-    ranked_job.update(
-        {
-            "canonical_job_identity": ranking_cv_handoff.get("canonical_job_identity"),
-            "baseline_rank": ranking_cv_handoff.get("baseline_rank"),
-            "final_rank": target_record.get("final_rank") or ranking_cv_handoff.get("baseline_rank"),
-            "baseline_fit": ranking_cv_handoff.get("baseline_score"),
-            "ai_score": ranking_cv_handoff.get("baseline_score"),
-            "baseline_fit_label": target_record.get("fit_classification") or target_record.get("ranking_fit_label"),
-            "score_status": ranking_cv_handoff.get("score_status"),
-            "disposition": ranking_cv_handoff.get("disposition"),
-            "retry_eligible": ranking_cv_handoff.get("retry_eligible"),
-            "evidence_ids": ranking_cv_handoff.get("evidence_ids"),
-            "confirmed_gaps": ranking_cv_handoff.get("confirmed_gaps"),
-            "confirmed_unknowns": ranking_cv_handoff.get("confirmed_unknowns"),
-            "ranking_order_version": ranking_cv_handoff.get("ranking_order_version"),
-            "ranking_policy_version": ranking_cv_handoff.get("ranking_policy_version"),
-            "ranking_contract_version": ranking_cv_handoff.get("ranking_contract_version"),
-            "source_provenance": ranking_cv_handoff.get("source_provenance"),
-            "candidate_profile_revision": ranking_cv_handoff.get("candidate_profile_revision"),
-        }
-    )
-    if isinstance(target_record.get("manual_selection"), dict):
-        ranked_job["manual_selection"] = dict(target_record["manual_selection"])
+    if ranking_cv_handoff is not None:
+        ranked_job.update(
+            {
+                "canonical_job_identity": ranking_cv_handoff.get("canonical_job_identity"),
+                "job_qualifiers": ranking_cv_handoff.get("job_qualifiers"),
+                "baseline_rank": ranking_cv_handoff.get("baseline_rank"),
+                "final_rank": target_record.get("final_rank") or ranking_cv_handoff.get("baseline_rank"),
+                "baseline_fit": ranking_cv_handoff.get("baseline_score"),
+                "ai_score": ranking_cv_handoff.get("baseline_score"),
+                "baseline_fit_label": target_record.get("fit_classification") or target_record.get("ranking_fit_label"),
+                "score_status": ranking_cv_handoff.get("score_status"),
+                "disposition": ranking_cv_handoff.get("disposition"),
+                "retry_eligible": ranking_cv_handoff.get("retry_eligible"),
+                "evidence_ids": ranking_cv_handoff.get("evidence_ids"),
+                "confirmed_gaps": ranking_cv_handoff.get("confirmed_gaps"),
+                "confirmed_unknowns": ranking_cv_handoff.get("confirmed_unknowns"),
+                "ranking_order_version": ranking_cv_handoff.get("ranking_order_version"),
+                "ranking_policy_version": ranking_cv_handoff.get("ranking_policy_version"),
+                "ranking_contract_version": ranking_cv_handoff.get("ranking_contract_version"),
+                "source_provenance": ranking_cv_handoff.get("source_provenance"),
+                "candidate_profile_revision": ranking_cv_handoff.get("candidate_profile_revision"),
+            }
+        )
+    if is_manual_selection:
+        ranked_job["manual_selection"] = dict(target_manual)
     prepared, failures = _build_direct_cv_generation_inputs([ranked_job], profile, config)
     if failures or len(prepared) != 1:
         raise ValueError(str((failures[0] if failures else {}).get("code") or "ranking_handoff_invalid"))
     analysis = prepared[0]
-    supplied_handoff = dict(analysis.get("ranking_cv_handoff") or {})
-    if ranking_cv_handoff_sha256(supplied_handoff) != ranking_cv_handoff_sha256(ranking_cv_handoff):
-        raise ValueError("ranking_handoff_snapshot_conflict")
+    if ranking_cv_handoff is not None:
+        supplied_handoff = dict(analysis.get("ranking_cv_handoff") or {})
+        if ranking_cv_handoff_sha256(supplied_handoff) != ranking_cv_handoff_sha256(ranking_cv_handoff):
+            raise ValueError("ranking_handoff_snapshot_conflict")
     workflow_result = _run_cv_workflow_generation(
         job=dict(analysis.get("job_snapshot") or {}),
         profile=profile,
@@ -1268,8 +1295,17 @@ def _execute_single_job_stage7(
             if pdf_verified or content is None
             else "PDF render proof is missing, incomplete, or does not match the Markdown artifact."
         )
+        persisted_fit_classification = (
+            str(analysis.get("fit_classification") or "").strip().lower()
+            or (
+                fit_classification
+                if ranking_cv_handoff is not None or prior_fit_classification in {"strong", "stretch", "skip"}
+                else ""
+            )
+            or None
+        )
         review_state = _cv_review_state(
-            fit_classification=fit_classification or None,
+            fit_classification=persisted_fit_classification,
             generation_status=generation_status,
             has_content=content is not None,
         )
@@ -1326,7 +1362,7 @@ def _execute_single_job_stage7(
                 "model_id": generation.get("model") or config.get("cv_generation_model"),
                 "prompt_id": config.get("cv_generation_prompt_version") or config.get("cv_prompt_version"),
                 "schema_id": generation.get("result_contract_version"),
-                "fit_classification": fit_classification or None,
+                "fit_classification": persisted_fit_classification,
                 "cv_generation_model": generation.get("model") or config.get("cv_generation_model"),
                 "cv_prompt_version": config.get("cv_generation_prompt_version") or config.get("cv_prompt_version"),
                 "cv_schema_version": generation.get("result_contract_version"),
@@ -1382,7 +1418,7 @@ def _execute_single_job_stage7(
                     **effective_manual_selection,
                     "cv_version_id": reserved_version_id,
                 },
-                recommendation=fit_classification or None,
+                recommendation=persisted_fit_classification,
                 experience_evidence_summary=analysis.get("experience_evidence_summary") or {},
             )
         if normalized_key.startswith("requirement-resolution:"):
@@ -1644,14 +1680,25 @@ def execute_manual_cv_generation(
         del normalized_job_url
         if not normalized_reason:
             raise ValueError("manual_selection_reason_required")
-        if ranking_cv_handoff is None:
-            raise ValueError("ranking_cv_handoff_missing")
-        if str(ranking_cv_handoff.get("score_status") or "") != SCORE_STATUS_VALID:
-            raise ValueError("manual_selection_invalid_ai_score")
-        baseline_score = ranking_cv_handoff.get("baseline_score")
-        baseline_rank = ranking_cv_handoff.get("baseline_rank")
-        if baseline_score is None or isinstance(baseline_rank, bool) or not isinstance(baseline_rank, int) or baseline_rank < 1:
-            raise ValueError("manual_selection_ranking_state_invalid")
+        matched_export = _find_export_row_for_job(run, job)
+        try:
+            hydrated_job = get_run_job(run_id, run_job_id)
+        except Exception:
+            hydrated_job = None
+        screening_candidate = {
+            **(hydrated_job if isinstance(hydrated_job, dict) else {}),
+            **job,
+            **(
+                {"reject_reasons": list(matched_export.get("reject_reasons") or [])}
+                if isinstance(matched_export, dict)
+                and matched_export.get("reject_reasons")
+                and not job.get("reject_reasons")
+                else {}
+            ),
+        }
+        snapshot = screening_candidate.get("source_snapshot") if isinstance(screening_candidate.get("source_snapshot"), dict) else {}
+        if is_confirmed_screening_excluded(screening_candidate, snapshot=snapshot):
+            raise ValueError("manual_selection_screening_ineligible")
 
         accepted_snapshot_manual: dict[str, Any] = {}
         target_version_id = str(cv_version_id or "").strip()
@@ -1681,56 +1728,99 @@ def execute_manual_cv_generation(
             final_rank = snapshot_final_rank
         elif "final_rank" in job:
             final_rank = job.get("final_rank")
-        else:
-            raw_export = str(getattr(run, "results_export_json", "") or "").strip()
-            export_payload = decode_json_object_or_none(raw_export) or {}
-            export_results = export_payload.get("results")
-            matched_export: dict[str, Any] | None = None
-            if isinstance(export_results, list):
-                identity_values = {
-                    str(job.get(key) or "").strip()
-                    for key in ("canonical_job_identity", "job_identity", "raw_job_fingerprint", "job_url", "url")
-                    if str(job.get(key) or "").strip()
-                }
-                for row in export_results:
-                    if not isinstance(row, dict):
-                        continue
-                    row_ids = {
-                        str(row.get(key) or "").strip()
-                        for key in ("canonical_job_identity", "raw_job_fingerprint", "job_url", "source_job_url")
-                        if str(row.get(key) or "").strip()
-                    }
-                    if identity_values & row_ids:
-                        matched_export = row
-                        break
-            if matched_export is not None:
-                export_scores = dict(matched_export.get("scores") or {})
-                if "final_rank" in export_scores:
-                    final_rank = export_scores.get("final_rank")
-                elif "final_rank" in matched_export:
-                    final_rank = matched_export.get("final_rank")
-                elif "rank" in matched_export:
-                    final_rank = matched_export.get("rank")
-                else:
-                    final_rank = None
-            elif "final_rank" in ranking_cv_handoff:
-                final_rank = ranking_cv_handoff.get("final_rank")
+        elif matched_export is not None:
+            export_scores = dict(matched_export.get("scores") or {})
+            if "final_rank" in export_scores:
+                final_rank = export_scores.get("final_rank")
+            elif "final_rank" in matched_export:
+                final_rank = matched_export.get("final_rank")
+            elif "rank" in matched_export:
+                final_rank = matched_export.get("rank")
             else:
-                final_rank = baseline_rank
+                final_rank = None
+        elif ranking_cv_handoff is not None and "final_rank" in ranking_cv_handoff:
+            final_rank = ranking_cv_handoff.get("final_rank")
+        elif ranking_cv_handoff is not None:
+            final_rank = ranking_cv_handoff.get("baseline_rank")
+        else:
+            final_rank = None
 
-        if isinstance(final_rank, bool) or not isinstance(final_rank, int) or final_rank < 1:
-            raise ValueError("manual_selection_rank_unavailable")
-        if final_rank <= final_top_n:
-            raise ValueError("manual_selection_not_outside_cutoff")
-        persisted_baseline_rank = (
-            accepted_snapshot_manual.get("baseline_rank")
-            if isinstance(accepted_snapshot_manual.get("baseline_rank"), int)
-            and not isinstance(accepted_snapshot_manual.get("baseline_rank"), bool)
-            else job.get("baseline_rank")
-            if isinstance(job.get("baseline_rank"), int)
-            and not isinstance(job.get("baseline_rank"), bool)
-            else baseline_rank
+        if ranking_cv_handoff is not None:
+            if str(ranking_cv_handoff.get("score_status") or "") != SCORE_STATUS_VALID:
+                raise ValueError("manual_selection_invalid_ai_score")
+            baseline_score = ranking_cv_handoff.get("baseline_score")
+            baseline_rank = ranking_cv_handoff.get("baseline_rank")
+            if baseline_score is None or isinstance(baseline_rank, bool) or not isinstance(baseline_rank, int) or baseline_rank < 1:
+                raise ValueError("manual_selection_ranking_state_invalid")
+            if isinstance(final_rank, bool) or not isinstance(final_rank, int) or final_rank < 1:
+                raise ValueError("manual_selection_rank_unavailable")
+            if final_rank <= final_top_n:
+                raise ValueError("manual_selection_not_outside_cutoff")
+            persisted_baseline_rank = (
+                accepted_snapshot_manual.get("baseline_rank")
+                if isinstance(accepted_snapshot_manual.get("baseline_rank"), int)
+                and not isinstance(accepted_snapshot_manual.get("baseline_rank"), bool)
+                else job.get("baseline_rank")
+                if isinstance(job.get("baseline_rank"), int)
+                and not isinstance(job.get("baseline_rank"), bool)
+                else baseline_rank
+            )
+            manual_meta = {
+                **initial_selection,
+                **{
+                    key: value
+                    for key, value in accepted_snapshot_manual.items()
+                    if key in {"selected_at", "actor", "reason", "trigger", "selected", "outside_final_top_n"}
+                    and value is not None
+                },
+                "configured_final_top_n": final_top_n,
+                "baseline_rank": persisted_baseline_rank,
+                "final_rank": final_rank,
+                "ai_score": baseline_score,
+                "score_status": SCORE_STATUS_VALID,
+            }
+            return {
+                "run_job_id": run_job_id,
+                "job_url": str(job.get("job_url") or job_url or "").strip(),
+                "baseline_rank": persisted_baseline_rank,
+                "final_rank": final_rank,
+                "ai_score": baseline_score,
+                "baseline_fit": baseline_score,
+                "score_status": SCORE_STATUS_VALID,
+                "manual_selection": manual_meta,
+            }
+
+        url_val = str(job.get("job_url") or job.get("source_url") or job_url or "").strip()
+        canonical_id = str(
+            job.get("canonical_job_identity")
+            or job.get("job_identity")
+            or job.get("raw_job_fingerprint")
+            or snapshot.get("canonical_job_identity")
+            or snapshot.get("job_identity")
+            or snapshot.get("raw_job_fingerprint")
+            or ""
+        ).strip()
+        if not url_val or not canonical_id:
+            raise ValueError("manual_selection_identity_unavailable")
+        export_scores = dict((matched_export or {}).get("scores") or {})
+        export_has_ranked_baseline = isinstance(export_scores.get("baseline_rank"), int) and not isinstance(
+            export_scores.get("baseline_rank"), bool
         )
+        if final_rank is None and export_has_ranked_baseline:
+            raise ValueError("manual_selection_rank_unavailable")
+        if final_rank is not None:
+            if isinstance(final_rank, bool) or not isinstance(final_rank, int) or final_rank < 1:
+                raise ValueError("manual_selection_rank_unavailable")
+            if final_rank <= final_top_n:
+                raise ValueError("manual_selection_not_outside_cutoff")
+
+        score_state = normalize_score_state(job)
+        has_valid_score = score_state["score_status"] == SCORE_STATUS_VALID and score_state["ai_score"] is not None
+        raw_baseline_rank = accepted_snapshot_manual.get("baseline_rank")
+        if isinstance(raw_baseline_rank, bool) or not isinstance(raw_baseline_rank, int):
+            raw_baseline_rank = job.get("baseline_rank")
+            if isinstance(raw_baseline_rank, bool) or not isinstance(raw_baseline_rank, int):
+                raw_baseline_rank = None
         manual_meta = {
             **initial_selection,
             **{
@@ -1740,19 +1830,21 @@ def execute_manual_cv_generation(
                 and value is not None
             },
             "configured_final_top_n": final_top_n,
-            "baseline_rank": persisted_baseline_rank,
+            "baseline_rank": raw_baseline_rank,
             "final_rank": final_rank,
-            "ai_score": baseline_score,
-            "score_status": SCORE_STATUS_VALID,
+            "ai_score": score_state["ai_score"] if has_valid_score else None,
+            "score_status": score_state["score_status"] or "unscored",
+            "unranked": True,
         }
         return {
             "run_job_id": run_job_id,
-            "job_url": str(job.get("job_url") or job_url or "").strip(),
-            "baseline_rank": persisted_baseline_rank,
+            "job_url": url_val,
+            "canonical_job_identity": canonical_id,
+            "baseline_rank": raw_baseline_rank,
             "final_rank": final_rank,
-            "ai_score": baseline_score,
-            "baseline_fit": baseline_score,
-            "score_status": SCORE_STATUS_VALID,
+            "ai_score": score_state["ai_score"] if has_valid_score else None,
+            "baseline_fit": score_state["ai_score"] if has_valid_score else None,
+            "score_status": score_state["score_status"] or "unscored",
             "manual_selection": manual_meta,
         }
 

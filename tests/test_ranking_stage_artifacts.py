@@ -196,6 +196,74 @@ def test_ranking_stage_marks_incomplete_handoff_closed() -> None:
     assert block["ranking_cv_handoff"]["references"]["job-1"] is None
 
 
+@pytest.mark.parametrize(
+    ("runtime_revision", "expected_revision"),
+    [(None, "checksum:"), (7, "7")],
+)
+def test_ranking_stage_uses_runtime_revision_or_canonical_checksum_fallback(
+    runtime_revision: int | None,
+    expected_revision: str,
+) -> None:
+    row = {
+        "raw_job_fingerprint": "job-checksum-1",
+        "job_url": "https://example.test/job-checksum-1",
+        "ai_score": 0.84,
+        "baseline_fit": 0.84,
+        "baseline_rank": 1,
+        "final_rank": 1,
+        "score_status": "valid",
+        "job_qualifiers": {"title": "Applied AI Strategy Analyst"},
+        "ranking_order_version": "order-v1",
+        "ranking_policy_version": "policy-v1",
+    }
+    profile = {
+        "name": "Candidate",
+        "skills": ["Python", "Business Strategy"],
+        "projects": [{"name": "Applied AI Strategy", "summary": "Evaluated practical business use cases."}],
+        **(
+            {"_runtime_compatibility": {"candidate_profile_revision": runtime_revision}}
+            if runtime_revision is not None
+            else {}
+        ),
+    }
+
+    block = build_ranking_stage_block(
+        ranking_reached=True,
+        ai_scores=[row],
+        ranking_inputs=[row],
+        ranked=[row],
+        ranked_urls={row["job_url"]},
+        final_top_n=1,
+        ranking_fit_distribution={"strong": 1},
+        ranking_quality_metrics={},
+        ranking_reuse_metrics={},
+        ranking_prompt_provenance={
+            "prompt_id": "p", "prompt_version": "v", "template_path": "t",
+            "prompt_customized": False, "prompt_replacement_sha256": None,
+            "prompt_replacement_char_count": 0,
+        },
+        ranking_policy={"policy_version": "policy-v1"},
+        ranking_contract={"ranking_order_version": "order-v1"},
+        legacy_checkpoint_adaptation_count=0,
+        zero_weight_features=[],
+        contributing_features=["holistic_ai_fit"],
+        profile=profile,
+        config={},
+        stage_block_builder=_stage_block,
+        stage_block_not_reached_builder=lambda stage: {"stage": stage},
+        sample_rows_builder=lambda rows, builder: [built for row in rows if (built := builder(row))],
+        ranking_row_sample_builder=lambda current: {"job_url": current["job_url"]},
+        extract_job_url=lambda current: current["job_url"],
+        ai_score_model_resolver=lambda config: "model",
+        effective_preferences_resolver=lambda profile, config: {},
+    )
+
+    handoff = block["ranking_cv_handoff"]["items"][0]
+    assert block["ranking_cv_handoff"]["status"] == "complete", handoff.get("missing_fields")
+    assert handoff["candidate_profile_revision"].startswith(expected_revision)
+    assert handoff["handoff_fingerprint"]
+
+
 def test_ranking_stage_reuses_analysis_handoff_instead_of_rebuilding_it() -> None:
     row = {
         "raw_job_fingerprint": "job-1",

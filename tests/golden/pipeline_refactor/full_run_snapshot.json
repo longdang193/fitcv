@@ -10,7 +10,6 @@
     "rule_filter",
     "shortlist",
     "ranking",
-    "cv_analysis",
     "cv_generation"
   ],
   "summary_keys": [

@@ -278,3 +278,421 @@ def test_stage6_to_stage7_handoff_roundtrip_preserves_clause_coverage_and_unknow
     assert roundtrip["confirmed_unknowns"] == [{"occurrence_id": "req-u", "state": "U"}]
     assert roundtrip["clause_coverage"]["states"][0]["satisfying_child_ids"] == ["req-a"]
     assert roundtrip["clause_coverage"]["states"][0]["provenance"] == 2
+
+
+def _stage5_store():
+    return type(
+        "Store",
+        (),
+        {
+            "store_shortlist": lambda self, rows, config: None,
+            "store_shortlist_admission_ledger": lambda self, rows, diagnostics, run_id, config: None,
+        },
+    )()
+
+
+def test_rejected_stale_coverage_fields_are_shadowed_and_recomputed_preserving_history(monkeypatch) -> None:
+    from contextlib import nullcontext
+    from fitcv.contracts import build_coverage_fingerprints
+
+    monkeypatch.setattr(
+        pipeline_stage_runner,
+        "build_evidence_projection",
+        lambda profile: {"items": [{"evidence_id": "ev-current"}], "fingerprint": "projection-current"},
+    )
+
+    def fake_retrieve(profile, job, top_k, *, config=None, evidence_projection=None):
+        if job["job_url"] == "https://example.test/fresh-winner":
+            return {
+                "assessment_candidates": [
+                    {
+                        "evidence_id": "ev-fresh-win",
+                        "requirement_assessments": {
+                            "req-fresh": {
+                                "qualified_support": True,
+                                "canonical_match": True,
+                                "qualifier_status": "verified",
+                            }
+                        },
+                    }
+                ]
+            }
+        return {
+            "assessment_candidates": [
+                {
+                    "evidence_id": "ev-fresh-loss",
+                    "requirement_assessments": {
+                        "req-stale": {
+                            "qualified_support": False,
+                            "canonical_match": False,
+                            "qualifier_status": "unsupported",
+                        }
+                    },
+                }
+            ]
+        }
+
+    monkeypatch.setattr(pipeline_stage_runner, "retrieve_evidence_bundle", fake_retrieve)
+
+    config = {"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}}
+    profile = {"revision": "profile-current"}
+
+    stale_fp_job = {
+        "job_url": "https://example.test/stale-fp",
+        "requirement_occurrences": [{"occurrence_id": "req-stale", "category": "required", "source_wording": "Python"}],
+        "coverage": {
+            "states": [{"occurrence_id": "req-stale", "category": "required", "state": "S", "assessment_complete": True}],
+            "required": {"supported": 1, "partial": 0, "not_evidenced": 0, "unknown": 0, "total": 1, "ratio": 1.0, "active": True},
+            "duties": {"supported": 0, "partial": 0, "not_evidenced": 0, "unknown": 0, "total": 0, "ratio": None, "active": False},
+            "preferred": {"supported": 0, "partial": 0, "not_evidenced": 0, "unknown": 0, "total": 0, "ratio": None, "active": False},
+            "active_core_mask": {"required": True, "duties": False},
+            "assessment_complete": True,
+            "failure_derived": False,
+        },
+        "coverage_summary": {
+            "states": [{"occurrence_id": "req-stale", "category": "required", "state": "S", "assessment_complete": True}],
+            "required": {"supported": 1, "partial": 0, "total": 1, "ratio": 1.0, "active": True},
+        },
+        "requirement_coverage": [
+            {"occurrence_id": "req-stale", "requirement_id": "req-stale", "support_status": "supported", "evidence_id": "ev-old"}
+        ],
+        "coverage_fingerprints": build_coverage_fingerprints(
+            requirement_contract="requirement_occurrence_v1",
+            assessment_inputs={"job_identity": "https://example.test/stale-fp", "candidate_profile_revision": "profile-OLD"},
+            evidence_compatibility=[],
+            retrieval_policy={"strategy": "lexical_v1", "top_k": 3},
+            support_policy="requirement_aware_v1",
+        ),
+    }
+    incomplete_job = {
+        "job_url": "https://example.test/incomplete",
+        "requirement_occurrences": [{"occurrence_id": "req-stale", "category": "required", "source_wording": "Python"}],
+        "coverage_summary": {
+            "required": {"supported": 1, "total": 1, "ratio": 1.0, "active": True},
+            "assessment_complete": False,
+        },
+        "requirement_coverage": [
+            {"occurrence_id": "req-stale", "requirement_id": "req-stale", "support_status": "supported", "evidence_id": "ev-old"}
+        ],
+        "coverage_fingerprints": build_coverage_fingerprints(
+            **pipeline_stage_runner._coverage_fingerprint_components(
+                {"job_url": "https://example.test/incomplete", "requirement_occurrences": [{"occurrence_id": "req-stale", "category": "required", "source_wording": "Python"}]},
+                "https://example.test/incomplete",
+                profile,
+                {"fingerprint": "projection-current"},
+                config,
+                [{"occurrence_id": "req-stale", "requirement_id": "req-stale", "support_status": "supported", "evidence_id": "ev-old"}],
+            )
+        ),
+    }
+    failure_job = {
+        "job_url": "https://example.test/failure-derived",
+        "requirement_occurrences": [{"occurrence_id": "req-stale", "category": "required", "source_wording": "Python"}],
+        "coverage": {
+            "states": [{"occurrence_id": "req-stale", "category": "required", "state": "S", "failure_derived": True}],
+            "failure_derived": True,
+        },
+        "requirement_coverage": [
+            {"occurrence_id": "req-stale", "requirement_id": "req-stale", "support_status": "supported", "evidence_id": "ev-old", "failure_derived": True}
+        ],
+    }
+    fresh_winner = {
+        "job_url": "https://example.test/fresh-winner",
+        "requirement_occurrences": [{"occurrence_id": "req-fresh", "category": "required", "source_wording": "SQL"}],
+    }
+
+    original_stale_snapshot = dict(stale_fp_job)
+    state: dict = {}
+    admitted, *_ = pipeline_stage_runner.execute_shortlist_stage(
+        run_id="run-stale-rejection",
+        state=state,
+        profile=profile,
+        passed_jobs=[stale_fp_job, incomplete_job, failure_job, fresh_winner],
+        config=config,
+        vector_top_n=50,
+        reporter=None,
+        pipeline_store=_stage5_store(),
+        observe_span=lambda *args, **kwargs: nullcontext(),
+        set_span_attributes=lambda attributes: None,
+        run_vector_search=lambda *args, **kwargs: {},
+        materialize_scoring_shortlist=lambda rows, jobs: rows,
+        unique_job_urls=lambda rows: [],
+        raw_shortlist_anomaly_urls=lambda rows, jobs: [],
+        capacity=1,
+    )
+
+    assert [row["job_url"] for row in admitted] == ["https://example.test/fresh-winner"]
+    # Input historical dict was not mutated in place
+    assert stale_fp_job["coverage"] == original_stale_snapshot["coverage"]
+    assert stale_fp_job["coverage_summary"] == original_stale_snapshot["coverage_summary"]
+    assert stale_fp_job["requirement_coverage"] == original_stale_snapshot["requirement_coverage"]
+
+    rejections = state["shortlist_diagnostics"]["coverage_reuse_rejections"]
+    assert set(rejections) == {
+        "https://example.test/stale-fp",
+        "https://example.test/incomplete",
+        "https://example.test/failure-derived",
+    }
+    history = state["shortlist_diagnostics"]["historical_coverage_by_job"]
+    assert history["https://example.test/stale-fp"]["coverage"]["states"][0]["state"] == "S"
+    manifest_by_url = {row["job_url"]: row for row in state["shortlist_admission_manifest"]["rows"]}
+    for rejected_url in ("https://example.test/stale-fp", "https://example.test/incomplete", "https://example.test/failure-derived"):
+        assert manifest_by_url[rejected_url]["support_tier"] == "reviewed_no_support"
+        assert manifest_by_url[rejected_url]["coverage"]["states"][0]["state"] == "E"
+        assert manifest_by_url[rejected_url]["admitted"] is False
+
+
+def test_valid_current_fingerprints_and_complete_coverage_remain_reusable(monkeypatch) -> None:
+    from fitcv.contracts import build_coverage_fingerprints
+
+    monkeypatch.setattr(
+        pipeline_stage_runner,
+        "build_evidence_projection",
+        lambda profile: {"items": [{"evidence_id": "ev-1"}], "fingerprint": "projection-valid"},
+    )
+    monkeypatch.setattr(
+        pipeline_stage_runner,
+        "retrieve_evidence_bundle",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("valid coverage must be reused without retrieval")),
+    )
+
+    config = {"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}}
+    profile = {"revision": "profile-valid"}
+    evidence_items = [
+        {"occurrence_id": "req-1", "requirement_id": "req-1", "support_status": "supported", "evidence_id": "ev-1", "content_hash": "h1"}
+    ]
+    base_job = {
+        "job_url": "https://example.test/valid-reuse",
+        "requirement_occurrences": [{"occurrence_id": "req-1", "category": "required", "source_wording": "Python"}],
+        "requirement_coverage": evidence_items,
+    }
+    fingerprints = build_coverage_fingerprints(
+        **pipeline_stage_runner._coverage_fingerprint_components(
+            base_job,
+            "https://example.test/valid-reuse",
+            profile,
+            {"fingerprint": "projection-valid"},
+            config,
+            evidence_items,
+        )
+    )
+    reusable_job = {
+        **base_job,
+        "coverage_fingerprints": fingerprints,
+        "coverage": {
+            "states": [{"occurrence_id": "req-1", "category": "required", "state": "S", "assessment_complete": True, "failure_derived": False}],
+            "required": {"supported": 1, "partial": 0, "not_evidenced": 0, "unknown": 0, "total": 1, "ratio": 1.0, "active": True},
+            "duties": {"supported": 0, "partial": 0, "not_evidenced": 0, "unknown": 0, "total": 0, "ratio": None, "active": False},
+            "preferred": {"supported": 0, "partial": 0, "not_evidenced": 0, "unknown": 0, "total": 0, "ratio": None, "active": False},
+            "active_core_mask": {"required": True, "duties": False},
+            "assessment_complete": True,
+            "failure_derived": False,
+        },
+    }
+
+    state: dict = {}
+    admitted, *_ = pipeline_stage_runner._execute_requirement_aware_shortlist_stage(
+        run_id="run-valid-reuse",
+        state=state,
+        profile=profile,
+        passed_jobs=[reusable_job],
+        config=config,
+        reporter=None,
+        pipeline_store=_stage5_store(),
+        set_span_attributes=lambda attributes: None,
+    )
+
+    assert len(admitted) == 1
+    assert state["shortlist_diagnostics"]["coverage_reuse_rejections"] == {}
+    assert admitted[0]["coverage"]["required"]["supported"] == 1
+
+
+def test_active_shortlist_runner_bounded_reassessment_resolves_before_capacity(monkeypatch) -> None:
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(
+        pipeline_stage_runner,
+        "build_evidence_projection",
+        lambda profile: {"items": [{"evidence_id": "ev-1"}], "fingerprint": "projection-1"},
+    )
+
+    retrieval_calls: list[str] = []
+
+    def fake_retrieve(profile, job, top_k, *, config=None, evidence_projection=None):
+        retrieval_calls.append(job["job_url"])
+        if job["job_url"] == "https://example.test/retryable":
+            raise TimeoutError("transient timeout")
+        return {
+            "assessment_candidates": [
+                {
+                    "evidence_id": "ev-rel",
+                    "requirement_assessments": {
+                        "req-u": {"qualified_support": False, "canonical_match": False, "qualifier_status": "unverified"}
+                    },
+                }
+            ]
+        }
+
+    monkeypatch.setattr(pipeline_stage_runner, "retrieve_evidence_bundle", fake_retrieve)
+
+    reassess_calls: list[tuple[str, int]] = []
+
+    def reassess(row: dict, retryable_states: list[dict], attempt: int) -> list[dict]:
+        reassess_calls.append((row["canonical_job_identity"], attempt))
+        return [
+            {
+                "occurrence_id": "req-retry",
+                "requirement_id": "req-retry",
+                "support_status": "supported",
+                "qualifier_status": "verified",
+                "evidence_id": "ev-reassessed",
+                "evidence_revision": "rev-2",
+            }
+        ]
+
+    state: dict = {}
+    admitted, *_ = pipeline_stage_runner.execute_shortlist_stage(
+        run_id="run-reassess-resolve",
+        state=state,
+        profile={"revision": "profile-1"},
+        passed_jobs=[
+            {
+                "job_url": "https://example.test/unresolved",
+                "requirement_occurrences": [{"occurrence_id": "req-u", "category": "required", "source_wording": "Go"}],
+            },
+            {
+                "job_url": "https://example.test/retryable",
+                "requirement_occurrences": [{"occurrence_id": "req-retry", "category": "required", "source_wording": "Python"}],
+            },
+        ],
+        config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}},
+        vector_top_n=50,
+        reporter=None,
+        pipeline_store=_stage5_store(),
+        observe_span=lambda *args, **kwargs: nullcontext(),
+        set_span_attributes=lambda attributes: None,
+        run_vector_search=lambda *args, **kwargs: {},
+        materialize_scoring_shortlist=lambda rows, jobs: rows,
+        unique_job_urls=lambda rows: [],
+        raw_shortlist_anomaly_urls=lambda rows, jobs: [],
+        reassess_fn=reassess,
+        max_attempts=2,
+        capacity=1,
+    )
+
+    assert retrieval_calls == ["https://example.test/unresolved", "https://example.test/retryable"]
+    assert reassess_calls == [("https://example.test/retryable", 2)]
+    assert [row["job_url"] for row in admitted] == ["https://example.test/retryable"]
+    assert admitted[0]["support_tier"] == "positive_support"
+    assert admitted[0]["coverage"]["states"][0]["state"] == "S"
+    assert admitted[0]["stage5_evidence"][0]["evidence_id"] == "ev-reassessed"
+    assert state["shortlist_diagnostics"]["reassessment_callback_supported"] is True
+
+
+def test_active_shortlist_runner_exhausted_structural_and_no_callback_remain_u(monkeypatch) -> None:
+    monkeypatch.setattr(
+        pipeline_stage_runner,
+        "build_evidence_projection",
+        lambda profile: {"items": [], "fingerprint": "projection-1"},
+    )
+
+    retrieval_calls: list[str] = []
+
+    def fake_retrieve(profile, job, top_k, *, config=None, evidence_projection=None):
+        retrieval_calls.append(job["job_url"])
+        if job["job_url"] == "https://example.test/structural":
+            raise ValueError("malformed_requirement")
+        raise TimeoutError("transient_timeout")
+
+    monkeypatch.setattr(pipeline_stage_runner, "retrieve_evidence_bundle", fake_retrieve)
+
+    # 1) Exhausted attempts + structural failure with callback present
+    reassess_calls: list[tuple[str, int]] = []
+
+    def failing_reassess(row: dict, retryable_states: list[dict], attempt: int) -> list[dict]:
+        reassess_calls.append((row["canonical_job_identity"], attempt))
+        raise TimeoutError("still_timing_out")
+
+    jobs = [
+        {"job_url": "https://example.test/retryable-exhaust", "requirement_occurrences": [{"occurrence_id": "r1", "category": "required", "source_wording": "Python"}]},
+        {"job_url": "https://example.test/structural", "requirement_occurrences": [{"occurrence_id": "r2", "category": "required", "source_wording": "SQL"}]},
+    ]
+    state_with_cb: dict = {}
+    pipeline_stage_runner._execute_requirement_aware_shortlist_stage(
+        run_id="run-exhausted",
+        state=state_with_cb,
+        profile={"revision": "profile-1"},
+        passed_jobs=jobs,
+        config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}},
+        reporter=None,
+        pipeline_store=_stage5_store(),
+        set_span_attributes=lambda attributes: None,
+        reassess_fn=failing_reassess,
+        max_attempts=2,
+    )
+
+    assert reassess_calls == [("https://example.test/retryable-exhaust", 2)]
+    by_url = {row["job_url"]: row for row in state_with_cb["shortlist_admission_manifest"]["rows"]}
+    exhausted_state = by_url["https://example.test/retryable-exhaust"]["coverage"]["states"][0]
+    assert exhausted_state["state"] == "U"
+    assert exhausted_state["retry_eligible"] is False
+    assert exhausted_state["unknown_classification"] == "attempt_budget_exhausted"
+    structural_state = by_url["https://example.test/structural"]["coverage"]["states"][0]
+    assert structural_state["state"] == "U"
+    assert structural_state["retry_eligible"] is False
+    assert structural_state["unknown_classification"] == "non_retryable_failure"
+    assert structural_state["retry_reason"] == "ValueError"
+
+    # 2) No active-path callback: no retrieval-only retry, preserves U and failure reason
+    retrieval_calls.clear()
+    state_no_cb: dict = {}
+    pipeline_stage_runner._execute_requirement_aware_shortlist_stage(
+        run_id="run-no-cb",
+        state=state_no_cb,
+        profile={"revision": "profile-1"},
+        passed_jobs=[{"job_url": "https://example.test/no-cb", "requirement_occurrences": [{"occurrence_id": "r1", "category": "required", "source_wording": "Python"}]}],
+        config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}},
+        reporter=None,
+        pipeline_store=_stage5_store(),
+        set_span_attributes=lambda attributes: None,
+        reassess_fn=None,
+    )
+    assert retrieval_calls == ["https://example.test/no-cb"]
+    assert state_no_cb["shortlist_diagnostics"]["reassessment_callback_supported"] is False
+    no_cb_row = state_no_cb["shortlist_admission_manifest"]["rows"][0]
+    assert no_cb_row["support_tier"] == "unresolved"
+    assert no_cb_row["coverage"]["states"][0]["state"] == "U"
+    assert no_cb_row["coverage"]["states"][0]["retry_reason"] == "TimeoutError"
+    assert no_cb_row["coverage"]["assessment_complete"] is False
+
+
+def test_recall_safe_evaluation_pool_protects_student_role_from_uncertain_seniority_only() -> None:
+    student_seniority_only = {
+        "job_url": "https://example.test/working-student",
+        "title": "Working Student – AI in Strategy",
+        "experience_level": "Entry level",
+        "seniority": "senior",
+    }
+    student_confirmed_location = {
+        "job_url": "https://example.test/working-student-onsite",
+        "title": "Working Student – AI in Strategy",
+        "experience_level": "Entry level",
+        "seniority": "senior",
+    }
+    senior_role = {
+        "job_url": "https://example.test/senior-role",
+        "title": "Senior AI Architect",
+        "seniority": "senior",
+    }
+    pool = pipeline_stage_runner.build_recall_safe_evaluation_pool(
+        [student_seniority_only, student_confirmed_location, senior_role],
+        passed_jobs=[],
+        rejected_jobs=[
+            {"job_url": student_seniority_only["job_url"], "reasons": ["seniority_mismatch"]},
+            {"job_url": student_confirmed_location["job_url"], "reasons": ["seniority_mismatch", "location_type_excluded"]},
+            {"job_url": senior_role["job_url"], "reasons": ["seniority_mismatch"]},
+        ],
+    )
+
+    assert [row["job_url"] for row in pool] == ["https://example.test/working-student"]
+    assert pool[0]["evaluation_pool_reason"] == "student_role_seniority_protected"

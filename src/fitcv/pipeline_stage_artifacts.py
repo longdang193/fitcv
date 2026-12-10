@@ -17,7 +17,7 @@ lifecycle:
 
 from typing import Any, Callable, Protocol, cast
 
-from fitcv.candidate import runtime_profile_value
+from fitcv.candidate import canonical_candidate_checksum, runtime_profile_value
 from fitcv.late_stage_contract import CV_ANALYSIS_HANDOFF_CONTRACT_FAILED_STATUS
 from fitcv.ranking_contract import (
     RANKING_CV_HANDOFF_VERSION,
@@ -710,7 +710,18 @@ def build_ranking_stage_block(
         ranking_contract.get("ranking_score_contract_version")
         or RANKING_SCORE_CONTRACT_VERSION
     ).strip()
-    profile_revision = runtime_profile_value(profile, "revision") if isinstance(profile, dict) else None
+    profile_revision = (
+        runtime_profile_value(
+            profile,
+            "candidate_profile_revision",
+            runtime_profile_value(profile, "revision"),
+        )
+        if isinstance(profile, dict)
+        else None
+    )
+    if not str(profile_revision or "").strip() and isinstance(profile, dict) and profile:
+        profile_checksum = runtime_profile_value(profile, "checksum") or canonical_candidate_checksum(profile)
+        profile_revision = f"checksum:{profile_checksum}" if profile_checksum else None
 
     def _row_identity(row: dict[str, Any]) -> str:
         return str(

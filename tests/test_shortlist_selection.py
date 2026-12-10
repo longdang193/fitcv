@@ -1130,3 +1130,322 @@ def test_bounded_reassessment_does_not_loop_when_attempts_exhausted() -> None:
     assert stuck["coverage"]["states"][0]["state"] == "U"
     assert stuck["coverage"]["states"][0]["retry_reason"] == "attempt_budget_exhausted"
     assert stuck["coverage"]["states"][0]["unknown_classification"] == "attempt_budget_exhausted"
+
+
+def test_row_construction_rejects_stale_incomplete_failure_derived_and_reuses_valid() -> None:
+    from fitcv.contracts import build_coverage_fingerprints
+
+    req_occ = [{"occurrence_id": "req-1", "category": "required", "source_wording": "Python"}]
+    stale_fp = build_coverage_fingerprints(
+        requirement_contract="requirement_occurrence_v1",
+        assessment_inputs={"job_identity": "job-stale-fp", "requirements": ["OldSkill"], "requirement_occurrences": req_occ},
+        evidence_compatibility=[],
+        retrieval_policy={"strategy": "lexical_v1", "top_k": 3},
+        support_policy="requirement_aware_v1",
+    )
+    valid_fp = build_coverage_fingerprints(
+        requirement_contract="requirement_occurrence_v1",
+        assessment_inputs={"job_identity": "job-valid", "requirements": ["Python"], "requirement_occurrences": req_occ},
+        evidence_compatibility=[],
+        retrieval_policy={"strategy": "lexical_v1", "top_k": 3},
+        support_policy="requirement_aware_v1",
+    )
+
+    jobs = [
+        {
+            "job_url": "job-stale-fp",
+            "required_skills": ["Python"],
+            "requirement_occurrences": req_occ,
+            "coverage_fingerprints": stale_fp,
+            "coverage": {
+                "states": [{"occurrence_id": "req-1", "category": "required", "state": "S", "assessment_complete": True}],
+                "required": {"supported": 1, "partial": 0, "total": 1, "ratio": 1.0, "active": True},
+            },
+            "requirement_coverage": [{"occurrence_id": "req-1", "support_status": "supported", "evidence_id": "ev-old"}],
+        },
+        {
+            "job_url": "job-incomplete",
+            "requirement_occurrences": req_occ,
+            "coverage_summary": {"required": {"supported": 1, "total": 1, "ratio": 1.0, "active": True}},
+            "requirement_coverage": [{"occurrence_id": "req-1", "support_status": "supported", "evidence_id": "ev-old"}],
+        },
+        {
+            "job_url": "job-failure-derived",
+            "requirement_occurrences": req_occ,
+            "coverage": {
+                "states": [{"occurrence_id": "req-1", "category": "required", "state": "S"}],
+                "failure_derived": True,
+            },
+            "requirement_coverage": [{"occurrence_id": "req-1", "support_status": "supported", "evidence_id": "ev-old"}],
+        },
+        {
+            "job_url": "job-valid",
+            "required_skills": ["Python"],
+            "requirement_occurrences": req_occ,
+            "coverage_fingerprints": valid_fp,
+            "coverage": {
+                "states": [{"occurrence_id": "req-1", "category": "required", "state": "S", "assessment_complete": True}],
+                "required": {"supported": 1, "partial": 0, "total": 1, "ratio": 1.0, "active": True},
+                "duties": {"supported": 0, "partial": 0, "total": 0, "ratio": None, "active": False},
+                "preferred": {"supported": 0, "partial": 0, "total": 0, "ratio": None, "active": False},
+                "active_core_mask": {"required": True, "duties": False},
+            },
+        },
+    ]
+
+    rows = build_requirement_aware_rows(
+        jobs,
+        {
+            "job-stale-fp": [{"occurrence_id": "req-1", "support_status": "unsupported", "reviewed": True}],
+            "job-incomplete": [{"occurrence_id": "req-1", "support_status": "unsupported", "reviewed": True}],
+            "job-failure-derived": [{"occurrence_id": "req-1", "support_status": "unsupported", "reviewed": True}],
+        },
+    )
+    by_id = {row["canonical_job_identity"]: row for row in rows}
+
+    for rejected_id in ("job-stale-fp", "job-incomplete", "job-failure-derived"):
+        assert by_id[rejected_id]["coverage"]["states"][0]["state"] == "E"
+        assert "coverage_summary" not in by_id[rejected_id]
+        assert "requirement_coverage" not in by_id[rejected_id]
+        assert "historical_coverage" in by_id[rejected_id]
+
+    assert by_id["job-valid"]["coverage"]["states"][0]["state"] == "S"
+    assert "historical_coverage" not in by_id["job-valid"]
+
+
+def test_bounded_reassessment_stops_on_structural_exception_and_preserves_prior_evidence() -> None:
+    rows = build_requirement_aware_rows(
+        [
+            {
+                "job_url": "job-partial-retry",
+                "_assessment_complete": False,
+                "_failure_derived": True,
+                "_retry_eligible": True,
+                "_assessment_attempts": 1,
+                "requirement_occurrences": [
+                    {"occurrence_id": "r-keep", "category": "required", "source_wording": "Python"},
+                    {"occurrence_id": "r-retry", "category": "required", "source_wording": "SQL"},
+                ],
+            },
+            {
+                "job_url": "job-structural-stop",
+                "_assessment_complete": False,
+                "_failure_derived": True,
+                "_retry_eligible": True,
+                "_assessment_attempts": 1,
+                "requirement_occurrences": [
+                    {"occurrence_id": "r-struct", "category": "required", "source_wording": "Docker"},
+                ],
+            },
+        ],
+        {
+            "job-partial-retry": [
+                {"occurrence_id": "r-keep", "support_status": "supported", "evidence_id": "ev-keep"},
+                {"occurrence_id": "r-retry", "status": "assessment_failed", "provider_failure": True, "attempt_count": 1},
+            ],
+            "job-structural-stop": [
+                {"occurrence_id": "r-struct", "status": "assessment_failed", "provider_failure": True, "attempt_count": 1},
+            ],
+        },
+    )
+
+    calls: list[tuple[str, int]] = []
+
+    def reassess(row: dict, retryable_states: list[dict], attempt: int) -> list[dict]:
+        calls.append((row["canonical_job_identity"], attempt))
+        if row["canonical_job_identity"] == "job-structural-stop":
+            raise ValueError("structural_schema_mismatch")
+        return [{"occurrence_id": "r-retry", "support_status": "supported", "evidence_id": "ev-sql"}]
+
+    result = select_requirement_aware_jobs(rows, capacity=1, reassess_fn=reassess, max_attempts=3)
+    assert calls == [("job-partial-retry", 2), ("job-structural-stop", 2)]
+    assert [row["canonical_job_identity"] for row in result["admitted"]] == ["job-partial-retry"]
+    resolved_states = {s["occurrence_id"]: s for s in result["admitted"][0]["coverage"]["states"]}
+    assert resolved_states["r-keep"]["state"] == "S"
+    assert resolved_states["r-retry"]["state"] == "S"
+    structural_row = next(r for r in result["rows"] if r["canonical_job_identity"] == "job-structural-stop")
+    assert structural_row["coverage"]["states"][0]["state"] == "U"
+    assert structural_row["coverage"]["states"][0]["retry_eligible"] is False
+    assert structural_row["coverage"]["states"][0]["unknown_classification"] == "non_retryable_failure"
+
+
+def test_capacity_boundary_global_tier_order_and_positive_tier_comparison_without_weights() -> None:
+    def make(
+        identity: str,
+        *,
+        req_states: list[str],
+        duties_states: list[str] | None = None,
+    ) -> dict:
+        occurrences = [
+            {"occurrence_id": f"{identity}-r{i}", "category": "required", "source_wording": f"Req {i}"}
+            for i in range(len(req_states))
+        ]
+        evidence = []
+        for i, st in enumerate(req_states):
+            occ_id = f"{identity}-r{i}"
+            if st == "S":
+                evidence.append({"occurrence_id": occ_id, "support_status": "supported", "evidence_id": f"ev-{occ_id}"})
+            elif st == "P":
+                evidence.append({"occurrence_id": occ_id, "support_status": "transferable", "evidence_id": f"ev-{occ_id}"})
+            elif st == "E":
+                evidence.append({"occurrence_id": occ_id, "support_status": "unsupported", "reviewed": True})
+            else:
+                evidence.append({"occurrence_id": occ_id, "support_status": "relevant_unverified"})
+        if duties_states is not None:
+            for j, st in enumerate(duties_states):
+                occ_id = f"{identity}-d{j}"
+                occurrences.append({"occurrence_id": occ_id, "category": "duties", "source_wording": f"Duty {j}"})
+                if st == "S":
+                    evidence.append({"occurrence_id": occ_id, "support_status": "supported", "evidence_id": f"ev-{occ_id}", "evidence_role": "responsibility"})
+                elif st == "P":
+                    evidence.append({"occurrence_id": occ_id, "support_status": "partial", "evidence_id": f"ev-{occ_id}", "evidence_role": "responsibility"})
+                elif st == "E":
+                    evidence.append({"occurrence_id": occ_id, "support_status": "unsupported", "reviewed": True})
+                else:
+                    evidence.append({"occurrence_id": occ_id, "support_status": "relevant_unverified"})
+        return build_requirement_aware_rows(
+            [{"job_url": identity, "requirement_occurrences": occurrences}],
+            {identity: evidence},
+        )[0]
+
+    # 1. Global S/P -> U -> E ordering
+    tier_rows = [
+        make("e-job", req_states=["E"]),
+        make("u-job", req_states=["U"]),
+        make("p-job", req_states=["P"]),
+    ]
+    assert [r["canonical_job_identity"] for r in select_requirement_aware_jobs(tier_rows, capacity=2)["admitted"]] == [
+        "p-job",
+        "u-job",
+    ]
+
+    # 2. Full S is never conflated with P
+    s_vs_p = [
+        make("a-partial-only", req_states=["P"]),
+        make("z-full-only", req_states=["S"]),
+    ]
+    assert [r["canonical_job_identity"] for r in select_requirement_aware_jobs(s_vs_p, capacity=1)["admitted"]] == [
+        "z-full-only"
+    ]
+
+    # 3. Same-mask: meaningful partial/transferable + responsibility support breaks capacity tie over E
+    same_mask = [
+        make("a-no-partial", req_states=["S", "E"], duties_states=["E"]),
+        make("z-with-partial-and-duties", req_states=["S", "P"], duties_states=["P"]),
+    ]
+    same_mask_res = select_requirement_aware_jobs(same_mask, capacity=1)
+    assert [r["canonical_job_identity"] for r in same_mask_res["admitted"]] == ["z-with-partial-and-duties"]
+    assert same_mask_res["admitted"][0]["pareto_front"] == 1
+
+    # 4. Cross-mask: responsibility support lifts job when required support is tied
+    cross_mask = [
+        make("a-no-duties", req_states=["S", "E"], duties_states=None),
+        make("z-with-duties", req_states=["S", "E"], duties_states=["P"]),
+    ]
+    assert [r["canonical_job_identity"] for r in select_requirement_aware_jobs(cross_mask, capacity=1)["admitted"]] == [
+        "z-with-duties"
+    ]
+
+
+def test_truthful_states_separate_relevance_missing_reviewed_e_and_responsibility_evidence() -> None:
+    rows = build_requirement_aware_rows(
+        [
+            {
+                "job_url": "job-truthful",
+                "requirement_occurrences": [
+                    {"occurrence_id": "req-rel", "category": "required", "source_wording": "Kubernetes"},
+                    {"occurrence_id": "req-missing", "category": "required", "source_wording": "Spark"},
+                    {"occurrence_id": "req-unreviewed-e", "category": "required", "source_wording": "Scala"},
+                    {"occurrence_id": "req-reviewed-e", "category": "required", "source_wording": "Rust"},
+                    {"occurrence_id": "req-mandatory-sql", "category": "required", "source_wording": "Build predictive models"},
+                    {"occurrence_id": "dut-coord", "category": "duties", "source_wording": "Coordinate analytics"},
+                ],
+            },
+            {
+                "job_url": "job-confirmed-excluded",
+                "hard_excluded": True,
+                "legacy_exclusion_reasons": ["location_type_excluded"],
+                "requirement_occurrences": [
+                    {"occurrence_id": "req-py", "category": "required", "source_wording": "Python"},
+                ],
+            },
+        ],
+        {
+            "job-truthful": [
+                {"occurrence_id": "req-rel", "support_status": "relevant_unverified", "lexical_only": True, "evidence_id": "ev-rel"},
+                {"occurrence_id": "req-unreviewed-e", "support_status": "unsupported"},
+                {"occurrence_id": "req-reviewed-e", "support_status": "unsupported", "reviewed": True},
+                # Responsibility evidence supports duties without fabricating mandatory requirement fulfillment
+                {"occurrence_id": "dut-coord", "support_status": "supported", "evidence_id": "ev-resp", "evidence_role": "responsibility"},
+                {"source_wording": "Build predictive models", "support_status": "supported", "evidence_id": "ev-resp-only", "evidence_role": "responsibility"},
+            ],
+            "job-confirmed-excluded": [
+                {"occurrence_id": "req-py", "support_status": "supported", "evidence_id": "ev-py"},
+            ],
+        },
+    )
+
+    truthful_states = {s["occurrence_id"]: s["state"] for s in rows[0]["coverage"]["states"]}
+    assert truthful_states["req-rel"] == "U"
+    assert truthful_states["req-missing"] == "U"
+    assert truthful_states["req-unreviewed-e"] == "U"
+    assert truthful_states["req-reviewed-e"] == "E"
+    assert truthful_states["req-mandatory-sql"] == "U"
+    assert truthful_states["dut-coord"] == "S"
+
+    decision = select_requirement_aware_jobs(rows, capacity=5)
+    assert [r["canonical_job_identity"] for r in decision["admitted"]] == ["job-truthful"]
+    assert decision["non_admitted"][0]["canonical_job_identity"] == "job-confirmed-excluded"
+    assert decision["non_admitted"][0]["exclusion_reason"] == "hard_screening_exclusion"
+
+
+def test_student_entry_level_role_not_hard_rejected_for_uncertain_seniority_inference() -> None:
+    rows = build_requirement_aware_rows(
+        [
+            {
+                "job_url": "working-student-inferred-seniority",
+                "title": "Working Student – AI in Strategy",
+                "experience_level": "Entry level",
+                "seniority": "senior",
+                "hard_excluded": True,
+                "filter_disposition": "hard_exclusion",
+                "legacy_exclusion_reasons": ["seniority_mismatch"],
+                "requirement_occurrences": [
+                    {"occurrence_id": "req-ai", "category": "required", "source_wording": "AI strategy"}
+                ],
+            },
+            {
+                "job_url": "working-student-confirmed-eligibility-fail",
+                "title": "Working Student – AI in Strategy",
+                "experience_level": "Entry level",
+                "hard_excluded": True,
+                "filter_disposition": "hard_exclusion",
+                "legacy_exclusion_reasons": ["seniority_mismatch", "location_type_excluded"],
+                "requirement_occurrences": [
+                    {"occurrence_id": "req-ai", "category": "required", "source_wording": "AI strategy"}
+                ],
+            },
+            {
+                "job_url": "non-student-seniority-fail",
+                "title": "Principal Data Scientist",
+                "hard_excluded": True,
+                "filter_disposition": "hard_exclusion",
+                "legacy_exclusion_reasons": ["seniority_mismatch"],
+                "requirement_occurrences": [
+                    {"occurrence_id": "req-ai", "category": "required", "source_wording": "AI strategy"}
+                ],
+            },
+        ],
+        {
+            "working-student-inferred-seniority": [{"occurrence_id": "req-ai", "support_status": "supported", "evidence_id": "ev-1"}],
+            "working-student-confirmed-eligibility-fail": [{"occurrence_id": "req-ai", "support_status": "supported", "evidence_id": "ev-2"}],
+            "non-student-seniority-fail": [{"occurrence_id": "req-ai", "support_status": "supported", "evidence_id": "ev-3"}],
+        },
+    )
+
+    decision = select_requirement_aware_jobs(rows, capacity=5)
+    assert [r["canonical_job_identity"] for r in decision["admitted"]] == ["working-student-inferred-seniority"]
+    assert {r["canonical_job_identity"] for r in decision["non_admitted"]} == {
+        "working-student-confirmed-eligibility-fail",
+        "non-student-seniority-fail",
+    }

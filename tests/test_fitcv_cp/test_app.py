@@ -6735,6 +6735,22 @@ def test_manual_cv_generate_rejects_invalid_inputs_missing_score_and_within_cuto
         effective_settings_json=json.dumps({"pipeline": {"final_top_n": 15}}),
     )
     jobs_by_id = {
+        "job-screening-rejected": {
+            "run_id": "run-manual-2",
+            "run_job_id": "job-screening-rejected",
+            "source_url": "https://example.com/screening-rejected",
+            "ai_score": None,
+            "score_status": "unscored",
+            "baseline_rank": None,
+            "final_rank": None,
+            "final_top_n": 15,
+            "outside_final_top_n": False,
+            "stage_id": "screening",
+            "status": "rejected",
+            "reason_code": "eligibility_location_failed",
+            "evidence": {"reasons": ["eligibility_location_failed"], "eligibility_decision": "reject"},
+            "source_snapshot": {"job_url": "https://example.com/screening-rejected", "raw_job_fingerprint": "fp-sr", "description": "Valid desc"},
+        },
         "job-unscored": {
             "run_id": "run-manual-2",
             "run_job_id": "job-unscored",
@@ -6786,6 +6802,21 @@ def test_manual_cv_generate_rejects_invalid_inputs_missing_score_and_within_cuto
     }
     app.state.run_store.get_run_fn = lambda run_id: run if run_id == "run-manual-2" else None
     app.state.run_store.get_run_job_fn = lambda run_id, run_job_id: jobs_by_id.get(run_job_id)
+    app.state.run_store.reserve_idempotent_action_fn = lambda scope, key, fingerprint: {
+        "action_id": f"action-{key}",
+        "status": "queued",
+        "replayed": False,
+        "response": None,
+    }
+    captured_unscored_reservations: list[dict[str, Any]] = []
+    app.state.run_store.reserve_cv_regeneration_fn = lambda run_job_id, **kwargs: (
+        captured_unscored_reservations.append({"run_job_id": run_job_id, **kwargs})
+        or {
+            "version_id": kwargs["version_id"],
+            "run_job_id": run_job_id,
+            "generation_status": "pending",
+        }
+    )
 
     client = TestClient(app)
 
@@ -6796,12 +6827,29 @@ def test_manual_cv_generate_rejects_invalid_inputs_missing_score_and_within_cuto
     )
     assert empty_reason.status_code == 422
 
-    unscored = client.post(
-        "/runs/run-manual-2/jobs/job-unscored/cvs/actions/generate",
-        headers={"Idempotency-Key": "k2"},
+    screening_rejected = client.post(
+        "/runs/run-manual-2/jobs/job-screening-rejected/cvs/actions/generate",
+        headers={"Idempotency-Key": "k2-sr"},
         json={"reason": "Try anyway"},
     )
-    assert unscored.status_code == 409
+    assert screening_rejected.status_code == 409
+    assert screening_rejected.json()["error"]["code"] == "manual_cv_selection_ineligible"
+
+    with patch("fitcv_cp.app.enqueue_manual_cv_generation_with_job_id", return_value="queue-unscored-1"):
+        unscored = client.post(
+            "/runs/run-manual-2/jobs/job-unscored/cvs/actions/generate",
+            headers={"Idempotency-Key": "k2"},
+            json={"reason": "Overlooked unranked fit"},
+        )
+    assert unscored.status_code == 202
+    unscored_data = unscored.json()["data"]
+    assert unscored_data["manual_selection"]["selected"] is True
+    assert unscored_data["manual_selection"]["unranked"] is True
+    assert unscored_data["manual_selection"]["ai_score"] is None
+    assert unscored_data["manual_selection"]["baseline_rank"] is None
+    assert unscored_data["manual_selection"]["final_rank"] is None
+    assert unscored_data["manual_selection"]["score_status"] == "unscored"
+    assert captured_unscored_reservations[0]["input_snapshot"]["manual_selection"]["ai_score"] is None
 
     within_cutoff = client.post(
         "/runs/run-manual-2/jobs/job-top-n/cvs/actions/generate",
@@ -20912,3 +20960,144 @@ def test_ranking_projection_marks_non_valid_and_unavailable_states_not_passed() 
         included, passed, _detail = _pipeline_stage_result("ranking", {"passed": True}, projected)
         assert included is True
         assert passed is False
+
+
+def test_manual_cv_generate_sqlite_unranked_preserves_ranking_and_enforces_screening(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    from fitcv_cp import sqlite_store
+
+    sqlite_path = tmp_path / "manual-unranked.db"
+    monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(sqlite_path))
+    sqlite_store.ensure_control_plane_database(
+        sqlite_path,
+        tmp_path / "missing-candidate-profile.yaml",
+    )
+
+    app = create_app(redis_url="redis://localhost:6379/0")
+    now = datetime.datetime.now(datetime.timezone.utc)
+    export_payload = {
+        "results": [
+            {
+                "canonical_job_identity": "fp-top-1",
+                "raw_job_fingerprint": "fp-top-1",
+                "job_url": "https://example.com/top-1",
+                "scores": {"ai_score": 0.91, "score_status": "valid", "baseline_rank": 1, "final_rank": 1},
+            }
+        ]
+    }
+    run = PipelineRun(
+        run_id="run-unranked-sqlite",
+        status=RunStatus.SUCCEEDED,
+        triggered_by="admin",
+        trigger_source="web",
+        jobs_path="data/sample_jobs.json",
+        config_path=".env.yaml",
+        created_at=now,
+        candidate_profile_json=json.dumps(
+            {
+                "candidate_profile_id": "prof-1",
+                "revision": "1",
+                "skills": ["Python", "SQL"],
+                "projects": [{"name": "AI Strategy", "summary": "Built strategy evaluation pipeline."}],
+            }
+        ),
+        effective_settings_json=json.dumps({"pipeline": {"final_top_n": 10}}),
+        results_export_json=json.dumps(export_payload),
+    )
+    sqlite_store.insert_run(run)
+
+    with sqlite_store._sqlite_connection(sqlite_path) as conn:
+        conn.execute(
+            """INSERT INTO run_jobs (run_job_id, run_id, source_index, source_fingerprint, source_snapshot_json, source_url, title, current_stage_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                "job-unranked-1",
+                "run-unranked-sqlite",
+                0,
+                "fp-unranked-sqlite",
+                json.dumps(
+                    {
+                        "job_url": "https://example.com/unranked-1",
+                        "title": "Working Student - AI in Strategy",
+                        "description": "Support AI strategy initiatives with Python and research.",
+                    }
+                ),
+                "https://example.com/unranked-1",
+                "Working Student - AI in Strategy",
+                "shortlisting",
+            ),
+        )
+        conn.execute(
+            """INSERT INTO run_jobs (run_job_id, run_id, source_index, source_fingerprint, source_snapshot_json, source_url, title, current_stage_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                "job-screen-excluded-1",
+                "run-unranked-sqlite",
+                1,
+                "fp-screen-excluded",
+                json.dumps(
+                    {
+                        "job_url": "https://example.com/screen-excluded",
+                        "canonical_job_identity": "fp-screen-excluded",
+                        "raw_job_fingerprint": "fp-screen-excluded",
+                        "title": "Restricted Role",
+                        "description": "Must be fluent in Japanese.",
+                    }
+                ),
+                "https://example.com/screen-excluded",
+                "Restricted Role",
+                "screening",
+            ),
+        )
+        conn.execute(
+            """INSERT INTO run_job_stage_results (run_job_id, stage_id, status, reason_code, evidence_json)
+               VALUES (?, 'screening', 'passed', NULL, ?)""",
+            ("job-unranked-1", json.dumps({"reasons": []})),
+        )
+        conn.execute(
+            """INSERT INTO run_job_stage_results (run_job_id, stage_id, status, reason_code, evidence_json)
+               VALUES (?, 'screening', 'rejected', 'eligibility_language_failed', ?)""",
+            (
+                "job-screen-excluded-1",
+                json.dumps({"reasons": ["eligibility_language_failed"], "eligibility_decision": "reject"}),
+            ),
+        )
+        conn.commit()
+
+    client = TestClient(app)
+
+    blocked = client.post(
+        "/runs/run-unranked-sqlite/jobs/job-screen-excluded-1/cvs/actions/generate",
+        headers={"Idempotency-Key": "idem-screen-excluded"},
+        json={"reason": "Should not bypass confirmed screening exclusion"},
+    )
+    assert blocked.status_code == 409
+    assert blocked.json()["error"]["code"] == "manual_cv_selection_ineligible"
+    assert sqlite_store.list_cv_versions("job-screen-excluded-1") == []
+
+    with patch("fitcv_cp.app.enqueue_manual_cv_generation_with_job_id", return_value="queue-unranked-sqlite"):
+        ok = client.post(
+            "/runs/run-unranked-sqlite/jobs/job-unranked-1/cvs/actions/generate",
+            headers={"Idempotency-Key": "idem-unranked-sqlite"},
+            json={"reason": "Suitable interdisciplinary AI strategy role overlooked by shortlist"},
+        )
+    assert ok.status_code == 202
+    payload = ok.json()["data"]
+    assert payload["manual_selection"]["selected"] is True
+    assert payload["manual_selection"]["unranked"] is True
+    assert payload["manual_selection"]["ai_score"] is None
+    assert payload["manual_selection"]["baseline_rank"] is None
+    assert payload["manual_selection"]["final_rank"] is None
+    assert payload["manual_selection"]["score_status"] == "unscored"
+
+    versions = sqlite_store.list_cv_versions("job-unranked-1")
+    assert len(versions) == 1
+    assert versions[0]["fit_classification"] is None
+    hydrated_job = sqlite_store.get_run_job("run-unranked-sqlite", "job-unranked-1")
+    assert hydrated_job is not None
+    assert hydrated_job["ai_score"] is None
+    assert hydrated_job["final_rank"] is None
+    assert hydrated_job["manual_cv_selection"]["selected"] is True
+    assert json.loads(sqlite_store.get_run("run-unranked-sqlite").results_export_json) == export_payload

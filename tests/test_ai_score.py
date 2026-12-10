@@ -860,7 +860,10 @@ def test_ranking_request_keeps_candidate_skills_and_languages_when_facts_overflo
 
     assert '"Skill 1"' in request["request"].prompt
     assert "German" in request["request"].prompt
-    assert request["prompt_truncated"] is True
+    assert '"Data Engineer"' in request["request"].prompt
+    assert "Computer ScienceComputer Science" in request["request"].prompt
+    assert '"Certification"' in request["request"].prompt
+    assert request["prompt_truncated"] is False
     assert len(json.dumps(request["request_payload"], ensure_ascii=False)) <= ai_score_module.RANKING_REQUEST_MAX_CHARS
 
 
@@ -1214,6 +1217,43 @@ def test_score_job_uses_shared_runtime_contract() -> None:
     assert request.response_mode == "json_object"
     assert result["job_url"] == "http://test.url/1"
     assert result["ai_score"] == 0.8
+
+
+def test_execute_ranking_runtime_hands_off_the_finalized_request_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fitcv.ai_score import _execute_ranking_runtime
+    from fitcv.llm_runtime import LlmTaskRequest
+
+    route = SimpleNamespace(provider="test", base_url="https://provider.example", wire_api="responses", model="test")
+    finalized = LlmTaskRequest(
+        routing_part="ranking_ai_score",
+        prompt="exact finalized ranking prompt",
+        response_mode="json_object",
+    )
+    ranking_request = {"request": finalized, "route": route}
+    captured: dict[str, Any] = {}
+    expected_result = object()
+
+    def execute(request: Any, **kwargs: Any) -> object:
+        captured["request"] = request
+        captured.update(kwargs)
+        return expected_result
+
+    monkeypatch.setattr(ai_score_module, "execute_llm_task", execute)
+    config = {"runtime_inputs": {"system_settings_snapshot": {"maximum_attempts": 3}}}
+
+    result = _execute_ranking_runtime(
+        {"job_url": "https://example.com/job"},
+        "candidate",
+        [],
+        config,
+        ranking_request=ranking_request,
+    )
+
+    assert result is expected_result
+    assert captured["request"] is finalized
+    assert captured["request"].prompt == "exact finalized ranking prompt"
+    assert captured["resolved_route"] is route
+    assert captured["retry_policy"] == {"maximum_attempts": 3}
 
 def test_run_ai_scoring_prefers_nested_pipeline_top_n_over_legacy_flat_key() -> None:
     from fitcv.ai_score import run_ai_scoring
@@ -2119,6 +2159,235 @@ def test_ranking_request_truncation_diagnostics_identify_omitted_evidence_under_
     assert diagnostics["omitted_evidence_ids"] == request["visibility_manifest"]["evidence"]["omitted_ids"]
     assert diagnostics["selected_evidence_ids"] == request["visibility_manifest"]["evidence"]["selected_ids"]
     assert set(diagnostics["selected_evidence_ids"]).isdisjoint(set(diagnostics["omitted_evidence_ids"]))
+
+
+def test_ranking_request_reduces_optional_evidence_before_relevant_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    route = SimpleNamespace(
+        provider="openai_compatible", base_url="https://provider.example/v1", wire_api="responses",
+        model="test-model", timeout_seconds=12.0, request_start_interval_secs=0.0,
+        auth_mode="env", temperature=0.0, model_record_id="model-record", configuration_revision="configuration",
+    )
+    monkeypatch.setattr(ai_score_module, "RANKING_REQUEST_MAX_CHARS", 5_000)
+    job_requirements = {
+        "title": "Applied AI Strategy Working Student",
+        "required_skills": ["Python", "Strategy"],
+        "responsibilities": [
+            "Own the principal responsibility for AI strategy research.",
+            "Translate stakeholder needs into tested prototypes.",
+        ],
+    }
+    candidate_summary = {
+        "skills": ["Python", "Strategy"],
+        "employment": [{
+            "role": "Data Analyst",
+            "company": "Example GmbH",
+            "highlights": ["Delivered professional achievement: reduced reporting effort by 35%."],
+        }],
+        "projects": [
+            {
+                "name": "Support Triage Project",
+                "objective": "Automate support triage with grounded AI workflows.",
+                "methods": ["RAG", "offline evaluation"],
+                "achievements": ["Reached 92% routing accuracy."],
+                "business_value": "Reduced manual triage time by 45%.",
+            },
+            {
+                "name": "Strategy Evaluation Project",
+                "objective": "Evaluate AI rollout choices against business constraints.",
+                "methods": ["stakeholder analysis", "cost modeling"],
+                "achievements": ["Presented a prioritized implementation roadmap."],
+                "business_value": "Focused investment on the highest-value use cases.",
+            },
+        ],
+    }
+    evidence = [
+        {
+            "evidence_id": f"ev-{index}",
+            "title": f"Retrieved item {index}",
+            "text": ("Repeated lower-contribution retrieval detail " * 24),
+        }
+        for index in range(6)
+    ]
+    ranking_input = {
+        "job_requirements": json.dumps(job_requirements),
+        "candidate_summary": json.dumps(candidate_summary),
+        "candidate_evidence": evidence,
+    }
+
+    request = build_ranking_request(
+        {"job_url": "https://example.com/jobs/context-priority"},
+        ranking_input["candidate_summary"],
+        [],
+        {},
+        ranking_input=ranking_input,
+        resolved_route=route,
+    )
+    prompt = request["request"].prompt
+    manifest = request["visibility_manifest"]["evidence"]
+
+    assert len(json.dumps(request["request_payload"], ensure_ascii=False)) <= 5_000
+    assert request["prompt_truncated"] is True
+    assert manifest["selected_ids"]
+    assert manifest["omitted_ids"]
+    assert manifest["selected_ids"] == [f"ev-{index}" for index in range(len(manifest["selected_ids"]))]
+    for substantive_fact in (
+        "Support Triage Project",
+        "Automate support triage",
+        "offline evaluation",
+        "92% routing accuracy",
+        "Reduced manual triage time by 45%",
+        "Strategy Evaluation Project",
+        "highest-value use cases",
+        "reduced reporting effort by 35%",
+        "principal responsibility for AI strategy research",
+        "tested prototypes",
+    ):
+        assert substantive_fact in prompt
+
+
+def test_ranking_request_retains_all_selected_evidence_when_full_context_fits() -> None:
+    route = SimpleNamespace(
+        provider="openai_compatible", base_url="https://provider.example/v1", wire_api="responses",
+        model="test-model", timeout_seconds=12.0, request_start_interval_secs=0.0,
+        auth_mode="env", temperature=0.0, model_record_id="model-record", configuration_revision="configuration",
+    )
+    evidence = [
+        {"evidence_id": f"complement-{index}", "title": f"Evidence {index}", "text": f"Distinct supporting fact {index}."}
+        for index in range(5)
+    ]
+    ranking_input = {
+        "job_requirements": json.dumps({"title": "Applied AI Analyst", "responsibilities": ["Evaluate AI opportunities."]}),
+        "candidate_summary": json.dumps({"skills": ["Python"], "projects": [{"name": "Applied AI evaluation"}]}),
+        "candidate_evidence": evidence,
+    }
+
+    request = build_ranking_request(
+        {"job_url": "https://example.com/jobs/full-evidence"},
+        ranking_input["candidate_summary"],
+        [],
+        {},
+        ranking_input=ranking_input,
+        resolved_route=route,
+    )
+
+    assert request["prompt_truncated"] is False
+    assert request["visibility_manifest"]["evidence"]["selected_ids"] == [item["evidence_id"] for item in evidence]
+    assert request["visibility_manifest"]["evidence"]["omitted_ids"] == []
+    assert all(f"Distinct supporting fact {index}" in request["request"].prompt for index in range(5))
+
+
+def test_ranking_request_keeps_all_candidate_projects_when_request_fits() -> None:
+    route = SimpleNamespace(
+        provider="openai_compatible", base_url="https://provider.example/v1", wire_api="responses",
+        model="test-model", timeout_seconds=12.0, request_start_interval_secs=0.0,
+        auth_mode="env", temperature=0.0, model_record_id="model-record", configuration_revision="configuration",
+    )
+    candidate_projects = [
+        {
+            "name": f"Relevant Project {index}",
+            "objective": f"Objective {index}: preserve the source-backed product outcome. " + ("Customer outcomes " * 24),
+            "methods": [f"Method {index}A", f"Method {index}B"],
+            "achievements": [f"Achievement {index}: improved customer outcomes. " + ("Measured impact " * 12)],
+            "business_value": f"Business value {index}: measurable revenue impact. " + ("Investment value " * 12),
+        }
+        for index in range(1, 7)
+    ]
+    candidate_summary = json.dumps({"skills": ["Python"], "projects": candidate_projects})
+    ranking_input = {
+        "job_requirements": json.dumps({"title": "AI Strategy Analyst", "responsibilities": ["Own principal strategy analysis."]}),
+        "candidate_summary": candidate_summary,
+        "candidate_evidence": [
+            {"evidence_id": f"ev-{index}", "text": "Retrieved optional detail " * 8}
+            for index in range(12)
+        ],
+    }
+    request = build_ranking_request(
+        {"job_url": "https://example.com/jobs/all-projects"},
+        candidate_summary,
+        [],
+        {},
+        ranking_input=ranking_input,
+        resolved_route=route,
+    )
+
+    assert len(json.dumps(request["request_payload"], ensure_ascii=False)) <= ai_score_module.RANKING_REQUEST_MAX_CHARS
+    assert all(f"Relevant Project {index}" in request["request"].prompt for index in range(1, 7))
+
+
+def test_ranking_request_bounds_budget_reduction_variants(monkeypatch: pytest.MonkeyPatch) -> None:
+    route = SimpleNamespace(
+        provider="openai_compatible", base_url="https://provider.example/v1", wire_api="responses",
+        model="test-model", timeout_seconds=12.0, request_start_interval_secs=0.0,
+        auth_mode="env", temperature=0.0, model_record_id="model-record", configuration_revision="configuration",
+    )
+    monkeypatch.setattr(ai_score_module, "RANKING_REQUEST_MAX_CHARS", 1_000)
+    render_calls: list[list[str]] = []
+
+    def render(_job: str, _candidate: str, evidence: list[str], **_kwargs: Any) -> str:
+        render_calls.append(list(evidence))
+        return "x" * (500 + len(evidence) * 100)
+
+    monkeypatch.setattr(ai_score_module, "build_scoring_prompt", render)
+    evidence = [{"evidence_id": f"ev-{index}", "text": "relevant evidence"} for index in range(32)]
+
+    request = build_ranking_request(
+        {},
+        "candidate",
+        [],
+        {},
+        ranking_input={
+            "job_requirements": json.dumps({"title": "AI Engineer", "preferred_skills": ["Optional"]}),
+            "candidate_summary": json.dumps({"skills": ["Python"], "projects": [{"name": "Project A"}, {"name": "Project B"}]}),
+            "candidate_evidence": evidence,
+        },
+        resolved_route=route,
+    )
+
+    assert request["visibility_manifest"]["evidence"]["model_visible_count"] == 3
+    assert request["visibility_manifest"]["evidence"]["selected_ids"] == [f"ev-{index}" for index in range(3)]
+    assert len(render_calls) <= 8
+    next_payload = {
+        **request["request_payload"],
+        "prompt": "x" * (500 + 4 * 100),
+    }
+    assert len(json.dumps(next_payload, ensure_ascii=False)) > ai_score_module.RANKING_REQUEST_MAX_CHARS
+
+
+def test_ranking_request_compacts_context_only_after_full_context_zero_evidence_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    route = SimpleNamespace(
+        provider="openai_compatible", base_url="https://provider.example/v1", wire_api="responses",
+        model="test-model", timeout_seconds=12.0, request_start_interval_secs=0.0,
+        auth_mode="env", temperature=0.0, model_record_id="model-record", configuration_revision="configuration",
+    )
+    monkeypatch.setattr(ai_score_module, "RANKING_REQUEST_MAX_CHARS", 1_200)
+    render_calls: list[tuple[bool, int]] = []
+
+    def render(job: str, _candidate: str, evidence: list[str], **_kwargs: Any) -> str:
+        has_optional_context = "preferred_skills" in json.loads(job)
+        render_calls.append((has_optional_context, len(evidence)))
+        return "x" * (500 + (650 if has_optional_context else 0) + len(evidence) * 10)
+
+    monkeypatch.setattr(ai_score_module, "build_scoring_prompt", render)
+    evidence = [{"evidence_id": f"ev-{index}", "text": f"Fact {index}"} for index in range(5)]
+
+    request = build_ranking_request(
+        {},
+        "candidate",
+        [],
+        {},
+        ranking_input={
+            "job_requirements": json.dumps({"title": "AI Engineer", "preferred_skills": ["Optional"]}),
+            "candidate_summary": json.dumps({"skills": ["Python"]}),
+            "candidate_evidence": evidence,
+        },
+        resolved_route=route,
+    )
+
+    assert render_calls[:2] == [(True, 5), (True, 0)]
+    assert render_calls[2][0] is False
+    assert request["visibility_manifest"]["evidence"]["selected_ids"] == [item["evidence_id"] for item in evidence]
 
 
 def test_run_ai_scoring_scores_enrichment_fallback_with_usable_raw_jd_and_rejects_unavailable(

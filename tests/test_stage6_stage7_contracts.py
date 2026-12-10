@@ -215,7 +215,7 @@ def test_resume_matrix_legacy_fit_gate_recomputes_stage7():
         _checkpoint(analysis_status="skipped_fit_gate"), current=_current()
     )
     assert decision["status"] == "recompute"
-    assert decision["restart_boundary"] == "cv_analysis"
+    assert decision["restart_boundary"] == "cv_generation"
     assert "cv_generation" in decision["invalidated_stages"]
     assert decision["reason_code"] == "legacy_fit_gate_requires_recompute"
 
@@ -227,7 +227,7 @@ def test_resume_matrix_missing_coverage_restarts_at_shortlist():
     assert decision["status"] == "restart"
     assert decision["restart_boundary"] == "shortlist"
     assert decision["invalidated_stages"] == [
-        "shortlist", "ranking", "cv_analysis", "cv_generation"
+        "shortlist", "ranking", "cv_generation"
     ]
 
 
@@ -263,7 +263,7 @@ def test_resume_matrix_display_only_change_preserves_admission():
     )
     assert decision["status"] == "metadata_refresh"
     assert decision["worker_action"] == "preserve_admission"
-    assert decision["invalidated_stages"] == ["cv_analysis", "cv_generation"]
+    assert decision["invalidated_stages"] == ["cv_generation"]
     assert decision["reused_downstream_state"] is True
 
 

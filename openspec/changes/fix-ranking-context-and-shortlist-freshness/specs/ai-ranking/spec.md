@@ -7,16 +7,34 @@ Defines how Ranking preserves relevant job and candidate context when the serial
 ## ADDED Requirements
 
 ### Requirement: Optional evidence is reduced before relevant role and candidate context
-Ranking request reduction SHALL preserve relevant source-backed role requirements and responsibilities and relevant attributable candidate facts, including project objectives, methods, achievements, and business value, ahead of optional retrieved evidence. Substantive context MAY be compacted only after optional evidence and diagnostics have been reduced, and the final serialized request SHALL remain within the configured 25,000-character budget.
+Ranking request reduction SHALL preserve genuine source-backed job requirements and attributable candidate facts within the existing 25,000-character limit. It SHALL reduce redundant and lower-contribution optional evidence before shortening relevant context.
 
-#### Scenario: Optional evidence competes with relevant candidate and role context
-- **WHEN** a Ranking request exceeds its configured character budget while containing optional retrieved evidence and relevant candidate or role context
-- **THEN** the request builder reduces optional evidence before removing or shortening relevant candidate facts, project context, requirements, or responsibilities.
+#### Scenario: Redundant evidence competes with substantive context
+- **WHEN** the request exceeds budget and contains redundant or lower-contribution retrieved evidence alongside relevant candidate or job context
+- **THEN** the redundant or lower-contribution evidence is removed first, using existing complementary-selection priorities, while relevant projects, professional achievements, business value, and principal responsibilities remain available.
 
-#### Scenario: Context must be compacted after optional evidence is exhausted
-- **WHEN** the mandatory semantic floor and remaining relevant role and candidate context still exceed the budget after optional evidence and diagnostics are removed
-- **THEN** the request builder compacts nonessential context deterministically, retains the mandatory semantic floor, and records which context was compacted or omitted.
+#### Scenario: Remaining optional content must be reduced
+- **WHEN** the request still exceeds budget after redundant evidence is removed
+- **THEN** remaining optional evidence and optional diagnostics are reduced before relevant substantive context, reaching the existing zero-optional-evidence fallback when necessary.
 
-#### Scenario: Request content and diagnostics match the final serialization
-- **WHEN** optional evidence or substantive context is reduced to fit the budget
-- **THEN** the submitted prompt, request fingerprint, and visibility diagnostics describe the same finalized request and identify omitted or compacted content.
+#### Scenario: Substantive context exceeds budget after optional content is exhausted
+- **WHEN** genuine source-backed requirements and attributable candidate facts still exceed budget after optional evidence and diagnostics are exhausted
+- **THEN** only nonessential context is compacted deterministically; the request is not submitted over budget, and the existing budget-failure handling reports when the essential floor cannot fit.
+
+### Requirement: Ranking reuses its exact finalized request
+After a Ranking request is finalized within budget, submission, applicable retries with unchanged inputs, fingerprinting, and visibility diagnostics SHALL reuse or derive from that exact serialized request.
+
+#### Scenario: Final request is prepared for submission
+- **WHEN** request fitting has selected the final model-visible context
+- **THEN** the exact finalized serialization is reused for provider invocation and its fingerprint and diagnostics identify the same content and omissions.
+
+#### Scenario: Inputs remain unchanged across an applicable retry
+- **WHEN** a provider retry is eligible and the request inputs have not changed
+- **THEN** the retry reuses the already finalized request without repeating equivalent serialization or changing its content.
+
+### Requirement: Evidence preparation remains incremental and reuses local token estimates
+Ranking SHALL retain incremental complementary-evidence selection and reuse locally available token estimates during request preparation without adding a persistent cache service.
+
+#### Scenario: Evidence candidates are prepared for a bounded request
+- **WHEN** Ranking selects complementary evidence for a request
+- **THEN** preparation uses incremental selection and existing local token reuse, and does not exhaustively order or serialize evidence that cannot contribute to the finalized request when that work is materially avoidable.
