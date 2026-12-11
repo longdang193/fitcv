@@ -6004,6 +6004,31 @@ def test_query_runs_includes_reconciliation_projection_for_large_pages() -> None
     assert reconciliation["has_events"] is False
 
 
+def test_query_runs_projects_summary_without_hydrating_full_compatibility_json(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run = _make_run("run-summary-projection")
+    run.status = RunStatus.SUCCEEDED
+    run.completed_stages = ["ranking"]
+    run.results_export_json = json.dumps({"summary": "available"})
+    sqlite_store.insert_run(run)
+
+    def reject_full_run_hydration(_run_json: str) -> None:
+        raise AssertionError("Runs-list projection parsed the full compatibility payload")
+
+    monkeypatch.setattr(sqlite_store, "_pipeline_run_from_json", reject_full_run_hydration)
+
+    item = next(
+        item for item in sqlite_store.query_runs(view="all")["items"]
+        if item["run_id"] == run.run_id
+    )
+
+    assert item["backend_status"] == RunStatus.SUCCEEDED.value
+    assert item["capabilities"]["archive"] is True
+    assert item["debug_bundle"]["status"] == "available"
+    assert item["_reconciliation"]["completed_stages"] == ["ranking"]
+
+
 def test_query_runs_is_read_only_after_schema_initialization(monkeypatch: pytest.MonkeyPatch) -> None:
     sqlite_store.insert_run(_make_run("run-read-only"))
     statements: list[str] = []

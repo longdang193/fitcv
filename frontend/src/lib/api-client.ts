@@ -140,7 +140,10 @@ async function throwResponseError(
   throw new ApiClientError(response.status, errorCode, errorMessage, action, fieldErrors, details, retryable);
 }
 
-async function handleResponse<T>(response: Response): Promise<ApiResponse<T>> {
+async function handleResponse<T>(
+  response: Response,
+  expectsJson = true
+): Promise<ApiResponse<T>> {
   const etag = response.headers.get("ETag");
 
   if (!response.ok) {
@@ -152,10 +155,28 @@ async function handleResponse<T>(response: Response): Promise<ApiResponse<T>> {
     return { data: null as unknown as T, status: response.status, etag };
   }
 
-  const contentType = response.headers.get("content-type") || "";
+  const contentType = (response.headers.get("content-type") || "").toLowerCase();
   if (contentType.includes("application/json")) {
-    const data = (await response.json()) as T;
-    return { data, status: response.status, etag };
+    try {
+      const data = (await response.json()) as T;
+      return { data, status: response.status, etag };
+    } catch {
+      throw new ApiClientError(
+        response.status,
+        "invalid_json_response",
+        "Server returned malformed JSON."
+      );
+    }
+  }
+
+  if (expectsJson) {
+    throw new ApiClientError(
+      response.status,
+      response.redirected ? "unexpected_redirect" : "invalid_response_format",
+      response.redirected
+        ? "Request was redirected to an unexpected non-JSON page."
+        : "Server returned a non-JSON response."
+    );
   }
 
   const textData = (await response.text()) as unknown as T;
@@ -173,6 +194,11 @@ export async function apiRequest<T = unknown>(
     Accept: "application/json",
     ...headers,
   };
+  const acceptHeader = (reqHeaders.Accept || reqHeaders.accept || "").toLowerCase();
+  const expectsJson =
+    acceptHeader.includes("application/json") &&
+    !acceptHeader.includes("*/*") &&
+    !acceptHeader.includes("text/csv");
 
   if (csrf) {
     reqHeaders["X-FitCV-CSRF"] = csrf;
@@ -205,7 +231,7 @@ export async function apiRequest<T = unknown>(
   };
 
   const response = await fetch(path, fetchOptions);
-  return handleResponse<T>(response);
+  return handleResponse<T>(response, expectsJson);
 }
 
 export const apiClient = {

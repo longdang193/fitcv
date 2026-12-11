@@ -8,8 +8,10 @@ import {
   StatusBadge,
   StatusVariant,
   LoadingState,
+  ErrorState,
   Dialog,
 } from "../../components";
+import { getApiErrorMessage } from "../../lib/api-client";
 import { formatIdentifier, formatTimestamp } from "../../lib/format";
 import {
   fetchRuns as fetchRunsApi,
@@ -292,6 +294,11 @@ export const RunsListPage: React.FC<RunsListPageProps> = ({
   const [isDeletePreviewOpen, setIsDeletePreviewOpen] = useState(false);
 
   const queryIdentity = buildRunsQueryKey(view, activeSearch, page, pageSize, dateRange);
+  const [loadedQueryKey, setLoadedQueryKey] = useState<string | null>(() =>
+    initialLoading ? null : queryIdentity
+  );
+  const loadedQueryKeyRef = useRef<string | null>(initialLoading ? null : queryIdentity);
+  const hasLoadedCurrentQuery = loadedQueryKey === queryIdentity;
   const activeQueryRef = useRef(queryIdentity);
   activeQueryRef.current = queryIdentity;
 
@@ -320,25 +327,49 @@ export const RunsListPage: React.FC<RunsListPageProps> = ({
         date_range: dateRangeRef.current,
         timezone: getClientTimezone(),
       }),
-      onRequestStart: ({ showLoading }) => {
-        if (showLoading) setLoading(true);
-        setError(null);
+      onRequestStart: ({ queryKey, showLoading }) => {
+        if (queryKey !== loadedQueryKeyRef.current) {
+          loadedQueryKeyRef.current = null;
+          setLoadedQueryKey(null);
+          setRuns([]);
+          setTotalItems(0);
+          setSelectedRunIds(new Set());
+          setLoading(true);
+          setError(null);
+        } else if (showLoading) {
+          setLoading(true);
+          setError(null);
+        }
       },
-      onResponse: (data) => {
+      onResponse: (data, { queryKey }) => {
         const res = data as Awaited<ReturnType<typeof fetchRunsApi>>;
+        loadedQueryKeyRef.current = queryKey;
+        setLoadedQueryKey(queryKey);
         setRuns(res.data || []);
         setTotalItems(res.total_items || 0);
+        setError(null);
         if (res.meta) {
           if (typeof res.meta.active_count === "number") setActiveCount(res.meta.active_count);
           if (typeof res.meta.archived_count === "number") setArchivedCount(res.meta.archived_count);
         }
       },
-      onError: (err) => {
-        const error = err as { message?: string };
-        setError(error.message || "Failed to load runs.");
+      onError: (err, { queryKey }) => {
+        const isSameQuery = queryKey === loadedQueryKeyRef.current;
+        if (!isSameQuery) {
+          loadedQueryKeyRef.current = null;
+          setLoadedQueryKey(null);
+          setRuns([]);
+          setTotalItems(0);
+        }
+        setError(
+          getApiErrorMessage(
+            err,
+            isSameQuery ? "Failed to refresh runs." : "Failed to load runs."
+          )
+        );
       },
-      onSettled: ({ showLoading }) => {
-        if (showLoading) setLoading(false);
+      onSettled: () => {
+        setLoading(false);
       },
     }), [pageSize]);
 
@@ -658,9 +689,29 @@ export const RunsListPage: React.FC<RunsListPageProps> = ({
         </div>
       )}
 
-      {error && (
-        <div className="notice error" role="alert">
-          {error}
+      {error && hasLoadedCurrentQuery && (
+        <div
+          className="notice error"
+          role="alert"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+            flexWrap: "wrap",
+          }}
+        >
+          <span>{error}</span>
+          <Button
+            size="compact"
+            variant="secondary"
+            onClick={() => {
+              void loadRuns(true);
+            }}
+            disabled={loading}
+          >
+            Retry
+          </Button>
         </div>
       )}
 
@@ -708,8 +759,20 @@ export const RunsListPage: React.FC<RunsListPageProps> = ({
       </form>
 
       {/* Table */}
-      {loading && runs.length === 0 ? (
-        <LoadingState message="Loading runs..." />
+      {!hasLoadedCurrentQuery ? (
+        error && !loading ? (
+          <ErrorState
+            title="Failed to load runs"
+            message={error}
+            actionLabel="Retry"
+            onRetry={() => {
+              void loadRuns(true);
+            }}
+            retrying={loading}
+          />
+        ) : (
+          <LoadingState message="Loading runs..." />
+        )
       ) : (
         <DataTable
           columns={columns}

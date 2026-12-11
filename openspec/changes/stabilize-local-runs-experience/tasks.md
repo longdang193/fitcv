@@ -1,22 +1,31 @@
 # Tasks
 
-## 1. Run API behavior
+## 1. Run API access and admission contracts
 
-- [ ] 1.1 Separate API responses from onboarding page redirects for run list/detail/events/jobs reads; verify API tests cover incomplete onboarding, existing runs, missing runs, and structured errors.
-- [ ] 1.2 Prevent run-detail rendering from assuming a valid payload; verify frontend tests cover network failure, redirect/non-JSON response, missing required fields, retry recovery, and settled loading state.
+- [x] 1.1 Allow available run-list/detail/events/jobs reads before onboarding completion while preserving authorization; verify API tests for successful reads, genuine storage failure, unknown run, and existing authorization behavior.
+- [x] 1.2 Keep setup readiness on run writes and return its existing structured error before record creation; verify a readiness-blocked submission creates no run record and returns no HTML.
+- [x] 1.3 Make executor admission authoritative before a submission enters persisted run lifecycle; verify concurrent submissions admit at most one, only the accepted request creates a run record, rejected work causes no active-run mutation, and the busy code/status remains machine-readable.
 
-## 2. Local run submission
+## 2. Run page and submission recovery
 
-- [ ] 2.1 Ensure a busy-executor rejection cannot create or settle a pipeline run as failed; verify backend tests assert the conflict response and unchanged active-run/persisted-run state.
-- [ ] 2.2 Show clear single-slot behavior and submission progress in New Run; verify UI tests cover launch guidance, pending-submit duplicate prevention, busy response, and retry after completion.
+- [x] 2.1 Validate run-detail responses and provide an explicit retry; verify frontend tests cover network, redirect/non-JSON, missing fields, successful retry, and run-identity changes without stale data.
+- [x] 2.2 Isolate events/jobs failures and recover list initial-load, refresh, and pagination failures; verify same-run/query data retention, section/query-specific retry, and no stale data after identity changes.
+- [x] 2.3 Explain one-at-a-time, rejected-not-queued submission behavior and show existing structured busy/readiness errors; verify UI tests cover launch guidance, pending-click prevention, and retry after executor completion.
+- [x] 2.4 Handle uncertain launch responses without automatic resubmission; verify a transport-failure test settles loading, advises checking Runs before a deliberate retry, and does not issue another launch request.
 
-## 3. Runs-list responsiveness
+## 3. Runs-list performance investigation
 
-- [ ] 3.1 Measure the existing paginated Runs-list request using representative local run data and identify its dominant latency component; record workload, request timing, and evidence without assigning an unsupported SLO.
-- [ ] 3.2 Optimize only the measured dominant work in the existing request path; verify with focused API/storage tests and compare the same local request before and after.
-- [ ] 3.3 Ensure initial Runs-list failures settle loading and expose retry; verify frontend tests cover failed initial load and successful retry.
+- [x] 3.1 Measure the existing paginated Runs-list request using recorded representative local data and identify any avoidable work that materially contributes; record workload, timings, and remaining uncertainty without an unsupported SLO.
+- [x] 3.2 If measurements justify a practical low-complexity optimization, change only that work and verify focused tests plus before/after measurements preserve filtering, ordering, pagination, status, counts, and summary metadata; otherwise record the evidence and stop without speculative changes.
 
-## 4. Workflow verification
+## 4. Local workflow verification
 
-- [ ] 4.1 Exercise New Run through an accepted run and its detail page in FitCV Local; verify selected profile/input context, visible progress, and persisted run state.
-- [ ] 4.2 Reproduce onboarding-incomplete reads, busy-executor rejection, and unavailable run-list transport in the local application; verify each user-visible outcome matches the spec and record any unresolved transport cause without attribution.
+- [x] 4.1 Exercise accepted New Run submission through the Runs list and Run Details in FitCV Local; verify selected profile/input context, accepted run identity, visible progress, and persisted state.
+- [x] 4.2 Reproduce onboarding-incomplete reads, busy and competing submissions, setup-readiness rejection, uncertain submission response, and run-list transport failure; record observed outcomes and leave any unproven transport cause unattributed.
+
+## Verification Evidence
+
+- Backend: `pytest -q tests/test_fitcv_cp/test_app.py tests/test_fitcv_cp/test_local_app.py tests/test_fitcv_cp/test_sqlite_store.py` — 880 passed. The accepted-upload integration regression uses the real local API, SQLite persistence, and executor admission, with pipeline execution stubbed to avoid provider calls; it verifies the accepted run in Runs and Run Details, queued progress, selected profile provenance, and uploaded job context.
+- Frontend: `npm run typecheck` — passed; `npm test -- --run` — 33 files and 447 tests passed. These include the selected-profile/input submission, confirmed-acceptance navigation, uncertain-response recovery, and list/detail retry states.
+- Performance evidence and limits are recorded in `design.md`; results are from the actual local two-run SQLite snapshot and are not an SLO.
+- Live app note: the existing backend process was not restarted with the integrated source; the acceptance regression exercises the current source through FastAPI `TestClient`. No real pipeline/provider call was made.

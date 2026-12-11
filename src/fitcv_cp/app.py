@@ -8327,6 +8327,10 @@ def create_app(
                     "/runs",
                     "/admin/upload-trigger",
                 }
+                or (
+                    request.method.upper() == "GET"
+                    and setup_path.startswith("/runs/")
+                )
                 or (setup_path == "/settings/pipeline" and request.method.upper() == "GET")
             )
             if not allowed_before_setup and not onboarding_is_complete():
@@ -10136,52 +10140,95 @@ def create_app(
             ),
         )
         run_store = app.state.run_store
-        if (
-            run_store is not None
-            and jobs_input_json
-            and candidate_profile_source
-            and candidate_profile_source != "default_config"
-        ):
-            try:
-                parsed_run_jobs = _json.loads(jobs_input_json)
-                if not isinstance(parsed_run_jobs, list):
-                    raise ValueError("jobs_input_invalid")
-                run_store.create_run_bundle(
-                    run,
-                    input_resource={
-                        "strict_candidate_profile": True,
-                        "candidate_profile_id": candidate_profile_source,
-                        "jobs_snapshot_json": jobs_input_json,
-                        "jobs_manifest_json": jobs_input_manifest_json or "{}",
-                        "run_input_contract_version": run_input_contract_version,
-                    },
-                    jobs=[snake_case_keys(dict(job)) for job in parsed_run_jobs if isinstance(job, dict)],
-                )
-            except Exception as exc:
+        run_persisted = False
+
+        def persist_run() -> None:
+            nonlocal run_persisted
+            if (
+                run_store is not None
+                and jobs_input_json
+                and candidate_profile_source
+                and candidate_profile_source != "default_config"
+            ):
                 try:
-                    Path(jobs_path).unlink(missing_ok=True)
-                except OSError:
-                    logger.warning("failed to remove uncommitted Run jobs projection: %s", jobs_path)
-                if isinstance(exc, sqlite_store_module.CandidateProfileUnavailableError):
-                    raise ApiError(
-                        409,
-                        "candidate_profile_unavailable",
-                        "Candidate Profile is no longer available for Runs.",
-                        action="Refresh Candidate Profiles and select an Active, Succeeded profile.",
-                    ) from exc
-                raise
-        else:
-            _persist_run_initial(run, client=client)
+                    parsed_run_jobs = _json.loads(jobs_input_json)
+                    if not isinstance(parsed_run_jobs, list):
+                        raise ValueError("jobs_input_invalid")
+                    run_store.create_run_bundle(
+                        run,
+                        input_resource={
+                            "strict_candidate_profile": True,
+                            "candidate_profile_id": candidate_profile_source,
+                            "jobs_snapshot_json": jobs_input_json,
+                            "jobs_manifest_json": jobs_input_manifest_json or "{}",
+                            "run_input_contract_version": run_input_contract_version,
+                        },
+                        jobs=[snake_case_keys(dict(job)) for job in parsed_run_jobs if isinstance(job, dict)],
+                    )
+                except Exception as exc:
+                    try:
+                        Path(jobs_path).unlink(missing_ok=True)
+                    except OSError:
+                        logger.warning("failed to remove uncommitted Run jobs projection: %s", jobs_path)
+                    if isinstance(exc, sqlite_store_module.CandidateProfileUnavailableError):
+                        raise ApiError(
+                            409,
+                            "candidate_profile_unavailable",
+                            "Candidate Profile is no longer available for Runs.",
+                            action="Refresh Candidate Profiles and select an Active, Succeeded profile.",
+                        ) from exc
+                    raise
+            else:
+                _persist_run_initial(run, client=client)
+            run_persisted = True
+
         try:
-            submission = submit_run(
-                jobs_path=jobs_path,
-                config_path=config_path,
-                triggered_by=triggered_by,
-                redis_url=redis_url,
-                run_id=run_id,
-                queue_job_id=f"run:{run_id}",
+            if is_local_mode():
+                from fitcv_cp.local_app import get_local_job_executor
+
+                with get_local_job_executor().admit_after(persist_run):
+                    submission = submit_run(
+                        jobs_path=jobs_path,
+                        config_path=config_path,
+                        triggered_by=triggered_by,
+                        redis_url=redis_url,
+                        run_id=run_id,
+                        queue_job_id=f"run:{run_id}",
+                    )
+            else:
+                persist_run()
+                submission = submit_run(
+                    jobs_path=jobs_path,
+                    config_path=config_path,
+                    triggered_by=triggered_by,
+                    redis_url=redis_url,
+                    run_id=run_id,
+                    queue_job_id=f"run:{run_id}",
+                )
+        except HTTPException as exc:
+            if not run_persisted or (
+                exc.status_code == 409 and "already running a job" in str(exc.detail)
+            ):
+                raise
+            update_run_status(
+                run_id,
+                RunStatus.FAILED,
+                client=client,
+                store=run_store,
+                finished_at=datetime.datetime.now(datetime.timezone.utc),
+                error_message=str(exc),
+                error_stage="orchestration_enqueue",
             )
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "message": "Run was persisted but could not be queued. Retry from Runs.",
+                    "run_id": run_id,
+                },
+            ) from exc
         except Exception as exc:
+            if not run_persisted:
+                raise
             update_run_status(
                 run_id,
                 RunStatus.FAILED,

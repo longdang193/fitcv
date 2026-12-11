@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import React, { act } from "react";
 import { createRoot, Root } from "react-dom/client";
@@ -976,5 +978,205 @@ describe("NewRunDialog candidate profile loading and submission", () => {
     expect((formData as FormData).get("run_name")).toBe("batch");
     expect(((formData as FormData).get("jobs_file") as File)?.name).toBe("batch.json");
     expect(onSuccess).toHaveBeenCalledWith("run-upload-7");
+  });
+
+  it("explains single-run rejection semantics, selected inputs, and processing time before launch", async () => {
+    const container = setupDom();
+    vi.spyOn(apiClient, "get").mockResolvedValueOnce({
+      status: 200,
+      data: {
+        data: [makeProfile({ profile_id: "prof-guide", profile_name: "Principal Engineer", revision: 3 })],
+      },
+    } as any);
+
+    await act(async () => {
+      root = createRoot(container as any);
+      root.render(
+        React.createElement(NewRunDialog, {
+          open: true,
+          onClose: () => {},
+          onSuccess: () => {},
+          initialScanIds: ["scan-alpha", "scan-beta"],
+        })
+      );
+    });
+    await flushMountedPromises();
+
+    const text = container.textContent;
+    expect(text).toContain("one run is accepted at a time");
+    expect(text).toContain("rejected");
+    expect(text).toContain("not queued");
+    expect(text).toContain("Principal Engineer");
+    expect(text).toContain("2 selected scans");
+    expect(text).toContain("processing time");
+  });
+
+  it("uses a responsive stacked/auto-fit guidance card layout so policy copy wraps naturally", async () => {
+    const container = setupDom();
+    vi.spyOn(apiClient, "get").mockResolvedValueOnce({
+      status: 200,
+      data: {
+        data: [makeProfile({ profile_id: "prof-guide", profile_name: "Principal Engineer", revision: 3 })],
+      },
+    } as any);
+
+    await act(async () => {
+      root = createRoot(container as any);
+      root.render(
+        React.createElement(NewRunDialog, {
+          open: true,
+          onClose: () => {},
+          onSuccess: () => {},
+        })
+      );
+    });
+    await flushMountedPromises();
+
+    const dialog = container.querySelector(".new-run-dialog");
+    expect(dialog).not.toBeNull();
+
+    const guidance = container.querySelector('[data-testid="run-launch-guidance"]');
+    expect(guidance).not.toBeNull();
+    const classes = (guidance?.className || "").split(/\s+/);
+    expect(classes).toContain("notice");
+    expect(classes).toContain("info");
+    expect(classes).toContain("new-run-guidance");
+
+    const items = guidance?.querySelectorAll(".new-run-guidance-item") || [];
+    expect(items).toHaveLength(2);
+    expect(items[0].textContent).toContain("Execution policy:");
+    expect(items[1].textContent).toContain("Selected inputs & processing time:");
+    expect(items[1].style.marginTop).toBeUndefined();
+
+    const css = readFileSync(resolve(__dirname, "../styles/main.css"), "utf8");
+    expect(css).toMatch(
+      /\.new-run-dialog\s+\.new-run-guidance\s*\{[^}]*display:\s*grid;[^}]*grid-template-columns:\s*repeat\(auto-fit,\s*minmax\(min\(100%,\s*280px\),\s*1fr\)\);/s
+    );
+    expect(css).toMatch(
+      /\.new-run-dialog\s+\.new-run-guidance-item\s*\{[^}]*min-width:\s*0;[^}]*overflow-wrap:\s*break-word;/s
+    );
+  });
+
+  it("handles machine-readable busy rejection without message matching or navigating", async () => {
+    const container = setupDom();
+    const onSuccess = vi.fn();
+    const onClose = vi.fn();
+
+    vi.spyOn(apiClient, "get").mockResolvedValueOnce({
+      status: 200,
+      data: { data: [makeProfile({ profile_id: "prof-busy" })] },
+    } as any);
+
+    // Opaque message that does NOT mention "busy" or "running" so message matching cannot work
+    const postSpy = vi.spyOn(apiClient, "post").mockRejectedValueOnce(
+      new ApiClientError(409, "http_409", "Conflict from executor.")
+    );
+
+    await act(async () => {
+      root = createRoot(container as any);
+      root.render(
+        React.createElement(NewRunDialog, {
+          open: true,
+          onClose,
+          onSuccess,
+          initialScanIds: ["scan-1"],
+        })
+      );
+    });
+    await flushMountedPromises();
+
+    const launchBtn = findButtonByText(container, "Launch Run");
+    await act(async () => {
+      launchBtn!.dispatchEvent({ type: "click", bubbles: true });
+    });
+    await flushMountedPromises();
+
+    expect(postSpy).toHaveBeenCalledTimes(1);
+    expect(onSuccess).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(findButtonByText(container, "Launch Run")?.disabled).toBe(false);
+    expect(container.textContent).toContain("rejected");
+    expect(container.textContent).toContain("not queued");
+    expect(container.textContent).toContain("one run is accepted at a time");
+  });
+
+  it("never navigates on error responses that include a run_id in details and settles uncertain transport errors without auto-resubmit", async () => {
+    const container = setupDom();
+    const onSuccess = vi.fn();
+    const onClose = vi.fn();
+
+    vi.spyOn(apiClient, "get").mockResolvedValueOnce({
+      status: 200,
+      data: { data: [makeProfile({ profile_id: "prof-uncertain" })] },
+    } as any);
+
+    // 1. 503 error with run_id in details must NOT navigate to details
+    const postSpy = vi.spyOn(apiClient, "post")
+      .mockRejectedValueOnce(
+        new ApiClientError(
+          503,
+          "run_enqueue_failed",
+          "Run was created but could not be queued.",
+          "Check Runs before retrying.",
+          undefined,
+          { data: { run_id: "run-failed-enqueue" } }
+        )
+      )
+      // 2. Network transport failure must settle loading, tell user to check Runs before deliberate retry, and never auto-resubmit
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      // 3. 2xx response missing confirmed run_id must NOT navigate
+      .mockResolvedValueOnce({
+        status: 201,
+        data: { data: {} },
+      } as any);
+
+    await act(async () => {
+      root = createRoot(container as any);
+      root.render(
+        React.createElement(NewRunDialog, {
+          open: true,
+          onClose,
+          onSuccess,
+          initialScanIds: ["scan-1"],
+        })
+      );
+    });
+    await flushMountedPromises();
+
+    const launchBtn = findButtonByText(container, "Launch Run");
+    await act(async () => {
+      launchBtn!.dispatchEvent({ type: "click", bubbles: true });
+    });
+    await flushMountedPromises();
+
+    expect(postSpy).toHaveBeenCalledTimes(1);
+    expect(onSuccess).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(findButtonByText(container, "Launch Run")?.disabled).toBe(false);
+    expect(container.textContent).toContain("Check Runs");
+
+    // Deliberate second submit hits network transport error
+    await act(async () => {
+      findButtonByText(container, "Launch Run")!.dispatchEvent({ type: "click", bubbles: true });
+    });
+    await flushMountedPromises();
+
+    expect(postSpy).toHaveBeenCalledTimes(2);
+    expect(onSuccess).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(findButtonByText(container, "Launch Run")?.disabled).toBe(false);
+    expect(container.textContent).toContain("Check Runs");
+    expect(container.textContent).toContain("Failed to fetch");
+
+    // Deliberate third submit returns 201 without confirmed run_id
+    await act(async () => {
+      findButtonByText(container, "Launch Run")!.dispatchEvent({ type: "click", bubbles: true });
+    });
+    await flushMountedPromises();
+
+    expect(postSpy).toHaveBeenCalledTimes(3);
+    expect(onSuccess).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(findButtonByText(container, "Launch Run")?.disabled).toBe(false);
   });
 });
