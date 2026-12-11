@@ -5,6 +5,7 @@ import {
   StatusVariant,
   LoadingState,
   EmptyState,
+  ErrorState,
   Tabs,
   DataTable,
   TableColumn,
@@ -27,7 +28,7 @@ import {
   ProcessEventRecord,
   ScanJobItem,
 } from "./types";
-import { apiClient } from "../../lib/api-client";
+import { apiClient, getApiErrorMessage } from "../../lib/api-client";
 
 export interface ScanDetailProps {
   scanId: string;
@@ -140,7 +141,7 @@ export const ScanDetailPage: React.FC<ScanDetailProps> = ({ scanId, onBack }) =>
       })
       .catch((err: any) => {
         if (!ownsDetail() || err?.name === "AbortError") return null;
-        const message = err.message || "Failed to load scan details";
+        const message = getApiErrorMessage(err, "Failed to load scan details.");
         if (isInitial) setError(message);
         else setRefreshError(message);
         return null;
@@ -394,12 +395,22 @@ export const ScanDetailPage: React.FC<ScanDetailProps> = ({ scanId, onBack }) =>
         <Button variant="secondary" onClick={onBack} style={{ marginBottom: 16 }}>
           ← Back to Scans
         </Button>
-        <EmptyState
-          title="Scan not found"
-          description={error || "The requested scan could not be loaded."}
-          actionLabel="Go Back"
-          onAction={onBack}
-        />
+        {error ? (
+          <ErrorState
+            title="Failed to load scan"
+            message={error}
+            actionLabel="Retry"
+            onRetry={() => void loadScanData(true)}
+            retrying={loading}
+          />
+        ) : (
+          <EmptyState
+            title="Scan not found"
+            description="The requested scan could not be loaded."
+            actionLabel="Go Back"
+            onAction={onBack}
+          />
+        )}
       </div>
     );
   }

@@ -21127,12 +21127,18 @@ def test_local_run_reads_keep_json_responses_while_onboarding_is_incomplete(
     monkeypatch.setattr(local_routes, "onboarding_is_complete", lambda: False)
     client = TestClient(_app(), base_url="http://127.0.0.1:8000")
 
-    listed = client.get("/runs")
+    runs_request = (
+        "/runs?page=1&page_size=20&date_range=today"
+        "&timezone=Europe%2FBerlin"
+    )
+    listed = client.get(runs_request)
     missing = client.get("/runs/missing-during-setup")
     events = client.get("/runs/missing-during-setup/events")
     jobs = client.get("/runs/missing-during-setup/jobs")
 
-    assert listed.status_code == 200
+    assert listed.status_code == 200, (
+        f"GET {runs_request} returned {listed.status_code}: {listed.text}"
+    )
     assert listed.headers["content-type"].startswith("application/json")
     for response in (missing, events, jobs):
         assert response.status_code == 404
@@ -21180,6 +21186,52 @@ def test_local_persisted_run_detail_events_and_jobs_are_readable_during_onboardi
         assert response.headers["content-type"].startswith("application/json")
     assert detail.json()["data"]["run_id"] == run.run_id
     assert events.json()["data"][0]["event_id"] == "onboarding-readable-event"
+
+
+def test_local_run_lifecycle_actions_and_optimization_settings_are_available_during_onboarding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fitcv_cp import local_routes
+
+    monkeypatch.setenv("FITCV_LOCAL_MODE", "1")
+    monkeypatch.setattr(local_routes, "onboarding_is_complete", lambda: False)
+    app = _app()
+    now = datetime.datetime.now(datetime.timezone.utc)
+    run = PipelineRun(
+        run_id="run-lifecycle-during-onboarding",
+        status=RunStatus.SUCCEEDED,
+        triggered_by="test",
+        trigger_source="test",
+        jobs_path="jobs.json",
+        config_path="config",
+        created_at=now,
+        finished_at=now,
+    )
+    sqlite_store.insert_run(run)
+    client = TestClient(app, base_url="http://127.0.0.1:8000")
+
+    personalization_settings = client.get("/personalization")
+    optimization_page = client.get("/admin/optimization")
+    optimization_settings = client.get("/personalization/optimization")
+    # Establish the local CSRF cookie before posting lifecycle actions.
+    client.get("/runs")
+    headers = {"Origin": "http://127.0.0.1:8000"}
+    archived = client.post(
+        f"/runs/{run.run_id}/actions/archive", headers=headers
+    )
+    unarchived = client.post(
+        f"/runs/{run.run_id}/actions/unarchive", headers=headers
+    )
+
+    assert personalization_settings.status_code == 200, personalization_settings.text
+    assert personalization_settings.headers["content-type"].startswith("application/json")
+    assert optimization_page.status_code == 200, optimization_page.text
+    assert optimization_settings.status_code == 200, optimization_settings.text
+    assert optimization_settings.headers["content-type"].startswith("application/json")
+    assert archived.status_code == 200, archived.text
+    assert archived.json()["data"]["archived_at"] is not None
+    assert unarchived.status_code == 200, unarchived.text
+    assert unarchived.json()["data"]["archived_at"] is None
 
 
 def test_local_run_submission_returns_structured_readiness_error_before_persistence(

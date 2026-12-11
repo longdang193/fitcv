@@ -55,7 +55,8 @@ export class ApiClientError extends Error {
 
 export function getApiErrorMessage(error: unknown, fallback: string): string {
   if (error instanceof ApiClientError) {
-    const message = error.message?.trim();
+    const rawMessage = error.message?.trim();
+    const message = rawMessage && rawMessage.toUpperCase() !== "OK" ? rawMessage : "";
     const action = error.action?.trim();
     if (message && action) {
       const punctuatedMessage = /[.!?]$/.test(message) ? message : `${message}.`;
@@ -63,7 +64,10 @@ export function getApiErrorMessage(error: unknown, fallback: string): string {
     }
     return message || action || fallback;
   }
-  if (error instanceof Error && error.message) return error.message;
+  if (error instanceof Error && error.message) {
+    const trimmed = error.message.trim();
+    if (trimmed && trimmed.toUpperCase() !== "OK") return trimmed;
+  }
   return fallback;
 }
 
@@ -107,7 +111,9 @@ async function throwResponseError(
 ): Promise<never> {
   const { fallbackCode, fallbackMessage, allowRawText = true } = options;
   let errorCode = fallbackCode || `http_${response.status}`;
-  let errorMessage = fallbackMessage || response.statusText || `Request failed with status ${response.status}`;
+  const rawStatusText = response.statusText?.trim() || "";
+  const safeStatusText = rawStatusText && rawStatusText.toUpperCase() !== "OK" ? rawStatusText : "";
+  let errorMessage = fallbackMessage || safeStatusText || `Request failed with status ${response.status}`;
   let action: string | undefined;
   let fieldErrors: FieldError[] | undefined;
   let details: unknown;
@@ -128,8 +134,9 @@ async function throwResponseError(
         errorMessage = typeof payload.detail === "string" ? payload.detail : JSON.stringify(payload.detail);
       }
     } else if (allowRawText) {
-      const text = await response.text();
-      if (text) {
+      const text = (await response.text()).trim();
+      const isHtml = contentType.toLowerCase().includes("text/html") || /^<(?:!doctype|html)\b/i.test(text);
+      if (text && !isHtml && text.toUpperCase() !== "OK") {
         errorMessage = text;
       }
     }

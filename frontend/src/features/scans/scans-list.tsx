@@ -8,8 +8,10 @@ import {
   StatusBadge,
   StatusVariant,
   LoadingState,
+  ErrorState,
   Dialog,
 } from "../../components";
+import { getApiErrorMessage } from "../../lib/api-client";
 import { formatIdentifier, formatTimestamp } from "../../lib/format";
 import {
   fetchScans,
@@ -78,6 +80,7 @@ export const ScansListPage: React.FC<ScansListPageProps> = ({
   // Dialog States
   const [isNewScanOpen, setIsNewScanOpen] = useState(false);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [actionNoticeKind, setActionNoticeKind] = useState<"info" | "error">("info");
   const [actionInProgress, setActionInProgress] = useState(false);
 
   // Delete Preview Dialog State
@@ -124,7 +127,7 @@ export const ScansListPage: React.FC<ScansListPageProps> = ({
       }
     } catch (err: any) {
       if (!ownsRequest() || err?.name === "AbortError") return;
-      setError(err.message || "Failed to load scans");
+      setError(getApiErrorMessage(err, "Failed to load scans."));
     } finally {
       if (ownsRequest()) setLoading(false);
     }
@@ -177,6 +180,7 @@ export const ScansListPage: React.FC<ScansListPageProps> = ({
   const handleUseSelectedForRun = () => {
     const scanIds = selectedScans.filter((s) => s.capabilities.use_for_run).map((s) => s.scan_id);
     if (scanIds.length === 0) {
+      setActionNoticeKind("error");
       setActionNotice("Selected scans are not eligible for a Run.");
       return;
     }
@@ -193,10 +197,12 @@ export const ScansListPage: React.FC<ScansListPageProps> = ({
       }));
       await archiveScans(items);
       setSelectedScanIds(new Set());
+      setActionNoticeKind("info");
       setActionNotice(`Archived ${items.length} scan(s).`);
       loadScans();
     } catch (err: any) {
-      setActionNotice(`Archive failed: ${err.message}`);
+      setActionNoticeKind("error");
+      setActionNotice(`Archive failed: ${getApiErrorMessage(err, "Request failed.")}`);
     } finally {
       setActionInProgress(false);
     }
@@ -212,10 +218,12 @@ export const ScansListPage: React.FC<ScansListPageProps> = ({
       }));
       await unarchiveScans(items);
       setSelectedScanIds(new Set());
+      setActionNoticeKind("info");
       setActionNotice(`Unarchived ${items.length} scan(s).`);
       loadScans();
     } catch (err: any) {
-      setActionNotice(`Unarchive failed: ${err.message}`);
+      setActionNoticeKind("error");
+      setActionNotice(`Unarchive failed: ${getApiErrorMessage(err, "Request failed.")}`);
     } finally {
       setActionInProgress(false);
     }
@@ -229,7 +237,8 @@ export const ScansListPage: React.FC<ScansListPageProps> = ({
       setDeletePreview(preview);
       setIsDeletePreviewOpen(true);
     } catch (err: any) {
-      setActionNotice(`Delete preview failed: ${err.message}`);
+      setActionNoticeKind("error");
+      setActionNotice(`Delete preview failed: ${getApiErrorMessage(err, "Request failed.")}`);
     } finally {
       setActionInProgress(false);
     }
@@ -243,10 +252,12 @@ export const ScansListPage: React.FC<ScansListPageProps> = ({
       setIsDeletePreviewOpen(false);
       setDeletePreview(null);
       setSelectedScanIds(new Set());
+      setActionNoticeKind("info");
       setActionNotice("Selected scans deleted permanently.");
       loadScans();
     } catch (err: any) {
-      setActionNotice(`Delete failed: ${err.message}`);
+      setActionNoticeKind("error");
+      setActionNotice(`Delete failed: ${getApiErrorMessage(err, "Request failed.")}`);
     } finally {
       setActionInProgress(false);
     }
@@ -343,7 +354,11 @@ export const ScansListPage: React.FC<ScansListPageProps> = ({
       </div>
 
       {actionNotice && (
-        <div className="notice info" role="status" style={{ marginBottom: 16 }}>
+        <div
+          className={`notice ${actionNoticeKind}`}
+          role={actionNoticeKind === "error" ? "alert" : "status"}
+          style={{ marginBottom: 16 }}
+        >
           {actionNotice}
         </div>
       )}
@@ -411,17 +426,38 @@ export const ScansListPage: React.FC<ScansListPageProps> = ({
       )}
 
       {/* Main Table */}
-      {loading ? (
+      {loading && scans.length === 0 ? (
         <LoadingState message="Loading scans..." />
-      ) : error ? (
-        <div className="notice error" role="alert">
-          {error}{" "}
-          <Button size="compact" variant="secondary" onClick={loadScans}>
-            Retry
-          </Button>
-        </div>
+      ) : error && scans.length === 0 ? (
+        <ErrorState
+          title="Failed to load scans"
+          message={error}
+          actionLabel="Retry"
+          onRetry={() => void loadScans()}
+          retrying={loading}
+        />
       ) : (
-        <DataTable
+        <>
+          {error && (
+            <div
+              className="notice error"
+              role="alert"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 12,
+                flexWrap: "wrap",
+                marginBottom: 16,
+              }}
+            >
+              <span>{error}</span>
+              <Button size="compact" variant="secondary" onClick={() => void loadScans()} disabled={loading}>
+                Retry
+              </Button>
+            </div>
+          )}
+          <DataTable
           columns={columns}
           data={scans}
           keyField="scan_id"
@@ -459,6 +495,7 @@ export const ScansListPage: React.FC<ScansListPageProps> = ({
               : "No archived scans."
           }
         />
+        </>
       )}
 
       {/* New Scan Dialog */}
