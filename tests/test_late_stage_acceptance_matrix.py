@@ -85,22 +85,22 @@ def test_technical_failure_flag_blocks_strict_submission_clearance():
         (
             "page_fit_failure",
             _accepted_row(page_fit_status="failed"),
-            "blocked",
-            "page_fit",
+            "eligible",
+            None,
             "accepted",
         ),
         (
             "conversion_failure",
             _accepted_row(pdf_artifact="failed"),
-            "blocked",
-            "pdf_artifact",
+            "eligible",
+            None,
             "accepted",
         ),
         (
             "corrupt_pdf",
             _accepted_row(diagnostics={"diagnostics": [_diagnostic("pdf_render_failed")]}),
-            "blocked",
-            "diagnostic",
+            "eligible",
+            None,
             "accepted",
         ),
         (

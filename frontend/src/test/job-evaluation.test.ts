@@ -218,4 +218,16 @@ describe("job evaluation slice and api", () => {
     expect(markup).toContain('role="status"');
     expect(markup).toContain('aria-live="polite"');
   });
+
+  it("never renders non-valid score or unresolved lifecycle states as passed", () => {
+    for (const [item, expectedLabel] of [
+      [{ status: "passed", outcome_code: "shortlisted_not_scored", score_status: "unscored" }, "Shortlisted not scored"],
+      [{ status: "passed", outcome_code: "ranking_unavailable", score_status: "unscored" }, "Ranking unavailable"],
+      [{ status: "passed", latest_cv_attempt_status: "lifecycle_unresolved", lifecycle_unresolved: true }, "Lifecycle persistence unresolved"],
+    ] as const) {
+      const markup = renderToStaticMarkup(React.createElement(PipelineOutcome, { item }));
+      expect(markup).toContain(expectedLabel);
+      expect(markup).not.toContain(">Passed<");
+    }
+  });
 });

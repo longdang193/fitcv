@@ -115,6 +115,10 @@ def test_save_setting_persists_sqlite_row() -> None:
 
     assert result["pipeline.final_top_n"] == 5
 
+def test_cv_workflow_max_rounds_setting_persists():
+    save_setting("cv.workflow.max_rounds", 5, updated_by="admin")
+    assert load_active_settings()["cv.workflow.max_rounds"] == 5
+
 
 def test_load_active_settings_returns_latest_per_key() -> None:
     """@proves settings_system.sqlite-backed-pipeline-settings-store"""

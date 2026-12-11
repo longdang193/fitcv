@@ -72,6 +72,7 @@ export interface RequestOptions extends Omit<RequestInit, "body"> {
   idempotencyKey?: string;
   ifMatch?: string;
   ifNoneMatch?: string;
+  filenameTransform?: (resolvedFilename: string) => string;
   headers?: Record<string, string>;
 }
 
@@ -96,42 +97,54 @@ export function getCsrfToken(): string {
   return match ? decodeURIComponent(match[1]) : "";
 }
 
+async function throwResponseError(
+  response: Response,
+  options: {
+    fallbackCode?: string;
+    fallbackMessage?: string;
+    allowRawText?: boolean;
+  } = {}
+): Promise<never> {
+  const { fallbackCode, fallbackMessage, allowRawText = true } = options;
+  let errorCode = fallbackCode || `http_${response.status}`;
+  let errorMessage = fallbackMessage || response.statusText || `Request failed with status ${response.status}`;
+  let action: string | undefined;
+  let fieldErrors: FieldError[] | undefined;
+  let details: unknown;
+  let retryable: boolean | undefined;
+
+  try {
+    const contentType = response.headers.get("content-type") || "";
+    if (contentType.includes("application/json")) {
+      const payload = (await response.json()) as ApiErrorPayload | { detail?: unknown };
+      if ("error" in payload && payload.error) {
+        errorCode = payload.error.code || errorCode;
+        errorMessage = payload.error.message || errorMessage;
+        action = payload.error.action;
+        fieldErrors = payload.error.field_errors;
+        details = payload.error.details;
+        retryable = payload.error.retryable;
+      } else if (allowRawText && "detail" in payload) {
+        errorMessage = typeof payload.detail === "string" ? payload.detail : JSON.stringify(payload.detail);
+      }
+    } else if (allowRawText) {
+      const text = await response.text();
+      if (text) {
+        errorMessage = text;
+      }
+    }
+  } catch {
+    // Body parse failure; retain fallback message
+  }
+
+  throw new ApiClientError(response.status, errorCode, errorMessage, action, fieldErrors, details, retryable);
+}
+
 async function handleResponse<T>(response: Response): Promise<ApiResponse<T>> {
   const etag = response.headers.get("ETag");
 
   if (!response.ok) {
-    let errorCode = `http_${response.status}`;
-    let errorMessage = response.statusText || `Request failed with status ${response.status}`;
-    let action: string | undefined;
-    let fieldErrors: FieldError[] | undefined;
-    let details: unknown;
-    let retryable: boolean | undefined;
-
-    try {
-      const contentType = response.headers.get("content-type") || "";
-      if (contentType.includes("application/json")) {
-        const payload = (await response.json()) as ApiErrorPayload | { detail?: unknown };
-        if ("error" in payload && payload.error) {
-          errorCode = payload.error.code || errorCode;
-          errorMessage = payload.error.message || errorMessage;
-          action = payload.error.action;
-          fieldErrors = payload.error.field_errors;
-          details = payload.error.details;
-          retryable = payload.error.retryable;
-        } else if ("detail" in payload) {
-          errorMessage = typeof payload.detail === "string" ? payload.detail : JSON.stringify(payload.detail);
-        }
-      } else {
-        const text = await response.text();
-        if (text) {
-          errorMessage = text;
-        }
-      }
-    } catch {
-      // Body parse failure; retain statusText
-    }
-
-    throw new ApiClientError(response.status, errorCode, errorMessage, action, fieldErrors, details, retryable);
+    return throwResponseError(response);
   }
 
   // 204 No Content
@@ -153,7 +166,7 @@ export async function apiRequest<T = unknown>(
   path: string,
   options: RequestOptions = {}
 ): Promise<ApiResponse<T>> {
-  const { body, idempotencyKey, ifMatch, ifNoneMatch, headers = {}, ...rest } = options;
+  const { body, idempotencyKey, ifMatch, ifNoneMatch, filenameTransform: _filenameTransform, headers = {}, ...rest } = options;
 
   const csrf = getCsrfToken();
   const reqHeaders: Record<string, string> = {
@@ -241,6 +254,7 @@ export const apiClient = {
       idempotencyKey,
       ifMatch,
       ifNoneMatch,
+      filenameTransform,
       headers: extraHeaders = {},
       method = "GET",
       ...rest
@@ -270,7 +284,11 @@ export const apiClient = {
       body: finalBody,
     });
     if (!res.ok) {
-      throw new ApiClientError(res.status, `download_failed`, `Failed to download file: ${res.statusText}`);
+      await throwResponseError(res, {
+        fallbackCode: "download_failed",
+        fallbackMessage: `Failed to download file: ${res.statusText}`,
+        allowRawText: false,
+      });
     }
 
     const blob = await res.blob();
@@ -281,6 +299,9 @@ export const apiClient = {
       if (match && match[1]) {
         filename = match[1].replace(/['"]/g, "");
       }
+    }
+    if (filenameTransform) {
+      filename = filenameTransform(filename);
     }
 
     if (typeof window !== "undefined" && typeof document !== "undefined") {

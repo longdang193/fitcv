@@ -1,12 +1,19 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import { Dialog, Button, Field, LoadingState } from "../../components";
 import { fetchProfiles } from "../candidate-profile/api";
 import { CandidateProfile } from "../candidate-profile/types";
 import { RunSourceSelectionDialog } from "../scans/run-source-selection";
 import { triggerRun, generateIdempotencyKey } from "./api";
-import { ApiClientError } from "../../lib/api-client";
+import { ApiClientError, getApiErrorMessage } from "../../lib/api-client";
 
 export const PROVIDER_SETTINGS_HREF = "/app#/settings/providers";
+const EMPTY_SCAN_IDS: string[] = [];
+
+export type ProfileLoadStatus = "idle" | "loading" | "success" | "error";
+
+export function filterEligibleRunProfiles(profiles: CandidateProfile[]): CandidateProfile[] {
+  return profiles.filter((profile) => profile?.capabilities?.use_for_run === true);
+}
 
 export interface RunErrorActionProps {
   code: string | null;
@@ -38,12 +45,17 @@ export const NewRunDialog: React.FC<NewRunDialogProps> = ({
   open,
   onClose,
   onSuccess,
-  initialScanIds = [],
+  initialScanIds = EMPTY_SCAN_IDS,
 }) => {
   // Profiles
   const [profiles, setProfiles] = useState<CandidateProfile[]>([]);
-  const [loadingProfiles, setLoadingProfiles] = useState(false);
+  const [profileLoadStatus, setProfileLoadStatus] = useState<ProfileLoadStatus>("idle");
+  const [profilesError, setProfilesError] = useState<string | null>(null);
   const [selectedProfileId, setSelectedProfileId] = useState<string>("");
+  const profilesRequestRef = useRef({ id: 0, controller: null as AbortController | null });
+  const initialScanIdsRef = useRef<string[]>(initialScanIds);
+  initialScanIdsRef.current = initialScanIds;
+  const initialScanIdsKey = initialScanIds.join("\u0000");
 
   // Input source mode
   const [sourceMode, setSourceMode] = useState<SourceMode>("upload");
@@ -65,38 +77,92 @@ export const NewRunDialog: React.FC<NewRunDialogProps> = ({
   const [errorAction, setErrorAction] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
 
-  useEffect(() => {
-    if (open) {
-      setError(null);
-      setErrorCode(null);
-      setErrorAction(null);
-      setFieldErrors({});
-      setSubmitting(false);
-      setFile(null);
-      setSelectedScanIds([...initialScanIds]);
-      setRunName("");
-      setSourceMode(initialScanIds.length > 0 ? "scans" : "upload");
+  const isCurrentRequest = (request: { id: number }, id: number) => request.id === id;
 
-      // Load active profiles
-      setLoadingProfiles(true);
-      fetchProfiles({ view: "active", page: 1, page_size: 50 })
-        .then((res) => {
-          const list = res.data || [];
-          setProfiles(list);
-          if (list.length > 0) {
-            setSelectedProfileId(list[0].profile_id);
-          } else {
-            setSelectedProfileId("");
-          }
-        })
-        .catch((err) => {
-          setError(err.message || "Failed to load candidate profiles.");
-        })
-        .finally(() => {
-          setLoadingProfiles(false);
-        });
+  const loadProfiles = useCallback(async () => {
+    const request = profilesRequestRef.current;
+    request.controller?.abort();
+    const controller = new AbortController();
+    const requestId = ++request.id;
+    request.controller = controller;
+
+    setProfileLoadStatus("loading");
+    setProfilesError(null);
+
+    try {
+      const res = await fetchProfiles({
+        view: "active",
+        page: 1,
+        page_size: 50,
+        signal: controller.signal,
+      });
+      if (!isCurrentRequest(request, requestId) || controller.signal.aborted) {
+        return;
+      }
+
+      const eligible = filterEligibleRunProfiles(res.data || []);
+      setProfiles(eligible);
+      setSelectedProfileId((prev) =>
+        prev && eligible.some((profile) => profile.profile_id === prev)
+          ? prev
+          : (eligible[0]?.profile_id ?? "")
+      );
+      setProfileLoadStatus("success");
+    } catch (err: unknown) {
+      if (
+        !isCurrentRequest(request, requestId) ||
+        controller.signal.aborted ||
+        (err as { name?: string })?.name === "AbortError"
+      ) {
+        return;
+      }
+      setProfiles([]);
+      setSelectedProfileId("");
+      setProfilesError(getApiErrorMessage(err, "Please try again."));
+      setProfileLoadStatus("error");
+    } finally {
+      if (request.controller === controller) {
+        request.controller = null;
+      }
     }
-  }, [open, initialScanIds]);
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    const scanIds = initialScanIdsRef.current;
+    setError(null);
+    setErrorCode(null);
+    setErrorAction(null);
+    setFieldErrors({});
+    setSubmitting(false);
+    setFile(null);
+    setSelectedScanIds([...scanIds]);
+    setRunName("");
+    setSourceMode(scanIds.length > 0 ? "scans" : "upload");
+    setProfiles([]);
+    setSelectedProfileId("");
+    setProfilesError(null);
+  }, [open, initialScanIdsKey]);
+
+  useEffect(() => {
+    if (!open) {
+      profilesRequestRef.current.controller?.abort();
+      profilesRequestRef.current.id += 1;
+      profilesRequestRef.current.controller = null;
+      setProfileLoadStatus("idle");
+      setProfiles([]);
+      setSelectedProfileId("");
+      setProfilesError(null);
+      return;
+    }
+
+    void loadProfiles();
+    return () => {
+      profilesRequestRef.current.controller?.abort();
+      profilesRequestRef.current.id += 1;
+      profilesRequestRef.current.controller = null;
+    };
+  }, [open, loadProfiles]);
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const selected = e.target.files?.[0] || null;
@@ -140,7 +206,7 @@ export const NewRunDialog: React.FC<NewRunDialogProps> = ({
     setErrorAction(null);
     const errors: Record<string, string> = {};
 
-    if (!selectedProfileId) {
+    if (profileLoadStatus !== "success" || !selectedProfileId) {
       errors.profile_id = "An active Candidate Profile is required.";
     }
 
@@ -233,7 +299,7 @@ export const NewRunDialog: React.FC<NewRunDialogProps> = ({
             <Button
               variant="primary"
               onClick={handleSubmit}
-              disabled={submitting || loadingProfiles || profiles.length === 0}
+              disabled={submitting || profileLoadStatus !== "success" || profiles.length === 0}
             >
               {submitting ? "Triggering..." : "Launch Run"}
             </Button>
@@ -252,10 +318,37 @@ export const NewRunDialog: React.FC<NewRunDialogProps> = ({
             </div>
           )}
 
-          {loadingProfiles ? (
+          {profileLoadStatus === "idle" || profileLoadStatus === "loading" ? (
             <LoadingState message="Loading candidate profiles..." />
+          ) : profileLoadStatus === "error" ? (
+            <div className="notice error" role="alert" data-testid="profile-load-error">
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  gap: 12,
+                  width: "100%",
+                  flexWrap: "wrap",
+                }}
+              >
+                <div>
+                  <strong>Failed to load Candidate Profiles.</strong>{" "}
+                  {profilesError && <span>{profilesError}</span>}
+                </div>
+                <Button
+                  type="button"
+                  size="compact"
+                  variant="secondary"
+                  onClick={() => void loadProfiles()}
+                  disabled={submitting}
+                >
+                  Retry
+                </Button>
+              </div>
+            </div>
           ) : profiles.length === 0 ? (
-            <div className="notice warn" role="alert">
+            <div className="notice warn" role="status" data-testid="profile-empty-warning">
               No active, confirmed Candidate Profiles found. Please create and confirm a Candidate Profile before launching a Run.
             </div>
           ) : (
@@ -273,7 +366,7 @@ export const NewRunDialog: React.FC<NewRunDialogProps> = ({
               >
                 {profiles.map((p) => (
                   <option key={p.profile_id} value={p.profile_id}>
-                    {p.profile_name || p.profile_id} (Rev {p.revision}) — {p.lifecycle}
+                    {p.profile_name || p.display_name || p.profile_id} (Rev {p.revision}) — {p.lifecycle}
                   </option>
                 ))}
               </select>

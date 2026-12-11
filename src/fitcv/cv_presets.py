@@ -30,7 +30,7 @@ _ALLOWED_THESIS_MODE = frozenset(["off", "title_only", "short_summary"])
 _ALLOWED_BULLET_STYLE = frozenset(["standard", "action_project_result"])
 _ALLOWED_SUMMARY_STYLE = frozenset(["concise", "achievement_focused", "skills_focused"])
 _ALLOWED_SKILLS_DISPLAY = frozenset(["grouped", "flat"])
-_ALLOWED_CERTS_DISPLAY = frozenset(["combined_with_skills", "separate"])
+_ALLOWED_CERTS_DISPLAY = frozenset(["combined_with_skills", "separate", "standalone"])
 
 
 def _make_europass_allowed_values() -> dict[str, Any]:

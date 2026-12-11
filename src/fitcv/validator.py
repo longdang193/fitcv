@@ -28,6 +28,7 @@ from fitcv.config import (
     MYCVS_V1_HEADINGS,
     MYCVS_V1_METADATA_LINE_RE,
     get_cv_renderer_strategy,
+    get_required_cv_section_names,
     get_required_structured_section_keys,
 )
 from fitcv.placeholder_policy import (
@@ -388,13 +389,35 @@ def _mycvs_required_section_names(
     profile: dict[str, Any] | None,
     structured_cv: dict[str, Any] | None,
 ) -> list[str]:
-    """Resolve myCVs headings from meaningful source content, not legacy toggles."""
+    """Resolve myCVs headings from meaningful source content and active composition plan."""
     profile = profile or {}
     sections = (structured_cv or {}).get("sections")
     sections = sections if isinstance(sections, dict) else {}
+    composition_plan = (structured_cv or {}).get("composition_plan")
+    selected_records = (
+        composition_plan.get("records_selected_for_render")
+        if isinstance(composition_plan, dict) and isinstance(composition_plan.get("records_selected_for_render"), dict)
+        else None
+    )
+    cert_budget = (
+        ((composition_plan.get("section_budget") or {}).get("certifications") or {})
+        if isinstance(composition_plan, dict) and isinstance(composition_plan.get("section_budget"), dict)
+        else {}
+    )
+    cert_display_mode = str(cert_budget.get("display_mode") or "standalone").strip().lower()
     required = ["Summary"]
 
     def profile_has(section_key: str) -> bool:
+        if isinstance(selected_records, dict) and section_key in selected_records:
+            selected_value = selected_records.get(section_key)
+            if section_key == "certifications":
+                return isinstance(selected_value, list) and any(
+                    isinstance(item, dict) and is_meaningful_certification_row(item)
+                    for item in selected_value
+                )
+            if section_key == "skills":
+                return bool(selected_value)
+            return _structured_section_has_content(section_key, selected_value)
         if section_key == "skills":
             skills = flatten_skills(profile)
             return bool(skills or any(str(item or "").strip() for item in list(profile.get("skills") or [])))
@@ -416,15 +439,42 @@ def _mycvs_required_section_names(
         ("education", "Education"),
         ("experience", "Experience"),
         ("projects", "Projects"),
-        ("skills", "Skills"),
     ):
         if profile_has(section_key) or _structured_section_has_content(section_key, sections.get(section_key)):
             required.append(display_name)
 
-    # Certifications are canonical profile facts and are never selected-evidence gated.
-    if profile_has("certifications"):
+    if cert_display_mode != "combined_with_skills" and profile_has("certifications"):
         required.append("Certificates")
+    has_combined_certs = cert_display_mode == "combined_with_skills" and (
+        profile_has("certifications") or _structured_section_has_content("certifications", sections.get("certifications"))
+    )
+    if profile_has("skills") or has_combined_certs or _structured_section_has_content("skills", sections.get("skills")):
+        required.append("Skills")
     return required
+
+
+def resolve_effective_cv_section_names(
+    config: dict[str, Any],
+    profile: dict[str, Any] | None = None,
+    structured_cv: dict[str, Any] | None = None,
+) -> list[str]:
+    """Return effective required CV headings for the active renderer and source profile."""
+    renderer_strategy = get_cv_renderer_strategy(config)
+    if renderer_strategy == "mycvs_v1":
+        return _mycvs_required_section_names(profile, structured_cv)
+    required_sections = get_required_cv_section_names(config)
+    cert_policy = certification_policy_decisions(
+        config=config,
+        profile=profile,
+        evidence_selected_certifications=[],
+    )
+    if not cert_policy.get("required"):
+        return [
+            section
+            for section in required_sections
+            if section.strip().lower() != "certifications"
+        ]
+    return list(required_sections)
 
 
 def _find_missing_required_structured_sections(
@@ -535,7 +585,7 @@ def _extract_employer_mentions(cv_text: str) -> list[str]:
     generic_pattern = re.compile(
         r"(?:\bat\b|@)\s+([A-Z][A-Za-z0-9&\s\-'\.]+?)(?:\s*[\(\[\,\n]|$)",
     )
-    mentioned: list[str] = [match.strip() for match in generic_pattern.findall(cv_text) if match.strip()]
+    mentioned: list[str] = []
 
     in_experience = False
     heading_pattern = re.compile(r"^###\s+.+?\s*[—–]\s+(.+?)(?:\s*\(|\s*$)")
@@ -549,6 +599,7 @@ def _extract_employer_mentions(cv_text: str) -> list[str]:
             continue
         if not in_experience:
             continue
+        mentioned.extend(match.strip() for match in generic_pattern.findall(stripped) if match.strip())
         match = heading_pattern.match(stripped)
         if match:
             mention = match.group(1).strip()
@@ -592,6 +643,9 @@ def _extract_skill_section_tokens(
         ]
     normalized_lines = []
     for line in section_lines:
+        # Combined certification and folded language rows are not skill claims.
+        if re.match(r"^\s*\*\*(?:certifications|languages):\*\*", line, re.IGNORECASE):
+            continue
         # The canonical grouped renderer prefixes each row with a Markdown label.
         grouped = re.match(r"^\s*\*\*[^*]+:\*\*\s*(.*)$", line)
         normalized_lines.append(grouped.group(1) if grouped else line)
@@ -739,6 +793,9 @@ def _skill_claim_support(
         for skill in candidate_skills
         if str(skill).strip()
     }
+    # The renderer intentionally displays Microsoft's product name without its vendor prefix.
+    if "microsoft power bi" in candidate_canonical:
+        candidate_canonical.add("power bi")
     evidence_skill_map: dict[str, set[str]] = {}
     evidence_ids: set[str] = set()
     for item in list((analysis_grounding or {}).get("evidence_payload") or []) + list(
@@ -1009,14 +1066,14 @@ def _canonical_profile_support_phrases(profile: dict[str, Any] | None) -> list[s
 
     add_rows(
         "experiences",
-        ("role", "title", "company", "overview", "summary", "description", "bullets", "achievements", "highlights"),
+        ("role", "title", "company", "overview", "summary", "description", "bullets", "achievements", "highlights", "evidence"),
     )
     add_rows(
         "projects",
-        ("name", "title", "context", "technologies", "overview", "summary", "description", "bullets", "achievements", "highlights"),
+        ("name", "title", "context", "technologies", "overview", "summary", "description", "bullets", "achievements", "highlights", "evidence"),
     )
-    add_rows("education", ("degree", "qualification", "institution", "school", "field", "major", "details", "description"))
-    add_rows("certifications", ("name", "title", "issuer", "organization", "details", "description"))
+    add_rows("education", ("degree", "qualification", "institution", "school", "field", "major", "details", "description", "evidence"))
+    add_rows("certifications", ("name", "title", "issuer", "organization", "details", "description", "evidence"))
     return list(dict.fromkeys(phrases))
 
 def _check_selected_employer_grounding(
@@ -1311,10 +1368,8 @@ def check_employer_grounding(cv_text: str, known_employers: list[str]) -> list[s
 
     Detection strategies (combined):
 
-    1. **Generic patterns** — ``at <Name>``, ``@ <Name>`` anywhere in the text.
-       Em-dashes (``—``, ``–``) are intentionally excluded here because they
-       appear in project titles (e.g. ``FitCV — AI-Powered CV Generation
-       Pipeline``) and cause false positives.
+    1. **Generic patterns** — ``at <Name>``, ``@ <Name>`` within Experience.
+       Other sections contain domain phrases that can resemble employer names.
     2. **Experience heading pattern** — ``### Role — Company (dates)`` lines
        within the ``## Experience`` section.  This is the only context where
        an em-dash reliably separates role from employer.
@@ -1446,23 +1501,11 @@ def run_all_validations(
     block validity.
     """
     renderer_strategy = get_cv_renderer_strategy(config)
-    required_sections: list[str] = list(config["required_cv_sections"])
-    cert_policy = certification_policy_decisions(
-        config=config,
-        profile=profile,
-        evidence_selected_certifications=[],
+    effective_required_sections = resolve_effective_cv_section_names(
+        config,
+        profile,
+        structured_cv,
     )
-    effective_required_sections = (
-        _mycvs_required_section_names(profile, structured_cv)
-        if renderer_strategy == "mycvs_v1"
-        else list(required_sections)
-    )
-    if renderer_strategy != "mycvs_v1" and not cert_policy.get("required"):
-        effective_required_sections = [
-            section
-            for section in effective_required_sections
-            if section.strip().lower() != "certifications"
-        ]
     # Read max_pages: prefer nested cv.validation.max_pages, fall back to flat cv_max_pages
     cv_cfg = config.get("cv") or {}
     max_pages: int = int(
@@ -1643,7 +1686,9 @@ def run_all_validations(
     )
 
     # Non-blocking warnings
-    warnings: list[str] = []
+    warnings: list[str] = [
+        str(item) for item in (structured_cv or {}).get("projection_diagnostics", []) if str(item).strip()
+    ]
     if skill_provenance_status == "provenance_unavailable":
         warnings.append(
             "Skill provenance unavailable: legacy Markdown-only artifact is readable but cannot authorize factual skill validation."

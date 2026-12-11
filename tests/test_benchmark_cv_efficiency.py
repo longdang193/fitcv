@@ -1,4 +1,5 @@
 import json
+import hashlib
 from pathlib import Path
 
 from scripts.benchmark_cv_efficiency import (
@@ -14,17 +15,21 @@ from scripts.benchmark_cv_efficiency import (
 )
 from fitcv_cp.run_artifact_contracts import accepted_cv_artifact_event_v1 as _accepted_cv_artifact_event_v1
 
+PDF_BYTES = b"%PDF-1.7\nefficiency fixture\n"
+
 
 def accepted_cv_artifact_event_v1(**kwargs):
     kwargs.setdefault("page_fit_status", "pass")
+    kwargs.setdefault("artifact_bytes", PDF_BYTES)
     kwargs.setdefault(
         "render_acceptance",
         {
             "render_status": "pass",
             "renderer_status": "rendered",
             "page_count": 1,
+            "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
             "page_fit_status": "pass",
-            "artifact_checksum": "a" * 64,
+            "artifact_checksum": hashlib.sha256(PDF_BYTES).hexdigest(),
             "content_sha256": "b" * 64,
             "template_sha256": "c" * 64,
             "render_config_fingerprint": "d" * 64,

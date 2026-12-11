@@ -1,10 +1,12 @@
 import pytest
 
+from fitcv.candidate import canonical_candidate_checksum
 from fitcv.contracts import (
     build_coverage_fingerprints,
     build_stage_6_to_7_failure,
     build_stage_6_to_7_handoff,
     deserialize_stage_6_to_7_handoff,
+    stage_6_to_7_handoff_sha256,
     validate_coverage_fingerprints,
     validate_stage_6_to_7_handoff,
 )
@@ -28,6 +30,16 @@ def test_stage6_handoff_round_trips_and_validates():
     assert deserialize_stage_6_to_7_handoff(payload)["handoff_fingerprint"] == payload["handoff_fingerprint"]
     assert validate_stage_6_to_7_handoff(payload, job=_job(), profile=profile)["final_rank"] == 1
 
+def test_stage6_handoff_uses_profile_checksum_when_revision_is_unmanaged():
+    profile = {"name": "Candidate", "experiences": []}
+
+    payload = build_stage_6_to_7_handoff(_job(), profile=profile)
+
+    assert payload["candidate_profile_revision"] == (
+        f"checksum:{canonical_candidate_checksum(profile)}"
+    )
+    assert validate_stage_6_to_7_handoff(payload, job=_job(), profile=profile)["final_rank"] == 1
+
 def test_stage6_handoff_rejects_missing_and_conflicting_fields():
     profile = {"candidate_profile_id": "candidate-1", "revision": "r1"}
     payload = build_stage_6_to_7_handoff(_job(), profile=profile)
@@ -39,6 +51,35 @@ def test_stage6_handoff_rejects_missing_and_conflicting_fields():
             job=_job(),
             profile=profile,
         )
+
+
+@pytest.mark.parametrize("rank,accepted", [(15, True), (16, True), (25, True), (26, False)])
+def test_stage6_handoff_rank_uses_effective_final_top_n(rank, accepted):
+    profile = {"candidate_profile_id": "candidate-1", "revision": "r1"}
+    payload = build_stage_6_to_7_handoff({**_job(), "final_rank": rank}, profile=profile)
+    payload["final_rank"] = rank
+    payload["handoff_fingerprint"] = stage_6_to_7_handoff_sha256(payload)
+
+    if accepted:
+        assert validate_stage_6_to_7_handoff(
+            payload, job={**_job(), "final_rank": rank}, profile=profile, final_top_n=25
+        )["final_rank"] == rank
+    else:
+        with pytest.raises(ValueError, match="handoff_final_rank_invalid"):
+            validate_stage_6_to_7_handoff(
+                payload, job={**_job(), "final_rank": rank}, profile=profile, final_top_n=25
+            )
+
+
+def test_stage6_handoff_legacy_validation_keeps_default_rank_limit():
+    profile = {"candidate_profile_id": "candidate-1", "revision": "r1"}
+    job = {**_job(), "final_rank": 16}
+    payload = build_stage_6_to_7_handoff(job, profile=profile)
+    payload["final_rank"] = 16
+    payload["handoff_fingerprint"] = stage_6_to_7_handoff_sha256(payload)
+
+    with pytest.raises(ValueError, match="handoff_final_rank_invalid"):
+        validate_stage_6_to_7_handoff(payload, job=job, profile=profile)
 
 
 def test_stage6_technical_failure_round_trips_and_corrected_handoff_validates():
@@ -174,7 +215,7 @@ def test_resume_matrix_legacy_fit_gate_recomputes_stage7():
         _checkpoint(analysis_status="skipped_fit_gate"), current=_current()
     )
     assert decision["status"] == "recompute"
-    assert decision["restart_boundary"] == "cv_analysis"
+    assert decision["restart_boundary"] == "cv_generation"
     assert "cv_generation" in decision["invalidated_stages"]
     assert decision["reason_code"] == "legacy_fit_gate_requires_recompute"
 
@@ -186,7 +227,7 @@ def test_resume_matrix_missing_coverage_restarts_at_shortlist():
     assert decision["status"] == "restart"
     assert decision["restart_boundary"] == "shortlist"
     assert decision["invalidated_stages"] == [
-        "shortlist", "ranking", "cv_analysis", "cv_generation"
+        "shortlist", "ranking", "cv_generation"
     ]
 
 
@@ -222,7 +263,9 @@ def test_resume_matrix_display_only_change_preserves_admission():
     )
     assert decision["status"] == "metadata_refresh"
     assert decision["worker_action"] == "preserve_admission"
-    assert decision["invalidated_stages"] == ["cv_analysis", "cv_generation"]
+    assert decision["invalidated_stages"] == ["cv_generation"]
+    assert "cv_analysis" not in decision["invalidated_stages"]
+    assert decision["resume_boundary"] != "cv_analysis"
     assert decision["reused_downstream_state"] is True
 
 
@@ -295,3 +338,62 @@ def test_pipeline_resume_entrypoint_applies_matrix_boundary_and_stops_on_conflic
             run_id="run-resume",
             config={"resume_inputs": _current()},
         )
+
+
+def test_stage6_handoff_allows_outside_cutoff_only_with_manual_selection_and_reason():
+    profile = {"candidate_profile_id": "candidate-1", "revision": "r1"}
+    job = {
+        **_job(),
+        "baseline_rank": 16,
+        "final_rank": 16,
+        "ai_score": 0.64,
+        "manual_selection": {
+            "selected": True,
+            "reason": "Strong domain overlap with target analytics team",
+            "actor": "operator",
+            "outside_final_top_n": True,
+            "configured_final_top_n": 15,
+        },
+    }
+    payload = build_stage_6_to_7_handoff(job, profile=profile)
+    assert payload["manual_selection"]["selected"] is True
+    assert payload["manual_selection"]["reason"] == "Strong domain overlap with target analytics team"
+    validated = validate_stage_6_to_7_handoff(payload, job=job, profile=profile, final_top_n=15)
+    assert validated["final_rank"] == 16
+    assert validated["manual_selection"]["reason"] == "Strong domain overlap with target analytics team"
+
+
+@pytest.mark.parametrize(
+    "manual_selection,expected_error",
+    [
+        (None, "handoff_final_rank_invalid"),
+        ({"selected": True, "reason": "   "}, "handoff_manual_selection_reason_missing"),
+        ({"selected": False, "reason": "Ignored"}, "handoff_final_rank_invalid"),
+    ],
+)
+def test_stage6_handoff_rejects_outside_cutoff_without_valid_manual_selection(
+    manual_selection, expected_error
+):
+    profile = {"candidate_profile_id": "candidate-1", "revision": "r1"}
+    job = {
+        **_job(),
+        "baseline_rank": 16,
+        "final_rank": 16,
+        **({"manual_selection": manual_selection} if manual_selection is not None else {}),
+    }
+    payload = build_stage_6_to_7_handoff(job, profile=profile)
+    with pytest.raises(ValueError, match=expected_error):
+        validate_stage_6_to_7_handoff(payload, job=job, profile=profile, final_top_n=15)
+
+
+def test_stage6_handoff_rejects_manual_selection_for_job_inside_top_n():
+    profile = {"candidate_profile_id": "candidate-1", "revision": "r1"}
+    job = {
+        **_job(),
+        "baseline_rank": 2,
+        "final_rank": 2,
+        "manual_selection": {"selected": True, "reason": "Operator preference"},
+    }
+    payload = build_stage_6_to_7_handoff(job, profile=profile)
+    with pytest.raises(ValueError, match="handoff_final_rank_invalid"):
+        validate_stage_6_to_7_handoff(payload, job=job, profile=profile, final_top_n=15)

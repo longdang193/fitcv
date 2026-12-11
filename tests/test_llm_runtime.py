@@ -313,6 +313,7 @@ def _run(
     adapter: Any,
     parser: Any = lambda response: json.loads(response.raw_text),
     validator: Any = lambda value: LlmValidationResult(valid=True, errors=[], details={}),
+    retry_policy: dict[str, Any] | None = None,
 ):
     with (
         patch("fitcv.llm_runtime.resolve_llm_routing", return_value=_route()),
@@ -323,6 +324,7 @@ def _run(
             parser=parser,
             validator=validator,
             adapter=adapter,
+            retry_policy=retry_policy or {"maximum_attempts": 1, "initial_backoff_seconds": 0},
         )
 
 
@@ -446,6 +448,89 @@ def test_execute_llm_task_normalizes_parser_and_validator_exceptions() -> None:
     assert validate_result.validation is None
     assert validate_result.failure is not None
     assert validate_result.failure.code == "validation_error"
+
+
+def test_execute_llm_task_retries_transient_adapter_failure() -> None:
+    calls = 0
+
+    def adapter(request: LlmTaskRequest, route: LlmRouting, api_key: str) -> LlmAdapterResponse:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise LlmAdapterError("adapter_timeout", "temporary timeout", True)
+        return _response()
+
+    result = _run(
+        adapter=adapter,
+        retry_policy={"maximum_attempts": 3, "initial_backoff_seconds": 0},
+    )
+
+    assert result.status == "succeeded"
+    assert calls == 2
+    assert result.provenance.attempt_count == 2
+
+
+def test_execute_llm_task_retries_malformed_provider_output() -> None:
+    responses = iter((_response("not json"), _response()))
+    calls = 0
+
+    def adapter(request: LlmTaskRequest, route: LlmRouting, api_key: str) -> LlmAdapterResponse:
+        nonlocal calls
+        calls += 1
+        return next(responses)
+
+    result = _run(
+        adapter=adapter,
+        retry_policy={"maximum_attempts": 3, "initial_backoff_seconds": 0},
+    )
+
+    assert result.status == "succeeded"
+    assert result.parsed_value == {"value": 7}
+    assert calls == 2
+    assert result.provenance.attempt_count == 2
+
+
+def test_execute_llm_task_retries_invalid_validation_then_preserves_final_failure() -> None:
+    calls = 0
+    invalid = LlmValidationResult(valid=False, errors=["invalid score"], details={})
+
+    def adapter(request: LlmTaskRequest, route: LlmRouting, api_key: str) -> LlmAdapterResponse:
+        nonlocal calls
+        calls += 1
+        return _response()
+
+    result = _run(
+        adapter=adapter,
+        validator=lambda value: invalid,
+        retry_policy={"maximum_attempts": 2, "initial_backoff_seconds": 0},
+    )
+
+    assert result.status == "failed"
+    assert result.validation == invalid
+    assert result.failure is not None
+    assert result.failure.code == "validation_error"
+    assert calls == 2
+    assert result.provenance.attempt_count == 2
+
+
+def test_execute_llm_task_does_not_retry_non_retryable_adapter_failure() -> None:
+    calls = 0
+
+    def adapter(request: LlmTaskRequest, route: LlmRouting, api_key: str) -> LlmAdapterResponse:
+        nonlocal calls
+        calls += 1
+        raise LlmAdapterError("adapter_http_error", "bad request", False, 400)
+
+    result = _run(
+        adapter=adapter,
+        retry_policy={"maximum_attempts": 3, "initial_backoff_seconds": 0},
+    )
+
+    assert result.status == "failed"
+    assert result.failure is not None
+    assert result.failure.retryable is False
+    assert calls == 1
+    assert result.provenance.attempt_count == 1
 
 
 @pytest.mark.parametrize(
@@ -587,6 +672,70 @@ def test_default_adapter_preserves_json_schema_on_responses_404_fallback() -> No
     assert result.adapter_response.attempt_count == 2
     assert result.adapter_response.response_id == "resp-chat"
     assert result.adapter_response.telemetry["usage"] == {"total_tokens": 9}
+
+
+def test_compatibility_endpoint_is_reused_after_responses_fallback() -> None:
+    calls: list[dict[str, Any]] = []
+    responses = [
+        _HttpResponse(404, {"error": "missing"}),
+        _HttpResponse(200, {"id": "resp-chat", "choices": [{"message": {"content": "not-json"}}]}),
+        _HttpResponse(200, {"id": "resp-chat-2", "choices": [{"message": {"content": '{"value": 7}'}}]}),
+    ]
+    with (
+        patch("fitcv.llm_runtime.resolve_llm_routing", return_value=_route()),
+        patch("fitcv.llm_runtime.resolve_llm_api_key", return_value="secret"),
+        patch("httpx.Client", return_value=_HttpClient(responses, calls)),
+    ):
+        result = execute_llm_task(
+            _request(),
+            parser=parse_llm_json_object,
+            validator=lambda value: LlmValidationResult(valid=True, errors=[], details={}),
+            retry_policy={"maximum_attempts": 2, "initial_backoff_seconds": 0},
+        )
+
+    assert result.status == "succeeded"
+    assert [call["url"].rsplit("/", 1)[-1] for call in calls] == [
+        "responses",
+        "completions",
+        "completions",
+    ]
+    assert result.attempt_summaries[0]["code"] == "parse_error"
+    assert result.adapter_response is not None
+    assert result.adapter_response.http_request_count == 1
+
+
+def test_non_retryable_local_validator_failure_stops_without_retry() -> None:
+    calls: list[int] = []
+
+    def adapter(request: LlmTaskRequest, route: LlmRouting, api_key: str) -> LlmAdapterResponse:
+        calls.append(1)
+        return _response()
+
+    result = _run(
+        adapter=adapter,
+        validator=lambda value: (_ for _ in ()).throw(RuntimeError("local validator bug")),
+        retry_policy={"maximum_attempts": 3, "initial_backoff_seconds": 0},
+    )
+
+    assert result.status == "failed"
+    assert result.failure is not None
+    assert result.failure.retryable is False
+    assert result.failure.scope == "stage"
+    assert len(calls) == 1
+
+
+def test_http_529_is_retryable() -> None:
+    result = _run(
+        adapter=lambda request, route, api_key: (_ for _ in ()).throw(
+            LlmAdapterError("adapter_http_error", "overloaded", True, 529)
+        ),
+        retry_policy={"maximum_attempts": 2, "initial_backoff_seconds": 0},
+    )
+
+    assert result.failure is not None
+    assert result.failure.http_status == 529
+    assert result.failure.retryable is True
+    assert len(result.attempt_summaries) == 2
 
 
 def test_default_adapters_receive_output_token_budget() -> None:
@@ -761,6 +910,7 @@ def test_project_llm_runtime_evidence_serializes_only_canonical_safe_fields() ->
         "code": "adapter_http_error",
         "message": "rate limited",
         "retryable": True,
+        "scope": "item",
         "http_status": 429,
     }
 

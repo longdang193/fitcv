@@ -19,11 +19,13 @@ from collections.abc import Mapping
 from copy import deepcopy
 import datetime
 import hashlib
+import html
 import json
 import math
 from pathlib import Path
 import os
 import re
+import sqlite3
 import time
 import uuid
 from typing import Any, Callable, Literal, TypedDict, cast
@@ -46,12 +48,19 @@ from fitcv.config import (
     get_cv_renderer_strategy,
 )
 from fitcv.contracts import FINAL_ARTIFACT_CONTRACT_VERSION, TRACE_CONTRACT_VERSION
-from fitcv.section_policy import resolve_mycvs_v1_policy
+from fitcv.rule_filter import canonicalize_skill
+from fitcv.section_policy import meaningful_certification_rows, resolve_mycvs_v1_policy
 from fitcv.runtime_routing import resolve_cv_generation_routing_snapshot
+from fitcv.prompts.registry import get_prompt_definition
 from fitcv.cv_generator import (
+    _clean_prose_text,
     _execute_cv_generation_runtime,
+    _project_section_record_prose,
     _get_enabled_section_names,
     _resolve_template_path,
+    _resolve_cv_language,
+    _resolve_mycvs_language_level,
+    _resolve_mycvs_skill_category,
     _canonical_render_item_key,
     _render_config_fingerprint,
     _template_sha256,
@@ -62,6 +71,7 @@ from fitcv.cv_generator import (
     project_authorized_profile,
     render_cv_markdown,
     render_cv_native_acceptance,
+    replay_cv_composition,
     render_item_requirement_support,
     render_proof_matches,
     trim_structured_cv_for_page_fit,
@@ -84,6 +94,7 @@ from fitcv.pipeline_contracts import (
     ReviewRequiredReasonCode,
     build_diagnostic_registry,
     classify_cv_outcome,
+    dedupe_diagnostics,
     normalize_diagnostic,
 )
 from fitcv.pipeline_stages.common import job_identity_keys
@@ -95,6 +106,200 @@ from fitcv.validator import (
 )
 DEFAULT_MAX_SUMMARY_LINES = 3
 CV_CONTENT_PLAN_VERSION = "cv_content_plan_v1"
+
+def _render_artifact_bytes(render_acceptance: dict[str, Any] | None) -> bytes | None:
+    path = str((render_acceptance or {}).get("artifact_pdf_path") or "").strip()
+    if not path:
+        return None
+    try:
+        return Path(path).read_bytes()
+    except OSError:
+        return None
+def _build_cv_artifact_capture(
+    artifact_dir: str | Path | None,
+    artifact_context: dict[str, Any] | None,
+) -> Callable[[dict[str, Any]], dict[str, Any] | None] | None:
+    if artifact_dir is None:
+        return None
+    root: Path | None = Path(artifact_dir)
+    capture_setup_error: Exception | None = None
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+    except (OSError, ValueError) as exc:
+        capture_setup_error = exc
+        root = None
+    context = dict(artifact_context or {})
+    last_markdown_artifact_id: str | None = None
+    last_markdown_checksum: str | None = None
+    known_attempts: dict[str, tuple[int, str | None]] = {}
+    try:
+        from fitcv_cp.sqlite_store import list_cv_generation_artifacts
+
+        existing = list_cv_generation_artifacts(
+            run_id=str(context.get("run_id") or "") or None,
+            run_job_id=str(context.get("run_job_id") or "") or None,
+            database_path=context.get("database_path"),
+        )
+        next_number = max((int(item.get("attempt_number") or 0) for item in existing), default=0) + 1
+    except Exception:
+        next_number = 1
+
+    def _capture_diagnostics(payload: dict[str, Any], extra: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+        diagnostics = list(payload.get("diagnostics") or [])
+        if capture_setup_error is not None:
+            diagnostics.append(
+                normalize_diagnostic(
+                    code="persistence_failed",
+                    source="cv_artifact_capture",
+                    facts={"operation": "artifact_directory", "exception_type": type(capture_setup_error).__name__},
+                )
+            )
+        diagnostics.extend(extra or [])
+        return dedupe_diagnostics(diagnostics)[:8]
+
+    def capture(payload: dict[str, Any]) -> dict[str, Any] | None:
+        nonlocal last_markdown_artifact_id, last_markdown_checksum, next_number
+        artifact_type = str(payload.get("artifact_type") or "markdown").strip().lower()
+        supplied_attempt_id = str(payload.get("attempt_id") or "").strip() or None
+        attempt_kind = str(payload.get("attempt_kind") or "repair").strip().lower()
+        if artifact_type == "provider_output":
+            if not supplied_attempt_id or root is None:
+                raise RuntimeError("provider_output_persistence_unavailable")
+            from fitcv_cp.sqlite_store import insert_cv_generation_provider_output
+
+            return insert_cv_generation_provider_output(
+                {
+                    "attempt_id": supplied_attempt_id,
+                    "run_id": context.get("run_id"),
+                    "run_job_id": context.get("run_job_id"),
+                    "output_schema": _CV_PROVIDER_OUTPUT_SCHEMA,
+                    "content_plan_fingerprint": context.get("content_plan_fingerprint"),
+                    "semantic_fingerprint": context.get("semantic_fingerprint"),
+                    "provider_output": payload.get("provider_output"),
+                    "lineage": {
+                        "attempt_number": payload.get("attempt_number"),
+                        "attempt_kind": payload.get("attempt_kind"),
+                        "parent_attempt_id": payload.get("parent_attempt_id"),
+                        "ranking_handoff_fingerprint": context.get("ranking_handoff_fingerprint"),
+                    },
+                },
+                database_path=context.get("database_path"),
+            )
+        markdown = str(payload.get("markdown") or "")
+        if supplied_attempt_id and supplied_attempt_id in known_attempts:
+            attempt_number, remembered_parent = known_attempts[supplied_attempt_id]
+        else:
+            requested_number = int(payload.get("attempt_number") or 0)
+            attempt_number = requested_number if requested_number >= next_number else next_number
+            if artifact_type != "markdown" and not requested_number:
+                attempt_number = max(next_number - 1, 1)
+            next_number = max(next_number, attempt_number + (1 if artifact_type == "markdown" else 0))
+            remembered_parent = last_markdown_artifact_id
+        attempt_id = supplied_attempt_id or str(
+            uuid.uuid5(
+                uuid.NAMESPACE_URL,
+                f"fitcv:{context.get('execution_id','')}:{context.get('run_id','')}:{context.get('run_job_id','')}:{attempt_number}:{attempt_kind}",
+            )
+        )
+        known_attempts.setdefault(attempt_id, (attempt_number, remembered_parent))
+        artifact_path = str(payload.get("artifact_path") or "").strip() or None
+        checksum = payload.get("content_checksum")
+        persistence_errors: list[dict[str, Any]] = []
+        if artifact_type == "markdown" and markdown:
+            checksum = checksum or hashlib.sha256(markdown.encode("utf-8")).hexdigest()
+            if root is not None:
+                try:
+                    candidate = root / f"attempt-{attempt_number:03d}.md"
+                    if candidate.exists() and hashlib.sha256(candidate.read_bytes()).hexdigest() != checksum:
+                        candidate = root / f"attempt-{attempt_number:03d}-{attempt_id[:12]}.md"
+                    if not candidate.exists():
+                        candidate.write_text(markdown, encoding="utf-8", newline="\n")
+                    artifact_path = str(candidate)
+                except (OSError, ValueError) as exc:
+                    persistence_errors.append(normalize_diagnostic(code="persistence_failed", source="cv_artifact_capture", facts={"operation": "markdown_publish", "exception_type": type(exc).__name__}))
+        elif artifact_type == "pdf" and artifact_path:
+            try:
+                path_obj = Path(artifact_path)
+                if path_obj.is_file():
+                    checksum = checksum or hashlib.sha256(path_obj.read_bytes()).hexdigest()
+            except (OSError, ValueError) as exc:
+                persistence_errors.append(normalize_diagnostic(code="persistence_failed", source="cv_artifact_capture", facts={"operation": "pdf_checksum", "exception_type": type(exc).__name__}))
+        parent_artifact_id = payload.get("parent_artifact_id")
+        if not parent_artifact_id and artifact_type == "markdown":
+            parent_artifact_id = remembered_parent
+        if artifact_type == "pdf" and not parent_artifact_id:
+            parent_artifact_id = last_markdown_artifact_id
+        render = payload.get("render")
+        if artifact_type == "pdf":
+            render = dict(render) if isinstance(render, dict) else {}
+            render.setdefault("source_markdown_artifact_id", payload.get("source_markdown_artifact_id") or last_markdown_artifact_id)
+            render.setdefault("source_markdown_checksum", payload.get("source_markdown_checksum") or last_markdown_checksum)
+        path_obj = Path(artifact_path) if artifact_path else None
+        byte_length = None
+        if path_obj is not None:
+            try:
+                if path_obj.is_file():
+                    byte_length = path_obj.stat().st_size
+                    if not checksum:
+                        checksum = hashlib.sha256(path_obj.read_bytes()).hexdigest()
+            except (OSError, ValueError) as exc:
+                persistence_errors.append(normalize_diagnostic(code="persistence_failed", source="cv_artifact_capture", facts={"operation": "artifact_stat", "exception_type": type(exc).__name__}))
+        validation_payload = payload.get("validation")
+        default_status = "unavailable" if not artifact_path else (
+            "failed" if isinstance(validation_payload, dict) and validation_payload.get("validation_execution_failed") else
+            "invalid" if isinstance(validation_payload, dict) and not validation_payload.get("valid") else "produced"
+        )
+        status = str(payload.get("artifact_status") or default_status).strip().lower()
+        if not artifact_path and status in {"produced", "invalid"}:
+            status = "failed"
+        idempotency_key = str(payload.get("idempotency_key") or f"{context.get('execution_id','')}:{context.get('run_id','')}:{context.get('run_job_id','')}:{attempt_id}:{artifact_type}")
+        artifact_id = str(payload.get("artifact_id") or uuid.uuid5(uuid.NAMESPACE_URL, f"fitcv-artifact:{idempotency_key}"))
+        diagnostics = _capture_diagnostics(payload, persistence_errors)
+        record: dict[str, Any] = {
+            "artifact_id": artifact_id,
+            "run_id": str(context.get("run_id") or "").strip() or None,
+            "run_job_id": str(context.get("run_job_id") or "").strip() or None,
+            "job_url": str(context.get("job_url") or "").strip() or None,
+            "attempt_id": attempt_id,
+            "attempt_number": attempt_number,
+            "attempt_kind": attempt_kind,
+            "parent_artifact_id": parent_artifact_id,
+            "provider_id": context.get("provider_id"),
+            "model": context.get("model"),
+            "input_fingerprint": context.get("input_fingerprint"),
+            "artifact_type": artifact_type,
+            "artifact_status": status,
+            "artifact_path": artifact_path,
+            "byte_length": byte_length,
+            "content_checksum": checksum,
+            "validation": payload.get("validation"),
+            "render": render,
+            "diagnostics": diagnostics,
+            "idempotency_key": idempotency_key,
+        }
+        persisted = False
+        try:
+            from fitcv_cp.sqlite_store import insert_cv_generation_artifact
+
+            stored = insert_cv_generation_artifact(record, database_path=context.get("database_path"))
+            record.update(stored)
+            persisted = True
+        except Exception as exc:
+            record["diagnostics"] = _capture_diagnostics(payload, [*persistence_errors, normalize_diagnostic(code="persistence_failed", source="cv_artifact_capture", facts={"operation": "metadata_insert", "exception_type": type(exc).__name__})])
+        if artifact_type == "markdown" and artifact_path and checksum:
+            # Do not link later artifacts to an ID that was never published.
+            if persisted:
+                last_markdown_artifact_id = str(record.get("artifact_id") or "") or last_markdown_artifact_id
+            last_markdown_checksum = str(checksum or "") or last_markdown_checksum
+            capture.last_markdown_artifact = dict(record) if persisted else {
+                **record,
+                "artifact_id": None,
+            }
+        return record
+
+    capture.last_markdown_artifact = None
+    return capture
+
 DEFAULT_SECTION_CLAIM_LIMITS = {
     "summary": 3,
     "experience": 6,
@@ -134,6 +339,285 @@ def _evidence_score_for_sort(value: Any) -> float:
     except (TypeError, ValueError):
         return 0.0
     return score if math.isfinite(score) else 0.0
+
+
+def _record_aliases(record: dict[str, Any]) -> set[str]:
+    return {
+        str(record.get(key) or "").strip()
+        for key in ("id", "record_id", "canonical_record_id", "evidence_id", "parent_id")
+        if str(record.get(key) or "").strip()
+    }
+
+
+def _jd_relevance_tokens(
+    job: dict[str, Any] | None,
+    analysis_record: dict[str, Any] | None = None,
+    config: dict[str, Any] | None = None,
+) -> tuple[set[str], set[str]]:
+    job = job if isinstance(job, dict) else {}
+    analysis_record = analysis_record if isinstance(analysis_record, dict) else {}
+    canonical_skills: set[str] = set()
+    raw_tokens: set[str] = set()
+    for field in ("required_skills", "preferred_skills", "nice_to_have", "tech_stack", "skills"):
+        for item in list(job.get(field) or []):
+            val = str(item or "").strip()
+            if val:
+                canonical_skills.add(canonicalize_skill(val, config or {}))
+                raw_tokens.update(tok for tok in re.findall(r"[a-z0-9+#.-]{2,}", val.casefold()) if tok)
+    for row in list(analysis_record.get("requirement_coverage") or []):
+        if isinstance(row, dict):
+            for key in ("requirement", "canonical_skill"):
+                val = str(row.get(key) or "").strip()
+                if val:
+                    canonical_skills.add(canonicalize_skill(val, config or {}))
+                    raw_tokens.update(tok for tok in re.findall(r"[a-z0-9+#.-]{2,}", val.casefold()) if tok)
+    for text_field in ("title", "job_title", "description", "summary"):
+        val = str(job.get(text_field) or "").strip()
+        if val:
+            raw_tokens.update(tok for tok in re.findall(r"[a-z0-9+#.-]{2,}", val.casefold()) if tok)
+    canonical_skills.discard("")
+    return canonical_skills, raw_tokens
+
+
+def _record_text_tokens(record: dict[str, Any]) -> set[str]:
+    parts: list[str] = []
+    for key in ("role", "title", "company", "name", "context", "overview", "description", "business_value", "issuer", "details"):
+        val = record.get(key)
+        if isinstance(val, str) and val.strip():
+            parts.append(val)
+    for list_key in ("skills", "tech_stack", "domain_tags", "responsibility_themes", "highlights", "bullets", "achievements"):
+        for entry in list(record.get(list_key) or []):
+            if isinstance(entry, dict):
+                parts.append(str(entry.get("text") or entry.get("name") or ""))
+                for sk in list(entry.get("skills") or []):
+                    parts.append(str(sk or ""))
+            elif isinstance(entry, str):
+                parts.append(entry)
+    for ev in list(record.get("evidence") or []):
+        if isinstance(ev, dict):
+            parts.append(str(ev.get("text") or ev.get("title") or ""))
+            for sk in list(ev.get("skills") or []):
+                parts.append(str(sk or ""))
+    return {tok for tok in re.findall(r"[a-z0-9+#.-]{2,}", " ".join(parts).casefold()) if tok}
+
+
+def _select_records_for_claims(
+    records: list[dict[str, Any]],
+    claims: list[dict[str, Any]],
+    *,
+    max_records: int | None = None,
+    allow_zero_claim_backfill: bool = True,
+    min_backfill_records: int = 0,
+    jd_tokens: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Map verified claims to bounded canonical records; use policy-bounded fallback on zero claims."""
+    clean_records = [record for record in records if isinstance(record, dict)]
+    if not clean_records:
+        return []
+    limit = len(clean_records) if max_records is None else max(0, int(max_records))
+    if limit == 0:
+        return []
+
+    if claims:
+        claim_by_alias: dict[str, list[dict[str, Any]]] = {}
+        for claim in claims:
+            for key in ("canonical_source_id", "source_ref", "evidence_id", "claim_id"):
+                alias = str(claim.get(key) or "").strip()
+                if alias:
+                    claim_by_alias.setdefault(alias, []).append(claim)
+        matched: list[tuple[tuple[int, float, int], dict[str, Any]]] = []
+        for idx, record in enumerate(clean_records):
+            aliases = _record_aliases(record)
+            supporting_claims = [c for alias in aliases for c in claim_by_alias.get(alias, [])]
+            if not supporting_claims:
+                continue
+            unique_claim_ids = {str(c.get("claim_id") or c.get("evidence_id") or id(c)) for c in supporting_claims}
+            best_score = max(_evidence_score_for_sort(c.get("score")) for c in supporting_claims)
+            matched.append(((-len(unique_claim_ids), -best_score, idx), deepcopy(record)))
+        matched.sort(key=lambda pair: pair[0])
+        selected = [record for _, record in matched[:limit]]
+        target_min = min(limit, max(0, int(min_backfill_records or 0)))
+        if allow_zero_claim_backfill and len(selected) < target_min:
+            selected_indices = {pair[0][2] for pair in matched[:limit]}
+            tokens = jd_tokens or set()
+            remaining: list[tuple[tuple[int, float, int], dict[str, Any]]] = []
+            for idx, record in enumerate(clean_records):
+                if idx in selected_indices:
+                    continue
+                overlap = len(_record_text_tokens(record) & tokens) if tokens else 0
+                if tokens and overlap == 0:
+                    continue
+                rec_score = _evidence_score_for_sort(record.get("priority") if record.get("priority") is not None else record.get("score"))
+                remaining.append(((-overlap, -rec_score, idx), deepcopy(record)))
+            remaining.sort(key=lambda pair: pair[0])
+            selected.extend(record for _, record in remaining[: target_min - len(selected)])
+        return selected
+
+    if not allow_zero_claim_backfill:
+        return []
+
+    tokens = jd_tokens or set()
+    scored: list[tuple[tuple[int, float, int], dict[str, Any]]] = []
+    for idx, record in enumerate(clean_records):
+        overlap = len(_record_text_tokens(record) & tokens) if tokens else 0
+        rec_score = _evidence_score_for_sort(record.get("priority") if record.get("priority") is not None else record.get("score"))
+        scored.append(((-overlap, -rec_score, idx), deepcopy(record)))
+    scored.sort(key=lambda pair: pair[0])
+    return [record for _, record in scored[:limit]]
+
+
+def _allocate_section_bullet_budgets(
+    records: list[dict[str, Any]],
+    claims: list[dict[str, Any]],
+    *,
+    section_budget: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Attach deterministic per-record bullet caps and prioritized evidence IDs."""
+    if not records:
+        return []
+    budget = section_budget if isinstance(section_budget, dict) else {}
+    total_cap = budget.get("max_bullets")
+    per_record_cap = budget.get("max_bullets_per_record")
+    if total_cap is None and per_record_cap is None:
+        return records
+
+    prioritized_ids = [
+        str(claim.get("evidence_id") or claim.get("claim_id") or "").strip()
+        for claim in claims
+        if str(claim.get("evidence_id") or claim.get("claim_id") or "").strip()
+    ]
+    claim_count_by_alias: dict[str, int] = {}
+    for claim in claims:
+        for key in ("canonical_source_id", "source_ref", "evidence_id", "claim_id"):
+            alias = str(claim.get(key) or "").strip()
+            if alias:
+                claim_count_by_alias[alias] = claim_count_by_alias.get(alias, 0) + 1
+
+    n = len(records)
+    minimum_per_record = budget.get("min_bullets_per_record", 1)
+    minimum_per_record = max(0, int(minimum_per_record)) if isinstance(minimum_per_record, int) else 1
+    effective_per_record = int(per_record_cap) if isinstance(per_record_cap, int) and per_record_cap >= 0 else max(minimum_per_record, 4)
+    minimum_total = min(effective_per_record, minimum_per_record) * n
+    effective_total = int(total_cap) if isinstance(total_cap, int) and total_cap >= 0 else n * effective_per_record
+    effective_total = min(n * effective_per_record, max(minimum_total, effective_total))
+    allocations = [min(effective_per_record, minimum_per_record)] * n
+    remaining = max(0, effective_total - sum(allocations))
+
+    order = sorted(
+        range(n),
+        key=lambda idx: (
+            -sum(claim_count_by_alias.get(alias, 0) for alias in _record_aliases(records[idx])),
+            idx,
+        ),
+    )
+    while remaining > 0:
+        progressed = False
+        for idx in order:
+            if remaining <= 0:
+                break
+            if allocations[idx] < effective_per_record:
+                allocations[idx] += 1
+                remaining -= 1
+                progressed = True
+        if not progressed:
+            break
+
+    result: list[dict[str, Any]] = []
+    for idx, record in enumerate(records):
+        copy = deepcopy(record)
+        copy["_bullet_budget"] = allocations[idx]
+        if prioritized_ids:
+            copy["_prioritized_evidence_ids"] = list(prioritized_ids)
+        result.append(copy)
+    return result
+
+
+def _select_bounded_certifications(
+    records: list[dict[str, Any]],
+    claims: list[dict[str, Any]],
+    *,
+    max_records: int | None,
+    jd_tokens: set[str],
+) -> list[dict[str, Any]]:
+    meaningful = meaningful_certification_rows([r for r in records if isinstance(r, dict)])
+    if not meaningful:
+        return []
+    limit = len(meaningful) if max_records is None else max(0, int(max_records))
+    if limit == 0:
+        return []
+    claim_aliases = {
+        str(claim.get(key) or "").strip()
+        for claim in claims
+        for key in ("canonical_source_id", "source_ref", "evidence_id", "claim_id")
+        if str(claim.get(key) or "").strip()
+    }
+    scored: list[tuple[tuple[int, int, int], dict[str, Any]]] = []
+    for idx, cert in enumerate(meaningful):
+        claimed = 1 if (_record_aliases(cert) & claim_aliases) else 0
+        overlap = len(_record_text_tokens(cert) & jd_tokens) if jd_tokens else 0
+        scored.append(((-claimed, -overlap, idx), deepcopy(cert)))
+    scored.sort(key=lambda pair: pair[0])
+    return [cert for _, cert in scored[:limit]]
+
+
+def _select_bounded_skills(
+    baseline_skills: list[Any],
+    *,
+    selected_records: list[dict[str, Any]],
+    approved_claims: list[dict[str, Any]],
+    jd_canonical_skills: set[str],
+    jd_tokens: set[str],
+    max_items: int | None,
+    config: dict[str, Any] | None,
+) -> list[Any]:
+    claim_skills: set[str] = set()
+    claim_evidence_ids: set[str] = set()
+    for claim in approved_claims:
+        ev_id = str(claim.get("evidence_id") or claim.get("claim_id") or "").strip()
+        if ev_id:
+            claim_evidence_ids.add(ev_id)
+    selected_evidence_ids = set(claim_evidence_ids)
+    for rec in selected_records:
+        for ev in list(rec.get("evidence") or []):
+            if isinstance(ev, dict) and str(ev.get("id") or "").strip():
+                selected_evidence_ids.add(str(ev.get("id")).strip())
+        for sk in list(rec.get("skills") or []) + list(rec.get("tech_stack") or []):
+            if str(sk or "").strip():
+                claim_skills.add(canonicalize_skill(str(sk), config or {}))
+
+    candidates = list(baseline_skills or [])
+    if not candidates:
+        seen_names: set[str] = set()
+        for rec in selected_records:
+            for sk in list(rec.get("skills") or []) + list(rec.get("tech_stack") or []):
+                name = str(sk or "").strip()
+                canon = canonicalize_skill(name, config or {})
+                if name and canon and canon not in seen_names:
+                    seen_names.add(canon)
+                    candidates.append({"name": name})
+
+    deduped: list[tuple[tuple[int, int, int, int], Any]] = []
+    seen_canon: set[str] = set()
+    for idx, item in enumerate(candidates):
+        if isinstance(item, dict):
+            name = str(item.get("name") or "").strip()
+            refs = {str(r).strip() for r in list(item.get("evidence_refs") or []) if str(r).strip()}
+        else:
+            name = str(item or "").strip()
+            refs = set()
+        if not name:
+            continue
+        canon = canonicalize_skill(name, config or {})
+        if not canon or canon in seen_canon:
+            continue
+        seen_canon.add(canon)
+        in_jd = 1 if (canon in jd_canonical_skills or name.casefold() in jd_tokens) else 0
+        in_claims = 1 if (canon in claim_skills or bool(refs & claim_evidence_ids)) else 0
+        in_selected = 1 if bool(refs & selected_evidence_ids) else 0
+        deduped.append(((-in_jd, -in_claims, -in_selected, idx), deepcopy(item)))
+    deduped.sort(key=lambda pair: pair[0])
+    limit = len(deduped) if max_items is None else max(0, int(max_items))
+    return [item for _, item in deduped[:limit]]
 
 
 def build_generation_preflight(
@@ -202,6 +686,8 @@ class RepairAttempt(TypedDict, total=False):
     local_repair_failed: bool
     provider_retry_attempted: bool
     provider_retry_succeeded: bool
+    failure_code: str
+    provider_diagnostics: dict[str, Any]
     failure_category: str
     targeted_generation_attempted: bool
     targeted_generation_succeeded: bool
@@ -395,8 +881,7 @@ def build_cv_content_plan(
 
     baseline_records = {
         key: deepcopy(profile.get(key) or [])
-        for key in ("education", "experiences", "projects", "certifications", "skills", "languages")
-        if profile.get(key)
+        for key in ("education", "experiences", "projects", "certifications", "skills", "languages", "publications")
     }
     unsupported = [
         {
@@ -424,13 +909,109 @@ def build_cv_content_plan(
         handoff.get("handoff_fingerprint") or handoff.get("fingerprint") or handoff.get("identity")
         if isinstance(handoff, dict) else handoff
     )
+    claims_by_section: dict[str, list[dict[str, Any]]] = {}
+    for claim in approved_claims:
+        claims_by_section.setdefault(str(claim.get("target_section") or "summary"), []).append(claim)
+    jd_canonical_skills, jd_tokens = _jd_relevance_tokens(job, analysis_record, config)
+    section_budgets = policy.get("section_budget") or {}
+    exp_budget = section_budgets.get("experience") or {}
+    proj_budget = section_budgets.get("projects") or {}
+    edu_budget = section_budgets.get("education") or {}
+    cert_budget = section_budgets.get("certifications") or {}
+    skills_budget = section_budgets.get("skills") or {}
+    lang_budget = section_budgets.get("languages") or {}
+
+    selected_experiences = _allocate_section_bullet_budgets(
+        _select_records_for_claims(
+            baseline_records["experiences"],
+            claims_by_section.get("experience", []),
+            max_records=exp_budget.get("max_records"),
+            allow_zero_claim_backfill=bool(exp_budget.get("zero_claim_backfill", True)),
+            min_backfill_records=2 if jd_tokens else 0,
+            jd_tokens=jd_tokens,
+        ),
+        claims_by_section.get("experience", []),
+        section_budget=exp_budget,
+    )
+    selected_projects = _allocate_section_bullet_budgets(
+        _select_records_for_claims(
+            baseline_records["projects"],
+            claims_by_section.get("projects", []),
+            max_records=min(2, int(proj_budget.get("max_records", 3))) if not claims_by_section.get("projects") else proj_budget.get("max_records"),
+            allow_zero_claim_backfill=bool(proj_budget.get("zero_claim_backfill", True)),
+            min_backfill_records=2,
+            jd_tokens=jd_tokens,
+        ),
+        claims_by_section.get("projects", []),
+        section_budget=proj_budget,
+    )
+    edu_limit = edu_budget.get("max_records")
+    selected_education = deepcopy(
+        baseline_records["education"][:edu_limit]
+        if isinstance(edu_limit, int) and edu_limit >= 0
+        else baseline_records["education"]
+    )
+    selected_certifications = _select_bounded_certifications(
+        baseline_records["certifications"],
+        claims_by_section.get("certifications", []),
+        max_records=cert_budget.get("max_records"),
+        jd_tokens=jd_tokens,
+    )
+    selected_skills = _select_bounded_skills(
+        baseline_records["skills"],
+        selected_records=[*selected_experiences, *selected_projects],
+        approved_claims=approved_claims,
+        jd_canonical_skills=jd_canonical_skills,
+        jd_tokens=jd_tokens,
+        max_items=skills_budget.get("max_items"),
+        config=config,
+    )
+    lang_limit = lang_budget.get("max_records")
+    selected_languages = deepcopy(
+        baseline_records["languages"][:lang_limit]
+        if isinstance(lang_limit, int) and lang_limit >= 0
+        else baseline_records["languages"]
+    )
     section_records = {
-        "education": baseline_records.get("education", []),
-        "experience": baseline_records.get("experiences", []),
-        "projects": baseline_records.get("projects", []),
-        "certifications": baseline_records.get("certifications", []),
-        "skills": baseline_records.get("skills", []),
-        "languages": baseline_records.get("languages", []),
+        "education": selected_education,
+        "certifications": selected_certifications,
+        "skills": selected_skills,
+        "languages": selected_languages,
+        "publications": baseline_records["publications"],
+        "experience": selected_experiences,
+        "projects": selected_projects,
+    }
+    selected_record_ids = {
+        section: [
+            str(
+                row.get("canonical_record_id")
+                or row.get("record_id")
+                or row.get("id")
+                or row.get("name")
+                or row.get("role")
+                or row.get("degree")
+                or row.get("title")
+                or ""
+            ).strip()
+            if isinstance(row, dict)
+            else str(row).strip()
+            for row in rows
+            if (isinstance(row, dict) or str(row).strip())
+        ]
+        for section, rows in section_records.items()
+        if rows
+    }
+    approved_evidence_ids = [str(item["evidence_id"]) for item in approved_claims]
+    record_bullet_budgets = {
+        section: [
+            {
+                "record_id": str(rec.get("id") or rec.get("record_id") or rec.get("canonical_record_id") or idx),
+                "max_bullets": rec.get("_bullet_budget"),
+            }
+            for idx, rec in enumerate(section_records[section])
+            if isinstance(rec, dict) and rec.get("_bullet_budget") is not None
+        ]
+        for section in ("experience", "projects")
     }
     plan = {
         "schema_version": CV_CONTENT_PLAN_VERSION,
@@ -448,6 +1029,16 @@ def build_cv_content_plan(
         "section_budget": policy["section_budget"],
         "records_selected_for_render": section_records,
         "render_records": deepcopy(section_records),
+        "selection_authority": {
+            section: (
+                "explicit_nonempty_selection"
+                if claims_by_section.get(section)
+                else "explicit_empty_selection"
+                if not section_records.get(section)
+                else "source_driven"
+            )
+            for section in section_records
+        },
         "claims_selected_for_render": deepcopy(approved_claims),
         "audit_metadata": {
             "job_id": str(
@@ -488,15 +1079,18 @@ def build_cv_content_plan(
             "sources": audit_sources,
             "analysis_input_fingerprint": str(analysis_record.get("analysis_input_fingerprint") or ""),
             "selected_evidence_ids": [str(item.get("evidence_id") or item.get("claim_id") or "") for item in evidence],
+            "approved_evidence_ids": list(approved_evidence_ids),
+            "selected_record_ids": selected_record_ids,
             "unsupported_requirement_refs": [item["requirement"] for item in unsupported if item["requirement"]],
         },
-        "approved_evidence_ids": [str(item["evidence_id"]) for item in approved_claims],
+        "approved_evidence_ids": approved_evidence_ids,
         "approved_claims": approved_claims,
         "supported_requirements": sorted({req for item in approved_claims for req in item["supports_requirements"]}),
         "target_section": "full_document",
         "space_budget": {
             "max_summary_lines": DEFAULT_MAX_SUMMARY_LINES,
             "section_claim_limits": dict(section_claim_limits),
+            "record_bullet_budgets": record_bullet_budgets,
             "page_count": 1,
             "page_fit_status": "unverified",
             "enabled_sections": sorted(_get_enabled_section_names(config or {})),
@@ -1088,6 +1682,38 @@ def _error_code_from_message(message: str) -> str | None:
     return None
 
 
+def _safe_failure_error(*, stage: str, code: str, detail: Any = None, exc_type: str | None = None) -> ErrorPayload:
+    detail_text = str(detail or "")
+    facts: dict[str, Any] = {
+        "diagnostic_ref": hashlib.sha256(detail_text.encode("utf-8", errors="replace")).hexdigest()[:16],
+        "detail_length": len(detail_text),
+    }
+    if exc_type:
+        facts["exception_type"] = exc_type
+    diagnostic = normalize_diagnostic(code=code, source="cv_generation", facts=facts)
+    return {
+        "stage": stage,
+        "code": diagnostic["code"],
+        "diagnostic_code": diagnostic["diagnostic_code"],
+        "source": diagnostic["source"],
+        "facts": cast(dict[str, Any], diagnostic["facts"]),
+    }
+
+
+def _safe_provider_diagnostics(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    safe: dict[str, Any] = {}
+    for key in ("request_id", "payload_fingerprint"):
+        item = value.get(key)
+        if item is not None:
+            safe[key] = str(item)[:128]
+    status = value.get("status")
+    if isinstance(status, int) and not isinstance(status, bool):
+        safe["status"] = status
+    return safe or None
+
+
 def _update_live_trace_validation_cycle(
     trace_payload: dict[str, Any],
     *,
@@ -1218,10 +1844,61 @@ def _shallow_section_repair_targets(structured_cv: dict[str, Any] | None) -> lis
     sections = structured_cv.get("sections")
     if not isinstance(sections, dict):
         return []
-    targets: list[str] = []
+    composition_plan = structured_cv.get("composition_plan")
+    if isinstance(composition_plan, dict):
+        selected_records = composition_plan.get("records_selected_for_render")
+        if not isinstance(selected_records, dict):
+            selected_records = {}
+
+        def _canonical_has_prose(section_key: str, item: dict[str, Any]) -> bool:
+            source_keys = ("experience", "experiences") if section_key == "experience" else ("projects",)
+            canonical_rows = next(
+                (
+                    list(selected_records.get(k) or [])
+                    for k in source_keys
+                    if isinstance(selected_records.get(k), list)
+                ),
+                None,
+            )
+            if not canonical_rows:
+                return False
+            item_id = str(
+                item.get("canonical_record_id") or item.get("record_id") or item.get("id") or ""
+            ).strip().casefold()
+            matched_rows = [
+                row
+                for row in canonical_rows
+                if isinstance(row, dict)
+                and item_id
+                and str(row.get("canonical_record_id") or row.get("record_id") or row.get("id") or "").strip().casefold() == item_id
+            ]
+            candidates = matched_rows if matched_rows else [row for row in canonical_rows if isinstance(row, dict)]
+            return any(
+                (prose := _project_section_record_prose(row, section_key=section_key))["overview"] is not None
+                or bool(prose["bullets"])
+                for row in candidates
+            )
+
+        targets: list[str] = []
+        for section_key in ("experience", "projects"):
+            rows = list(sections.get(section_key) or [])
+            if not rows:
+                continue
+            for item in rows:
+                if not isinstance(item, dict):
+                    continue
+                has_bullets = bool([str(b).strip() for b in list(item.get("bullets") or []) if str(b).strip()])
+                has_overview = _clean_prose_text(item.get("overview")) is not None
+                if not has_bullets and not has_overview and _canonical_has_prose(section_key, item):
+                    targets.append(section_key)
+                    break
+        return targets
+
+    targets = []
     experience_rows = list(sections.get("experience") or [])
     if experience_rows and any(
         isinstance(item, dict)
+        and _clean_prose_text(item.get("overview")) is None
         and not [str(b).strip() for b in list(item.get("bullets") or []) if str(b).strip()]
         for item in experience_rows
     ):
@@ -1230,6 +1907,7 @@ def _shallow_section_repair_targets(structured_cv: dict[str, Any] | None) -> lis
     if project_rows and any(
         isinstance(item, dict)
         and str(item.get("context") or "").strip()
+        and _clean_prose_text(item.get("overview")) is None
         and not [str(b).strip() for b in list(item.get("bullets") or []) if str(b).strip()]
         for item in project_rows
     ):
@@ -1314,15 +1992,22 @@ def _run_generation_validations(
     structured_cv: dict[str, Any] | None,
     analysis_grounding: AnalysisGroundingPayload,
 ) -> dict[str, Any]:
-    return dict(
-        run_all_validations(
-            markdown,
-            profile=profile,
-            config=config,
-            structured_cv=structured_cv,
-            analysis_grounding=analysis_grounding,
+    try:
+        return dict(
+            run_all_validations(
+                markdown,
+                profile=profile,
+                config=config,
+                structured_cv=structured_cv,
+                analysis_grounding=analysis_grounding,
+            )
         )
-    )
+    except Exception:
+        return {
+            "valid": False,
+            "validation_execution_failed": True,
+            "diagnostic_code": "validation_execution_failed",
+        }
 
 def _determine_repair_targets(validation: dict[str, Any], structured_cv: dict[str, Any] | None) -> list[str]:
     repair_targets: list[str] = []
@@ -1456,43 +2141,69 @@ def _backfill_required_sections_from_profile(
     def is_selected_plain_language(value: Any) -> bool:
         return selection_state == "LEGACY_UNAVAILABLE"
 
-    if "skills" in repair_keys:
+    composition_plan = structured_cv.get("composition_plan")
+    selected_render_records = (
+        composition_plan.get("records_selected_for_render")
+        if isinstance(composition_plan, dict) and isinstance(composition_plan.get("records_selected_for_render"), dict)
+        else {}
+    )
+
+    if "skills" in repair_keys and not (
+        "skills" in selected_render_records and not selected_render_records.get("skills")
+    ):
+        source_skills = (
+            list(selected_render_records.get("skills") or [])
+            if "skills" in selected_render_records
+            else list(profile.get("skills") or [])
+        )
         profile_skills: list[str] = []
-        for item in list(profile.get("skills") or []):
+        for item in source_skills:
             if isinstance(item, dict):
-                if not is_selected_profile_entry(item):
+                if "skills" not in selected_render_records and not is_selected_profile_entry(item):
                     continue
                 value = str(item.get("name") or "").strip()
             else:
-                if not is_selected_plain_skill(item):
+                if "skills" not in selected_render_records and not is_selected_plain_skill(item):
                     continue
                 value = str(item).strip()
             if value:
                 profile_skills.append(value)
         unique_skills = list(dict.fromkeys(profile_skills))[:12]
         if unique_skills:
-            sections["skills"] = {"groups": [{"label": "Core Skills", "items": unique_skills}]}
+            groups = {label: [] for label in ("Business / Domain Knowledge", "Programming", "Tools")}
+            for skill in unique_skills:
+                groups[_resolve_mycvs_skill_category(skill, "", {})].append(skill)
+            sections["skills"] = {"groups": [{"label": label, "items": items} for label, items in groups.items() if items]}
             repaired_keys.append("skills")
 
-    if "experience" in repair_keys:
+    if "experience" in repair_keys and not (
+        "experience" in selected_render_records and not selected_render_records.get("experience")
+    ):
         existing_experience = list(sections.get("experience") or [])
         if not existing_experience:
             fallback_experience: list[dict[str, Any]] = []
-            eligible_experiences = [
-                exp
-                for exp in list(profile.get("experiences") or [])
-                if isinstance(exp, dict) and is_selected_profile_entry(exp)
-            ]
+            if "experience" in selected_render_records:
+                eligible_experiences = [
+                    exp for exp in list(selected_render_records.get("experience") or [])
+                    if isinstance(exp, dict)
+                ]
+            else:
+                eligible_experiences = [
+                    exp
+                    for exp in list(profile.get("experiences") or [])
+                    if isinstance(exp, dict) and is_selected_profile_entry(exp)
+                ]
             for exp in eligible_experiences[:3]:
                 if not isinstance(exp, dict):
                     continue
+                bullet_cap = int(exp.get("_bullet_budget")) if isinstance(exp.get("_bullet_budget"), int) and exp.get("_bullet_budget") >= 0 else 2
                 nested_evidence = selected_nested_evidence(exp)
                 if nested_evidence:
                     bullet_texts = [
                         str(item.get("text") or item.get("title") or "").strip()
                         for item in nested_evidence
                         if str(item.get("text") or item.get("title") or "").strip()
-                    ][:2]
+                    ][:bullet_cap]
                 else:
                     bullet_texts = [
                         (
@@ -1506,7 +2217,7 @@ def _backfill_required_sections_from_profile(
                             if isinstance(item, dict)
                             else str(item).strip()
                         )
-                    ][:2]
+                    ][:bullet_cap]
                 has_experience_metadata = any(
                     str(exp.get(key) or "").strip()
                     for key in ("role", "company", "start", "end", "location")
@@ -1527,31 +2238,41 @@ def _backfill_required_sections_from_profile(
                 sections["experience"] = fallback_experience
                 repaired_keys.append("experience")
 
-    if "projects" in repair_keys:
+    if "projects" in repair_keys and not (
+        "projects" in selected_render_records and not selected_render_records.get("projects")
+    ):
         existing_projects = list(sections.get("projects") or [])
         if not existing_projects:
             fallback_projects: list[dict[str, Any]] = []
-            eligible_projects = [
-                project
-                for project in list(profile.get("projects") or [])
-                if isinstance(project, dict) and is_selected_profile_entry(project)
-            ]
+            if "projects" in selected_render_records:
+                eligible_projects = [
+                    project
+                    for project in list(selected_render_records.get("projects") or [])
+                    if isinstance(project, dict)
+                ]
+            else:
+                eligible_projects = [
+                    project
+                    for project in list(profile.get("projects") or [])
+                    if isinstance(project, dict) and is_selected_profile_entry(project)
+                ]
             for project in eligible_projects[:3]:
                 if not isinstance(project, dict):
                     continue
+                bullet_cap = int(project.get("_bullet_budget")) if isinstance(project.get("_bullet_budget"), int) and project.get("_bullet_budget") >= 0 else 2
                 nested_evidence = selected_nested_evidence(project)
                 if nested_evidence:
                     bullets = [
                         str(item.get("text") or item.get("title") or "").strip()
                         for item in nested_evidence
                         if str(item.get("text") or item.get("title") or "").strip()
-                    ][:2]
+                    ][:bullet_cap]
                 else:
                     bullets = [
                         str(item).strip()
                         for item in list(project.get("highlights") or project.get("bullets") or [])
                         if str(item).strip()
-                    ][:2]
+                    ][:bullet_cap]
                 if not bullets:
                     continue
                 fallback_projects.append(
@@ -1605,7 +2326,7 @@ def _backfill_required_sections_from_profile(
             for lang in eligible_languages[:5]:
                 if isinstance(lang, dict):
                     name = str(lang.get("name") or "").strip()
-                    level = str(lang.get("level") or "").strip() or None
+                    level = _resolve_mycvs_language_level(lang)
                 else:
                     name = str(lang).strip()
                     level = None
@@ -1630,6 +2351,7 @@ def _run_repair_cycle(
     runtime_provenance: dict[str, Any] | None,
     repair_arm: str | None = None,
     adjust_executor: Callable[[], tuple[dict[str, Any] | None, str, dict[str, Any], dict[str, Any] | None]] | None = None,
+    artifact_capture: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
 ) -> tuple[dict[str, Any] | None, str, dict[str, Any], RepairAttempt, dict[str, Any] | None]:
     repair_attempt = _empty_repair_attempt()
     repair_arm = _coerce_repair_arm(repair_arm or config.get("cv_generation_repair_arm"))
@@ -1646,6 +2368,8 @@ def _run_repair_cycle(
         )
         repair_attempt["local_repair_succeeded"] = bool(validation.get("valid"))
         repair_attempt["local_repair_failed"] = not repair_attempt["local_repair_succeeded"]
+        if artifact_capture is not None:
+            artifact_capture({"attempt_kind": "repair", "markdown": markdown, "validation": validation, "structured_cv": structured_cv})
 
     if (
         validation.get("valid")
@@ -1662,6 +2386,8 @@ def _run_repair_cycle(
             repair_attempt["adjustment_error"] = str(exc)
             return structured_cv, markdown, validation, repair_attempt, runtime_provenance
         if isinstance(adjusted_cv, dict) and adjusted_markdown:
+            if artifact_capture is not None:
+                artifact_capture({"attempt_kind": "repair", "markdown": adjusted_markdown, "validation": adjusted_validation, "structured_cv": adjusted_cv})
             if adjusted_validation.get("valid"):
                 structured_cv, markdown, validation = adjusted_cv, adjusted_markdown, adjusted_validation
                 if adjusted_provenance is not None:
@@ -1734,6 +2460,8 @@ def _run_repair_cycle(
                 )
                 structured_cv = repaired_cv
                 markdown = repaired_markdown
+                if artifact_capture is not None:
+                    artifact_capture({"attempt_kind": "repair", "markdown": repaired_markdown, "validation": repaired_validation, "structured_cv": repaired_cv})
                 if repaired_validation.get("valid"):
                     repair_attempt.update(
                         {
@@ -1769,8 +2497,18 @@ def _run_repair_cycle(
         try:
             repaired_cv, repaired_markdown, validation, retry_provenance = retry_executor(repair_targets)
         except Exception as exc:
-            setattr(exc, "repair_attempt", repair_attempt)
-            raise
+            if not markdown.strip():
+                setattr(exc, "repair_attempt", repair_attempt)
+                raise
+            repair_attempt["reason"] = "provider_retry_failed_preserved_previous"
+            evidence = getattr(exc, "llm_runtime_evidence", {})
+            failure = evidence.get("failure") if isinstance(evidence, dict) else None
+            if isinstance(failure, dict):
+                repair_attempt["failure_code"] = str(failure.get("code") or "provider_retry_failed")
+                diagnostics = _safe_provider_diagnostics(failure.get("provider_diagnostics"))
+                if diagnostics:
+                    repair_attempt["provider_diagnostics"] = diagnostics
+            return structured_cv, markdown, validation, repair_attempt, runtime_provenance
         if isinstance(structured_cv, dict) and isinstance(repaired_cv, dict):
             for section_name in repair_targets:
                 section_key = str(section_name).strip().lower()
@@ -1794,6 +2532,8 @@ def _run_repair_cycle(
                 structured_cv=structured_cv,
                 analysis_grounding=analysis_grounding,
             )
+            if artifact_capture is not None:
+                artifact_capture({"attempt_kind": "merge", "markdown": markdown, "validation": validation, "structured_cv": structured_cv})
         else:
             structured_cv, markdown = repaired_cv, repaired_markdown
         if retry_provenance is not None:
@@ -1831,6 +2571,8 @@ def _run_repair_cycle(
                 structured_cv=structured_cv,
                 analysis_grounding=analysis_grounding,
             )
+            if artifact_capture is not None:
+                artifact_capture({"attempt_kind": "repair", "markdown": markdown, "validation": validation, "structured_cv": structured_cv})
             if validation.get("valid"):
                 repair_attempt.update(
                     {
@@ -1852,8 +2594,18 @@ def _run_repair_cycle(
         try:
             regenerated_cv, regenerated_markdown, _regenerated_validation, regenerated_provenance = retry_executor([])
         except Exception as exc:
-            setattr(exc, "repair_attempt", repair_attempt)
-            raise
+            if not markdown.strip():
+                setattr(exc, "repair_attempt", repair_attempt)
+                raise
+            repair_attempt["reason"] = "regeneration_failed_preserved_previous"
+            evidence = getattr(exc, "llm_runtime_evidence", {})
+            failure = evidence.get("failure") if isinstance(evidence, dict) else None
+            if isinstance(failure, dict):
+                repair_attempt["failure_code"] = str(failure.get("code") or "regeneration_failed")
+                diagnostics = _safe_provider_diagnostics(failure.get("provider_diagnostics"))
+                if diagnostics:
+                    repair_attempt["provider_diagnostics"] = diagnostics
+            return structured_cv, markdown, validation, repair_attempt, runtime_provenance
         candidate_validation = _run_generation_validations(
             regenerated_markdown,
             profile=profile,
@@ -1889,16 +2641,49 @@ def _execute_generation_attempt(
     config: dict[str, Any],
     analysis_grounding: AnalysisGroundingPayload,
     repair_missing_sections: list[str] | None = None,
+    artifact_capture: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
+    attempt_id: str | None = None,
+    attempt_number: int | None = None,
+    attempt_kind: str | None = None,
 ) -> tuple[dict[str, Any] | None, str, dict[str, Any], dict[str, Any] | None]:
     generated_cv = generator(repair_missing_sections)
     structured_cv, markdown, runtime_provenance = _unwrap_generated_cv(generated_cv)
-    validation = _run_generation_validations(
-        markdown,
-        profile=profile,
-        config=config,
-        structured_cv=structured_cv,
-        analysis_grounding=analysis_grounding,
-    )
+    captured_artifact = None
+    if artifact_capture is not None:
+        captured_artifact = artifact_capture(
+            {
+                "attempt_id": attempt_id,
+                "attempt_number": attempt_number,
+                "attempt_kind": attempt_kind,
+                "markdown": markdown,
+                "structured_cv": structured_cv,
+                "artifact_status": "unavailable" if not markdown else None,
+            }
+        )
+    try:
+        validation = _run_generation_validations(
+            markdown,
+            profile=profile,
+            config=config,
+            structured_cv=structured_cv,
+            analysis_grounding=analysis_grounding,
+        )
+    except Exception:
+        if artifact_capture is not None and captured_artifact is not None:
+            artifact_capture(
+                {
+                    "attempt_id": captured_artifact.get("attempt_id"),
+                    "attempt_number": captured_artifact.get("attempt_number"),
+                    "attempt_kind": captured_artifact.get("attempt_kind"),
+                    "artifact_path": captured_artifact.get("artifact_path"),
+                    "content_checksum": captured_artifact.get("content_checksum"),
+                    "markdown": markdown,
+                    "artifact_status": "failed",
+                    "diagnostics": [{"code": "validation_execution_failed"}],
+                    "validation": {"valid": False, "status": "failed"},
+                }
+            )
+        raise
     return structured_cv, markdown, validation, runtime_provenance
 
 def _build_fallback_provider_generator(
@@ -1913,6 +2698,7 @@ def _build_fallback_provider_generator(
     content_plan: dict[str, Any],
     ranking_cv_handoff: dict[str, Any] | None = None,
     authorized_profile: dict[str, Any] | None = None,
+    provider_output_capture: Callable[[dict[str, Any]], None] | None = None,
 ) -> Callable[[list[str] | None], Any]:
     provider_profile = {
         key: value
@@ -1941,6 +2727,7 @@ def _build_fallback_provider_generator(
             target_sections=repair_missing_sections,
             authorized_profile=authorized_profile,
             ranking_cv_handoff=ranking_cv_handoff,
+            provider_output_capture=provider_output_capture,
         )
 
     return _call
@@ -2010,9 +2797,28 @@ def _unwrap_generated_cv(
 
 
 
-_CV_GENERATION_FINGERPRINT_SCHEMA_VERSION = "cv_generation_input_fingerprint_v2"
+_CV_GENERATION_FINGERPRINT_SCHEMA_VERSION = "cv_generation_input_fingerprint_v4"
 _CV_GENERATION_RESULT_CONTRACT_VERSION = "cv_generation_result_v2"
+_MYCVS_PRESENTATION_CONTRACT_VERSION = "mycvs_v1_presentation_v2"
+_MYCVS_COMPOSITION_CONTRACT_VERSION = "mycvs_v1_composition_v2"
+_MYCVS_NORMALIZATION_CONTRACT_VERSION = "mycvs_v1_normalization_v2"
+_CV_PROVIDER_OUTPUT_SCHEMA = "fitcv_structured_cv_document_v1"
 
+
+def _cv_writer_contract_fingerprints(config: dict[str, Any]) -> dict[str, str]:
+    prompt_id = get_cv_generation_structured_prompt_id(config)
+    try:
+        prompt_path = Path(get_prompt_definition(prompt_id).template_path)
+        prompt_fingerprint = hashlib.sha256(prompt_path.read_bytes()).hexdigest()
+    except (OSError, KeyError, TypeError):
+        prompt_fingerprint = ""
+    schema = _canonical_live_structured_cv_response_schema(config, writer_only=True)
+    schema_seed = json.dumps(schema, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return {
+        "prompt_id": prompt_id,
+        "writer_prompt_fingerprint": prompt_fingerprint,
+        "writer_schema_fingerprint": hashlib.sha256(schema_seed.encode("utf-8")).hexdigest(),
+    }
 
 def build_cv_generation_input_fingerprint(
     analysis_record: dict[str, Any],
@@ -2025,6 +2831,7 @@ def build_cv_generation_input_fingerprint(
         template_fingerprint = hashlib.sha256(template_path.read_bytes()).hexdigest()
     except OSError:
         template_fingerprint = ""
+    writer_contract = _cv_writer_contract_fingerprints(config)
     routing = resolve_cv_generation_routing_snapshot(
         config,
         default_model=get_cv_generation_model(config),
@@ -2039,15 +2846,19 @@ def build_cv_generation_input_fingerprint(
     payload = {
         "schema_version": _CV_GENERATION_FINGERPRINT_SCHEMA_VERSION,
         "generation_contract_version": _CV_GENERATION_RESULT_CONTRACT_VERSION,
+        "presentation_contract_version": _MYCVS_PRESENTATION_CONTRACT_VERSION,
+        "composition_contract_version": _MYCVS_COMPOSITION_CONTRACT_VERSION,
+        "normalization_contract_version": _MYCVS_NORMALIZATION_CONTRACT_VERSION,
         "diagnostic_schema_version": CV_DIAGNOSTIC_SCHEMA_VERSION,
         "validation_policy_version": validation_policy_version,
         "section_policy_version": str(section_policy.get("version") or ""),
         "skill_provenance_version": SKILL_PROVENANCE_VERSION,
         "analysis_input_fingerprint": str(analysis_record.get("analysis_input_fingerprint") or ""),
+        "resolved_language": _resolve_cv_language(dict(analysis_record.get("job_snapshot") or {}), config),
         "content_plan": dict(analysis_record.get("content_plan") or {}),
         "uncertainties": [item for item in list(analysis_record.get("uncertainties") or []) if isinstance(item, dict)],
         "fit_classification": str(analysis_record.get("fit_classification") or ""),
-        "prompt_id": get_cv_generation_structured_prompt_id(config),
+        **writer_contract,
         "prompt_version": get_cv_generation_prompt_version(config),
         "template_path": str(template_path),
         "template_fingerprint": template_fingerprint,
@@ -2338,6 +3149,7 @@ def _finalize_generation_result(
     profile: dict[str, Any],
     artifact_dir: str | Path | None = None,
     reused_cv_version_id: str | None = None,
+    artifact_capture: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
 ) -> CvGenerationResult:
     finalized = deepcopy(result)
     ranking_cv_handoff = analysis_record.get("ranking_cv_handoff")
@@ -2372,12 +3184,36 @@ def _finalize_generation_result(
                     evidence_used,
                 ),
             )
+            if artifact_capture is not None:
+                artifact_capture({"attempt_kind": "merge", "markdown": finalized["markdown_final"], "validation": finalized["validation"], "structured_cv": structured_cv_final})
+    markdown = finalized.get("markdown_final")
+    validation = finalized.get("validation")
+    if isinstance(markdown, str) and markdown and isinstance(validation, dict):
+        feedback = {
+            key: validation[key]
+            for key in (
+                "warnings", "missing_sections", "grounding_violations",
+                "deterministic_grounding_violations", "semantic_grounding_violations",
+                "skill_violations", "markdown_quality_blocking_issues",
+                "markdown_quality_review_flags",
+            )
+            if validation.get(key) not in (None, "", [])
+        }
+        if feedback:
+            feedback = {"quality_status": finalized.get("status"), **feedback}
+            try:
+                annotation = json.dumps(feedback, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                annotation = html.escape(annotation, quote=False).replace("--", "&#45;&#45;")
+                finalized["markdown_final"] = f"{markdown.rstrip()}\n\n<!-- CV validation: {annotation} -->\n"
+            except (TypeError, ValueError):
+                pass
     finalized = _apply_final_artifact_contract(
         finalized,
         analysis_record=analysis_record,
         profile=profile,
         config=config,
         artifact_dir=artifact_dir,
+        artifact_capture=artifact_capture,
     )
     if reuse_status == "reused_exact_match" and finalized.get("status") == PDF_FAILED_STATUS:
         finalized["status"] = GENERATION_FAILED_STATUS
@@ -2452,13 +3288,16 @@ def _render_acceptance_matches_final_content(
     config: dict[str, Any],
     render_acceptance: dict[str, Any] | None,
 ) -> bool:
-    return render_proof_matches(
-        render_acceptance,
-        content_sha256=hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
-        template_sha256=_template_sha256(config),
-        render_config_fingerprint=_render_config_fingerprint(config),
+    return bool(
+        isinstance(render_acceptance, dict)
+        and render_acceptance.get("presentation_contract_version") == _MYCVS_PRESENTATION_CONTRACT_VERSION
+        and render_proof_matches(
+            render_acceptance,
+            content_sha256=hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
+            template_sha256=_template_sha256(config),
+            render_config_fingerprint=_render_config_fingerprint(config),
+        )
     )
-
 
 def _apply_final_artifact_contract(
     result: CvGenerationResult,
@@ -2467,6 +3306,7 @@ def _apply_final_artifact_contract(
     profile: dict[str, Any],
     config: dict[str, Any],
     artifact_dir: str | Path | None = None,
+    artifact_capture: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
 ) -> CvGenerationResult:
     finalized = cast(CvGenerationResult, deepcopy(result))
     structured_cv = finalized.get("structured_cv_final")
@@ -2494,6 +3334,44 @@ def _apply_final_artifact_contract(
         finalized["final_artifact_acceptance"] = {"status": "not_required", "content_valid": content_valid}
         return finalized
 
+    def _capture_render_artifact(
+        render_result: dict[str, Any] | None,
+        validation_snapshot: dict[str, Any] | None,
+        *,
+        markdown_artifact: dict[str, Any] | None = None,
+        attempt_kind: str | None = None,
+    ) -> None:
+        if artifact_capture is None or not isinstance(render_result, dict):
+            return
+        source = markdown_artifact or getattr(artifact_capture, "last_markdown_artifact", None) or {}
+        source_id = str(source.get("artifact_id") or "").strip() or None
+        source_checksum = str(source.get("content_checksum") or "").strip() or None
+        render_status = str(render_result.get("render_status") or "").strip().lower()
+        pdf_path = str(render_result.get("artifact_pdf_path") or "").strip() or None
+        if pdf_path and Path(pdf_path).is_file():
+            artifact_status = "produced" if render_status in {"pass", "rendered"} and str(render_result.get("page_fit_status") or "") == "pass" else "invalid"
+        else:
+            artifact_status = "unavailable" if render_status in {"render_unavailable", "unavailable"} else "failed"
+        render_metadata = dict(render_result)
+        render_metadata["source_markdown_artifact_id"] = source_id
+        render_metadata["source_markdown_checksum"] = source_checksum
+        artifact_capture({
+            "artifact_type": "pdf",
+            "artifact_id": None,
+            "attempt_id": source.get("attempt_id"),
+            "attempt_number": source.get("attempt_number"),
+            "attempt_kind": attempt_kind or source.get("attempt_kind") or "regeneration",
+            "parent_artifact_id": source_id,
+            "source_markdown_artifact_id": source_id,
+            "source_markdown_checksum": source_checksum,
+            "artifact_status": artifact_status,
+            "artifact_path": pdf_path,
+            "content_checksum": render_result.get("artifact_checksum"),
+            "validation": validation_snapshot,
+            "render": render_metadata,
+            "diagnostics": [render_result.get("diagnostic_code")] if render_result.get("diagnostic_code") else [],
+        })
+
     render_acceptance = finalized.get("render_acceptance")
     render_error: Exception | None = None
     if not isinstance(render_acceptance, dict) or not _render_acceptance_matches_final_content(
@@ -2507,7 +3385,9 @@ def _apply_final_artifact_contract(
                 render_structured_cv,
                 config,
                 output_dir=artifact_dir,
+                artifact_name=f"render-{uuid.uuid4().hex}",
             )
+            render_acceptance["presentation_contract_version"] = _MYCVS_PRESENTATION_CONTRACT_VERSION
         except Exception as exc:
             render_error = exc
             render_acceptance = {
@@ -2517,32 +3397,82 @@ def _apply_final_artifact_contract(
                 "error_code": "pdf_render_failed",
                 "error_message": str(exc),
             }
-    final_ok = final_artifact_acceptance_passes(content_valid=content_valid, render_acceptance=render_acceptance)
-    if not final_ok and content_valid and str(render_acceptance.get("page_fit_status") or "") == "fail":
+    initial_markdown_artifact = getattr(artifact_capture, "last_markdown_artifact", None) if artifact_capture is not None else None
+    _capture_render_artifact(
+        render_acceptance,
+        finalized.get("validation"),
+        markdown_artifact=initial_markdown_artifact,
+        attempt_kind=str((initial_markdown_artifact or {}).get("attempt_kind") or "regeneration"),
+    )
+    content_checksum = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
+    final_ok = final_artifact_acceptance_passes(
+        content_valid=content_valid,
+        render_acceptance=render_acceptance,
+        content_checksum=content_checksum,
+        artifact_bytes=_render_artifact_bytes(render_acceptance),
+        expected_renderer_identity=build_render_proof_identity(structured_cv, config),
+    )
+    max_pages = int((((config.get("cv") or {}).get("validation") or {}).get("max_pages") or 1))
+    measured_overflow = (
+        str((render_acceptance or {}).get("renderer_status") or (render_acceptance or {}).get("render_status") or "").strip().lower() in {"pass", "rendered"}
+        and int((render_acceptance or {}).get("page_count") or 0) > max_pages
+    )
+    if not final_ok and content_valid and measured_overflow:
         before_support = render_item_requirement_support(structured_cv, provenance)
         trim_plan = content_plan
-        trimmed_result = trim_structured_cv_for_page_fit(
-            structured_cv,
-            provenance,
-            content_plan=trim_plan if isinstance(trim_plan, dict) and trim_plan.get("schema_version") == "cv_content_plan_v1" else None,
-        )
-        trimmed = trimmed_result[0] if isinstance(trimmed_result, tuple) else trimmed_result
-        trimmed_markdown = render_cv_markdown(trimmed, config)
-        grounding = _build_validation_grounding_payload(
-            analysis_record,
-            dict(analysis_record.get("job_snapshot") or {}),
-            evidence_payload,
-            list(analysis_record.get("evidence_used") or []),
-        )
-        trimmed_validation = run_all_validations(
-            trimmed_markdown,
-            profile,
-            config,
-            structured_cv=trimmed,
-            analysis_grounding=grounding,
-        )
-        after_support = render_item_requirement_support(trimmed, provenance)
-        if trimmed_validation.get("valid") and before_support == after_support and trimmed != structured_cv:
+        current_cv = structured_cv
+        current_pages = int((render_acceptance or {}).get("page_count") or 0)
+        trim_count = 0
+        for _ in range(6):
+            trimmed_result = trim_structured_cv_for_page_fit(
+                current_cv,
+                provenance,
+                content_plan=trim_plan if isinstance(trim_plan, dict) and trim_plan.get("schema_version") == "cv_content_plan_v1" else None,
+            )
+            trimmed = trimmed_result[0] if isinstance(trimmed_result, tuple) else trimmed_result
+            if trimmed == current_cv:
+                break
+            trimmed_markdown = render_cv_markdown(trimmed, config)
+            trimmed_artifact = None
+            if artifact_capture is not None:
+                trimmed_artifact = artifact_capture(
+                    {
+                        "attempt_kind": "trim",
+                        "markdown": trimmed_markdown,
+                        "structured_cv": trimmed,
+                    }
+                )
+            grounding = _build_validation_grounding_payload(
+                analysis_record,
+                dict(analysis_record.get("job_snapshot") or {}),
+                evidence_payload,
+                list(analysis_record.get("evidence_used") or []),
+            )
+            trimmed_validation = _run_generation_validations(
+                trimmed_markdown,
+                profile=profile,
+                config=config,
+                structured_cv=trimmed,
+                analysis_grounding=grounding,
+            )
+            if artifact_capture is not None and trimmed_artifact is not None:
+                artifact_capture(
+                    {
+                        "attempt_id": trimmed_artifact.get("attempt_id"),
+                        "attempt_number": trimmed_artifact.get("attempt_number"),
+                        "attempt_kind": "trim",
+                        "artifact_path": trimmed_artifact.get("artifact_path"),
+                        "content_checksum": trimmed_artifact.get("content_checksum"),
+                        "markdown": trimmed_markdown,
+                        "artifact_status": "failed" if trimmed_validation.get("validation_execution_failed") else None,
+                        "validation": trimmed_validation,
+                    }
+                )
+            after_support = render_item_requirement_support(trimmed, provenance)
+            if not (trimmed_validation.get("valid") and before_support == after_support):
+                break
+            trim_count += 1
+            current_cv = trimmed
             try:
                 trimmed_render = render_cv_native_acceptance(
                     _render_payload_with_content_plan(trimmed, trim_plan),
@@ -2558,8 +3488,12 @@ def _apply_final_artifact_contract(
                     "error_code": "pdf_render_failed",
                     "error_message": str(exc),
                 }
-            finalized["trim_attempt_count"] = 1
-            if final_artifact_acceptance_passes(content_valid=True, render_acceptance=trimmed_render):
+            trimmed_render["presentation_contract_version"] = _MYCVS_PRESENTATION_CONTRACT_VERSION
+            _capture_render_artifact(trimmed_render, trimmed_validation, markdown_artifact=trimmed_artifact, attempt_kind="trim")
+            finalized["trim_attempt_count"] = trim_count
+            trimmed_pages = int((trimmed_render or {}).get("page_count") or 0)
+            if trimmed_pages and (current_pages == 0 or trimmed_pages <= current_pages):
+                current_pages = trimmed_pages
                 structured_cv = trimmed
                 markdown = trimmed_markdown
                 finalized["structured_cv_final"] = structured_cv
@@ -2567,7 +3501,17 @@ def _apply_final_artifact_contract(
                 finalized["validation"] = trimmed_validation
                 content_valid = True
                 render_acceptance = trimmed_render
+            if final_artifact_acceptance_passes(
+                content_valid=True,
+                render_acceptance=trimmed_render,
+                content_checksum=hashlib.sha256(trimmed_markdown.encode("utf-8")).hexdigest(),
+                artifact_bytes=_render_artifact_bytes(trimmed_render),
+                expected_renderer_identity=build_render_proof_identity(trimmed, config),
+            ):
                 final_ok = True
+                break
+            if str((trimmed_render or {}).get("renderer_status") or "").strip().lower() != "rendered" or (trimmed_pages and trimmed_pages <= max_pages):
+                break
     finalized["render_acceptance"] = render_acceptance
     finalized["page_fit_status"] = render_acceptance.get("page_fit_status") if isinstance(render_acceptance, dict) else None
     finalized["artifact_checksum"] = render_acceptance.get("artifact_checksum") if isinstance(render_acceptance, dict) else None
@@ -2576,26 +3520,12 @@ def _apply_final_artifact_contract(
         "render_unavailable",
     }
     finalized["final_artifact_acceptance"] = {
-        "status": "accepted" if final_ok else "failed" if render_failed else "review_required",
+        "status": "accepted" if final_ok else "failed",
         "content_valid": content_valid,
         "page_fit_status": finalized.get("page_fit_status"),
         "trim_attempt_count": finalized["trim_attempt_count"],
     }
-    if render_failed and str(finalized.get("status") or "") in {ACCEPTED_STATUS, REVIEW_REQUIRED_STATUS}:
-        finalized["status"] = PDF_FAILED_STATUS
-        finalized["error"] = {
-            "stage": "pdf_generation",
-            "code": str((render_acceptance or {}).get("error_code") or "pdf_render_failed"),
-            "message": str((render_acceptance or {}).get("error_message") or "PDF conversion failed."),
-        }
-    elif not final_ok and str(finalized.get("status") or "") == ACCEPTED_STATUS:
-        finalized["status"] = GENERATION_FAILED_STATUS
-        finalized["error"] = {
-            "stage": "render",
-            "code": str((render_acceptance or {}).get("render_status") or "render_unverified"),
-            "message": "Final CV artifact lacks verified native one-page render proof.",
-        }
-        # Keep content-valid output inspectable; the failure is technical, not a review decision.
+    finalized["pdf_status"] = "generated" if final_ok else "failed"
     trace = finalized.get("cv_generation_trace")
     if isinstance(trace, dict):
         trace = dict(trace)
@@ -2617,7 +3547,7 @@ def _apply_final_artifact_contract(
         generation_status=str(finalized.get("status") or ""),
         review_status=("pending" if str(finalized.get("status") or "") == REVIEW_REQUIRED_STATUS else "none"),
         pdf_status=(
-            "persisted"
+            "verified"
             if final_ok
             else "failed"
             if _native_final_artifact_enabled(config)
@@ -2633,6 +3563,7 @@ def _apply_final_artifact_contract(
         markdown_final=finalized.get("markdown_final"),
         quarantined_structured_cv=finalized.get("quarantined_structured_cv"),
         quarantined_markdown=finalized.get("quarantined_markdown"),
+        technical_failure=False,
     )
     return finalized
 
@@ -2679,10 +3610,10 @@ def _reusable_result_or_none(
     evidence_payload = list(analysis_record.get("evidence_payload") or [])
     evidence_used = list(analysis_record.get("evidence_used") or [])
     grounding = _build_validation_grounding_payload(analysis_record, job, evidence_payload, evidence_used)
-    validation = run_all_validations(
+    validation = _run_generation_validations(
         markdown,
-        profile,
-        config,
+        profile=profile,
+        config=config,
         structured_cv=structured_cv,
         analysis_grounding=grounding,
     )
@@ -2699,6 +3630,7 @@ def _reusable_result_or_none(
             config,
             output_dir=artifact_dir,
         )
+        render_acceptance["presentation_contract_version"] = _MYCVS_PRESENTATION_CONTRACT_VERSION
         page_fit_status = render_acceptance.get("page_fit_status")
     elif artifact_dir is not None and _native_final_artifact_enabled(config):
         # Re-materialize reusable output for the current pipeline run.
@@ -2710,33 +3642,17 @@ def _reusable_result_or_none(
             config,
             output_dir=artifact_dir,
         )
+        render_acceptance["presentation_contract_version"] = _MYCVS_PRESENTATION_CONTRACT_VERSION
         page_fit_status = render_acceptance.get("page_fit_status")
-    if _native_final_artifact_enabled(config) and not final_artifact_acceptance_passes(
+    pdf_verified = not _native_final_artifact_enabled(config) or final_artifact_acceptance_passes(
         content_acceptance=bool(validation.get("valid")),
         page_fit_status=str(page_fit_status or "").strip() or None,
         render_acceptance=render_acceptance,
-    ):
-        return _build_result(
-            analysis_record=analysis_record,
-            job=job,
-            status="review_required",
-            fit_classification=_coerce_fit_classification(analysis_record.get("fit_classification")),
-            structured_cv_initial=structured_cv,
-            validation_initial=_build_validation_snapshot(validation),
-            repair_attempt=_empty_repair_attempt(),
-            structured_cv_final=structured_cv,
-            markdown_final=markdown,
-            validation=validation,
-            error={
-                "stage": "final_artifact_acceptance",
-                "code": "reusable_render_proof_failed",
-                "message": "Reusable CV artifact lacks native one-page render proof.",
-            },
-            llm_runtime_evidence=[],
-            page_fit_status=str(page_fit_status or "").strip() or None,
-            render_acceptance=render_acceptance if isinstance(render_acceptance, dict) else None,
-        )
-    return _build_result(
+        content_checksum=hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
+        artifact_bytes=_render_artifact_bytes(render_acceptance),
+        expected_renderer_identity=build_render_proof_identity(structured_cv, config),
+    )
+    result = _build_result(
         analysis_record=analysis_record,
         job=job,
         status=ACCEPTED_STATUS,
@@ -2752,6 +3668,17 @@ def _reusable_result_or_none(
         page_fit_status=str(page_fit_status or "").strip() or None,
         render_acceptance=render_acceptance if isinstance(render_acceptance, dict) else None,
     )
+    result["pdf_status"] = "generated" if pdf_verified else "failed"
+    late_stage_state = result.get("late_stage_state")
+    if isinstance(late_stage_state, dict):
+        late_stage_state["pdf_status"] = "verified" if pdf_verified else "failed"
+    result["final_artifact_acceptance"] = {
+        "status": "accepted" if pdf_verified else "failed",
+        "content_valid": bool(validation.get("valid")),
+        "page_fit_status": page_fit_status,
+        "trim_attempt_count": 0,
+    }
+    return result
     if isinstance(reusable_record.get("render_acceptance"), dict):
         reusable_result["render_acceptance"] = dict(reusable_record["render_acceptance"])
     return reusable_result
@@ -2767,11 +3694,11 @@ def transition_cv_generation_persistence_failed(
     failed = cast(CvGenerationResult, deepcopy(accepted_result))
     failed["status"] = "persistence_failed"
     failed["outcome_reason"] = None
-    failed["error"] = {
-        "stage": "persistence",
-        "code": "persistence_failed",
-        "message": str(message or "CV persistence failed"),
-    }
+    failed["error"] = _safe_failure_error(
+        stage="persistence",
+        code="persistence_failed",
+        detail=message or "CV persistence failed",
+    )
     failed["review_required_reason_code"] = ReviewRequiredReasonCode.PERSISTENCE_FAILED.value
     return failed
 
@@ -2905,6 +3832,10 @@ def _generate_fresh_from_analysis(
     config: dict[str, Any],
     *,
     trace_id: str | None = None,
+    artifact_capture: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
+    execution_id: str | None = None,
+    saved_provider_output: dict[str, Any] | None = None,
+    saved_provider_lineage: dict[str, Any] | None = None,
 ) -> CvGenerationResult:
     started_at = time.monotonic()
     trace_id = str(trace_id or uuid.uuid4())
@@ -2948,7 +3879,16 @@ def _generate_fresh_from_analysis(
     gap_summary = _augmented_gap_summary_from_analysis(analysis_record)
     fit = str(fit_classification or "skip")
     evidence_selection_summary = dict(analysis_record.get("evidence_selection_summary") or {})
-    content_plan = dict(analysis_record.get("content_plan") or build_cv_content_plan(analysis_record, job, config, profile))
+    preserve_historical_plan = bool(
+        analysis_record.get("historical_replay")
+        or analysis_record.get("preserve_content_plan")
+        or ((config.get("cv") or {}).get("historical_replay"))
+    )
+    content_plan = (
+        dict(analysis_record["content_plan"])
+        if preserve_historical_plan and isinstance(analysis_record.get("content_plan"), dict)
+        else build_cv_content_plan(analysis_record, job, config, profile)
+    )
     if not isinstance(content_plan.get("generation_preflight"), dict):
         content_plan["generation_preflight"] = build_generation_preflight(analysis_record, content_plan)
     analysis_record["content_plan"] = content_plan
@@ -2998,18 +3938,47 @@ def _generate_fresh_from_analysis(
         trace_id=trace_id,
     )
     trace_payload["generation_preflight"] = dict(content_plan.get("generation_preflight") or {})
-    provider_generator = _build_fallback_provider_generator(
-        job=job,
-        evidence_payload=writer_evidence_payload,
-        gap_summary=gap_summary,
-        profile=profile,
-        config=config,
-        fit=fit,
-        evidence_selection_summary=evidence_selection_summary,
-        content_plan=content_plan,
-        ranking_cv_handoff=analysis_record.get("ranking_cv_handoff"),
-        authorized_profile=authorized_profile,
-    )
+    provider_attempt: dict[str, Any] = {}
+    provider_output_capture = None
+    if artifact_capture is not None and saved_provider_output is None:
+        provider_output_capture = lambda output: artifact_capture({
+            "artifact_type": "provider_output",
+            **provider_attempt,
+            "provider_output": output,
+        })
+    if saved_provider_output is not None:
+        def provider_generator(_repair_targets: list[str] | None) -> dict[str, Any]:
+            replayed = replay_cv_composition(
+                jd=job,
+                profile=authorized_profile,
+                config=config,
+                content_plan=content_plan,
+                provider_output=saved_provider_output,
+                fit_classification=fit,
+                evidence=writer_evidence_payload,
+                ranking_cv_handoff=analysis_record.get("ranking_cv_handoff"),
+                lineage=saved_provider_lineage,
+            )
+            if replayed.get("status") != "replayed":
+                error = RuntimeError(str(replayed.get("code") or "provider_output_replay_failed"))
+                error.failure_stage = "replay"
+                error.failure_code = str(replayed.get("code") or "provider_output_replay_failed")
+                raise error
+            return replayed
+    else:
+        provider_generator = _build_fallback_provider_generator(
+            job=job,
+            evidence_payload=writer_evidence_payload,
+            gap_summary=gap_summary,
+            profile=profile,
+            config=config,
+            fit=fit,
+            evidence_selection_summary=evidence_selection_summary,
+            content_plan=content_plan,
+            ranking_cv_handoff=analysis_record.get("ranking_cv_handoff"),
+            authorized_profile=authorized_profile,
+            provider_output_capture=provider_output_capture,
+        )
 
     def _call_provider(
         repair_targets: list[str] | None,
@@ -3020,13 +3989,23 @@ def _generate_fresh_from_analysis(
 
     failure_stage = "generation"
 
+    artifact_context_key = ":".join(
+        part for part in (
+            str(execution_id or trace_id or "").strip(),
+            str(analysis_record.get("run_job_id") or extract_job_url(job) or "cv").strip(),
+        ) if part
+    )
+
     def _writer_attempt(
         repair_targets: list[str] | None,
     ) -> tuple[dict[str, Any] | None, str, dict[str, Any], dict[str, Any] | None]:
         attempt_index = len(trace_payload["attempts"]) + 1
         attempt_trace = {
             "attempt_index": attempt_index,
-            "attempt_type": "initial_generation" if attempt_index == 1 else "repair_retry",
+            "attempt_type": (
+                "saved_output_replay" if saved_provider_output is not None
+                else "initial_generation" if attempt_index == 1 else "repair_retry"
+            ),
             "input_item_count": len(writer_evidence_payload),
             "input_character_count": writer_input_character_count,
             "input_token_estimate": writer_input_character_count // 4,
@@ -3041,13 +4020,63 @@ def _generate_fresh_from_analysis(
             "generation_preflight": dict(content_plan.get("generation_preflight") or {}),
         }
         trace_payload["attempts"].append(attempt_trace)
+        provider_attempt.update({
+            "parent_attempt_id": (
+                str(uuid.uuid5(uuid.NAMESPACE_URL, f"fitcv-attempt:{artifact_context_key}:{attempt_index - 1}"))
+                if saved_provider_output is None and artifact_context_key and attempt_index > 1
+                else None
+            ),
+            "attempt_id": str(uuid.uuid5(
+                uuid.NAMESPACE_URL,
+                f"fitcv-attempt:{artifact_context_key}:{attempt_index}",
+            )) if artifact_context_key else None,
+            "attempt_number": attempt_index,
+            "attempt_kind": "initial" if attempt_index == 1 else ("repair" if repair_targets else "regeneration"),
+        })
         result = _execute_generation_attempt(
             lambda missing: _call_provider(missing, attempt_trace, attempt_index),
             profile=profile,
             config=config,
             analysis_grounding=analysis_grounding,
             repair_missing_sections=repair_targets,
+            artifact_capture=artifact_capture,
+            attempt_id=str(
+                uuid.uuid5(
+                    uuid.NAMESPACE_URL,
+                    f"fitcv-attempt:{artifact_context_key}:{attempt_index}",
+                )
+            ) if artifact_context_key else None,
+            attempt_number=attempt_index,
+            attempt_kind="initial" if attempt_index == 1 else ("repair" if repair_targets else "regeneration"),
         )
+        if artifact_capture is not None:
+            artifact_validation = dict(result[2]) if isinstance(result[2], dict) else {}
+            artifact_validation.update(
+                {
+                    "attempt_type": attempt_trace["attempt_type"],
+                    "retry_reason": attempt_trace["retry_reason"] or "not_applicable",
+                    "validation_outcome": (
+                        "failed" if artifact_validation.get("validation_execution_failed")
+                        else "accepted" if artifact_validation.get("valid") else "rejected"
+                    ),
+                    "failed_rule_ids": _extract_failed_rule_ids(artifact_validation),
+                }
+            )
+            artifact_capture(
+                {
+                    "attempt_id": str(
+                        uuid.uuid5(
+                            uuid.NAMESPACE_URL,
+                            f"fitcv-attempt:{artifact_context_key}:{attempt_index}",
+                        )
+                    ) if artifact_context_key else None,
+                    "attempt_number": attempt_index,
+                    "attempt_kind": "initial" if attempt_index == 1 else ("repair" if repair_targets else "regeneration"),
+                    "markdown": result[1],
+                    "structured_cv": result[0],
+                    "validation": artifact_validation,
+                }
+            )
         if result[3] is not None:
             evidence = dict(result[3])
             runtime_evidence.append(evidence)
@@ -3079,7 +4108,17 @@ def _generate_fresh_from_analysis(
             retry_executor=lambda targets: _writer_attempt(targets),
             runtime_provenance=_initial_runtime_evidence,
             repair_arm=_coerce_repair_arm(config.get("cv_generation_repair_arm")),
+            artifact_capture=artifact_capture,
         )
+        if repair_attempt.get("failure_code") and trace_payload["attempts"]:
+            failed_attempt = trace_payload["attempts"][-1]
+            failed_attempt.update({
+                "provider_status": "error",
+                "accepted_output_present": False,
+                "error_code": repair_attempt["failure_code"],
+            })
+            if repair_attempt.get("provider_diagnostics"):
+                failed_attempt["provider_diagnostics"] = repair_attempt["provider_diagnostics"]
         result_status: GenerationStatus = (
             ACCEPTED_STATUS
             if validation.get("valid")
@@ -3088,8 +4127,8 @@ def _generate_fresh_from_analysis(
             else VALIDATION_FAILED_STATUS
         )
         error: ErrorPayload | None = None
-        structured_cv_final = structured_cv if result_status == ACCEPTED_STATUS else None
-        markdown_final = markdown if result_status == ACCEPTED_STATUS else None
+        structured_cv_final = structured_cv if markdown.strip() else None
+        markdown_final = markdown if markdown.strip() else None
         page_fit_status: str | None = None
         render_acceptance: dict[str, Any] | None = None
         trim_count = 0
@@ -3194,14 +4233,37 @@ def _generate_fresh_from_analysis(
             latest_attempt = trace_payload["attempts"][-1]
             latest_attempt.setdefault("provider_status", "error")
             latest_attempt.setdefault("accepted_output_present", False)
-            latest_attempt.setdefault("error_stage", failure_stage)
-            latest_attempt.setdefault("error_message", str(exc))
-            latest_attempt.setdefault("error_code", _error_code_from_message(str(exc)))
+            runtime_failure = (
+                runtime_failure_evidence.get("failure")
+                if isinstance(runtime_failure_evidence, dict)
+                else None
+            )
+            runtime_code = (
+                runtime_failure.get("code")
+                if isinstance(runtime_failure, dict)
+                else None
+            )
+            failure_error = _safe_failure_error(
+                stage=str(getattr(exc, "failure_stage", None) or failure_stage),
+                code=str(runtime_code or getattr(exc, "diagnostic_code", None) or getattr(exc, "failure_code", None) or "generation_failed"),
+                detail=exc,
+                exc_type=type(exc).__name__,
+            )
+            failure_error["facts"] = {
+                **dict(failure_error.get("facts") or {}),
+                "occurrence_id": uuid.uuid4().hex,
+                "attempt_count": len(trace_payload["attempts"]),
+            }
+            latest_attempt.setdefault("error_stage", failure_error["stage"])
+            latest_attempt.pop("error_message", None)
+            latest_attempt["error_code"] = failure_error["code"]
+            latest_attempt["error_summary"] = failure_error
             provider_diagnostics = ((runtime_failure_evidence or {}).get("failure") or {}).get(
                 "provider_diagnostics"
             )
-            if isinstance(provider_diagnostics, dict):
-                latest_attempt["provider_diagnostics"] = dict(provider_diagnostics)
+            safe_provider_diagnostics = _safe_provider_diagnostics(provider_diagnostics)
+            if safe_provider_diagnostics:
+                latest_attempt["provider_diagnostics"] = safe_provider_diagnostics
             trace_payload["trace_status"] = "degraded"
             trace_payload["input_summary"] = {
                 "attempt_count": len(trace_payload["attempts"]),
@@ -3236,11 +4298,7 @@ def _generate_fresh_from_analysis(
                 status=GENERATION_FAILED_STATUS,
                 review_question_count=len(list(analysis_record.get("uncertainties") or [])),
             )
-            trace_payload["error_summary"] = {
-                "error_stage": failure_stage,
-                "error_code": _error_code_from_message(str(exc)),
-                "error_message": str(exc),
-            }
+            trace_payload["error_summary"] = failure_error
         return _build_result(
             analysis_record=analysis_record,
             job=job,
@@ -3252,7 +4310,7 @@ def _generate_fresh_from_analysis(
             structured_cv_final=None,
             markdown_final=None,
             validation=None,
-            error={"stage": failure_stage, "message": str(exc)},
+            error=failure_error,
             llm_runtime_evidence=runtime_evidence,
             cv_generation_trace=trace_payload,
         )
@@ -3264,17 +4322,65 @@ def generate_from_analysis(
     *,
     reusable_record: dict[str, Any] | None = None,
     artifact_dir: str | Path | None = None,
+    artifact_context: dict[str, Any] | None = None,
 ) -> CvGenerationResult:
     if not isinstance(analysis_record, dict) or not isinstance(profile, dict) or not isinstance(config, dict):
         raise TypeError("analysis_record, profile, and config must be mappings")
     analysis_record = dict(analysis_record)
     trace_id = str(uuid.uuid4())
     job = dict(analysis_record.get("job_snapshot") or {})
-    analysis_record.setdefault(
-        "content_plan",
-        build_cv_content_plan(analysis_record, job, config, profile),
+    preserve_historical_plan = bool(
+        analysis_record.get("historical_replay")
+        or analysis_record.get("preserve_content_plan")
+        or ((config.get("cv") or {}).get("historical_replay"))
     )
+    if not preserve_historical_plan or not isinstance(analysis_record.get("content_plan"), dict):
+        analysis_record["content_plan"] = build_cv_content_plan(analysis_record, job, config, profile)
     fingerprint_result = build_cv_generation_input_fingerprint(analysis_record, config)
+    capture_context = dict(artifact_context or {})
+    route_contract = dict(fingerprint_result.get("payload", {}).get("route_contract") or {})
+    capture_context.setdefault("input_fingerprint", fingerprint_result.get("fingerprint"))
+    capture_context.setdefault(
+        "content_plan_fingerprint",
+        str((analysis_record.get("content_plan") or {}).get("content_fingerprint") or ""),
+    )
+    semantic_plan = deepcopy(analysis_record.get("content_plan") or {})
+    semantic_plan.pop("renderer_strategy", None)
+    semantic_plan.pop("plan_fingerprint", None)
+    semantic_plan.pop("content_fingerprint", None)
+    semantic_identity = {
+        "analysis_input_fingerprint": str(analysis_record.get("analysis_input_fingerprint") or ""),
+        "resolved_language": _resolve_cv_language(job, config),
+        "raw_job_fingerprint": str(analysis_record.get("raw_job_fingerprint") or ""),
+        "content_plan": semantic_plan,
+        "uncertainties": [item for item in list(analysis_record.get("uncertainties") or []) if isinstance(item, dict)],
+        "fit_classification": str(analysis_record.get("fit_classification") or ""),
+        "prompt_id": get_cv_generation_structured_prompt_id(config),
+        "prompt_version": get_cv_generation_prompt_version(config),
+        "writer_prompt_fingerprint": fingerprint_result["payload"]["writer_prompt_fingerprint"],
+        "writer_schema_fingerprint": fingerprint_result["payload"]["writer_schema_fingerprint"],
+        "provider_output_schema": _CV_PROVIDER_OUTPUT_SCHEMA,
+        "evidence_payload": [item for item in list(analysis_record.get("evidence_payload") or []) if isinstance(item, dict)],
+        "evidence_used": [item for item in list(analysis_record.get("evidence_used") or []) if isinstance(item, dict)],
+        "ranking_cv_handoff": analysis_record.get("ranking_cv_handoff") if isinstance(analysis_record.get("ranking_cv_handoff"), dict) else None,
+        "profile": profile,
+    }
+    semantic_plan_identity = hashlib.sha256(
+        json.dumps(semantic_plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    capture_context["content_plan_fingerprint"] = semantic_plan_identity
+    capture_context["semantic_fingerprint"] = hashlib.sha256(
+        json.dumps(semantic_identity, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    handoff = analysis_record.get("ranking_cv_handoff")
+    capture_context["ranking_handoff_fingerprint"] = (
+        hashlib.sha256(json.dumps(handoff, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+        if isinstance(handoff, dict) else None
+    )
+    capture_context.setdefault("provider_id", route_contract.get("provider"))
+    capture_context.setdefault("model", route_contract.get("model"))
+    capture_context.setdefault("execution_id", trace_id)
+    artifact_capture = _build_cv_artifact_capture(artifact_dir, capture_context)
     if str(analysis_record.get("status") or "") == READY_FOR_GENERATION_STATUS:
         reused = _reusable_result_or_none(
             analysis_record=analysis_record,
@@ -3296,17 +4402,127 @@ def generate_from_analysis(
                 profile=profile,
                 artifact_dir=artifact_dir,
                 reused_cv_version_id=str((reusable_record or {}).get("version_id") or "") or None,
+                artifact_capture=artifact_capture,
             )
-    fresh = _generate_fresh_from_analysis(analysis_record, profile, config, trace_id=trace_id)
-    reuse_reason = "candidate_rejected" if reusable_record is not None else "fresh_compute_required"
+    saved_output = None
+    replay_failure_code = None
+    if capture_context.get("run_id") and capture_context.get("run_job_id"):
+        try:
+            from fitcv_cp.sqlite_store import find_cv_generation_provider_output
+
+            saved_output = find_cv_generation_provider_output(capture_context["semantic_fingerprint"])
+        except (OSError, sqlite3.Error, TypeError, ValueError):
+            replay_failure_code = "provider_output_replay_unavailable"
+    replay_requested = bool(capture_context.get("replay_only"))
+    if saved_output is not None:
+        if (
+            saved_output.get("output_schema") != _CV_PROVIDER_OUTPUT_SCHEMA
+            or saved_output.get("content_plan_fingerprint") != semantic_plan_identity
+        ):
+            replay_failure_code = "provider_output_identity_mismatch"
+            saved_output = None
+        else:
+            replay_failure_code = None
+    if replay_failure_code or (replay_requested and saved_output is None):
+        code = replay_failure_code or "provider_output_missing"
+        unavailable = _build_result(
+            analysis_record=analysis_record,
+            job=job,
+            status=GENERATION_FAILED_STATUS,
+            fit_classification=_coerce_fit_classification(analysis_record.get("fit_classification")),
+            structured_cv_initial=None,
+            validation_initial=None,
+            repair_attempt=_empty_repair_attempt(),
+            structured_cv_final=None,
+            markdown_final=None,
+            validation=None,
+            error={"stage": "replay", "code": code, "message": "Saved provider output is unavailable or incompatible."},
+        )
+        unavailable["provider_output_replay"] = {"status": "replay_unavailable", "provider_calls": 0, "code": code}
+        return _finalize_generation_result(
+            unavailable,
+            analysis_record=analysis_record,
+            config=config,
+            fingerprint_result=fingerprint_result,
+            reuse_status="replay_unavailable",
+            reuse_reason_code=code,
+            trace_id=trace_id,
+            profile=profile,
+            artifact_dir=artifact_dir,
+            artifact_capture=artifact_capture,
+        )
+    fresh = _generate_fresh_from_analysis(
+        analysis_record,
+        profile,
+        config,
+        trace_id=trace_id,
+        execution_id=trace_id,
+        artifact_capture=artifact_capture,
+        saved_provider_output=saved_output.get("provider_output") if saved_output else None,
+        saved_provider_lineage=saved_output if saved_output else None,
+    )
+    reuse_status = "replayed_provider_output" if saved_output else "fresh_compute"
+    reuse_reason = "semantic_fingerprint_match" if saved_output else (
+        "candidate_rejected" if reusable_record is not None else "fresh_compute_required"
+    )
+    if saved_output:
+        fresh["provider_output_replay"] = {
+            "status": "replayed" if fresh.get("status") != GENERATION_FAILED_STATUS else "replay_failed",
+            "provider_calls": 0,
+            "attempt_id": saved_output.get("attempt_id"),
+            "content_checksum": saved_output.get("content_checksum"),
+            "lineage": dict(saved_output.get("lineage") or {}),
+        }
+        if fresh.get("status") == GENERATION_FAILED_STATUS:
+            reuse_status = "provider_output_replay_failed"
+            reuse_reason = str((fresh.get("error") or {}).get("code") or "provider_output_replay_failed")
     return _finalize_generation_result(
         fresh,
         analysis_record=analysis_record,
         config=config,
         fingerprint_result=fingerprint_result,
-        reuse_status="fresh_compute",
+        reuse_status=reuse_status,
         reuse_reason_code=reuse_reason,
         trace_id=trace_id,
         profile=profile,
         artifact_dir=artifact_dir,
+        artifact_capture=artifact_capture,
     )
+
+
+def diagnose_cv_generation_path(
+    analysis_record: dict[str, Any],
+    profile: dict[str, Any],
+    config: dict[str, Any],
+    *,
+    reusable_record: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Zero-LLM diagnostic summary of the active CV generation policy and content plan."""
+    working = dict(analysis_record or {})
+    job = dict(working.get("job_snapshot") or {})
+    preserve_historical_plan = bool(
+        working.get("historical_replay")
+        or working.get("preserve_content_plan")
+        or ((config.get("cv") or {}).get("historical_replay"))
+    )
+    if preserve_historical_plan and isinstance(working.get("content_plan"), dict):
+        plan_source = "historical_preserved"
+        content_plan = dict(working["content_plan"])
+    else:
+        plan_source = "rebuilt"
+        content_plan = build_cv_content_plan(working, job, config, profile)
+    working["content_plan"] = content_plan
+    fingerprint_result = build_cv_generation_input_fingerprint(working, config)
+    selected = dict(content_plan.get("records_selected_for_render") or {})
+    reusable_fp = str((reusable_record or {}).get("input_fingerprint") or "").strip()
+    return {
+        "renderer_strategy": str(content_plan.get("renderer_strategy") or get_cv_renderer_strategy(config)),
+        "effective_budgets": dict(content_plan.get("section_budget") or {}),
+        "content_plan_source": plan_source,
+        "content_plan_counts": {
+            key: len(list(selected.get(key) or []))
+            for key in ("experience", "projects", "education", "certifications", "skills", "languages")
+        },
+        "input_fingerprint": fingerprint_result.get("fingerprint"),
+        "reuse_eligible": bool(reusable_fp and reusable_fp == fingerprint_result.get("fingerprint")),
+    }

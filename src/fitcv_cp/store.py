@@ -139,7 +139,7 @@ class RunStore(Protocol):
         archived_only: bool = False,
     ) -> list[PipelineRun]: ...
     def get_events(self, run_id: str) -> list[RunEvent]: ...
-    def get_process_events(self, process_type: str, process_id: str, *, limit: int = 200, cursor: str | None = None) -> dict[str, Any]: ...
+    def get_process_events(self, process_type: str, process_id: str, *, limit: int = 200, cursor: str | None = None, direction: str = "after") -> dict[str, Any]: ...
     def update_run_status(self, run_id: str, status: Any, **kwargs: Any) -> dict[str, str]: ...
     def update_run_checkpoint(self, run_id: str, **kwargs: Any) -> dict[str, str]: ...
     def request_run_cancel(
@@ -154,7 +154,9 @@ class RunStore(Protocol):
     def preview_delete_archived_runs(self, run_ids: list[str]) -> dict[str, Any]: ...
     def list_cvs_for_run(self, run_id: str) -> list[dict[str, Any]]: ...
     def list_cv_versions(self, run_job_id: str) -> list[dict[str, Any]]: ...
+    def list_cv_generation_artifacts(self, *, run_id: str, run_job_id: str) -> list[dict[str, Any]]: ...
     def reserve_cv_regeneration(self, run_job_id: str, **kwargs: Any) -> dict[str, Any]: ...
+    def record_manual_cv_stage_result(self, **kwargs: Any) -> dict[str, Any]: ...
     def update_cv_version(self, version_id: str, **kwargs: Any) -> dict[str, Any]: ...
     def update_cv_evaluation(self, evaluation_id: str, **kwargs: Any) -> dict[str, Any]: ...
     def insert_cv_evaluation_row(self, row: dict[str, Any]) -> dict[str, Any]: ...
@@ -163,7 +165,10 @@ class RunStore(Protocol):
     def get_requirement_resolution(self, **kwargs: Any) -> dict[str, Any] | None: ...
     def list_requirement_resolutions(self, **kwargs: Any) -> list[dict[str, Any]]: ...
     def get_cv_download(self, version_id: str) -> dict[str, Any] | None: ...
+    def get_cv_archive_download(self, version_id: str) -> dict[str, Any] | None: ...
     def get_cv_pdf_download(self, version_id: str) -> dict[str, Any] | None: ...
+    def get_cv_pdf_retry_context(self, version_id: str) -> dict[str, Any] | None: ...
+    def attach_cv_pdf_retry(self, version_id: str, **kwargs: Any) -> dict[str, Any]: ...
     def get_cv_preview(self, version_id: str) -> dict[str, Any] | None: ...
     def get_cv_markdown(self, version_id: str) -> str | None: ...
     def get_debug_bundle_availability(self, run_id: str) -> dict[str, Any]: ...
@@ -307,7 +312,9 @@ class ControlPlaneStore:
     preview_delete_archived_runs_fn: Any | None = None
     list_cvs_for_run_fn: Any | None = None
     list_cv_versions_fn: Any | None = None
+    list_cv_generation_artifacts_fn: Any | None = None
     reserve_cv_regeneration_fn: Any | None = None
+    record_manual_cv_stage_result_fn: Any | None = None
     update_cv_version_fn: Any | None = None
     update_cv_evaluation_fn: Any | None = None
     insert_cv_evaluation_row_fn: Any | None = None
@@ -317,6 +324,8 @@ class ControlPlaneStore:
     list_requirement_resolutions_fn: Any | None = None
     get_cv_download_fn: Any | None = None
     get_cv_pdf_download_fn: Any | None = None
+    get_cv_pdf_retry_context_fn: Any | None = None
+    attach_cv_pdf_retry_fn: Any | None = None
     get_cv_preview_fn: Any | None = None
     get_cv_markdown_fn: Any | None = None
     get_debug_bundle_availability_fn: Any | None = None
@@ -1092,14 +1101,17 @@ class ControlPlaneStore:
         *,
         limit: int = 200,
         cursor: str | None = None,
+        direction: str = "after",
     ) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {"limit": limit, "cursor": cursor}
+        if direction != "after":
+            kwargs["direction"] = direction
         return self._call_dict(
             self.get_process_events_fn,
             sqlite_store.get_process_events,
             process_type,
             process_id,
-            limit=limit,
-            cursor=cursor,
+            **kwargs,
         )
 
     def update_run_status(self, run_id: str, status: Any, **kwargs: Any) -> dict[str, str]:
@@ -1197,11 +1209,28 @@ class ControlPlaneStore:
             run_job_id,
         )
 
+    def list_cv_generation_artifacts(
+        self, *, run_id: str, run_job_id: str
+    ) -> list[dict[str, Any]]:
+        return self._call_list(
+            self.list_cv_generation_artifacts_fn,
+            sqlite_store.list_cv_generation_artifacts,
+            run_id=run_id,
+            run_job_id=run_job_id,
+        )
+
     def reserve_cv_regeneration(self, run_job_id: str, **kwargs: Any) -> dict[str, Any]:
         return self._call_dict(
             self.reserve_cv_regeneration_fn,
             sqlite_store.reserve_cv_regeneration,
             run_job_id,
+            **kwargs,
+        )
+
+    def record_manual_cv_stage_result(self, **kwargs: Any) -> dict[str, Any]:
+        return self._call_dict(
+            self.record_manual_cv_stage_result_fn,
+            sqlite_store.record_manual_cv_stage_result,
             **kwargs,
         )
 
@@ -1268,10 +1297,30 @@ class ControlPlaneStore:
             self._call(self.get_cv_download_fn, sqlite_store.get_cv_download, version_id),
         )
 
+    def get_cv_archive_download(self, version_id: str) -> dict[str, Any] | None:
+        return cast(
+            dict[str, Any] | None,
+            self._call(self.get_cv_download_fn, sqlite_store.get_cv_archive_download, version_id),
+        )
+
     def get_cv_pdf_download(self, version_id: str) -> dict[str, Any] | None:
         return cast(
             dict[str, Any] | None,
             self._call(self.get_cv_pdf_download_fn, sqlite_store.get_cv_pdf_download, version_id),
+        )
+
+    def get_cv_pdf_retry_context(self, version_id: str) -> dict[str, Any] | None:
+        return cast(
+            dict[str, Any] | None,
+            self._call(self.get_cv_pdf_retry_context_fn, sqlite_store.get_cv_pdf_retry_context, version_id),
+        )
+
+    def attach_cv_pdf_retry(self, version_id: str, **kwargs: Any) -> dict[str, Any]:
+        return self._call_dict(
+            self.attach_cv_pdf_retry_fn,
+            sqlite_store.attach_cv_pdf_retry,
+            version_id,
+            **kwargs,
         )
 
     def get_cv_preview(self, version_id: str) -> dict[str, Any] | None:

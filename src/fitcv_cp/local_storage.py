@@ -297,7 +297,7 @@ def migrate_packaged_local_integration_state(paths: LocalStoragePaths) -> dict[s
     """Import legacy local integration state once, then retire duplicate owners."""
     import uuid
 
-    from fitcv.config import load_prompt_task_registry
+    from fitcv.config import load_control_plane_config, load_prompt_task_registry
     from fitcv.prompts.loader import load_prompt_template
     from fitcv_cp import provider_registry
     from fitcv_cp.local_credentials import delete_credential, get_credential, set_credential
@@ -331,6 +331,7 @@ def migrate_packaged_local_integration_state(paths: LocalStoragePaths) -> dict[s
             raise ValueError("onboarding state must be an object")
 
     copied_credentials: list[tuple[str, str]] = []
+    env_materialized_credentials: list[str] = []
     overlay_before = (
         paths.controller_overlay_path.read_bytes()
         if paths.controller_overlay_path.exists()
@@ -358,7 +359,17 @@ def migrate_packaged_local_integration_state(paths: LocalStoragePaths) -> dict[s
     try:
         providers = dict(overlay.get("providers") or {})
         routes = dict((overlay.get("model_routing") or {}).get("parts") or {})
-        source_provider_ids = set(providers)
+        if not providers and not routes:
+            canonical = load_control_plane_config()
+            providers = dict(canonical.get("providers") or {})
+            routes = dict((canonical.get("model_routing") or {}).get("parts") or {})
+            source_provider_ids = {
+                str(route.get("provider") or "")
+                for route in routes.values()
+                if isinstance(route, dict) and route.get("provider")
+            }
+        else:
+            source_provider_ids = set(providers)
         source_provider_ids.update(
             str(route.get("provider") or "")
             for route in routes.values()
@@ -383,12 +394,22 @@ def migrate_packaged_local_integration_state(paths: LocalStoragePaths) -> dict[s
                     )
             provider_targets[source_provider_id] = target_provider_id
 
-            legacy_key = get_credential(source_provider_id)
-            if legacy_key and target_provider_id != source_provider_id:
-                set_credential(target_provider_id, legacy_key)
-                if get_credential(target_provider_id) != legacy_key:
+            target_key = get_credential(target_provider_id)
+            source_key = (
+                target_key
+                if target_provider_id == source_provider_id
+                else get_credential(source_provider_id)
+            )
+            env_key = str(os.environ.get("FITCV_LLM_API_KEY") or "").strip()
+            materialized_key = target_key or source_key or env_key
+            if materialized_key and not target_key:
+                set_credential(target_provider_id, materialized_key)
+                if source_key and target_provider_id != source_provider_id:
+                    copied_credentials.append((source_provider_id, target_provider_id))
+                elif env_key:
+                    env_materialized_credentials.append(target_provider_id)
+                if get_credential(target_provider_id) != materialized_key:
                     raise RuntimeError("canonical credential verification failed")
-                copied_credentials.append((source_provider_id, target_provider_id))
 
             if store.get_api_provider_connection(target_provider_id) is None:
                 store.save_api_provider_connection(
@@ -482,7 +503,7 @@ def migrate_packaged_local_integration_state(paths: LocalStoragePaths) -> dict[s
                     f"## Additional User Instructions\n{addendum}\n\n{anchor}",
                     1,
                 )
-                migration_state = "needs_review" if len(replacement) > 4000 else "clean"
+                migration_state = "needs_review" if len(replacement) > 16000 else "clean"
             migrate_prompt_configuration(
                 task_id,
                 replacement_text=replacement,
@@ -562,6 +583,8 @@ def migrate_packaged_local_integration_state(paths: LocalStoragePaths) -> dict[s
             if copied_value:
                 delete_credential(target_provider_id)
                 set_credential(source_provider_id, copied_value)
+        for provider_id in env_materialized_credentials:
+            delete_credential(provider_id)
         if normalized_legacy_retry and resulting_system_revision > r0:
             paths.integration_migration_error_path.write_text(
                 json.dumps({"error": str(error), "migration_key": migration_key}) + "\n",

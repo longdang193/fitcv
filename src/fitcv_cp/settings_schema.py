@@ -179,7 +179,7 @@ SETTINGS_SCHEMA: list[dict[str, Any]] = [
     {
         "key": "pipeline.final_top_n",
         "type": "int",
-        "default": 10,
+        "default": 15,
         "label": "Final Output Count",
         "description": "Bounds how many ranked jobs reach the final output set and late CV stages.",
         "group": "retrieval",
@@ -252,16 +252,6 @@ SETTINGS_SCHEMA: list[dict[str, Any]] = [
         "description": "Reuse exact-match ranking AI scores; disable to force fresh reranking compute.",
         "group": "agentic",
         "config_path": ["reuse", "ranking", "enabled"],
-        "agentic_section": _AGENTIC_SECTION_CORE,
-    },
-    {
-        "key": "reuse.cv_analysis.enabled",
-        "type": "bool",
-        "default": True,
-        "label": "Reuse CV Analysis",
-        "description": "Reuse exact-match cv_analysis outputs; disable to force fresh late-stage analysis.",
-        "group": "agentic",
-        "config_path": ["reuse", "cv_analysis", "enabled"],
         "agentic_section": _AGENTIC_SECTION_CORE,
     },
     {
@@ -436,15 +426,6 @@ SETTINGS_SCHEMA: list[dict[str, Any]] = [
         "config_path": ["stage_runtime", "ranking", "concurrency"],
     },
     {
-        "key": "stage_runtime.cv_analysis.concurrency",
-        "type": "int",
-        "default": 4,
-        "label": "Maximum Concurrent Jobs",
-        "description": "Maximum number of local CV Analysis jobs that may run simultaneously.",
-        "group": "timing",
-        "config_path": ["stage_runtime", "cv_analysis", "concurrency"],
-    },
-    {
         "key": "stage_runtime.cv_generation.concurrency",
         "type": "int",
         "default": 4,
@@ -551,6 +532,17 @@ SETTINGS_SCHEMA: list[dict[str, Any]] = [
         "ui_deprecation_state": _UI_DEPRECATION_HIDDEN,
         "group": "cv_composition",
         "config_path": ["cv", "generation", "model"],
+    },
+    {
+        "key": "cv.workflow.max_rounds",
+        "type": "int",
+        "default": 3,
+        "min": 1,
+        "label": "Maximum CV Generation Rounds",
+        "description": "Maximum total semantic CV-generation rounds for future runs.",
+        "ui_surface": _UI_SURFACE_EDITABLE,
+        "group": "cv_preset",
+        "config_path": ["cv", "workflow", "max_rounds"],
     },
     {
         "key": "cv_preset",
@@ -763,7 +755,6 @@ def _derive_settings_sections() -> dict[str, list[str]]:
             "llm_runtime.request_start_interval_secs",
             "stage_runtime.enrich.concurrency",
             "stage_runtime.ranking.concurrency",
-            "stage_runtime.cv_analysis.concurrency",
             "stage_runtime.cv_generation.concurrency",
         ]),
         "run-lifecycle": _ordered_key_projection([
@@ -788,14 +779,12 @@ def _derive_agentic_settings_sections() -> dict[str, list[str]]:
             "synonym_management.apply_approved_enabled",
             "reuse.enrich.enabled",
             "reuse.ranking.enabled",
-            "reuse.cv_analysis.enabled",
             "reuse.cv_generation.enabled",
             "reuse.synonym_triage.enabled",
         ]),
         "agentic-reuse": _ordered_key_projection([
             "reuse.enrich.enabled",
             "reuse.ranking.enabled",
-            "reuse.cv_analysis.enabled",
             "reuse.cv_generation.enabled",
             "reuse.synonym_triage.enabled",
         ]),
@@ -854,6 +843,13 @@ ALL_GROUP_REGISTRIES: dict[str, dict[str, list[str]]] = {
 
 # Build lookup maps once
 _ALL_SCHEMA_BY_KEY: dict[str, dict[str, Any]] = {s["key"]: s for s in SETTINGS_SCHEMA}
+RETIRED_SETTINGS_KEYS = {
+    "cv.workflow.enabled",
+    "cv.workflow.mode",
+    "stage_runtime.cv_analysis.concurrency",
+    "reuse.cv_analysis.enabled",
+}
+NON_OVERRIDABLE_SETTINGS_KEYS = frozenset({"cv.workflow.regenerate"})
 _METADATA_ONLY_KEYS: frozenset[str] = frozenset(
     entry["key"]
     for entry in SETTINGS_SCHEMA
@@ -1006,22 +1002,18 @@ _GROUP_TO_WORKFLOW_STAGES: dict[str, tuple[str, ...]] = {
         _WORKFLOW_STAGE_RULE_FILTER,
         _WORKFLOW_STAGE_SHORTLIST,
         _WORKFLOW_STAGE_RANKING,
-        _WORKFLOW_STAGE_CV_ANALYSIS,
         _WORKFLOW_STAGE_CV_GENERATION,
     ),
     "ranking": (
         _WORKFLOW_STAGE_SHORTLIST,
         _WORKFLOW_STAGE_RANKING,
-        _WORKFLOW_STAGE_CV_ANALYSIS,
     ),
     "timing": (
         _WORKFLOW_STAGE_ENRICH,
         _WORKFLOW_STAGE_RANKING,
-        _WORKFLOW_STAGE_CV_ANALYSIS,
         _WORKFLOW_STAGE_CV_GENERATION,
     ),
     "agentic": (
-        _WORKFLOW_STAGE_CV_ANALYSIS,
         _WORKFLOW_STAGE_CV_GENERATION,
     ),
     "cv_composition": (
@@ -1031,7 +1023,6 @@ _GROUP_TO_WORKFLOW_STAGES: dict[str, tuple[str, ...]] = {
         _WORKFLOW_STAGE_CV_GENERATION,
     ),
     "cv_preset": (
-        _WORKFLOW_STAGE_CV_ANALYSIS,
         _WORKFLOW_STAGE_CV_GENERATION,
     ),
 }
@@ -1042,7 +1033,7 @@ _GROUP_TO_APPLIES_WHEN: dict[str, str] = {
     "rule_filter": "Used when rule-filter stage decides reject vs pass marks.",
     "run_lifecycle": "Used by control-plane timeout guard for queued/running/manual-wait runs.",
     "ranking": "Used during reranking, fit labeling, and gap classification.",
-    "timing": "Used by enrich, ranking, cv_analysis, and cv_generation runtime throttling/concurrency controls.",
+    "timing": "Used by enrich, ranking, and cv_generation runtime throttling/concurrency controls.",
     "agentic": "Used by CV-analysis semantic alignment and synonym-management controls.",
     "cv_composition": "Used when CV generation decides section visibility and output composition intent.",
     "cv_validation": "Used by post-generation CV validation checks.",
@@ -1057,6 +1048,10 @@ _CONTROL_SURFACE_SHARED = "shared"
 
 def _seed_schema_entry_metadata(entry: dict[str, Any]) -> None:
     key = str(entry.get("key") or "")
+    # Keep deprecated configuration readable while projecting it as cross-stage
+    # compatibility metadata rather than exposing CV Analysis as an active stage.
+    if str(entry.get("stage") or "").strip() == _WORKFLOW_STAGE_CV_ANALYSIS:
+        entry["stage"] = _STAGE_CROSS_STAGE
     if key == "pipeline.vector_search_top_n":
         entry.setdefault("stage", _WORKFLOW_STAGE_SHORTLIST)
         entry.setdefault("control_surface", _CONTROL_SURFACE_STANDARD_PIPELINE)
@@ -1066,11 +1061,11 @@ def _seed_schema_entry_metadata(entry: dict[str, Any]) -> None:
         entry.setdefault("control_surface", _CONTROL_SURFACE_STANDARD_PIPELINE)
         return
     if key == "pipeline.evidence_top_k":
-        entry.setdefault("stage", _WORKFLOW_STAGE_CV_ANALYSIS)
+        entry.setdefault("stage", _STAGE_CROSS_STAGE)
         entry.setdefault("control_surface", _CONTROL_SURFACE_STANDARD_PIPELINE)
         return
     if key.startswith("cv_analysis.semantic_alignment."):
-        entry.setdefault("stage", _WORKFLOW_STAGE_CV_ANALYSIS)
+        entry.setdefault("stage", _STAGE_CROSS_STAGE)
         entry.setdefault("control_surface", _CONTROL_SURFACE_AGENTIC_RUNTIME)
 
 for _schema_entry in SETTINGS_SCHEMA:
@@ -1151,7 +1146,11 @@ def _default_stage_id(entry: dict[str, Any]) -> str:
     return _STAGE_CROSS_STAGE
 
 def _default_workflow_stages(entry: dict[str, Any], stage_id: str) -> list[str]:
-    explicit_stages = [str(item).strip() for item in list(entry.get("workflow_stages") or []) if str(item).strip()]
+    explicit_stages = [
+        _STAGE_CROSS_STAGE if str(item).strip() == _WORKFLOW_STAGE_CV_ANALYSIS else str(item).strip()
+        for item in list(entry.get("workflow_stages") or [])
+        if str(item).strip()
+    ]
     if explicit_stages:
         if stage_id not in explicit_stages:
             explicit_stages.append(stage_id)
@@ -1368,7 +1367,6 @@ def build_settings_page_spec() -> dict[str, Any]:
         "rule_filter": "Rule Filter",
         "shortlist": "Shortlist",
         "ranking": "Ranking",
-        "cv_analysis": "CV Analysis",
         "cv_generation": "CV Generation",
     }
     stage_titles = {
@@ -1739,6 +1737,13 @@ def coerce_value(key: str, raw: Any) -> int | float | str | bool | list[str]:
     """Cast raw value (string or numeric) to the type declared in the schema."""
     entry = _ALL_SCHEMA_BY_KEY[key]  # raises KeyError for unknown keys
     if entry["type"] == "int":
+        if key == "cv.workflow.max_rounds":
+            if isinstance(raw, bool) or isinstance(raw, float) and not raw.is_integer():
+                raise ValueError(f"{key} must be a positive integer")
+            try:
+                return int(raw)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{key} must be a positive integer") from exc
         return int(raw)
     elif entry["type"] == "float":
         return float(raw)
@@ -1872,9 +1877,11 @@ def merge_and_validate_settings(
         str(entry["key"]): _copy_default_value(entry["default"])
         for entry in settings_schema_with_runtime_defaults(baseline_config)
     }
-    for source in (current_settings or {}, changes):
+    for index, source in enumerate((current_settings or {}, changes)):
         for raw_key, raw_value in source.items():
             key = canonical_settings_key(raw_key)
+            if index == 0 and key in RETIRED_SETTINGS_KEYS:
+                continue
             if key not in _ALL_SCHEMA_BY_KEY:
                 raise ValidationError(f"Unknown setting key: '{raw_key}'")
             try:
@@ -1905,7 +1912,7 @@ def merge_and_validate_settings(
 
 def derive_settings_warnings(settings: dict[str, Any]) -> list[dict[str, Any]]:
     warnings: list[dict[str, Any]] = []
-    for stage in ("enrich", "ranking", "cv_analysis", "cv_generation"):
+    for stage in ("enrich", "ranking", "cv_generation"):
         prefix = f"stage_runtime.{stage}"
         concurrency = int(settings.get(f"{prefix}.concurrency", 1))
         if concurrency > 16:
@@ -2079,10 +2086,14 @@ def pipeline_settings_projection(
             ],
         },
         {
-            "id": "cv-analysis",
-            "title": "CV Analysis",
-            "description": "Control how CV evidence is compared with each job.",
+            "id": "cv-generation",
+            "title": "CV Generation",
+            "description": "Choose content and evidence settings for generated CVs.",
             "sections": [
+                {"title": "Composition", "rows": [
+                    managed("included-sections", "Included Sections", "Choose which CV sections are included.", CV_GROUPS["cv-composition"]),
+                    row("cv.workflow.max_rounds"),
+                ]},
                 {"title": "Evidence Scope", "rows": [
                     row("pipeline.evidence_top_k", kind="mirror", owner_page="overview"),
                     row("cv_analysis.experience_evidence_mode", label="Match strictness"),
@@ -2100,17 +2111,6 @@ def pipeline_settings_projection(
             ],
         },
         {
-            "id": "cv-generation",
-            "title": "CV Generation",
-            "description": "Choose content included in generated CVs.",
-            "sections": [{"title": "Composition", "rows": [managed(
-                "included-sections",
-                "Included Sections",
-                "Choose which CV sections are included.",
-                CV_GROUPS["cv-composition"],
-            )]}],
-        },
-        {
             "id": "runtime-limits",
             "title": "Runtime & Limits",
             "description": "Set shared provider request pacing and maximum simultaneous jobs.",
@@ -2118,7 +2118,6 @@ def pipeline_settings_projection(
                 row("llm_runtime.request_start_interval_secs"),
                 managed("runtime-enrichment", "Enrichment", "Set the maximum simultaneous Enrichment jobs.", ["stage_runtime.enrich.concurrency"]),
                 managed("runtime-ranking", "Ranking", "Set the maximum simultaneous Ranking jobs.", ["stage_runtime.ranking.concurrency"]),
-                managed("runtime-cv-analysis", "CV Analysis", "Set the maximum simultaneous local CV Analysis jobs.", ["stage_runtime.cv_analysis.concurrency"]),
                 managed("runtime-cv-generation", "CV Generation", "Set the maximum simultaneous CV Generation jobs.", ["stage_runtime.cv_generation.concurrency"]),
             ]}],
         },
@@ -2129,7 +2128,7 @@ def pipeline_settings_projection(
             "sections": [
                 {"title": "Reuse Results", "rows": [
                     row("reuse.enrich.enabled"), row("reuse.ranking.enabled"),
-                    row("reuse.cv_analysis.enabled"), row("reuse.cv_generation.enabled"),
+                    row("reuse.cv_generation.enabled"),
                     row("reuse.synonym_triage.enabled"),
                 ]},
                 {"title": "Synonym Proposal & Review", "rows": [

@@ -51,6 +51,39 @@ Primary entry point: `/app/#/runs`. Legacy server-rendered entry point:
 4. inspect run detail tabs and stage artifacts
 5. export evidence (`export.json`, `cv-debug.json`, `settings-used.json`, stage artifacts, artifacts zip)
 
+### Replay CV Generation From Retained Run
+
+Use stage replay when prompt, serializer, renderer, or CV-generation behavior
+changed and earlier stages already have a durable checkpoint. Replay starts a
+new Run and leaves source Run artifacts unchanged:
+
+```json
+{
+  "source_mode": "path",
+  "source_run_id": "<retained-run-id>",
+  "run_mode": "stage_replay",
+  "start_stage": "cv_generation",
+  "stop_after_stage": "cv_generation"
+}
+```
+
+The source Run must contain readable, structurally compatible `cv_analysis`
+state. `source_run_id` identifies the retained predecessor; the replay request
+creates a distinct Run and does not mutate source state. `start_stage` selects
+the first fresh stage. `stop_after_stage` is optional and currently accepts
+`cv_generation` for a bounded verification run. Replay copies only retained
+upstream evidence into replay-owned storage and records checksums; source
+CV-generation Markdown, PDF, debug output, and target-stage cache are not
+reused. Replay failures stay item-scoped when possible; valid sibling items
+continue under the normal bounded retry policy. Use normal full-run execution
+when no retained checkpoint exists.
+
+Verify the documented contract with the controlled replay fixture:
+
+```powershell
+python -m pytest -q tests/test_fitcv_cp/test_app.py -k stage_replay
+```
+
 ### Run Detail Overview Navigation
 
 Run detail is now decision-first. Default view emphasizes status, outcome, warnings, next actions, stage snapshot, and effective-settings delta.

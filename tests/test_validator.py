@@ -24,6 +24,7 @@ from fitcv.validator import (
     check_length_constraints,
     check_project_existence,
     check_skill_provenance,
+    _extract_skill_section_tokens,
     run_all_validations,
     validate_output,
 )
@@ -69,6 +70,11 @@ def test_validate_output_empty_required_sections() -> None:
     """No required sections → always valid."""
     result = validate_output("any text", [])
     assert result["valid"] is True
+
+
+def test_skill_projection_ignores_combined_certifications_row() -> None:
+    cv = "## Skills\n**Analytics:** Python, SQL\n**Certifications:** Azure AI Engineer (Microsoft, Mar 2026)"
+    assert _extract_skill_section_tokens(cv) == ["Python", "SQL"]
 
 
 def test_validate_output_returns_full_schema() -> None:
@@ -123,11 +129,42 @@ def test_check_chronology_missing_dates_no_violation() -> None:
 
 def test_check_employer_grounding_catches_invented_employer() -> None:
     """@proves cv_system.analysis-grounded-validation"""
-    cv_text = "Worked at InventedCorp from 2020"
+    cv_text = "## Experience\n- Worked at InventedCorp from 2020"
     violations = check_employer_grounding(cv_text, known_employers=["ACME", "TechCo"])
     assert len(violations) > 0
     assert any("InventedCorp" in v for v in violations)
 
+def test_check_employer_grounding_ignores_non_experience_at_phrase() -> None:
+    cv_text = (
+        "## Skills\nBusiness analysis at Supermarket Points of Sale\n"
+        "## Experience\n### Analyst — ACME (2020–2022)"
+    )
+    assert check_employer_grounding(cv_text, known_employers=["ACME"]) == []
+
+
+def test_run_all_validations_surfaces_item_scoped_projection_diagnostics() -> None:
+    result = run_all_validations(
+        "## Summary\nGrounded English summary.\n",
+        {"skills": [], "experiences": [], "projects": []},
+        {"required_cv_sections": ["Summary"], "cv_max_pages": 2},
+        structured_cv={"sections": {"summary": {"text": "Grounded English summary."}},
+                       "projection_diagnostics": ["foreign_language_content:experience:exp-1:bullets"]},
+    )
+
+    assert "foreign_language_content:experience:exp-1:bullets" in result["warnings"]
+
+def test_empty_summary_after_foreign_language_omission_fails_required_section_policy() -> None:
+    result = run_all_validations(
+        "",
+        {"skills": [], "experiences": [], "projects": []},
+        {"required_cv_sections": ["Summary"], "cv_max_pages": 2},
+        structured_cv={"schema_version": "test", "preset": "test", "locale": "en", "job_url": "",
+                       "fit_classification": "strong", "target_role": "Analyst",
+                       "sections": {"header": {}, "summary": {"text": ""}}},
+    )
+
+    assert result["valid"] is False
+    assert "Summary" in result["missing_sections"]
 
 def test_run_all_validations_rejects_required_skill_without_verified_support() -> None:
     result = run_all_validations(
@@ -379,6 +416,53 @@ _CV_CONFIG: dict = {
     "required_cv_sections": ["Summary", "Skills", "Experience"],
     "cv_max_pages": 2,
 }
+
+
+def test_run_all_validations_accepts_mycvs_canonical_section_order() -> None:
+    profile = {
+        "name": "Candidate",
+        "education": [{"institution": "Uni", "degree": "BS"}],
+        "experiences": [{"role": "Engineer", "company": "ACME", "start": "2020", "end": "2022"}],
+        "projects": [{"name": "Proj"}],
+        "certifications": [{"name": "Cert"}],
+        "skills": ["Python"],
+    }
+    structured_cv = {
+        "sections": {
+            "summary": {"text": "A grounded summary."},
+            "education": [{"institution": "Uni"}],
+            "experience": [{
+                "company": "ACME",
+                "role": "Engineer",
+                "bullets": ["Built systems", "Improved delivery"],
+            }],
+            "projects": [{
+                "name": "Proj",
+                "bullets": ["Built the project", "Led delivery"],
+            }],
+            "certifications": [{"name": "Cert"}],
+            "skills": {"groups": [{"items": ["Python"]}]},
+        }
+    }
+    cv_text = (
+        "# Candidate\n"
+        "## Summary\nA grounded summary.\n"
+        "## Education\nUni\n"
+        "## Experience\nACME\n"
+        "## Projects\nProj\n"
+        "## Certificates\nCert\n"
+        "## Skills\nPython\n"
+    )
+    config = {
+        "required_cv_sections": ["Summary", "Education", "Experience", "Projects", "Certificates", "Skills"],
+        "cv_max_pages": 2,
+        "cv": {"renderer": {"strategy": "mycvs_v1"}, "validation": {"max_pages": 2}},
+    }
+
+    result = run_all_validations(cv_text, profile=profile, config=config, structured_cv=structured_cv)
+
+    assert result["valid"] is True
+    assert "Required section headings are out of configured order." not in result["markdown_quality_blocking_issues"]
 
 
 def test_run_all_validations_output_schema() -> None:
@@ -1028,6 +1112,16 @@ def test_run_all_validations_supports_semantically_close_soft_claim_from_selecte
     assert result["semantic_grounding_violations"] == []
     assert result["support_source_summary"]["semantic_supported_soft_claims"] >= 1
 
+
+def test_run_all_validations_accepts_power_bi_display_alias_of_profile_skill() -> None:
+    result = run_all_validations(
+        "## Summary\nAnalyst.\n## Skills\nPower BI\n## Experience\nAnalyst\n",
+        profile={"skills": [{"name": "Microsoft Power BI"}], "experiences": [], "projects": []},
+        config=_CV_CONFIG,
+        structured_cv={"sections": {"skills": {"groups": [{"items": ["Power BI"]}]}}},
+    )
+
+    assert not any("Structured skill 'power bi'" in item for item in result["skill_violations"])
 
 def test_run_all_validations_rejects_unresolved_template_placeholders() -> None:
     profile = {

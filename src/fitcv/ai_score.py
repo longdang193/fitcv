@@ -50,11 +50,17 @@ from fitcv.llm_runtime import (
 )
 from fitcv.runtime_routing import LlmRouting, resolve_llm_routing
 from fitcv.persistence import get_local_sqlite_path, sqlite_connection
-from fitcv.pipeline_stages.common import job_identity_index_keys, job_identity_keys
-from fitcv.evidence import bounded_term_values, build_evidence_excerpt, project_candidate_evidence
+from fitcv.pipeline_stages.common import job_identity_index_keys, job_identity_keys, primary_job_identity_key
+from fitcv.evidence import (
+    bounded_term_values,
+    build_evidence_excerpt,
+    project_candidate_evidence,
+    select_ranking_evidence,
+)
 from fitcv.candidate import flatten_rankable_skills
 from fitcv.semantic_snapshot import compile_semantic_policy, resolve_semantic_value
 from fitcv.prompts import render_prompt
+from fitcv.pipeline_contracts import normalize_diagnostic
 from fitcv.ranking_contract import (
     SCORE_STATUS_INVALID,
     SCORE_STATUS_UNSCORED,
@@ -66,11 +72,12 @@ logger = logging.getLogger(__name__)
 
 RANKING_INPUT_CONTRACT_VERSION = "ranking_input_v3"
 RANKING_REQUEST_MAX_CHARS = 25_000
+RANKING_RAW_JD_MAX_CHARS = 10_000
 RANKING_TERM_MAX_CHARS = 160
 RANKING_EVIDENCE_TEXT_MAX_CHARS = 400
 RANKING_MAX_SKILLS = 8
-RANKING_MAX_EVIDENCE = 2
 RANKING_MAX_REQUIREMENT_IDS = 32
+_RESOLVED_RANKING_REQUEST_KEY = "_resolved_ranking_request"
 
 
 class RankingInputBudgetExceeded(ValueError):
@@ -114,6 +121,91 @@ def _bounded_values(values: Any, *, limit: int, item_chars: int = RANKING_TERM_M
         if len(result) >= limit:
             break
     return result
+
+
+def _job_raw_description(job: dict[str, Any]) -> str:
+    return str(
+        job.get("description_cleaned")
+        or job.get("description")
+        or job.get("job_description")
+        or job.get("raw_description")
+        or ""
+    ).strip()
+
+
+def _bound_raw_job_description(text: str) -> tuple[str, bool]:
+    normalized = str(text or "").strip()
+    if len(normalized) <= RANKING_RAW_JD_MAX_CHARS:
+        return normalized, False
+    marker = "\n[Middle of source job description omitted to fit Ranking context.]\n"
+    retained = RANKING_RAW_JD_MAX_CHARS - len(marker)
+    head = (retained + 1) // 2
+    tail = retained - head
+    return f"{normalized[:head]}{marker}{normalized[-tail:]}", True
+
+
+def _has_mandatory_job_identity(job: dict[str, Any]) -> bool:
+    return bool(
+        primary_job_identity_key(job)
+        or str(
+            job.get("canonical_job_identity")
+            or job.get("job_identity")
+            or job.get("source_job_id")
+            or ""
+        ).strip()
+    )
+
+
+def _missing_structured_job_fields(requirements: dict[str, Any]) -> list[str]:
+    fields = (
+        "required_skills",
+        "preferred_skills",
+        "responsibilities",
+        "technology_requirements",
+        "language_requirements",
+        "qualifications",
+        "education_requirements",
+        "certification_requirements",
+        "employment_constraints",
+        "seniority",
+        "job_family",
+        "domain",
+        "years_experience_min",
+        "years_experience_max",
+    )
+    return [
+        field
+        for field in fields
+        if requirements.get(field) in (None, "", [])
+    ]
+
+
+def _build_fallback_requirements_payload(job: dict[str, Any], raw_source_jd: str) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "title": str(job.get("title") or "")[:160],
+        "required_skills": [],
+        "preferred_skills": [],
+        "responsibilities": [],
+        "technology_requirements": [],
+        "language_requirements": [],
+        "qualifications": [],
+        "education_requirements": [],
+        "certification_requirements": [],
+        "employment_constraints": [],
+        "seniority": str(job.get("seniority") or ""),
+        "job_family": str(job.get("job_family") or ""),
+        "domain": str(job.get("domain") or ""),
+        "years_experience_min": job.get("years_experience_min"),
+        "years_experience_max": job.get("years_experience_max"),
+        "enrichment_status": "enrichment_fallback",
+        "source_job_description": raw_source_jd,
+    }
+    for key in ("experience_level", "contract_type", "company_name"):
+        value = _bounded_text(job.get(key), RANKING_TERM_MAX_CHARS)
+        if value:
+            payload[key] = value
+    payload["missing_structured_fields"] = _missing_structured_job_fields(payload)
+    return payload
 
 
 def _bounded_source_refs(values: Any, *, limit: int = 4) -> list[dict[str, Any] | str]:
@@ -196,6 +288,20 @@ def build_ai_score_input_fingerprint(
         "contract_fingerprint": build_ai_score_contract_fingerprint(config, resolved_route=resolved_route)["fingerprint"],
         "input_contract_version": RANKING_INPUT_CONTRACT_VERSION,
     }
+    if isinstance(ranking_input, dict):
+        ranking_input[_RESOLVED_RANKING_REQUEST_KEY] = {
+            key: request_record[key]
+            for key in (
+                "request_payload",
+                "route_payload",
+                "bounded_ranking_input",
+                "canonical_checksums",
+                "prompt_truncated",
+                "prompt_truncation_steps",
+                "visibility_manifest",
+                "fingerprint",
+            )
+        }
     return {
         "payload": payload,
         "fingerprint": _stable_json_fingerprint(payload),
@@ -215,23 +321,6 @@ def build_ranking_request(
     from fitcv.embeddings import build_job_summary_text
 
     source = ranking_input or {}
-    mandatory_job_fields = {
-        "title",
-        "required_skills",
-        "technology_requirements",
-        "language_requirements",
-        "location",
-        "years_experience_min",
-        "years_experience_max",
-    }
-    mandatory_candidate_fields = {
-        "skills",
-        "languages",
-        "employment",
-        "years_experience",
-        "target_role",
-    }
-
     def _structured_payload(value: Any) -> dict[str, Any] | None:
         try:
             parsed = json.loads(str(value or ""))
@@ -246,16 +335,15 @@ def build_ranking_request(
         raw = str(value or "")
         payload = _structured_payload(raw)
         if payload is None:
-            bounded = _bounded_text(raw, 4_000)
             metadata = {
                 "raw_fields": ["job_requirements"],
                 "selected_fields": ["job_requirements"],
                 "rendered_fields": ["job_requirements"],
                 "model_visible_fields": ["job_requirements"],
                 "omitted_fields": [],
-                "truncated_fields": ["job_requirements"] if bounded != raw else [],
+                "truncated_fields": [],
             }
-            return bounded, bounded != raw, metadata, [{"job_requirements": bounded}]
+            return raw, False, metadata, [{"job_requirements": raw}]
         bounded_payload = dict(payload)
         for key in ("required_skills", "technology_requirements", "preferred_skills", "language_requirements", "responsibilities"):
             values = bounded_payload.get(key)
@@ -271,7 +359,7 @@ def build_ranking_request(
                     for item in values
                     if isinstance(item, (dict, str, int, float))
                 ]
-        for key in ("title", "seniority", "job_family", "domain"):
+        for key in ("title", "seniority", "job_family", "domain", "experience_level", "contract_type", "company_name"):
             if key in bounded_payload:
                 bounded_payload[key] = _bounded_text(bounded_payload[key], RANKING_TERM_MAX_CHARS)
         if isinstance(bounded_payload.get("location"), dict):
@@ -291,32 +379,27 @@ def build_ranking_request(
                 key for key in selected_fields if bounded_payload.get(key) != payload.get(key)
             ],
         }
-        variants: list[dict[str, Any]] = [dict(bounded_payload)]
-        reduced = dict(bounded_payload)
-        for key in ("preferred_skills", "responsibilities", "domain", "job_family", "seniority"):
-            if key in reduced:
-                reduced.pop(key)
-                variants.append(dict(reduced))
-        return _serialize_payload(bounded_payload), _serialize_payload(bounded_payload) != raw, metadata, variants
+        return _serialize_payload(bounded_payload), _serialize_payload(bounded_payload) != raw, metadata, [dict(bounded_payload)]
 
     def bound_candidate_summary(value: Any) -> tuple[str, bool, dict[str, Any], list[dict[str, Any]]]:
         raw = str(value or "")
         payload = _structured_payload(raw)
         if payload is None:
-            bounded = _bounded_text(raw, 2_500)
             metadata = {
                 "raw_fields": ["candidate_summary"],
                 "selected_fields": ["candidate_summary"],
                 "rendered_fields": ["candidate_summary"],
                 "model_visible_fields": ["candidate_summary"],
                 "omitted_fields": [],
-                "truncated_fields": ["candidate_summary"] if bounded != raw else [],
+                "truncated_fields": [],
             }
-            return bounded, bounded != raw, metadata, [{"candidate_summary": bounded}]
+            return raw, False, metadata, [{"candidate_summary": raw}]
         ordered_keys = (
             "skills",
             "languages",
             "employment",
+            "projects",
+            "achievements",
             "mandatory_facts",
             "mandatory_clauses",
             "education",
@@ -329,15 +412,19 @@ def build_ranking_request(
             for key in ordered_keys
             if key in payload
         }
-        for key in ("skills", "languages", "employment", "education", "certifications"):
+        for key in ("skills", "languages", "employment", "projects", "achievements", "education", "certifications"):
             values = bounded_payload.get(key)
             if not isinstance(values, list):
                 continue
             bounded_payload[key] = [
                 {
-                    field: str(field_value).strip()
+                    field: (
+                        [str(entry).strip() for entry in field_value if str(entry or "").strip()]
+                        if isinstance(field_value, list)
+                        else str(field_value).strip()
+                    )
                     for field, field_value in value.items()
-                    if str(field_value or "").strip()
+                    if field_value not in (None, "", [])
                 }
                 if isinstance(value, dict)
                 else str(value).strip()
@@ -345,41 +432,10 @@ def build_ranking_request(
                 if isinstance(value, (dict, str, int, float))
             ]
 
-        def serialize() -> str:
-            return _serialize_payload(bounded_payload)
+        def serialize(candidate_obj: dict[str, Any] | None = None) -> str:
+            return _serialize_payload(bounded_payload if candidate_obj is None else candidate_obj)
 
-        changed = serialize() != raw
-        while len(serialize()) > 2_500:
-            removed = False
-            for key in ("certifications", "education"):
-                values = bounded_payload.get(key)
-                if isinstance(values, list) and len(values) > 1:
-                    values.pop()
-                    removed = True
-                    break
-            if removed:
-                changed = True
-                continue
-            for key in ("certifications", "education"):
-                values = bounded_payload.get(key)
-                if isinstance(values, list):
-                    shortened = False
-                    for value in values:
-                        if not isinstance(value, dict):
-                            continue
-                        for field, field_value in list(value.items()):
-                            text = str(field_value or "")
-                            if len(text) > 48:
-                                value[field] = text[:48]
-                                shortened = True
-                                break
-                        if shortened:
-                            break
-                    if shortened:
-                        changed = True
-                        break
-            else:
-                break
+        changed = bounded_payload != payload
         selected_fields = [key for key in bounded_payload if key in payload]
         metadata = {
             "raw_fields": sorted(str(key) for key in payload),
@@ -391,18 +447,36 @@ def build_ranking_request(
                 key for key in selected_fields if bounded_payload.get(key) != payload.get(key)
             ],
         }
-        return serialize(), changed, metadata, [dict(bounded_payload)]
+        return serialize(), changed, metadata, [json.loads(serialize())]
 
-    jd_raw = source.get("job_requirements") or build_job_summary_text(job)
-    jd_summary, jd_summary_truncated, job_visibility, job_variants = bound_job_summary(jd_raw)
+    fallback_omissions: dict[str, int] = {}
+    if source.get("job_requirements"):
+        jd_raw = source["job_requirements"]
+    elif str(job.get("enrich_reuse_status") or "").strip() == "enrichment_fallback":
+        raw_source_jd = _job_raw_description(job)
+        has_job_identity = _has_mandatory_job_identity(job)
+        if not raw_source_jd or not has_job_identity:
+            fallback_omissions["job_enrichment_fallback"] = 1
+            if not raw_source_jd:
+                fallback_omissions["job_description_unavailable"] = 1
+            if not has_job_identity:
+                fallback_omissions["job_identity_missing"] = 1
+            jd_raw = build_job_summary_text(job)
+        else:
+            jd_raw = _serialize_payload(_build_fallback_requirements_payload(job, raw_source_jd))
+    else:
+        jd_raw = build_job_summary_text(job)
+    jd_summary, jd_summary_truncated, job_visibility, _job_variants = bound_job_summary(jd_raw)
 
-    candidate_text, candidate_summary_truncated, candidate_visibility, candidate_variants = bound_candidate_summary(
+    candidate_text, candidate_summary_truncated, candidate_visibility, _candidate_variants = bound_candidate_summary(
         source.get("candidate_summary") or candidate_summary
     )
     mandatory_omissions = {
         str(key): int(value or 0)
         for key, value in dict((source.get("contract_metadata") or {}).get("mandatory_omissions") or {}).items()
     }
+    for key, value in fallback_omissions.items():
+        mandatory_omissions[key] = max(int(mandatory_omissions.get(key) or 0), value)
     if any(value > 0 for value in mandatory_omissions.values()):
         visibility_manifest = {
             "job": {**job_visibility, "mandatory_omitted_fields": [key for key in mandatory_omissions if key.startswith("job_")]},
@@ -427,9 +501,9 @@ def build_ranking_request(
             visibility_manifest=visibility_manifest,
         )
     evidence = (
-        list(source.get("candidate_evidence") or [])[:RANKING_MAX_EVIDENCE]
+        list(source.get("candidate_evidence") or [])
         if "candidate_evidence" in source
-        else list(top_evidence or [])[:RANKING_MAX_EVIDENCE]
+        else list(top_evidence or [])
     )
 
     def evidence_text(item: Any) -> str:
@@ -452,9 +526,16 @@ def build_ranking_request(
             _bounded_text(item.get("support_state"), RANKING_TERM_MAX_CHARS),
             _bounded_text(item.get("source_ref"), RANKING_TERM_MAX_CHARS),
         ]
+        requirement_assessments = item.get("requirement_assessments")
+        if isinstance(requirement_assessments, list) and requirement_assessments:
+            fields.append(json.dumps(requirement_assessments, ensure_ascii=False, sort_keys=True))
         return " | ".join(value for value in fields if value)
 
     route = resolved_route or resolve_llm_routing("ranking_ai_score", runtime_config=config)
+    prompt_id = str(source.get("_resolved_prompt_id") or get_ranking_prompt_id(config or {}))
+    replacement_text = source.get("_resolved_replacement_text")
+    if replacement_text is None:
+        replacement_text = get_prompt_replacement("ranking_ai_score", config)
     base_request_payload = {
         "routing_part": "ranking_ai_score",
         "prompt": "",
@@ -473,39 +554,65 @@ def build_ranking_request(
         truncation_steps.append("candidate_facts:field_aware_bound")
 
     def render_prompt(current_jd: str, current_candidate: str, current_evidence: list[str]) -> str:
-        return build_scoring_prompt(current_jd, current_candidate, current_evidence, config=config)
+        return build_scoring_prompt(
+            current_jd,
+            current_candidate,
+            current_evidence,
+            config=config,
+            _resolved_prompt_id=prompt_id,
+            _resolved_replacement_text=replacement_text,
+        )
 
+    prompt = ""
     selected_job = jd_summary
     selected_candidate = candidate_text
     selected_evidence = [evidence_text(item) for item in evidence]
-    attempts: list[tuple[str, str, list[str], str]] = [
-        (jd_summary, candidate_text, selected_evidence, "full"),
-    ]
-    for candidate_variant in candidate_variants[1:]:
-        attempts.append((jd_summary, _serialize_payload(candidate_variant), selected_evidence, "candidate_optional"))
-    for job_variant in job_variants[1:]:
-        attempts.append((_serialize_payload(job_variant), candidate_text, selected_evidence, "job_optional"))
-    for job_variant in job_variants[1:]:
-        for candidate_variant in candidate_variants[1:]:
-            attempts.append((_serialize_payload(job_variant), _serialize_payload(candidate_variant), selected_evidence, "optional"))
-    base_attempts = list(attempts)
-    evidence_counts = range(len(evidence) - 1, 0, -1) if evidence else (0,)
-    for evidence_count in evidence_counts:
-        attempts.extend(
-            (job_value, candidate_value, selected_evidence[:evidence_count], f"candidate_evidence:{len(evidence)}->{evidence_count}")
-            for job_value, candidate_value, _evidence, _reason in base_attempts
-        )
-    prompt = ""
-    for job_value, candidate_value, evidence_value, reason in attempts:
-        candidate_prompt = render_prompt(job_value, candidate_value, evidence_value)
-        if serialized_request_size(candidate_prompt) <= RANKING_REQUEST_MAX_CHARS:
-            prompt = candidate_prompt
-            selected_job = job_value
-            selected_candidate = candidate_value
-            selected_evidence = evidence_value
-            if reason != "full":
-                truncation_steps.append(reason)
-            break
+    context_candidates: list[tuple[str, str, list[str]]] = [(jd_summary, candidate_text, [])]
+    job_payload = _structured_payload(jd_summary)
+    if job_payload is not None:
+        reduced_job = dict(job_payload)
+        for field in ("preferred_skills", "domain", "job_family", "seniority"):
+            if field in reduced_job:
+                reduced_job.pop(field)
+                context_candidates.append(
+                    (_serialize_payload(reduced_job), candidate_text, [f"job_optional:{field}"])
+                )
+
+    for job_value, candidate_value, context_steps in context_candidates:
+        prompt_by_evidence_count: dict[int, str] = {}
+
+        def prompt_for_count(evidence_count: int) -> str:
+            if evidence_count not in prompt_by_evidence_count:
+                prompt_by_evidence_count[evidence_count] = render_prompt(
+                    job_value,
+                    candidate_value,
+                    selected_evidence[:evidence_count],
+                )
+            return prompt_by_evidence_count[evidence_count]
+
+        floor_prompt = prompt_for_count(0)
+        if serialized_request_size(floor_prompt) > RANKING_REQUEST_MAX_CHARS:
+            continue
+        full_count = len(selected_evidence)
+        if serialized_request_size(prompt_for_count(full_count)) <= RANKING_REQUEST_MAX_CHARS:
+            chosen_count = full_count
+        else:
+            low, high = 0, full_count
+            while low < high:
+                middle = (low + high + 1) // 2
+                if serialized_request_size(prompt_for_count(middle)) <= RANKING_REQUEST_MAX_CHARS:
+                    low = middle
+                else:
+                    high = middle - 1
+            chosen_count = low
+        prompt = prompt_for_count(chosen_count)
+        selected_job = job_value
+        selected_candidate = candidate_value
+        selected_evidence = selected_evidence[:chosen_count]
+        truncation_steps.extend(context_steps)
+        if chosen_count != full_count:
+            truncation_steps.append(f"candidate_evidence:{full_count}->{chosen_count}")
+        break
     if not prompt:
         visibility_manifest = {
             "job": job_visibility,
@@ -562,6 +669,11 @@ def build_ranking_request(
                     str(item.get("evidence_id") or "")
                     for item in evidence[:len(selected_evidence)]
                     if isinstance(item, dict)
+                ],
+                "omitted_ids": [
+                    str(item.get("evidence_id") or "")
+                    for item in evidence[len(selected_evidence):]
+                    if isinstance(item, dict) and str(item.get("evidence_id") or "").strip()
                 ],
                 "omitted_count": max(0, len(evidence) - len(selected_evidence)),
             },
@@ -622,17 +734,37 @@ def build_ranking_input_diagnostics(
         )
         if key in retrieval
     }
+    evidence_manifest = dict(((request_record or {}).get("visibility_manifest") or {}).get("evidence") or {})
+    if evidence_manifest:
+        visible_count = int(evidence_manifest.get("model_visible_count", len(evidence)))
+        visible_evidence = evidence[:visible_count]
+        selected_ids = [str(item.get("evidence_id") or "") for item in visible_evidence] or list(
+            evidence_manifest.get("selected_ids") or []
+        )
+        omitted_ids = [
+            str(item.get("evidence_id") or "")
+            for item in evidence[visible_count:]
+            if str(item.get("evidence_id") or "").strip()
+        ] or list(evidence_manifest.get("omitted_ids") or [])
+        omitted_count = int(evidence_manifest.get("omitted_count", len(omitted_ids)))
+    else:
+        visible_evidence = evidence
+        selected_ids = [str(item.get("evidence_id") or "") for item in visible_evidence]
+        omitted_ids = []
+        omitted_count = 0
     return {
         "contract_version": str(metadata.get("version") or RANKING_INPUT_CONTRACT_VERSION),
         "semantic_policy_fingerprint": str(metadata.get("semantic_policy_fingerprint") or ""),
         "canonical_checksums": dict(metadata.get("canonical_checksums") or {}),
-        "selected_evidence_ids": [str(item.get("evidence_id") or "") for item in evidence[:RANKING_MAX_EVIDENCE]],
+        "selected_evidence_ids": selected_ids,
         "selected_evidence_titles": [
             _bounded_text(item.get("parent_title") or item.get("title"), RANKING_TERM_MAX_CHARS)
-            for item in evidence[:RANKING_MAX_EVIDENCE]
+            for item in visible_evidence
             if _bounded_text(item.get("parent_title") or item.get("title"), RANKING_TERM_MAX_CHARS)
         ],
-        "selected_evidence_count": len(evidence[:RANKING_MAX_EVIDENCE]),
+        "selected_evidence_count": len(selected_ids),
+        "omitted_evidence_ids": omitted_ids,
+        "omitted_evidence_count": omitted_count,
         "candidate_skill_count": candidate_skill_count,
         "visible_candidate_skills": visible_candidate_skills,
         "bounded_requirement_ids": [
@@ -671,28 +803,18 @@ def build_ranking_input_diagnostics(
 
 # ── prompt construction ────────────────────────────────────────────────────────
 
-def build_scoring_prompt(
+def _render_scoring_prompt(
     jd_summary: str,
     candidate_summary: str,
     top_evidence: list[str],
     *,
-    config: dict[str, Any] | None = None,
+    prompt_id: str,
+    replacement_text: str | None,
 ) -> str:
-    """Build the structured reranking prompt for one job.
-
-    Inputs:
-        jd_summary        : labelled-section text from build_job_summary_text()
-        candidate_summary : brief candidate paragraph (skills, experience level)
-        top_evidence      : optional top 0-2 candidate evidence chunk_text strings
-
-    Returns:
-        A prompt string with rubric embedded. Model must return JSON only.
-    """
     evidence_section = ""
     if top_evidence:
         bullets = "\n".join(f"  - {e}" for e in top_evidence)
         evidence_section = f"\n\nTop matched candidate evidence:\n{bullets}"
-    prompt_id = get_ranking_prompt_id(config or {})
     return render_prompt(
         prompt_id,
         {
@@ -700,8 +822,33 @@ def build_scoring_prompt(
             "candidate_summary": candidate_summary,
             "evidence_section": evidence_section,
         },
-        replacement_text=get_prompt_replacement("ranking_ai_score", config),
+        replacement_text=replacement_text,
     ).text
+
+
+def build_scoring_prompt(
+    jd_summary: str,
+    candidate_summary: str,
+    top_evidence: list[str],
+    *,
+    config: dict[str, Any] | None = None,
+    _resolved_prompt_id: str | None = None,
+    _resolved_replacement_text: str | None = None,
+) -> str:
+    """Build the structured reranking prompt for one job."""
+    prompt_id = _resolved_prompt_id or get_ranking_prompt_id(config or {})
+    replacement_text = (
+        _resolved_replacement_text
+        if _resolved_prompt_id is not None
+        else get_prompt_replacement("ranking_ai_score", config)
+    )
+    return _render_scoring_prompt(
+        jd_summary,
+        candidate_summary,
+        top_evidence,
+        prompt_id=prompt_id,
+        replacement_text=replacement_text,
+    )
 
 
 # ── response parsing ──────────────────────────────────────────────────────────
@@ -799,32 +946,9 @@ def build_ranking_job_input(
                 add_record(value, clause_type)
         return records
 
-    projected_evidence = profile.get("_projected_evidence_pool")
-    if not isinstance(projected_evidence, list):
-        from fitcv.evidence import project_candidate_evidence
-
-        projected_evidence = project_candidate_evidence(profile)
-    evidence = [{
-        "evidence_id": str(item.get("evidence_id") or ""),
-        "kind": str(item.get("kind") or ""),
-        "title": _bounded_text(item.get("title"), RANKING_TERM_MAX_CHARS),
-        "text": _bounded_text(
-            build_evidence_excerpt(item, job, semantic_policy=policy),
-            RANKING_EVIDENCE_TEXT_MAX_CHARS,
-        ),
-        "source_section": _bounded_text(item.get("source_section"), RANKING_TERM_MAX_CHARS),
-        "parent_id": _bounded_text(item.get("parent_id"), RANKING_TERM_MAX_CHARS),
-        "parent_title": _bounded_text(item.get("parent_title"), RANKING_TERM_MAX_CHARS),
-        "organization": _bounded_text(item.get("organization"), RANKING_TERM_MAX_CHARS),
-        "scoring_context": _bounded_text(
-            build_evidence_excerpt(item, job, semantic_policy=policy),
-            RANKING_EVIDENCE_TEXT_MAX_CHARS,
-        ),
-        "support_state": _bounded_text(item.get("support_state"), RANKING_TERM_MAX_CHARS),
-        "source_refs": _bounded_source_refs(item.get("source_refs"), limit=4),
-        "source_ref": _bounded_text(item.get("source_ref"), RANKING_TERM_MAX_CHARS),
-        "skills": _bounded_values(item.get("skills"), limit=RANKING_MAX_SKILLS),
-    } for item in projected_evidence[:RANKING_MAX_EVIDENCE] if isinstance(item, dict)]
+    canonical_evidence_pool = profile.get("_projected_evidence_pool")
+    if not isinstance(canonical_evidence_pool, list):
+        canonical_evidence_pool = project_candidate_evidence(profile)
     required_values = list(job.get("required_skills_canonical") or job.get("required_skills") or [])
     all_required_skills, required_canonical = canonical_values(
         required_values,
@@ -869,17 +993,72 @@ def build_ranking_job_input(
         if isinstance(item, dict) and _bounded_text(item.get("name"), RANKING_TERM_MAX_CHARS)
     ]
     languages = all_candidate_languages
-    all_candidate_employment = [
-        {
+    def _compact_highlights(entries: Any, *, limit: int = 2, item_chars: int = 160) -> list[str]:
+        texts: list[str] = []
+        for entry in list(entries or []):
+            raw_text = entry.get("text") if isinstance(entry, dict) else entry
+            text = _bounded_text(raw_text, item_chars)
+            if text and text not in texts:
+                texts.append(text)
+            if len(texts) >= limit:
+                break
+        return texts
+
+    all_candidate_employment = []
+    for item in list(profile.get("experiences") or []):
+        if not isinstance(item, dict):
+            continue
+        emp_record: dict[str, Any] = {
             "role": _bounded_text(item.get("role"), RANKING_TERM_MAX_CHARS),
             "company": _bounded_text(item.get("company") or item.get("organization"), RANKING_TERM_MAX_CHARS),
             "start": _bounded_text(item.get("start"), 32),
             "end": _bounded_text(item.get("end"), 32),
         }
-        for item in list(profile.get("experiences") or [])
-        if isinstance(item, dict)
-    ]
+        highlights = _compact_highlights(item.get("evidence") or item.get("bullets"), limit=2, item_chars=160)
+        if highlights:
+            emp_record["highlights"] = highlights
+        all_candidate_employment.append(emp_record)
     employment = all_candidate_employment
+    raw_jd_text = _job_raw_description(job)
+    bounded_raw_jd_text, raw_jd_truncated = _bound_raw_job_description(raw_jd_text)
+    job_context_terms = [
+        *all_required_skills,
+        *all_technology_requirements,
+        *preferred_skills,
+        *list(job.get("responsibilities") or []),
+        str(job.get("title") or ""),
+        raw_jd_text[:600] if raw_jd_text else "",
+    ]
+    all_candidate_projects: list[dict[str, Any]] = []
+    for item in list(profile.get("projects") or []):
+        if not isinstance(item, dict):
+            continue
+        project_record: dict[str, Any] = {}
+        for dst_key, src_val, cap in (
+            ("name", item.get("name") or item.get("title"), RANKING_TERM_MAX_CHARS),
+            ("context", item.get("context") or item.get("organization"), RANKING_TERM_MAX_CHARS),
+            ("objective", item.get("description") or item.get("objective"), 220),
+            ("business_value", item.get("business_value"), 220),
+            ("start", item.get("start"), 32),
+            ("end", item.get("end"), 32),
+        ):
+            bounded_val = _bounded_text(src_val, cap)
+            if bounded_val:
+                project_record[dst_key] = bounded_val
+        methods = _bounded_values(item.get("method_tags") or item.get("methods"), limit=6)
+        if methods:
+            project_record["methods"] = methods
+        technologies = _bounded_values(
+            list(item.get("technology_tags") or item.get("tech_stack") or item.get("skills") or []),
+            limit=RANKING_MAX_SKILLS,
+        )
+        if technologies:
+            project_record["technologies"] = technologies
+        achievements = _compact_highlights(item.get("highlights") or item.get("evidence"), limit=3, item_chars=160)
+        if achievements:
+            project_record["achievements"] = achievements
+        if project_record:
+            all_candidate_projects.append(project_record)
     mandatory_skill_keys = set(required_canonical) | set(technology_canonical)
     visible_candidate_skill_keys = {
         _canonical_skill(skill, policy)
@@ -901,6 +1080,9 @@ def build_ranking_job_input(
             ("employment_constraint", job.get("employment_constraints")),
         ),
     )
+    is_enrichment_fallback = str(job.get("enrich_reuse_status") or "").strip() == "enrichment_fallback"
+    has_job_identity = _has_mandatory_job_identity(job)
+    fallback_unusable = is_enrichment_fallback and (not raw_jd_text or not has_job_identity)
     mandatory_omissions = {
         "job_required_skills": 0,
         "job_technology_requirements": 0,
@@ -912,7 +1094,9 @@ def build_ranking_job_input(
         "candidate_education": 0,
         "candidate_certifications": 0,
         "candidate_mandatory_clauses": 0,
-        "job_enrichment_fallback": int(job.get("enrich_reuse_status") == "enrichment_fallback"),
+        "job_enrichment_fallback": int(fallback_unusable),
+        **({"job_description_unavailable": 1} if is_enrichment_fallback and not raw_jd_text else {}),
+        **({"job_identity_missing": 1} if is_enrichment_fallback and not has_job_identity else {}),
     }
     def requirement_tokens(value: Any) -> set[str]:
         stop_words = {"and", "the", "for", "with", "from", "this", "that", "required", "related"}
@@ -995,6 +1179,19 @@ def build_ranking_job_input(
         ],
         "mandatory_clauses": candidate_mandatory_clauses,
     }
+    if all_candidate_projects:
+        all_candidate_projects = sorted(
+            all_candidate_projects,
+            key=lambda proj: (
+                0
+                if record_matches_requirement(
+                    {k: " ".join(v) if isinstance(v, list) else str(v) for k, v in proj.items()},
+                    job_context_terms,
+                    tuple(proj.keys()),
+                )
+                else 1
+            ),
+        )
     requirements = {
         "title": str(job.get("title") or "")[:160],
         "required_skills": required_skills,
@@ -1023,18 +1220,112 @@ def build_ranking_job_input(
             "matched_count": len(matched_skills),
             "required_count": len(all_required_skills),
         },
+        **{
+            key: _bounded_text(job.get(key), RANKING_TERM_MAX_CHARS)
+            for key in ("experience_level", "contract_type", "company_name")
+            if _bounded_text(job.get(key), RANKING_TERM_MAX_CHARS)
+        },
     }
+    if is_enrichment_fallback and not fallback_unusable:
+        requirements["enrichment_status"] = "enrichment_fallback"
+        requirements["missing_structured_fields"] = _missing_structured_job_fields(requirements)
+        requirements["source_job_description"] = bounded_raw_jd_text
+        requirements["source_job_description_truncated"] = raw_jd_truncated
     candidate = {
         "skills": candidate_skills,
         "years_experience": profile.get("years_experience"),
         "target_role": str((profile.get("preferences") or {}).get("target_role") or ""),
         "languages": languages,
         "employment": employment,
+        **({"projects": all_candidate_projects} if all_candidate_projects else {}),
         "education": education,
         "certifications": certifications,
         "mandatory_facts": mandatory_facts,
         "mandatory_clauses": candidate_mandatory_clauses,
     }
+    serialized_requirements = json.dumps(requirements, ensure_ascii=False, sort_keys=True)
+    serialized_candidate = json.dumps(candidate, ensure_ascii=False, sort_keys=True)
+    resolved_prompt_id = get_ranking_prompt_id(config or {})
+    resolved_replacement_text = get_prompt_replacement("ranking_ai_score", config)
+    empty_evidence_prompt = build_scoring_prompt(
+        serialized_requirements,
+        serialized_candidate,
+        [],
+        config=config,
+        _resolved_prompt_id=resolved_prompt_id,
+        _resolved_replacement_text=resolved_replacement_text,
+    )
+    empty_request_size = len(
+        json.dumps(
+            {
+                "routing_part": "ranking_ai_score",
+                "prompt": empty_evidence_prompt,
+                "response_mode": "json_object",
+                "input_contract_version": RANKING_INPUT_CONTRACT_VERSION,
+            },
+            ensure_ascii=False,
+        )
+    )
+    evidence_character_budget = max(0, RANKING_REQUEST_MAX_CHARS - empty_request_size)
+    projected_evidence = select_ranking_evidence(
+        canonical_evidence_pool,
+        job,
+        limit=None,
+        max_characters=evidence_character_budget,
+        semantic_policy=policy,
+    )
+    evidence: list[dict[str, Any]] = []
+    for item in projected_evidence:
+        if not isinstance(item, dict):
+            continue
+        requirement_assessments = item.get("requirement_assessments")
+        visible_assessments = []
+        if isinstance(requirement_assessments, dict):
+            for assessment in requirement_assessments.values():
+                if not isinstance(assessment, dict) or not assessment.get("canonical_match"):
+                    continue
+                requirement = _bounded_text(assessment.get("requirement"), RANKING_TERM_MAX_CHARS)
+                if not requirement:
+                    continue
+                visible_assessments.append({
+                    "requirement": requirement,
+                    "coverage_state": _bounded_text(assessment.get("coverage_state"), 1),
+                    "qualifier_status": _bounded_text(
+                        assessment.get("qualifier_status"), RANKING_TERM_MAX_CHARS
+                    ),
+                    "supporting_qualifiers": _bounded_values(
+                        assessment.get("supporting_qualifiers"), limit=RANKING_MAX_SKILLS
+                    ),
+                    "contradicting_qualifiers": _bounded_values(
+                        assessment.get("contradicting_qualifiers"), limit=RANKING_MAX_SKILLS
+                    ),
+                    "contradiction": bool(assessment.get("contradiction")),
+                    "qualifier_failure": bool(assessment.get("qualifier_failure")),
+                    "unmet_qualifiers": _bounded_values(
+                        assessment.get("unmet_qualifiers"), limit=RANKING_MAX_SKILLS
+                    ),
+                    "unmet_parts": _bounded_values(assessment.get("unmet_parts"), limit=RANKING_MAX_SKILLS),
+                    "professional_evidence_required": bool(
+                        assessment.get("professional_evidence_required")
+                    ),
+                })
+        excerpt = build_evidence_excerpt(item, job, semantic_policy=policy)
+        evidence.append({
+            "evidence_id": str(item.get("evidence_id") or ""),
+            "kind": str(item.get("kind") or ""),
+            "title": _bounded_text(item.get("title"), RANKING_TERM_MAX_CHARS),
+            "text": _bounded_text(excerpt, RANKING_EVIDENCE_TEXT_MAX_CHARS),
+            "source_section": _bounded_text(item.get("source_section"), RANKING_TERM_MAX_CHARS),
+            "parent_id": _bounded_text(item.get("parent_id"), RANKING_TERM_MAX_CHARS),
+            "parent_title": _bounded_text(item.get("parent_title"), RANKING_TERM_MAX_CHARS),
+            "organization": _bounded_text(item.get("organization"), RANKING_TERM_MAX_CHARS),
+            "scoring_context": _bounded_text(excerpt, RANKING_EVIDENCE_TEXT_MAX_CHARS),
+            "support_state": _bounded_text(item.get("support_state"), RANKING_TERM_MAX_CHARS),
+            "requirement_assessments": visible_assessments,
+            "source_refs": _bounded_source_refs(item.get("source_refs"), limit=4),
+            "source_ref": _bounded_text(item.get("source_ref"), RANKING_TERM_MAX_CHARS),
+            "skills": _bounded_values(item.get("skills"), limit=RANKING_MAX_SKILLS),
+        })
     contract_metadata = {
         "version": RANKING_INPUT_CONTRACT_VERSION,
         "semantic_policy_fingerprint": str(policy.get("policy_fingerprint") or ""),
@@ -1075,10 +1366,12 @@ def build_ranking_job_input(
         ],
     }
     return {
-        "job_requirements": json.dumps(requirements, ensure_ascii=False, sort_keys=True),
-        "candidate_summary": json.dumps(candidate, ensure_ascii=False, sort_keys=True),
+        "job_requirements": serialized_requirements,
+        "candidate_summary": serialized_candidate,
         "candidate_evidence": evidence,
         "contract_metadata": contract_metadata,
+        "_resolved_prompt_id": resolved_prompt_id,
+        "_resolved_replacement_text": resolved_replacement_text,
     }
 
 
@@ -1103,6 +1396,7 @@ def parse_score_response(response_text: str, config: dict[str, Any] | None = Non
         "key_risks": [],
         "score_status": SCORE_STATUS_INVALID,
         "failure_code": None,
+        "diagnostics": [],
     }
 
     def _failure(code: str, reasoning: str) -> dict[str, Any]:
@@ -1138,21 +1432,54 @@ def parse_score_response(response_text: str, config: dict[str, Any] | None = Non
     if not math.isfinite(raw_score) or not 0.0 <= raw_score <= 1.0:
         return _failure("invalid_ai_score", "Scoring response parse failure: invalid_ai_score")
     legacy_label = str(data.get("fit_label") or "").lower().strip()
-    missing_fields = [
-        field for field in ("score_reasoning", "matched_strengths", "key_risks")
-        if field not in data
-    ]
+    metadata_diagnostics: list[dict[str, Any]] = []
+    normalized_metadata: dict[str, Any] = {}
+    expected_types = {
+        "score_reasoning": str,
+        "matched_strengths": list,
+        "key_risks": list,
+    }
+    for field, expected_type in expected_types.items():
+        if field not in data:
+            metadata_diagnostics.append(
+                normalize_diagnostic(
+                    code="ranking_metadata_missing",
+                    source="ranking_parser",
+                    facts={"field": field, "expected_type": expected_type.__name__},
+                )
+            )
+            normalized_metadata[field] = "" if expected_type is str else []
+            continue
+        value = data.get(field)
+        if not isinstance(value, expected_type):
+            metadata_diagnostics.append(
+                normalize_diagnostic(
+                    code="ranking_metadata_invalid_type",
+                    source="ranking_parser",
+                    facts={
+                        "field": field,
+                        "expected_type": expected_type.__name__,
+                        "observed_type": type(value).__name__,
+                    },
+                )
+            )
+            normalized_metadata[field] = "" if expected_type is str else []
+        else:
+            normalized_metadata[field] = value
 
     return {
-        "ai_score":          raw_score,
+        "ai_score": raw_score,
         "legacy_model_fit_label": legacy_label if legacy_label in VALID_FIT_LABELS else None,
-        "score_reasoning":   str(data.get("score_reasoning", "")),
-        "matched_strengths": list(data.get("matched_strengths", []) or []),
-        "key_risks":         list(data.get("key_risks", []) or []),
-        "score_status":      SCORE_STATUS_VALID,
-        "failure_code":      None,
-        "missing_fields":    missing_fields,
-        "parser_status":     "ok",
+        **normalized_metadata,
+        "score_status": SCORE_STATUS_VALID,
+        "failure_code": None,
+        "missing_fields": [
+            item["facts"]["field"]
+            for item in metadata_diagnostics
+            if item["code"] == "ranking_metadata_missing"
+        ],
+        "diagnostics": metadata_diagnostics,
+        "parser_status": "ok",
     }
 
 
@@ -1195,9 +1522,6 @@ def _execute_ranking_runtime(
             errors.append("Ranking parser returned no finite numeric ai_score.")
         elif not math.isfinite(float(value["ai_score"])) or not 0.0 <= float(value["ai_score"]) <= 1.0:
             errors.append("Ranking parser returned ai_score outside [0.0, 1.0].")
-        missing_fields = list(value.get("missing_fields") or []) if isinstance(value, dict) else []
-        if missing_fields:
-            errors.append(f"Ranking response missing required fields: {missing_fields}.")
         is_valid = not errors
         return LlmValidationResult(
             valid=is_valid,
@@ -1212,6 +1536,7 @@ def _execute_ranking_runtime(
         adapter=adapter,
         resolved_route=record["route"],
         transport_pool=transport_pool,
+        retry_policy=dict((config.get("runtime_inputs") or {}).get("system_settings_snapshot") or {}),
     )
 
 
@@ -1244,7 +1569,7 @@ def _ranking_result_to_row(job: dict[str, Any], result: LlmRuntimeResult) -> dic
                 "key_risks": list(value.get("key_risks") or []),
                 "legacy_model_fit_label": None,
                 "parser_status": str(value.get("parser_status") or failure.code),
-                "retry_eligible": score_status == SCORE_STATUS_UNSCORED,
+                "retry_eligible": bool(failure.retryable),
             }
         )
     else:
@@ -1317,26 +1642,40 @@ def run_ai_scoring(
     transport_pool = transport_pool or get_ranking_transport_pool()
 
     def _score_single(input_index: int, job: dict[str, Any]) -> dict[str, Any]:
-        ranking_input = dict(job.get("ranking_input") or {})
-        if not ranking_input and ranking_inputs:
+        ranking_input_source = job.get("ranking_input") or {}
+        if not ranking_input_source and ranking_inputs:
             identity_keys = job_identity_index_keys(job)
-            ranking_input = dict(
-                next(
-                    (
-                        ranking_inputs[key]
-                        for key in identity_keys
-                        if key in ranking_inputs
-                    ),
-                    {},
-                )
+            ranking_input_source = next(
+                (
+                    ranking_inputs[key]
+                    for key in identity_keys
+                    if key in ranking_inputs
+                ),
+                {},
             )
+        ranking_input = dict(ranking_input_source)
+        resolved_request_snapshot = ranking_input_source.pop(_RESOLVED_RANKING_REQUEST_KEY, None)
+        ranking_input.pop(_RESOLVED_RANKING_REQUEST_KEY, None)
         if "candidate_evidence" in ranking_input:
-            top_evidence = list(ranking_input.get("candidate_evidence") or [])[:2]
+            top_evidence = list(ranking_input.get("candidate_evidence") or [])
         else:
-            top_evidence = list(job.get("top_evidence", []) or [])[:2]
+            top_evidence = list(job.get("top_evidence", []) or [])
         scoring_candidate_summary = str(ranking_input.get("candidate_summary") or candidate_summary)
         try:
-            request_record = build_ranking_request(job, scoring_candidate_summary, top_evidence, config, ranking_input=ranking_input, resolved_route=resolved_route)
+            if isinstance(resolved_request_snapshot, dict):
+                request_payload = dict(resolved_request_snapshot["request_payload"])
+                route_payload = dict(resolved_request_snapshot["route_payload"])
+                request_record = {
+                    **resolved_request_snapshot,
+                    "request": LlmTaskRequest(
+                        routing_part=str(request_payload["routing_part"]),
+                        prompt=str(request_payload["prompt"]),
+                        response_mode=str(request_payload["response_mode"]),
+                    ),
+                    "route": LlmRouting(**route_payload),
+                }
+            else:
+                request_record = build_ranking_request(job, scoring_candidate_summary, top_evidence, config, ranking_input=ranking_input, resolved_route=resolved_route)
             if runtime_observation_callback is None:
                 score_row = score_job(
                     job=job,
@@ -1344,7 +1683,7 @@ def run_ai_scoring(
                     top_evidence=top_evidence,
                     config=config,
                     ranking_request=request_record,
-                    resolved_route=resolved_route,
+                    resolved_route=request_record["route"],
                     transport_pool=transport_pool,
                 )
                 score_row["ranking_input_diagnostics"] = build_ranking_input_diagnostics(
@@ -1354,18 +1693,21 @@ def run_ai_scoring(
                 return score_row
             result = _execute_ranking_runtime(job, scoring_candidate_summary, top_evidence, config, ranking_request=request_record, transport_pool=transport_pool)
             identity_keys = job_identity_keys(job)
-            runtime_observation_callback(
-                {
-                    "contract_version": "llm_runtime_observation_v1",
-                    "scope_key": str(
-                        job.get("raw_job_fingerprint")
-                        or (identity_keys[0] if identity_keys else "")
-                    ),
-                    "input_index": input_index,
-                    "invocation_index": 1,
-                    "evidence": project_llm_runtime_evidence(result),
-                }
-            )
+            try:
+                runtime_observation_callback(
+                    {
+                        "contract_version": "llm_runtime_observation_v1",
+                        "scope_key": str(
+                            job.get("raw_job_fingerprint")
+                            or (identity_keys[0] if identity_keys else "")
+                        ),
+                        "input_index": input_index,
+                        "invocation_index": 1,
+                        "evidence": project_llm_runtime_evidence(result),
+                    }
+                )
+            except Exception:  # noqa: BLE001
+                logger.warning("ranking runtime observation callback failed", exc_info=True)
             score_row = _ranking_result_to_row(job, result)
             score_row["ranking_input_diagnostics"] = build_ranking_input_diagnostics(
                 ranking_input,
@@ -1393,6 +1735,7 @@ def run_ai_scoring(
                     "request_max_chars": RANKING_REQUEST_MAX_CHARS,
                     "prompt_truncated": True,
                     "prompt_truncation_steps": ["mandatory_core_did_not_fit"],
+                    "mandatory_omissions": dict(exc.visibility_manifest.get("mandatory_omissions") or {}),
                     "visibility_manifest": exc.visibility_manifest,
                 },
             }
@@ -1407,7 +1750,7 @@ def run_ai_scoring(
                 "ai_score": None, "legacy_model_fit_label": None,
                 "score_status": SCORE_STATUS_UNSCORED,
                 "failure_code": "provider_failure",
-                "retry_eligible": True,
+                "retry_eligible": False,
                 "score_reasoning": f"Scoring error: {exc}",
                 "matched_strengths": [], "key_risks": [],
                 "parser_status": "runtime_exception",

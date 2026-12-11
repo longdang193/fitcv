@@ -32,9 +32,9 @@ PROTOTYPE_STAGES = (
     PrototypeStage("screening", "Screening", 2),
     PrototypeStage("shortlisting", "Shortlisting", 3),
     PrototypeStage("ranking", "Ranking", 4),
-    PrototypeStage("cv-analysis", "CV Analysis", 5),
-    PrototypeStage("cv-generation", "CV Generation", 6),
+    PrototypeStage("cv-generation", "CV Generation", 5),
 )
+HISTORICAL_STAGE_LABELS = {"cv-analysis": "CV Analysis"}
 _CANONICAL_STAGE_BY_ALIAS = {
     "normalize": "enrichment",
     "enrich": "enrichment",

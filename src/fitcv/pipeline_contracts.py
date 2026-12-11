@@ -42,9 +42,14 @@ class CVOutcomeKind(str, Enum):
 
 _BLOCKING_DIAGNOSTIC_CODES: Final[frozenset[str]] = frozenset({
     "provider_error", "timeout", "empty_output", "template_violation",
-    "markdown_structure_violation", "grounding_failed", "validation_failed", "pdf_render_failed",
-    "unsupported_claim", "cv_persistence_failed", "persistence_failed",
+    "markdown_structure_violation", "grounding_failed", "validation_failed",
+    "unsupported_claim", "cv_persistence_failed", "persistence_failed", "missing_summary",
 })
+
+_MAX_DIAGNOSTIC_TEXT_CHARS: Final[int] = 256
+_MAX_DIAGNOSTIC_FACT_KEYS: Final[int] = 24
+_MAX_DIAGNOSTIC_FACT_ITEMS: Final[int] = 24
+_MAX_DIAGNOSTIC_FACT_DEPTH: Final[int] = 3
 
 
 CV_DIAGNOSTIC_SCHEMA_VERSION: Final[str] = "cv_diagnostic.v1"
@@ -120,18 +125,49 @@ _DIAGNOSTIC_DEFINITIONS: tuple[DiagnosticDefinition, ...] = (
     _diagnostic_definition("unsupported_skill_claim", DiagnosticCategory.PROVENANCE, producer="validator", precedence=20),
     _diagnostic_definition("skill_projection_mismatch", DiagnosticCategory.PROJECTION, producer="validator", precedence=30),
     _diagnostic_definition("validation_failed", DiagnosticCategory.VALIDATION, producer="validator", precedence=40),
+    _diagnostic_definition("missing_summary", DiagnosticCategory.VALIDATION, producer="mycvs_renderer", precedence=39),
     _diagnostic_definition("grounding_failed", DiagnosticCategory.VALIDATION, producer="validator", precedence=41),
     _diagnostic_definition("unsupported_claim", DiagnosticCategory.PROVENANCE, producer="validator", precedence=42),
     _diagnostic_definition("page_fit_failed", DiagnosticCategory.ARTIFACT, producer="acceptance", precedence=50),
-    _diagnostic_definition("pdf_render_failed", DiagnosticCategory.RENDERER, producer="renderer", precedence=60),
+    _diagnostic_definition(
+        "pdf_render_failed",
+        DiagnosticCategory.RENDERER,
+        severity=DiagnosticSeverity.WARNING,
+        blocking=False,
+        retryable=True,
+        terminal=False,
+        producer="renderer",
+        precedence=60,
+    ),
     _diagnostic_definition("provider_timeout", DiagnosticCategory.PROVIDER, producer="provider", precedence=70, retryable=True, terminal=False),
     _diagnostic_definition("provider_error", DiagnosticCategory.PROVIDER, producer="provider", precedence=71, retryable=True, terminal=False),
+    _diagnostic_definition("routing_invalid", DiagnosticCategory.PROVIDER, producer="routing", precedence=72),
+    _diagnostic_definition("credentials_missing", DiagnosticCategory.PROVIDER, producer="routing", precedence=73),
     _diagnostic_definition("timeout", DiagnosticCategory.PROVIDER, producer="provider", precedence=72, retryable=True, terminal=False),
     _diagnostic_definition("empty_output", DiagnosticCategory.GENERATION, producer="generator", precedence=80),
-    _diagnostic_definition("template_violation", DiagnosticCategory.STRUCTURAL, producer="generator", precedence=81),
+    _diagnostic_definition("generation_failed", DiagnosticCategory.GENERATION, producer="generator", precedence=81),
+    _diagnostic_definition("template_violation", DiagnosticCategory.STRUCTURAL, producer="generator", precedence=82),
     _diagnostic_definition("markdown_structure_violation", DiagnosticCategory.STRUCTURAL, producer="validator", precedence=82),
     _diagnostic_definition("estimated_length_exceeded", DiagnosticCategory.QUALITY, severity=DiagnosticSeverity.WARNING, blocking=False, terminal=False, producer="quality_gate", precedence=200),
     _diagnostic_definition("unsupported_requirement_gap", DiagnosticCategory.REVIEW, producer="review_gate", precedence=300),
+    _diagnostic_definition(
+        "ranking_metadata_missing",
+        DiagnosticCategory.QUALITY,
+        severity=DiagnosticSeverity.WARNING,
+        blocking=False,
+        terminal=False,
+        producer="ranking_parser",
+        precedence=220,
+    ),
+    _diagnostic_definition(
+        "ranking_metadata_invalid_type",
+        DiagnosticCategory.QUALITY,
+        severity=DiagnosticSeverity.WARNING,
+        blocking=False,
+        terminal=False,
+        producer="ranking_parser",
+        precedence=221,
+    ),
     _diagnostic_definition("quarantine_persistence_failed", DiagnosticCategory.PERSISTENCE, producer="persistence", precedence=500),
     _diagnostic_definition("cv_persistence_failed", DiagnosticCategory.PERSISTENCE, producer="persistence", precedence=501),
     _diagnostic_definition("persistence_failed", DiagnosticCategory.PERSISTENCE, producer="persistence", precedence=502),
@@ -144,16 +180,33 @@ DIAGNOSTIC_REGISTRY: Mapping[str, DiagnosticDefinition] = MappingProxyType({
 CV_DIAGNOSTIC_REGISTRY = DIAGNOSTIC_REGISTRY
 
 
-def _canonical_diagnostic_value(value: Any) -> Any:
+def _bounded_diagnostic_text(value: Any) -> str:
+    text = str(value).strip()
+    if len(text) <= _MAX_DIAGNOSTIC_TEXT_CHARS:
+        return text
+    return text[:_MAX_DIAGNOSTIC_TEXT_CHARS] + "...[truncated]"
+
+
+def _canonical_diagnostic_value(value: Any, *, depth: int = 0) -> Any:
+    if depth >= _MAX_DIAGNOSTIC_FACT_DEPTH:
+        return _bounded_diagnostic_text(value)
     if isinstance(value, Mapping):
-        return {str(key): _canonical_diagnostic_value(value[key]) for key in sorted(value, key=str)}
+        return {
+            _bounded_diagnostic_text(key): _canonical_diagnostic_value(value[key], depth=depth + 1)
+            for key in sorted(value, key=str)[:_MAX_DIAGNOSTIC_FACT_KEYS]
+        }
     if isinstance(value, (list, tuple)):
-        return [_canonical_diagnostic_value(item) for item in value]
-    if isinstance(value, (str, int, bool)) or value is None:
+        return [
+            _canonical_diagnostic_value(item, depth=depth + 1)
+            for item in value[:_MAX_DIAGNOSTIC_FACT_ITEMS]
+        ]
+    if isinstance(value, str):
+        return _bounded_diagnostic_text(value)
+    if isinstance(value, (int, bool)) or value is None:
         return value
     if isinstance(value, float):
-        return value if value == value and value not in {float("inf"), float("-inf")} else str(value)
-    return str(value)
+        return value if value == value and value not in {float("inf"), float("-inf")} else _bounded_diagnostic_text(value)
+    return _bounded_diagnostic_text(value)
 
 
 def _diagnostic_identity(item: Mapping[str, Any]) -> tuple[str, str, str]:
@@ -185,6 +238,8 @@ def normalize_diagnostic(
     code = str(code or diagnostic_code or "").strip().lower().replace("-", "_")
     source = str(source or "unknown").strip() or "unknown"
     normalized_facts = _canonical_diagnostic_value(dict(facts or {}))
+    if not isinstance(normalized_facts, dict):
+        normalized_facts = {}
     definition = DIAGNOSTIC_REGISTRY.get(code)
     if definition is None:
         unknown_code = code or "missing_code"
@@ -203,7 +258,7 @@ def normalize_diagnostic(
         "terminal": definition.terminal,
         "source": source,
         "facts": normalized_facts,
-        "message": str(message).strip() if message is not None and str(message).strip() else None,
+        "message": _bounded_diagnostic_text(message) if message is not None and str(message).strip() else None,
         "legacy_reason_code": definition.legacy_reason_code or code,
     }
 
@@ -212,6 +267,7 @@ def dedupe_diagnostics(diagnostics: Any) -> list[dict[str, Any]]:
     """Return diagnostics in stable precedence order, independent of input order."""
     normalized = [normalize_diagnostic(item) for item in (diagnostics or [])]
     normalized.sort(key=lambda item: (
+        not bool(item.get("blocking")),
         DIAGNOSTIC_REGISTRY.get(str(item["code"]), DIAGNOSTIC_REGISTRY["unclassified_failure"]).precedence,
         str(item["code"]),
         str(item["source"]),
@@ -330,7 +386,6 @@ PIPELINE_STAGE_SEQUENCE: Final[tuple[str, ...]] = (
     "rule_filter",
     "shortlist",
     "ranking",
-    "cv_analysis",
     "cv_generation",
 )
 PIPELINE_STAGE_SET: Final[frozenset[str]] = frozenset(PIPELINE_STAGE_SEQUENCE)
@@ -363,6 +418,10 @@ TIMELINE_STAGE_DOWNLOADS: Final[dict[str, str]] = {
     "layer3_ranking": "ranking",
     "layer4_cv_analysis": "cv_analysis",
     "layer4_cv_analysis_skip": "cv_analysis",
+    "layer4_cv_generation_invoked": "cv_generation",
+    "layer4_cv_generation_reused": "cv_generation",
+    "layer4_cv_generation_result": "cv_generation",
+    "layer4_cv_validation_failed": "cv_generation",
     "pipeline_complete": "cv_generation",
     "pipeline_compute_complete": "cv_generation",
     "layer4_cv_skip": "cv_analysis",
@@ -378,6 +437,9 @@ TIMELINE_STAGE_DOWNLOADABLE_EVENTS: Final[frozenset[str]] = frozenset(
         "layer3_ranking",
         "layer4_cv_analysis",
         "layer4_cv_validation_failed",
+        "layer4_cv_generation_invoked",
+        "layer4_cv_generation_reused",
+        "layer4_cv_generation_result",
         "pipeline_complete",
         "pipeline_compute_complete",
     }
@@ -401,6 +463,7 @@ TIMELINE_STAGE_LABELS: Final[dict[str, str]] = {
     "layer4_cv_generation_invoked": "CV Generation",
     "layer4_cv_generation_reused": "CV Generation",
     "layer4_cv_validation_failed": "CV Generation",
+    "layer4_cv_generation_result": "CV Generation",
     "pipeline_complete": "CV Generation",
     "pipeline_compute_complete": "CV Generation",
     "layer4_cv_analysis_blocked_details": "CV Analysis Blocked Details",
@@ -415,12 +478,12 @@ STAGE_DOWNLOAD_LABELS: Final[dict[str, str]] = {
     for stage_id, label in PIPELINE_STAGE_DISPLAY_LABELS.items()
 }
 
-PIPELINE_BUNDLE_STAGE_IDS: Final[tuple[str, ...]] = PIPELINE_STAGE_SEQUENCE
+PIPELINE_BUNDLE_STAGE_IDS: Final[tuple[str, ...]] = (*PIPELINE_STAGE_SEQUENCE, "cv_analysis")
 PIPELINE_BUNDLE_ARTIFACT_FILENAMES: Final[tuple[str, ...]] = (
     "results.json",
     "hitl-review-audit.json",
     "stage-artifacts.json",
-    *tuple(PIPELINE_STAGE_ARTIFACT_FILENAMES[stage_id] for stage_id in PIPELINE_STAGE_SEQUENCE),
+    *tuple(PIPELINE_STAGE_ARTIFACT_FILENAMES[stage_id] for stage_id in PIPELINE_BUNDLE_STAGE_IDS),
     "settings-used.json",
     "cv-debug.json",
     "cv-generation-review-required.json",
@@ -439,6 +502,8 @@ def build_stage_dispatch_map() -> dict[str, str]:
 
 def next_pipeline_stage(stage_name: str | None) -> str | None:
     normalized = str(stage_name or "").strip()
+    if normalized == "cv_analysis":
+        normalized = "ranking"
     if not normalized:
         return PIPELINE_STAGE_SEQUENCE[0]
     if normalized not in PIPELINE_STAGE_SET:
@@ -450,6 +515,8 @@ def next_pipeline_stage(stage_name: str | None) -> str | None:
 
 def completed_pipeline_stages_through(stage_name: str | None) -> list[str]:
     normalized = str(stage_name or "").strip()
+    if normalized == "cv_analysis":
+        normalized = "ranking"
     if not normalized:
         return []
     if normalized not in PIPELINE_STAGE_SET:

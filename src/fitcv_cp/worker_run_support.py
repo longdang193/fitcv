@@ -159,7 +159,7 @@ def _build_settings_used_payload_dict(
         settings["llm_runtime"] = {
             "request_start_interval_secs": get_llm_request_start_interval_secs(settings)
         }
-        defaults = {"enrich": 8, "ranking": 4, "cv_analysis": 4, "cv_generation": 4}
+        defaults = {"enrich": 8, "ranking": 4, "cv_generation": 4}
         settings["stage_runtime"] = {
             stage: {
                 "concurrency": get_stage_runtime_concurrency(

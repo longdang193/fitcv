@@ -1,7 +1,28 @@
 import { DateRange, DateRangeFilter, parseDateRange, getClientTimezone } from "../../components/DateRangeFilter";
 import React, { useState, useEffect, useCallback, useRef } from "react";
+import { BookmarksTable } from "./components/BookmarksTable";
+import { FitEvidenceDrawer } from "../job-evaluation/components/FitEvidenceDrawer";
+import {
+  fetchBookmarks,
+  removeBookmarkSelection,
+  previewBookmarkExport,
+  exportBookmarkSelection,
+  exportBookmarkFullSelection,
+  updateBookmarkInterest,
+} from "./api";
+import { BookmarkItem, BookmarksPaginationEnvelope } from "./types";
+import { RunJobItem } from "../runs/types";
+import { Button, Dialog } from "../../components";
+import { notificationStore } from "../../lib/notifications";
+import { FilterTabs } from "../run-detail/components/FilterTabs";
+import {
+  DEFAULT_PAGINATION_CONCURRENCY,
+  VISIBLE_PIPELINE_STAGES,
+  fetchAllPaginatedItems,
+} from "../run-detail/cv-stage-projection";
 
 export const SEARCH_DEBOUNCE_MS = 250;
+const CV_BOOKMARK_POPULATION_PAGE_SIZE = 50;
 
 export interface BookmarksRouteState {
   dateRange: DateRange;
@@ -10,13 +31,25 @@ export interface BookmarksRouteState {
   search: string;
 }
 
+export function normalizeBookmarkStageFilter(stage?: string | null): string {
+  const trimmed = String(stage || "").trim();
+  if (!trimmed || trimmed.toLowerCase() === "all") {
+    return "all";
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower === "cv-analysis" || lower === "cv-generation") {
+    return "cv-generation";
+  }
+  return trimmed;
+}
+
 export function parseBookmarksRoute(hash: string): BookmarksRouteState {
   const queryIndex = hash.indexOf("?");
   const params = queryIndex >= 0 ? new URLSearchParams(hash.slice(queryIndex + 1)) : new URLSearchParams();
   const dateRange = parseDateRange(params.get("date_range"));
   const p = Number(params.get("page"));
   const page = Number.isInteger(p) && p > 0 ? p : 1;
-  const stage = params.get("stage") || "all";
+  const stage = normalizeBookmarkStageFilter(params.get("stage"));
   const search = params.get("search") || "";
   return { dateRange, page, stage, search };
 }
@@ -30,31 +63,230 @@ export function buildBookmarksQueryKey(
 ): string {
   return `${stage}::${search.trim()}::${page}::${pageSize}::${dateRange}`;
 }
-import { BookmarksTable } from "./components/BookmarksTable";
-import { FitEvidenceDrawer } from "../job-evaluation/components/FitEvidenceDrawer";
-import {
-  fetchBookmarks,
-  removeBookmarkSelection,
-  previewBookmarkExport,
-  exportBookmarkSelection,
-  exportBookmarkFullSelection,
-  updateBookmarkInterest,
-} from "./api";
-import { BookmarkItem } from "./types";
-import { RunJobItem } from "../runs/types";
-import { Button, Dialog } from "../../components";
-import { notificationStore } from "../../lib/notifications";
-import { FilterTabs } from "../run-detail/components/FilterTabs";
 
 const PIPELINE_STAGES: { id: string; label: string }[] = [
   { id: "all", label: "All Jobs" },
-  { id: "enrichment", label: "Enrichment" },
-  { id: "screening", label: "Screening" },
-  { id: "shortlisting", label: "Shortlisting" },
-  { id: "ranking", label: "Ranking" },
-  { id: "cv-analysis", label: "CV Analysis" },
-  { id: "cv-generation", label: "CV Generation" },
+  ...VISIBLE_PIPELINE_STAGES.map(({ stage_id, label }) => ({ id: stage_id, label })),
 ];
+
+function normalizeBookmarkStatus(value: unknown): string {
+  return String(value || "").trim().toLowerCase();
+}
+
+function isAnalysisBookmarkFailure(item: BookmarkItem): boolean {
+  const status = normalizeBookmarkStatus(item.status);
+  return status === "failed" || status === "rejected" || status === "blocked";
+}
+
+function isNonTerminalGenerationBookmark(item: BookmarkItem): boolean {
+  const status = normalizeBookmarkStatus(item.status);
+  return status === "pending" || status === "skipped";
+}
+
+function compareBookmarkedDesc(a: BookmarkItem, b: BookmarkItem): number {
+  const timeA = Date.parse(a.bookmarked_at || "");
+  const timeB = Date.parse(b.bookmarked_at || "");
+  if (Number.isFinite(timeA) && Number.isFinite(timeB) && timeA !== timeB) {
+    return timeB - timeA;
+  }
+  const rawA = String(a.bookmarked_at || "");
+  const rawB = String(b.bookmarked_at || "");
+  if (rawA !== rawB) {
+    return rawB.localeCompare(rawA);
+  }
+  const bmCmp = String(a.bookmark_id || "").localeCompare(String(b.bookmark_id || ""));
+  if (bmCmp !== 0) return bmCmp;
+  return String(a.run_job_id || "").localeCompare(String(b.run_job_id || ""));
+}
+
+/**
+ * Merge cv-analysis and cv-generation bookmarks by run_job_id so historical
+ * analysis-only and generation records appear once under CV Generation.
+ */
+export function mergeCvStageBookmarks(
+  analysisItems: BookmarkItem[] = [],
+  generationItems: BookmarkItem[] = []
+): BookmarkItem[] {
+  const analysisById = new Map<string, BookmarkItem>();
+  for (const item of analysisItems) {
+    const key = item?.run_job_id || item?.bookmark_id;
+    if (key && !analysisById.has(key)) {
+      analysisById.set(key, item);
+    }
+  }
+
+  const generationById = new Map<string, BookmarkItem>();
+  for (const item of generationItems) {
+    const key = item?.run_job_id || item?.bookmark_id;
+    if (key && !generationById.has(key)) {
+      generationById.set(key, item);
+    }
+  }
+
+  const keys = new Set<string>([...generationById.keys(), ...analysisById.keys()]);
+  const merged: BookmarkItem[] = [];
+  for (const key of keys) {
+    const genItem = generationById.get(key);
+    const analysisItem = analysisById.get(key);
+    if (genItem && analysisItem) {
+      const preferAnalysisOutcome =
+        isAnalysisBookmarkFailure(analysisItem) && isNonTerminalGenerationBookmark(genItem);
+      const primary = preferAnalysisOutcome ? analysisItem : genItem;
+      const secondary = preferAnalysisOutcome ? genItem : analysisItem;
+      merged.push({
+        ...secondary,
+        ...primary,
+        stage_id: primary.stage_id ?? (preferAnalysisOutcome ? "cv-analysis" : "cv-generation"),
+        evidence:
+          primary.evidence && Object.keys(primary.evidence).length > 0
+            ? primary.evidence
+            : analysisItem.evidence,
+        skills:
+          Array.isArray(primary.skills) && primary.skills.length > 0
+            ? primary.skills
+            : analysisItem.skills,
+        backend_stage_ids: ["cv-analysis", "cv-generation"],
+      });
+    } else if (genItem) {
+      merged.push({
+        ...genItem,
+        stage_id: genItem.stage_id ?? "cv-generation",
+        backend_stage_ids:
+          Array.isArray(genItem.backend_stage_ids) && genItem.backend_stage_ids.length > 0
+            ? genItem.backend_stage_ids
+            : ["cv-generation"],
+      });
+    } else if (analysisItem) {
+      merged.push({
+        ...analysisItem,
+        stage_id: analysisItem.stage_id ?? "cv-analysis",
+        backend_stage_ids:
+          Array.isArray(analysisItem.backend_stage_ids) && analysisItem.backend_stage_ids.length > 0
+            ? analysisItem.backend_stage_ids
+            : ["cv-analysis"],
+      });
+    }
+  }
+
+  return merged.sort(compareBookmarkedDesc);
+}
+
+async function fetchAllStageBookmarks(
+  stage: "cv-generation" | "cv-analysis",
+  options: {
+    search: string;
+    date_range: DateRange;
+    timezone?: string;
+    signal?: AbortSignal;
+  }
+): Promise<BookmarkItem[]> {
+  return fetchAllPaginatedItems(
+    (page) =>
+      fetchBookmarks({
+        page,
+        page_size: CV_BOOKMARK_POPULATION_PAGE_SIZE,
+        stage,
+        search: options.search,
+        date_range: options.date_range,
+        timezone: options.timezone,
+        signal: options.signal,
+      }),
+    {
+      pageSize: CV_BOOKMARK_POPULATION_PAGE_SIZE,
+      concurrency: DEFAULT_PAGINATION_CONCURRENCY,
+      signal: options.signal,
+    }
+  );
+}
+
+function formatStageFetchError(stageLabel: string, reason: unknown): Error {
+  const detail = reason instanceof Error ? reason.message : String(reason || "Request failed");
+  return new Error(`Incomplete CV bookmarks: failed to load ${stageLabel} (${detail}).`);
+}
+
+export async function loadMergedCvBookmarks(options: {
+  page: number;
+  pageSize: number;
+  search: string;
+  date_range: DateRange;
+  timezone?: string;
+  signal?: AbortSignal;
+}): Promise<BookmarksPaginationEnvelope & { population: BookmarkItem[] }> {
+  const [genSettled, analysisSettled] = await Promise.allSettled([
+    fetchAllStageBookmarks("cv-generation", options),
+    fetchAllStageBookmarks("cv-analysis", options),
+  ]);
+  if (
+    options.signal?.aborted ||
+    (genSettled.status === "rejected" && genSettled.reason?.name === "AbortError") ||
+    (analysisSettled.status === "rejected" && analysisSettled.reason?.name === "AbortError")
+  ) {
+    const err = new Error("Aborted");
+    err.name = "AbortError";
+    throw err;
+  }
+  if (genSettled.status === "rejected" && analysisSettled.status === "rejected") {
+    throw genSettled.reason;
+  }
+  if (genSettled.status === "rejected") {
+    throw formatStageFetchError("CV Generation", genSettled.reason);
+  }
+  if (analysisSettled.status === "rejected") {
+    throw formatStageFetchError("CV Analysis", analysisSettled.reason);
+  }
+  const generationItems = genSettled.value;
+  const analysisItems = analysisSettled.value;
+  const population = mergeCvStageBookmarks(analysisItems, generationItems);
+  const pageSize = Math.max(1, Number(options.pageSize || 20));
+  const page = Math.max(1, Number(options.page || 1));
+  const totalItems = population.length;
+  const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+  const offset = (page - 1) * pageSize;
+  return {
+    data: population.slice(offset, offset + pageSize),
+    page,
+    page_size: pageSize,
+    total_items: totalItems,
+    total_pages: totalPages,
+    population,
+  };
+}
+
+export function resolveBookmarkActionStage(
+  stageFilter: string,
+  targetIds: string[],
+  items: BookmarkItem[],
+  stageByJobId?: ReadonlyMap<string, string[]>
+): string | undefined {
+  if (!stageFilter || stageFilter === "all") {
+    return undefined;
+  }
+  if (stageFilter !== "cv-generation") {
+    return stageFilter;
+  }
+  const itemById = new Map(items.map((item) => [item.run_job_id, item]));
+  const stageLists = targetIds
+    .map((id) => {
+      const fromMap = stageByJobId?.get(id);
+      if (fromMap && fromMap.length > 0) return fromMap;
+      const item = itemById.get(id);
+      if (Array.isArray(item?.backend_stage_ids) && item.backend_stage_ids.length > 0) {
+        return item.backend_stage_ids;
+      }
+      return item?.stage_id ? [item.stage_id] : null;
+    })
+    .filter((list): list is string[] => Array.isArray(list) && list.length > 0);
+  if (stageLists.length === 0 || stageLists.length !== targetIds.length) {
+    return undefined;
+  }
+  if (stageLists.every((list) => list.includes("cv-generation"))) {
+    return "cv-generation";
+  }
+  if (stageLists.every((list) => list.includes("cv-analysis"))) {
+    return "cv-analysis";
+  }
+  return undefined;
+}
 
 export const BookmarksPage: React.FC = () => {
   const [bookmarks, setBookmarks] = useState<BookmarkItem[]>([]);
@@ -83,6 +315,7 @@ export const BookmarksPage: React.FC = () => {
   const requestIdRef = useRef<number>(0);
   const isMountedRef = useRef<boolean>(true);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const cvStageMapRef = useRef<Map<string, string[]>>(new Map());
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -139,10 +372,11 @@ export const BookmarksPage: React.FC = () => {
   };
 
   const handleStageChange = (stageId: string) => {
-    setStageFilter(stageId);
+    const normalizedStage = normalizeBookmarkStageFilter(stageId);
+    setStageFilter(normalizedStage);
     setPage(1);
     setSelectedJobIds([]);
-    updateUrl(dateRange, 1, stageId, activeSearch);
+    updateUrl(dateRange, 1, normalizedStage, activeSearch);
   };
 
   const handlePageChange = (newPage: number) => {
@@ -189,17 +423,40 @@ export const BookmarksPage: React.FC = () => {
         setLoadError(null);
       }
       try {
-        const res = await fetchBookmarks({
-          page: targetPage,
-          page_size: pageSize,
-          stage: stageFilter !== "all" ? stageFilter : undefined,
-          search: activeSearch,
-          date_range: dateRange,
-          timezone: getClientTimezone(),
-          signal: controller?.signal,
-        });
-        if (!ownsRequest()) {
-          return false;
+        let res: BookmarksPaginationEnvelope;
+        if (stageFilter === "cv-generation") {
+          const merged = await loadMergedCvBookmarks({
+            page: targetPage,
+            pageSize,
+            search: activeSearch,
+            date_range: dateRange,
+            timezone: getClientTimezone(),
+            signal: controller?.signal,
+          });
+          if (!ownsRequest()) {
+            return false;
+          }
+          cvStageMapRef.current = new Map(
+            merged.population.map((item) => [
+              item.run_job_id,
+              item.backend_stage_ids || (item.stage_id ? [item.stage_id] : []),
+            ])
+          );
+          res = merged;
+        } else {
+          res = await fetchBookmarks({
+            page: targetPage,
+            page_size: pageSize,
+            stage: stageFilter !== "all" ? stageFilter : undefined,
+            search: activeSearch,
+            date_range: dateRange,
+            timezone: getClientTimezone(),
+            signal: controller?.signal,
+          });
+          if (!ownsRequest()) {
+            return false;
+          }
+          cvStageMapRef.current.clear();
         }
         setBookmarks(res.data || []);
         setPage(res.page || targetPage);
@@ -209,6 +466,9 @@ export const BookmarksPage: React.FC = () => {
         if (!ownsRequest() || err?.name === "AbortError") {
           return false;
         }
+        cvStageMapRef.current.clear();
+        setBookmarks([]);
+        setTotal(0);
         setLoadError(err.message || "Failed to load bookmarks.");
         notificationStore.notify({
           dedupe: `req:load_bookmarks:${Date.now()}`,
@@ -299,9 +559,15 @@ export const BookmarksPage: React.FC = () => {
       : selectedJobIds;
 
     try {
+      const actionStage = resolveBookmarkActionStage(
+        stageFilter,
+        idsToRemove,
+        bookmarks,
+        cvStageMapRef.current
+      );
       const res = await removeBookmarkSelection({
         selected_run_job_ids: idsToRemove,
-        stage: stageFilter !== "all" ? stageFilter : undefined,
+        stage: actionStage,
         search: activeSearch || undefined,
       });
 
@@ -330,15 +596,21 @@ export const BookmarksPage: React.FC = () => {
   const handleExport = async (full = false) => {
     setActionInProgress(true);
     try {
+      const actionStage = resolveBookmarkActionStage(
+        stageFilter,
+        selectedJobIds,
+        bookmarks,
+        cvStageMapRef.current
+      );
       const preview = await previewBookmarkExport({
         selected_run_job_ids: selectedJobIds,
-        stage: stageFilter !== "all" ? stageFilter : undefined,
+        stage: actionStage,
         search: activeSearch || undefined,
       });
 
       const exportPayload = {
         selected_run_job_ids: selectedJobIds,
-        stage: stageFilter !== "all" ? stageFilter : undefined,
+        stage: actionStage,
         search: activeSearch || undefined,
         preview_revision: preview.preview_revision,
       };

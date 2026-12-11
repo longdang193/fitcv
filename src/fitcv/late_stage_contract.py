@@ -26,6 +26,7 @@ CV_ANALYSIS_SKIPPED_FIT_GATE_STATUS = "skipped_fit_gate"
 CV_ANALYSIS_FAILED_STATUS = "analysis_failed"
 CV_ANALYSIS_HANDOFF_CONTRACT_FAILED_STATUS = "handoff_contract_failed"
 CV_GENERATION_REVIEW_REQUIRED_STATUS = "review_required"
+CV_GENERATION_NOT_VALIDATED_STATUS: Final[Literal["not_validated"]] = "not_validated"
 CV_GENERATION_PDF_FAILED_STATUS: Final[Literal["pdf_failed"]] = "pdf_failed"
 CV_GENERATION_ACCEPTED_STATUS: Final[Literal["accepted"]] = "accepted"
 CV_GENERATION_VALIDATION_FAILED_STATUS: Final[Literal["validation_failed"]] = "validation_failed"
@@ -96,8 +97,8 @@ def derive_lifecycle_dimensions(row: dict[str, Any]) -> dict[str, str]:
         content = CV_CONTENT_INVALID
     elif generation_status == CV_GENERATION_ACCEPTED_STATUS:
         content = CV_CONTENT_VALID
-    elif generation_status in {CV_GENERATION_VALIDATION_FAILED_STATUS, CV_GENERATION_FAILED_STATUS}:
-        content = CV_CONTENT_INVALID
+    elif generation_status in {CV_GENERATION_VALIDATION_FAILED_STATUS, CV_GENERATION_FAILED_STATUS, CV_GENERATION_NOT_VALIDATED_STATUS}:
+        content = CV_CONTENT_INVALID if generation_status != CV_GENERATION_NOT_VALIDATED_STATUS else CV_CONTENT_PROVENANCE_UNAVAILABLE
     else:
         content = CV_CONTENT_VALIDITY_PENDING
 
@@ -116,7 +117,7 @@ def derive_lifecycle_dimensions(row: dict[str, Any]) -> dict[str, str]:
     if not draft:
         if row.get("draft_disposition") == "":
             draft = CV_DRAFT_UNAVAILABLE
-        elif generation_status in {CV_GENERATION_ACCEPTED_STATUS, CV_GENERATION_REVIEW_REQUIRED_STATUS, "generated", "complete", "completed"}:
+        elif generation_status in {CV_GENERATION_ACCEPTED_STATUS, CV_GENERATION_REVIEW_REQUIRED_STATUS, CV_GENERATION_NOT_VALIDATED_STATUS, "generated", "complete", "completed"}:
             draft = CV_DRAFT_ACCEPTED
         elif generation_status in {CV_GENERATION_VALIDATION_FAILED_STATUS, "validation_failed"} and (
             row.get("structured_cv_final")
@@ -162,7 +163,7 @@ def derive_lifecycle_dimensions(row: dict[str, Any]) -> dict[str, str]:
 
 
 def derive_submission_clearance(row: dict[str, Any]) -> dict[str, Any]:
-    """Derive submission eligibility only from lifecycle dimensions and page-fit gates."""
+    """Derive eligibility from Markdown, review, and persistence; PDF proof is optional."""
     row = _lifecycle_row(row)
     dimensions = derive_lifecycle_dimensions(row)
     blockers: list[str] = []
@@ -170,7 +171,6 @@ def derive_submission_clearance(row: dict[str, Any]) -> dict[str, Any]:
         (LifecycleDimension.TECHNICAL_GENERATION.value, dimensions[LifecycleDimension.TECHNICAL_GENERATION.value] != CV_TECHNICAL_COMPLETE),
         (LifecycleDimension.CONTENT_VALIDITY.value, dimensions[LifecycleDimension.CONTENT_VALIDITY.value] != CV_CONTENT_VALID),
         (LifecycleDimension.DRAFT_DISPOSITION.value, dimensions[LifecycleDimension.DRAFT_DISPOSITION.value] != CV_DRAFT_ACCEPTED),
-        (LifecycleDimension.PDF_ARTIFACT.value, dimensions[LifecycleDimension.PDF_ARTIFACT.value] != CV_PDF_VERIFIED),
         (LifecycleDimension.PERSISTENCE.value, dimensions[LifecycleDimension.PERSISTENCE.value] != CV_PERSISTENCE_PERSISTED_STATUS),
     )
     blockers.extend(name for name, blocked in required if blocked)
@@ -184,13 +184,6 @@ def derive_submission_clearance(row: dict[str, Any]) -> dict[str, Any]:
         blockers.append(LifecycleDimension.REVIEW.value)
     elif not mandatory_review and review == CV_REVIEW_REJECTED_STATUS:
         blockers.append(LifecycleDimension.REVIEW.value)
-
-    page_fit_required = bool(row.get("page_fit_required") or row.get("page_fit_gate_required"))
-    page_fit = _normalized_value(row, "page_fit_status") or _normalized_value(row, "page_fit")
-    if page_fit in {"fail", "failed", "blocked", "overflow"} or row.get("page_fit_passed") is False:
-        blockers.append("page_fit")
-    elif page_fit_required and page_fit not in {"pass", "passed", "verified", "accepted"}:
-        blockers.append("page_fit")
 
     diagnostics = row.get("diagnostics")
     if isinstance(diagnostics, dict):
@@ -226,6 +219,7 @@ AnalysisStatus = Literal[
 GenerationStatus = Literal[
     "accepted",
     "review_required",
+    "not_validated",
     "validation_failed",
     "generation_failed",
     "persistence_failed",
@@ -239,6 +233,7 @@ CV_GENERATION_FINAL_STATUSES: Final[frozenset[str]] = frozenset(
     {
         CV_GENERATION_ACCEPTED_STATUS,
         CV_GENERATION_REVIEW_REQUIRED_STATUS,
+        CV_GENERATION_NOT_VALIDATED_STATUS,
         CV_GENERATION_PDF_FAILED_STATUS,
         CV_GENERATION_VALIDATION_FAILED_STATUS,
         CV_GENERATION_FAILED_STATUS,
@@ -249,6 +244,7 @@ CV_GENERATION_ATTEMPTED_STATUSES: Final[frozenset[str]] = CV_GENERATION_FINAL_ST
 CV_GENERATION_NON_ACCEPTED_FINAL_STATUSES: Final[frozenset[str]] = frozenset(
     {
         CV_GENERATION_REVIEW_REQUIRED_STATUS,
+        CV_GENERATION_NOT_VALIDATED_STATUS,
         CV_GENERATION_PDF_FAILED_STATUS,
         CV_GENERATION_VALIDATION_FAILED_STATUS,
         CV_GENERATION_FAILED_STATUS,
@@ -355,7 +351,7 @@ def deterministic_truth_fields(status: str | None) -> dict[str, str | None]:
             "stage_owned_subreason": normalized_status,
             "source_stage": "cv_generation",
         }
-    if normalized_status == CV_GENERATION_REVIEW_REQUIRED_STATUS:
+    if normalized_status in {CV_GENERATION_REVIEW_REQUIRED_STATUS, CV_GENERATION_NOT_VALIDATED_STATUS}:
         return {
             "deterministic_outcome": "not_applicable",
             "stage_owned_subreason": normalized_status,

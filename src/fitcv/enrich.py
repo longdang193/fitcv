@@ -294,7 +294,7 @@ _SPARSE_REQUIRED_SKILLS_THRESHOLD = 3
 _FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", re.IGNORECASE)
 _MISSING_STRING_COMMA_RE = re.compile(r'"([^"\\]*(?:\\.[^"\\]*)*)"\s+"([^"\\]*(?:\\.[^"\\]*)*)"')
 _DESCRIPTION_SEGMENT_SPLIT_RE = re.compile(r"(?:\r?\n+|[•●▪◦·]+)")
-_DESCRIPTION_LIST_SPLIT_RE = re.compile(r"\s*(?:,|;|\bund\b|\band\b|\boder\b|\bor\b)\s*", re.IGNORECASE)
+_DESCRIPTION_LIST_SPLIT_RE = re.compile(r"\s*(?:,|;|\||\bund\b|\band\b|\boder\b|\bor\b)\s*", re.IGNORECASE)
 _DESCRIPTION_REQUIREMENT_MARKERS: tuple[str, ...] = (
     "experience",
     "erfahrung",
@@ -2201,9 +2201,10 @@ class EnrichRuntimeError(RuntimeError):
 
 
 def _is_item_scoped_recoverable_failure(failure: LlmRuntimeFailure) -> bool:
-    if failure.stage in {"parse", "validate"}:
-        return True
-    return failure.stage == "adapter" and failure.retryable
+    return failure.scope == "item" and (
+        failure.stage in {"parse", "validate"}
+        or (failure.stage == "adapter" and failure.retryable)
+    )
 
 
 def _execute_enrich_runtime(
@@ -2262,6 +2263,7 @@ def _execute_enrich_runtime(
         validator=_validator,
         adapter=adapter,
         resolved_route=request_record["route"],
+        retry_policy={"maximum_attempts": 1, "initial_backoff_seconds": 0},
     )
 
 
@@ -2357,6 +2359,8 @@ def _build_enrichment_fallback_row(
                 "stage": failure.stage,
                 "code": failure.code,
                 "message": failure.message,
+                "retryable": failure.retryable,
+                "scope": failure.scope,
                 "attempts": attempts,
             },
         }

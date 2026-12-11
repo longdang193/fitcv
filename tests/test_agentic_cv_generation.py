@@ -530,6 +530,26 @@ def test_local_backfill_filters_selected_languages_before_limit() -> None:
     assert repaired["sections"]["languages"] == [{"name": "German", "level": None}]
 
 
+def test_language_backfill_uses_canonical_proficiency_normalizer() -> None:
+    repaired, repaired_keys = _backfill_required_sections_from_profile(
+        structured_cv={"sections": {"languages": []}},
+        profile={"languages": [
+            {"id": "lang-1", "name": "English", "proficiency": "Fluent"},
+            {"id": "lang-2", "name": "German", "read": "Intermediate", "write": "Intermediate", "speak": "Intermediate"},
+            {"id": "lang-3", "name": "Vietnamese", "native": True},
+            {"id": "lang-4", "name": "French"},
+        ]},
+        missing_sections=["languages"],
+    )
+
+    assert repaired_keys == ["languages"]
+    assert repaired["sections"]["languages"] == [
+        {"name": "English", "level": "Fluent"},
+        {"name": "German", "level": "Intermediate"},
+        {"name": "Vietnamese", "level": "Native"},
+        {"name": "French", "level": None},
+    ]
+
 def test_plain_string_skill_requires_selected_projected_evidence() -> None:
     repaired, repaired_keys = _backfill_required_sections_from_profile(
         structured_cv={"sections": {"skills": {"groups": []}}},
@@ -958,3 +978,152 @@ def test_retry_fallback_preserves_selected_evidence_scope(monkeypatch) -> None:
     assert [
         item["company"] for item in repaired_cv["sections"]["experience"]
     ] == ["ACME"]
+
+
+
+def test_build_cv_content_plan_enforces_budgets_on_zero_claims_and_distinguishes_audit_ids() -> None:
+    from fitcv.agentic_cv_generation import build_cv_content_plan
+
+    profile = {
+        "name": "Test Candidate",
+        "experiences": [
+            {"id": f"exp-{i}", "role": f"Role {i}", "company": f"Co {i}", "bullets": [f"Did SQL work {i}.{j}" for j in range(6)]}
+            for i in range(4)
+        ],
+        "projects": [
+            {"id": f"proj-{i}", "name": f"Project {i}", "highlights": [f"Highlight {i}.{j}" for j in range(5)]}
+            for i in range(5)
+        ],
+        "certifications": [
+            {"id": f"cert-{i}", "name": f"Cert {i}", "issuer": "Org", "year": "2025"}
+            for i in range(5)
+        ],
+        "skills": [{"name": f"skill-{i}", "category": "programming"} for i in range(30)],
+        "languages": [{"id": "lang-1", "name": "English", "level": "Fluent"}],
+    }
+    plan = build_cv_content_plan(
+        job={"title": "Analytics Engineer", "required_skills": ["SQL"]},
+        analysis_record={
+            "evidence_payload": [
+                {"evidence_id": "raw-ev-1", "text": "Unverified evidence 1"},
+                {"evidence_id": "raw-ev-2", "text": "Unverified evidence 2"},
+            ],
+            "requirement_coverage": [],
+            "gap_summary": {"missing_skills": []},
+            "ranking_cv_handoff": {"handoff_fingerprint": "handoff-1"},
+        },
+        profile=profile,
+        config={"cv": {"preset": "mycvs", "renderer": {"strategy": "mycvs_v1"}}},
+    )
+
+    selected = plan["records_selected_for_render"]
+    assert len(selected["experience"]) == 2
+    assert len(selected["projects"]) == 2
+    assert len(selected["certifications"]) == 3
+    assert len(selected["skills"]) == 20
+    assert len(selected["languages"]) == 1
+    assert sum(rec["_bullet_budget"] for rec in selected["experience"]) == 10
+    assert sum(rec["_bullet_budget"] for rec in selected["projects"]) == 6
+    audit = plan["audit_metadata"]
+    assert audit["selected_evidence_ids"] == ["raw-ev-1", "raw-ev-2"]
+    assert audit["approved_evidence_ids"] == []
+    assert "experience" in audit["selected_record_ids"]
+
+
+def test_build_cv_content_plan_keeps_sparse_project_profiles_sparse() -> None:
+    from fitcv.agentic_cv_generation import build_cv_content_plan
+
+    profile = {
+        "name": "Sparse Candidate",
+        "projects": [{"id": "proj-only", "name": "Only Project", "highlights": ["Built a useful tool."]}],
+    }
+    plan = build_cv_content_plan(
+        job={"title": "Analyst", "required_skills": ["Python"]},
+        analysis_record={
+            "evidence_payload": [],
+            "requirement_coverage": [],
+            "gap_summary": {"missing_skills": []},
+            "ranking_cv_handoff": {"handoff_fingerprint": "sparse-projects"},
+        },
+        profile=profile,
+        config={"cv": {"preset": "mycvs", "renderer": {"strategy": "mycvs_v1"}}},
+    )
+
+    selected = plan["records_selected_for_render"]["projects"]
+    assert [item["id"] for item in selected] == ["proj-only"]
+    assert "Only Project" in str(selected)
+    assert "Project 2" not in str(selected)
+
+def test_project_selection_uses_two_default_and_third_only_for_distinct_claims() -> None:
+    from fitcv.agentic_cv_generation import _select_records_for_claims
+
+    records = [{"id": f"p{i}", "name": f"Project {i}"} for i in range(3)]
+    select = lambda claims: _select_records_for_claims(
+        records,
+        claims,
+        max_records=3 if claims else 2,
+        min_backfill_records=2,
+        jd_tokens=set(),
+    )
+    assert len(select([])) == 2
+    one_claim = [{"claim_id": "c1", "canonical_source_id": "p0", "score": 1}]
+    assert [row["id"] for row in select(one_claim)] == ["p0", "p1"]
+    three_claims = [
+        {"claim_id": f"c{i}", "canonical_source_id": f"p{i}", "score": 1}
+        for i in range(3)
+    ]
+    assert [row["id"] for row in select(three_claims)] == ["p0", "p1", "p2"]
+
+def test_diagnose_and_stale_content_plan_rebuilds_under_current_policy() -> None:
+    from fitcv.agentic_cv_generation import diagnose_cv_generation_path
+
+    profile = {
+        "name": "Alex Example",
+        "experiences": [{"id": "exp-1", "role": "Analyst", "company": "Co", "bullets": ["Built reports."]}],
+        "projects": [
+            {"id": f"proj-{i}", "name": f"Project {i}", "bullets": [f"Built {i}."]}
+            for i in range(6)
+        ],
+        "skills": [{"name": f"Skill {i}"} for i in range(25)],
+        "languages": [{"id": "l1", "name": "English", "proficiency": "Fluent"}],
+    }
+    stale_plan = {
+        "schema_version": "cv_content_plan_v1",
+        "records_selected_for_render": {
+            "experience": profile["experiences"],
+            "projects": profile["projects"],
+            "skills": profile["skills"],
+            "languages": profile["languages"],
+        },
+    }
+    analysis_record = {
+        "job_id": "job-1",
+        "job_snapshot": {"title": "Analyst", "description": "Python SQL"},
+        "content_plan": stale_plan,
+        "approved_claims": [],
+    }
+    config = {"cv": {"preset": "mycvs", "renderer": {"strategy": "mycvs_v1"}}}
+    diag = diagnose_cv_generation_path(analysis_record, profile, config)
+    assert diag["content_plan_source"] == "rebuilt"
+    assert diag["content_plan_counts"]["projects"] == 2
+    assert diag["content_plan_counts"]["skills"] == 20
+    assert diag["content_plan_counts"]["languages"] == 1
+
+def test_experience_selection_backfills_relevant_canonical_records_only() -> None:
+    from fitcv.agentic_cv_generation import _select_records_for_claims
+
+    records = [
+        {"id": "matched", "role": "Analyst", "bullets": ["Built SQL reporting."]},
+        {"id": "relevant", "role": "Engineer", "bullets": ["Automated Python data checks."]},
+        {"id": "irrelevant", "role": "Photographer", "bullets": ["Captured studio portraits."], "priority": 1000},
+        {"id": "irrelevant-2", "role": "Writer", "bullets": ["Edited travel essays."], "priority": 900},
+    ]
+    selected = _select_records_for_claims(
+        records,
+        [{"claim_id": "claim-1", "canonical_source_id": "matched", "score": 1}],
+        max_records=3,
+        min_backfill_records=3,
+        jd_tokens={"sql", "python", "data"},
+    )
+
+    assert [row["id"] for row in selected] == ["matched", "relevant"]

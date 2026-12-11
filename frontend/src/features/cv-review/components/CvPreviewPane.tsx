@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback } from "react";
 import { CvVersionResource, CvPreviewResult } from "../types";
 import { fetchCvPreview, downloadCvVersion } from "../api";
-import { SafeMarkdownRenderer } from "../safe-renderer";
+import { SafeMarkdownRenderer, stripMarkdownHtmlComments } from "../safe-renderer";
 import { Button, LoadingState, ErrorState } from "../../../components";
 import { notificationStore } from "../../../lib/notifications";
 
@@ -52,7 +52,12 @@ export const CvPreviewPane: React.FC<CvPreviewPaneProps> = ({
     if (!version) return;
     setDownloading(true);
     try {
-      await downloadCvVersion(version.version_id, version.filename || `cv-${version.version_id.slice(0, 8)}.md`);
+      const qualityStatus = version.outcome_status || version.generation_status;
+      await downloadCvVersion(
+        version.version_id,
+        version.filename || `cv-${version.version_id.slice(0, 8)}.md`,
+        { qualityStatus }
+      );
       notificationStore.notify({
         dedupe: `cv:download:${version.version_id}`,
         type: "success",
@@ -74,7 +79,10 @@ export const CvPreviewPane: React.FC<CvPreviewPaneProps> = ({
   const handleCopy = async () => {
     if (!preview?.content) return;
     try {
-      await navigator.clipboard.writeText(preview.content);
+      const textToCopy = rawMode
+        ? preview.content
+        : stripMarkdownHtmlComments(preview.content).trim();
+      await navigator.clipboard.writeText(textToCopy);
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
     } catch {

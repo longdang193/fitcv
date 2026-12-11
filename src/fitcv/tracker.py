@@ -24,6 +24,7 @@ from typing import Any
 
 from fitcv.contracts import DEFAULT_APPLICATION_STATUSES
 from fitcv.pipeline_contracts import CV_OUTCOME_CONTRACT_VERSION, classify_cv_outcome
+from fitcv_cp.run_artifact_contracts import _sanitized_render_acceptance
 
 logger = logging.getLogger(__name__)
 
@@ -103,7 +104,7 @@ def create_cv_version_record(
     if normalized_trace_id:
         envelope["trace_id"] = normalized_trace_id
     if isinstance(render_acceptance, dict):
-        envelope["render_proof"] = dict(render_acceptance)
+        envelope["render_proof"] = _sanitized_render_acceptance(render_acceptance)
     return {
         "version_id": version_id,
         "run_id": str(run_id) if run_id else None,

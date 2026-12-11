@@ -18,6 +18,7 @@ export interface BookmarkItem {
     [key: string]: unknown;
   };
   stage_id?: string;
+  backend_stage_ids?: string[];
   status?: string;
   outcome_code?: string;
   reason_code?: string;

@@ -26,6 +26,7 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -50,6 +51,7 @@ from fitcv.config import (
     apply_cv_compatibility_projection,
     build_prompt_configuration_snapshot,
     get_llm_request_start_interval_secs,
+    get_cv_renderer_strategy,
     get_prompt_replacement,
     get_stage_runtime_concurrency,
     apply_runtime_skill_synonym_overlay,
@@ -62,11 +64,17 @@ from fitcv.config import (
     resolve_cv_generation_runtime_expectation,
 )
 from fitcv.evidence import EXPERIENCE_EVIDENCE_POLICY_VERSION, resolve_experience_evidence_mode
-from fitcv.cv_generator import final_artifact_acceptance_passes, render_cv_native_acceptance
+from fitcv.cv_generator import (
+    build_markdown_render_proof_identity,
+    build_render_proof_identity,
+    final_artifact_acceptance_passes,
+    render_cv_native_acceptance,
+)
 from fitcv.contracts import (
     MAPPING_SUGGESTIONS_AGGREGATE_SCHEMA_VERSION,
     STAGE_TRANSITION_ARTIFACTS_STAGE_SCHEMA_VERSION,
     SYNONYM_PROPOSALS_QUEUE_SCHEMA_VERSION,
+    validate_stage_6_to_7_handoff,
 )
 from fitcv.candidate import (
     attach_managed_candidate_profile_provenance,
@@ -125,7 +133,11 @@ from fitcv.pipeline_contracts import (
     timeline_stage_download_for_event,
     timeline_stage_label,
 )
-from fitcv.ranking_contract import normalize_score_state
+from fitcv.ranking_contract import (
+    normalize_score_state,
+    ranking_cv_handoff_sha256,
+    validate_ranking_cv_handoff,
+)
 from fitcv.rule_filter import evaluate_title_filter, normalize_title_keywords
 from fitcv.pipeline_stages.common import job_identity_keys, normalize_job_url_key
 from fitcv.prompts import get_prompt_definition, render_prompt, required_template_variables
@@ -133,6 +145,7 @@ from fitcv.prompts.loader import load_prompt_template
 from fitcv.pipeline import (
     _infer_last_completed_stage_from_state,
     _restore_pipeline_state,
+    is_confirmed_screening_excluded,
     next_pipeline_stage,
 )
 from fitcv.late_stage_contract import (
@@ -175,6 +188,7 @@ from fitcv_cp.models import (
 from fitcv_cp.orchestrator import RunSubmission, get_orchestration_adapter
 from fitcv_cp.queue import (
     enqueue_cv_regenerate_once_with_job_id,
+    enqueue_manual_cv_generation_with_job_id,
 )
 from fitcv_cp.run_lifecycle import (
     PROTOTYPE_STAGES,
@@ -193,9 +207,12 @@ from fitcv_cp.run_artifact_contracts import (
     decode_json_object_or_none,
     pretty_json_string,
     pretty_json_string_or_fallback,
+    read_scoped_cv_artifact_bytes,
+    read_cv_workflow_draft_artifacts,
     run_mode_label,
+    _sanitized_render_acceptance,
 )
-from fitcv.cv_generator import final_artifact_acceptance_passes
+from fitcv.cv_generator import build_render_proof_identity, final_artifact_acceptance_passes
 from fitcv_cp.scan_contracts import (
     ScanCreateRequest,
     ScanDeletePreviewRequest,
@@ -217,6 +234,8 @@ from fitcv_cp.settings_schema import (
     DECISION_STATUS_RECOMMENDED,
     RANKING_GROUPS,
     SETTINGS_SCHEMA,
+    RETIRED_SETTINGS_KEYS,
+    NON_OVERRIDABLE_SETTINGS_KEYS,
     ValidationError,
     apply_settings_to_config,
     coerce_value,
@@ -329,6 +348,8 @@ ORCHESTRATION_ADAPTER = get_orchestration_adapter()
 _RUN_SUBMISSION_CACHE_TTL_SECS = float(os.environ.get("FITCV_CP_SUBMISSION_CACHE_TTL_SECS") or 15 * 60)
 _RUN_SUBMISSION_CACHE_MAX = int(os.environ.get("FITCV_CP_SUBMISSION_CACHE_MAX") or 256)
 _RUN_SUBMISSION_CACHE: "OrderedDict[str, tuple[float, RunSubmission]]" = OrderedDict()
+_RUN_RECONCILIATION_THROTTLE_SECS = 30.0
+_RUN_RECONCILIATION_LAST_CHECK: "OrderedDict[str, float]" = OrderedDict()
 
 
 def _prune_run_submission_cache(now: float) -> None:
@@ -839,7 +860,8 @@ DECISION_CHAIN_LABELS: dict[str, str] = {
     "not_run": "not run",
     "failed": "failed",
 }
-REPLAY_MODES = {"strict", "policy_replay"}
+REPLAY_MODES = {"strict", "policy_replay", "stage_replay"}
+STAGE_REPLAY_START_STAGES = {"cv_generation"}
 
 def _policy_registry_version_from_config(config_payload: dict[str, Any] | None) -> str:
     cfg = dict(config_payload or {})
@@ -883,6 +905,379 @@ def _checkpoint_replay_context(run: PipelineRun) -> dict[str, Any]:
     if isinstance(replay, dict):
         return dict(replay)
     return {}
+
+
+_STAGE_REPLAY_RETAINED_ARTIFACTS = (
+    "run.json",
+    "events.json",
+    "stage-artifacts.json",
+    "settings-used.json",
+)
+_STAGE_REPLAY_EXCLUDED_ARTIFACTS = (
+    "cv-debug.json",
+    "*.md",
+    "*.pdf",
+    "*debug*",
+    "*cache*",
+)
+
+
+def _replay_job_identity(record: dict[str, Any]) -> str:
+    snapshot = record.get("job_snapshot")
+    job = snapshot if isinstance(snapshot, dict) else record
+    for key in (
+        "canonical_job_identity",
+        "job_identity",
+        "raw_job_fingerprint",
+        "job_url",
+        "url",
+    ):
+        value = str(job.get(key) or record.get(key) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def _validate_replay_predecessors(
+    *,
+    records: list[Any],
+    profile_payload: dict[str, Any],
+    final_top_n: int = 15,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    """Keep valid CV-analysis items runnable; quarantine only invalid siblings."""
+    prepared: list[dict[str, Any]] = []
+    handoffs: dict[str, dict[str, Any]] = {}
+    failures: list[dict[str, Any]] = []
+    for index, raw_record in enumerate(records):
+        if not isinstance(raw_record, dict):
+            record = {
+                "status": "replay_ineligible",
+                "outcome_reason": "replay_predecessor_record_invalid",
+                "error": "replay_predecessor_record_invalid",
+                "replay_diagnostic": {
+                    "code": "replay_predecessor_record_invalid",
+                    "scope": "item",
+                    "retry_eligible": False,
+                    "source_index": index,
+                },
+            }
+            prepared.append(record)
+            failures.append({
+                "source_index": index,
+                "status": "replay_ineligible",
+                "diagnostic_code": "replay_predecessor_record_invalid",
+                "message": "CV-analysis predecessor record is not an object.",
+            })
+            continue
+        record = _json.loads(_json.dumps(raw_record, ensure_ascii=False))
+        if str(record.get("status") or "").strip() != "ready_for_generation":
+            prepared.append(record)
+            continue
+
+        identity = _replay_job_identity(record)
+        job = record.get("job_snapshot") if isinstance(record.get("job_snapshot"), dict) else {}
+        failure_code = ""
+        try:
+            ranking_payload = record.get("ranking_cv_handoff")
+            if not isinstance(ranking_payload, dict):
+                raise ValueError("ranking_cv_handoff_missing")
+            canonical = validate_ranking_cv_handoff(ranking_payload)
+            supplied = str(ranking_payload.get("handoff_fingerprint") or "").strip()
+            if not supplied:
+                raise ValueError("ranking_handoff_fingerprint_missing")
+            if supplied != ranking_cv_handoff_sha256(canonical):
+                raise ValueError("ranking_handoff_fingerprint_conflict")
+            structural_payload = record.get("stage6_to_stage7_handoff") or job.get("stage6_to_stage7_handoff")
+            if not isinstance(structural_payload, dict):
+                raise ValueError("stage6_to_stage7_handoff_missing")
+            validate_stage_6_to_7_handoff(
+                structural_payload,
+                job=job,
+                profile=profile_payload,
+                require_fingerprint=True,
+                final_top_n=final_top_n,
+            )
+            if not identity:
+                identity = str(canonical.get("canonical_job_identity") or "").strip()
+            if not identity:
+                raise ValueError("replay_job_identity_missing")
+            handoffs[identity] = {**canonical, **({"handoff_fingerprint": supplied} if supplied else {})}
+            prepared.append(record)
+            continue
+        except (KeyError, TypeError, ValueError) as exc:
+            failure_code = str(exc) or "replay_predecessor_handoff_invalid"
+
+        record["status"] = "replay_ineligible"
+        record["outcome_reason"] = failure_code
+        record["error"] = failure_code
+        record["replay_diagnostic"] = {
+            "code": failure_code,
+            "scope": "item",
+            "retry_eligible": False,
+            "source_index": index,
+        }
+        prepared.append(record)
+        failures.append({
+            "source_index": index,
+            "job_identity": identity or None,
+            "status": "replay_ineligible",
+            "diagnostic_code": failure_code,
+            "retry_eligible": False,
+        })
+    return prepared, handoffs, failures
+
+
+def _copy_stage_replay_predecessor_artifacts(
+    *,
+    source_run_id: str,
+    replay_run_id: str,
+    replay_context: dict[str, Any],
+) -> dict[str, Any]:
+    """Copy only upstream JSON evidence; selected-stage outputs remain fresh."""
+    source_root = (Path("artifacts") / f"live_run_{source_run_id}").resolve()
+    replay_root = (Path("artifacts") / f"live_run_{replay_run_id}" / "replay-predecessors").resolve()
+    lineage: dict[str, Any] = {
+        "source_run_id": source_run_id,
+        "replay_run_id": replay_run_id,
+        "source_root": str(source_root),
+        "replay_root": str(replay_root),
+        "retained_files": [],
+        "missing_files": [],
+        "excluded_patterns": list(_STAGE_REPLAY_EXCLUDED_ARTIFACTS),
+        "source_status": "checkpoint_only",
+    }
+    source_lineage = dict(replay_context.get("artifact_lineage") or {})
+    required_files = list(source_lineage.get("required_files") or [])
+    if source_root.is_dir():
+        lineage["source_status"] = "copied"
+        for filename in _STAGE_REPLAY_RETAINED_ARTIFACTS:
+            source_path = source_root / filename
+            if not source_path.is_file():
+                lineage["missing_files"].append(filename)
+                continue
+            destination = replay_root / filename
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source_path, destination)
+            digest = hashlib.sha256(destination.read_bytes()).hexdigest()
+            lineage["retained_files"].append({
+                "name": filename,
+                "path": str(destination),
+                "sha256": digest,
+            })
+    if required_files:
+        copied_names = {str(item.get("name")) for item in lineage["retained_files"]}
+        missing_required = [name for name in required_files if name not in copied_names]
+        if missing_required:
+            raise ApiError(
+                409,
+                "stage_replay_artifact_unavailable",
+                "Replay-required predecessor artifacts are unavailable.",
+                data={
+                    "source_run_id": source_run_id,
+                    "missing_files": missing_required,
+                },
+                action="Retain the source run artifacts and retry stage replay.",
+            )
+    lineage["source_checksums_unchanged"] = True
+    return lineage
+
+
+def _prepare_stage_replay_bootstrap(
+    *,
+    source_run_id: str,
+    start_stage: str | None,
+    stop_after_stage: str | None,
+) -> dict[str, Any]:
+    """Build a new-run bootstrap without copying selected-stage outputs."""
+    normalized_start = str(start_stage or "cv_generation").strip().lower()
+    normalized_stop = str(stop_after_stage or "").strip().lower() or None
+    if normalized_start not in STAGE_REPLAY_START_STAGES:
+        raise ApiError(
+            422,
+            "stage_replay_unsupported_stage",
+            "Stage replay currently supports start_stage='cv_generation' only.",
+            data={"start_stage": normalized_start},
+            action="Use cv_generation or run a normal full pipeline.",
+        )
+    if normalized_stop is not None and normalized_stop != normalized_start:
+        raise ApiError(
+            422,
+            "stage_replay_unsupported_stop_stage",
+            "Stage replay currently supports stop_after_stage='cv_generation' only.",
+            data={"stop_after_stage": normalized_stop},
+            action="Omit stop_after_stage or set it to cv_generation.",
+        )
+
+    source = get_run(str(source_run_id or "").strip())
+    if source is None:
+        raise ApiError(
+            404,
+            "stage_replay_source_not_found",
+            "Source run for stage replay was not found.",
+            data={"source_run_id": str(source_run_id or "").strip()},
+            action="Provide a retained source run with a durable checkpoint.",
+        )
+    raw_checkpoint = str(source.checkpoint_payload_json or "").strip()
+    if not raw_checkpoint:
+        raise ApiError(
+            409,
+            "stage_replay_checkpoint_unavailable",
+            "Source run has no durable replay checkpoint.",
+            data={"source_run_id": source.run_id},
+            action="Use a run completed after checkpoint retention was enabled.",
+        )
+    try:
+        checkpoint_container = _json.loads(raw_checkpoint)
+    except _json.JSONDecodeError as exc:
+        raise ApiError(
+            409,
+            "stage_replay_checkpoint_unreadable",
+            "Source run replay checkpoint is unreadable.",
+            data={"source_run_id": source.run_id},
+            action="Use another retained run or repair its checkpoint before replay.",
+        ) from exc
+    source_checkpoint = checkpoint_container.get("checkpoint_payload")
+    if not isinstance(source_checkpoint, dict):
+        source_checkpoint = checkpoint_container if isinstance(checkpoint_container, dict) else None
+    if not isinstance(source_checkpoint, dict):
+        raise ApiError(
+            409,
+            "stage_replay_checkpoint_invalid",
+            "Source run replay checkpoint has invalid structure.",
+            data={"source_run_id": source.run_id},
+            action="Use another retained run completed through Ranking.",
+        )
+    completed_stage = str(
+        source_checkpoint.get("completed_stage") or source.last_completed_stage or ""
+    ).strip().lower()
+    if completed_stage == "cv_analysis":
+        completed_stage = "ranking"
+    try:
+        completed_index = STAGE_SEQUENCE.index(completed_stage)
+        required_index = STAGE_SEQUENCE.index("ranking")
+    except ValueError as exc:
+        raise ApiError(
+            409,
+            "stage_replay_predecessor_missing",
+            "Source run checkpoint does not identify its completed pipeline stage.",
+            data={"source_run_id": source.run_id, "completed_stage": completed_stage},
+            action="Replay from a source run completed through Ranking.",
+        ) from exc
+    if completed_index < required_index:
+        raise ApiError(
+            409,
+            "stage_replay_predecessor_missing",
+            "Source run is not complete through Ranking.",
+            data={"source_run_id": source.run_id, "completed_stage": completed_stage},
+            action="Replay from a source run completed through Ranking.",
+        )
+    required_keys = ("raw_jobs", "normalized", "ranking_inputs", "ranked")
+    missing = [key for key in required_keys if not isinstance(source_checkpoint.get(key), list)]
+    if missing:
+        raise ApiError(
+            409,
+            "stage_replay_predecessor_missing",
+            "Source run checkpoint lacks required CV Generation predecessor inputs.",
+            data={"source_run_id": source.run_id, "missing": missing},
+            action="Use a source run retaining compatible Ranking inputs and handoff evidence.",
+        )
+    if not str(source.jobs_input_json or "").strip() or not str(source.candidate_profile_json or "").strip():
+        raise ApiError(
+            409,
+            "stage_replay_inputs_unavailable",
+            "Source run input snapshots are unavailable for replay.",
+            data={"source_run_id": source.run_id},
+            action="Use a source run retaining jobs and candidate-profile snapshots.",
+        )
+
+    profile_payload = _load_json_object(source.candidate_profile_json) or {}
+    effective_settings = decode_json_object_or_none(
+        getattr(source, "effective_settings_json", None)
+    ) or {}
+    pipeline_settings = effective_settings.get("pipeline")
+    final_top_n = int(
+        pipeline_settings.get("final_top_n", 15)
+        if isinstance(pipeline_settings, dict)
+        else 15
+    )
+    # Legacy checkpoints stored generation handoffs in cv_analysis_results. New
+    # checkpoints may carry them directly on authoritative Ranking rows.
+    legacy_records = source_checkpoint.get("cv_analysis_results")
+    ranking_records = [
+        {**row, "status": "ready_for_generation", "job_snapshot": row}
+        for key in ("ranking_inputs", "ranked")
+        for row in source_checkpoint.get(key, [])
+        if isinstance(row, dict) and isinstance(row.get("ranking_cv_handoff"), dict)
+    ]
+    if isinstance(legacy_records, list) and legacy_records and ranking_records:
+        legacy_handoffs = {
+            str(item.get("canonical_job_identity") or ""): _stable_sha256_json(item)
+            for record in legacy_records
+            if isinstance(record, dict)
+            for item in [record.get("ranking_cv_handoff")]
+            if isinstance(item, dict)
+        }
+        ranking_handoffs = {
+            str(item.get("canonical_job_identity") or ""): _stable_sha256_json(item)
+            for record in ranking_records
+            for item in [record.get("ranking_cv_handoff")]
+            if isinstance(item, dict)
+        }
+        if any(identity in legacy_handoffs and legacy_handoffs[identity] != fingerprint
+               for identity, fingerprint in ranking_handoffs.items()):
+            raise ApiError(
+                409,
+                "stage_replay_predecessor_ambiguous",
+                "Source checkpoint contains conflicting legacy and Ranking handoff evidence.",
+                data={"source_run_id": source.run_id},
+                action="Use a source run with one consistent Ranking handoff per job, or repair the checkpoint before replay.",
+            )
+    records = list(legacy_records or []) if isinstance(legacy_records, list) and legacy_records else ranking_records
+    if not records and source_checkpoint.get("ranked"):
+        raise ApiError(
+            409,
+            "stage_replay_predecessor_missing",
+            "Source Ranking checkpoint has ranked jobs but no compatible CV handoff evidence.",
+            data={"source_run_id": source.run_id},
+            action="Use a source run retaining Ranking handoff records, or repair its checkpoint before replay.",
+        )
+    cv_analysis_results, handoffs, item_failures = _validate_replay_predecessors(
+        records=records,
+        profile_payload=profile_payload,
+        final_top_n=final_top_n,
+    )
+    bootstrap = _json.loads(_json.dumps(source_checkpoint, ensure_ascii=False))
+    bootstrap["cv_analysis_results"] = cv_analysis_results
+    bootstrap["cv_results"] = []
+    bootstrap["cv_generation_debug_records"] = []
+    bootstrap["completed_stage"] = "ranking"
+    replay_context = {
+        "replay_mode": "stage_replay",
+        "replay_source_run_id": source.run_id,
+        "start_stage": normalized_start,
+        "stop_after_stage": normalized_stop,
+        "reused_stages": list(STAGE_SEQUENCE[: required_index + 1]),
+        "executed_stages": [normalized_start],
+        "checkpoint_sha256": _stable_sha256_json(bootstrap),
+        "execution_kind": "deliberate_replay",
+        "execution_identity": None,
+        "continuation_identity": None,
+        "continuation_of_run_id": None,
+        "ranking_cv_handoffs_by_identity": handoffs,
+        "item_outcomes": item_failures,
+        "all_items_ineligible": bool(records) and not handoffs,
+        # Stage-artifacts carries upstream handoff evidence; target outputs stay fresh.
+        "artifact_lineage": {"required_files": ["stage-artifacts.json"]},
+    }
+    return {
+        "source": source,
+        "checkpoint_payload": bootstrap,
+        "replay_context": replay_context,
+        "jobs_input_json": str(source.jobs_input_json),
+        "jobs_input_manifest_json": str(source.jobs_input_manifest_json or "{}"),
+        "candidate_profile_json": str(source.candidate_profile_json),
+        "candidate_profile_source": str(source.candidate_profile_source or "default_config"),
+    }
 
 def _resolve_replay_mode(request: Request) -> str:
     candidate = str(request.query_params.get("replay_mode") or "").strip().lower()
@@ -968,7 +1363,9 @@ def _apply_trigger_runtime_envelope(
 
 
 def _materialize_run_jobs_projection(run_id: str, artifact: CanonicalJobs) -> str:
-    path = Path("data/uploads") / f"{run_id}_jobs.json"
+    # Store an absolute path so worker-side config-relative resolution cannot
+    # point at a different projection than the trigger persisted.
+    path = (Path("data/uploads") / f"{run_id}_jobs.json").resolve()
     write_canonical_jobs(path, artifact)
     return str(path)
 
@@ -1205,14 +1602,14 @@ class ControlPlaneArtifactSpec:
     show_in_exports: bool = True
 
 
-def _control_plane_stage_specs() -> tuple[ControlPlaneStageSpec, ...]:
+def _control_plane_stage_specs(stage_ids: tuple[str, ...] = STAGE_SEQUENCE) -> tuple[ControlPlaneStageSpec, ...]:
     return tuple(
         ControlPlaneStageSpec(
             stage_id=stage_id,
             artifact_filename=stage_artifact_filename(stage_id),
             download_label=stage_download_label(stage_id),
         )
-        for stage_id in BUNDLE_STAGE_IDS
+        for stage_id in stage_ids
     )
 
 
@@ -1222,7 +1619,7 @@ def _control_plane_stage_ids_with_reuse_metrics() -> tuple[str, ...]:
 
 
 def _control_plane_bundle_artifact_specs() -> tuple[ControlPlaneArtifactSpec, ...]:
-    stage_specs = _control_plane_stage_specs()
+    stage_specs = _control_plane_stage_specs(BUNDLE_STAGE_IDS)
     return (
         ControlPlaneArtifactSpec("results.json", "Results JSON (Job Ledger)", "/admin/runs/{run_id}/export.json", "results"),
         ControlPlaneArtifactSpec("hitl-review-audit.json", "HITL Review Audit JSON", "/admin/runs/{run_id}/hitl-review-audit.json", "hitl_review"),
@@ -1305,6 +1702,84 @@ def _persist_stage_artifacts_terminal_snapshot(
 
 def _load_json_object(raw_payload: str | None) -> dict[str, Any] | None:
     return decode_json_object_or_none(raw_payload)
+
+
+def _render_proof_console_diagnostics(run: PipelineRun) -> list[dict[str, Any]]:
+    payload = _load_json_object(getattr(run, "cv_generation_debug_json", None)) or {}
+    records = payload.get("debug_records") or payload.get("cv_generation_debug_records") or []
+    diagnostics: list[dict[str, Any]] = []
+    phases = {
+        "render_check_failed": "conversion",
+        "visibility_check_failed": "visibility",
+        "markdown_hash_mismatch": "integrity",
+        "missing_pdf_bytes": "integrity",
+        "pdf_hash_mismatch": "integrity",
+        "renderer_identity_mismatch": "identity",
+        "page_check_failed": "page_fit",
+    }
+    for record in records[:50] if isinstance(records, list) else []:
+        if not isinstance(record, dict):
+            continue
+        proof = _sanitized_render_acceptance(record.get("render_acceptance")) or {}
+        reason = record.get("render_proof_rejection_reason") or proof.get("render_proof_rejection_reason")
+        if not isinstance(reason, str) or reason not in {*phases, "missing_proof", "incomplete_proof"}:
+            reason = None
+        if not proof and reason is None:
+            continue
+        phase = record.get("result_phase") or proof.get("result_phase")
+        if not isinstance(phase, str) or phase not in {"conversion", "visibility", "integrity", "identity", "page_fit", "complete"}:
+            phase = "complete" if record.get("render_proof_status") == "verified" else phases.get(reason, "integrity")
+        page_count = proof.get("page_count")
+        if not isinstance(page_count, int) or isinstance(page_count, bool) or not 0 <= page_count <= 1000:
+            page_count = None
+        geometry = proof.get("page_geometry") or {}
+        geometry = {
+            key: value for key, value in geometry.items()
+            if key == "pages" and isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 1000
+            or key in {"width", "height"} and isinstance(value, (int, float)) and 0 <= value <= 10000
+            or key == "rotation" and isinstance(value, (int, float)) and -360 <= value <= 360
+        }
+        safe_identity = {
+            key: value for key, value in {
+                "renderer_path": proof.get("renderer_path"),
+                "renderer_strategy": proof.get("renderer_strategy"),
+                "renderer_contract_version": proof.get("renderer_contract_version"),
+            }.items()
+            if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", value)
+        }
+        safe_revisions = {
+            key: value for key, value in {
+                "converter_revision": proof.get("converter_revision"),
+                "stylesheet_revision": proof.get("stylesheet_revision"),
+                "render_config_fingerprint": proof.get("render_config_fingerprint"),
+                "template_sha256": proof.get("template_sha256"),
+            }.items()
+            if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)
+        }
+        allowed_statuses = {"pass", "fail", "rendered", "render_failed", "not_applicable", "not_requested", "unresolved"}
+        proof_states = {
+            key: proof[key] for key in (
+                "render_status", "renderer_status", "page_fit_status", "external_release_status",
+                "expected_text_status", "record_visibility_status", "prose_visibility_status",
+                "reference_layout_status",
+            ) if isinstance(proof.get(key), str) and proof[key] in allowed_statuses
+        }
+        renderer_failure = {
+            key: proof[key]
+            for key in ("renderer_stage", "renderer_exit_code", "renderer_exception_type")
+            if key in proof
+        }
+        diagnostics.append({
+            **safe_identity,
+            **safe_revisions,
+            "result_phase": phase,
+            "rejection_code": reason,
+            **renderer_failure,
+            "page_count": page_count,
+            "page_geometry": geometry,
+            "proof_states": proof_states,
+        })
+    return diagnostics
 
 
 def _stage_artifacts_by_id(run: PipelineRun) -> dict[str, dict[str, Any]]:
@@ -2070,6 +2545,13 @@ def _finalize_review_draft_as_cv_artifact(
     if not final_artifact_acceptance_passes(
         content_valid=content_valid,
         render_acceptance=render_acceptance,
+        artifact_bytes=(
+            Path(str(render_acceptance.get("artifact_pdf_path"))).read_bytes()
+            if isinstance(render_acceptance, dict)
+            and str(render_acceptance.get("artifact_pdf_path") or "").strip()
+            and Path(str(render_acceptance.get("artifact_pdf_path"))).is_file()
+            else None
+        ),
     ):
         return (False, "final_artifact_unverified", None)
     record["render_acceptance"] = render_acceptance
@@ -2133,10 +2615,15 @@ def _append_accepted_artifact_event(
 ) -> None:
     if not artifact_id:
         return
+    render_acceptance = (record or {}).get("render_acceptance")
+    pdf_path = Path(str((render_acceptance or {}).get("artifact_pdf_path") or ""))
+    pdf_bytes = pdf_path.read_bytes() if isinstance(render_acceptance, dict) and pdf_path.is_file() else None
     if not final_artifact_acceptance_passes(
         content_acceptance=True,
         page_fit_status=(record or {}).get("page_fit_status"),
-        render_acceptance=(record or {}).get("render_acceptance"),
+        render_acceptance=render_acceptance,
+        content_checksum=(record or {}).get("content_checksum"),
+        artifact_bytes=pdf_bytes,
     ):
         return
     events = [item for item in list(payload.get("accepted_artifact_events") or []) if isinstance(item, dict)]
@@ -2154,7 +2641,9 @@ def _append_accepted_artifact_event(
             finalized_at=finalized_at,
             generation_input_fingerprint=(record or {}).get("cv_generation_input_fingerprint"),
             page_fit_status=(record or {}).get("page_fit_status"),
-            render_acceptance=(record or {}).get("render_acceptance"),
+            render_acceptance=render_acceptance,
+            content_checksum=(record or {}).get("content_checksum"),
+            artifact_bytes=pdf_bytes,
         )
     )
     payload["accepted_artifact_events"] = events
@@ -4691,15 +5180,33 @@ def _legacy_pipeline_outcome_evidence_from_stage_artifacts(
     for row in list(ranking_stage.get("dropped_or_changed_sample") or []):
         if not isinstance(row, dict):
             continue
-        if str(row.get("change_type") or "").strip().lower() != "scored_not_ranked":
+        change_type = str(row.get("change_type") or "").strip().lower()
+        if change_type not in {
+            "scored_not_ranked",
+            "shortlisted_not_scored",
+            "ranking_unavailable",
+            "unscored",
+            "invalid",
+            "scoring_failed",
+        }:
             continue
-        _store(
-            row.get("job_url"),
-            {
-                "status": "scored_not_ranked",
-                "pipeline_status": "scored_not_ranked",
-            },
-        )
+        stored_row: dict[str, Any] = {
+            "status": change_type,
+            "pipeline_status": change_type,
+        }
+        if row.get("score_status"):
+            stored_row["score_status"] = str(row.get("score_status"))
+        if row.get("reason_code"):
+            stored_row["reason_code"] = str(row.get("reason_code"))
+        if change_type in {
+            "shortlisted_not_scored",
+            "ranking_unavailable",
+            "unscored",
+            "invalid",
+            "scoring_failed",
+        }:
+            stored_row["outcome"] = "rejected"
+        _store(row.get("job_url"), stored_row)
 
     cv_analysis_stage = dict(stage_artifacts.get("cv_analysis") or {})
     for row in list(cv_analysis_stage.get("outputs_sample") or []):
@@ -4891,7 +5398,6 @@ _PIPELINE_RESULTS_STAGE_IDS = (
     "screening",
     "shortlisting",
     "ranking",
-    "cv-analysis",
     "cv-generation",
 )
 
@@ -4958,7 +5464,25 @@ def _pipeline_stage_result(
     if status == "not_shortlisted":
         return False, False, detail
     if stage == "ranking":
-        return True, status not in {"scored_not_ranked"}, detail
+        score_status_val = str(outcome.get("score_status") or "").strip().lower()
+        reason_val = str(
+            outcome.get("reason_code") or outcome.get("stage_owned_subreason") or ""
+        ).strip().lower()
+        non_passed_ranking_states = {
+            "scored_not_ranked",
+            "shortlisted_not_scored",
+            "ranking_unavailable",
+            "unscored",
+            "invalid",
+            "scoring_failed",
+            "ranking_failed",
+        }
+        passed_ranking = (
+            status not in non_passed_ranking_states
+            and score_status_val not in {"unscored", "invalid"}
+            and reason_val not in non_passed_ranking_states
+        )
+        return True, passed_ranking, detail
     reached_late_stage = status in {
         "ranked_with_cv",
         "ranked_no_cv",
@@ -5470,7 +5994,6 @@ def _build_enriched_tab_context(
             ("screening", "Screening"),
             ("shortlisting", "Shortlisting"),
             ("ranking", "Ranking"),
-            ("cv-analysis", "CV Analysis"),
             ("cv-generation", "CV Generation"),
         ),
         "enriched_jobs": visible_rows,
@@ -6241,6 +6764,10 @@ class TriggerRequest(BaseModel):
     triggered_by: str = "admin"
     config_overrides: dict[str, Any] = {}
     run_mode: str = "run_all"
+    source_run_id: str | None = None
+    reuse_run: bool = False
+    start_stage: str | None = None
+    stop_after_stage: str | None = None
 
     @field_validator("jobs_path")
     @classmethod
@@ -6253,8 +6780,8 @@ class TriggerRequest(BaseModel):
     @classmethod
     def run_mode_supported(cls, v: str) -> str:
         normalized = str(v or "").strip()
-        if normalized not in {"run_all", "manual_staged"}:
-            raise ValueError("run_mode must be 'run_all' or 'manual_staged'")
+        if normalized not in {"run_all", "manual_staged", "stage_replay"}:
+            raise ValueError("run_mode must be 'run_all', 'manual_staged', or 'stage_replay'")
         return normalized
 
 class SettingUpdate(BaseModel):
@@ -6499,6 +7026,13 @@ class InterestRequest(BaseModel):
 
 class CvRegenerateRequest(BaseModel):
     parent_cv_version_id: str | None = None
+
+
+class CvManualGenerateRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    reason: str
+    actor: str | None = None
 
 
 class PersonalizationPatchRequest(BaseModel):
@@ -8441,6 +8975,8 @@ def create_app(
             }
             for raw_key, raw_value in active.items():
                 key = canonical_settings_key(raw_key)
+                if key in RETIRED_SETTINGS_KEYS:
+                    continue
                 if key not in effective:
                     validation_errors.append(f"Unknown setting key: '{raw_key}'")
                     continue
@@ -8463,6 +8999,7 @@ def create_app(
                 key: "override" if key in active else "default"
                 for key in pipeline_owned_keys
             },
+            "effective_cv_workflow": "langgraph",
             "disabled_reasons": settings_disabled_reasons(effective),
             "warnings": derive_settings_warnings(effective),
             "validation_errors": validation_errors,
@@ -9315,9 +9852,10 @@ def create_app(
         triggered_by: str,
         config_overrides: dict[str, Any],
         *,
+        max_jobs: int | None = None,
         run_mode: str = "run_all",
     ) -> dict:
-        source_path, artifact = _resolve_jobs_path_snapshot(jobs_path)
+        source_path, artifact = _resolve_jobs_path_snapshot(jobs_path, max_jobs=max_jobs)
         if not artifact.jobs:
             raise ApiError(
                 422,
@@ -9363,6 +9901,8 @@ def create_app(
         run_synonym_overlay_raw_yaml: str | None = None,
         run_synonym_overlay_source: str = "trigger_upload",
         run_mode: str = "run_all",
+        checkpoint_payload: dict[str, Any] | None = None,
+        replay_context: dict[str, Any] | None = None,
     ) -> dict:
         """Like _execute_trigger but records run-scoped input metadata."""
         # Build effective config: YAML → BQ settings → per-run overrides
@@ -9419,7 +9959,26 @@ def create_app(
             normalized_overrides = _normalize_trigger_overrides(config_overrides)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
+        overridable_keys = editable_settings_keys()
+        known_setting_keys = {str(entry["key"]) for entry in SETTINGS_SCHEMA}
         for k, v in normalized_overrides.items():
+            if k in RETIRED_SETTINGS_KEYS:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Setting {k!r} is retired and cannot be overridden for a new run.",
+                )
+            if k in NON_OVERRIDABLE_SETTINGS_KEYS:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Setting {k!r} is internal and cannot be overridden per run.",
+                )
+            if k not in known_setting_keys:
+                raise HTTPException(status_code=422, detail=f"Unknown setting key: {k!r}")
+            if k not in overridable_keys:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Setting {k!r} is not overridable per run; change it in Settings.",
+                )
             try:
                 coerced_overrides[k] = coerce_value(k, v)
             except KeyError:
@@ -9460,6 +10019,38 @@ def create_app(
                 retryable=True,
                 action="Check local storage and retry.",
             ) from exc
+        if replay_context and run_mode == "stage_replay":
+            replay_context = _json.loads(_json.dumps(replay_context, ensure_ascii=False))
+            replay_context["execution_kind"] = "deliberate_replay"
+            replay_context["execution_identity"] = run_id
+            replay_context["continuation_identity"] = None
+            replay_context["continuation_of_run_id"] = None
+            try:
+                replay_context["artifact_lineage"] = _copy_stage_replay_predecessor_artifacts(
+                    source_run_id=str(replay_context.get("replay_source_run_id") or ""),
+                    replay_run_id=run_id,
+                    replay_context=replay_context,
+                )
+            except ApiError:
+                try:
+                    Path(jobs_path).unlink(missing_ok=True)
+                    shutil.rmtree(Path("artifacts") / f"live_run_{run_id}", ignore_errors=True)
+                except OSError:
+                    logger.exception("stage replay cleanup failed after boundary rejection")
+                raise
+            except OSError as exc:
+                try:
+                    Path(jobs_path).unlink(missing_ok=True)
+                    shutil.rmtree(Path("artifacts") / f"live_run_{run_id}", ignore_errors=True)
+                except OSError:
+                    logger.exception("stage replay cleanup failed after artifact copy failure")
+                raise ApiError(
+                    409,
+                    "stage_replay_artifact_unavailable",
+                    "Replay-required predecessor artifacts could not be copied.",
+                    data={"source_run_id": replay_context.get("replay_source_run_id"), "error": str(exc)},
+                    action="Retain the source run artifacts and retry stage replay.",
+                ) from exc
         try:
             manifest = _json.loads(jobs_input_manifest_json or "{}")
         except _json.JSONDecodeError:
@@ -9480,6 +10071,8 @@ def create_app(
             candidate_profile_json=candidate_profile_json,
             run_mode=run_mode,
         )
+        if replay_context:
+            effective_config.setdefault("runtime_inputs", {})["replay_context"] = dict(replay_context)
 
         if run_synonym_overlay:
             effective_config = apply_runtime_synonym_overlay(
@@ -9507,9 +10100,40 @@ def create_app(
             candidate_profile_source=candidate_profile_source,
             candidate_profile_json=candidate_profile_json,
             run_mode=run_mode,
-            checkpoint_status="pending_first_stage" if run_mode == "manual_staged" else None,
-            next_stage="normalize" if run_mode == "manual_staged" else None,
-            completed_stages=[],
+            checkpoint_status=(
+                "pending_first_stage"
+                if run_mode == "manual_staged"
+                else "stage_replay_bootstrap"
+                if run_mode == "stage_replay"
+                else None
+            ),
+            next_stage=(
+                "normalize"
+                if run_mode == "manual_staged"
+                else str((replay_context or {}).get("start_stage") or "cv_generation")
+                if run_mode == "stage_replay"
+                else None
+            ),
+            last_completed_stage=(
+                "cv_analysis" if run_mode == "stage_replay" else None
+            ),
+            completed_stages=(
+                list((replay_context or {}).get("reused_stages") or [])
+                if run_mode == "stage_replay"
+                else []
+            ),
+            checkpoint_payload_json=(
+                _json.dumps(
+                    {
+                        "checkpoint_payload": checkpoint_payload,
+                        "replay_context": replay_context or {},
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+                if checkpoint_payload is not None
+                else None
+            ),
         )
         run_store = app.state.run_store
         if (
@@ -9996,6 +10620,52 @@ def create_app(
                     ],
                     action="Fix highlighted fields and retry.",
                 ) from exc
+            replay_requested = bool(
+                req.source_run_id or req.reuse_run or req.start_stage or req.stop_after_stage
+            )
+            if replay_requested:
+                if req.source_mode != "path":
+                    raise ApiError(
+                        422,
+                        "stage_replay_invalid_source_mode",
+                        "Stage replay requires source_mode='path'.",
+                        action="Provide source_run_id with source_mode='path'.",
+                    )
+                if not req.source_run_id:
+                    raise ApiError(
+                        422,
+                        "stage_replay_source_required",
+                        "source_run_id is required for stage replay.",
+                        action="Provide a retained source run ID or omit replay fields.",
+                    )
+                if req.run_mode not in {"run_all", "stage_replay"}:
+                    raise ApiError(
+                        422,
+                        "stage_replay_invalid_run_mode",
+                        "Stage replay requests must use run_mode='stage_replay'.",
+                        action="Set run_mode to stage_replay.",
+                    )
+                bootstrap = _prepare_stage_replay_bootstrap(
+                    source_run_id=req.source_run_id,
+                    start_stage=req.start_stage,
+                    stop_after_stage=req.stop_after_stage,
+                )
+                source = bootstrap["source"]
+                return _execute_trigger_with_inputs(
+                    jobs_path=str(getattr(source, "jobs_path", "") or "stage-replay"),
+                    config_path=req.config_path,
+                    triggered_by=req.triggered_by,
+                    config_overrides=req.config_overrides,
+                    jobs_input_source="stage_replay",
+                    jobs_input_json=bootstrap["jobs_input_json"],
+                    jobs_input_manifest_json=bootstrap["jobs_input_manifest_json"],
+                    candidate_profile_source=bootstrap["candidate_profile_source"],
+                    candidate_profile_json=bootstrap["candidate_profile_json"],
+                    run_mode="stage_replay",
+                    checkpoint_payload=bootstrap["checkpoint_payload"],
+                    replay_context=bootstrap["replay_context"],
+                    run_name=f"stage-replay-{source.run_id}",
+                )
             if req.source_mode == "scanner":
                 try:
                     scanner_request = build_scanner_request(
@@ -10043,6 +10713,7 @@ def create_app(
                 config_path=req.config_path,
                 triggered_by=req.triggered_by,
                 config_overrides=req.config_overrides,
+                max_jobs=req.max_jobs,
                 run_mode=req.run_mode,
             )
 
@@ -10162,7 +10833,12 @@ def create_app(
                     artifact = canonicalize_jobs(merged_jobs)
                 except ValueError as exc:
                     raise ApiError(422, "validation_failed", str(exc)) from exc
-                profile_snapshot = dict(profile.get("profile") or {})
+                profile_snapshot = attach_managed_candidate_profile_provenance(
+                    dict(profile.get("profile") or {}),
+                    candidate_profile_id=profile_id,
+                    revision=profile.get("revision"),
+                    checksum=profile.get("checksum"),
+                )
                 profile_snapshot.setdefault("name", profile.get("name"))
                 source_kind = "combined" if upload_name else "scan"
                 result = _execute_trigger_with_inputs(
@@ -11921,13 +12597,35 @@ def create_app(
                 "Run not found.",
                 action="Return to Runs and select an existing Run.",
             )
-        canonical_run = store.get_run(run_id)
-        if canonical_run is not None:
-            pre_reconciliation_status = canonical_run.status
-            reconciled_run = _reconcile_orphaned_run(canonical_run)
-            if reconciled_run.status != pre_reconciliation_status:
-                detail = store.get_run_detail(run_id) or detail
         return _data_response(detail)
+
+    @app.post("/runs/{run_id}/reconcile")
+    def reconcile_run(run_id: str) -> dict[str, Any]:
+        store = _resolve_run_store()
+        run = store.get_run(run_id)
+        if run is None:
+            raise ApiError(404, "run_not_found", "Run not found.", action="Return to Runs.")
+        now = datetime.datetime.now(datetime.timezone.utc)
+        anchor = (run.started_at or run.created_at) if run.status == RunStatus.RUNNING else run.created_at
+        age = max(0.0, (now - (anchor.replace(tzinfo=datetime.timezone.utc) if anchor.tzinfo is None else anchor.astimezone(datetime.timezone.utc))).total_seconds())
+        eligible_after = 300 if run.status == RunStatus.RUNNING else 10
+        reconciliation = "not_eligible"
+        if run.status in {RunStatus.QUEUED, RunStatus.RUNNING} and age >= eligible_after:
+            checked_at = time.monotonic()
+            previous = _RUN_RECONCILIATION_LAST_CHECK.get(run_id)
+            if previous is not None and checked_at - previous < _RUN_RECONCILIATION_THROTTLE_SECS:
+                reconciliation = "throttled"
+            else:
+                _RUN_RECONCILIATION_LAST_CHECK[run_id] = checked_at
+                _RUN_RECONCILIATION_LAST_CHECK.move_to_end(run_id)
+                while len(_RUN_RECONCILIATION_LAST_CHECK) > 256:
+                    _RUN_RECONCILIATION_LAST_CHECK.popitem(last=False)
+                _reconcile_orphaned_run(run)
+                reconciliation = "checked"
+        detail = store.get_run_detail(run_id)
+        if detail is None:
+            raise ApiError(404, "run_not_found", "Run not found.", action="Return to Runs.")
+        return {"data": detail, "meta": {"reconciliation": reconciliation}}
 
     @app.get("/runs/{run_id}/stages")
     def get_run_stages(run_id: str) -> dict[str, Any]:
@@ -12005,6 +12703,7 @@ def create_app(
                 "search": search,
                 "sort": sort,
                 "total_evaluated": int(result.get("total_evaluated") or 0),
+                "cv_outcomes": dict(result.get("cv_outcomes") or {}),
                 "passed": int(result.get("passed") or 0),
                 "rejected": int(result.get("rejected") or 0),
                 "skipped": int(result.get("skipped") or 0),
@@ -12071,6 +12770,31 @@ def create_app(
             page_size=int(result.get("page_size") or page_size),
             total_items=int(result.get("total") or 0),
             meta={"run_id": run_id, "search": search, "decision_envelope": True},
+        )
+
+    @app.get("/runs/{run_id}/shortlist-admissions/export.json")
+    def export_shortlist_admission_decisions(run_id: str) -> Response:
+        if not sqlite_store_module.run_exists(run_id):
+            raise ApiError(
+                404,
+                "run_not_found",
+                "Run not found.",
+                action="Return to Runs and select an existing Run.",
+            )
+        store = _resolve_run_store()
+        items: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            result = store.query_shortlist_admission_decisions(run_id, page=page, page_size=100)
+            batch = list(result.get("items") or [])
+            items.extend(batch)
+            if not batch or len(items) >= int(result.get("total") or 0):
+                break
+            page += 1
+        safe_run_id = re.sub(r"[^A-Za-z0-9._-]+", "-", run_id).strip("-.") or "run"
+        return JSONResponse(
+            {"run_id": run_id, "total": len(items), "items": items},
+            headers={"Content-Disposition": f'attachment; filename="{safe_run_id}-shortlist-admissions.json"'},
         )
 
     def _require_canonical_run_job(run_id: str, run_job_id: str) -> dict[str, Any]:
@@ -12436,6 +13160,121 @@ def create_app(
     def get_canonical_cv_versions(run_id: str, run_job_id: str) -> dict[str, Any]:
         _require_canonical_run_job(run_id, run_job_id)
         return _data_response(_resolve_run_store().list_cv_versions(run_job_id))
+
+
+    @app.get("/runs/{run_id}/jobs/{run_job_id}/cvs.zip")
+    def download_canonical_job_cv_archive(run_id: str, run_job_id: str) -> Response:
+        _require_canonical_run_job(run_id, run_job_id)
+        store = _resolve_run_store()
+        artifacts: list[tuple[str, bytes]] = []
+        used_names: set[str] = set()
+        integrity_failure = False
+        archive_quality_statuses: list[str] = []
+
+        def append_artifact(filename: str, content: bytes) -> None:
+            artifacts.append((unique_name(filename), content))
+
+        def unique_name(filename: str) -> str:
+            stem, extension = filename.rsplit(".", 1)
+            candidate = filename
+            suffix = 2
+            while candidate.casefold() in used_names:
+                candidate = f"{stem}-{suffix}.{extension}"
+                suffix += 1
+            used_names.add(candidate.casefold())
+            return candidate
+
+        artifact_root = Path("artifacts").resolve()
+        job_artifact_root = artifact_root / f"live_run_{run_id}" / "cv" / run_job_id
+        try:
+            scoped_artifacts = store.list_cv_generation_artifacts(
+                run_id=run_id, run_job_id=run_job_id
+            )
+        except (OSError, RuntimeError, TypeError, ValueError):
+            scoped_artifacts = []
+            integrity_failure = True
+        versions = list(store.list_cv_versions(run_job_id) or [])
+        for version in versions:
+            version_id = str(version.get("version_id") or "").strip()
+            gen_status = str(version.get("generation_status") or "").strip()
+            if not version_id or gen_status not in {
+                "generated", "review_required", "not_validated", "pdf_failed"
+            }:
+                continue
+            safe_id = re.sub(r"[^A-Za-z0-9_-]+", "-", version_id).strip("-_") or "cv"
+            safe_id = re.sub(r"-+", "-", safe_id)
+            try:
+                markdown = store.get_cv_archive_download(version_id)
+                if markdown is None:
+                    integrity_failure = True
+                else:
+                    append_artifact(f"{safe_id}.md", bytes(markdown["content"]))
+                    archive_quality_statuses.append(str(markdown.get("quality_status") or gen_status))
+            except (KeyError, TypeError, ValueError):
+                integrity_failure = True
+            try:
+                pdf = store.get_cv_pdf_download(version_id)
+                if pdf is not None:
+                    append_artifact(f"{safe_id}.pdf", bytes(pdf["content"]))
+                elif version.get("pdf_status") == "generated":
+                    integrity_failure = True
+            except (KeyError, TypeError, ValueError):
+                if str(version.get("pdf_status") or "") != "failed":
+                    integrity_failure = True
+
+        for item in scoped_artifacts:
+            if str(item.get("artifact_status") or "") != "produced":
+                continue
+            try:
+                artifact_type = str(item["artifact_type"])
+                extension = {"markdown": "md", "pdf": "pdf"}[artifact_type]
+                if str(item.get("run_id") or "") != run_id or str(item.get("run_job_id") or "") != run_job_id:
+                    raise ValueError("artifact_scope_mismatch")
+                content = read_scoped_cv_artifact_bytes(
+                    artifact_root, job_artifact_root, str(item["artifact_path"])
+                )
+                if (
+                    len(content) != int(item["byte_length"])
+                    or hashlib.sha256(content).hexdigest() != str(item["content_checksum"] or "")
+                ):
+                    raise ValueError("artifact_integrity_mismatch")
+                artifact_id = re.sub(r"[^A-Za-z0-9_-]+", "-", str(item.get("artifact_id") or "artifact")).strip("-_") or "artifact"
+                append_artifact(f"{artifact_id}.{extension}", content)
+            except (KeyError, OSError, TypeError, ValueError):
+                integrity_failure = True
+        try:
+            for filename, content in read_cv_workflow_draft_artifacts(artifact_root, job_artifact_root):
+                append_artifact(filename, content)
+        except (OSError, ValueError):
+            integrity_failure = True
+
+        if integrity_failure:
+            raise ApiError(
+                409,
+                "artifact_not_available",
+                "A CV artifact failed integrity verification or the archive is incomplete.",
+                action="Regenerate CV or inspect Console.",
+            )
+        if not artifacts:
+            raise ApiError(404, "cv_not_found", "No CV artifacts are available for this job.", action="Refresh CV history.")
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, mode="w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for filename, content in artifacts:
+                archive.writestr(filename, content)
+        safe_job_id = re.sub(r"[^A-Za-z0-9._-]+", "-", run_job_id)
+        usable_statuses = archive_quality_statuses
+        zip_tag = ""
+        if usable_statuses and "generated" not in usable_statuses:
+            zip_tag = {
+                "review_required": "-review-required",
+                "not_validated": "-not-validated",
+                "pdf_failed": "-pdf-failed",
+            }.get(usable_statuses[0], "")
+        return Response(
+            content=buffer.getvalue(),
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="fitcv-job-{safe_job_id}{zip_tag}-cvs.zip"'},
+        )
 
     def _canonical_cv_review_resource(run_id: str, run_job_id: str) -> dict[str, Any]:
         job = _require_canonical_run_job(run_id, run_job_id)
@@ -12962,6 +13801,106 @@ def create_app(
             },
         )
 
+    @app.post("/cv-versions/{cv_version_id}/actions/retry-pdf")
+    def retry_canonical_cv_pdf(cv_version_id: str) -> dict[str, Any]:
+        store = _resolve_run_store()
+        try:
+            artifact = store.get_cv_pdf_retry_context(cv_version_id)
+        except ValueError as exc:
+            raise ApiError(
+                409,
+                "cv_pdf_retry_not_allowed",
+                "PDF retry is not available for this CV version.",
+                action="Refresh CV history and retry only an accepted version.",
+            ) from exc
+        if artifact is None:
+            raise ApiError(404, "cv_not_found", "CV version not found.", action="Refresh CV history.")
+        run = store.get_run(str(artifact.get("run_id") or ""))
+        config = _load_run_effective_config_snapshot(run) if run else {}
+        if not ((config.get("cv") or {}).get("renderer") or {}):
+            try:
+                config = load_config(run.config_path) if run else load_config()
+            except (FileNotFoundError, ValueError):
+                config = {}
+        try:
+            if get_cv_renderer_strategy(config) != "mycvs_v1":
+                config = {}
+        except ValueError:
+            config = {}
+        if not config:
+            raise ApiError(
+                409,
+                "cv_pdf_retry_not_available",
+                "No compatible CV renderer configuration is available.",
+                action="Regenerate this CV from its run.",
+            )
+        try:
+            markdown = bytes(artifact["content"]).decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ApiError(
+                409,
+                "artifact_not_available",
+                "Stored CV Markdown is not valid UTF-8.",
+                action="Regenerate this CV from its run.",
+            ) from exc
+        try:
+            with tempfile.TemporaryDirectory(prefix="fitcv-pdf-retry-") as output_dir:
+                render_acceptance = render_cv_native_acceptance(
+                    markdown, config, output_dir=Path(output_dir).resolve(), markdown_native=True
+                )
+                render_acceptance = render_acceptance if isinstance(render_acceptance, dict) else {}
+                pdf_path_value = str(render_acceptance.get("artifact_pdf_path") or "").strip()
+                pdf_path = Path(pdf_path_value)
+                pdf_content = pdf_path.read_bytes() if pdf_path_value and pdf_path.is_file() else None
+        except (OSError, TypeError, ValueError) as exc:
+            raise ApiError(
+                422,
+                "cv_pdf_retry_rejected",
+                "PDF retry did not produce a verified artifact.",
+                retryable=True,
+                action="Retry PDF rendering or inspect Console.",
+            ) from exc
+        renderer_identity = build_markdown_render_proof_identity(markdown, config)
+        if not pdf_content or not pdf_content.startswith(b"%PDF-") or not final_artifact_acceptance_passes(
+            content_acceptance=True,
+            page_fit_status=render_acceptance.get("page_fit_status"),
+            render_acceptance=render_acceptance,
+            content_checksum=str(artifact["content_checksum"]),
+            artifact_bytes=pdf_content,
+            expected_renderer_identity=renderer_identity,
+        ):
+            raise ApiError(
+                422,
+                "cv_pdf_retry_rejected",
+                "PDF retry did not pass the render proof checks.",
+                retryable=True,
+                action="Retry PDF rendering or inspect Console.",
+            )
+        try:
+            updated = store.attach_cv_pdf_retry(
+                cv_version_id,
+                content_checksum=str(artifact["content_checksum"]),
+                pdf_content=pdf_content,
+                render_acceptance=render_acceptance,
+                renderer_identity=renderer_identity,
+            )
+        except ValueError as exc:
+            raise ApiError(
+                409,
+                "cv_pdf_retry_conflict",
+                "The CV version changed while its PDF was being rendered.",
+                action="Refresh CV history before retrying.",
+            ) from exc
+        return _data_response(
+            {
+                "version_id": cv_version_id,
+                "generation_status": updated.get("generation_status"),
+                "pdf_status": updated.get("pdf_status"),
+                "pdf_content_checksum": updated.get("pdf_content_checksum"),
+                "evidence_state": updated.get("evidence_state"),
+            }
+        )
+
     @app.get("/cv-versions/{cv_version_id}/preview")
     def preview_canonical_cv(cv_version_id: str) -> Response:
         try:
@@ -13108,15 +14047,641 @@ def create_app(
         store.complete_idempotent_action(str(action["action_id"]), response)
         return JSONResponse(status_code=202, content=_data_response(response))
 
+    def _find_manual_export_row(run: Any, job: dict[str, Any]) -> dict[str, Any] | None:
+        raw_export = str(getattr(run, "results_export_json", "") or "").strip()
+        if not raw_export:
+            return None
+        export_payload = _load_json_object(raw_export) or {}
+        export_results = export_payload.get("results")
+        if not isinstance(export_results, list):
+            return None
+        snapshot = job.get("source_snapshot") if isinstance(job.get("source_snapshot"), dict) else {}
+        identity_values = {
+            str(value or "").strip()
+            for value in (
+                job.get("canonical_job_identity"),
+                job.get("raw_job_fingerprint"),
+                job.get("source_url"),
+                job.get("job_url"),
+                snapshot.get("canonical_job_identity"),
+                snapshot.get("raw_job_fingerprint"),
+                snapshot.get("job_url"),
+                snapshot.get("url"),
+            )
+            if str(value or "").strip()
+        }
+        for row in export_results:
+            if not isinstance(row, dict):
+                continue
+            row_ids = {
+                str(row.get(k) or "").strip()
+                for k in ("canonical_job_identity", "raw_job_fingerprint", "job_url", "source_job_url")
+                if str(row.get(k) or "").strip()
+            }
+            if identity_values & row_ids:
+                return row
+        return None
+
+    def _extract_manual_final_rank(
+        run: Any,
+        job: dict[str, Any],
+        *,
+        export_row: dict[str, Any] | None = None,
+    ) -> int | None:
+        matched_row = export_row if export_row is not None else _find_manual_export_row(run, job)
+        if isinstance(matched_row, dict):
+            export_scores = matched_row.get("scores") if isinstance(matched_row.get("scores"), dict) else {}
+            if "final_rank" in export_scores:
+                candidate_rank = export_scores.get("final_rank")
+            elif "final_rank" in matched_row:
+                candidate_rank = matched_row.get("final_rank")
+            elif "rank" in matched_row:
+                candidate_rank = matched_row.get("rank")
+            else:
+                return None
+            if isinstance(candidate_rank, bool) or not isinstance(candidate_rank, int) or candidate_rank < 1:
+                return None
+            return candidate_rank
+        candidate_rank = job.get("final_rank")
+        if isinstance(candidate_rank, bool) or not isinstance(candidate_rank, int) or candidate_rank < 1:
+            return None
+        return candidate_rank
+
+    def _is_uncertain_enqueue_error(exc: BaseException) -> bool:
+        if getattr(exc, "uncertain", False) is True:
+            return True
+        if isinstance(exc, (TimeoutError, ConnectionResetError, BrokenPipeError)):
+            return True
+        msg = str(exc).casefold()
+        return any(token in msg for token in ("uncertain", "timed out", "timeout", "connection reset", "lost after send"))
+
+    def _find_cv_version_for_action(
+        store: Any,
+        run_job_id: str,
+        action_id: str,
+        version_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        try:
+            versions = list(store.list_cv_versions(run_job_id) or [])
+        except Exception:
+            versions = []
+        for ver in versions:
+            if not isinstance(ver, dict):
+                continue
+            if version_id and str(ver.get("version_id") or "").strip() == str(version_id).strip():
+                return dict(ver)
+            if action_id and str(ver.get("action_id") or "").strip() == str(action_id).strip():
+                return dict(ver)
+        return None
+
+    def _classify_manual_attempt_block(store: Any, run_job_id: str, job: dict[str, Any]) -> str | None:
+        try:
+            versions = list(store.list_cv_versions(run_job_id) or [])
+        except Exception:
+            versions = []
+        usable_statuses = {"generated", "review_required", "not_validated", "pdf_failed"}
+        for ver in versions:
+            if not isinstance(ver, dict):
+                continue
+            gen_status = str(ver.get("generation_status") or "").strip().lower()
+            err_code = str(ver.get("error_code") or "").strip().lower()
+            if gen_status in usable_statuses:
+                return "CV generation already exists for this job."
+            if gen_status == "pending" and err_code == "enqueue_uncertain":
+                return "An uncertain manual CV enqueue attempt is awaiting reconciliation."
+            if gen_status in {"pending", "running"}:
+                return "CV generation is already in progress for this job."
+        latest_status = str(job.get("latest_cv_attempt_status") or "").strip().lower()
+        if job.get("current_cv_version_id") and (
+            not versions or any(str(v.get("version_id") or "") == str(job.get("current_cv_version_id")) for v in versions)
+        ):
+            return "CV generation already exists or is in progress for this job."
+        if latest_status in {"pending", "running", "enqueue_uncertain", "lifecycle_unresolved"}:
+            return "CV generation is already in progress or awaiting reconciliation for this job."
+        return None
+
+    @app.post("/runs/{run_id}/jobs/{run_job_id}/cvs/actions/generate")
+    def generate_manual_outside_cutoff_cv(
+        run_id: str,
+        run_job_id: str,
+        body: CvManualGenerateRequest,
+        request: Request,
+    ) -> JSONResponse:
+        reason = str(body.reason or "").strip()
+        if not reason:
+            raise ApiError(
+                422,
+                "validation_failed",
+                "Request validation failed.",
+                field_errors=[
+                    {
+                        "field": "reason",
+                        "code": "required",
+                        "message": "A reason is required to generate a CV for a job outside Final Top N.",
+                    }
+                ],
+                action="Provide a non-empty selection reason and retry.",
+            )
+        if len(reason) > 1000:
+            raise ApiError(
+                422,
+                "validation_failed",
+                "Request validation failed.",
+                field_errors=[
+                    {
+                        "field": "reason",
+                        "code": "too_long",
+                        "message": "Selection reason must be 1000 characters or fewer.",
+                    }
+                ],
+                action="Shorten the selection reason and retry.",
+            )
+        store = _resolve_run_store()
+        run = store.get_run(run_id)
+        if run is None:
+            raise ApiError(
+                404,
+                "run_not_found",
+                "Run not found.",
+                action="Return to Runs and select an existing Run.",
+            )
+        job = _require_canonical_run_job(run_id, run_job_id)
+        key = _required_idempotency_key(request)
+        actor = str(body.actor or "admin").strip() or "admin"
+        fingerprint = _request_fingerprint(
+            {
+                "run_id": run_id,
+                "run_job_id": run_job_id,
+                "reason": reason,
+                "actor": actor,
+                "trigger": "manual_outside_top_n",
+            }
+        )
+        try:
+            action = store.reserve_idempotent_action(
+                "cv.manual_generate", key, fingerprint
+            )
+        except ValueError as exc:
+            raise ApiError(
+                409,
+                "idempotency_conflict",
+                "Idempotency key was already used for a different request.",
+                action="Retry with a new Idempotency-Key.",
+            ) from exc
+
+        action_id = str(action["action_id"])
+        if action.get("replayed"):
+            stored_resp = dict(action["response"]) if isinstance(action.get("response"), dict) else None
+            stored_version_id = (
+                str((stored_resp.get("cv_version") or {}).get("version_id") or stored_resp.get("cv_version_id") or "").strip()
+                if stored_resp
+                else None
+            )
+            live_ver = _find_cv_version_for_action(store, run_job_id, action_id, stored_version_id)
+            if stored_resp is not None:
+                if live_ver is not None:
+                    live_status = str(live_ver.get("generation_status") or "").strip().lower()
+                    if stored_resp.get("status") in {"failed", "uncertain"} and live_status not in {"", "generation_failed", "pending"}:
+                        reconciled = {
+                            **stored_resp,
+                            "status": "queued" if live_status == "running" else live_status,
+                            "cv_version": live_ver,
+                        }
+                        try:
+                            store.complete_idempotent_action(action_id, reconciled)
+                        except Exception:
+                            pass
+                        return JSONResponse(status_code=202, content=_data_response(reconciled))
+                    if stored_resp.get("status") == "queued" and live_status != "generation_failed":
+                        reconciled = {**stored_resp, "cv_version": live_ver}
+                        return JSONResponse(status_code=202, content=_data_response(reconciled))
+                if stored_resp.get("status") == "failed":
+                    raise ApiError(
+                        503,
+                        "manual_cv_generation_failed",
+                        "Manual CV generation could not be queued.",
+                        retryable=True,
+                        action="Retry with a new Idempotency-Key when queue service is available.",
+                        data=stored_resp,
+                    )
+                if stored_resp.get("status") == "uncertain":
+                    raise ApiError(
+                        503,
+                        "manual_cv_enqueue_uncertain",
+                        "Manual CV generation enqueue outcome is uncertain and requires reconciliation.",
+                        retryable=True,
+                        action="Retry with the same Idempotency-Key or inspect CV version status before retrying.",
+                        data=stored_resp,
+                    )
+                return JSONResponse(status_code=202, content=_data_response(stored_resp))
+            if live_ver is not None:
+                live_status = str(live_ver.get("generation_status") or "").strip().lower()
+                live_err = str(live_ver.get("error_code") or "").strip().lower()
+                manual_meta = dict(live_ver.get("manual_selection") or {})
+                reconciled_payload = {
+                    "action_id": action_id,
+                    "cv_version_id": str(live_ver.get("version_id") or ""),
+                    "cv_version": live_ver,
+                    "manual_selection": manual_meta,
+                }
+                if live_status == "pending" and live_err == "enqueue_uncertain":
+                    raise ApiError(
+                        503,
+                        "manual_cv_enqueue_uncertain",
+                        "Manual CV generation enqueue outcome is uncertain and requires reconciliation.",
+                        retryable=True,
+                        action="Retry with the same Idempotency-Key or inspect CV version status before retrying.",
+                        data={**reconciled_payload, "status": "uncertain", "queue_job_id": None},
+                    )
+                if live_status == "generation_failed" and live_err == "enqueue_failed":
+                    raise ApiError(
+                        503,
+                        "manual_cv_generation_failed",
+                        "Manual CV generation could not be queued.",
+                        retryable=True,
+                        action="Retry with a new Idempotency-Key when queue service is available.",
+                        data={**reconciled_payload, "status": "failed", "queue_job_id": None},
+                    )
+                return JSONResponse(
+                    status_code=202,
+                    content=_data_response({**reconciled_payload, "status": "queued" if live_status in {"pending", "running"} else live_status}),
+                )
+
+        def _fail_and_raise(
+            status_code: int,
+            code: str,
+            message: str,
+            *,
+            action_text: str,
+        ) -> Any:
+            try:
+                store.fail_idempotent_action(action_id)
+            except Exception:
+                pass
+            raise ApiError(status_code, code, message, action=action_text)
+
+        snapshot = job.get("source_snapshot") if isinstance(job.get("source_snapshot"), dict) else {}
+        job_url = str(
+            job.get("source_url")
+            or job.get("job_url")
+            or snapshot.get("job_url")
+            or snapshot.get("jobUrl")
+            or snapshot.get("url")
+            or ""
+        ).strip()
+        identity = str(
+            job.get("canonical_job_identity")
+            or job.get("job_identity")
+            or job.get("raw_job_fingerprint")
+            or snapshot.get("canonical_job_identity")
+            or snapshot.get("job_identity")
+            or snapshot.get("raw_job_fingerprint")
+            or job_url
+            or ""
+        ).strip()
+        if not job_url or not identity:
+            _fail_and_raise(
+                409,
+                "manual_cv_selection_ineligible",
+                "Job identity or source provenance is missing.",
+                action_text="Select a job with valid canonical identity and source URL.",
+            )
+        export_row = _find_manual_export_row(run, job)
+        screening_candidate = (
+            {
+                **job,
+                **(
+                    {"reject_reasons": list(export_row.get("reject_reasons") or [])}
+                    if isinstance(export_row, dict) and export_row.get("reject_reasons") and not job.get("reject_reasons")
+                    else {}
+                ),
+            }
+            if isinstance(export_row, dict)
+            else job
+        )
+        if is_confirmed_screening_excluded(screening_candidate, snapshot=snapshot):
+            _fail_and_raise(
+                409,
+                "manual_cv_selection_ineligible",
+                "Job was excluded by confirmed Screening eligibility constraints.",
+                action_text="Select an eligible overlooked job that was not rejected by Screening.",
+            )
+        score_state = normalize_score_state(job)
+        has_valid_score = score_state["score_status"] == "valid" and score_state["ai_score"] is not None
+        effective_cfg = _load_run_effective_config_snapshot(run)
+        final_top_n = int(
+            job.get("final_top_n")
+            or (effective_cfg.get("pipeline") or {}).get("final_top_n", 15)
+        )
+        baseline_rank = job.get("baseline_rank")
+        final_rank = _extract_manual_final_rank(run, job, export_row=export_row)
+        export_scores = export_row.get("scores") if isinstance(export_row, dict) and isinstance(export_row.get("scores"), dict) else {}
+        export_has_ranked_baseline = isinstance(export_scores.get("baseline_rank"), int) and not isinstance(
+            export_scores.get("baseline_rank"), bool
+        )
+        if final_rank is None and (has_valid_score or export_has_ranked_baseline):
+            _fail_and_raise(
+                409,
+                "manual_cv_rank_unavailable",
+                "Persisted authoritative final_rank is unavailable for this job.",
+                action_text="Ensure ranking completed with a persisted final_rank before manual selection.",
+            )
+        if final_rank is not None and final_rank <= final_top_n:
+            _fail_and_raise(
+                409,
+                "manual_cv_selection_ineligible",
+                "Only jobs outside configured Final Top N can be manually started here.",
+                action_text="Use Regenerate CV for Final Top N jobs or select an overlooked job outside Final Top N.",
+            )
+        has_description = any(
+            str(source.get(field) or "").strip()
+            for source in (job, snapshot)
+            for field in ("description", "job_description", "description_cleaned", "raw_description")
+        )
+        has_title = any(
+            str(source.get(field) or "").strip()
+            for source in (job, snapshot)
+            for field in ("title", "job_title")
+        )
+        has_requirements = any(
+            source.get(field)
+            for source in (job, snapshot)
+            for field in ("required_skills", "responsibilities", "requirements")
+        )
+        if not has_description and not (has_title and has_requirements):
+            _fail_and_raise(
+                409,
+                "manual_cv_selection_ineligible",
+                "Job is missing required description or requirement inputs for CV generation.",
+                action_text="Select a job with complete source description inputs.",
+            )
+        profile_payload = _load_json_object(getattr(run, "candidate_profile_json", None)) or {}
+        if not any(
+            profile_payload.get(key)
+            for key in ("skills", "experiences", "experience", "education", "projects", "achievements", "certifications")
+        ):
+            _fail_and_raise(
+                409,
+                "manual_cv_selection_ineligible",
+                "Run candidate profile evidence is unavailable.",
+                action_text="Ensure the Run retains valid candidate profile evidence.",
+            )
+        block_message = _classify_manual_attempt_block(store, run_job_id, job)
+        if block_message is not None:
+            _fail_and_raise(
+                409,
+                "cv_regeneration_not_allowed",
+                block_message,
+                action_text="Use Regenerate CV or wait for the active generation or reconciliation to finish.",
+            )
+
+        is_ranked_outside_top_n = bool(has_valid_score and final_rank is not None and final_rank > final_top_n)
+        export_baseline_rank = export_scores.get("baseline_rank")
+        persisted_baseline_rank = (
+            baseline_rank
+            if isinstance(baseline_rank, int) and not isinstance(baseline_rank, bool) and baseline_rank >= 1
+            else export_baseline_rank
+            if isinstance(export_baseline_rank, int) and not isinstance(export_baseline_rank, bool) and export_baseline_rank >= 1
+            else None
+        )
+        selected_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        manual_selection = {
+            "selected": True,
+            "trigger": "manual_outside_top_n",
+            "reason": reason,
+            "actor": actor,
+            "selected_at": selected_at,
+            "outside_final_top_n": True,
+            "configured_final_top_n": final_top_n,
+            "baseline_rank": persisted_baseline_rank,
+            "final_rank": final_rank,
+            "ai_score": score_state["ai_score"] if has_valid_score else None,
+            "score_status": score_state["score_status"] or "unscored",
+            **({"unranked": True} if not is_ranked_outside_top_n else {}),
+            "action_id": action_id,
+            "idempotency_key": key,
+        }
+        version_id = str(uuid.uuid4())
+        try:
+            version = store.reserve_cv_regeneration(
+                run_job_id,
+                version_id=version_id,
+                idempotency_key=key,
+                action_id=action_id,
+                input_snapshot={**job, "manual_selection": manual_selection},
+                parent_cv_version_id=None,
+            )
+        except ValueError as exc:
+            message = str(exc)
+            code = "cv_regeneration_not_allowed" if message.startswith("cv_regeneration_not_allowed") else "manual_cv_generation_failed"
+            _fail_and_raise(
+                409,
+                code,
+                "Manual CV generation could not be started.",
+                action_text="Refresh Run details and retry when CV generation is available.",
+            )
+        reserved_version_id = str(version.get("version_id") or version_id)
+        try:
+            store.record_manual_cv_stage_result(
+                run_id=run_id,
+                run_job_id=run_job_id,
+                status="pending",
+                outcome_code="manual_selection_queued",
+                reason_code="manual_outside_top_n",
+                manual_selection={**manual_selection, "cv_version_id": reserved_version_id},
+            )
+        except Exception:
+            pass
+        try:
+            store.append_event(
+                RunEvent(
+                    run_id=run_id,
+                    event_id=str(uuid.uuid4()),
+                    stage="cv_manual_generation_requested",
+                    level="info",
+                    message=(
+                        f"Manual Stage 7 CV generation queued for rank #{final_rank} job outside Top {final_top_n}"
+                        if final_rank is not None
+                        else f"Manual Stage 7 CV generation queued for overlooked unranked job outside Top {final_top_n}"
+                    ),
+                    created_at=datetime.datetime.now(datetime.timezone.utc),
+                    payload_json=_json.dumps(
+                        {
+                            "run_job_id": run_job_id,
+                            "job_url": job_url,
+                            "cv_version_id": reserved_version_id,
+                            "action_id": action_id,
+                            "manual_selection": manual_selection,
+                        },
+                        ensure_ascii=False,
+                    ),
+                )
+            )
+        except Exception:
+            pass
+        try:
+            queue_job_id = enqueue_manual_cv_generation_with_job_id(
+                run_id=run_id,
+                run_job_id=run_job_id,
+                job_url=job_url,
+                reason=reason,
+                actor=actor,
+                redis_url=redis_url,
+                cv_version_id=reserved_version_id,
+                idempotency_key=key,
+                action_id=action_id,
+            )
+        except Exception as exc:
+            live_ver = _find_cv_version_for_action(store, run_job_id, action_id, reserved_version_id)
+            live_status = str((live_ver or {}).get("generation_status") or "").strip().lower()
+            if live_ver is not None and live_status not in {"", "pending"}:
+                reconciled = {
+                    "action_id": action_id,
+                    "status": "queued" if live_status == "running" else live_status,
+                    "queue_job_id": None,
+                    "cv_version": live_ver,
+                    "manual_selection": {**manual_selection, "cv_version_id": reserved_version_id},
+                }
+                try:
+                    store.complete_idempotent_action(action_id, reconciled)
+                except Exception:
+                    pass
+                return JSONResponse(status_code=202, content=_data_response(reconciled))
+
+            if _is_uncertain_enqueue_error(exc):
+                uncertain_version = live_ver or version
+                try:
+                    uncertain_version = store.update_cv_version(
+                        reserved_version_id,
+                        generation_status="pending",
+                        error_code="enqueue_uncertain",
+                        error_message=str(exc),
+                    )
+                except ValueError:
+                    live_after = _find_cv_version_for_action(store, run_job_id, action_id, reserved_version_id)
+                    if live_after is not None and str(live_after.get("generation_status") or "") not in {"", "pending"}:
+                        reconciled = {
+                            "action_id": action_id,
+                            "status": "queued",
+                            "queue_job_id": None,
+                            "cv_version": live_after,
+                            "manual_selection": {**manual_selection, "cv_version_id": reserved_version_id},
+                        }
+                        return JSONResponse(status_code=202, content=_data_response(reconciled))
+                except Exception:
+                    pass
+                try:
+                    store.record_manual_cv_stage_result(
+                        run_id=run_id,
+                        run_job_id=run_job_id,
+                        status="enqueue_uncertain",
+                        outcome_code="manual_cv_enqueue_uncertain",
+                        reason_code="manual_outside_top_n",
+                        manual_selection={**manual_selection, "cv_version_id": reserved_version_id},
+                    )
+                except Exception:
+                    pass
+                uncertain_response = {
+                    "action_id": action_id,
+                    "status": "uncertain",
+                    "queue_job_id": None,
+                    "cv_version_id": reserved_version_id,
+                    "cv_version": uncertain_version,
+                    "manual_selection": {**manual_selection, "cv_version_id": reserved_version_id},
+                }
+                try:
+                    store.complete_idempotent_action(action_id, uncertain_response)
+                except Exception:
+                    pass
+                raise ApiError(
+                    503,
+                    "manual_cv_enqueue_uncertain",
+                    "Manual CV generation enqueue outcome is uncertain and requires reconciliation.",
+                    retryable=True,
+                    action="Retry with the same Idempotency-Key or inspect CV version status before starting a new request.",
+                    data=uncertain_response,
+                ) from exc
+
+            try:
+                failed_version = store.update_cv_version(
+                    reserved_version_id,
+                    generation_status="generation_failed",
+                    error_code="enqueue_failed",
+                    error_message=str(exc),
+                )
+            except ValueError:
+                live_after = _find_cv_version_for_action(store, run_job_id, action_id, reserved_version_id)
+                if live_after is not None and str(live_after.get("generation_status") or "") not in {"", "pending", "generation_failed"}:
+                    return JSONResponse(
+                        status_code=202,
+                        content=_data_response({
+                            "action_id": action_id,
+                            "status": "queued",
+                            "queue_job_id": None,
+                            "cv_version": live_after,
+                            "manual_selection": {**manual_selection, "cv_version_id": reserved_version_id},
+                        }),
+                    )
+                failed_version = live_after or version
+            try:
+                store.record_manual_cv_stage_result(
+                    run_id=run_id,
+                    run_job_id=run_job_id,
+                    status="generation_failed",
+                    outcome_code="manual_cv_generation_failed",
+                    reason_code="manual_outside_top_n",
+                    manual_selection={**manual_selection, "cv_version_id": reserved_version_id},
+                )
+            except Exception:
+                pass
+            failed_response = {
+                "action_id": action_id,
+                "status": "failed",
+                "queue_job_id": None,
+                "cv_version_id": reserved_version_id,
+                "cv_version": failed_version,
+                "manual_selection": {**manual_selection, "cv_version_id": reserved_version_id},
+            }
+            try:
+                store.complete_idempotent_action(action_id, failed_response)
+            except Exception:
+                pass
+            raise ApiError(
+                503,
+                "manual_cv_generation_failed",
+                "Manual CV generation could not be queued.",
+                retryable=True,
+                action="Retry with a new Idempotency-Key when queue service is available.",
+                data=failed_response,
+            ) from exc
+
+        live_after_enqueue = _find_cv_version_for_action(store, run_job_id, action_id, reserved_version_id)
+        effective_version = live_after_enqueue if live_after_enqueue is not None else version
+        response = {
+            "action_id": action_id,
+            "status": "queued",
+            "queue_job_id": queue_job_id,
+            "cv_version": effective_version,
+            "manual_selection": {**manual_selection, "cv_version_id": reserved_version_id},
+        }
+        try:
+            store.complete_idempotent_action(action_id, response)
+        except Exception:
+            pass
+        return JSONResponse(status_code=202, content=_data_response(response))
+
     @app.get("/runs/{run_id}/events")
     def get_run_events_list(
         run_id: str,
         cursor: str | None = None,
         limit: int = 100,
+        direction: str = "after",
     ) -> dict[str, Any]:
         store = _resolve_run_store()
-        if store.get_run_detail(run_id) is None:
+        if not sqlite_store_module.run_exists(run_id):
             raise ApiError(404, "run_not_found", "Run not found.", action="Refresh Runs.")
+        if direction not in {"after", "before"}:
+            raise ApiError(422, "validation_failed", "Event direction is invalid.")
         if limit < 1 or limit > 500:
             raise ApiError(
                 422,
@@ -13128,7 +14693,9 @@ def create_app(
                 action="Fix highlighted fields and retry.",
             )
         try:
-            result = store.get_process_events("pipeline", run_id, limit=limit, cursor=cursor)
+            result = store.get_process_events(
+                "pipeline", run_id, limit=limit, cursor=cursor, direction=direction
+            )
         except ValueError as exc:
             raise ApiError(
                 422,
@@ -13158,10 +14725,22 @@ def create_app(
                 "limit": limit,
                 "cursor": cursor,
                 "next_cursor": result.get("next_cursor"),
+                "before_cursor": result.get("before_cursor"),
+                "after_cursor": result.get("after_cursor"),
+                "has_more_before": bool(result.get("has_more_before")),
+                "has_more_after": bool(result.get("has_more_after")),
+                "pending_recovery_count": int(result.get("pending_recovery_count") or 0),
                 "total_count": int(result.get("total_count") or 0),
                 "integrity_conflicts": len(result.get("integrity_conflicts") or []),
             },
         }
+
+    @app.post("/runs/{run_id}/events/recover")
+    def recover_run_events(run_id: str) -> dict[str, Any]:
+        if not sqlite_store_module.run_exists(run_id):
+            raise ApiError(404, "run_not_found", "Run not found.", action="Refresh Runs.")
+        result = sqlite_store_module.recover_process_event_journal("pipeline", run_id)
+        return _data_response(result)
 
     @app.get("/runs/{run_id}/debug-bundle")
     def download_canonical_debug_bundle(run_id: str) -> Response:
@@ -14963,11 +16542,30 @@ def create_app(
                 detail="Strict replay rejected: policy envelope drift detected",
             )
         runtime_inputs = dict(effective_config.get("runtime_inputs") or {})
+        execution_identity = str(checkpoint_replay.get("execution_identity") or run.run_id).strip()
+        continuation_identity = str(
+            checkpoint_replay.get("continuation_identity") or execution_identity
+        ).strip()
         runtime_inputs["replay_context"] = {
             "replay_mode": replay_mode,
             "replay_source_run_id": replay_source_run_id,
             "policy_registry_version": policy_registry_version,
             "policy_envelope_signature": policy_signature,
+            "start_stage": checkpoint_replay.get("start_stage"),
+            "stop_after_stage": checkpoint_replay.get("stop_after_stage"),
+            "reused_stages": list(checkpoint_replay.get("reused_stages") or []),
+            "executed_stages": list(checkpoint_replay.get("executed_stages") or []),
+            "checkpoint_sha256": checkpoint_replay.get("checkpoint_sha256"),
+            "execution_kind": "interrupted_continuation",
+            "execution_identity": execution_identity,
+            "continuation_identity": continuation_identity,
+            "continuation_of_run_id": run.run_id,
+            "artifact_lineage": dict(checkpoint_replay.get("artifact_lineage") or {}),
+            "item_outcomes": list(checkpoint_replay.get("item_outcomes") or []),
+            "all_items_ineligible": bool(checkpoint_replay.get("all_items_ineligible")),
+            "ranking_cv_handoffs_by_identity": dict(
+                checkpoint_replay.get("ranking_cv_handoffs_by_identity") or {}
+            ),
             "requested_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "requested_by": "admin",
         }
@@ -15298,6 +16896,7 @@ def create_app(
         )
         events = get_events(run_id, client=client)
         process_console = get_process_events("pipeline", run_id, limit=timeline_limit)
+        render_proof_console_diagnostics = _render_proof_console_diagnostics(run)
         stage_artifacts_by_id = _stage_artifacts_by_id(run)
         stage_quality_metrics = _stage_quality_metrics_from_stage_artifacts(stage_artifacts_by_id)
         stage_quality_metric_rows = _build_stage_quality_metric_rows(stage_quality_metrics)
@@ -15438,6 +17037,7 @@ def create_app(
                 "candidate_profile_state": candidate_profile_state,
                 "events": timeline_events,
                 "process_console": process_console,
+                "render_proof_console_diagnostics": render_proof_console_diagnostics,
                 "timeline_has_more": len(events) > timeline_limit,
                 "timeline_next_limit": min(timeline_limit + 25, 200),
                 "cv_versions": cv_versions_with_metadata,
@@ -16717,13 +18317,21 @@ def create_app(
 
     @app.get("/admin/cvs/{version_id}/download")
     def download_cv(version_id: str):
-        content = get_cv_markdown(version_id, client=client)
-        if content is None:
+        try:
+            download = _resolve_run_store().get_cv_download(version_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail="CV artifact integrity mismatch") from exc
+        if download is None:
             raise HTTPException(status_code=404, detail="CV not found")
+        admin_tag = {
+            "review_required": "-review-required",
+            "not_validated": "-not-validated",
+            "pdf_failed": "-pdf-failed",
+        }.get(str(download.get("generation_status") or "").strip(), "")
         return Response(
-            content=content,
+            content=bytes(download["content"]),
             media_type="text/markdown",
-            headers={"Content-Disposition": f'attachment; filename="cv_{version_id}.md"'}
+            headers={"Content-Disposition": f'attachment; filename="cv_{version_id}{admin_tag}.md"'},
         )
 
     @app.get("/admin/runs/{run_id}/export.json")

@@ -41,6 +41,41 @@ def test_create_cv_version_record() -> None:
     assert record["job_url"] == "https://linkedin.com/jobs/view/123"
 
 
+def test_create_cv_version_record_sanitizes_render_proof_before_persistence() -> None:
+    record = create_cv_version_record(
+        job_url="https://linkedin.com/jobs/view/123",
+        run_id="run-1",
+        enrichment_version="v1",
+        vector_rank=1,
+        ai_score=0.9,
+        final_score=0.8,
+        evidence_ids=[],
+        prompt_version="v1",
+        cv_markdown="# CV",
+        gap_summary={},
+        fit_classification="strong",
+        render_acceptance={
+            "renderer_contract_version": "fitcv_native_render_v1",
+            "render_status": "pass",
+            "page_count": 1,
+            "artifact_checksum": "a" * 64,
+            "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89},
+            "record_visibility_status": "pass",
+            "error_message": "private diagnostic detail",
+            "artifact_pdf_path": "C:/private/cv.pdf",
+            "unknown_private_field": "candidate data",
+        },
+    )
+
+    proof = json.loads(record["quality_warnings_json"])["render_proof"]
+    assert proof["artifact_checksum"] == "a" * 64
+    assert proof["page_geometry"] == {"pages": 1, "width": 595.28, "height": 841.89}
+    assert proof["record_visibility_status"] == "pass"
+    assert "error_message" not in proof
+    assert "artifact_pdf_path" not in proof
+    assert "unknown_private_field" not in proof
+
+
 def test_create_cv_version_record_preserves_run_job_id() -> None:
     record = create_cv_version_record(
         job_url="https://linkedin.com/jobs/view/123",

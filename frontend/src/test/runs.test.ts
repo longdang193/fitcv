@@ -10,6 +10,8 @@ import {
   fetchRunStages,
   fetchRunJobs,
   fetchRunEvents,
+  reconcileRun,
+  recoverRunEvents,
   triggerRun,
   cancelRun,
   archiveRun,
@@ -247,8 +249,7 @@ describe("runs feature route and api slice", () => {
           { stage_id: "screening", label: "Screening", ordinal: 2, status: "succeeded" },
           { stage_id: "shortlisting", label: "Shortlisting", ordinal: 3, status: "succeeded" },
           { stage_id: "ranking", label: "Ranking", ordinal: 4, status: "succeeded" },
-          { stage_id: "cv-analysis", label: "CV Analysis", ordinal: 5, status: "succeeded" },
-          { stage_id: "cv-generation", label: "CV Generation", ordinal: 6, status: "succeeded" },
+          { stage_id: "cv-generation", label: "CV Generation", ordinal: 5, status: "succeeded" },
         ],
       },
       status: 200,
@@ -259,7 +260,7 @@ describe("runs feature route and api slice", () => {
     const res = await fetchRun("run-002");
     expect(getSpy).toHaveBeenCalledWith("/runs/run-002");
     expect(res.run_id).toBe("run-002");
-    expect(res.stages?.length).toBe(6);
+    expect(res.stages?.length).toBe(5);
   });
 
   it("fetches run stages endpoint", async () => {
@@ -394,6 +395,127 @@ describe("runs feature route and api slice", () => {
     expect(getSpy).toHaveBeenCalledWith("/runs/run-005/events?cursor=c-0&limit=100");
     expect(res.events.length).toBe(1);
     expect(res.next_cursor).toBe("c-1");
+  });
+
+  it("fetches recent and older run events with direction=before and recovery metadata", async () => {
+    const getSpy = vi.spyOn(apiClient, "get")
+      .mockResolvedValueOnce({
+        data: {
+          data: [
+            {
+              event_id: "ev-90",
+              time: "2026-08-30T12:00:90Z",
+              stage_id: "ranking",
+              level: "info",
+              operation: "ranking",
+              state: "progress",
+              message: "Latest batch",
+            },
+          ],
+          meta: {
+            run_id: "run-005",
+            cursor: null,
+            next_cursor: null,
+            before_cursor: "b-90",
+            has_more_before: true,
+            has_more_after: false,
+            pending_recovery_count: 2,
+            total_count: 15,
+            integrity_conflicts: 1,
+          },
+        },
+        status: 200,
+      } as any)
+      .mockResolvedValueOnce({
+        data: {
+          data: [
+            {
+              event_id: "ev-1",
+              time: "2026-08-30T12:00:01Z",
+              stage_id: "enrichment",
+              level: "info",
+              operation: "enrichment",
+              state: "progress",
+              message: "Oldest exact tail",
+            },
+          ],
+          meta: {
+            run_id: "run-005",
+            cursor: "b-90",
+            next_cursor: null,
+            before_cursor: null,
+            has_more_before: false,
+            has_more_after: false,
+            pending_recovery_count: 0,
+            total_count: 15,
+            integrity_conflicts: 1,
+          },
+        },
+        status: 200,
+      } as any);
+
+    const recent = await fetchRunEvents("run-005", { direction: "before", limit: 100 });
+    expect(getSpy).toHaveBeenNthCalledWith(1, "/runs/run-005/events?limit=100&direction=before");
+    expect(recent.before_cursor).toBe("b-90");
+    expect(recent.has_more_before).toBe(true);
+    expect(recent.has_more_after).toBe(false);
+    expect(recent.pending_recovery_count).toBe(2);
+    expect(recent.total_count).toBe(15);
+    expect(recent.integrity_conflicts).toBe(1);
+
+    const older = await fetchRunEvents("run-005", { cursor: "b-90", direction: "before", limit: 100 });
+    expect(getSpy).toHaveBeenNthCalledWith(2, "/runs/run-005/events?cursor=b-90&limit=100&direction=before");
+    expect(older.before_cursor).toBeNull();
+    expect(older.has_more_before).toBe(false);
+  });
+
+  it("rejects malformed event direction/recovery metadata and supports reconcile and event recovery posts", async () => {
+    vi.spyOn(apiClient, "get").mockResolvedValueOnce({
+      data: {
+        data: [],
+        meta: {
+          next_cursor: null,
+          has_more_before: "yes",
+          pending_recovery_count: 0,
+          total_count: 0,
+          integrity_conflicts: 0,
+        },
+      },
+      status: 200,
+    } as any);
+
+    await expect(fetchRunEvents("run-bad-meta")).rejects.toThrow("Invalid events response.");
+
+    const postSpy = vi.spyOn(apiClient, "post")
+      .mockResolvedValueOnce({
+        data: {
+          data: {
+            run_id: "run-rec-1",
+            run_name: "Reconciled",
+            backend_status: "failed",
+            display_status: "Failed",
+            created_at: "2026-08-30T12:00:00Z",
+            counts: { total: 0, passed: 0, rejected: 0, skipped: 0, cvs_generated: 0 },
+            progress: { completed: 0, total: 5 },
+            capabilities: { inspect: true, cancel: false, archive: true, unarchive: false, delete: false, export: false },
+          },
+          meta: { reconciliation: "checked" },
+        },
+        status: 200,
+      } as any)
+      .mockResolvedValueOnce({
+        data: { data: { recovered: 3, pending: 0, diagnostics: [] } },
+        status: 200,
+      } as any);
+
+    const reconciled = await reconcileRun("run-rec-1");
+    expect(postSpy).toHaveBeenNthCalledWith(1, "/runs/run-rec-1/reconcile");
+    expect(reconciled.reconciliation).toBe("checked");
+    expect(reconciled.run.backend_status).toBe("failed");
+
+    const recovered = await recoverRunEvents("run-rec-1");
+    expect(postSpy).toHaveBeenNthCalledWith(2, "/runs/run-rec-1/events/recover");
+    expect(recovered).toEqual({ recovered: 3, pending: 0, diagnostics: [] });
   });
 
   it("triggers a new run with formData and idempotency key", async () => {

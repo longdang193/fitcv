@@ -36,9 +36,9 @@ def test_prototype_stage_registry_owns_order_labels_and_aliases() -> None:
         ("screening", "Screening", 2),
         ("shortlisting", "Shortlisting", 3),
         ("ranking", "Ranking", 4),
-        ("cv-analysis", "CV Analysis", 5),
-        ("cv-generation", "CV Generation", 6),
+        ("cv-generation", "CV Generation", 5),
     ]
+    assert run_lifecycle.HISTORICAL_STAGE_LABELS["cv-analysis"] == "CV Analysis"
     assert run_lifecycle.canonical_stage_id("normalize") == "enrichment"
     assert run_lifecycle.canonical_stage_id("enrich") == "enrichment"
     assert run_lifecycle.canonical_stage_id("rule_filter") == "screening"

@@ -23,7 +23,7 @@ import math
 from dataclasses import dataclass
 from typing import Any, Mapping
 
-from fitcv.candidate import runtime_profile_value
+from fitcv.candidate import canonical_candidate_checksum, runtime_profile_value
 
 
 RANKING_AI_SCORE_PROMPT_SCHEMA_VERSION = "ranking_ai_score_prompt_v2"
@@ -84,6 +84,7 @@ class Stage6To7Handoff:
     created_at: str | None = None
     schema_version: str = STAGE_6_TO_7_HANDOFF_SCHEMA_VERSION
     ranking_cv_handoff: Mapping[str, Any] | None = None
+    manual_selection: Mapping[str, Any] | None = None
     handoff_fingerprint: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -111,6 +112,7 @@ class Stage6To7Handoff:
             "strategy_provenance": dict(self.strategy_provenance),
             "created_at": self.created_at,
             **({"ranking_cv_handoff": dict(self.ranking_cv_handoff)} if self.ranking_cv_handoff is not None else {}),
+            **({"manual_selection": dict(self.manual_selection)} if self.manual_selection is not None else {}),
             **({"handoff_fingerprint": self.handoff_fingerprint} if self.handoff_fingerprint else {}),
         }
 
@@ -160,6 +162,7 @@ class Stage6To7Handoff:
             created_at=str(raw.get("created_at") or "") or None,
             schema_version=STAGE_6_TO_7_HANDOFF_SCHEMA_VERSION,
             ranking_cv_handoff=dict(raw.get("ranking_cv_handoff")) if isinstance(raw.get("ranking_cv_handoff"), Mapping) else None,
+            manual_selection=dict(raw.get("manual_selection")) if isinstance(raw.get("manual_selection"), Mapping) else None,
             handoff_fingerprint=str(raw.get("handoff_fingerprint") or "") or None,
         )
 
@@ -195,6 +198,7 @@ def validate_stage_6_to_7_handoff(
     job: Mapping[str, Any] | None = None,
     profile: Mapping[str, Any] | None = None,
     require_fingerprint: bool = True,
+    final_top_n: int | None = None,
 ) -> dict[str, Any]:
     """Validate the Stage 6 admission boundary without applying fit policy."""
     handoff = deserialize_stage_6_to_7_handoff(payload, allow_legacy=True)
@@ -208,7 +212,29 @@ def validate_stage_6_to_7_handoff(
     if score is None or not isinstance(score, (int, float)) or isinstance(score, bool) or not math.isfinite(float(score)):
         raise ValueError("handoff_score_invalid")
     rank = handoff.get("final_rank")
-    if isinstance(rank, bool) or not isinstance(rank, int) or not 1 <= rank <= 15:
+    rank_limit = 15 if final_top_n is None else final_top_n
+    manual_selection = handoff.get("manual_selection")
+    manual_selected = isinstance(manual_selection, Mapping) and manual_selection.get("selected") is True
+    if manual_selected:
+        if not str(manual_selection.get("reason") or "").strip():
+            raise ValueError("handoff_manual_selection_reason_missing")
+        if (
+            isinstance(rank_limit, bool)
+            or not isinstance(rank_limit, int)
+            or rank_limit < 1
+            or isinstance(rank, bool)
+            or not isinstance(rank, int)
+            or rank <= rank_limit
+        ):
+            raise ValueError("handoff_final_rank_invalid")
+    elif (
+        isinstance(rank_limit, bool)
+        or not isinstance(rank_limit, int)
+        or rank_limit < 1
+        or isinstance(rank, bool)
+        or not isinstance(rank, int)
+        or not 1 <= rank <= rank_limit
+    ):
         raise ValueError("handoff_final_rank_invalid")
     admission = handoff.get("stage5_admission")
     if not isinstance(admission, Mapping) or (admission.get("admitted") is not True and str(admission.get("status") or "") not in {"admitted", "passed"}):
@@ -341,6 +367,14 @@ def build_stage_6_to_7_handoff(
     confirmed_gaps = row.get("confirmed_gaps") or gaps
     confirmed_unknowns = row.get("confirmed_unknowns") or row.get("unknowns") or []
     clause_coverage = row.get("clause_coverage") or row.get("coverage") or row.get("coverage_summary") or {}
+    profile_revision = row.get("candidate_profile_revision") or runtime_profile_value(
+        profile or {},
+        "candidate_profile_revision",
+        runtime_profile_value(profile or {}, "revision"),
+    )
+    if not str(profile_revision or "").strip() and profile:
+        profile_checksum = runtime_profile_value(profile or {}, "checksum") or canonical_candidate_checksum(dict(profile))
+        profile_revision = f"checksum:{profile_checksum}"
     handoff = Stage6To7Handoff(
         job_identity=str(row.get("job_identity") or row.get("canonical_job_identity") or row.get("job_url") or row.get("raw_job_fingerprint") or ""),
         job_url=str(row.get("job_url") or ""),
@@ -357,13 +391,14 @@ def build_stage_6_to_7_handoff(
         baseline_rank=int(row["baseline_rank"]) if row.get("baseline_rank") is not None else None,
         final_rank=int(row["final_rank"]) if row.get("final_rank") is not None else None,
         candidate_profile_id=str(row.get("candidate_profile_id") or runtime_profile_value(profile or {}, "candidate_profile_id") or ""),
-        candidate_profile_revision=str(row.get("candidate_profile_revision") or runtime_profile_value(profile or {}, "candidate_profile_revision", runtime_profile_value(profile or {}, "revision")) or ""),
+        candidate_profile_revision=str(profile_revision or ""),
         contract_versions={"ranking": str(row.get("ranking_contract_version") or row.get("ranking_policy_version") or "ranking_score_v1"), "shortlist": str(row.get("shortlist_contract_version") or row.get("admission_contract_version") or SHORTLIST_REQUIREMENT_CONTRACT_VERSION)},
         fingerprints={key: str(row.get(key) or "") for key in ("raw_job_fingerprint", "ranking_contract_fingerprint", "eligibility_policy_fingerprint") if str(row.get(key) or "")},
         model_provenance=dict(row.get("model_provenance") or {"provider": row.get("ai_provider"), "model": row.get("ai_model") or row.get("model"), "prompt_version": row.get("prompt_version")}),
         strategy_provenance=dict(row.get("strategy_provenance") or {"ranking_policy_version": row.get("ranking_policy_version"), "ranking_order_version": row.get("ranking_order_version")}),
         created_at=created_at,
         ranking_cv_handoff=dict(row.get("ranking_cv_handoff")) if isinstance(row.get("ranking_cv_handoff"), Mapping) else None,
+        manual_selection=dict(row.get("manual_selection")) if isinstance(row.get("manual_selection"), Mapping) else None,
     )
     payload = handoff.to_dict()
     payload["handoff_fingerprint"] = stage_6_to_7_handoff_sha256(payload)
@@ -543,7 +578,11 @@ def build_requirement_occurrences(
     raw_items: list[dict[str, Any]] = []
     explicit = job.get("requirement_occurrences")
     if isinstance(explicit, list):
-        raw_items.extend(item for item in explicit if isinstance(item, Mapping))
+        raw_items.extend(
+            {**dict(item), "_occurrence_source": "explicit"}
+            for item in explicit
+            if isinstance(item, Mapping)
+        )
 
     def add_values(values: Any, category: str, default_source: str) -> None:
         if not isinstance(values, list):
@@ -551,6 +590,7 @@ def build_requirement_occurrences(
         for value in values:
             if isinstance(value, Mapping):
                 item = dict(value)
+                item.setdefault("_occurrence_source", default_source)
                 item.setdefault("category", category)
                 if default_source == "language" and str(item.get("requirement_type") or "").strip().lower() == "preferred":
                     item["category"] = "preferred"
@@ -565,7 +605,11 @@ def build_requirement_occurrences(
                 if item.get("source_span") is None and item.get("source_spans") is not None:
                     item["source_span"] = item.get("source_spans")
             else:
-                item = {"category": category, "source_wording": str(value)}
+                item = {
+                    "category": category,
+                    "source_wording": str(value),
+                    "_occurrence_source": default_source,
+                }
             if not item.get("source_requirement_id"):
                 item["source_requirement_id"] = str(
                     item.get("requirement_id") or item.get("clause_id") or ""
@@ -596,12 +640,29 @@ def build_requirement_occurrences(
     add_values(job.get("responsibility_entities") or job.get("responsibilities"), "duties", "responsibility")
     add_values(job.get("mandatory_clauses"), "required", "mandatory_clause")
     add_values(job.get("required_languages") or job.get("language_requirements"), "required", "language")
+    add_values(
+        job.get("education_requirements") or job.get("required_education") or job.get("education"),
+        "required",
+        "education",
+    )
+    add_values(
+        job.get("qualification_requirements") or job.get("required_qualifications") or job.get("qualifications"),
+        "required",
+        "qualification",
+    )
+    add_values(
+        job.get("certification_requirements") or job.get("required_certifications") or job.get("certifications"),
+        "required",
+        "certification",
+    )
+    add_values(job.get("technical_requirements") or job.get("required_technical_skills"), "required", "technical")
     add_values(job.get("preferred_skill_entities"), "preferred", "preferred_skill")
     if not job.get("preferred_skill_entities"):
         add_values(job.get("preferred_skills") or job.get("preferred_skills_canonical"), "preferred", "preferred_skill")
     add_values(job.get("other_requirements"), "required", "other_requirement")
 
     occurrences: list[RequirementOccurrence] = []
+    occurrence_sources: list[str] = []
     for index, raw in enumerate(raw_items):
         category = str(raw.get("category") or "required").strip().lower()
         if category in {"must_have", "must-have", "required_skill", "mandatory"}:
@@ -610,6 +671,12 @@ def build_requirement_occurrences(
             category = "duties"
         elif category in {"nice_to_have", "nice-to-have", "preferred_skill"}:
             category = "preferred"
+        elif category in {
+            "education", "qualification", "qualifications", "certification",
+            "certifications", "language", "technical", "mandatory_clause",
+            "other_requirement",
+        }:
+            category = "required"
         wording = str(
             raw.get("source_wording")
             or raw.get("raw_text")
@@ -644,4 +711,61 @@ def build_requirement_occurrences(
                 child_occurrence_ids=children,
             )
         )
-    return occurrences
+        occurrence_sources.append(str(raw.get("_occurrence_source") or "explicit"))
+    # Extraction and enrichment can expose the same clause through multiple
+    # adapters. Collapse only records with matching authoritative identity/span
+    # and qualifiers; repeated wording at distinct source spans remains distinct.
+    deduplicated: list[RequirementOccurrence] = []
+    seen_occurrence_ids: set[str] = set()
+    seen_sources: list[tuple[str, str, str, str, str, str]] = []
+    for occurrence, occurrence_source in zip(occurrences, occurrence_sources, strict=True):
+        span_key = (
+            json.dumps(
+                occurrence.source_span,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                default=str,
+            )
+            if occurrence.source_span is not None
+            else ""
+        )
+        qualifiers_key = json.dumps(occurrence.qualifiers, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+        wording_key = " ".join(occurrence.source_wording.casefold().split())
+        identity_key = occurrence.source_requirement_id or ""
+        if identity_key in {
+            "responsibility", "mandatory_clause", "language", "education",
+            "qualification", "certification", "technical", "other_requirement",
+        }:
+            identity_key = ""
+        duplicate = occurrence.occurrence_id in seen_occurrence_ids
+        if not duplicate and (identity_key or span_key):
+            for prior_identity, prior_span, prior_category, prior_qualifiers, prior_wording, prior_source in seen_sources:
+                same_identity = bool(
+                    identity_key
+                    and identity_key == prior_identity
+                    and (not span_key or not prior_span or span_key == prior_span)
+                )
+                same_span = bool(span_key and span_key == prior_span)
+                same_unlocated_wording = bool(
+                    wording_key
+                    and wording_key == prior_wording
+                    and (occurrence_source != "explicit" or prior_source != "explicit")
+                    and not (identity_key and prior_identity and identity_key != prior_identity)
+                    and not (span_key and prior_span and span_key != prior_span)
+                )
+                if (
+                    (same_identity or same_span or same_unlocated_wording)
+                    and occurrence.category == prior_category
+                    and qualifiers_key == prior_qualifiers
+                ):
+                    duplicate = True
+                    break
+        if duplicate:
+            continue
+        deduplicated.append(occurrence)
+        seen_occurrence_ids.add(occurrence.occurrence_id)
+        seen_sources.append(
+            (identity_key, span_key, occurrence.category, qualifiers_key, wording_key, occurrence_source)
+        )
+    return deduplicated

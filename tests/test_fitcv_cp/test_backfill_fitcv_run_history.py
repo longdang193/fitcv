@@ -174,9 +174,9 @@ def test_backfill_preserves_legacy_rows_and_reconciles_all_dispositions(migratio
     assert after_second == after_first
     with sqlite3.connect(migration_db) as conn:
         assert conn.execute("SELECT run_json FROM local_pipeline_runs WHERE run_id='legacy-malformed'").fetchone()[0] == "{malformed-run-json"
-        assert conn.execute("SELECT COUNT(*) FROM run_stage_executions WHERE run_id='legacy-complete'").fetchone()[0] == 6
-        assert conn.execute("SELECT COUNT(*) FROM run_stage_executions WHERE run_id='legacy-incomplete'").fetchone()[0] == 6
-        assert conn.execute("SELECT COUNT(*) FROM run_stage_executions WHERE run_id='legacy-malformed'").fetchone()[0] == 6
+        assert conn.execute("SELECT COUNT(*) FROM run_stage_executions WHERE run_id='legacy-complete'").fetchone()[0] == 5
+        assert conn.execute("SELECT COUNT(*) FROM run_stage_executions WHERE run_id='legacy-incomplete'").fetchone()[0] == 5
+        assert conn.execute("SELECT COUNT(*) FROM run_stage_executions WHERE run_id='legacy-malformed'").fetchone()[0] == 5
         assert conn.execute("SELECT COUNT(*) FROM run_jobs WHERE run_id='legacy-complete'").fetchone()[0] == 2
         detail = sqlite_store.get_run_detail("legacy-complete")
         listing = sqlite_store.query_runs(page=1, page_size=10)
@@ -190,8 +190,8 @@ def test_backfill_preserves_legacy_rows_and_reconciles_all_dispositions(migratio
             "cvs_generated": 0,
         }
         assert listed["counts"] == detail["counts"]
-        assert detail["progress"] == {"completed": 6, "total": 6}
-        assert listed["progress"] == {"completed": 6, "total": 6}
+        assert detail["progress"] == {"completed": 5, "total": 5}
+        assert listed["progress"] == {"completed": 5, "total": 5}
         compatibility = json.loads(conn.execute("SELECT compatibility_json FROM pipeline_runs WHERE run_id='legacy-malformed'").fetchone()[0])
         assert compatibility["legacy_run"]["raw_run_json"] == "{malformed-run-json"
         payload = json.loads(conn.execute("SELECT payload_json FROM process_events WHERE event_id='event-malformed'").fetchone()[0])

@@ -1,5 +1,5 @@
 import React, { useState, useMemo } from "react";
-import { Button } from "../../../components";
+import { Button, ErrorState, LoadingState } from "../../../components";
 import { RunEventRecord } from "../../runs/types";
 
 export interface EventConsoleProps {
@@ -8,6 +8,20 @@ export interface EventConsoleProps {
   onRefresh: () => void;
   runId?: string;
   onDownloadDebugBundle?: () => void;
+  loading?: boolean;
+  hasLoaded?: boolean;
+  error?: string | null;
+  refreshing?: boolean;
+  onRetry?: () => void;
+  hasMoreBefore?: boolean;
+  loadingOlder?: boolean;
+  olderError?: string | null;
+  onLoadOlder?: () => void;
+  totalCount?: number;
+  pendingRecoveryCount?: number;
+  integrityConflicts?: number;
+  recoveringEvents?: boolean;
+  onRecoverEvents?: () => void;
 }
 
 export const EventConsole: React.FC<EventConsoleProps> = ({
@@ -16,6 +30,20 @@ export const EventConsole: React.FC<EventConsoleProps> = ({
   onRefresh,
   runId = "",
   onDownloadDebugBundle,
+  loading = false,
+  hasLoaded = true,
+  error = null,
+  refreshing = false,
+  onRetry,
+  hasMoreBefore = false,
+  loadingOlder = false,
+  olderError = null,
+  onLoadOlder,
+  totalCount,
+  pendingRecoveryCount = 0,
+  integrityConflicts = 0,
+  recoveringEvents = false,
+  onRecoverEvents,
 }) => {
   const [clearedEventIds, setClearedEventIds] = useState<Set<string>>(new Set());
   const [eventLevelFilter, setEventLevelFilter] = useState<string>("all");
@@ -128,81 +156,206 @@ export const EventConsole: React.FC<EventConsoleProps> = ({
             size="compact"
             variant="secondary"
             onClick={onRefresh}
+            disabled={refreshing}
           >
-            Refresh Logs
+            {refreshing ? "Refreshing..." : "Refresh Logs"}
           </Button>
         </div>
       </div>
 
-      <div
-        className="console-log"
-        role="log"
-        aria-live="polite"
-        aria-label={`Console log for ${runId || "run"}`}
-        tabIndex={0}
-      >
-        {visibleEvents.length === 0 ? (
-          <div className="console-empty">
-            {isCleared ? "Current view cleared. Backend evidence remains available." : "No console events in current view."}
-          </div>
-        ) : (
-          visibleEvents.map((ev) => {
-            const isExpanded = expandedEventIds.has(ev.event_id);
-            return (
-              <div key={ev.event_id} className="console-line">
-                <span className="console-time">
-                  {ev.time || (ev as any).recorded_at ? new Date(ev.time || (ev as any).recorded_at).toLocaleTimeString() : "—"}
+      {pendingRecoveryCount > 0 && (
+        <div
+          className="notice warn"
+          role="status"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+            flexWrap: "wrap",
+          }}
+        >
+          <span>
+            {pendingRecoveryCount} event{pendingRecoveryCount === 1 ? "" : "s"} pending journal recovery.
+          </span>
+          {onRecoverEvents && (
+            <Button
+              size="compact"
+              variant="secondary"
+              onClick={onRecoverEvents}
+              disabled={recoveringEvents}
+            >
+              {recoveringEvents ? "Recovering..." : "Recover Events"}
+            </Button>
+          )}
+        </div>
+      )}
+
+      {integrityConflicts > 0 && (
+        <div className="notice warn" role="status">
+          {integrityConflicts} event integrity conflict{integrityConflicts === 1 ? "" : "s"} reported.
+        </div>
+      )}
+
+      {error && (hasLoaded || events.length > 0) && (
+        <div
+          className="notice error"
+          role="alert"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+            flexWrap: "wrap",
+          }}
+        >
+          <span>{error}</span>
+          <Button
+            size="compact"
+            variant="secondary"
+            onClick={onRetry || onRefresh}
+            disabled={refreshing}
+          >
+            Retry
+          </Button>
+        </div>
+      )}
+
+      {olderError && (
+        <div
+          className="notice error"
+          role="alert"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+            flexWrap: "wrap",
+          }}
+        >
+          <span>{olderError}</span>
+          {onLoadOlder && (
+            <Button
+              size="compact"
+              variant="secondary"
+              onClick={onLoadOlder}
+              disabled={loadingOlder}
+            >
+              Retry
+            </Button>
+          )}
+        </div>
+      )}
+
+      {loading && !hasLoaded && events.length === 0 ? (
+        <LoadingState message="Loading console events..." />
+      ) : error && !hasLoaded && events.length === 0 ? (
+        <ErrorState
+          title="Failed to load console events"
+          message={error}
+          actionLabel="Retry"
+          onRetry={onRetry || onRefresh}
+          retrying={refreshing}
+        />
+      ) : (
+        <div
+          className="console-log"
+          role="log"
+          aria-live="polite"
+          aria-label={`Console log for ${runId || "run"}`}
+          tabIndex={0}
+        >
+          {hasMoreBefore && onLoadOlder && !isCleared && (
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                paddingBottom: 8,
+                marginBottom: 8,
+                borderBottom: "1px solid var(--border-soft)",
+                flexWrap: "wrap",
+              }}
+            >
+              <Button
+                size="compact"
+                variant="secondary"
+                onClick={onLoadOlder}
+                disabled={loadingOlder}
+              >
+                {loadingOlder ? "Loading older events..." : "Load Older Events"}
+              </Button>
+              {typeof totalCount === "number" && (
+                <span style={{ fontSize: 12, color: "var(--muted)" }}>
+                  Showing {events.length} of {totalCount} events
                 </span>
-                <span className="console-level" data-level={ev.level || "info"}>
-                  {(ev.level || "info").toUpperCase()}
-                </span>
-                <span className="console-operation">
-                  {ev.stage_id || ev.operation}
-                </span>
-                <span className="console-message">
-                  {ev.message}
-                  {ev.payload && Object.keys(ev.payload).length > 0 && (
-                    <>
-                      {" "}
-                      <button
-                        type="button"
-                        onClick={() => handleToggleExpandEvent(ev.event_id)}
+              )}
+            </div>
+          )}
+          {visibleEvents.length === 0 ? (
+            <div className="console-empty">
+              {isCleared ? "Current view cleared. Backend evidence remains available." : "No console events in current view."}
+            </div>
+          ) : (
+            visibleEvents.map((ev) => {
+              const isExpanded = expandedEventIds.has(ev.event_id);
+              return (
+                <div key={ev.event_id} className="console-line">
+                  <span className="console-time">
+                    {ev.time || (ev as any).recorded_at ? new Date(ev.time || (ev as any).recorded_at).toLocaleTimeString() : "—"}
+                  </span>
+                  <span className="console-level" data-level={ev.level || "info"}>
+                    {(ev.level || "info").toUpperCase()}
+                  </span>
+                  <span className="console-operation">
+                    {ev.stage_id || ev.operation}
+                  </span>
+                  <span className="console-message">
+                    {ev.message}
+                    {ev.payload && Object.keys(ev.payload).length > 0 && (
+                      <>
+                        {" "}
+                        <button
+                          type="button"
+                          onClick={() => handleToggleExpandEvent(ev.event_id)}
+                          style={{
+                            border: "none",
+                            background: "transparent",
+                            color: "var(--accent)",
+                            cursor: "pointer",
+                            fontSize: 11,
+                            padding: 0,
+                            textDecoration: "underline",
+                          }}
+                        >
+                          {isExpanded ? "Hide data" : "Data"}
+                        </button>
+                      </>
+                    )}
+                    {isExpanded && ev.payload && (
+                      <pre
                         style={{
-                          border: "none",
-                          background: "transparent",
-                          color: "var(--accent)",
-                          cursor: "pointer",
+                          margin: "4px 0 0 0",
+                          padding: "6px 8px",
+                          background: "#161b22",
+                          border: "1px solid #30363d",
+                          borderRadius: 4,
                           fontSize: 11,
-                          padding: 0,
-                          textDecoration: "underline",
+                          color: "#c9d1d9",
+                          overflowX: "auto",
                         }}
                       >
-                        {isExpanded ? "Hide data" : "Data"}
-                      </button>
-                    </>
-                  )}
-                  {isExpanded && ev.payload && (
-                    <pre
-                      style={{
-                        margin: "4px 0 0 0",
-                        padding: "6px 8px",
-                        background: "#161b22",
-                        border: "1px solid #30363d",
-                        borderRadius: 4,
-                        fontSize: 11,
-                        color: "#c9d1d9",
-                        overflowX: "auto",
-                      }}
-                    >
-                      {JSON.stringify(ev.payload, null, 2)}
-                    </pre>
-                  )}
-                </span>
-              </div>
-            );
-          })
-        )}
-      </div>
+                        {JSON.stringify(ev.payload, null, 2)}
+                      </pre>
+                    )}
+                  </span>
+                </div>
+              );
+            })
+          )}
+        </div>
+      )}
     </div>
   );
 };

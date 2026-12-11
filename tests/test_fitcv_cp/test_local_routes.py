@@ -121,9 +121,18 @@ def test_candidate_profile_import_and_progression_work_before_onboarding_complet
     filename: str,
     media_type: str,
     content: bytes,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from fitcv_cp.candidate_profile_service import execute_candidate_profile_stage
+    from fitcv_cp import candidate_profile_service
 
+    def no_provider_available(*_args, **_kwargs):
+        raise candidate_profile_service.CandidateProfileServiceError(
+            "candidate_profile_llm_unavailable",
+            "LLM routing is unavailable for candidate_profile_base_mapping",
+        )
+
+    monkeypatch.setattr(candidate_profile_service, "_run_llm", no_provider_available)
+    execute_candidate_profile_stage = candidate_profile_service.execute_candidate_profile_stage
     local_client.app.state.enqueue_candidate_profile_stage = lambda **kwargs: (
         execute_candidate_profile_stage(**kwargs) or f"inline:{kwargs['attempt_id']}:{kwargs['stage']}"
     )
@@ -350,7 +359,6 @@ def test_pipeline_section_urls_render_server_owned_settings(local_client: TestCl
         "screening": "Screening",
         "shortlisting": "Shortlisting",
         "ranking": "Ranking",
-        "cv-analysis": "CV Analysis",
         "cv-generation": "CV Generation",
         "runtime-limits": "Runtime &amp; Limits",
         "automation-reuse": "Automation &amp; Reuse",
@@ -372,33 +380,24 @@ def test_pipeline_section_urls_render_server_owned_settings(local_client: TestCl
         assert 'data-setting-row=' in response.text
 
     assert local_client.get("/admin/settings/unknown").status_code == 404
+    assert local_client.get("/admin/settings/cv-analysis").status_code == 404
 
 
 def test_pipeline_settings_render_prototype_component_contract(local_client: TestClient) -> None:
     _complete_onboarding()
 
     overview = local_client.get("/admin/settings").text
-    cv_analysis = local_client.get("/admin/settings/cv-analysis").text
+    cv_generation = local_client.get("/admin/settings/cv-generation").text
     ranking = local_client.get("/admin/settings/ranking").text
 
-    assert '<main class="workspace-stack" id="pipeline-settings-app" data-header-title="Pipeline"' in cv_analysis
-    assert '<h1>CV Analysis</h1>' not in cv_analysis
-    assert re.search(
-        r'<label class="switch">\s*<input[^>]+data-setting-key="cv_analysis\.semantic_alignment\.enabled"[^>]+type="checkbox"[^>]*>\s*<span class="track"',
-        cv_analysis,
-    )
-    assert "<code>Enabled</code>" not in cv_analysis
+    assert '<main class="workspace-stack" id="pipeline-settings-app" data-header-title="Pipeline"' in cv_generation
+    assert '<h1>CV Analysis</h1>' not in cv_generation
     assert re.search(
         r'<input[^>]+data-setting-key="pipeline\.vector_search_top_n"[^>]+type="number"[^>]+min="1"[^>]+step="1"',
         overview,
     )
     assert 'class="transaction-summary"' in ranking
-    assert 'class="mirror-value"' in cv_analysis
-    assert 'class="dialog-head"' in cv_analysis
-    assert 'class="weight-form"' in cv_analysis
-    assert 'class="weight-status"' in cv_analysis
-    assert 'class="dialog-actions"' in cv_analysis
-    assert 'aria-describedby="pipeline-manage-description"' in cv_analysis
+    assert "CV Analysis" not in cv_generation
 
 
 def test_pipeline_settings_pages_match_prototype_section_shell(local_client: TestClient) -> None:
@@ -410,7 +409,6 @@ def test_pipeline_settings_pages_match_prototype_section_shell(local_client: Tes
         "/admin/settings/screening",
         "/admin/settings/shortlisting",
         "/admin/settings/ranking",
-        "/admin/settings/cv-analysis",
         "/admin/settings/cv-generation",
         "/admin/settings/runtime-limits",
         "/admin/settings/automation-reuse",
@@ -551,10 +549,10 @@ def test_runtime_limits_route_renders_shared_pacing_and_concurrency_only(local_c
 
     assert response.status_code == 200
     assert "Minimum Request Start Interval (seconds)" in response.text
-    assert response.text.count("Maximum Concurrent Jobs") == 4
+    assert response.text.count("Maximum Concurrent Jobs") == 3
     assert "same provider connection" in response.text
     assert "retry backoff remains separate" in response.text
-    assert "Maximum number of local CV Analysis jobs" in response.text
+    assert "CV Analysis" not in response.text
     assert "Batch Size" not in response.text
     assert "Request Delay" not in response.text
 
@@ -588,8 +586,8 @@ def test_packaged_local_pages_encode_approved_ui_states(local_client: TestClient
     assert "Pipeline Prompts" in prompts and "Synonym Prompts" in prompts
     assert '<option value="default">Default</option>' in prompts
     assert '<option value="custom">Custom</option>' in prompts
-    assert 'maxlength="4000"' in prompts
-    assert "3600" in prompts and "Character limit reached." in prompts
+    assert 'maxlength="16000"' in prompts
+    assert "14400" in prompts and "Character limit reached." in prompts
     assert "Discard unsaved prompt changes?" in prompts
     assert "prompt_configuration_revision_conflict" in prompts
 

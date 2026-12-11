@@ -41,6 +41,8 @@ export type CvLifecycleStatus =
   | "running"
   | "generated"
   | "review_required"
+  | "not_validated"
+  | "pdf_failed"
   | "rejected"
   | "cancelled"
   | "failed"
@@ -102,8 +104,10 @@ export interface CvVersionResource {
   run_job_id: string;
   job_url: string;
   ordinal: number;
-  generation_status: "generated" | "review_required" | "pending" | "running" | "generation_failed" | string;
-  outcome_status?: "generated" | "review_required" | "pending" | "failed" | "missing" | string;
+  generation_status: "generated" | "review_required" | "not_validated" | "pdf_failed" | "pending" | "running" | "generation_failed" | string;
+  outcome_status?: "generated" | "review_required" | "not_validated" | "pending" | "failed" | "missing" | string;
+  termination_reason?: string | null;
+  pdf_status?: string | null;
   evidence_state?: "passed" | "failed" | "missing" | string;
   content_checksum?: string | null;
   content_length?: number | null;
@@ -139,4 +143,12 @@ export interface CvRegenerateResponseData {
   status: "queued" | "failed" | string;
   queue_job_id?: string | null;
   cv_version?: CvVersionResource;
+}
+
+export interface CvPdfRetryResponseData {
+  version_id: string;
+  generation_status?: string | null;
+  pdf_status?: string | null;
+  pdf_content_checksum?: string | null;
+  evidence_state?: string | null;
 }

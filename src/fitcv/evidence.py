@@ -1437,20 +1437,32 @@ def project_candidate_evidence(profile: dict[str, Any]) -> list[dict[str, Any]]:
                 )
                 title = _normalize_optional_text(evidence.get("title"))
                 text = _normalize_optional_text(evidence.get("text"))
+                parent_context_terms = (
+                    _normalize_optional_text(parent.get("description")),
+                    _normalize_optional_text(parent.get("business_value")),
+                    *_normalize_text_list(parent.get("method_tags")),
+                    *_normalize_text_list(parent.get("capability_tags")),
+                    *_normalize_text_list(parent.get("technology_tags")),
+                    *_normalize_text_list(parent.get("domain_tags")),
+                    *_normalize_text_list(parent.get("responsibility_themes")),
+                )
                 scoring_context = " ".join(
-                    value
-                    for value in (
-                        text,
-                        title,
-                        *skills,
-                        parent_title,
-                        organization,
-                        _normalize_optional_text(parent.get("location")),
-                        *role_families,
-                        *domain_tags,
-                        *responsibility_themes,
+                    dict.fromkeys(
+                        value
+                        for value in (
+                            text,
+                            title,
+                            *skills,
+                            parent_title,
+                            organization,
+                            _normalize_optional_text(parent.get("location")),
+                            *role_families,
+                            *domain_tags,
+                            *responsibility_themes,
+                            *parent_context_terms,
+                        )
+                        if value
                     )
-                    if value
                 )
                 projected.append(
                     {
@@ -1542,86 +1554,225 @@ def build_evidence_projection(profile: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_RANKING_CHANNEL_WEIGHTS = {
+    "required": 5.0,
+    "technology": 4.0,
+    "responsibilities": 3.0,
+    "preferred": 2.0,
+    "context": 1.0,
+}
+_HORIZONTAL_WHITESPACE_RE = re.compile(r"[^\S\r\n]+")
+_SEARCHABLE_BOUNDARY_DISALLOWED_RE = re.compile(r"[^a-z0-9+#.!?;\r\n]+")
+_SEARCHABLE_PLAIN_DISALLOWED_RE = re.compile(r"[^a-z0-9+#]+")
+_SEARCHABLE_SPACE_RE = re.compile(r"[ \t\f\v]+")
+_TERM_SEGMENT_SPLIT_RE = re.compile(r"[\r\n.!?;]+")
+_QUALIFIER_NEGATION_RE = re.compile(
+    r"(?<!\w)(?:" + "|".join(re.escape(neg) for neg in _QUALIFIER_NEGATION_TERMS) + r")(?!\w)",
+    re.IGNORECASE,
+)
+_IRREGULAR_PRESENT_TOKENS = {
+    "built": "build",
+    "led": "lead",
+    "ran": "run",
+}
+
+
+@dataclass(frozen=True)
+class _PreparedTermVariant:
+    searchable: str
+    boundary_pattern: re.Pattern[str] | None
+    term_tokens: tuple[str, ...]
+    negation_patterns: tuple[re.Pattern[str], ...]
+
+
+@dataclass(frozen=True)
+class _PreparedChannelContext:
+    channels: dict[str, list[str]]
+    variants_by_term: dict[str, tuple[str, ...]]
+    prepared_variants: dict[str, _PreparedTermVariant]
+
+
 def select_ranking_evidence(
     evidence_pool: list[dict[str, Any]],
     job: dict[str, Any],
     *,
-    limit: int = 2,
+    limit: int | None = None,
+    max_characters: int | None = None,
     semantic_policy: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Select bounded, deterministic, job-relevant evidence from projected pool."""
-    if limit <= 0 or not evidence_pool:
+    """Select bounded, deterministic, job-relevant complementary evidence from projected pool."""
+    if (limit is not None and limit <= 0) or not evidence_pool:
         return []
-    scored = []
+
+    use_prepared_channel_scorer = (
+        score_evidence_item_by_channel is _DEFAULT_SCORE_EVIDENCE_ITEM_BY_CHANNEL
+    )
+    prepared_context = (
+        _prepare_channel_scoring_context(job, semantic_policy)
+        if use_prepared_channel_scorer
+        else None
+    )
+
+    scored: list[dict[str, Any]] = []
+    item_tokens: list[frozenset[str]] = []
+    item_sections: list[str] = []
+    item_parents: list[tuple[str, str]] = []
+    item_evidence_ids: list[str] = []
+    item_character_costs: list[int] = []
+    item_residual_scores: list[float] = []
+    item_coverage_pairs: list[tuple[tuple[str, str], ...]] = []
+    item_coverage_gains: list[float] = []
+    term_to_item_weights: dict[tuple[str, str], list[tuple[int, float]]] = {}
+
     for index, item in enumerate(evidence_pool):
-        channel_score = score_evidence_item_by_channel(
-            item,
-            job,
-            semantic_policy=semantic_policy,
-        )
+        if prepared_context is not None:
+            channel_score = _score_evidence_item_by_channel_with_context(
+                item,
+                prepared_context,
+            )
+        else:
+            channel_score = score_evidence_item_by_channel(
+                item,
+                job,
+                semantic_policy=semantic_policy,
+            )
+        coverage = channel_score["coverage"]
         compatibility_score = score_evidence_item(
             item,
             [
-                *channel_score["coverage"]["required"],
-                *channel_score["coverage"]["technology"],
-                *channel_score["coverage"]["responsibilities"],
-                *channel_score["coverage"]["context"],
+                *coverage["required"],
+                *coverage["technology"],
+                *coverage["responsibilities"],
+                *coverage["context"],
             ],
         )
-        scored.append(
-            {
-                **item,
-                "score": float(channel_score["score"]) + float(compatibility_score) * 0.1,
-                "channel_coverage": channel_score["coverage"],
-                "support_state": str(
-                    channel_score.get("support_state")
-                    or item.get("support_state")
-                    or "unverified"
-                ),
-                "_selection_index": index,
-            }
+        score_value = float(channel_score["score"]) + float(compatibility_score) * 0.1
+        scored_item = {
+            **item,
+            "score": score_value,
+            "channel_coverage": coverage,
+            "support_state": str(item.get("support_state") or "unverified"),
+            "relevance_state": channel_score["relevance_state"],
+        }
+        scored.append(scored_item)
+
+        # Reuse normalized search text from channel scoring and tokenize each item once.
+        item_text = channel_score.get("text")
+        if not isinstance(item_text, str):
+            item_text = _evidence_search_text(item)
+        item_tokens.append(frozenset(_tokenize(item_text)))
+        item_character_costs.append(
+            max(240, len(item_text) + len(str(item.get("evidence_id") or "")) + 180)
         )
-    first = min(
-        scored,
-        key=lambda item: (
-            -len(list((item.get("channel_coverage") or {}).get("required") or [])),
-            -len(list((item.get("channel_coverage") or {}).get("technology") or [])),
-            -float(item.get("score") or 0.0),
-            str(item.get("evidence_id") or ""),
+
+        item_section = str(scored_item.get("source_section") or "")
+        item_sections.append(item_section)
+        item_parents.append((item_section, str(scored_item.get("parent_id") or "")))
+        item_evidence_ids.append(str(scored_item.get("evidence_id") or ""))
+        item_residual_scores.append(score_value * 0.01)
+
+        initial_gain = 0.0
+        pair_weights_for_item: dict[tuple[str, str], float] = {}
+        for channel, terms in (coverage or {}).items():
+            weight = _RANKING_CHANNEL_WEIGHTS[channel]
+            for term in terms:
+                pair = (channel, term)
+                initial_gain += weight
+                pair_weights_for_item[pair] = pair_weights_for_item.get(pair, 0.0) + weight
+        for pair, total_weight in pair_weights_for_item.items():
+            term_to_item_weights.setdefault(pair, []).append((index, total_weight))
+        item_coverage_pairs.append(tuple(pair_weights_for_item))
+        item_coverage_gains.append(initial_gain)
+
+    first_idx = min(
+        range(len(scored)),
+        key=lambda idx: (
+            -len(list((scored[idx].get("channel_coverage") or {}).get("required") or [])),
+            -len(list((scored[idx].get("channel_coverage") or {}).get("technology") or [])),
+            -float(scored[idx].get("score") or 0.0),
+            item_evidence_ids[idx],
         ),
     )
-    selected = [first]
-    remaining = [item for item in scored if item is not first]
-    while remaining and len(selected) < limit:
-        covered = {
-            (channel, term)
-            for item in selected
-            for channel, terms in (item.get("channel_coverage") or {}).items()
-            for term in terms
-        }
-        best = max(
-            remaining,
-            key=lambda item: (
-                sum(
-                    {"required": 5.0, "technology": 4.0, "responsibilities": 3.0, "preferred": 2.0, "context": 1.0}[channel]
-                    for channel, terms in (item.get("channel_coverage") or {}).items()
-                    for term in terms
-                    if (channel, term) not in covered
-                )
-                - 2.0
-                * _jaccard_tokens(
-                    _evidence_search_text(selected[0]),
-                    _evidence_search_text(item),
-                )
-                + float(item.get("score") or 0.0) * 0.01,
-                str(item.get("evidence_id") or ""),
-            ),
-        )
-        selected.append(best)
-        remaining.remove(best)
-    for item in selected:
-        item["support_state"] = str(item.get("support_state") or "unverified")
-        item.pop("_selection_index", None)
+    if max_characters is not None and item_character_costs[first_idx] > max(0, int(max_characters)):
+        return []
+    selected = [scored[first_idx]]
+    selected_characters = item_character_costs[first_idx]
+    remaining = [idx for idx in range(len(scored)) if idx != first_idx]
+    last_selected_idx = first_idx
+
+    covered: set[tuple[str, str]] = set()
+    selected_parents: set[tuple[str, str]] = set()
+    selected_sections: set[str] = set()
+    max_overlaps = [0.0] * len(scored)
+
+    while remaining and (limit is None or len(selected) < limit):
+        # Incrementally update covered terms, diversity sets, and pairwise max overlap
+        # using only the newly selected item.
+        for pair in item_coverage_pairs[last_selected_idx]:
+            if pair not in covered:
+                covered.add(pair)
+                for rem_idx, weight in term_to_item_weights.get(pair, ()):
+                    item_coverage_gains[rem_idx] -= weight
+        chosen_parent = item_parents[last_selected_idx]
+        if chosen_parent[1].strip():
+            selected_parents.add(chosen_parent)
+        chosen_section = item_sections[last_selected_idx]
+        if chosen_section.strip():
+            selected_sections.add(chosen_section)
+        chosen_tokens = item_tokens[last_selected_idx]
+        if chosen_tokens:
+            chosen_len = len(chosen_tokens)
+            for rem_idx in remaining:
+                current_max = max_overlaps[rem_idx]
+                if current_max >= 1.0:
+                    continue
+                rem_tokens = item_tokens[rem_idx]
+                if not rem_tokens:
+                    continue
+                intersection = len(chosen_tokens & rem_tokens)
+                if intersection:
+                    overlap = intersection / (chosen_len + len(rem_tokens) - intersection)
+                    if overlap > current_max:
+                        max_overlaps[rem_idx] = overlap
+
+        best_pos = 0
+        best_key: tuple[float, str] | None = None
+        for pos, rem_idx in enumerate(remaining):
+            if max_characters is not None and (
+                selected_characters + item_character_costs[rem_idx] > max(0, int(max_characters))
+            ):
+                continue
+            item_section = item_sections[rem_idx]
+            item_parent = item_parents[rem_idx]
+            diversity_bonus = (
+                (0.25 if item_parent[1] and item_parent not in selected_parents else 0.0)
+                + (0.25 if item_section and item_section not in selected_sections else 0.0)
+            )
+            total_gain = (
+                item_coverage_gains[rem_idx]
+                + diversity_bonus
+                - 2.0 * max_overlaps[rem_idx]
+                + item_residual_scores[rem_idx]
+            )
+            candidate_key = (-total_gain, item_evidence_ids[rem_idx])
+            if best_key is None or candidate_key < best_key:
+                best_key = candidate_key
+                best_pos = pos
+        best_idx = remaining.pop(best_pos)
+        if max_characters is not None and (
+            selected_characters + item_character_costs[best_idx] > max(0, int(max_characters))
+        ):
+            # No remaining candidate fits the request budget.
+            if not any(
+                selected_characters + item_character_costs[idx] <= max(0, int(max_characters))
+                for idx in remaining
+            ):
+                break
+            continue
+        selected.append(scored[best_idx])
+        selected_characters += item_character_costs[best_idx]
+        last_selected_idx = best_idx
+
     return selected
 
 
@@ -1798,21 +1949,38 @@ def score_evidence_item(item: dict[str, Any], jd_skills: list[str]) -> float:
     )
 
 
-def _semantic_term_variants(term: str, semantic_policy: dict[str, Any] | None) -> list[str]:
+def _semantic_skill_alias_index(
+    semantic_policy: dict[str, Any] | None,
+) -> tuple[dict[str, Any], dict[str, list[str]]] | None:
+    if not isinstance(semantic_policy, dict):
+        return None
+    maps = semantic_policy.get("maps")
+    skill_map = maps.get("skill") if isinstance(maps, dict) else None
+    if not isinstance(skill_map, dict):
+        return None
+    aliases_by_canonical: dict[str, list[str]] = {}
+    for alias, mapped in skill_map.items():
+        if str(alias).strip():
+            aliases_by_canonical.setdefault(str(mapped).casefold(), []).append(str(alias))
+    return skill_map, aliases_by_canonical
+
+
+def _semantic_term_variants(
+    term: str,
+    semantic_policy: dict[str, Any] | None,
+    *,
+    _alias_index: tuple[dict[str, Any], dict[str, list[str]]] | None = None,
+) -> list[str]:
     normalized = str(term or "").strip()
     if not normalized:
         return []
     variants = [normalized]
-    if not isinstance(semantic_policy, dict):
+    resolved_index = _alias_index if _alias_index is not None else _semantic_skill_alias_index(semantic_policy)
+    if resolved_index is None:
         return variants
-    maps = semantic_policy.get("maps")
-    skill_map = maps.get("skill") if isinstance(maps, dict) else None
-    if not isinstance(skill_map, dict):
-        return variants
+    skill_map, aliases_by_canonical = resolved_index
     canonical = str(skill_map.get(normalized.casefold()) or normalized.casefold())
-    for alias, mapped in skill_map.items():
-        if str(mapped).casefold() == canonical and str(alias).strip():
-            variants.append(str(alias))
+    variants.extend(aliases_by_canonical.get(canonical, ()))
     return list(dict.fromkeys(variants))
 
 
@@ -1824,26 +1992,46 @@ def _ranking_requirement_channels(
         raw_values = list(values or [])
         return bounded_term_values(raw_values, limit=max(len(raw_values), 8))
 
+    required = exhaustive(
+        job.get("required_skills_canonical") or job.get("required_skills")
+    )
+    preferred = exhaustive(
+        job.get("preferred_skills_canonical") or job.get("preferred_skills")
+    )
+    technology = exhaustive(
+        job.get("tech_stack_canonical") or job.get("tech_stack")
+    )
+    responsibilities = exhaustive(job.get("responsibilities"))
+    context = [
+        value
+        for value in (
+            str(job.get("title") or ""),
+            str(job.get("job_family") or ""),
+            str(job.get("domain") or ""),
+        )
+        if value.strip()
+    ]
+    if not (required or preferred or technology or responsibilities):
+        raw_description = str(
+            job.get("description_cleaned")
+            or job.get("description")
+            or job.get("job_description")
+            or job.get("raw_description")
+            or ""
+        ).strip()
+        if raw_description:
+            raw_terms = [
+                token
+                for token in re.findall(r"[A-Za-z0-9+#][A-Za-z0-9+#._-]*", raw_description)
+                if len(token) >= 2 and token.casefold() not in _STOPWORDS
+            ]
+            context = bounded_term_values([*context, *raw_terms], limit=32)
     return {
-        "required": exhaustive(
-            job.get("required_skills_canonical") or job.get("required_skills")
-        ),
-        "preferred": exhaustive(
-            job.get("preferred_skills_canonical") or job.get("preferred_skills")
-        ),
-        "technology": exhaustive(
-            job.get("tech_stack_canonical") or job.get("tech_stack")
-        ),
-        "responsibilities": exhaustive(job.get("responsibilities")),
-        "context": [
-            value
-            for value in (
-                str(job.get("title") or ""),
-                str(job.get("job_family") or ""),
-                str(job.get("domain") or ""),
-            )
-            if value.strip()
-        ],
+        "required": required,
+        "preferred": preferred,
+        "technology": technology,
+        "responsibilities": responsibilities,
+        "context": context,
     }
 
 
@@ -1862,26 +2050,131 @@ def _evidence_search_text(item: dict[str, Any]) -> str:
         )
     ]
     return "\n".join(
-        re.sub(r"[^\S\r\n]+", " ", part).strip()
+        _HORIZONTAL_WHITESPACE_RE.sub(" ", part).strip()
         for part in parts
         if part
     ).strip()
 
 
+def _jaccard_token_sets(
+    left_tokens: set[str] | frozenset[str],
+    right_tokens: set[str] | frozenset[str],
+) -> float:
+    """Return Jaccard similarity for pre-tokenized token sets."""
+    if not left_tokens and not right_tokens:
+        return 0.0
+    intersection = len(left_tokens & right_tokens)
+    if not intersection:
+        return 0.0
+    union = len(left_tokens) + len(right_tokens) - intersection
+    return intersection / union
+
+
 def _jaccard_tokens(left: str, right: str) -> float:
-    left_tokens = _tokenize(left)
-    right_tokens = _tokenize(right)
-    union = left_tokens | right_tokens
-    return len(left_tokens & right_tokens) / len(union) if union else 0.0
+    return _jaccard_token_sets(_tokenize(left), _tokenize(right))
+
+
+def _searchable_term_text(value: str, *, preserve_boundaries: bool = False) -> str:
+    disallowed = (
+        _SEARCHABLE_BOUNDARY_DISALLOWED_RE
+        if preserve_boundaries
+        else _SEARCHABLE_PLAIN_DISALLOWED_RE
+    )
+    cleaned = disallowed.sub(" ", str(value or "").lower())
+    return _SEARCHABLE_SPACE_RE.sub(" ", cleaned).strip()
+
+
+def _normalize_present_token(token: str) -> str:
+    irregular = _IRREGULAR_PRESENT_TOKENS.get(token)
+    if irregular is not None:
+        return irregular
+    if len(token) > 5 and token.endswith("ing"):
+        return token[:-3]
+    if len(token) > 4 and token.endswith("ed"):
+        return token[:-2]
+    if len(token) > 4 and token.endswith("s"):
+        return token[:-1]
+    return token
+
+
+def _prepare_term_variant(variant: str) -> _PreparedTermVariant:
+    searchable_variant = _searchable_term_text(variant, preserve_boundaries=True)
+    boundary_pattern = (
+        re.compile(rf"(?<![a-z0-9]){re.escape(searchable_variant)}(?![a-z0-9])")
+        if searchable_variant
+        else None
+    )
+    term_tokens = (
+        tuple(_normalize_present_token(token) for token in searchable_variant.split())
+        if searchable_variant
+        else ()
+    )
+    aliases = _QUALIFIER_CONTEXT_ALIASES.get(variant, (variant,))
+    negation_patterns = tuple(
+        re.compile(rf"(?<!\w){re.escape(alias)}(?!\w)", re.IGNORECASE)
+        for alias in aliases
+    )
+    return _PreparedTermVariant(
+        searchable=searchable_variant,
+        boundary_pattern=boundary_pattern,
+        term_tokens=term_tokens,
+        negation_patterns=negation_patterns,
+    )
+
+
+def _prepare_channel_scoring_context(
+    job: dict[str, Any],
+    semantic_policy: dict[str, Any] | None = None,
+) -> _PreparedChannelContext:
+    """Precompute requirement channels, semantic variants, and match patterns for one job."""
+    channels = _ranking_requirement_channels(job, semantic_policy)
+    alias_index = _semantic_skill_alias_index(semantic_policy)
+    variants_by_term: dict[str, tuple[str, ...]] = {}
+    prepared_variants: dict[str, _PreparedTermVariant] = {}
+    for terms in channels.values():
+        for term in terms:
+            if term in variants_by_term:
+                continue
+            variants = tuple(_semantic_term_variants(term, semantic_policy, _alias_index=alias_index))
+            variants_by_term[term] = variants
+            for variant in variants:
+                if variant not in prepared_variants:
+                    prepared_variants[variant] = _prepare_term_variant(variant)
+    return _PreparedChannelContext(
+        channels=channels,
+        variants_by_term=variants_by_term,
+        prepared_variants=prepared_variants,
+    )
+
+
+def _is_negated_term_prepared(
+    folded_text: str,
+    negation_patterns: tuple[re.Pattern[str], ...],
+) -> bool:
+    matches = [
+        match
+        for pattern in negation_patterns
+        for match in pattern.finditer(folded_text)
+    ]
+    if not matches:
+        return False
+
+    def negated_at(match: re.Match[str]) -> bool:
+        sentence_start = max(
+            folded_text.rfind(".", 0, match.start()),
+            folded_text.rfind("!", 0, match.start()),
+            folded_text.rfind("?", 0, match.start()),
+            folded_text.rfind("\n", 0, match.start()),
+        ) + 1
+        prefix = folded_text[max(sentence_start, match.start() - 48):match.start()]
+        return bool(_QUALIFIER_NEGATION_RE.search(prefix))
+
+    return all(negated_at(match) for match in matches)
 
 
 def _term_is_present(text: str, term: str) -> bool:
-    def searchable(value: str, *, preserve_boundaries: bool = False) -> str:
-        allowed = r"[^a-z0-9+#.!?;\r\n]+" if preserve_boundaries else r"[^a-z0-9+#]+"
-        return re.sub(r"[ \t\f\v]+", " ", re.sub(allowed, " ", str(value or "").lower())).strip()
-
-    searchable_text = searchable(text, preserve_boundaries=True)
-    searchable_term = searchable(term, preserve_boundaries=True)
+    searchable_text = _searchable_term_text(text, preserve_boundaries=True)
+    searchable_term = _searchable_term_text(term, preserve_boundaries=True)
     if not searchable_term:
         return False
     if re.search(
@@ -1889,27 +2182,11 @@ def _term_is_present(text: str, term: str) -> bool:
         searchable_text,
     ):
         return True
-    def normalize_token(token: str) -> str:
-        irregular = {
-            "built": "build",
-            "led": "lead",
-            "ran": "run",
-        }
-        if token in irregular:
-            return irregular[token]
-        if len(token) > 5 and token.endswith("ing"):
-            return token[:-3]
-        if len(token) > 4 and token.endswith("ed"):
-            return token[:-2]
-        if len(token) > 4 and token.endswith("s"):
-            return token[:-1]
-        return token
-
-    term_tokens = [normalize_token(token) for token in searchable_term.split()]
+    term_tokens = [_normalize_present_token(token) for token in searchable_term.split()]
     if len(term_tokens) < 2:
         return False
-    for segment in re.split(r"[\r\n.!?;]+", searchable_text):
-        text_tokens = [normalize_token(token) for token in segment.split()]
+    for segment in _TERM_SEGMENT_SPLIT_RE.split(searchable_text):
+        text_tokens = [_normalize_present_token(token) for token in segment.split()]
         term_index = 0
         for text_token in text_tokens:
             if text_token == term_tokens[term_index]:
@@ -1919,6 +2196,69 @@ def _term_is_present(text: str, term: str) -> bool:
     return False
 
 
+def _score_evidence_item_by_channel_with_context(
+    item: dict[str, Any],
+    context: _PreparedChannelContext,
+) -> dict[str, Any]:
+    text = _evidence_search_text(item)
+    searchable_text = _searchable_term_text(text, preserve_boundaries=True)
+    folded_text = _normalize_optional_text(text).casefold()
+    segment_tokens: list[list[str]] | None = None
+    variant_match_cache: dict[str, bool] = {}
+
+    def variant_matches(variant: str) -> bool:
+        cached = variant_match_cache.get(variant)
+        if cached is not None:
+            return cached
+        nonlocal segment_tokens
+        prepared = context.prepared_variants[variant]
+        present = False
+        if prepared.boundary_pattern is not None:
+            if prepared.boundary_pattern.search(searchable_text):
+                present = True
+            elif len(prepared.term_tokens) >= 2:
+                if segment_tokens is None:
+                    segment_tokens = [
+                        [_normalize_present_token(token) for token in segment.split()]
+                        for segment in _TERM_SEGMENT_SPLIT_RE.split(searchable_text)
+                    ]
+                term_tokens = prepared.term_tokens
+                target_len = len(term_tokens)
+                for text_tokens in segment_tokens:
+                    term_index = 0
+                    for text_token in text_tokens:
+                        if text_token == term_tokens[term_index]:
+                            term_index += 1
+                            if term_index == target_len:
+                                present = True
+                                break
+                    if present:
+                        break
+        matched = present and not _is_negated_term_prepared(
+            folded_text,
+            prepared.negation_patterns,
+        )
+        variant_match_cache[variant] = matched
+        return matched
+
+    coverage = {
+        channel: [
+            term
+            for term in terms
+            if any(variant_matches(variant) for variant in context.variants_by_term[term])
+        ]
+        for channel, terms in context.channels.items()
+    }
+    score = sum(_RANKING_CHANNEL_WEIGHTS[channel] for channel, terms in coverage.items() if terms)
+    return {
+        "coverage": coverage,
+        "score": score,
+        "text": text,
+        "relevance_state": "relevant" if any(coverage.values()) else "unmatched",
+        "support_state": str(item.get("support_state") or "unverified"),
+    }
+
+
 def score_evidence_item_by_channel(
     item: dict[str, Any],
     job: dict[str, Any],
@@ -1926,34 +2266,13 @@ def score_evidence_item_by_channel(
     semantic_policy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return deterministic weighted requirement-channel coverage."""
-    text = _evidence_search_text(item)
-    channels = _ranking_requirement_channels(job, semantic_policy)
-    weights = {
-        "required": 5.0,
-        "technology": 4.0,
-        "responsibilities": 3.0,
-        "preferred": 2.0,
-        "context": 1.0,
-    }
-    coverage = {
-        channel: [
-            term
-            for term in terms
-            if any(
-                _term_is_present(text, variant)
-                and not _is_negated_term(text, variant)
-                for variant in _semantic_term_variants(term, semantic_policy)
-            )
-        ]
-        for channel, terms in channels.items()
-    }
-    score = sum(weights[channel] for channel, terms in coverage.items() if terms)
-    return {
-        "coverage": coverage,
-        "score": score,
-        "text": text,
-        "support_state": "supported" if any(coverage.values()) else "unverified",
-    }
+    return _score_evidence_item_by_channel_with_context(
+        item,
+        _prepare_channel_scoring_context(job, semantic_policy),
+    )
+
+
+_DEFAULT_SCORE_EVIDENCE_ITEM_BY_CHANNEL = score_evidence_item_by_channel
 
 
 def build_evidence_excerpt(
@@ -3071,6 +3390,7 @@ def _assess_requirement_support(
         if str(skill).strip()
     )
     assessment: dict[str, Any] = {
+        "requirement": str(descriptor.get("requirement") or "").strip(),
         "canonical_match": canonical_match,
         "qualifier_status": "unverified",
         "qualified_support": False,
