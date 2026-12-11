@@ -55,7 +55,7 @@
 - [ ] F3 Wire retryable bounded reassessment into the normal production shortlist path through existing evidence retrieval; increase the retrieval request per attempt and restrict retry output to requested unresolved occurrence IDs. Preserve `U` when no supported assessor or evidence exists.
 - [ ] F4 Keep the accepted manual-selection Final Top N snapshot authoritative across Stage 7 validation and worker execution after runtime configuration changes.
 - [ ] F5 Normalize legacy `cv_analysis` metadata at resume boundaries and ensure newly emitted active stage lists contain only the five supported stages.
-- [ ] F6 Keep PDF proof/retry optional and independent of canonical Markdown CV validity; make the retry regression deterministic and verify Markdown survives rejected PDF proof.
+- [ ] F6 Keep PDF proof/retry optional and independent of canonical Markdown CV validity and job progression; make retry regressions deterministic and verify rejected proof or retry failure leaves Markdown valid and the generation outcome successful.
 - [ ] F7 Avoid ranking preparation work and serialization for evidence that cannot fit the final 25,000-character request; preserve relevant candidate and job context before optional evidence and preserve canonical evidence for CV Generation.
 - [ ] F8 Run the focused regression suites and strict OpenSpec validation for these corrections; record runtime-only live-probe blockers without repeating provider-backed execution.
 - [ ] F9 Allow explicit manual CV recovery for suitable unscored jobs with authoritative identity and usable source context; preserve unavailable score/rank and do not fabricate Ranking or automatic-admission records. Cover API, worker, and user-visible outcomes.

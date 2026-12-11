@@ -108,8 +108,19 @@ The system SHALL distinguish CV artifact persistence failure from persistence fa
 - **THEN** the system retains the last known durable state, exposes lifecycle status as unresolved when available, and reconciles the terminal result against the same attempt identity after persistence recovers.
 
 #### Scenario: CV artifact persistence fails
-- **WHEN** Markdown or PDF artifact persistence fails but lifecycle records remain writable
+- **WHEN** canonical Markdown CV persistence fails but lifecycle records remain writable
 - **THEN** the artifact failure is recorded as a CV Generation outcome without misclassifying the attempt-record store as failed.
+
+### Requirement: PDF is optional to Markdown CV validity and job progression
+Markdown SHALL remain the canonical CV artifact. PDF rendering, proof, persistence, and retry SHALL be optional artifact operations. A PDF failure SHALL NOT invalidate an otherwise valid persisted Markdown CV, change its successful generation outcome to failure, or block subsequent job progression. Track PDF availability separately and use only existing artifact and retry mechanisms; PDF success is not a progression prerequisite.
+
+#### Scenario: PDF proof fails during retry
+- **WHEN** a PDF retry is rejected by proof checks after a valid Markdown CV has been persisted
+- **THEN** the Markdown CV remains valid and available, the PDF outcome is reported separately, and job progression continues as if the optional PDF were unavailable.
+
+#### Scenario: PDF rendering or persistence is unavailable
+- **WHEN** PDF rendering, proof, or persistence fails while canonical Markdown remains valid
+- **THEN** CV Generation remains successful for the Markdown artifact, the PDF may be marked unavailable or retryable, and no new stage, gate, or retry framework is introduced.
 
 ### Requirement: Idempotent replay and retry use the same attempt identity
 The manual CV-generation endpoint SHALL resolve a matching idempotent replay before mutable availability checks and SHALL prevent an uncertain or active attempt from creating duplicate generation work.

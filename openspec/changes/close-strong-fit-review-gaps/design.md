@@ -19,7 +19,7 @@ See `proposal.md` for motivation and the three capability deltas for observable 
 
 - Reintroduce a CV Analysis stage, a second suitability/readiness gate, another ranking order, or a new queue/persistence service.
 - Add numeric weights for `P`, unlimited assessment retries, or an arbitrary evidence-item count cap.
-- Change accepted CV factual-integrity, human-review, PDF-proof, or artifact authorization contracts.
+- Change accepted CV factual-integrity, human-review, PDF-proof criteria, or artifact authorization; this change isolates optional PDF failures from canonical Markdown success and job progression.
 - Treat reported review text as proof without reproducing cases in focused verification.
 
 ## Decisions
@@ -66,7 +66,7 @@ Ranking reduction removes redundant optional evidence first and does not compact
 
 ### Treat PDF as an optional artifact contract
 
-Canonical CV content is Markdown. PDF rendering, proof, download, and retry are independent optional artifact operations. A render or proof failure may leave PDF unavailable or retryable, but it does not invalidate persisted Markdown or job admission to CV Generation. Tests for the retry contract must exercise a deterministic renderer result and must verify Markdown remains intact when PDF proof is rejected.
+Canonical CV content is Markdown. PDF rendering, proof, persistence, download, and retry are independent optional artifact operations. A render, proof, or persistence failure may leave PDF unavailable or retryable, but does not invalidate a valid persisted Markdown CV, change its successful generation outcome to failure, or block subsequent job progression. Use the existing artifact and retry mechanisms; no new stage or gate is required. Tests for the retry contract must exercise a deterministic renderer result and verify that Markdown validity and job progression remain intact when PDF proof or retry fails.
 
 ### Preserve the accepted manual-selection cutoff and active stage vocabulary
 
