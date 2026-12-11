@@ -646,6 +646,63 @@ def test_changed_inputs_never_reuse_previous_accepted_markdown_after_failure(tmp
     assert "Old input content" not in second.get("cv_markdown", "")
 
 
+def test_stale_disk_markdown_is_not_returned_when_manifest_checksum_mismatches(tmp_path, monkeypatch) -> None:
+    import json
+    from fitcv.cv_workflow import runtime
+
+    monkeypatch.setattr(runtime, "_invoke_agent", lambda prompt_id, *_args, **_kwargs: (
+        {"text": "# Review\n\nCurrent job."} if "research" in prompt_id
+        else (_ for _ in ()).throw(runtime.CvWorkflowTechnicalError("composer:offline"))
+    ))
+    fingerprint = runtime._workflow_fingerprint(
+        "stale-checksum", "Current job.", {}, selected_evidence=[],
+        evidence_selection_summary={}, requirement_context={}, config={},
+        job_title="", source_url="", source_label="job description",
+    )
+    (tmp_path / "cv.md").write_text("# Stale CV\n\n## Summary\nOld content.\n", encoding="utf-8")
+    (tmp_path / "job_review.md").write_text("Current job.", encoding="utf-8")
+    (tmp_path / "workflow.json").write_text(json.dumps({
+        "outcome": "accepted", "input_fingerprint": fingerprint,
+        "cv_sha256": "0" * 64, "job_review_sha256": "0" * 64,
+    }), encoding="utf-8")
+
+    result = runtime.run_cv_workflow(
+        job={"job_id": "stale-checksum", "title": "Analyst", "description": "Current job."},
+        profile={}, config={}, artifact_dir=tmp_path,
+    )
+
+    assert result["outcome"] == "generation_failed"
+    assert "Stale CV" not in result.get("cv_markdown", "")
+
+
+def test_manifest_pdf_update_failure_does_not_fail_accepted_markdown(tmp_path, monkeypatch) -> None:
+    from fitcv.cv_workflow import runtime
+
+    def invoke(prompt_id, *_args, **_kwargs):
+        if "validate" in prompt_id:
+            return {"verdict": "PASS", "corrections": [], "warnings": []}
+        if "compose" in prompt_id:
+            return {"text": "# Candidate\n\n## Summary\nCurrent content."}
+        return {"text": "# Review\n\nCurrent job."}
+
+    monkeypatch.setattr(runtime, "_invoke_agent", invoke)
+    original_replace = Path.replace
+
+    def fail_manifest_replace(path, target):
+        if target.name == "workflow.json":
+            raise OSError("manifest unavailable")
+        return original_replace(path, target)
+
+    monkeypatch.setattr(Path, "replace", fail_manifest_replace)
+    result = runtime.run_cv_workflow(
+        job={"job_id": "manifest-failure", "title": "Analyst", "description": "Current job."},
+        profile={}, config={}, artifact_dir=tmp_path,
+    )
+
+    assert result["outcome"] == "accepted"
+    assert result["cv_markdown"].startswith("# Candidate")
+
+
 def test_pass_checkpoint_with_missing_required_section_is_not_recovered_as_accepted(tmp_path, monkeypatch) -> None:
     from fitcv.cv_workflow import runtime
 

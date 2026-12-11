@@ -5628,7 +5628,23 @@ def run_pipeline(
                 and review_state in {"none", "approved"}
                 else "blocked"
             )
-            pipeline_store.store_cv_version(version, config)
+            try:
+                pipeline_store.store_cv_version(version, config)
+            except Exception:
+                if version.get("pdf_content_blob") is None:
+                    raise
+                # Retry the required Markdown write without the optional PDF.
+                version.update({
+                    "pdf_status": "failed",
+                    "pdf_error_code": "pdf_persistence_failed",
+                    "pdf_error_message": "Optional PDF persistence failed.",
+                })
+                for pdf_field in (
+                    "pdf_filename", "pdf_media_type", "pdf_content_length",
+                    "pdf_content_checksum", "pdf_content_blob",
+                ):
+                    version.pop(pdf_field, None)
+                pipeline_store.store_cv_version(version, config)
             results.append({
                 "job_url": str(job.get("job_url") or ""),
                 "run_id": run_id,

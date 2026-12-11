@@ -1378,11 +1378,7 @@ def _execute_single_job_stage7(
                 if value is not None
             }
         lifecycle_phase = "artifact_persistence"
-        terminal = update_cv_version(
-            reserved_version_id,
-            generation_status=generation_status,
-            content=content,
-            metadata={
+        terminal_metadata = {
                 "generator_id": "fitcv.cv_workflow.run_cv_workflow",
                 "model_id": generation.get("model") or config.get("cv_generation_model"),
                 "prompt_id": config.get("cv_generation_prompt_version") or config.get("cv_prompt_version"),
@@ -1404,13 +1400,40 @@ def _execute_single_job_stage7(
                 "pdf_content_length": len(pdf_content) if pdf_content is not None else None,
                 "pdf_content_checksum": hashlib.sha256(pdf_content).hexdigest() if pdf_content is not None else None,
                 "pdf_content_blob": pdf_content,
-            },
+            }
+        try:
+            terminal = update_cv_version(
+            reserved_version_id,
+            generation_status=generation_status,
+            content=content,
+            metadata=terminal_metadata,
             error_code=(
                 str((generation.get("error") or {}).get("code") or (generation.get("error") or {}).get("stage") or "")
                 or None
             ),
             error_message=(str((generation.get("error") or {}).get("message") or "") or None),
         )
+        except Exception:
+            if pdf_content is None:
+                raise
+            terminal_metadata.update({
+                "pdf_status": "failed",
+                "pdf_error_code": "pdf_persistence_failed",
+                "pdf_error_message": "Optional PDF persistence failed.",
+                "pdf_filename": None,
+                "pdf_media_type": None,
+                "pdf_content_length": None,
+                "pdf_content_checksum": None,
+                "pdf_content_blob": None,
+            })
+            terminal = update_cv_version(
+                reserved_version_id,
+                generation_status=generation_status,
+                content=content,
+                metadata=terminal_metadata,
+                error_code=(str((generation.get("error") or {}).get("code") or (generation.get("error") or {}).get("stage") or "") or None),
+                error_message=(str((generation.get("error") or {}).get("message") or "") or None),
+            )
         terminal_version_persisted = True
         lifecycle_phase = "lifecycle_persistence"
         if review_state != "none":

@@ -600,7 +600,13 @@ def run_cv_workflow(
         markdown = ""
         if previous_manifest.get("input_fingerprint") == fingerprint:
             try:
-                markdown = markdown_path.read_text(encoding="utf-8")
+                disk_markdown = markdown_path.read_text(encoding="utf-8")
+                disk_checksum = hashlib.sha256(disk_markdown.encode("utf-8")).hexdigest()
+                if (
+                    _has_usable_cv_content(disk_markdown)
+                    and previous_manifest.get("cv_sha256") == disk_checksum
+                ):
+                    markdown = disk_markdown
             except OSError:
                 pass
         if not markdown.strip():
@@ -765,5 +771,11 @@ def run_cv_workflow(
     if outcome in {"accepted", "review_required", "not_validated"} and usable:
         pdf_status, render_acceptance, pdf_sha256 = render_markdown(markdown)
         manifest.update({"pdf_status": pdf_status, "pdf_sha256": pdf_sha256, "render_acceptance": render_acceptance})
-    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-    return {**manifest, "cv_markdown": markdown, "job_review": job_review, "reused": False}
+    result_payload = {**manifest, "cv_markdown": markdown, "job_review": job_review, "reused": False}
+    # Markdown is canonical; a PDF outcome manifest update is optional. Preserve a
+    # previously valid manifest if its atomic replacement fails.
+    try:
+        _write_json_atomic(manifest_path, manifest)
+    except OSError:
+        pass
+    return result_payload

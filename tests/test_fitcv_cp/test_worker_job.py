@@ -5974,6 +5974,44 @@ def test_execute_manual_cv_generation_unranked_preserves_artifacts_and_handles_p
         assert sqlite_store.get_cv_download("cv-unranked-pdffail")["content"].decode("utf-8") == (
             "# Candidate Example\n## Summary\nCanonical Markdown preserved\n"
         )
+
+        # A real SQLite PDF constraint failure must roll back only the PDF-bearing
+        # attempt; the worker retries and persists the canonical Markdown row.
+        with sqlite_store._sqlite_connection(sqlite_path) as conn:
+            conn.execute(
+                """CREATE TRIGGER reject_optional_cv_pdf
+                   BEFORE UPDATE OF pdf_content_blob ON cv_versions
+                   WHEN NEW.version_id='cv-unranked-pdfpersistfail'
+                     AND NEW.pdf_content_blob IS NOT NULL
+                   BEGIN
+                       SELECT RAISE(ABORT, 'optional PDF storage capacity exceeded');
+                   END"""
+            )
+            conn.commit()
+
+        with patch("fitcv.pipeline.retrieve_evidence_bundle", side_effect=RuntimeError("retrieval unavailable")), \
+             patch("fitcv.pipeline.run_cv_workflow", side_effect=_fake_workflow_success):
+            execute_manual_cv_generation(
+                run_id="run-worker-unranked",
+                run_job_id="rj-unranked-1",
+                job_url=unranked_snapshot["job_url"],
+                reason="PDF storage capacity is optional",
+                actor="operator",
+                cv_version_id="cv-unranked-pdfpersistfail",
+                idempotency_key="idem-unranked-pdfpersistfail",
+                action_id="act-unranked-pdfpersistfail",
+            )
+
+        versions_after_pdf_persistence_failure = sqlite_store.list_cv_versions("rj-unranked-1")
+        v3 = next(v for v in versions_after_pdf_persistence_failure if v["version_id"] == "cv-unranked-pdfpersistfail")
+        assert v3["generation_status"] == "generated"
+        assert v3["pdf_status"] == "failed"
+        assert v3["pdf_error_code"] == "pdf_persistence_failed"
+        assert v3["submission_clearance"] == "eligible"
+        assert v3["cv_markdown"] == "# Candidate Example\n## Projects\nStrategy Analytics Engine\n"
+        assert sqlite_store.get_cv_download("cv-unranked-pdfpersistfail")["content"].decode("utf-8") == v3["cv_markdown"]
+        assert len(versions_after_pdf_persistence_failure) == 3
+
         assert len(sqlite_store.list_cv_versions("rj-top-1")) == 1
         run_after = sqlite_store.get_run("run-worker-unranked")
         assert json.loads(run_after.results_export_json) == export_payload

@@ -4872,22 +4872,45 @@ def test_ranking_prompt_omission_preserves_canonical_evidence_and_markdown_pdf_i
     mock_rank_jobs.return_value = [ranked_job]
 
     captured_workflow_evidence: list[list[dict[str, Any]]] = []
+    pdf_bytes = b"%PDF-1.7\noptional persisted artifact\n"
 
-    def _fake_workflow(*, selected_evidence: list[dict[str, Any]], **_kwargs: Any) -> dict[str, Any]:
+    def _fake_workflow(
+        *, selected_evidence: list[dict[str, Any]], artifact_dir: str, **_kwargs: Any
+    ) -> dict[str, Any]:
         captured_workflow_evidence.append(list(selected_evidence))
+        pdf_path = Path(artifact_dir) / "optional.pdf"
+        pdf_path.parent.mkdir(parents=True, exist_ok=True)
+        pdf_path.write_bytes(pdf_bytes)
         return {
             "outcome": "accepted",
             "verdict": "PASS",
             "cv_markdown": "# Candidate\n## Projects\nStrategic AI Portfolio\n",
             "check_errors": [],
-            "pdf_status": "failed",
-            "render_acceptance": {"render_status": "failed"},
+            "pdf_status": "accepted",
+            "render_acceptance": {
+                "render_status": "pass",
+                "artifact_pdf_path": str(pdf_path),
+                "artifact_checksum": hashlib.sha256(pdf_bytes).hexdigest(),
+            },
         }
 
     stored_versions: list[dict[str, Any]] = []
-    mock_store_cv_version.side_effect = lambda version, _cfg: stored_versions.append(dict(version))
+    store_attempts: list[dict[str, Any]] = []
 
-    with patch("fitcv.pipeline.run_cv_workflow", side_effect=_fake_workflow):
+    def _store_with_pdf_capacity_failure(version: dict[str, Any], _cfg: dict[str, Any]) -> None:
+        store_attempts.append(dict(version))
+        if version.get("pdf_content_blob") is not None:
+            raise RuntimeError("simulated optional PDF storage capacity failure")
+        stored_versions.append(dict(version))
+
+    mock_store_cv_version.side_effect = _store_with_pdf_capacity_failure
+
+    from types import SimpleNamespace
+
+    with patch("fitcv.pipeline.run_cv_workflow", side_effect=_fake_workflow), patch(
+        "fitcv.pipeline.verify_render_proof",
+        return_value=SimpleNamespace(verified=True, reason=None),
+    ):
         result = run_pipeline(
             str(tmp_path / "jobs.json"),
             config_path=".env.yaml",
@@ -4917,7 +4940,12 @@ def test_ranking_prompt_omission_preserves_canonical_evidence_and_markdown_pdf_i
     assert len(stored_versions) == 1
     assert stored_versions[0]["generation_status"] == "generated"
     assert stored_versions[0]["pdf_status"] == "failed"
+    assert stored_versions[0]["pdf_error_code"] == "pdf_persistence_failed"
     assert stored_versions[0]["submission_clearance"] == "eligible"
     assert "# Candidate" in stored_versions[0]["cv_markdown"]
     assert result["cvs_generated"] == 1
     assert result["stage_transition_artifacts"]["stages"]["ranking"]["output_counts"]["ranked_jobs"] == 1
+    assert mock_store_cv_version.call_count == 2
+    assert store_attempts[0]["pdf_content_blob"] == pdf_bytes
+    assert store_attempts[1]["cv_markdown"] == stored_versions[0]["cv_markdown"]
+    assert "pdf_content_blob" not in store_attempts[1]
