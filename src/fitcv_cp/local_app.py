@@ -19,6 +19,8 @@ lifecycle:
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import logging
 import os
@@ -28,7 +30,7 @@ import threading
 import webbrowser
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from typing import Callable, TypeVar
+from typing import Callable, Iterator, TypeVar
 
 from fastapi import FastAPI, Request
 from fastapi.templating import Jinja2Templates
@@ -70,6 +72,18 @@ class LocalJobExecutor:
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fitcv-local")
         self._lock = threading.Lock()
         self._active: Future[object] | None = None
+        self._admission_callback: ContextVar[Callable[[], object] | None] = ContextVar(
+            "fitcv_local_executor_admission_callback", default=None
+        )
+
+    @contextmanager
+    def admit_after(self, callback: Callable[[], object]) -> Iterator[None]:
+        """Run callback only after this request wins executor admission."""
+        token = self._admission_callback.set(callback)
+        try:
+            yield
+        finally:
+            self._admission_callback.reset(token)
 
     def submit(
         self, function: Callable[..., _Result], *args: object
@@ -77,6 +91,9 @@ class LocalJobExecutor:
         with self._lock:
             if self._active is not None and not self._active.done():
                 raise LocalAppBusyError("FitCV Local is already running a job")
+            callback = self._admission_callback.get()
+            if callback is not None:
+                callback()
             future = self._executor.submit(function, *args)
             self._active = future
             return future

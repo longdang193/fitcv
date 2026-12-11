@@ -4250,5 +4250,208 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
       expect(container.textContent).toContain("Direct referral from engineering lead");
       expect(container.textContent).toContain("#16");
     });
+
+    it("rejects malformed run payloads, settles loading on non-JSON/network errors, clears error on recovery, and never leaks prior-run data on runId change", async () => {
+      const container = setupDom();
+      let mode: "invalid_payload" | "redirect_html" | "valid_run_1" | "fail_run_2" | "valid_run_2" = "invalid_payload";
+
+      const run1 = createMockRun("run-identity-1", "succeeded");
+      const run2 = createMockRun("run-identity-2", "succeeded");
+      run2.run_name = "Second Identity Run";
+
+      vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+        if (url === "/runs/run-identity-1") {
+          if (mode === "invalid_payload") {
+            return { data: { data: { run_id: "run-identity-1" } }, status: 200 } as any;
+          }
+          if (mode === "redirect_html") {
+            throw new ApiClientError(200, "unexpected_redirect", "Request was redirected to an unexpected non-JSON page.");
+          }
+          return { data: { data: run1 }, status: 200 } as any;
+        }
+        if (url === "/runs/run-identity-2") {
+          if (mode === "fail_run_2") {
+            throw new Error("Network timeout for run 2");
+          }
+          return { data: { data: run2 }, status: 200 } as any;
+        }
+        if (url.endsWith("/events?limit=100&direction=before")) {
+          const id = url.includes("run-identity-1") ? "run-identity-1" : "run-identity-2";
+          return {
+            data: {
+              data: [
+                {
+                  event_id: `ev-${id}`,
+                  time: "2026-12-01T10:00:00Z",
+                  stage_id: "ranking",
+                  level: "info",
+                  operation: "ranking",
+                  state: "succeeded",
+                  message: `Event for ${id}`,
+                },
+              ],
+              meta: { next_cursor: null, before_cursor: null, has_more_before: false, has_more_after: false, pending_recovery_count: 0, total_count: 1, integrity_conflicts: 0 },
+            },
+            status: 200,
+          } as any;
+        }
+        if (url.includes("/jobs")) {
+          const id = url.includes("run-identity-1") ? "run-identity-1" : "run-identity-2";
+          return {
+            data: {
+              data: [createMockJob(`job-${id}`, `Job for ${id}`)],
+              page: { number: 1, size: 10, total_items: 1, total_pages: 1 },
+              meta: { run_id: id, stage: "ranking", result_bucket: "all", search: "", total_evaluated: 1, passed: 1, rejected: 0, skipped: 0 },
+            },
+            status: 200,
+          } as any;
+        }
+        throw new Error(`Unexpected GET ${url}`);
+      });
+
+      await act(async () => {
+        root = createRoot(container);
+        root.render(React.createElement(RunDetailPage, { runId: "run-identity-1", onBack: () => {} }));
+      });
+      await flushMountedPromises();
+
+      // Invalid payload must settle loading and show ErrorState with Retry
+      expect(container.querySelector(".loading-state")).toBeNull();
+      expect(container.querySelector(".error-state")).not.toBeNull();
+      expect(container.textContent).toContain("Failed to load run details");
+
+      // Redirected non-JSON error also settles loading and keeps Retry
+      mode = "redirect_html";
+      await act(async () => {
+        container.querySelector(".error-state")?.querySelector("button")?.dispatchEvent({ type: "click", bubbles: true });
+      });
+      await flushMountedPromises();
+      expect(container.querySelector(".loading-state")).toBeNull();
+      expect(container.querySelector(".error-state")?.textContent).toContain("redirected");
+
+      // Recovery clears error and renders run 1
+      mode = "valid_run_1";
+      await act(async () => {
+        container.querySelector(".error-state")?.querySelector("button")?.dispatchEvent({ type: "click", bubbles: true });
+      });
+      await flushMountedPromises();
+      expect(container.querySelector(".error-state")).toBeNull();
+      expect(container.textContent).toContain("Run run-identity-1");
+      expect(container.textContent).toContain("Job for run-identity-1");
+
+      // Switch runId prop directly without key remount -> run-identity-2 fails -> MUST NOT show run-identity-1 data
+      mode = "fail_run_2";
+      await act(async () => {
+        root!.render(React.createElement(RunDetailPage, { runId: "run-identity-2", onBack: () => {} }));
+      });
+      await flushMountedPromises();
+      expect(container.textContent).not.toContain("Run run-identity-1");
+      expect(container.textContent).not.toContain("Job for run-identity-1");
+      expect(container.textContent).not.toContain("Event for run-identity-1");
+      expect(container.querySelector(".error-state")?.textContent).toContain("Network timeout for run 2");
+
+      // Retry run 2 recovers cleanly
+      mode = "valid_run_2";
+      await act(async () => {
+        container.querySelector(".error-state")?.querySelector("button")?.dispatchEvent({ type: "click", bubbles: true });
+      });
+      await flushMountedPromises();
+      expect(container.querySelector(".error-state")).toBeNull();
+      expect(container.textContent).toContain("Second Identity Run");
+      expect(container.textContent).toContain("Job for run-identity-2");
+    });
+
+    it("retries scoped jobs and events failures without duplicating rows or events", async () => {
+      const container = setupDom();
+      let failEventsRefresh = false;
+      let failJobsRefresh = false;
+
+      const settledRun = createMockRun("run-dedupe-retry", "succeeded");
+      const eventRecord: RunEventRecord = {
+        event_id: "ev-dedupe-1",
+        time: "2026-12-01T10:00:00Z",
+        stage_id: "ranking",
+        level: "info",
+        operation: "ranking",
+        state: "progress",
+        message: "Unique console event",
+      };
+
+      vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+        if (url === "/runs/run-dedupe-retry") {
+          return { data: { data: settledRun }, status: 200 } as any;
+        }
+        if (url.startsWith("/runs/run-dedupe-retry/events")) {
+          if (failEventsRefresh) {
+            throw new Error("Transient events failure");
+          }
+          return {
+            data: {
+              data: [eventRecord],
+              meta: { next_cursor: null, before_cursor: null, has_more_before: false, has_more_after: false, pending_recovery_count: 0, total_count: 1, integrity_conflicts: 0 },
+            },
+            status: 200,
+          } as any;
+        }
+        if (url.startsWith("/runs/run-dedupe-retry/jobs")) {
+          if (failJobsRefresh) {
+            throw new Error("Transient jobs failure");
+          }
+          return {
+            data: {
+              data: [createMockJob("job-dedupe-1", "Unique Job Row")],
+              page: { number: 1, size: 10, total_items: 1, total_pages: 1 },
+              meta: { run_id: "run-dedupe-retry", stage: "ranking", result_bucket: "all", search: "", total_evaluated: 1, passed: 1, rejected: 0, skipped: 0 },
+            },
+            status: 200,
+          } as any;
+        }
+        throw new Error(`Unexpected GET ${url}`);
+      });
+
+      await act(async () => {
+        root = createRoot(container);
+        root.render(React.createElement(RunDetailPage, { runId: "run-dedupe-retry", onBack: () => {} }));
+      });
+      await flushMountedPromises();
+
+      expect(container.querySelectorAll(".console-line")).toHaveLength(1);
+      expect(container.querySelector(".jobs-table")?.querySelector("tbody")?.querySelectorAll("tr")).toHaveLength(1);
+
+      // Fail Refresh -> both sections retain data and show scoped Retry
+      failEventsRefresh = true;
+      failJobsRefresh = true;
+      const refreshBtn = container.querySelectorAll("button").find((b: MiniElement) => b.textContent.trim() === "Refresh");
+      await act(async () => {
+        refreshBtn!.dispatchEvent({ type: "click", bubbles: true });
+      });
+      await flushMountedPromises();
+
+      expect(container.textContent).toContain("Transient events failure");
+      expect(container.textContent).toContain("Transient jobs failure");
+      expect(container.textContent).toContain("Unique console event");
+      expect(container.textContent).toContain("Unique Job Row");
+
+      // Retry both -> errors clear and neither events nor jobs duplicate
+      failEventsRefresh = false;
+      failJobsRefresh = false;
+      const retryButtons = container
+        .querySelectorAll(".notice")
+        .filter((n: MiniElement) => (n.className || "").includes("error"))
+        .flatMap((n: MiniElement) => n.querySelectorAll("button"))
+        .filter((b: MiniElement) => b.textContent.trim() === "Retry");
+      expect(retryButtons.length).toBeGreaterThanOrEqual(2);
+      for (const btn of retryButtons) {
+        await act(async () => {
+          btn.dispatchEvent({ type: "click", bubbles: true });
+        });
+      }
+      await flushMountedPromises();
+
+      expect(container.textContent).not.toContain("Transient events failure");
+      expect(container.textContent).not.toContain("Transient jobs failure");
+      expect(container.querySelectorAll(".console-line")).toHaveLength(1);
+      expect(container.querySelector(".jobs-table")?.querySelector("tbody")?.querySelectorAll("tr")).toHaveLength(1);
+    });
   });
 });

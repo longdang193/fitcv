@@ -2,14 +2,16 @@
 
 ## Why
 
-FitCV Local has two confirmed run-flow failures: existing run-detail API reads can be redirected to onboarding HTML and crash the detail page, and submitting while the single local executor is busy is recorded as a failed run with a generic enqueue error. The Runs list also showed multi-second response times in one local session; the cause of that latency and the separate intermittent browser “Failed to fetch” report have not been isolated.
+FitCV Local has confirmed run-flow failures: available persisted-run API reads can be redirected to onboarding HTML and crash Run Details, and a busy local executor can leave a rejected submission recorded as a failed run with a generic error. The Runs list showed multi-second response times in one local session; that latency's cause and the separate intermittent browser “Failed to fetch” cause have not been isolated.
 
 ## What Changes
 
-- Keep run list, detail, event, and job reads usable for persisted runs, and return API-shaped errors instead of onboarding HTML redirects.
-- Make run-detail loading resilient to redirects, invalid response bodies, and missing fields, with a visible retryable error instead of a render crash.
-- Explain what Launch Run submits and how the single-run local executor behaves; surface busy-executor rejection as a clear retryable state without creating misleading failed-run records.
-- Measure and address the demonstrated Runs-list latency in its existing request path; do not set an unsupported latency SLO or attribute the separate “Failed to fetch” observation to an unverified cause.
+- Keep available persisted-run list, detail, event, and job reads usable before onboarding completion; preserve existing authorization and use structured API errors for actual read failures.
+- Make detail, event, job, and Runs-list loading failures recoverable, preserving valid data for the current run or query and requiring an explicit retry.
+- Admit at most one local run at a time. Busy or competing rejected submissions must create no run record; uncertain transport outcomes must not trigger automatic resubmission.
+- Explain that a busy launch is rejected rather than queued, and use existing machine-readable API error fields for UI decisions.
+- Profile the existing Runs-list path and optimize only when evidence shows avoidable work materially contributes; document the evidence and stop without speculative changes otherwise.
+- Keep the cause of the intermittent “Failed to fetch” report explicitly unresolved and separate from measured latency.
 
 ## Capabilities
 

@@ -89,6 +89,57 @@ def test_local_job_executor_rejects_second_active_submission() -> None:
     executor.shutdown()
 
 
+def test_local_job_executor_runs_admission_callback_only_for_winner() -> None:
+    executor = LocalJobExecutor()
+    release = threading.Event()
+    admitted: list[str] = []
+    first = executor.submit(lambda: release.wait(2))
+
+    with executor.admit_after(lambda: admitted.append("loser")):
+        with pytest.raises(LocalAppBusyError):
+            executor.submit(lambda: None)
+
+    assert admitted == []
+    release.set()
+    first.result(timeout=2)
+    with executor.admit_after(lambda: admitted.append("winner")):
+        executor.submit(lambda: None).result(timeout=2)
+    assert admitted == ["winner"]
+    executor.shutdown()
+
+
+def test_local_job_executor_admits_only_one_competing_submission() -> None:
+    executor = LocalJobExecutor()
+    start = threading.Barrier(3)
+    release = threading.Event()
+    outcomes: list[str] = []
+    outcomes_lock = threading.Lock()
+
+    def submit() -> None:
+        start.wait()
+        try:
+            with executor.admit_after(lambda: None):
+                executor.submit(lambda: release.wait(2))
+        except LocalAppBusyError:
+            result = "busy"
+        else:
+            result = "accepted"
+        with outcomes_lock:
+            outcomes.append(result)
+
+    workers = [threading.Thread(target=submit) for _ in range(2)]
+    for worker in workers:
+        worker.start()
+    start.wait()
+    for worker in workers:
+        worker.join(timeout=2)
+    release.set()
+
+    assert outcomes.count("accepted") == 1
+    assert outcomes.count("busy") == 1
+    executor.shutdown()
+
+
 def test_prepare_local_environment_forces_inline_without_redis(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
