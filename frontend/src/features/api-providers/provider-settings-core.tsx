@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useCallback, useRef } from "react";
-import { Button, LoadingState, Dialog, Notice } from "../../components";
+import { Button, LoadingState, ErrorState, Dialog, Notice } from "../../components";
 import { apiClient, generateIdempotencyKey, getApiErrorMessage } from "../../lib/api-client";
 
 export type ProviderModel = {
@@ -125,12 +125,14 @@ export const ProviderSettingsCore: React.FC<ProviderSettingsCoreProps> = ({ mode
 
   const [message, setMessage] = useState("");
   const [messageKind, setMessageKind] = useState<"info" | "success" | "error">("info");
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [modelDeleteErrors, setModelDeleteErrors] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       if (mode === "api-providers") {
         const res = await apiClient.get<{ data: Provider[] }>("/api-providers");
@@ -146,8 +148,12 @@ export const ProviderSettingsCore: React.FC<ProviderSettingsCoreProps> = ({ mode
         setLlm(res.data.data);
       }
     } catch (err: any) {
-      setMessage(getApiErrorMessage(err, "Failed to load settings."));
-      setMessageKind("error");
+      setLoadError(
+        getApiErrorMessage(
+          err,
+          mode === "api-providers" ? "Failed to load API Providers." : "Failed to load LLM Configuration."
+        )
+      );
     } finally {
       setLoading(false);
     }
@@ -619,14 +625,28 @@ export const ProviderSettingsCore: React.FC<ProviderSettingsCoreProps> = ({ mode
               <div className="page-head">
                 <div>
                   <p className="eyebrow">Application</p>
-                  <h2>Provider Not Found</h2>
-                  <p>The requested provider could not be found.</p>
+                  <h2>{loadError ? "API Provider" : "Provider Not Found"}</h2>
+                  <p>
+                    {loadError
+                      ? "Unable to load provider settings."
+                      : "The requested provider could not be found."}
+                  </p>
                 </div>
               </div>
             </div>
-            <Notice variant="error" role="alert">
-              Provider \"{selectedId}\" was not found. <a href="#/settings/api-providers">Return to API Providers</a>
-            </Notice>
+            {loadError ? (
+              <ErrorState
+                title="Failed to load API Provider"
+                message={loadError}
+                actionLabel="Retry"
+                onRetry={() => void load()}
+                retrying={loading}
+              />
+            ) : (
+              <Notice variant="error" role="alert">
+                Provider "{selectedId}" was not found. <a href="#/settings/api-providers">Return to API Providers</a>
+              </Notice>
+            )}
           </div>
         );
       }
@@ -979,6 +999,15 @@ export const ProviderSettingsCore: React.FC<ProviderSettingsCoreProps> = ({ mode
           </div>
         </div>
         {message && <Notice variant={messageKind}>{message}</Notice>}
+        {loadError && providers.length === 0 ? (
+          <ErrorState
+            title="Failed to load API Providers"
+            message={loadError}
+            actionLabel="Retry"
+            onRetry={() => void load()}
+            retrying={loading}
+          />
+        ) : (
         <div className="provider-section">
           <div className="provider-page-actions">
             <label className="provider-field provider-search">
@@ -1053,6 +1082,7 @@ export const ProviderSettingsCore: React.FC<ProviderSettingsCoreProps> = ({ mode
             </div>
           </details>
         </div>
+        )}
       </div>
     );
   }
@@ -1080,6 +1110,28 @@ export const ProviderSettingsCore: React.FC<ProviderSettingsCoreProps> = ({ mode
         </a>
       </div>
       {message && <Notice variant={messageKind}>{message}</Notice>}
+      {loadError && !llm ? (
+        <ErrorState
+          title="Failed to load LLM Configuration"
+          message={loadError}
+          actionLabel="Retry"
+          onRetry={() => void load()}
+          retrying={loading}
+        />
+      ) : (
+      <>
+      {loadError && (
+        <div
+          className="notice error"
+          role="alert"
+          style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap", marginBottom: 16 }}
+        >
+          <span>{loadError}</span>
+          <Button size="compact" variant="secondary" onClick={() => void load()} disabled={loading}>
+            Retry
+          </Button>
+        </div>
+      )}
 
       <div style={{ display: "grid", gap: 16 }}>
         <section className="section-card" style={{ padding: 20, display: "grid", gap: 14 }}>
@@ -1216,6 +1268,8 @@ export const ProviderSettingsCore: React.FC<ProviderSettingsCoreProps> = ({ mode
           </div>
         </section>
       </div>
+      </>
+      )}
     </div>
   );
 };

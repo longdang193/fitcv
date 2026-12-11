@@ -1,5 +1,6 @@
 import React, { useEffect, useState, useCallback, useRef } from "react";
-import { Button, DataTable, LoadingState, SelectionBar, Tabs, StatusBadge, LiveStatus, Dialog } from "../../../components";
+import { Button, DataTable, LoadingState, ErrorState, SelectionBar, Tabs, StatusBadge, LiveStatus, Dialog } from "../../../components";
+import { getApiErrorMessage } from "../../../lib/api-client";
 import {
   fetchCreationAttempts,
   fetchProfiles,
@@ -66,7 +67,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
       );
     } catch (err: any) {
       if (!isCurrentRequest(request, requestId) || err?.name === "AbortError") return;
-      setAttemptsError(err.message || "Failed to load creation drafts.");
+      setAttemptsError(getApiErrorMessage(err, "Failed to load creation drafts."));
     } finally {
       if (isCurrentRequest(request, requestId)) setAttemptsLoading(false);
     }
@@ -94,7 +95,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
       setArchivedCount(meta.archived_count ?? (activeTab === "archived" ? total : 0));
     } catch (err: any) {
       if (!isCurrentRequest(request, requestId) || err?.name === "AbortError") return;
-      setProfilesError(err.message || "Failed to load candidate profiles.");
+      setProfilesError(getApiErrorMessage(err, "Failed to load candidate profiles."));
     } finally {
       if (isCurrentRequest(request, requestId)) setProfilesLoading(false);
     }
@@ -153,7 +154,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
       setActionLoading(false);
       await loadProfiles();
     } catch (err: any) {
-      setProfilesError(err.message || "Failed to archive selected profiles.");
+      setProfilesError(getApiErrorMessage(err, "Failed to archive selected profiles."));
       setActionLoading(false);
     }
   };
@@ -175,7 +176,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
       setActionLoading(false);
       await loadProfiles();
     } catch (err: any) {
-      setProfilesError(err.message || "Failed to delete selected profiles.");
+      setProfilesError(getApiErrorMessage(err, "Failed to delete selected profiles."));
       setActionLoading(false);
     }
   };
@@ -196,7 +197,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
           : undefined;
       onResumeAttempt(retried.attempt_id, targetStage);
     } catch (err: any) {
-      setAttemptsError(err.message || "Failed to retry draft.");
+      setAttemptsError(getApiErrorMessage(err, "Failed to retry draft."));
       setActionLoading(false);
     }
   };
@@ -218,12 +219,13 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
       });
       await loadAttempts();
     } catch (err: any) {
-      setAttemptsError(err.message || "Failed to delete draft.");
+      const msg = getApiErrorMessage(err, "Failed to delete draft.");
+      setAttemptsError(msg);
       notificationStore.notify({
         dedupe: `candidate-profile:draft-delete-failed:${draftDeleteTarget.attempt_id}`,
         type: "error",
         title: "Draft deletion failed",
-        message: err.message || "Could not delete candidate profile draft.",
+        message: msg,
       });
     } finally {
       setActionLoading(false);
@@ -249,23 +251,6 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         </Button>
       </div>
 
-      {(attemptsError || profilesError) && (
-        <div
-          role="alert"
-          style={{
-            padding: "12px 16px",
-            marginBottom: 20,
-            background: "var(--danger-soft)",
-            color: "var(--danger)",
-            borderRadius: "var(--radius-md)",
-            fontSize: 13,
-            fontWeight: 500,
-          }}
-        >
-          {attemptsError || profilesError}
-        </div>
-      )}
-
       {statusMessage && <LiveStatus message={statusMessage} />}
 
       {/* Creation Drafts Section */}
@@ -284,13 +269,26 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
           </span>
         </div>
 
-        {attemptsError && <div role="alert" style={{ color: "var(--danger)", fontSize: 13 }}>{attemptsError}</div>}
+        {attemptsError && (
+          <div
+            className="notice error"
+            role="alert"
+            style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}
+          >
+            <span>{attemptsError}</span>
+            <Button size="compact" variant="secondary" onClick={() => void loadAttempts()} disabled={attemptsLoading}>
+              Retry
+            </Button>
+          </div>
+        )}
         {attemptsLoading && attempts.length === 0 ? (
           <LoadingState message="Loading creation drafts..." />
         ) : attempts.length === 0 ? (
-          <div className="creation-draft creation-draft-empty">
-            No creation drafts. Upload Markdown, DOCX, or YAML to start a new profile review.
-          </div>
+          !attemptsError ? (
+            <div className="creation-draft creation-draft-empty">
+              No creation drafts. Upload Markdown, DOCX, or YAML to start a new profile review.
+            </div>
+          ) : null
         ) : (
           <div className="creation-draft-list">
             {attempts.map((att) => {
@@ -427,11 +425,30 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
           />
         )}
 
-        {profilesError && <div role="alert" style={{ color: "var(--danger)", fontSize: 13 }}>{profilesError}</div>}
         {profilesLoading && profiles.length === 0 ? (
           <LoadingState message="Loading profiles..." />
+        ) : profilesError && profiles.length === 0 ? (
+          <ErrorState
+            title="Failed to load candidate profiles"
+            message={profilesError}
+            actionLabel="Retry"
+            onRetry={() => void loadProfiles()}
+            retrying={profilesLoading}
+          />
         ) : (
           <>
+            {profilesError && (
+              <div
+                className="notice error"
+                role="alert"
+                style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap", marginBottom: 12 }}
+              >
+                <span>{profilesError}</span>
+                <Button size="compact" variant="secondary" onClick={() => void loadProfiles()} disabled={profilesLoading}>
+                  Retry
+                </Button>
+              </div>
+            )}
             {profilesLoading && <div role="status" style={{ color: "var(--muted)", fontSize: 13 }}>Refreshing profiles...</div>}
             <DataTable<CandidateProfile>
               className="profile-table-card"

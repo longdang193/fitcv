@@ -12,7 +12,8 @@ import {
 } from "./api";
 import { BookmarkItem, BookmarksPaginationEnvelope } from "./types";
 import { RunJobItem } from "../runs/types";
-import { Button, Dialog } from "../../components";
+import { Button, Dialog, ErrorState } from "../../components";
+import { getApiErrorMessage } from "../../lib/api-client";
 import { notificationStore } from "../../lib/notifications";
 import { FilterTabs } from "../run-detail/components/FilterTabs";
 import {
@@ -200,7 +201,7 @@ async function fetchAllStageBookmarks(
 }
 
 function formatStageFetchError(stageLabel: string, reason: unknown): Error {
-  const detail = reason instanceof Error ? reason.message : String(reason || "Request failed");
+  const detail = getApiErrorMessage(reason, "Request failed");
   return new Error(`Incomplete CV bookmarks: failed to load ${stageLabel} (${detail}).`);
 }
 
@@ -466,15 +467,16 @@ export const BookmarksPage: React.FC = () => {
         if (!ownsRequest() || err?.name === "AbortError") {
           return false;
         }
+        const message = getApiErrorMessage(err, "Failed to load bookmarks.");
         cvStageMapRef.current.clear();
         setBookmarks([]);
         setTotal(0);
-        setLoadError(err.message || "Failed to load bookmarks.");
+        setLoadError(message);
         notificationStore.notify({
-          dedupe: `req:load_bookmarks:${Date.now()}`,
+          dedupe: "req:load_bookmarks",
           type: "error",
           title: "Failed to load bookmarks",
-          message: err.message,
+          message,
         });
         return false;
       } finally {
@@ -546,7 +548,7 @@ export const BookmarksPage: React.FC = () => {
         dedupe: `interest:err:${bookmark.run_job_id}`,
         type: "error",
         title: "Interest update failed",
-        message: err.message || "Could not update interest rating.",
+        message: getApiErrorMessage(err, "Could not update interest rating."),
       });
     }
   };
@@ -586,7 +588,7 @@ export const BookmarksPage: React.FC = () => {
         dedupe: `error:remove_bookmarks:${Date.now()}`,
         type: "error",
         title: "Removal failed",
-        message: err.message || "Failed to remove bookmark selection.",
+        message: getApiErrorMessage(err, "Failed to remove bookmark selection."),
       });
     } finally {
       setActionInProgress(false);
@@ -631,7 +633,7 @@ export const BookmarksPage: React.FC = () => {
         dedupe: `error:export_bookmarks:${Date.now()}`,
         type: "error",
         title: "Export failed",
-        message: err.message || "Failed to export bookmarks.",
+        message: getApiErrorMessage(err, "Failed to export bookmarks."),
       });
     } finally {
       setActionInProgress(false);
@@ -729,40 +731,63 @@ export const BookmarksPage: React.FC = () => {
 
         {/* Bookmarks Table Panel */}
         <div id="bookmarkTablePanel" role="tabpanel" aria-label="Bookmarked jobs">
-          {loadError && (
-            <div className="notice error" role="alert" style={{ marginBottom: 16 }}>
-              Failed to load bookmarks: {loadError}{" "}
-              <Button variant="secondary" size="compact" onClick={() => loadBookmarkList(page)}>
-                Retry
-              </Button>
-            </div>
+          {loadError && !loading && bookmarks.length === 0 ? (
+            <ErrorState
+              title="Failed to load bookmarks"
+              message={loadError}
+              actionLabel="Retry"
+              onRetry={() => void loadBookmarkList(page)}
+              retrying={loading}
+            />
+          ) : (
+            <>
+              {loadError && (
+                <div
+                  className="notice error"
+                  role="alert"
+                  style={{
+                    marginBottom: 16,
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <span>Failed to load bookmarks: {loadError}</span>
+                  <Button variant="secondary" size="compact" onClick={() => void loadBookmarkList(page)} disabled={loading}>
+                    Retry
+                  </Button>
+                </div>
+              )}
+              <BookmarksTable
+                bookmarks={bookmarks}
+                loading={loading}
+                page={page}
+                pageSize={pageSize}
+                total={total}
+                onPageChange={(p) => {
+                  handlePageChange(p);
+                  loadBookmarkList(p);
+                }}
+                selectedJobIds={selectedJobIds}
+                onToggleSelectJob={handleToggleSelectJob}
+                onToggleSelectAll={handleToggleSelectAll}
+                onRemoveSingle={(bm) =>
+                  setConfirmRemove({
+                    singleJobId: bm.run_job_id,
+                    singleTitle: bm.title,
+                  })
+                }
+                onInspectEvidence={handleInspect}
+                onChangeInterest={handleChangeInterest}
+                onSelectRun={handleSelectRun}
+                hasFilters={stageFilter !== "all" || Boolean(activeSearch) || dateRange !== "all"}
+                dateRange={dateRange}
+                onDateRangeChange={handleDateRangeChange}
+              />
+            </>
           )}
-          <BookmarksTable
-            bookmarks={bookmarks}
-            loading={loading}
-            page={page}
-            pageSize={pageSize}
-            total={total}
-            onPageChange={(p) => {
-              handlePageChange(p);
-              loadBookmarkList(p);
-            }}
-            selectedJobIds={selectedJobIds}
-            onToggleSelectJob={handleToggleSelectJob}
-            onToggleSelectAll={handleToggleSelectAll}
-            onRemoveSingle={(bm) =>
-              setConfirmRemove({
-                singleJobId: bm.run_job_id,
-                singleTitle: bm.title,
-              })
-            }
-            onInspectEvidence={handleInspect}
-            onChangeInterest={handleChangeInterest}
-            onSelectRun={handleSelectRun}
-            hasFilters={stageFilter !== "all" || Boolean(activeSearch) || dateRange !== "all"}
-            dateRange={dateRange}
-            onDateRangeChange={handleDateRangeChange}
-          />
         </div>
       </div>
 

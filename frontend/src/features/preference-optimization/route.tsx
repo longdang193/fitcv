@@ -12,14 +12,14 @@ import {
   PersonalizationResource,
   RankingMode,
 } from "./types";
-import { LoadingState } from "../../components";
+import { ErrorState, LoadingState } from "../../components";
 import { StrengthDialog } from "./components/StrengthDialog";
 import { ConflictDialog } from "./components/ConflictDialog";
 import { OptimizationEvidenceTable } from "./components/OptimizationEvidenceTable";
 import { OptimizationRunsTable } from "./components/OptimizationRunsTable";
 import { OptimizationDetailsView } from "./components/OptimizationDetailsView";
 import { notificationStore } from "../../lib/notifications";
-import { ApiClientError } from "../../lib/api-client";
+import { ApiClientError, getApiErrorMessage } from "../../lib/api-client";
 
 function optimizationRunsFromResource(
   resource: PersonalizationOptimizationResource
@@ -46,6 +46,7 @@ export const PreferenceOptimizationPage: React.FC = () => {
   const [personalization, setPersonalization] = useState<PersonalizationResource | null>(null);
   const [optimization, setOptimization] = useState<PersonalizationOptimizationResource | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [optimizationBusy, setOptimizationBusy] = useState(false);
 
@@ -88,6 +89,7 @@ export const PreferenceOptimizationPage: React.FC = () => {
 
   const loadData = useCallback(async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       const [{ resource }, optResource] = await Promise.all([
         fetchPersonalization(),
@@ -97,11 +99,16 @@ export const PreferenceOptimizationPage: React.FC = () => {
       setOptimization(optResource);
       setRunsHistory(optimizationRunsFromResource(optResource));
     } catch (err: any) {
+      const message = getApiErrorMessage(
+        err,
+        "Failed to load preference optimization settings."
+      );
+      setLoadError(message);
       notificationStore.notify({
         dedupe: `req:load_preference_optimization:${Date.now()}`,
         type: "error",
         title: "Failed to load preference optimization settings",
-        message: err.message,
+        message,
       });
     } finally {
       setLoading(false);
@@ -136,7 +143,10 @@ export const PreferenceOptimizationPage: React.FC = () => {
     } catch (err: any) {
       if (err instanceof ApiClientError && err.status === 409) {
         setConflictMessage(
-          err.message || "Preference settings were updated by another process since last read."
+          getApiErrorMessage(
+            err,
+            "Preference settings were updated by another process since last read."
+          )
         );
         setConflictOpen(true);
       } else {
@@ -144,7 +154,7 @@ export const PreferenceOptimizationPage: React.FC = () => {
           dedupe: `error:ranking_mode:${Date.now()}`,
           type: "error",
           title: "Update failed",
-          message: err.message || "Failed to update ranking mode.",
+          message: getApiErrorMessage(err, "Failed to update ranking mode."),
         });
       }
     } finally {
@@ -175,7 +185,10 @@ export const PreferenceOptimizationPage: React.FC = () => {
     } catch (err: any) {
       if (err instanceof ApiClientError && err.status === 409) {
         setConflictMessage(
-          err.message || "Preference settings were updated by another process since last read."
+          getApiErrorMessage(
+            err,
+            "Preference settings were updated by another process since last read."
+          )
         );
         setConflictOpen(true);
       } else {
@@ -183,7 +196,7 @@ export const PreferenceOptimizationPage: React.FC = () => {
           dedupe: `error:save_strength:${Date.now()}`,
           type: "error",
           title: "Save failed",
-          message: err.message || "Failed to update personalization strength.",
+          message: getApiErrorMessage(err, "Failed to update personalization strength."),
         });
       }
     } finally {
@@ -225,7 +238,7 @@ export const PreferenceOptimizationPage: React.FC = () => {
         dedupe: `error:start_optimization:${Date.now()}`,
         type: "error",
         title: "Optimization failed",
-        message: err.message || "Failed to start optimization.",
+        message: getApiErrorMessage(err, "Failed to start optimization."),
       });
       await loadData();
     } finally {
@@ -267,7 +280,7 @@ export const PreferenceOptimizationPage: React.FC = () => {
         dedupe: `error:activate_policy:${Date.now()}`,
         type: "error",
         title: "Activation failed",
-        message: err.message || "Failed to activate candidate policy.",
+        message: getApiErrorMessage(err, "Failed to activate candidate policy."),
       });
       await loadData();
     } finally {
@@ -301,14 +314,34 @@ export const PreferenceOptimizationPage: React.FC = () => {
         dedupe: `error:inactivate_policy:${Date.now()}`,
         type: "error",
         title: "Inactivation failed",
-        message: err.message || "Failed to inactivate policy.",
+        message: getApiErrorMessage(err, "Failed to inactivate policy."),
       });
     } finally {
       setSaving(false);
     }
   };
 
-  if (loading || !personalization) {
+  if (loading && !personalization) {
+    return <LoadingState message="Loading preference optimization settings..." />;
+  }
+
+  if (loadError && !personalization) {
+    return (
+      <div className="content-container">
+        <ErrorState
+          title="Failed to load preference optimization settings"
+          message={loadError}
+          actionLabel="Retry"
+          onRetry={() => {
+            void loadData();
+          }}
+          retrying={loading}
+        />
+      </div>
+    );
+  }
+
+  if (!personalization) {
     return <LoadingState message="Loading preference optimization settings..." />;
   }
 

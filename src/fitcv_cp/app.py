@@ -8317,6 +8317,15 @@ def create_app(
                 if not secrets.compare_digest(supplied_token, csrf_token):
                     return Response("Invalid CSRF token", status_code=403)
             setup_path = request.url.path
+            setup_method = request.method.upper()
+            allowed_run_lifecycle_action = (
+                setup_method == "POST"
+                and re.fullmatch(
+                    r"/runs/[^/]+/actions/(?:archive|unarchive)",
+                    setup_path,
+                )
+                is not None
+            )
             allowed_before_setup = (
                 setup_path == "/app"
                 or setup_path.startswith(
@@ -8341,7 +8350,31 @@ def create_app(
                     request.method.upper() == "GET"
                     and setup_path.startswith("/runs/")
                 )
-                or (setup_path == "/settings/pipeline" and request.method.upper() == "GET")
+                or (
+                    setup_method == "GET"
+                    and setup_path
+                    in {
+                        "/settings/pipeline",
+                        "/admin/optimization",
+                        "/personalization",
+                        "/personalization/optimization",
+                    }
+                )
+                or allowed_run_lifecycle_action
+                or (
+                    setup_method == "GET"
+                    and (
+                        setup_path == "/scans"
+                        or setup_path.startswith("/scans/")
+                        or setup_path == "/tracked-companies"
+                        or setup_path.startswith("/tracked-companies/")
+                        or setup_path == "/company-catalog"
+                        or setup_path.startswith("/company-catalog/")
+                        or setup_path == "/bookmarks"
+                        or setup_path.startswith("/synonym-")
+                        or setup_path.startswith("/synonym-policies/")
+                    )
+                )
             )
             if not allowed_before_setup and not onboarding_is_complete():
                 if unsafe:

@@ -450,7 +450,7 @@ export const RunsListPage: React.FC<RunsListPageProps> = ({
       if (!(await loadRuns())) setActionNotice(null);
     } catch (err: any) {
       setActionNotice(null);
-      setError(err.message || `Failed to ${confirmAction.type} run.`);
+      setError(getApiErrorMessage(err, `Failed to ${confirmAction.type} run.`));
     } finally {
       setActionInProgress(false);
     }
@@ -465,7 +465,7 @@ export const RunsListPage: React.FC<RunsListPageProps> = ({
       setDeletePreview(preview);
       setIsDeletePreviewOpen(true);
     } catch (err: any) {
-      setError(err.message || "Failed to generate delete preview.");
+      setError(getApiErrorMessage(err, "Failed to generate delete preview."));
     } finally {
       setActionInProgress(false);
     }
@@ -488,7 +488,7 @@ export const RunsListPage: React.FC<RunsListPageProps> = ({
       setSelectedRunIds(new Set());
       await loadRuns();
     } catch (err: any) {
-      setError(err.message || "Failed to delete archived runs.");
+      setError(getApiErrorMessage(err, "Failed to delete archived runs."));
     } finally {
       setActionInProgress(false);
     }
