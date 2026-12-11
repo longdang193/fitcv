@@ -2029,8 +2029,7 @@ def _adapt_cv_workflow_result(
     pdf_status = str(workflow_result.get("pdf_status") or "not_started")
     status = (
         "generation_failed" if insufficient_evidence
-        else "accepted" if outcome == "accepted" and pdf_status == "accepted"
-        else "pdf_failed" if outcome == "accepted"
+        else "accepted" if outcome == "accepted"
         else "review_required" if outcome == "review_required"
         else "not_validated" if outcome == "not_validated" and markdown.strip()
         else "generation_failed"
@@ -2523,7 +2522,22 @@ def _build_direct_cv_generation_inputs(
             else None
         )
         is_manual_selection = bool(manual_selection and manual_selection.get("selected") is True)
-        final_top_n = int((config.get("pipeline") or {}).get("final_top_n", 15))
+        configured_final_top_n = int((config.get("pipeline") or {}).get("final_top_n", 15))
+        final_top_n = configured_final_top_n
+        if is_manual_selection:
+            accepted_cutoff = manual_selection.get("configured_final_top_n")
+            if accepted_cutoff is None and job.get("final_rank") is None:
+                # Scoreless manual recovery has no cutoff eligibility to recheck.
+                pass
+            elif (
+                isinstance(accepted_cutoff, bool)
+                or not isinstance(accepted_cutoff, int)
+                or accepted_cutoff < 0
+            ):
+                failures.append({"job": job, "code": "manual_cv_selection_cutoff_invalid"})
+                continue
+            else:
+                final_top_n = accepted_cutoff
         score_state = normalize_score_state(job)
         has_valid_ranking_score = (
             score_state["score_status"] == SCORE_STATUS_VALID and score_state["ai_score"] is not None
@@ -5623,7 +5637,6 @@ def run_pipeline(
             version["submission_clearance"] = (
                 "eligible"
                 if version["generation_status"] == "generated"
-                and pdf_status == "generated"
                 and review_state in {"none", "approved"}
                 else "blocked"
             )

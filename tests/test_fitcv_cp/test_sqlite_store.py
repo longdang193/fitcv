@@ -8106,11 +8106,11 @@ def test_cv_lifecycle_persists_pdf_failure_without_losing_markdown() -> None:
     assert version["generation_status"] == "generated"
     assert version["pdf_status"] == "failed"
     assert version["pdf_error_code"] == "render_proof_incomplete"
-    assert version["submission_clearance"] == "blocked"
+    assert version["submission_clearance"] == "eligible"
     assert sqlite_store.get_cv_download("cv-lifecycle-1")["content"] == content
 
 
-def test_cv_review_approval_can_clear_submission_after_pdf_acceptance() -> None:
+def test_cv_review_approval_can_clear_submission_without_pdf_acceptance() -> None:
     run_job_id = _create_normalized_run_with_jobs("run-cv-clearance", [{"title": "CV Job"}])[0]
     sqlite_store.insert_cv_version_row(
         {
@@ -8118,7 +8118,7 @@ def test_cv_review_approval_can_clear_submission_after_pdf_acceptance() -> None:
             "run_job_id": run_job_id,
             "generation_status": "generated",
             "content_blob": b"# Generated CV\n",
-            "pdf_status": "generated",
+            "pdf_status": "failed",
         }
     )
     sqlite_store.insert_cv_review_event(

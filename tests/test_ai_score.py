@@ -492,9 +492,10 @@ def test_ranking_input_preserves_complementary_evidence_for_request_budgeting(mo
 
     monkeypatch.setattr(ai_score_module, "project_candidate_evidence", lambda _profile: pool)
 
-    def select(evidence_pool, _job, *, limit, semantic_policy=None):
+    def select(evidence_pool, _job, *, limit, max_characters=None, semantic_policy=None):
         observed["pool_count"] = len(evidence_pool)
         observed["limit"] = limit
+        observed["max_characters"] = max_characters
         return evidence_pool if limit is None else evidence_pool[:limit]
 
     monkeypatch.setattr(ai_score_module, "select_ranking_evidence", select)
@@ -514,10 +515,9 @@ def test_ranking_input_preserves_complementary_evidence_for_request_budgeting(mo
         },
     )
 
-    assert observed == {
-        "pool_count": 40,
-        "limit": None,
-    }
+    assert observed["pool_count"] == 40
+    assert observed["limit"] is None
+    assert observed["max_characters"] > 0
     assert len(ranking_input["candidate_evidence"]) == 40
 
 

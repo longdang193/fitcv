@@ -163,7 +163,7 @@ def derive_lifecycle_dimensions(row: dict[str, Any]) -> dict[str, str]:
 
 
 def derive_submission_clearance(row: dict[str, Any]) -> dict[str, Any]:
-    """Derive submission eligibility only from lifecycle dimensions and page-fit gates."""
+    """Derive eligibility from Markdown, review, and persistence; PDF proof is optional."""
     row = _lifecycle_row(row)
     dimensions = derive_lifecycle_dimensions(row)
     blockers: list[str] = []
@@ -171,7 +171,6 @@ def derive_submission_clearance(row: dict[str, Any]) -> dict[str, Any]:
         (LifecycleDimension.TECHNICAL_GENERATION.value, dimensions[LifecycleDimension.TECHNICAL_GENERATION.value] != CV_TECHNICAL_COMPLETE),
         (LifecycleDimension.CONTENT_VALIDITY.value, dimensions[LifecycleDimension.CONTENT_VALIDITY.value] != CV_CONTENT_VALID),
         (LifecycleDimension.DRAFT_DISPOSITION.value, dimensions[LifecycleDimension.DRAFT_DISPOSITION.value] != CV_DRAFT_ACCEPTED),
-        (LifecycleDimension.PDF_ARTIFACT.value, dimensions[LifecycleDimension.PDF_ARTIFACT.value] != CV_PDF_VERIFIED),
         (LifecycleDimension.PERSISTENCE.value, dimensions[LifecycleDimension.PERSISTENCE.value] != CV_PERSISTENCE_PERSISTED_STATUS),
     )
     blockers.extend(name for name, blocked in required if blocked)
@@ -185,13 +184,6 @@ def derive_submission_clearance(row: dict[str, Any]) -> dict[str, Any]:
         blockers.append(LifecycleDimension.REVIEW.value)
     elif not mandatory_review and review == CV_REVIEW_REJECTED_STATUS:
         blockers.append(LifecycleDimension.REVIEW.value)
-
-    page_fit_required = bool(row.get("page_fit_required") or row.get("page_fit_gate_required"))
-    page_fit = _normalized_value(row, "page_fit_status") or _normalized_value(row, "page_fit")
-    if page_fit in {"fail", "failed", "blocked", "overflow"} or row.get("page_fit_passed") is False:
-        blockers.append("page_fit")
-    elif page_fit_required and page_fit not in {"pass", "passed", "verified", "accepted"}:
-        blockers.append("page_fit")
 
     diagnostics = row.get("diagnostics")
     if isinstance(diagnostics, dict):

@@ -42,7 +42,7 @@ class CVOutcomeKind(str, Enum):
 
 _BLOCKING_DIAGNOSTIC_CODES: Final[frozenset[str]] = frozenset({
     "provider_error", "timeout", "empty_output", "template_violation",
-    "markdown_structure_violation", "grounding_failed", "validation_failed", "pdf_render_failed",
+    "markdown_structure_violation", "grounding_failed", "validation_failed",
     "unsupported_claim", "cv_persistence_failed", "persistence_failed", "missing_summary",
 })
 
@@ -129,7 +129,16 @@ _DIAGNOSTIC_DEFINITIONS: tuple[DiagnosticDefinition, ...] = (
     _diagnostic_definition("grounding_failed", DiagnosticCategory.VALIDATION, producer="validator", precedence=41),
     _diagnostic_definition("unsupported_claim", DiagnosticCategory.PROVENANCE, producer="validator", precedence=42),
     _diagnostic_definition("page_fit_failed", DiagnosticCategory.ARTIFACT, producer="acceptance", precedence=50),
-    _diagnostic_definition("pdf_render_failed", DiagnosticCategory.RENDERER, producer="renderer", precedence=60),
+    _diagnostic_definition(
+        "pdf_render_failed",
+        DiagnosticCategory.RENDERER,
+        severity=DiagnosticSeverity.WARNING,
+        blocking=False,
+        retryable=True,
+        terminal=False,
+        producer="renderer",
+        precedence=60,
+    ),
     _diagnostic_definition("provider_timeout", DiagnosticCategory.PROVIDER, producer="provider", precedence=70, retryable=True, terminal=False),
     _diagnostic_definition("provider_error", DiagnosticCategory.PROVIDER, producer="provider", precedence=71, retryable=True, terminal=False),
     _diagnostic_definition("routing_invalid", DiagnosticCategory.PROVIDER, producer="routing", precedence=72),

@@ -15757,7 +15757,7 @@ def _cv_projection(
     native_status = str(item.get("generation_status") or "")
     item["outcome_status"] = (
         "generated"
-        if native_status == "generated" and evidence_state == "passed"
+        if native_status == "generated"
         else "failed"
         if native_status in {"validation_failed", "generation_failed", "pdf_failed", "persistence_failed"}
         else "pending"
@@ -15777,7 +15777,6 @@ def _cv_projection(
         "eligible"
         if (
             native_status == "generated"
-            and item["pdf_status"] == "generated"
             and item["review_state"] in {"none", "approved"}
         )
         else "blocked"
@@ -16794,7 +16793,7 @@ def insert_cv_review_event(row: dict[str, Any]) -> dict[str, Any]:
         conn.execute(
             """UPDATE cv_versions
                SET submission_clearance=CASE
-                   WHEN generation_status='generated' AND pdf_status='generated' AND ? IN ('none', 'approved')
+                   WHEN generation_status='generated' AND ? IN ('none', 'approved')
                    THEN 'eligible' ELSE 'blocked' END
                WHERE version_id=?""",
             (to_state, row.get("cv_version_id")),
@@ -17299,7 +17298,7 @@ def attach_cv_pdf_retry(
                     hashlib.sha256(pdf_bytes).hexdigest(),
                     pdf_bytes,
                     json.dumps(evidence, ensure_ascii=False, sort_keys=True),
-                    "eligible" if next_generation_status == "generated" and review_state in {"none", "approved"} else "blocked",
+                "eligible" if next_generation_status == "generated" and review_state in {"none", "approved"} else "blocked",
                     version_id,
                 ),
             )

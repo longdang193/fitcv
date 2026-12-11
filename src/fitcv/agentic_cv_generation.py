@@ -3520,26 +3520,12 @@ def _apply_final_artifact_contract(
         "render_unavailable",
     }
     finalized["final_artifact_acceptance"] = {
-        "status": "accepted" if final_ok else "failed" if render_failed else "review_required",
+        "status": "accepted" if final_ok else "failed",
         "content_valid": content_valid,
         "page_fit_status": finalized.get("page_fit_status"),
         "trim_attempt_count": finalized["trim_attempt_count"],
     }
-    if render_failed and str(finalized.get("status") or "") in {ACCEPTED_STATUS, REVIEW_REQUIRED_STATUS}:
-        finalized["status"] = PDF_FAILED_STATUS
-        finalized["error"] = {
-            "stage": "pdf_generation",
-            "code": str((render_acceptance or {}).get("error_code") or "pdf_render_failed"),
-            "message": str((render_acceptance or {}).get("error_message") or "PDF conversion failed."),
-        }
-    elif not final_ok and str(finalized.get("status") or "") == ACCEPTED_STATUS:
-        finalized["status"] = GENERATION_FAILED_STATUS
-        finalized["error"] = {
-            "stage": "render",
-            "code": str((render_acceptance or {}).get("render_status") or "render_unverified"),
-            "message": "Final CV artifact lacks verified native one-page render proof.",
-        }
-        # Keep content-valid output inspectable; the failure is technical, not a review decision.
+    finalized["pdf_status"] = "generated" if final_ok else "failed"
     trace = finalized.get("cv_generation_trace")
     if isinstance(trace, dict):
         trace = dict(trace)
@@ -3577,7 +3563,7 @@ def _apply_final_artifact_contract(
         markdown_final=finalized.get("markdown_final"),
         quarantined_structured_cv=finalized.get("quarantined_structured_cv"),
         quarantined_markdown=finalized.get("quarantined_markdown"),
-        technical_failure=render_failed,
+        technical_failure=False,
     )
     return finalized
 
@@ -3658,35 +3644,15 @@ def _reusable_result_or_none(
         )
         render_acceptance["presentation_contract_version"] = _MYCVS_PRESENTATION_CONTRACT_VERSION
         page_fit_status = render_acceptance.get("page_fit_status")
-    if _native_final_artifact_enabled(config) and not final_artifact_acceptance_passes(
+    pdf_verified = not _native_final_artifact_enabled(config) or final_artifact_acceptance_passes(
         content_acceptance=bool(validation.get("valid")),
         page_fit_status=str(page_fit_status or "").strip() or None,
         render_acceptance=render_acceptance,
         content_checksum=hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
         artifact_bytes=_render_artifact_bytes(render_acceptance),
         expected_renderer_identity=build_render_proof_identity(structured_cv, config),
-    ):
-        return _build_result(
-            analysis_record=analysis_record,
-            job=job,
-            status="review_required",
-            fit_classification=_coerce_fit_classification(analysis_record.get("fit_classification")),
-            structured_cv_initial=structured_cv,
-            validation_initial=_build_validation_snapshot(validation),
-            repair_attempt=_empty_repair_attempt(),
-            structured_cv_final=structured_cv,
-            markdown_final=markdown,
-            validation=validation,
-            error={
-                "stage": "final_artifact_acceptance",
-                "code": "reusable_render_proof_failed",
-                "message": "Reusable CV artifact lacks native one-page render proof.",
-            },
-            llm_runtime_evidence=[],
-            page_fit_status=str(page_fit_status or "").strip() or None,
-            render_acceptance=render_acceptance if isinstance(render_acceptance, dict) else None,
-        )
-    return _build_result(
+    )
+    result = _build_result(
         analysis_record=analysis_record,
         job=job,
         status=ACCEPTED_STATUS,
@@ -3702,6 +3668,17 @@ def _reusable_result_or_none(
         page_fit_status=str(page_fit_status or "").strip() or None,
         render_acceptance=render_acceptance if isinstance(render_acceptance, dict) else None,
     )
+    result["pdf_status"] = "generated" if pdf_verified else "failed"
+    late_stage_state = result.get("late_stage_state")
+    if isinstance(late_stage_state, dict):
+        late_stage_state["pdf_status"] = "verified" if pdf_verified else "failed"
+    result["final_artifact_acceptance"] = {
+        "status": "accepted" if pdf_verified else "failed",
+        "content_valid": bool(validation.get("valid")),
+        "page_fit_status": page_fit_status,
+        "trim_attempt_count": 0,
+    }
+    return result
     if isinstance(reusable_record.get("render_acceptance"), dict):
         reusable_result["render_acceptance"] = dict(reusable_record["render_acceptance"])
     return reusable_result

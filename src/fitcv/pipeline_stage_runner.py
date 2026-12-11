@@ -60,6 +60,7 @@ from fitcv.runtime_routing import resolve_llm_routing
 from fitcv.vector_search import VECTOR_RETRIEVAL_STRATEGY
 from fitcv.shortlist_selection import (
     DEFAULT_MAX_ASSESSMENT_ATTEMPTS,
+    build_requirement_occurrences,
     build_evidence_manifest,
     is_explicit_student_or_entry_level_role,
 )
@@ -191,7 +192,9 @@ def _coverage_fingerprint_components(
     }
 
 
-def _coverage_is_complete(coverage: Mapping[str, Any], evidence: list[Mapping[str, Any]]) -> bool:
+def _coverage_is_complete(
+    coverage: Mapping[str, Any], evidence: list[Mapping[str, Any]], job: Mapping[str, Any] | None = None
+) -> bool:
     if "states" not in coverage:
         return False
     states = coverage.get("states") or []
@@ -216,6 +219,24 @@ def _coverage_is_complete(coverage: Mapping[str, Any], evidence: list[Mapping[st
         for item in items
     ):
         return False
+    if job is not None:
+        expected = {
+            occurrence.occurrence_id
+            for occurrence in build_requirement_occurrences(
+                job, job_identity=str(job.get("canonical_job_identity") or job.get("job_url") or "")
+            )
+        }
+        actual = [
+            str(state.get("occurrence_id") or "").strip()
+            for state in states
+            if isinstance(state, Mapping)
+        ]
+        if (
+            len(actual) != len(states)
+            or len(actual) != len(set(actual))
+            or set(actual) != expected
+        ):
+            return False
     return all(
         isinstance(state, Mapping)
         and state.get("assessment_complete") is not False
@@ -276,6 +297,75 @@ def _execute_requirement_aware_shortlist_stage(
         shadow_rejected_derived_coverage,
     )
 
+    def assessment_rows(
+        items: Iterable[Mapping[str, Any]],
+        *,
+        allowed_occurrence_ids: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for item in items:
+            evidence_id = str(item.get("evidence_id") or "").strip()
+            assessments = item.get("requirement_assessments")
+            if not isinstance(assessments, Mapping):
+                continue
+            for requirement_id, assessment in assessments.items():
+                if not isinstance(assessment, Mapping):
+                    continue
+                occurrence_id = str(requirement_id or "").strip()
+                if not occurrence_id or (
+                    allowed_occurrence_ids is not None
+                    and occurrence_id not in allowed_occurrence_ids
+                ):
+                    continue
+                qualifier_status = str(assessment.get("qualifier_status") or "").strip().casefold()
+                qualified_support = bool(assessment.get("qualified_support"))
+                attributable_partial = bool(
+                    assessment.get("canonical_match")
+                    or assessment.get("attributable_support")
+                    or assessment.get("partial_capability")
+                )
+                explicitly_reviewed_negative = bool(
+                    assessment.get("reviewed") is True
+                    and (
+                        assessment.get("no_support") is True
+                        or qualifier_status in {"unsupported", "no_support", "absent"}
+                    )
+                )
+                if qualified_support:
+                    support_status, reviewed = "supported", True
+                elif attributable_partial:
+                    support_status, reviewed = "partial", True
+                elif explicitly_reviewed_negative:
+                    support_status, reviewed = "unsupported", True
+                else:
+                    support_status, reviewed = "relevant_unverified", False
+                row = {
+                    "occurrence_id": occurrence_id,
+                    "requirement_id": occurrence_id,
+                    "support_status": support_status,
+                    "qualifier_status": assessment.get("qualifier_status"),
+                    "evidence_id": evidence_id or None,
+                    "reviewed": reviewed,
+                    "retryable": assessment.get("retryable") is True,
+                    "contradiction": qualifier_status == "contradicted",
+                    "provenance_grade": 2,
+                }
+                row.update(
+                    {
+                        key: item.get(key)
+                        for key in (
+                            "evidence_revision",
+                            "revision",
+                            "content_hash",
+                            "evidence_content_hash",
+                            "projection_version",
+                        )
+                        if item.get(key) not in (None, "")
+                    }
+                )
+                rows.append(row)
+        return rows
+
     evidence_by_job: dict[str, list[dict[str, Any]]] = {}
     evidence_projection = build_evidence_projection(profile)
     assessment_failures = 0
@@ -318,7 +408,7 @@ def _execute_requirement_aware_shortlist_stage(
                         expected_components=expected_components,
                     )
                     if not isinstance(existing_coverage, Mapping) or not _coverage_is_complete(
-                        existing_coverage, existing_evidence
+                        existing_coverage, existing_evidence, working_job
                     ):
                         raise ValueError("coverage_incomplete_or_failure_derived")
                     working_job["_assessment_complete"] = True
@@ -349,33 +439,7 @@ def _execute_requirement_aware_shortlist_stage(
                     *(bundle.get("unselected_top_candidates") or []),
                 ]
             )
-            rows: list[dict[str, Any]] = []
-            for item in assessment_items:
-                evidence_id = str(item.get("evidence_id") or "").strip()
-                for requirement_id, assessment in dict(item.get("requirement_assessments") or {}).items():
-                    rows.append(
-                        {
-                            "occurrence_id": requirement_id,
-                            "requirement_id": requirement_id,
-                            "support_status": "supported" if assessment.get("qualified_support") else "partial" if assessment.get("canonical_match") else "unsupported",
-                            "qualifier_status": assessment.get("qualifier_status"),
-                            "evidence_id": evidence_id,
-                            "reviewed": True,
-                            "contradiction": assessment.get("qualifier_status") == "contradicted",
-                            "provenance_grade": 2,
-                            **{
-                                key: item.get(key)
-                                for key in (
-                                    "evidence_revision",
-                                    "revision",
-                                    "content_hash",
-                                    "evidence_content_hash",
-                                    "projection_version",
-                                )
-                                if item.get(key) not in (None, "")
-                            },
-                        }
-                    )
+            rows = assessment_rows(assessment_items)
             responsibility_support = dict(bundle.get("responsibility_support") or {})
             for requirement_id, evidence_ids in dict(responsibility_support.get("pool") or {}).items():
                 for evidence_id in evidence_ids:
@@ -420,6 +484,59 @@ def _execute_requirement_aware_shortlist_stage(
                 ),
             )
         working_jobs.append(working_job)
+
+    if reassess_fn is None and persist:
+        def reassess_from_retrieval(
+            job: dict[str, Any], retryable_states: list[dict[str, Any]], attempt: int
+        ) -> list[dict[str, Any]]:
+            allowed_occurrence_ids = {
+                str(item.get("occurrence_id") or "").strip()
+                for item in retryable_states
+                if str(item.get("occurrence_id") or "").strip()
+            }
+            if not allowed_occurrence_ids:
+                return []
+            retry_top_k = max(3, 3 * (attempt + 1))
+            bundle = retrieve_evidence_bundle(
+                profile,
+                job,
+                retry_top_k,
+                config=config,
+                evidence_projection=evidence_projection,
+            )
+            retry_items = list(
+                bundle.get("assessment_candidates")
+                or bundle.get("merged_pool")
+                or [
+                    *(bundle.get("selected_evidence") or []),
+                    *(bundle.get("unselected_top_candidates") or []),
+                ]
+            )
+            retry_rows = assessment_rows(
+                retry_items,
+                allowed_occurrence_ids=allowed_occurrence_ids,
+            )
+            responsibility_support = dict(bundle.get("responsibility_support") or {})
+            for occurrence_id, evidence_ids in dict(responsibility_support.get("pool") or {}).items():
+                if str(occurrence_id) not in allowed_occurrence_ids:
+                    continue
+                retry_rows.extend(
+                    {
+                        "occurrence_id": str(occurrence_id),
+                        "requirement_id": str(occurrence_id),
+                        "source_requirement_id": str(occurrence_id),
+                        "support_status": "supported",
+                        "qualifier_status": "verified",
+                        "evidence_id": str(evidence_id),
+                        "evidence_role": "responsibility",
+                        "reviewed": True,
+                        "provenance_grade": 2,
+                    }
+                    for evidence_id in evidence_ids
+                )
+            return retry_rows
+
+        reassess_fn = reassess_from_retrieval
 
     rows = build_requirement_aware_rows(
         working_jobs,

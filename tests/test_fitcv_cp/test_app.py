@@ -20297,7 +20297,7 @@ def test_canonical_cv_pdf_retry_renders_persisted_version_and_preserves_artifact
         "version_id": version_id,
         "run_job_id": run_job_id,
         "ordinal": 1,
-        "generation_status": "pdf_failed",
+        "generation_status": "generated",
         "content_blob": markdown,
         "cv_structured_json": None,
         "quality_warnings_json": json.dumps({
@@ -20363,10 +20363,10 @@ def test_canonical_cv_pdf_retry_renders_persisted_version_and_preserves_artifact
         retained_md = client.get(f"/cv-versions/{version_id}/download")
         with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
             retained_row = conn.execute(
-                "SELECT generation_status, pdf_content_blob FROM cv_versions WHERE version_id=?",
+                    "SELECT generation_status, pdf_status, pdf_content_blob FROM cv_versions WHERE version_id=?",
                 (version_id,),
             ).fetchone()
-        assert tuple(retained_row) == ("pdf_failed", old_pdf)
+            assert tuple(retained_row) == ("generated", "failed", old_pdf)
         rejected_zip = client.get(f"/runs/{run.run_id}/jobs/{run_job_id}/cvs.zip")
         assert rejected_zip.status_code == 200
         with zipfile.ZipFile(io.BytesIO(rejected_zip.content)) as archive:
@@ -20383,6 +20383,11 @@ def test_canonical_cv_pdf_retry_renders_persisted_version_and_preserves_artifact
     assert ineligible_retry.status_code == 409
     assert ineligible_retry.json()["error"]["code"] == "cv_pdf_retry_not_allowed"
     assert retained_md.status_code == 200 and retained_md.content == markdown
+    after_rejected_retry = next(
+        item for item in sqlite_store.list_cv_versions(run_job_id)
+        if item["version_id"] == version_id
+    )
+    assert after_rejected_retry["generation_status"] == "generated"
     assert retried.status_code == 200
     assert retried.json()["data"]["version_id"] == version_id
     assert retried.json()["data"]["generation_status"] == "generated"
@@ -20429,7 +20434,15 @@ def test_canonical_cv_pdf_retry_renders_persisted_version_and_preserves_artifact
             (version_id,),
         )
         conn.commit()
-    actual_retry = client.post(f"/cv-versions/{version_id}/actions/retry-pdf")
+    # Keep the optional PDF proof deterministic here. The renderer is independently
+    # exercised elsewhere; this assertion verifies retry persistence and leaves
+    # canonical Markdown intact when a prior PDF proof was rejected.
+    with (
+        patch("fitcv_cp.app.build_render_proof_identity", return_value=identity),
+        patch("fitcv_cp.app.build_markdown_render_proof_identity", return_value=identity),
+        patch("fitcv_cp.app.render_cv_native_acceptance", side_effect=render),
+    ):
+        actual_retry = client.post(f"/cv-versions/{version_id}/actions/retry-pdf")
     assert actual_retry.status_code == 200, actual_retry.text
     assert actual_retry.json()["data"]["version_id"] == version_id
     assert actual_retry.json()["data"]["pdf_status"] == "generated"

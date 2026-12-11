@@ -951,7 +951,17 @@ def assess_requirement_occurrences(
             "source_requirement_id": occurrence.source_requirement_id,
             "qualifiers": dict(occurrence.qualifiers),
             "state": state,
-            "evidence_ids": sorted({str(item.get("evidence_id") or "") for item in matches if item.get("evidence_id")}),
+            # A positive occurrence verdict is backed only by the evidence that
+            # individually reached that state. Other matched records may be
+            # unresolved or reviewed negatives and must not inherit S/P.
+            "evidence_ids": sorted(
+                {
+                    str(item.get("evidence_id") or "")
+                    for item, item_state in zip(matches, states)
+                    if item.get("evidence_id")
+                    and (state not in {"S", "P"} or item_state in {"S", "P"})
+                }
+            ),
             "contradiction": any(_is_contradiction(item) or entry[2] for item, entry in zip(matches, assessed_items)),
             "qualifier_failure": any(
                 _norm(item.get("qualifier_status")) in {"contradicted", "qualifier_failure", "failed"}
@@ -1343,7 +1353,7 @@ def _exhaust_retry_budget(coverage: Mapping[str, Any]) -> dict[str, Any]:
         entry = dict(state)
         if str(entry.get("state") or "") == "U" and entry.get("retry_eligible"):
             entry["retry_eligible"] = False
-            entry["retry_reason"] = "attempt_budget_exhausted"
+            entry["retry_reason"] = entry.get("retry_reason") or "attempt_budget_exhausted"
             entry["unknown_classification"] = "attempt_budget_exhausted"
         updated_states.append(entry)
     if updated_states:
@@ -1699,6 +1709,21 @@ def _coverage_is_valid_for_reuse(
     if "states" not in coverage or not isinstance(coverage.get("states"), list):
         return False, "coverage_incomplete"
     if not coverage.get("states") and build_requirement_occurrences(job, job_identity=identity):
+        return False, "coverage_incomplete"
+    expected_occurrence_ids = {
+        occurrence.occurrence_id
+        for occurrence in build_requirement_occurrences(job, job_identity=identity)
+    }
+    actual_occurrence_ids = [
+        str(state.get("occurrence_id") or "").strip()
+        for state in coverage.get("states") or []
+        if isinstance(state, Mapping)
+    ]
+    if (
+        len(actual_occurrence_ids) != len(coverage.get("states") or [])
+        or len(actual_occurrence_ids) != len(set(actual_occurrence_ids))
+        or set(actual_occurrence_ids) != expected_occurrence_ids
+    ):
         return False, "coverage_incomplete"
     if (
         bool(coverage.get("failure_derived"))

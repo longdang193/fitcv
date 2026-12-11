@@ -5956,9 +5956,10 @@ def test_execute_manual_cv_generation_unranked_preserves_artifacts_and_handles_p
 
         versions_after = sqlite_store.list_cv_versions("rj-unranked-1")
         v2 = next(v for v in versions_after if v["version_id"] == "cv-unranked-pdffail")
-        assert v2["generation_status"] == "pdf_failed"
+        assert v2["generation_status"] == "generated"
         assert v2["pdf_status"] == "failed"
         assert v2["pdf_error_code"] is not None
+        assert v2["submission_clearance"] == "eligible"
         assert len(versions_after) == 2
         assert sqlite_store.get_cv_download("cv-unranked-pdffail")["content"].decode("utf-8") == (
             "# Candidate Example\n## Summary\nCanonical Markdown preserved\n"

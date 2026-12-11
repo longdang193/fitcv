@@ -578,7 +578,11 @@ def build_requirement_occurrences(
     raw_items: list[dict[str, Any]] = []
     explicit = job.get("requirement_occurrences")
     if isinstance(explicit, list):
-        raw_items.extend(item for item in explicit if isinstance(item, Mapping))
+        raw_items.extend(
+            {**dict(item), "_occurrence_source": "explicit"}
+            for item in explicit
+            if isinstance(item, Mapping)
+        )
 
     def add_values(values: Any, category: str, default_source: str) -> None:
         if not isinstance(values, list):
@@ -586,6 +590,7 @@ def build_requirement_occurrences(
         for value in values:
             if isinstance(value, Mapping):
                 item = dict(value)
+                item.setdefault("_occurrence_source", default_source)
                 item.setdefault("category", category)
                 if default_source == "language" and str(item.get("requirement_type") or "").strip().lower() == "preferred":
                     item["category"] = "preferred"
@@ -600,7 +605,11 @@ def build_requirement_occurrences(
                 if item.get("source_span") is None and item.get("source_spans") is not None:
                     item["source_span"] = item.get("source_spans")
             else:
-                item = {"category": category, "source_wording": str(value)}
+                item = {
+                    "category": category,
+                    "source_wording": str(value),
+                    "_occurrence_source": default_source,
+                }
             if not item.get("source_requirement_id"):
                 item["source_requirement_id"] = str(
                     item.get("requirement_id") or item.get("clause_id") or ""
@@ -653,6 +662,7 @@ def build_requirement_occurrences(
     add_values(job.get("other_requirements"), "required", "other_requirement")
 
     occurrences: list[RequirementOccurrence] = []
+    occurrence_sources: list[str] = []
     for index, raw in enumerate(raw_items):
         category = str(raw.get("category") or "required").strip().lower()
         if category in {"must_have", "must-have", "required_skill", "mandatory"}:
@@ -701,13 +711,14 @@ def build_requirement_occurrences(
                 child_occurrence_ids=children,
             )
         )
+        occurrence_sources.append(str(raw.get("_occurrence_source") or "explicit"))
     # Extraction and enrichment can expose the same clause through multiple
     # adapters. Collapse only records with matching authoritative identity/span
     # and qualifiers; repeated wording at distinct source spans remains distinct.
     deduplicated: list[RequirementOccurrence] = []
     seen_occurrence_ids: set[str] = set()
-    seen_sources: list[tuple[str, str, str, str]] = []
-    for occurrence in occurrences:
+    seen_sources: list[tuple[str, str, str, str, str, str]] = []
+    for occurrence, occurrence_source in zip(occurrences, occurrence_sources, strict=True):
         span_key = (
             json.dumps(
                 occurrence.source_span,
@@ -720,6 +731,7 @@ def build_requirement_occurrences(
             else ""
         )
         qualifiers_key = json.dumps(occurrence.qualifiers, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+        wording_key = " ".join(occurrence.source_wording.casefold().split())
         identity_key = occurrence.source_requirement_id or ""
         if identity_key in {
             "responsibility", "mandatory_clause", "language", "education",
@@ -728,15 +740,22 @@ def build_requirement_occurrences(
             identity_key = ""
         duplicate = occurrence.occurrence_id in seen_occurrence_ids
         if not duplicate and (identity_key or span_key):
-            for prior_identity, prior_span, prior_category, prior_qualifiers in seen_sources:
+            for prior_identity, prior_span, prior_category, prior_qualifiers, prior_wording, prior_source in seen_sources:
                 same_identity = bool(
                     identity_key
                     and identity_key == prior_identity
                     and (not span_key or not prior_span or span_key == prior_span)
                 )
                 same_span = bool(span_key and span_key == prior_span)
+                same_unlocated_wording = bool(
+                    wording_key
+                    and wording_key == prior_wording
+                    and (occurrence_source != "explicit" or prior_source != "explicit")
+                    and not (identity_key and prior_identity and identity_key != prior_identity)
+                    and not (span_key and prior_span and span_key != prior_span)
+                )
                 if (
-                    (same_identity or same_span)
+                    (same_identity or same_span or same_unlocated_wording)
                     and occurrence.category == prior_category
                     and qualifiers_key == prior_qualifiers
                 ):
@@ -746,5 +765,7 @@ def build_requirement_occurrences(
             continue
         deduplicated.append(occurrence)
         seen_occurrence_ids.add(occurrence.occurrence_id)
-        seen_sources.append((identity_key, span_key, occurrence.category, qualifiers_key))
+        seen_sources.append(
+            (identity_key, span_key, occurrence.category, qualifiers_key, wording_key, occurrence_source)
+        )
     return deduplicated

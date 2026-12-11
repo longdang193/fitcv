@@ -1597,6 +1597,7 @@ def select_ranking_evidence(
     job: dict[str, Any],
     *,
     limit: int | None = None,
+    max_characters: int | None = None,
     semantic_policy: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Select bounded, deterministic, job-relevant complementary evidence from projected pool."""
@@ -1617,6 +1618,7 @@ def select_ranking_evidence(
     item_sections: list[str] = []
     item_parents: list[tuple[str, str]] = []
     item_evidence_ids: list[str] = []
+    item_character_costs: list[int] = []
     item_residual_scores: list[float] = []
     item_coverage_pairs: list[tuple[tuple[str, str], ...]] = []
     item_coverage_gains: list[float] = []
@@ -1659,6 +1661,9 @@ def select_ranking_evidence(
         if not isinstance(item_text, str):
             item_text = _evidence_search_text(item)
         item_tokens.append(frozenset(_tokenize(item_text)))
+        item_character_costs.append(
+            max(240, len(item_text) + len(str(item.get("evidence_id") or "")) + 180)
+        )
 
         item_section = str(scored_item.get("source_section") or "")
         item_sections.append(item_section)
@@ -1688,7 +1693,10 @@ def select_ranking_evidence(
             item_evidence_ids[idx],
         ),
     )
+    if max_characters is not None and item_character_costs[first_idx] > max(0, int(max_characters)):
+        return []
     selected = [scored[first_idx]]
+    selected_characters = item_character_costs[first_idx]
     remaining = [idx for idx in range(len(scored)) if idx != first_idx]
     last_selected_idx = first_idx
 
@@ -1730,6 +1738,10 @@ def select_ranking_evidence(
         best_pos = 0
         best_key: tuple[float, str] | None = None
         for pos, rem_idx in enumerate(remaining):
+            if max_characters is not None and (
+                selected_characters + item_character_costs[rem_idx] > max(0, int(max_characters))
+            ):
+                continue
             item_section = item_sections[rem_idx]
             item_parent = item_parents[rem_idx]
             diversity_bonus = (
@@ -1747,7 +1759,18 @@ def select_ranking_evidence(
                 best_key = candidate_key
                 best_pos = pos
         best_idx = remaining.pop(best_pos)
+        if max_characters is not None and (
+            selected_characters + item_character_costs[best_idx] > max(0, int(max_characters))
+        ):
+            # No remaining candidate fits the request budget.
+            if not any(
+                selected_characters + item_character_costs[idx] <= max(0, int(max_characters))
+                for idx in remaining
+            ):
+                break
+            continue
         selected.append(scored[best_idx])
+        selected_characters += item_character_costs[best_idx]
         last_selected_idx = best_idx
 
     return selected

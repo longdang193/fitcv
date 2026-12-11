@@ -223,6 +223,21 @@ def test_mandatory_clause_occurrences_preserve_wording_and_source_span() -> None
     ]
 
 
+def test_requirement_builder_deduplicates_adapter_copy_but_preserves_distinct_explicit_occurrences() -> None:
+    occurrences = build_requirement_occurrences(
+        {
+            "job_url": "job-duplicate-adapter-copy",
+            "required_skills": ["Python"],
+            "requirement_occurrences": [
+                {"occurrence_id": "req-explicit-1", "category": "required", "source_wording": "Python"},
+                {"occurrence_id": "req-explicit-2", "category": "required", "source_wording": "Python"},
+            ],
+        }
+    )
+
+    assert [item.occurrence_id for item in occurrences] == ["req-explicit-1", "req-explicit-2"]
+
+
 def test_requirement_builder_covers_categories_and_deduplicates_source_representations() -> None:
     occurrences = build_requirement_occurrences(
         {

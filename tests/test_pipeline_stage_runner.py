@@ -168,9 +168,9 @@ def test_requirement_aware_shortlist_assesses_full_pool_before_compact_selection
             "evidence_id": f"ev-{index}",
             "requirement_assessments": {
                 "req-1": {
-                    "qualified_support": True,
-                    "canonical_match": True,
-                    "qualifier_status": "verified",
+                    "qualified_support": index < 3,
+                    "canonical_match": index < 3,
+                    "qualifier_status": "verified" if index < 3 else "unverified",
                 }
             },
         }
@@ -209,9 +209,8 @@ def test_requirement_aware_shortlist_assesses_full_pool_before_compact_selection
     )
 
     assert calls == [3]
-    assert admitted[0]["coverage"]["states"][0]["evidence_ids"] == [
-        "ev-0", "ev-1", "ev-2", "ev-3"
-    ]
+    assert admitted[0]["coverage"]["states"][0]["state"] == "S"
+    assert admitted[0]["coverage"]["states"][0]["evidence_ids"] == ["ev-0", "ev-1", "ev-2"]
     assert len(admitted[0]["stage5_evidence"]) == 4
     assert state["shortlist_diagnostics"]["assessment_fingerprint"]
 
@@ -546,8 +545,8 @@ def test_rejected_stale_coverage_fields_are_shadowed_and_recomputed_preserving_h
     assert history["https://example.test/stale-fp"]["coverage"]["states"][0]["state"] == "S"
     manifest_by_url = {row["job_url"]: row for row in state["shortlist_admission_manifest"]["rows"]}
     for rejected_url in ("https://example.test/stale-fp", "https://example.test/incomplete", "https://example.test/failure-derived"):
-        assert manifest_by_url[rejected_url]["support_tier"] == "reviewed_no_support"
-        assert manifest_by_url[rejected_url]["coverage"]["states"][0]["state"] == "E"
+        assert manifest_by_url[rejected_url]["support_tier"] == "unresolved"
+        assert manifest_by_url[rejected_url]["coverage"]["states"][0]["state"] == "U"
         assert manifest_by_url[rejected_url]["admitted"] is False
 
 
@@ -614,6 +613,100 @@ def test_valid_current_fingerprints_and_complete_coverage_remain_reusable(monkey
     assert len(admitted) == 1
     assert state["shortlist_diagnostics"]["coverage_reuse_rejections"] == {}
     assert admitted[0]["coverage"]["required"]["supported"] == 1
+
+
+def test_current_fingerprint_does_not_reuse_coverage_missing_a_current_occurrence(monkeypatch) -> None:
+    from fitcv.contracts import build_coverage_fingerprints
+
+    monkeypatch.setattr(
+        pipeline_stage_runner,
+        "build_evidence_projection",
+        lambda profile: {"items": [{"evidence_id": "ev-current"}], "fingerprint": "projection-current"},
+    )
+    retrieval_calls: list[int] = []
+
+    def retrieve(_profile, _job, top_k, *, config=None, evidence_projection=None):
+        retrieval_calls.append(top_k)
+        return {
+            "assessment_candidates": [
+                {
+                    "evidence_id": "ev-current-python",
+                    "requirement_assessments": {
+                        "req-python": {
+                            "qualified_support": True,
+                            "canonical_match": True,
+                            "qualifier_status": "supported",
+                        },
+                        "req-sql": {
+                            "qualified_support": True,
+                            "canonical_match": True,
+                            "qualifier_status": "supported",
+                        },
+                    },
+                }
+            ]
+        }
+
+    monkeypatch.setattr(pipeline_stage_runner, "retrieve_evidence_bundle", retrieve)
+    config = {"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}}
+    profile = {"revision": "profile-current"}
+    job = {
+        "job_url": "https://example.test/incomplete-current-coverage",
+        "requirement_occurrences": [
+            {"occurrence_id": "req-python", "category": "required", "source_wording": "Python"},
+            {"occurrence_id": "req-sql", "category": "required", "source_wording": "SQL"},
+        ],
+        "requirement_coverage": [
+            {
+                "occurrence_id": "req-python",
+                "requirement_id": "req-python",
+                "support_status": "supported",
+                "evidence_id": "ev-current",
+            }
+        ],
+    }
+    job["coverage_fingerprints"] = build_coverage_fingerprints(
+        **pipeline_stage_runner._coverage_fingerprint_components(
+            job,
+            job["job_url"],
+            profile,
+            {"fingerprint": "projection-current"},
+            config,
+            job["requirement_coverage"],
+        )
+    )
+    job["coverage"] = {
+        "states": [
+            {
+                "occurrence_id": "req-python",
+                "category": "required",
+                "state": "S",
+                "assessment_complete": True,
+            }
+        ],
+        "required": {"supported": 1, "partial": 0, "not_evidenced": 0, "unknown": 0, "total": 1, "ratio": 1.0, "active": True},
+        "duties": {"supported": 0, "partial": 0, "not_evidenced": 0, "unknown": 0, "total": 0, "ratio": None, "active": False},
+        "preferred": {"supported": 0, "partial": 0, "not_evidenced": 0, "unknown": 0, "total": 0, "ratio": None, "active": False},
+        "active_core_mask": {"required": True, "duties": False},
+        "assessment_complete": True,
+        "failure_derived": False,
+    }
+    state: dict = {}
+
+    admitted, *_ = pipeline_stage_runner._execute_requirement_aware_shortlist_stage(
+        run_id="run-incomplete-current-coverage",
+        state=state,
+        profile=profile,
+        passed_jobs=[job],
+        config=config,
+        reporter=None,
+        pipeline_store=_stage5_store(),
+        set_span_attributes=lambda _attributes: None,
+    )
+
+    assert retrieval_calls == [3]
+    assert [state["occurrence_id"] for state in admitted[0]["coverage"]["states"]] == ["req-python", "req-sql"]
+    assert state["shortlist_diagnostics"]["coverage_reuse_rejections"][job["job_url"]] == "coverage_incomplete_or_failure_derived"
 
 
 def test_active_shortlist_runner_bounded_reassessment_resolves_before_capacity(monkeypatch) -> None:
@@ -698,7 +791,7 @@ def test_active_shortlist_runner_bounded_reassessment_resolves_before_capacity(m
     assert state["shortlist_diagnostics"]["reassessment_callback_supported"] is True
 
 
-def test_active_shortlist_runner_exhausted_structural_and_no_callback_remain_u(monkeypatch) -> None:
+def test_active_shortlist_runner_exhausted_and_structural_failures_remain_u(monkeypatch) -> None:
     monkeypatch.setattr(
         pipeline_stage_runner,
         "build_evidence_projection",
@@ -752,7 +845,7 @@ def test_active_shortlist_runner_exhausted_structural_and_no_callback_remain_u(m
     assert structural_state["unknown_classification"] == "non_retryable_failure"
     assert structural_state["retry_reason"] == "ValueError"
 
-    # 2) No active-path callback: no retrieval-only retry, preserves U and failure reason
+    # 2) The production path retries retryable retrieval failures through the existing bounded callback.
     retrieval_calls.clear()
     state_no_cb: dict = {}
     pipeline_stage_runner._execute_requirement_aware_shortlist_stage(
@@ -766,13 +859,79 @@ def test_active_shortlist_runner_exhausted_structural_and_no_callback_remain_u(m
         set_span_attributes=lambda attributes: None,
         reassess_fn=None,
     )
-    assert retrieval_calls == ["https://example.test/no-cb"]
-    assert state_no_cb["shortlist_diagnostics"]["reassessment_callback_supported"] is False
+    assert retrieval_calls == [
+        "https://example.test/no-cb",
+        "https://example.test/no-cb",
+    ]
+    assert state_no_cb["shortlist_diagnostics"]["reassessment_callback_supported"] is True
     no_cb_row = state_no_cb["shortlist_admission_manifest"]["rows"][0]
     assert no_cb_row["support_tier"] == "unresolved"
     assert no_cb_row["coverage"]["states"][0]["state"] == "U"
-    assert no_cb_row["coverage"]["states"][0]["retry_reason"] == "TimeoutError"
+    assert no_cb_row["coverage"]["states"][0]["retry_reason"] == "attempt_budget_exhausted"
+    assert state_no_cb["shortlist_diagnostics"]["assessment_failures_by_job"][
+        "https://example.test/no-cb"
+    ] == "TimeoutError"
     assert no_cb_row["coverage"]["assessment_complete"] is False
+
+
+def test_production_shortlist_reassesses_only_retryable_occurrences_with_larger_retrieval(monkeypatch) -> None:
+    monkeypatch.setattr(
+        pipeline_stage_runner,
+        "build_evidence_projection",
+        lambda profile: {"items": [{"evidence_id": "ev-profile"}], "fingerprint": "projection-1"},
+    )
+    retrieval_top_ks: list[int] = []
+
+    def retrieve(_profile, _job, top_k, *, config=None, evidence_projection=None):
+        retrieval_top_ks.append(top_k)
+        if len(retrieval_top_ks) == 1:
+            raise TimeoutError("transient retrieval failure")
+        return {
+            "assessment_candidates": [
+                {
+                    "evidence_id": "ev-python-verified",
+                    "requirement_assessments": {
+                        "req-python": {
+                            "qualified_support": True,
+                            "canonical_match": True,
+                            "qualifier_status": "supported",
+                        },
+                        "req-strategy": {
+                            "qualified_support": True,
+                            "canonical_match": True,
+                            "qualifier_status": "supported",
+                        },
+                    },
+                }
+            ]
+        }
+
+    monkeypatch.setattr(pipeline_stage_runner, "retrieve_evidence_bundle", retrieve)
+    state: dict = {}
+    admitted, *_ = pipeline_stage_runner._execute_requirement_aware_shortlist_stage(
+        run_id="run-bounded-production-reassessment",
+        state=state,
+        profile={"revision": "profile-1"},
+        passed_jobs=[
+            {
+                "job_url": "https://example.test/production-reassessment",
+                "requirement_occurrences": [
+                    {"occurrence_id": "req-python", "category": "required", "source_wording": "Python"},
+                    {"occurrence_id": "req-strategy", "category": "duties", "source_wording": "AI strategy"},
+                ],
+            }
+        ],
+        config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}},
+        reporter=None,
+        pipeline_store=_stage5_store(),
+        set_span_attributes=lambda _attributes: None,
+    )
+
+    assert retrieval_top_ks == [3, 9]
+    assert admitted[0]["coverage"]["states"][0]["state"] == "S"
+    assert admitted[0]["coverage"]["states"][0]["evidence_ids"] == ["ev-python-verified"]
+    assert admitted[0]["coverage"]["states"][1]["evidence_ids"] == ["ev-python-verified"]
+    assert state["shortlist_diagnostics"]["reassessment_callback_supported"] is True
 
 
 def test_recall_safe_evaluation_pool_protects_student_role_from_uncertain_seniority_only() -> None:

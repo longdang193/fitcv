@@ -264,6 +264,8 @@ def test_resume_matrix_display_only_change_preserves_admission():
     assert decision["status"] == "metadata_refresh"
     assert decision["worker_action"] == "preserve_admission"
     assert decision["invalidated_stages"] == ["cv_generation"]
+    assert "cv_analysis" not in decision["invalidated_stages"]
+    assert decision["resume_boundary"] != "cv_analysis"
     assert decision["reused_downstream_state"] is True
 
 

@@ -145,7 +145,7 @@ Ranking and CV Generation projections SHALL report actual scoring and generation
 - **THEN** Ranking is shown as unavailable or failed with its reason, not as passed.
 
 #### Scenario: CV Generation fails
-- **WHEN** a manual generation attempt ends in validation, generation, artifact-persistence, or lifecycle-persistence failure
+- **WHEN** a manual generation attempt ends in validation, generation, required canonical Markdown artifact-persistence, or lifecycle-persistence failure
 - **THEN** the worker event and user-visible outcome reflect failure or unresolved persistence and do not report success.
 
 #### Scenario: CV Generation succeeds

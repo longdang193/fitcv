@@ -1336,7 +1336,6 @@ def _execute_single_job_stage7(
         submission_clearance = (
             "eligible"
             if generation_status == "generated"
-            and pdf_status == "generated"
             and review_state in {"none", "approved"}
             else "blocked"
         )

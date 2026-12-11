@@ -50,12 +50,14 @@
 
 ## Final review corrections
 
-- [ ] F1 Preserve occurrence-scoped evidence truth: carry only individually supporting evidence IDs for positive `S/P` coverage and keep unassessed retrieval records as `U`, never reviewed `E`; add regressions for mixed supported, unsupported, and unverified evidence records.
-- [ ] F2 Reject stale or incomplete occurrence coverage in both stage reuse and row construction by validating the complete, duplicate-free current occurrence ID set; retain rejected records as history and rebuild from authoritative current inputs.
-- [ ] F3 Wire retryable bounded reassessment into the normal production shortlist path through existing evidence retrieval; increase the retrieval request per attempt and restrict retry output to requested unresolved occurrence IDs. Preserve `U` when no supported assessor or evidence exists.
-- [ ] F4 Keep the accepted manual-selection Final Top N snapshot authoritative across Stage 7 validation and worker execution after runtime configuration changes.
-- [ ] F5 Normalize legacy `cv_analysis` metadata at resume boundaries and ensure newly emitted active stage lists contain only the five supported stages.
-- [ ] F6 Keep PDF proof/retry optional and independent of canonical Markdown CV validity and job progression; make retry regressions deterministic and verify rejected proof or retry failure leaves Markdown valid and the generation outcome successful.
-- [ ] F7 Avoid ranking preparation work and serialization for evidence that cannot fit the final 25,000-character request; preserve relevant candidate and job context before optional evidence and preserve canonical evidence for CV Generation.
-- [ ] F8 Run the focused regression suites and strict OpenSpec validation for these corrections; record runtime-only live-probe blockers without repeating provider-backed execution.
-- [ ] F9 Allow explicit manual CV recovery for suitable unscored jobs with authoritative identity and usable source context; preserve unavailable score/rank and do not fabricate Ranking or automatic-admission records. Cover API, worker, and user-visible outcomes.
+- [x] F1 Preserve occurrence-scoped evidence truth: carry only individually supporting evidence IDs for positive `S/P` coverage and keep unassessed retrieval records as `U`, never reviewed `E`; add regressions for mixed supported, unsupported, and unverified evidence records.
+- [x] F2 Reject stale or incomplete occurrence coverage in both stage reuse and row construction by validating the complete, duplicate-free current occurrence ID set; retain rejected records as history and rebuild from authoritative current inputs.
+- [x] F3 Wire retryable bounded reassessment into the normal production shortlist path through existing evidence retrieval; increase the retrieval request per attempt and restrict retry output to requested unresolved occurrence IDs. Preserve `U` when no supported assessor or evidence exists.
+- [x] F4 Keep the accepted manual-selection Final Top N snapshot authoritative across Stage 7 validation and worker execution after runtime configuration changes.
+- [x] F5 Normalize legacy `cv_analysis` metadata at resume boundaries and ensure newly emitted active stage lists contain only the five supported stages.
+- [x] F6 Keep PDF proof/retry optional and independent of canonical Markdown CV validity and job progression; make retry regressions deterministic, verify PDF-only persistence/proof/retry failures leave Markdown valid and generation successful, and reserve artifact-persistence failure outcomes for required canonical Markdown.
+- [x] F7 Avoid ranking preparation work and serialization for evidence that cannot fit the final 25,000-character request; preserve relevant candidate and job context before optional evidence and preserve canonical evidence for CV Generation.
+- [x] F8 Run the focused regression suites and strict OpenSpec validation for these corrections; record runtime-only live-probe blockers without repeating provider-backed execution.
+- [x] F9 Allow explicit manual CV recovery for suitable unscored jobs with authoritative identity and usable source context; preserve unavailable score/rank and do not fabricate Ranking or automatic-admission records. Cover API, worker, and user-visible outcomes.
+
+F8 verification note: the earlier live probe stopped before Ranking because the local SQLite database lacked the `run_jobs` table. This environment-only blocker is recorded without repeating provider-backed execution.

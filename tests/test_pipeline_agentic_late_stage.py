@@ -1855,12 +1855,12 @@ def test_execute_ranking_stage_prepares_many_large_evidence_requests_without_pro
     assert select_spy.call_count == len(jobs)
     assert request_spy.call_count == len(jobs)
     assert len(prepared_inputs) == len(jobs)
-    assert all(len(item["candidate_evidence"]) == len(evidence_pool) for item in prepared_inputs)
+    assert all(0 < len(item["candidate_evidence"]) < len(evidence_pool) for item in prepared_inputs)
     assert all(
         len(json.dumps(request["request_payload"], ensure_ascii=False)) <= 25_000
         for request in scoring_requests
     )
-    assert all(request["prompt_truncated"] for request in scoring_requests)
+    assert not any(request["prompt_truncated"] for request in scoring_requests)
 
 def _minimal_runtime_evidence(
     *,
@@ -2404,6 +2404,33 @@ def test_direct_generation_uses_effective_final_top_n_for_handoff_rank(
         assert [item["code"] for item in failures] == ["handoff_final_rank_invalid"]
 
 
+def test_direct_generation_uses_accepted_manual_cutoff_after_runtime_config_changes() -> None:
+    config = _minimal_config()
+    config["pipeline"]["final_top_n"] = 25
+    job = {
+        **_minimal_job(),
+        "canonical_job_identity": "https://example.com/manual-cutoff-snapshot",
+        "baseline_fit": 0.8,
+        "baseline_rank": 30,
+        "final_rank": 18,
+        "score_status": "valid",
+        "ranking_order_version": "ranking-order-v1",
+        "ranking_policy_version": "ranking-v2",
+        "manual_selection": {
+            "selected": True,
+            "reason": "Accepted under the run's Final Top 15 snapshot",
+            "configured_final_top_n": 15,
+        },
+    }
+
+    ready, failures = _build_direct_cv_generation_inputs([job], _minimal_profile(), config)
+
+    assert failures == []
+    assert len(ready) == 1
+    assert ready[0]["job_snapshot"]["manual_selection"]["configured_final_top_n"] == 15
+    assert ready[0]["authoritative_rank"] == 18
+
+
 def test_direct_generation_rejects_ranking_evidence_not_in_candidate_profile() -> None:
     profile = {**_minimal_profile(), "revision": "profile-v1", "candidate_profile_id": "candidate-1"}
     job = {
@@ -2492,7 +2519,7 @@ def test_direct_generation_rejects_mismatched_job_or_profile_provenance(
 )
 @pytest.mark.parametrize(
     ("workflow_mode", "workflow_outcome", "incumbent_selected"),
-    [("production", "review_required", False), ("production", "pdf_failed", False)],
+    [("production", "review_required", False), ("production", "accepted", False)],
 )
 @patch("fitcv.pipeline.parse_jobs_file")
 @patch("fitcv.pipeline.load_config")
@@ -2652,11 +2679,11 @@ def test_run_pipeline_routes_through_agentic_late_stage_when_enabled(
     ), patch(
         "fitcv.pipeline.run_cv_workflow",
         return_value={
-            "outcome": "accepted" if workflow_outcome == "pdf_failed" else "review_required",
-            "verdict": "PASS" if workflow_outcome == "pdf_failed" else "REVIEW_REQUIRED",
+            "outcome": workflow_outcome,
+            "verdict": "PASS" if workflow_outcome == "accepted" else "REVIEW_REQUIRED",
             "cv_markdown": "# Workflow-native CV\n## Summary\nGrounded content\n",
             "check_errors": [],
-            "pdf_status": "failed" if workflow_outcome == "pdf_failed" else "not_started",
+            "pdf_status": "failed" if workflow_outcome == "accepted" else "not_started",
             "render_acceptance": {"render_status": "failed", "page_fit_status": "unresolved"},
             "warnings": ["Human review required"] if workflow_outcome == "review_required" else [],
         },
@@ -2717,18 +2744,20 @@ def test_run_pipeline_routes_through_agentic_late_stage_when_enabled(
     else:
         mock_agentic_generation.assert_not_called()
         stored_version = mock_store_cv_version.call_args.args[0]
-        expected_status = "pdf_failed" if workflow_outcome == "pdf_failed" else "review_required"
+        expected_status = "generated" if workflow_outcome == "accepted" else "review_required"
         assert stored_version["cv_markdown"] == "# Workflow-native CV\n## Summary\nGrounded content\n"
         assert stored_version["cv_structured_json"] is None
         assert stored_version["generation_status"] == expected_status
-        assert result["cv_generation_debug_records"][0]["status"] == expected_status
+        assert result["cv_generation_debug_records"][0]["status"] == (
+            "accepted" if workflow_outcome == "accepted" else expected_status
+        )
         assert result["cv_generation_debug_records"][0]["markdown_final"] == stored_version["cv_markdown"]
         if workflow_outcome == "review_required":
             assert stored_version["review_state"] == "manual_required"
             assert stored_version["pdf_status"] == "pending"
         else:
             assert stored_version["pdf_status"] == "failed"
-            assert stored_version["submission_clearance"] == "blocked"
+            assert stored_version["submission_clearance"] == "eligible"
     mock_generate_cv.assert_not_called()
     stage_artifacts = result["stage_transition_artifacts"]["stages"]
     if workflow_mode == "production":
@@ -3286,7 +3315,7 @@ def test_generate_from_analysis_persists_review_required_as_quality_warning(
 
 @patch("fitcv.agentic_cv_generation.run_all_validations")
 @patch("fitcv.agentic_cv_generation.generate_cv")
-def test_pdf_converter_failure_is_technical_and_preserves_markdown(
+def test_pdf_converter_failure_is_optional_and_preserves_markdown(
     mock_generate_cv: MagicMock,
     mock_run_all_validations: MagicMock,
 ) -> None:
@@ -3317,8 +3346,9 @@ def test_pdf_converter_failure_is_technical_and_preserves_markdown(
     ):
         result = generate_from_analysis(analysis_record, _minimal_profile(), config)
 
-    assert result["status"] == "pdf_failed"
-    assert result["error"]["code"] == "pdf_render_failed"
+    assert result["status"] == "accepted"
+    assert result["pdf_status"] == "failed"
+    assert result["error"] is None
     assert result["structured_cv_final"] is not None
     assert result["markdown_final"] == markdown
     assert result["final_artifact_acceptance"]["status"] == "failed"
@@ -3326,7 +3356,7 @@ def test_pdf_converter_failure_is_technical_and_preserves_markdown(
 
 @patch("fitcv.agentic_cv_generation.run_all_validations")
 @patch("fitcv.agentic_cv_generation.generate_cv")
-def test_render_unavailable_is_technical_pdf_failure_and_preserves_markdown(
+def test_render_unavailable_is_optional_pdf_failure_and_preserves_markdown(
     mock_generate_cv: MagicMock,
     mock_run_all_validations: MagicMock,
 ) -> None:
@@ -3362,8 +3392,9 @@ def test_render_unavailable_is_technical_pdf_failure_and_preserves_markdown(
     ):
         result = generate_from_analysis(analysis_record, _minimal_profile(), config)
 
-    assert result["status"] == "pdf_failed"
-    assert result["error"]["code"] == "pdf_render_unavailable"
+    assert result["status"] == "accepted"
+    assert result["pdf_status"] == "failed"
+    assert result["error"] is None
     assert result["structured_cv_final"] is not None
     assert result["markdown_final"] == markdown
 
@@ -3623,7 +3654,7 @@ def test_reuse_with_missing_render_proof_rerenders_without_provider_call(
     "fitcv.agentic_cv_generation.render_cv_native_acceptance",
     return_value={},
 )
-def test_reuse_with_failed_rerender_is_generation_failed_without_provider_call(
+def test_reuse_with_failed_rerender_preserves_markdown_success_without_provider_call(
     mock_render_cv_native_acceptance: MagicMock,
     mock_generate_cv: MagicMock,
     mock_run_all_validations: MagicMock,
@@ -3697,12 +3728,13 @@ def test_reuse_with_failed_rerender_is_generation_failed_without_provider_call(
 
     mock_generate_cv.assert_not_called()
     mock_render_cv_native_acceptance.assert_called_once()
-    assert reused["status"] == "generation_failed"
+    assert reused["status"] == "accepted"
+    assert reused["pdf_status"] == "failed"
     assert reused["structured_cv_final"] == _minimal_structured_cv()
     assert reused["markdown_final"] == markdown
     assert reused["late_stage_state"]["pdf_status"] == "failed"
-    assert reused["late_stage_state"]["submission_permitted"] is False
-    assert reused["error"]["code"] == "render_failed"
+    assert "pdf_artifact" not in reused["late_stage_state"]["submission_blockers"]
+    assert reused["error"] is None
 
 
 @patch("fitcv.agentic_cv_generation.run_all_validations")
@@ -3761,13 +3793,14 @@ def test_trimmed_content_is_revalidated_before_acceptance(
 
     result = generate_from_analysis(analysis_record, _minimal_profile(), config)
 
-    assert result["status"] == "generation_failed"
+    assert result["status"] == "accepted"
+    assert result["pdf_status"] == "failed"
     assert mock_run_all_validations.call_count == 2
     assert result["render_acceptance"]["artifact_checksum"] == "a" * 64
     assert result["structured_cv_final"] == structured
     assert result["markdown_final"] == "# Test Candidate\n## Experience\nGrounded work."
     assert result["late_stage_state"]["pdf_status"] == "failed"
-    assert result["late_stage_state"]["submission_permitted"] is False
+    assert "pdf_artifact" not in result["late_stage_state"]["submission_blockers"]
 
 
 
@@ -3985,6 +4018,22 @@ def test_workflow_adapter_persists_not_validated_and_review_required_with_indepe
     assert review_required_pdf_failed["status"] == "review_required"
     assert review_required_pdf_failed["pdf_status"] == "failed"
     assert _is_persistable_cv_generation_result(review_required_pdf_failed, pdf_content=None) is True
+
+    accepted_markdown_pdf_failed = _adapt_cv_workflow_result(
+        {
+            "outcome": "accepted",
+            "verdict": "PASS",
+            "cv_markdown": markdown,
+            "check_errors": [],
+            "pdf_status": "failed",
+            "render_acceptance": {"render_status": "render_failed"},
+        },
+        fit_classification="strong",
+    )
+    assert accepted_markdown_pdf_failed["status"] == "accepted"
+    assert accepted_markdown_pdf_failed["pdf_status"] == "failed"
+    assert accepted_markdown_pdf_failed["markdown_final"] == markdown
+    assert _is_persistable_cv_generation_result(accepted_markdown_pdf_failed, pdf_content=None) is True
 
 
 @patch("fitcv.pipeline.store_cv_version")
@@ -4711,7 +4760,7 @@ def test_direct_generation_supports_unranked_manual_selection_without_fabricatin
     assert item["manual_selection"]["selected"] is True
     assert "stage6_to_stage7_handoff" not in item["job_snapshot"]
     assert [failure["code"] for failure in failures] == [
-        "handoff_final_rank_invalid",
+        "manual_cv_selection_cutoff_invalid",
         "screening_ineligible",
     ]
 
@@ -4866,8 +4915,9 @@ def test_ranking_prompt_omission_preserves_canonical_evidence_and_markdown_pdf_i
     passed_ids = {item["evidence_id"] for item in captured_workflow_evidence[0]}
     assert passed_ids & set(canonical_evidence_ids)
     assert len(stored_versions) == 1
-    assert stored_versions[0]["generation_status"] == "pdf_failed"
+    assert stored_versions[0]["generation_status"] == "generated"
     assert stored_versions[0]["pdf_status"] == "failed"
+    assert stored_versions[0]["submission_clearance"] == "eligible"
     assert "# Candidate" in stored_versions[0]["cv_markdown"]
     assert result["cvs_generated"] == 1
     assert result["stage_transition_artifacts"]["stages"]["ranking"]["output_counts"]["ranked_jobs"] == 1

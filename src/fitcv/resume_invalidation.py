@@ -48,8 +48,13 @@ def _first_value(*values: Any) -> Any:
     return None
 
 
-def _stage_index(stage: Any) -> int:
+def _normalize_stage_alias(stage: Any) -> str:
     normalized = str(stage or "").strip()
+    return "cv_generation" if normalized == "cv_analysis" else normalized
+
+
+def _stage_index(stage: Any) -> int:
+    normalized = _normalize_stage_alias(stage)
     if normalized in PIPELINE_STAGE_SEQUENCE:
         return PIPELINE_STAGE_SEQUENCE.index(normalized)
     return 0
@@ -74,7 +79,7 @@ def _state_conflicts(checkpoint: Mapping[str, Any], worker: Mapping[str, Any]) -
         if left is None or right is None:
             continue
         if checkpoint_key.endswith("stage") or worker_key.endswith("stage"):
-            if str(left or "").strip() != str(right or "").strip():
+            if _normalize_stage_alias(left) != _normalize_stage_alias(right):
                 return True
         elif bool(left) != bool(right):
             return True
@@ -208,15 +213,22 @@ def decide_resume_invalidation(
         }
 
     if contract.get("display_metadata_changed"):
-        metadata_dependent_stages = [
-            stage
-            for stage in contract.get("metadata_dependent_stages") or []
-            if stage in PIPELINE_STAGE_SEQUENCE
-        ]
+        metadata_dependent_stages = list(
+            dict.fromkeys(
+                normalized
+                for normalized in (
+                    _normalize_stage_alias(stage)
+                    for stage in contract.get("metadata_dependent_stages") or []
+                )
+                if normalized in PIPELINE_STAGE_SEQUENCE
+            )
+        )
         return {
             "status": "metadata_refresh",
             "decision_owner": "active_contract",
-            "resume_boundary": _first_value(contract.get("next_stage"), contract.get("current_stage")),
+            "resume_boundary": _normalize_stage_alias(
+                _first_value(contract.get("next_stage"), contract.get("current_stage"))
+            ),
             "restart_boundary": None,
             "invalidated_stages": metadata_dependent_stages,
             "reason_code": "display_metadata_changed_only",
@@ -227,7 +239,9 @@ def decide_resume_invalidation(
             "reused_downstream_state": True,
         }
 
-    boundary = _first_value(contract.get("next_stage"), contract.get("current_stage"))
+    boundary = _normalize_stage_alias(
+        _first_value(contract.get("next_stage"), contract.get("current_stage"))
+    )
     return {
         "status": "resume",
         "decision_owner": "active_contract",
