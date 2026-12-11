@@ -2,7 +2,7 @@
 
 ## Why
 
-The strong-fit review identified underspecified cases where unresolved evidence can lose shortlist capacity, optional ranking evidence can suppress scoring, and manual CV-generation records can disagree across queue, worker, and user-visible outcomes. A live 55-job run then spent over 20 minutes in CPU-bound Ranking preparation without producing per-job scores. Profiling a representative job with 114 candidate evidence items measured 122.6 seconds in unlimited complementary evidence selection, dominated by repeated tokenization and Jaccard work; the pipeline performs this selection sequentially before scoring. Request construction also rebuilds the ranking request for fingerprinting and scoring, and repeatedly resolves prompt configuration while reducing over-budget requests. This follow-up closes those contracts while using FitCV's current five-stage flow, where CV Analysis is deprecated as a separate stage and CV Generation follows Ranking directly.
+The strong-fit review identified underspecified cases where unresolved evidence can lose shortlist capacity, optional ranking evidence can suppress scoring, and manual CV-generation records can disagree across queue, worker, and user-visible outcomes. A live 55-job run then spent over 20 minutes in CPU-bound Ranking preparation without producing per-job scores. Profiling a representative job with 114 candidate evidence items measured 122.6 seconds in unlimited complementary evidence selection, dominated by repeated tokenization and Jaccard work; the pipeline performs this selection sequentially before scoring. Request construction also rebuilds the ranking request for fingerprinting and scoring, and repeatedly resolves prompt configuration while reducing over-budget requests. Final review identified additional integration defects in evidence provenance, stale occurrence coverage, production reassessment, immutable manual cutoffs, legacy stage aliases, and request-preparation cost. This follow-up closes those contracts while using FitCV's current five-stage flow, where CV Analysis is deprecated as a separate stage and CV Generation follows Ranking directly.
 
 ## What Changes
 
@@ -11,12 +11,13 @@ The strong-fit review identified underspecified cases where unresolved evidence 
 - Define the minimum semantic Ranking context envelope and deterministic budget priority; allow zero optional evidence when mandatory context fits the 25,000-character limit.
 - Bound Ranking preparation by the existing request budget and avoid repeated full-pool normalization, similarity work, prompt rendering, and configuration reads; fingerprint and score the same finalized request.
 - Make valid AI scores the sole source of new-run ranking order; set `baseline_rank` and `final_rank` to that canonical order while preserving persisted historical ranks.
-- Admit only validly scored jobs in configured Final Top N to automatic CV Generation; allow eligible outside-cutoff jobs by explicit manual selection.
+- Admit only validly scored jobs in configured Final Top N to automatic CV Generation; allow explicit manual recovery for suitable overlooked jobs with usable authoritative job/source context, including jobs with no ranking score, without fabricating a score, rank, or automatic-admission record.
 - Hand off canonical job-specific requirements, evidence references, support assessments, candidate provenance, and authoritative rank independently of the compacted Ranking prompt.
 - Assess each distinct JD clause against canonical concepts and candidate evidence, preserving AND/OR structure, qualifiers, and truthful partial support.
 - Keep ranked jobs on the direct Ranking-to-CV Generation path. Do not introduce a separate CV Analysis stage or a new fit/readiness gate.
 - Define monotonic, idempotent manual-generation attempt outcomes and recovery for uncertain enqueue or lifecycle-record persistence, without adding a new queue or persistence service.
 - Add both normal-path strong-fit advancement and manual-selection regression coverage across the current five-stage pipeline.
+- Keep PDF rendering and retry as an optional artifact contract whose failure never invalidates canonical Markdown CV content or blocks job progression.
 
 ## Capabilities
 

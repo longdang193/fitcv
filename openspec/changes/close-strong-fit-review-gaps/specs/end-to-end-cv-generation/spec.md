@@ -17,6 +17,10 @@ Only the configured Final Top N of validly AI-scored jobs SHALL be admitted auto
 - **WHEN** a validly scored job is outside the configured Final Top N
 - **THEN** it does not enter CV Generation automatically and remains eligible for explicit manual selection under the manual-selection requirement.
 
+#### Scenario: Suitable unscored job is manually recovered
+- **WHEN** a job has no valid Ranking score but has authoritative job identity and usable source context, and the user explicitly selects it
+- **THEN** the existing manual action may proceed directly to CV Generation, recording score and rank as unavailable and the manual selection reason without creating a score, rank, Ranking result, or automatic-admission record.
+
 #### Scenario: Optional fit or evidence context is incomplete
 - **WHEN** a final ranked job has a weak-fit label, qualification gap, or missing optional research/evidence
 - **THEN** the job remains in CV Generation and the gap is handled truthfully without a second suitability decision.
@@ -40,8 +44,8 @@ The direct handoff SHALL reference existing run, job, JD, and candidate-profile 
 - **WHEN** a ranked job proceeds to CV Generation
 - **THEN** its canonical job-specific clauses, qualifiers, evidence references, support states, and source-backed facts remain linked to the same run and job identity.
 
-### Requirement: Manual selection uses an immutable authoritative rank snapshot
-Outside-Final-Top-N CV Generation SHALL use a persisted authoritative `final_rank` and the effective `final_top_n` snapshot from the run. For new runs, `final_rank` SHALL equal canonical AI `baseline_rank`; historical runs SHALL retain their persisted rank values without silent rewrite. The accepted action SHALL carry the applicable rank and cutoff immutably through the worker and SHALL preserve baseline rank, final rank, score, and original order.
+### Requirement: Scored manual selection uses an immutable rank snapshot
+For a validly scored job outside Final Top N, manual CV Generation SHALL use the persisted authoritative `final_rank` and effective `final_top_n` from the run. The accepted action SHALL carry this snapshot through worker execution and preserve the original score and order.
 
 #### Scenario: Historical persisted final rank controls eligibility
 - **WHEN** a historical run has `baseline_rank` and `final_rank` on opposite sides of Final Top N
@@ -51,13 +55,24 @@ Outside-Final-Top-N CV Generation SHALL use a persisted authoritative `final_ran
 - **WHEN** `final_rank` equals configured Final Top N or is greater than it
 - **THEN** equality is treated as inside Final Top N and only a greater rank is eligible for outside-cutoff manual selection.
 
-#### Scenario: Missing final rank is unavailable
-- **WHEN** a new manual selection request has no valid authoritative `final_rank`
+#### Scenario: Scored job with missing final rank is unavailable
+- **WHEN** a job has a valid Ranking score but a manual selection request has no valid authoritative `final_rank`
 - **THEN** the endpoint returns an explicit rank-unavailable outcome, creates no CV reservation, and does not substitute `baseline_rank` or recompute rank.
+
+#### Scenario: Unscored manual recovery does not invent a rank
+- **WHEN** an explicitly selected job has usable authoritative source context but no valid Ranking score or rank
+- **THEN** the existing manual action can proceed without cutoff comparison, and the action and CV outcome retain score and rank as unavailable.
 
 #### Scenario: Configuration changes after acceptance
 - **WHEN** Final Top N changes after a manual action is accepted
 - **THEN** the worker validates against the accepted rank/cutoff snapshot and does not recompute eligibility from the new configuration.
+
+### Requirement: Manual recovery preserves unavailable ranking data
+A suitable job with authoritative identity and usable source context MAY be selected explicitly through the existing manual action when no valid Ranking score is available. The system SHALL preserve score and rank as unavailable and SHALL NOT create a synthetic Ranking result or automatic-admission record.
+
+#### Scenario: Unscored manual recovery does not invent a rank
+- **WHEN** an explicitly selected job has usable authoritative source context but no valid Ranking score or rank
+- **THEN** the existing manual action can proceed without cutoff comparison, and the action and CV outcome retain score and rank as unavailable.
 
 #### Scenario: Manual selection does not rerank
 - **WHEN** a user selects an eligible identified job outside Final Top N
