@@ -12821,7 +12821,38 @@ def query_runs(
         params.append(start)
     predicate = " AND ".join(clauses) or "1=1"
     projection = """
-        p.*,
+        p.run_id,
+        p.run_name,
+        p.backend_status,
+        p.status_detail,
+        p.created_at,
+        p.started_at,
+        p.finished_at,
+        p.archived_at,
+        p.queue_job_id,
+        p.total_jobs,
+        p.passed_jobs,
+        p.rejected_jobs,
+        p.cvs_generated,
+        p.progress_completed,
+        p.progress_total,
+        p.settings_used_json,
+        p.warning_json,
+        p.error_code,
+        p.error_message,
+        p.partial_completion,
+        p.row_revision,
+        json_extract(p.compatibility_json, '$.completed_stages') AS completed_stages_json,
+        CASE WHEN
+            length(trim(COALESCE(p.settings_used_json, ''))) > 0
+            OR length(trim(COALESCE(json_extract(p.compatibility_json, '$.results_export_json'), ''))) > 0
+            OR length(trim(COALESCE(json_extract(p.compatibility_json, '$.effective_settings_json'), ''))) > 0
+            OR length(trim(COALESCE(json_extract(p.compatibility_json, '$.cv_generation_debug_json'), ''))) > 0
+            OR length(trim(COALESCE(json_extract(p.compatibility_json, '$.stage_transition_artifacts_json'), ''))) > 0
+            OR length(trim(COALESCE(json_extract(p.compatibility_json, '$.stage_artifacts_json'), ''))) > 0
+            OR length(trim(COALESCE(json_extract(p.compatibility_json, '$.settings_used_json'), ''))) > 0
+            THEN 1 ELSE 0
+        END AS debug_bundle_available,
         i.original_filename AS input_original_filename,
         i.candidate_profile_id AS input_candidate_profile_id,
         i.candidate_profile_name AS input_candidate_profile_name,
@@ -12905,9 +12936,35 @@ def query_runs(
         }
 
     def list_projection(row: sqlite3.Row) -> dict[str, Any] | None:
-        run = _normalized_run_from_row(row)
-        if run is None:
-            return None
+        status = RunStatus(str(row["backend_status"]))
+        created_at = _parse_dt(row["created_at"]) or datetime.datetime.now(datetime.timezone.utc)
+        started_at = _parse_dt(row["started_at"])
+        finished_at = _parse_dt(row["finished_at"])
+        archived_at = _parse_dt(row["archived_at"])
+        completed_stages_raw = row["completed_stages_json"]
+        try:
+            parsed_completed_stages = json.loads(str(completed_stages_raw)) if completed_stages_raw else []
+        except (TypeError, ValueError):
+            parsed_completed_stages = []
+        completed_stages = (
+            [str(stage) for stage in parsed_completed_stages]
+            if isinstance(parsed_completed_stages, list)
+            else []
+        )
+        run = PipelineRun(
+            run_id=str(row["run_id"]),
+            status=status,
+            triggered_by="",
+            trigger_source="",
+            jobs_path="",
+            config_path="",
+            created_at=created_at,
+            queue_job_id=row["queue_job_id"],
+            total_jobs=int(row["total_jobs"]),
+            archived_at=archived_at,
+            completed_stages=completed_stages or None,
+            results_export_json="available" if bool(row["debug_bundle_available"]) else None,
+        )
         total_jobs = int(row["total_jobs"])
         terminal_counts = terminal_counts_by_run_id.get(
             run.run_id, {"passed": 0, "rejected": 0, "skipped": 0}
@@ -12918,10 +12975,10 @@ def query_runs(
             "backend_status": run.status.value,
             "display_status": run_display_status(run.status),
             "status_detail": row["status_detail"],
-            "created_at": run.created_at.isoformat(),
-            "started_at": run.started_at.isoformat() if run.started_at else None,
-            "finished_at": run.finished_at.isoformat() if run.finished_at else None,
-            "archived_at": run.archived_at.isoformat() if run.archived_at else None,
+            "created_at": created_at.isoformat(),
+            "started_at": started_at.isoformat() if started_at else None,
+            "finished_at": finished_at.isoformat() if finished_at else None,
+            "archived_at": archived_at.isoformat() if archived_at else None,
             "counts": {
                 "total": total_jobs,
                 "passed": terminal_counts["passed"],

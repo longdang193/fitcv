@@ -7360,6 +7360,16 @@ class ApiError(Exception):
         super().__init__(message)
 
 
+def _run_storage_unavailable() -> ApiError:
+    return ApiError(
+        503,
+        "run_storage_unavailable",
+        "Run data could not be loaded from local storage.",
+        retryable=True,
+        action="Check local storage and retry.",
+    )
+
+
 def _data_response(data: Any) -> dict[str, Any]:
     return {"data": data}
 
@@ -8327,6 +8337,10 @@ def create_app(
                     "/runs",
                     "/admin/upload-trigger",
                 }
+                or (
+                    request.method.upper() == "GET"
+                    and setup_path.startswith("/runs/")
+                )
                 or (setup_path == "/settings/pipeline" and request.method.upper() == "GET")
             )
             if not allowed_before_setup and not onboarding_is_complete():
@@ -10136,52 +10150,112 @@ def create_app(
             ),
         )
         run_store = app.state.run_store
-        if (
-            run_store is not None
-            and jobs_input_json
-            and candidate_profile_source
-            and candidate_profile_source != "default_config"
-        ):
+        run_persisted = False
+
+        def discard_unpersisted_jobs_projection() -> None:
+            if run_persisted:
+                return
             try:
-                parsed_run_jobs = _json.loads(jobs_input_json)
-                if not isinstance(parsed_run_jobs, list):
-                    raise ValueError("jobs_input_invalid")
-                run_store.create_run_bundle(
-                    run,
-                    input_resource={
-                        "strict_candidate_profile": True,
-                        "candidate_profile_id": candidate_profile_source,
-                        "jobs_snapshot_json": jobs_input_json,
-                        "jobs_manifest_json": jobs_input_manifest_json or "{}",
-                        "run_input_contract_version": run_input_contract_version,
-                    },
-                    jobs=[snake_case_keys(dict(job)) for job in parsed_run_jobs if isinstance(job, dict)],
-                )
-            except Exception as exc:
+                Path(jobs_path).unlink(missing_ok=True)
+            except OSError:
+                logger.warning("failed to remove unpersisted Run jobs projection: %s", jobs_path)
+            staging_root = Path("artifacts") / f"live_run_{run_id}"
+            try:
+                shutil.rmtree(staging_root)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                logger.warning("failed to remove unpersisted Run staging: %s", staging_root)
+
+        def persist_run() -> None:
+            nonlocal run_persisted
+            if (
+                run_store is not None
+                and jobs_input_json
+                and candidate_profile_source
+                and candidate_profile_source != "default_config"
+            ):
                 try:
-                    Path(jobs_path).unlink(missing_ok=True)
-                except OSError:
-                    logger.warning("failed to remove uncommitted Run jobs projection: %s", jobs_path)
-                if isinstance(exc, sqlite_store_module.CandidateProfileUnavailableError):
-                    raise ApiError(
-                        409,
-                        "candidate_profile_unavailable",
-                        "Candidate Profile is no longer available for Runs.",
-                        action="Refresh Candidate Profiles and select an Active, Succeeded profile.",
-                    ) from exc
-                raise
-        else:
-            _persist_run_initial(run, client=client)
+                    parsed_run_jobs = _json.loads(jobs_input_json)
+                    if not isinstance(parsed_run_jobs, list):
+                        raise ValueError("jobs_input_invalid")
+                    run_store.create_run_bundle(
+                        run,
+                        input_resource={
+                            "strict_candidate_profile": True,
+                            "candidate_profile_id": candidate_profile_source,
+                            "jobs_snapshot_json": jobs_input_json,
+                            "jobs_manifest_json": jobs_input_manifest_json or "{}",
+                            "run_input_contract_version": run_input_contract_version,
+                        },
+                        jobs=[snake_case_keys(dict(job)) for job in parsed_run_jobs if isinstance(job, dict)],
+                    )
+                except Exception as exc:
+                    try:
+                        Path(jobs_path).unlink(missing_ok=True)
+                    except OSError:
+                        logger.warning("failed to remove uncommitted Run jobs projection: %s", jobs_path)
+                    if isinstance(exc, sqlite_store_module.CandidateProfileUnavailableError):
+                        raise ApiError(
+                            409,
+                            "candidate_profile_unavailable",
+                            "Candidate Profile is no longer available for Runs.",
+                            action="Refresh Candidate Profiles and select an Active, Succeeded profile.",
+                        ) from exc
+                    raise
+            else:
+                _persist_run_initial(run, client=client)
+            run_persisted = True
+
         try:
-            submission = submit_run(
-                jobs_path=jobs_path,
-                config_path=config_path,
-                triggered_by=triggered_by,
-                redis_url=redis_url,
-                run_id=run_id,
-                queue_job_id=f"run:{run_id}",
+            if is_local_mode():
+                from fitcv_cp.local_app import get_local_job_executor
+
+                with get_local_job_executor().admit_after(persist_run):
+                    submission = submit_run(
+                        jobs_path=jobs_path,
+                        config_path=config_path,
+                        triggered_by=triggered_by,
+                        redis_url=redis_url,
+                        run_id=run_id,
+                        queue_job_id=f"run:{run_id}",
+                    )
+            else:
+                persist_run()
+                submission = submit_run(
+                    jobs_path=jobs_path,
+                    config_path=config_path,
+                    triggered_by=triggered_by,
+                    redis_url=redis_url,
+                    run_id=run_id,
+                    queue_job_id=f"run:{run_id}",
+                )
+        except HTTPException as exc:
+            if not run_persisted:
+                discard_unpersisted_jobs_projection()
+                raise
+            if exc.status_code == 409 and "already running a job" in str(exc.detail):
+                raise
+            update_run_status(
+                run_id,
+                RunStatus.FAILED,
+                client=client,
+                store=run_store,
+                finished_at=datetime.datetime.now(datetime.timezone.utc),
+                error_message=str(exc),
+                error_stage="orchestration_enqueue",
             )
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "message": "Run was persisted but could not be queued. Retry from Runs.",
+                    "run_id": run_id,
+                },
+            ) from exc
         except Exception as exc:
+            if not run_persisted:
+                discard_unpersisted_jobs_projection()
+                raise
             update_run_status(
                 run_id,
                 RunStatus.FAILED,
@@ -12458,16 +12532,24 @@ def create_app(
                 ],
                 action="Fix highlighted fields and retry.",
             )
-        store = _resolve_run_store()
-        result = store.query_runs(
-            view=view, search=search, page=page, page_size=page_size,
-            date_range=date_range, timezone=timezone,
-        )
+        try:
+            store = _resolve_run_store()
+            result = store.query_runs(
+                view=view, search=search, page=page, page_size=page_size,
+                date_range=date_range, timezone=timezone,
+            )
+        except sqlite3.Error as exc:
+            logger.exception("SQLite read failed while loading Runs")
+            raise _run_storage_unavailable() from exc
         resources: list[dict[str, Any]] = []
         for run in result.get("items", []):
             if isinstance(run, PipelineRun):
-                run = _reconcile_orphaned_run(run)
-                resources.append(_run_to_dict(run))
+                try:
+                    run = _reconcile_orphaned_run(run)
+                    resources.append(_run_to_dict(run))
+                except sqlite3.Error as exc:
+                    logger.exception("SQLite reconciliation failed while loading Runs")
+                    raise _run_storage_unavailable() from exc
                 continue
             resources.append(dict(run))
 
@@ -12541,15 +12623,19 @@ def create_app(
                     )
             if target_status is None or not run_id:
                 continue
-            persisted = update_run_status(
-                run_id,
-                target_status,
-                started_at=started_at,
-                finished_at=finished_at,
-                error_message=error_message,
-                store=store,
-                expected_row_revision=expected_revision,
-            )
+            try:
+                persisted = update_run_status(
+                    run_id,
+                    target_status,
+                    started_at=started_at,
+                    finished_at=finished_at,
+                    error_message=error_message,
+                    store=store,
+                    expected_row_revision=expected_revision,
+                )
+            except sqlite3.Error as exc:
+                logger.exception("SQLite reconciliation failed while loading Runs")
+                raise _run_storage_unavailable() from exc
             if persisted.get("persistence_status") != "persisted":
                 continue
             run["backend_status"] = target_status.value
@@ -12561,17 +12647,21 @@ def create_app(
             if error_message is not None:
                 run["errors"] = {"code": None, "message": error_message}
             if event_message:
-                append_event(
-                    RunEvent(
-                        run_id=run_id,
-                        event_id=str(uuid.uuid4()),
-                        stage="run_reconciled",
-                        level="warning" if target_status is RunStatus.RUNNING else "error",
-                        message=event_message,
-                        created_at=now_utc,
-                    ),
-                    client=client,
-                )
+                try:
+                    append_event(
+                        RunEvent(
+                            run_id=run_id,
+                            event_id=str(uuid.uuid4()),
+                            stage="run_reconciled",
+                            level="warning" if target_status is RunStatus.RUNNING else "error",
+                            message=event_message,
+                            created_at=now_utc,
+                        ),
+                        client=client,
+                    )
+                except sqlite3.Error as exc:
+                    logger.exception("SQLite reconciliation failed while loading Runs")
+                    raise _run_storage_unavailable() from exc
         return _collection_response(
             resources,
             page=page,
@@ -12589,7 +12679,11 @@ def create_app(
     @app.get("/runs/{run_id}")
     def get_run_detail(run_id: str) -> dict:
         store = _resolve_run_store()
-        detail = store.get_run_detail(run_id)
+        try:
+            detail = store.get_run_detail(run_id)
+        except sqlite3.Error as exc:
+            logger.exception("SQLite read failed while loading Run details")
+            raise _run_storage_unavailable() from exc
         if detail is None:
             raise ApiError(
                 404,

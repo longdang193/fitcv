@@ -21116,3 +21116,377 @@ def test_manual_cv_generate_sqlite_unranked_preserves_ranking_and_enforces_scree
     assert hydrated_job["final_rank"] is None
     assert hydrated_job["manual_cv_selection"]["selected"] is True
     assert json.loads(sqlite_store.get_run("run-unranked-sqlite").results_export_json) == export_payload
+
+
+def test_local_run_reads_keep_json_responses_while_onboarding_is_incomplete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fitcv_cp import local_routes
+
+    monkeypatch.setenv("FITCV_LOCAL_MODE", "1")
+    monkeypatch.setattr(local_routes, "onboarding_is_complete", lambda: False)
+    client = TestClient(_app(), base_url="http://127.0.0.1:8000")
+
+    listed = client.get("/runs")
+    missing = client.get("/runs/missing-during-setup")
+    events = client.get("/runs/missing-during-setup/events")
+    jobs = client.get("/runs/missing-during-setup/jobs")
+
+    assert listed.status_code == 200
+    assert listed.headers["content-type"].startswith("application/json")
+    for response in (missing, events, jobs):
+        assert response.status_code == 404
+        assert response.headers["content-type"].startswith("application/json")
+        assert response.json()["error"]["code"] == "run_not_found"
+
+
+def test_local_persisted_run_detail_events_and_jobs_are_readable_during_onboarding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fitcv_cp import local_routes
+
+    monkeypatch.setenv("FITCV_LOCAL_MODE", "1")
+    monkeypatch.setattr(local_routes, "onboarding_is_complete", lambda: False)
+    app = _app()
+    run = PipelineRun(
+        run_id="persisted-during-onboarding",
+        status=RunStatus.QUEUED,
+        triggered_by="test",
+        trigger_source="test",
+        jobs_path="jobs.json",
+        config_path="config",
+        created_at=datetime.datetime.now(datetime.timezone.utc),
+    )
+    sqlite_store.insert_run(run)
+    sqlite_store.append_event(
+        RunEvent(
+            run_id=run.run_id,
+            event_id="onboarding-readable-event",
+            stage="screening",
+            level="info",
+            message="screening started",
+            created_at=datetime.datetime.now(datetime.timezone.utc),
+            payload_json="{}",
+        )
+    )
+
+    client = TestClient(app, base_url="http://127.0.0.1:8000")
+    detail = client.get(f"/runs/{run.run_id}")
+    events = client.get(f"/runs/{run.run_id}/events")
+    jobs = client.get(f"/runs/{run.run_id}/jobs")
+
+    for response in (detail, events, jobs):
+        assert response.status_code == 200, response.text
+        assert response.headers["content-type"].startswith("application/json")
+    assert detail.json()["data"]["run_id"] == run.run_id
+    assert events.json()["data"][0]["event_id"] == "onboarding-readable-event"
+
+
+def test_local_run_submission_returns_structured_readiness_error_before_persistence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fitcv_cp import local_routes
+
+    monkeypatch.setenv("FITCV_LOCAL_MODE", "1")
+    monkeypatch.setattr(local_routes, "onboarding_is_complete", lambda: False)
+    readiness = {"ready": False, "reasons": ["provider is not configured"]}
+    monkeypatch.setattr(local_routes, "local_readiness_status", lambda: readiness)
+    app = _app()
+    client = TestClient(app, base_url="http://127.0.0.1:8000")
+    client.get("/runs")
+
+    response = client.post(
+        "/runs",
+        headers={"Origin": "http://127.0.0.1:8000"},
+        json={"jobs_path": "data/sample_jobs.json"},
+    )
+
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "local_readiness_required"
+    assert app.state.run_store.list_runs(limit=20, include_archived=True) == []
+
+
+def test_local_busy_run_submission_does_not_persist_a_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    from fitcv_cp import local_app, local_routes
+
+    monkeypatch.setenv("FITCV_LOCAL_MODE", "1")
+    monkeypatch.setattr(local_routes, "onboarding_is_complete", lambda: True)
+    monkeypatch.setattr(local_routes, "local_readiness_status", lambda: {"ready": True, "reasons": []})
+    executor = local_app.LocalJobExecutor()
+    release = threading.Event()
+    active = executor.submit(lambda: release.wait(5))
+    monkeypatch.setattr(local_app, "get_local_job_executor", lambda: executor)
+    jobs_file = tmp_path / "jobs.json"
+    jobs_file.write_text(json.dumps([_valid_fitcv_job()]), encoding="utf-8")
+    projection_paths: list[Path] = []
+
+    def materialize_projection(run_id: str, artifact: object) -> str:
+        projection = tmp_path / f"{run_id}_jobs.json"
+        projection.write_text(str(getattr(artifact, "json_text")), encoding="utf-8")
+        projection_paths.append(projection)
+        return str(projection)
+
+    monkeypatch.setattr("fitcv_cp.app._materialize_run_jobs_projection", materialize_projection)
+    profile_path = tmp_path / "profile.yaml"
+    profile_path.write_text(_minimal_valid_profile_yaml(), encoding="utf-8")
+    monkeypatch.setattr("fitcv_cp.app.load_active_settings", lambda: {})
+    monkeypatch.setattr(
+        "fitcv_cp.app.load_config",
+        lambda _path=None: {
+            "pipeline": {"final_top_n": 10},
+            "paths": {"candidate_profile": str(profile_path)},
+        },
+    )
+    app = _app()
+    client = TestClient(app, base_url="http://127.0.0.1:8000")
+    client.get("/runs")
+
+    try:
+        response = client.post(
+            "/runs",
+            headers={"Origin": "http://127.0.0.1:8000"},
+            json={"jobs_path": str(jobs_file)},
+        )
+    finally:
+        release.set()
+        active.result(timeout=2)
+        executor.shutdown()
+
+    assert response.status_code == 409
+    assert app.state.run_store.list_runs(limit=20, include_archived=True) == []
+    assert len(projection_paths) == 1
+    assert not projection_paths[0].exists()
+
+
+def test_local_busy_stage_replay_cleans_all_request_owned_staging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    from types import SimpleNamespace
+
+    from fitcv_cp import local_app, local_routes
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FITCV_LOCAL_MODE", "1")
+    monkeypatch.setattr(local_routes, "onboarding_is_complete", lambda: True)
+    monkeypatch.setattr(local_routes, "local_readiness_status", lambda: {"ready": True, "reasons": []})
+    executor = local_app.LocalJobExecutor()
+    release = threading.Event()
+    active = executor.submit(lambda: release.wait(5))
+    monkeypatch.setattr(local_app, "get_local_job_executor", lambda: executor)
+    source = SimpleNamespace(
+        run_id="source-run",
+        checkpoint_payload_json=json.dumps({
+            "checkpoint_payload": {
+                "completed_stage": "cv_analysis",
+                "raw_jobs": [{"job_url": "job-1"}],
+                "normalized": [{"job_url": "job-1"}],
+                "ranking_inputs": [{"job_url": "job-1"}],
+                "ranked": [{"job_url": "job-1"}],
+                "cv_analysis_results": [_stage_replay_record()],
+            }
+        }),
+        last_completed_stage="cv_analysis",
+        jobs_input_json=json.dumps([_valid_fitcv_job(jobUrl="https://example.com/job/1", job_url="https://example.com/job/1")]),
+        jobs_input_manifest_json="{}",
+        candidate_profile_json=json.dumps(_stage_replay_profile()),
+        candidate_profile_source="default_config",
+        jobs_path="jobs.json",
+    )
+    monkeypatch.setattr("fitcv_cp.app.get_run", lambda *_args, **_kwargs: source)
+    monkeypatch.setattr("fitcv_cp.app.load_active_settings", lambda: {})
+    monkeypatch.setattr(
+        "fitcv_cp.app.load_config",
+        lambda _path=None: {"pipeline": {"final_top_n": 10}, "paths": {}},
+    )
+    monkeypatch.setattr(
+        "fitcv_cp.app._apply_trigger_runtime_envelope",
+        lambda effective_config, **_kwargs: effective_config,
+    )
+    projection_paths: list[Path] = []
+    artifact_roots: list[Path] = []
+
+    def materialize_projection(run_id: str, artifact: object) -> str:
+        projection = tmp_path / f"{run_id}_jobs.json"
+        projection.write_text(str(getattr(artifact, "json_text")), encoding="utf-8")
+        projection_paths.append(projection)
+        return str(projection)
+
+    def copy_predecessor_artifacts(*, replay_run_id: str, **_kwargs: object) -> dict[str, object]:
+        run_root = Path("artifacts") / f"live_run_{replay_run_id}"
+        replay_predecessors = run_root / "replay-predecessors"
+        replay_predecessors.mkdir(parents=True)
+        (replay_predecessors / "ranking.json").write_text("{}", encoding="utf-8")
+        artifact_roots.append(run_root)
+        return {"retained_files": [{"name": "ranking.json"}], "missing_files": []}
+
+    monkeypatch.setattr("fitcv_cp.app._materialize_run_jobs_projection", materialize_projection)
+    monkeypatch.setattr("fitcv_cp.app._copy_stage_replay_predecessor_artifacts", copy_predecessor_artifacts)
+    app = _app()
+    client = TestClient(app, base_url="http://127.0.0.1:8000")
+    client.get("/runs")
+
+    try:
+        response = client.post(
+            "/runs",
+            json={
+                "source_mode": "path",
+                "source_run_id": "source-run",
+                "run_mode": "stage_replay",
+                "start_stage": "cv_generation",
+            },
+            headers={"Origin": "http://127.0.0.1:8000", "Idempotency-Key": "busy-stage-replay"},
+        )
+    finally:
+        release.set()
+        active.result(timeout=2)
+        executor.shutdown()
+
+    assert response.status_code == 409
+    assert app.state.run_store.list_runs(limit=20, include_archived=True) == []
+    assert len(projection_paths) == 1
+    assert not projection_paths[0].exists()
+    assert len(artifact_roots) == 1
+    assert not artifact_roots[0].exists()
+
+
+def test_run_list_and_detail_sqlite_read_failures_are_structured_retryable_errors() -> None:
+    app = _app()
+    client = TestClient(app)
+
+    def fail_read(*_args: object, **_kwargs: object) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    app.state.run_store.query_runs_fn = fail_read
+    list_response = client.get("/runs")
+    assert list_response.status_code == 503
+    assert list_response.json()["error"]["code"] == "run_storage_unavailable"
+    assert list_response.json()["error"]["retryable"] is True
+
+    app.state.run_store.get_run_detail_fn = fail_read
+    detail_response = client.get("/runs/run-read-failure")
+    assert detail_response.status_code == 503
+    assert detail_response.json()["error"]["code"] == "run_storage_unavailable"
+    assert detail_response.json()["error"]["retryable"] is True
+
+
+def test_run_list_reconciliation_sqlite_failure_is_a_structured_retryable_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = _app()
+    app.state.run_store.query_runs_fn = lambda **_kwargs: {
+        "items": [{
+            "run_id": "run-reconcile-storage-failure",
+            "run_name": "Reconcile storage failure",
+            "backend_status": "queued",
+            "display_status": "Queued",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "_reconciliation": {
+                "queue_job_id": "queue-failed",
+                "row_revision": 1,
+                "completed_stages": [],
+                "has_events": False,
+            },
+        }],
+        "total": 1,
+        "active_count": 1,
+        "archived_count": 0,
+    }
+
+    def fail_reconciliation(*_args: object, **_kwargs: object) -> None:
+        raise sqlite3.OperationalError("database is locked during reconciliation")
+
+    monkeypatch.setattr("fitcv_cp.app.get_queue_job_status", lambda *_args, **_kwargs: "failed")
+    monkeypatch.setattr("fitcv_cp.app.update_run_status", fail_reconciliation)
+    response = TestClient(app).get("/runs")
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "run_storage_unavailable"
+    assert response.json()["error"]["retryable"] is True
+
+
+def test_local_accepted_upload_is_visible_in_runs_and_run_detail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fitcv_cp import local_app, local_routes
+
+    monkeypatch.setenv("FITCV_LOCAL_MODE", "1")
+    monkeypatch.setattr(local_routes, "onboarding_is_complete", lambda: True)
+    monkeypatch.setattr(local_routes, "local_readiness_status", lambda: {"ready": True, "reasons": []})
+    app = _app()
+    profile_id = _seed_active_profile()
+    executor = local_app.LocalJobExecutor()
+    monkeypatch.setattr(local_app, "get_local_job_executor", lambda: executor)
+    monkeypatch.setattr("fitcv_cp.app.load_active_settings", lambda: {})
+    monkeypatch.setattr(
+        "fitcv_cp.app.load_config",
+        lambda _path=None: {"pipeline": {"final_top_n": 10}},
+    )
+
+    def materialize_projection(run_id: str, artifact: object) -> str:
+        projection = tmp_path / f"{run_id}_jobs.json"
+        projection.write_text(str(getattr(artifact, "json_text")), encoding="utf-8")
+        return str(projection)
+
+    monkeypatch.setattr("fitcv_cp.app._materialize_run_jobs_projection", materialize_projection)
+    monkeypatch.setattr(
+        "fitcv_cp.app._apply_trigger_runtime_envelope",
+        lambda effective_config, **_kwargs: effective_config,
+    )
+
+    def accept_without_pipeline_execution(
+        *, run_id: str | None = None, queue_job_id: str | None = None, **_kwargs: object
+    ) -> RunSubmission:
+        executor.submit(lambda: None)
+        assert run_id is not None
+        assert queue_job_id is not None
+        return RunSubmission(
+            run_id=run_id,
+            queue_job_id=queue_job_id,
+            backend_run_id=run_id,
+            backend="local_inline",
+        )
+
+    monkeypatch.setattr("fitcv_cp.app.submit_run", accept_without_pipeline_execution)
+    monkeypatch.setattr("fitcv_cp.app.get_queue_job_status", lambda *_args, **_kwargs: "queued")
+
+    try:
+        client = TestClient(app, base_url="http://127.0.0.1:8000")
+        client.get("/runs")
+        accepted = client.post(
+            "/runs",
+            data={"profile_id": profile_id, "run_name": "Accepted local test"},
+            files={
+                "jobs_file": (
+                    "accepted-jobs.json",
+                    json.dumps([_valid_fitcv_job(title="Accepted Test Job")]),
+                    "application/json",
+                )
+            },
+            headers={"Origin": "http://127.0.0.1:8000", "Idempotency-Key": "local-accepted-upload"},
+        )
+        assert accepted.status_code == 201, accepted.text
+        run_id = accepted.json()["data"]["run_id"]
+
+        listed = client.get("/runs?view=all&page=1&page_size=20&date_range=all")
+        detail = client.get(f"/runs/{run_id}")
+    finally:
+        executor.shutdown()
+
+    assert listed.status_code == 200, listed.text
+    assert any(item["run_id"] == run_id for item in listed.json()["data"])
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["data"]["run_id"] == run_id
+    assert detail.json()["data"]["backend_status"] == "queued"
+
+    persisted = sqlite_store.get_run(run_id)
+    assert persisted is not None
+    assert persisted.candidate_profile_source == profile_id
+    assert persisted.jobs_input_source == "upload"
+    profile_snapshot = json.loads(persisted.candidate_profile_json)
+    assert profile_snapshot["_runtime_compatibility"]["candidate_profile_id"] == profile_id
+    assert json.loads(persisted.jobs_input_json)[0]["title"] == "Accepted Test Job"

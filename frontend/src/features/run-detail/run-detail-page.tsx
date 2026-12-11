@@ -419,8 +419,10 @@ function formatUnavailableCvFormatsNote(
 }
 
 export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, initialRun, initialJobs }) => {
-  const [run, setRun] = useState<PipelineRunResource | null>(initialRun || null);
-  const [loading, setLoading] = useState(!initialRun);
+  const validInitialRun = initialRun && initialRun.run_id === runId ? initialRun : null;
+  const [runState, setRunState] = useState<PipelineRunResource | null>(validInitialRun);
+  const [loading, setLoading] = useState(!validInitialRun);
+  const [detailRefreshing, setDetailRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [actionInProgress, setActionInProgress] = useState(false);
@@ -443,10 +445,10 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
   const pdfButtonRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const pendingPdfFocusJobIdRef = useRef<string | null>(null);
 
-  const [jobs, setJobs] = useState<RunJobItem[]>(initialJobs || []);
+  const [jobs, setJobs] = useState<RunJobItem[]>(validInitialRun && initialJobs ? initialJobs : []);
   const [cvPopulationState, setCvPopulationState] = useState<CvPopulationCacheState | null>(() =>
-    resolveDefaultResultsStage(initialRun) === "cv-generation" && initialJobs
-      ? { key: getCvStageStateKey(initialRun), jobs: initialJobs, authoritative: false }
+    validInitialRun && resolveDefaultResultsStage(validInitialRun) === "cv-generation" && initialJobs
+      ? { key: getCvStageStateKey(validInitialRun), jobs: initialJobs, authoritative: false }
       : null
   );
   const [cvBreakdown, setCvBreakdown] = useState<CvOutcomeBreakdown | null>(null);
@@ -456,7 +458,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
   const [jobsTotal, setJobsTotal] = useState(0);
   const [jobsPageSize, setJobsPageSize] = useState(10);
   const [jobSort, setJobSort] = useState<"score_desc" | "title_asc">("score_desc");
-  const [stageFilter, setStageFilter] = useState<RunStageId>(() => resolveDefaultResultsStage(initialRun));
+  const [stageFilter, setStageFilter] = useState<RunStageId>(() => resolveDefaultResultsStage(validInitialRun));
   const [resultBucketFilter, setResultBucketFilter] = useState<string>("all");
   const [jobSearch, setJobSearch] = useState("");
   const [activeJobSearch, setActiveJobSearch] = useState("");
@@ -494,7 +496,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
   const lastRecoveryAttemptAtRef = useRef(0);
   const recoveryInFlightRef = useRef(false);
   const lastReconcileAtRef = useRef(0);
-  const wasNonTerminalRef = useRef(Boolean(initialRun && !isTerminalRunStatus(initialRun.backend_status)));
+  const wasNonTerminalRef = useRef(Boolean(validInitialRun && !isTerminalRunStatus(validInitialRun.backend_status)));
   const loadedJobsQueryKeyRef = useRef<string | null>(null);
   const pollTimerRef = useRef<number | null>(null);
   const searchDebounceRef = useRef<number | null>(null);
@@ -516,9 +518,11 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
   const finalJobsCompleteRef = useRef(false);
   const finalEventsCompleteRef = useRef(false);
   const terminalFinalizedRef = useRef(false);
-  const stageFilterInitializedRef = useRef(Boolean(initialRun));
-  const runRef = useRef(run);
-  runRef.current = run;
+  const stageFilterInitializedRef = useRef(Boolean(validInitialRun));
+  const activeRun = runState && runState.run_id === runId ? runState : null;
+  const isRunIdentityPending = runState !== null && runState.run_id !== runId;
+  const runRef = useRef(activeRun);
+  runRef.current = activeRun;
   const stageFilterRef = useRef(stageFilter);
   stageFilterRef.current = stageFilter;
   const cvPopulationStateRef = useRef(cvPopulationState);
@@ -537,7 +541,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
   }, []);
   const updateRunState = useCallback((nextRun: PipelineRunResource | null) => {
     runRef.current = nextRun;
-    setRun(nextRun);
+    setRunState(nextRun);
     const nextKey = getCvStageStateKey(nextRun);
     if (cvPopulationStateRef.current && cvPopulationStateRef.current.key !== nextKey) {
       cvPopulationStateRef.current = null;
@@ -581,7 +585,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
     },
     []
   );
-  const cvStageStateKey = useMemo(() => getCvStageStateKey(run), [run]);
+  const cvStageStateKey = useMemo(() => getCvStageStateKey(activeRun), [activeRun]);
   const currentJobsQueryKey = useMemo(
     () =>
       buildRunJobsQueryKey(
@@ -597,18 +601,18 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
       ),
     [runId, stageFilter, resultBucketFilter, activeJobSearch, jobSort, jobsPage, jobsPageSize, activeJobTitleInclude, activeJobTitleExclude]
   );
-  const runReady = shouldLoadRunJobs(run);
+  const runReady = shouldLoadRunJobs(activeRun);
 
   useEffect(() => {
     setCvPopulationState((prev) => (prev && prev.key === cvStageStateKey ? prev : null));
   }, [cvStageStateKey]);
 
   const isTerminal = useMemo(() => {
-    return Boolean(run && isTerminalRunStatus(run.backend_status));
-  }, [run]);
+    return Boolean(activeRun && isTerminalRunStatus(activeRun.backend_status));
+  }, [activeRun]);
   const isPollingActive = useMemo(() => {
-    return Boolean(run && isRunPollingActive(run.backend_status));
-  }, [run]);
+    return Boolean(activeRun && isRunPollingActive(activeRun.backend_status));
+  }, [activeRun]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -680,10 +684,14 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
       requestId === detailRequestIdRef.current
     );
     if (isInitial && ownsRequest()) setLoading(true);
+    else if (ownsRequest()) setDetailRefreshing(true);
     try {
       const prevCvStageKey = getCvStageStateKey(runRef.current);
       const res = await fetchRun(runId, controller?.signal);
       if (!ownsRequest()) return false;
+      if (res.run_id !== runId) {
+        throw new Error("Run details response did not match the requested run.");
+      }
       const nextCvStageKey = getCvStageStateKey(res);
       updateRunState(res);
       const stageDidInitialize = !stageFilterInitializedRef.current;
@@ -715,7 +723,10 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
       );
       return false;
     } finally {
-      if (isInitial && ownsRequest()) setLoading(false);
+      if (ownsRequest()) {
+        if (isInitial) setLoading(false);
+        setDetailRefreshing(false);
+      }
     }
   }, [runId, updateRunState]);
 
@@ -837,7 +848,14 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
         setJobsError(null);
         if (currentRun && isTerminalRunStatus(currentRun.backend_status)) {
           finalJobsCompleteRef.current = true;
-          setFinalRefreshError((prev) => (prev === "Final refresh failed for Jobs." ? null : prev));
+          setFinalRefreshError((prev) => {
+            if (!prev) return null;
+            if (prev === "Final refresh failed for Jobs.") return null;
+            if (prev === "Final refresh failed for Jobs and Events.") {
+              return "Final refresh failed for Events.";
+            }
+            return prev;
+          });
         }
         setJobsPage(res.page || targetPage);
         setJobsTotal(res.total_items || 0);
@@ -947,6 +965,17 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
     setPendingRecoveryCount(currPending);
     setIntegrityConflictsCount(eventsRes.integrity_conflicts);
     setEventsError(null);
+    if (runRef.current && isTerminalRunStatus(runRef.current.backend_status)) {
+      finalEventsCompleteRef.current = true;
+      setFinalRefreshError((prev) => {
+        if (!prev) return null;
+        if (prev === "Final refresh failed for Events.") return null;
+        if (prev === "Final refresh failed for Jobs and Events.") {
+          return "Final refresh failed for Jobs.";
+        }
+        return prev;
+      });
+    }
 
     return { freshCount, lateReplayDetected };
   }, []);
@@ -1132,10 +1161,11 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
     olderEventsAbortRef.current?.abort();
     const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
     eventsAbortRef.current = controller;
+    const matchingInitialRun = initialRun && initialRun.run_id === runId ? initialRun : null;
     terminalFinalizedRef.current = false;
     finalJobsCompleteRef.current = false;
     finalEventsCompleteRef.current = false;
-    wasNonTerminalRef.current = Boolean(initialRun && !isTerminalRunStatus(initialRun.backend_status));
+    wasNonTerminalRef.current = Boolean(matchingInitialRun && !isTerminalRunStatus(matchingInitialRun.backend_status));
     loadedJobsQueryKeyRef.current = null;
     afterCursorRef.current = null;
     beforeCursorRef.current = null;
@@ -1162,18 +1192,19 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
     setIntegrityConflictsCount(0);
     setRecoveringEvents(false);
     setFinalRefreshError(null);
+    setDetailRefreshing(false);
     setCvBreakdown(null);
-    updateRunState(initialRun || null);
-    stageFilterInitializedRef.current = Boolean(initialRun);
-    setStageFilter(resolveDefaultResultsStage(initialRun));
-    setLoading(!initialRun);
-    if (!initialJobs) {
+    updateRunState(matchingInitialRun);
+    stageFilterInitializedRef.current = Boolean(matchingInitialRun);
+    setStageFilter(resolveDefaultResultsStage(matchingInitialRun));
+    setLoading(!matchingInitialRun);
+    if (!matchingInitialRun || !initialJobs) {
       clearStaleJobsState({ clearPopulation: true, clearError: true, clearBreakdown: true });
       setJobsPage(1);
     } else {
       const initialCvState: CvPopulationCacheState | null =
-        resolveDefaultResultsStage(initialRun) === "cv-generation"
-          ? { key: getCvStageStateKey(initialRun), jobs: initialJobs, authoritative: false }
+        resolveDefaultResultsStage(matchingInitialRun) === "cv-generation"
+          ? { key: getCvStageStateKey(matchingInitialRun), jobs: initialJobs, authoritative: false }
           : null;
       cvPopulationStateRef.current = initialCvState;
       setCvPopulationState(initialCvState);
@@ -1184,7 +1215,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
     setRetryingPdfIds({});
     setPdfRetryErrors({});
 
-    void loadRunDetail(!initialRun, detailSession);
+    void loadRunDetail(!matchingInitialRun, detailSession);
     void loadRecentEvents({ isInitial: true, session: eventsSession, signal: controller?.signal });
 
     return () => {
@@ -1209,10 +1240,10 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
   }, [loadJobs, runReady]);
 
   useEffect(() => {
-    if (run && isTerminal && wasNonTerminalRef.current) {
+    if (activeRun && isTerminal && wasNonTerminalRef.current) {
       void finalizeTerminal();
     }
-  }, [run, isTerminal, finalizeTerminal]);
+  }, [activeRun, isTerminal, finalizeTerminal]);
 
   // Single-flight polling loop for active runs; stops on terminal/paused status or unmount
   useEffect(() => {
@@ -1222,7 +1253,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
       pollTimerRef.current = null;
     }
 
-    if (!run || !isPollingActive) return;
+    if (!activeRun || !isPollingActive) return;
 
     pollTimerRef.current = window.setInterval(async () => {
       if (pollInFlightRef.current) return;
@@ -1246,6 +1277,9 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
           updatedRun = await fetchRun(runId, controller?.signal);
         }
         if (!mountedRef.current || pollingSession !== pollingSessionRef.current) return;
+        if (updatedRun.run_id !== runId) {
+          throw new Error("Run details response did not match the requested run.");
+        }
         setError(null);
         if (isTerminalRunStatus(updatedRun.backend_status)) {
           if (pollTimerRef.current) {
@@ -1807,8 +1841,8 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
   };
   const visibleStages = useMemo(
     () =>
-      projectVisibleStages(run?.stages, {
-        run,
+      projectVisibleStages(activeRun?.stages, {
+        run: activeRun,
         cvBreakdown:
           cvBreakdown && !(jobsError && loadedJobsQueryKeyRef.current !== currentJobsQueryKey)
             ? cvBreakdown
@@ -1818,11 +1852,11 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
             ? cvPopulationState.jobs
             : undefined,
       }),
-    [run, cvBreakdown, jobsError, currentJobsQueryKey, cvPopulationState, cvStageStateKey]
+    [activeRun, cvBreakdown, jobsError, currentJobsQueryKey, cvPopulationState, cvStageStateKey]
   );
   const visibleProgress = useMemo(
-    () => projectVisibleProgress(run, visibleStages),
-    [run, visibleStages]
+    () => projectVisibleProgress(activeRun, visibleStages),
+    [activeRun, visibleStages]
   );
   const cvStageProjection = useMemo(
     () => visibleStages.find((st) => st.stage_id === "cv-generation") || null,
@@ -1834,7 +1868,11 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
     return <LoadingState message="Loading run details..." />;
   }
 
-  if (error && !run) {
+  if (isRunIdentityPending) {
+    return <LoadingState message="Loading run details..." />;
+  }
+
+  if (error && !activeRun) {
     return (
       <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
         <Button variant="secondary" onClick={onBack} style={{ alignSelf: "flex-start" }}>
@@ -1853,7 +1891,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
     );
   }
 
-  if (!run) {
+  if (!activeRun) {
     return (
       <EmptyState
         title="Run not found"
@@ -1863,6 +1901,8 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
       />
     );
   }
+
+  const run = activeRun;
 
   const runStatusCfg = statusMap[run.backend_status] || {
     variant: "neutral" as StatusVariant,
@@ -2033,7 +2073,8 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
             onClick={() => {
               void handleRefresh();
             }}
-            disabled={actionInProgress}
+            loading={detailRefreshing}
+            disabled={actionInProgress || detailRefreshing}
           >
             Retry
           </Button>
@@ -2860,6 +2901,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
         </summary>
         <div className="section-content drawer-section-content">
           <EventConsole
+            key={activeRun.run_id}
             events={events}
             isLive={isPollingActive}
             onRefresh={() => {

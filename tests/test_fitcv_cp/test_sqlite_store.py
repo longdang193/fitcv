@@ -6004,6 +6004,74 @@ def test_query_runs_includes_reconciliation_projection_for_large_pages() -> None
     assert reconciliation["has_events"] is False
 
 
+def test_query_runs_projects_summary_without_hydrating_full_compatibility_json(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run = _make_run("run-summary-projection")
+    run.status = RunStatus.SUCCEEDED
+    run.completed_stages = ["ranking"]
+    run.results_export_json = json.dumps({"summary": "available"})
+    sqlite_store.insert_run(run)
+
+    def reject_full_run_hydration(_run_json: str) -> None:
+        raise AssertionError("Runs-list projection parsed the full compatibility payload")
+
+    monkeypatch.setattr(sqlite_store, "_pipeline_run_from_json", reject_full_run_hydration)
+
+    item = next(
+        item for item in sqlite_store.query_runs(view="all")["items"]
+        if item["run_id"] == run.run_id
+    )
+
+    assert item["backend_status"] == RunStatus.SUCCEEDED.value
+    assert item["capabilities"]["archive"] is True
+    assert item["debug_bundle"]["status"] == "available"
+    assert item["_reconciliation"]["completed_stages"] == ["ranking"]
+
+
+def test_query_runs_keeps_debug_bundle_available_for_legacy_stage_artifact_field() -> None:
+    run = _make_run("run-legacy-debug-bundle")
+    sqlite_store.insert_run(run)
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+        row = conn.execute(
+            "SELECT compatibility_json FROM pipeline_runs WHERE run_id=?", (run.run_id,)
+        ).fetchone()
+        compatibility = json.loads(str(row[0]))
+        compatibility.pop("stage_transition_artifacts_json", None)
+        compatibility["stage_artifacts_json"] = '{"legacy":"available"}'
+        conn.execute(
+            "UPDATE pipeline_runs SET compatibility_json=? WHERE run_id=?",
+            (json.dumps(compatibility), run.run_id),
+        )
+        conn.commit()
+
+    item = next(
+        item for item in sqlite_store.query_runs(view="all")["items"]
+        if item["run_id"] == run.run_id
+    )
+
+    assert item["debug_bundle"]["status"] == "available"
+
+
+def test_query_runs_keeps_debug_bundle_available_for_legacy_settings_used_field() -> None:
+    run = _make_run("run-legacy-settings-debug-bundle")
+    sqlite_store.insert_run(run)
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+        compatibility = {"settings_used_json": '{"legacy":"available"}'}
+        conn.execute(
+            "UPDATE pipeline_runs SET settings_used_json=NULL, compatibility_json=? WHERE run_id=?",
+            (json.dumps(compatibility), run.run_id),
+        )
+        conn.commit()
+
+    item = next(
+        item for item in sqlite_store.query_runs(view="all")["items"]
+        if item["run_id"] == run.run_id
+    )
+
+    assert item["debug_bundle"]["status"] == "available"
+
+
 def test_query_runs_is_read_only_after_schema_initialization(monkeypatch: pytest.MonkeyPatch) -> None:
     sqlite_store.insert_run(_make_run("run-read-only"))
     statements: list[str] = []

@@ -2540,6 +2540,19 @@ dialog.native-dialog::backdrop {
   border-collapse: collapse;
 }
 
+.new-run-dialog .new-run-guidance {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+  gap: 8px 16px;
+  align-items: start;
+}
+
+.new-run-dialog .new-run-guidance-item {
+  min-width: 0;
+  line-height: 1.45;
+  overflow-wrap: break-word;
+}
+
 .run-source-options {
   display: flex;
   flex-wrap: wrap;

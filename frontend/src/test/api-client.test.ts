@@ -114,4 +114,46 @@ describe("api-client", () => {
     expect(getApiErrorMessage(new Error("Network failed"), "Fallback")).toBe("Network failed");
     expect(getApiErrorMessage({}, "Fallback")).toBe("Fallback");
   });
+
+  it("rejects redirected HTML and non-JSON responses when JSON is expected", async () => {
+    globalThis.fetch = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      redirected: true,
+      headers: new Headers({ "content-type": "text/html; charset=utf-8" }),
+      text: async () => "<!doctype html><html><body>Onboarding</body></html>",
+    });
+
+    await expect(apiClient.get("/runs/run-1")).rejects.toMatchObject({
+      name: "ApiClientError",
+      code: "unexpected_redirect",
+    });
+
+    globalThis.fetch = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      redirected: false,
+      headers: new Headers({ "content-type": "text/plain" }),
+      text: async () => "plain text",
+    });
+
+    await expect(apiClient.get("/runs/run-1")).rejects.toMatchObject({
+      name: "ApiClientError",
+      code: "invalid_response_format",
+    });
+
+    globalThis.fetch = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: new Headers({ "content-type": "application/json" }),
+      json: async () => {
+        throw new SyntaxError("Unexpected token <");
+      },
+    });
+
+    await expect(apiClient.get("/runs/run-1")).rejects.toMatchObject({
+      name: "ApiClientError",
+      code: "invalid_json_response",
+    });
+  });
 });

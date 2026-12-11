@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import React from "react";
+import React, { act } from "react";
+import { createRoot, Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
   RunsListPage,
@@ -8,7 +9,178 @@ import {
   isRunTerminal,
 } from "../features/runs/runs-list";
 import { PipelineRunResource, RunBackendStatus } from "../features/runs/types";
+import { apiClient } from "../lib/api-client";
 import runsListSource from "../features/runs/runs-list.tsx?raw";
+
+function createRunsMountedDom() {
+  class FakeHTMLElement {
+    private _value = "";
+    private _checked = false;
+    get value(): string {
+      return this._value;
+    }
+    set value(v: string) {
+      this._value = String(v ?? "");
+    }
+    get checked(): boolean {
+      return this._checked;
+    }
+    set checked(v: boolean) {
+      this._checked = Boolean(v);
+    }
+  }
+
+  const doc: any = {
+    nodeType: 9,
+    defaultView: globalThis,
+    _listeners: {} as Record<string, Array<(ev: any) => void>>,
+    activeElement: null,
+    visibilityState: "visible",
+    oninput: null,
+    onchange: null,
+    addEventListener(type: string, fn: (ev: any) => void) {
+      (this._listeners[type] ||= []).push(fn);
+    },
+    removeEventListener(type: string, fn: (ev: any) => void) {
+      this._listeners[type] = (this._listeners[type] || []).filter((f: any) => f !== fn);
+    },
+    createTextNode(t: string) {
+      return { nodeType: 3, nodeValue: String(t), data: String(t), ownerDocument: doc, parentNode: null };
+    },
+    createComment(t: string) {
+      return { nodeType: 8, nodeValue: String(t), ownerDocument: doc, parentNode: null };
+    },
+    createElementNS(_ns: string, tag: string) {
+      return doc.createElement(tag);
+    },
+    createDocumentFragment() {
+      const frag = doc.createElement("#frag");
+      frag.nodeType = 11;
+      return frag;
+    },
+    createEvent() {
+      return { initEvent() {} };
+    },
+    createElement(tag: string) {
+      const node: any = {
+        nodeType: 1,
+        tagName: tag.toUpperCase(),
+        nodeName: tag.toUpperCase(),
+        children: [] as any[],
+        childNodes: [] as any[],
+        attributes: {} as Record<string, string>,
+        style: {} as Record<string, any>,
+        _listeners: {} as Record<string, Array<(ev: any) => void>>,
+        ownerDocument: doc,
+        parentNode: null as any,
+        get textContent(): string {
+          if (this.childNodes.length === 0) return this._textContent ?? "";
+          return this.childNodes
+            .map((c: any) => (c.nodeType === 3 ? c.nodeValue : c.nodeType === 1 ? c.textContent : ""))
+            .join("");
+        },
+        set textContent(val: string) {
+          this._textContent = String(val);
+          this.children = [];
+          this.childNodes = val === "" ? [] : [doc.createTextNode(String(val))];
+          if (this.childNodes[0]) this.childNodes[0].parentNode = this;
+        },
+        appendChild(child: any) {
+          if (child.nodeType === 11) {
+            for (const c of [...child.childNodes]) this.appendChild(c);
+            return child;
+          }
+          child.parentNode = this;
+          if (child.nodeType === 1) this.children.push(child);
+          this.childNodes.push(child);
+          return child;
+        },
+        insertBefore(child: any, ref: any) {
+          if (child.nodeType === 11) {
+            for (const c of [...child.childNodes]) this.insertBefore(c, ref);
+            return child;
+          }
+          const idx = ref ? this.childNodes.indexOf(ref) : -1;
+          if (idx === -1) return this.appendChild(child);
+          child.parentNode = this;
+          this.childNodes.splice(idx, 0, child);
+          this.children = this.childNodes.filter((c: any) => c.nodeType === 1);
+          return child;
+        },
+        removeChild(child: any) {
+          this.children = this.children.filter((c: any) => c !== child);
+          this.childNodes = this.childNodes.filter((c: any) => c !== child);
+          child.parentNode = null;
+          return child;
+        },
+        setAttribute(k: string, v: string) {
+          this.attributes[k] = String(v);
+          if (k === "class") this.className = String(v);
+          if (k === "id") this.id = String(v);
+          if (k === "disabled") this.disabled = true;
+        },
+        getAttribute(k: string) {
+          if (k === "class") return this.className ?? this.attributes[k] ?? null;
+          if (k === "id") return this.id ?? this.attributes[k] ?? null;
+          return k in this.attributes ? this.attributes[k] : null;
+        },
+        removeAttribute(k: string) {
+          delete this.attributes[k];
+          if (k === "disabled") this.disabled = false;
+        },
+        addEventListener(type: string, fn: (ev: any) => void) {
+          (this._listeners[type] ||= []).push(fn);
+        },
+        removeEventListener(type: string, fn: (ev: any) => void) {
+          this._listeners[type] = (this._listeners[type] || []).filter((f: any) => f !== fn);
+        },
+        attachEvent() {},
+        detachEvent() {},
+        dispatchEvent(ev: any) {
+          ev.target = ev.target || this;
+          ev.currentTarget = this;
+          ev.preventDefault = ev.preventDefault || (() => {});
+          ev.stopPropagation = ev.stopPropagation || (() => {});
+          for (const fn of this._listeners[ev.type] || []) fn(ev);
+          if (this.parentNode && ev.bubbles !== false) this.parentNode.dispatchEvent(ev);
+          return true;
+        },
+        contains(el: any) {
+          return el === this || this.children.some((c: any) => c.contains(el));
+        },
+        querySelectorAll(selector: string) {
+          const matches: any[] = [];
+          const matchNode = (el: any): boolean => {
+            if (selector.startsWith(".")) return (el.className || "").split(/\s+/).includes(selector.slice(1));
+            if (selector.startsWith("#")) return el.id === selector.slice(1);
+            return el.tagName.toLowerCase() === selector.toLowerCase();
+          };
+          const visit = (el: any) => {
+            for (const child of el.children) {
+              if (matchNode(child)) matches.push(child);
+              visit(child);
+            }
+          };
+          visit(this);
+          return matches;
+        },
+        querySelector(selector: string) {
+          return this.querySelectorAll(selector)[0] || null;
+        },
+      };
+      return Object.defineProperties(new FakeHTMLElement(), Object.getOwnPropertyDescriptors(node));
+    },
+  };
+  return doc;
+}
+
+async function flushRunsPromises(rounds = 6) {
+  for (let i = 0; i < rounds; i += 1) {
+    await act(async () => {
+      await Promise.resolve();
+    });
+  }
+}
 
 function createMockRun(runId: string, status: RunBackendStatus): PipelineRunResource {
   return {
@@ -447,6 +619,169 @@ describe("Runs List Polling and Query Identity", () => {
 
     it("reloads query when dateRange changes by including dateRange in query effect dependencies", () => {
       expect(runsListSource).toMatch(/useEffect\(\(\)\s*=>\s*\{[\s\S]*?coordinatorRef\.current\?\.load[\s\S]*?\},\s*\[[^\]]*dateRange[^\]]*\]/);
+    });
+  });
+
+  describe("RunsListPage Failure Settlement, Retry, and Query Isolation", () => {
+    const prevDoc = globalThis.document;
+    const prevWindow = globalThis.window;
+    const prevIframe = (globalThis as any).HTMLIFrameElement;
+    const prevActEnv = (globalThis as any).IS_REACT_ACT_ENVIRONMENT;
+    let root: Root | null = null;
+
+    afterEach(async () => {
+      vi.useRealTimers();
+      if (root) {
+        const mountedRoot = root;
+        root = null;
+        await act(async () => {
+          mountedRoot.unmount();
+        });
+      }
+      globalThis.document = prevDoc;
+      globalThis.window = prevWindow;
+      (globalThis as any).HTMLIFrameElement = prevIframe;
+      (globalThis as any).IS_REACT_ACT_ENVIRONMENT = prevActEnv;
+    });
+
+    function setupDom() {
+      const doc = createRunsMountedDom();
+      globalThis.document = doc;
+      globalThis.window = globalThis as any;
+      (globalThis as any).HTMLIFrameElement = function HTMLIFrameElement() {};
+      (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+      return doc.createElement("div");
+    }
+
+    it("settles initial failure with Retry without empty state, preserves same-query data on refresh failure, and never shows prior-query data on changed-query failure", async () => {
+      vi.useFakeTimers();
+      const container = setupDom();
+      let failPage1Initial = true;
+      let failPage1Poll = false;
+      let failPage2 = false;
+
+      const runPage1 = createMockRun("run-p1", "running");
+      runPage1.run_name = "Page One Active Run";
+      const runPage2 = createMockRun("run-p2", "succeeded");
+      runPage2.run_name = "Page Two Historical Run";
+
+      vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+        const parsed = new URL(url, "http://localhost");
+        const pageParam = Number(parsed.searchParams.get("page") || "1");
+        if (pageParam === 1) {
+          if (failPage1Initial) throw new Error("Initial runs load failed");
+          if (failPage1Poll) throw new Error("Same-query refresh failed");
+          return {
+            data: {
+              data: [runPage1],
+              page: { number: 1, size: 20, total_items: 25, total_pages: 2 },
+              meta: { active_count: 25, archived_count: 0, view: "active", search: "", server_time: "2026-12-01T10:00:00Z" },
+            },
+            status: 200,
+          } as any;
+        }
+        if (pageParam === 2) {
+          if (failPage2) throw new Error("Page 2 load failed");
+          return {
+            data: {
+              data: [runPage2],
+              page: { number: 2, size: 20, total_items: 25, total_pages: 2 },
+              meta: { active_count: 25, archived_count: 0, view: "active", search: "", server_time: "2026-12-01T10:00:00Z" },
+            },
+            status: 200,
+          } as any;
+        }
+        throw new Error(`Unexpected GET ${url}`);
+      });
+
+      const onPageChange = vi.fn();
+      await act(async () => {
+        root = createRoot(container);
+        root.render(
+          React.createElement(RunsListPage, {
+            onSelectRun: () => {},
+            view: "active",
+            onViewChange: () => {},
+            page: 1,
+            onPageChange,
+          })
+        );
+      });
+      await flushRunsPromises();
+
+      // 1. Initial failure settles loading, offers Retry, and does not show empty state
+      expect(container.querySelector(".loading-state")).toBeNull();
+      expect(container.textContent).not.toContain("No active runs found");
+      expect(container.textContent).toContain("Initial runs load failed");
+      const initialRetryBtn = container
+        .querySelectorAll("button")
+        .find((b: any) => b.textContent.trim() === "Retry");
+      expect(initialRetryBtn).toBeDefined();
+
+      // Retry succeeds -> renders page 1 run and clears error
+      failPage1Initial = false;
+      await act(async () => {
+        initialRetryBtn!.dispatchEvent({ type: "click", bubbles: true });
+      });
+      await flushRunsPromises();
+
+      expect(container.textContent).toContain("Page One Active Run");
+      expect(container.textContent).not.toContain("Initial runs load failed");
+
+      // 2. Same-query/page refresh failure preserves page 1 row and offers Retry
+      failPage1Poll = true;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1000);
+      });
+      await flushRunsPromises();
+
+      expect(container.textContent).toContain("Page One Active Run");
+      expect(container.textContent).toContain("Same-query refresh failed");
+      const refreshRetryBtn = container
+        .querySelectorAll("button")
+        .find((b: any) => b.textContent.trim() === "Retry");
+      expect(refreshRetryBtn).toBeDefined();
+
+      // Retry same-query clears error
+      failPage1Poll = false;
+      await act(async () => {
+        refreshRetryBtn!.dispatchEvent({ type: "click", bubbles: true });
+      });
+      await flushRunsPromises();
+      expect(container.textContent).toContain("Page One Active Run");
+      expect(container.textContent).not.toContain("Same-query refresh failed");
+
+      // 3. Page 2 fails -> NEVER shows Page One Active Run under page 2, settles loading, offers Retry
+      failPage2 = true;
+      await act(async () => {
+        root!.render(
+          React.createElement(RunsListPage, {
+            onSelectRun: () => {},
+            view: "active",
+            onViewChange: () => {},
+            page: 2,
+            onPageChange,
+          })
+        );
+      });
+      await flushRunsPromises();
+
+      expect(container.querySelector(".loading-state")).toBeNull();
+      expect(container.textContent).not.toContain("Page One Active Run");
+      expect(container.textContent).toContain("Page 2 load failed");
+      const page2RetryBtn = container
+        .querySelectorAll("button")
+        .find((b: any) => b.textContent.trim() === "Retry");
+      expect(page2RetryBtn).toBeDefined();
+
+      // Retry page 2 succeeds
+      failPage2 = false;
+      await act(async () => {
+        page2RetryBtn!.dispatchEvent({ type: "click", bubbles: true });
+      });
+      await flushRunsPromises();
+      expect(container.textContent).toContain("Page Two Historical Run");
+      expect(container.textContent).not.toContain("Page 2 load failed");
     });
   });
 });

@@ -24,7 +24,124 @@ export interface PaginationEnvelope<T, M = Record<string, unknown>> {
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isFiniteNonNegativeNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function isOptionalStringField(record: Record<string, unknown>, key: string): boolean {
+  return record[key] === undefined || typeof record[key] === "string";
+}
+
+function isRunInputSource(value: unknown): boolean {
+  if (
+    !isRecord(value) ||
+    (value.type !== "upload" && value.type !== "scan") ||
+    !["filename", "scan_id", "scan_name", "sha256"].every((key) =>
+      isOptionalStringField(value, key)
+    )
+  ) {
+    return false;
+  }
+  return ["record_count", "byte_length"].every(
+    (key) => value[key] === undefined || isFiniteNonNegativeNumber(value[key])
+  );
+}
+
+export function validateRunDetailPayload(
+  raw: unknown,
+  expectedRunId?: string
+): PipelineRunResource {
+  const candidate = isRecord(raw) && "data" in raw ? raw.data : raw;
+  if (!isRecord(candidate)) {
+    throw new Error("Invalid run details response.");
+  }
+  if (
+    typeof candidate.run_id !== "string" ||
+    !candidate.run_id.trim() ||
+    typeof candidate.backend_status !== "string" ||
+    !candidate.backend_status.trim() ||
+    typeof candidate.display_status !== "string" ||
+    !candidate.display_status.trim() ||
+    typeof candidate.created_at !== "string" ||
+    !candidate.created_at.trim() ||
+    typeof candidate.run_name !== "string" ||
+    (candidate.status_detail !== undefined &&
+      candidate.status_detail !== null &&
+      typeof candidate.status_detail !== "string")
+  ) {
+    throw new Error("Invalid run details response.");
+  }
+  if (expectedRunId && candidate.run_id !== expectedRunId) {
+    throw new Error("Run details response did not match the requested run.");
+  }
+  const counts = candidate.counts;
+  const progress = candidate.progress;
+  const capabilities = candidate.capabilities;
+  if (
+    !isRecord(counts) ||
+    !isFiniteNonNegativeNumber(counts.total) ||
+    !isFiniteNonNegativeNumber(counts.passed) ||
+    !isFiniteNonNegativeNumber(counts.rejected) ||
+    !isFiniteNonNegativeNumber(counts.cvs_generated) ||
+    (counts.skipped !== undefined && !isFiniteNonNegativeNumber(counts.skipped))
+  ) {
+    throw new Error("Invalid run details response.");
+  }
+  if (
+    !isRecord(progress) ||
+    !isFiniteNonNegativeNumber(progress.completed) ||
+    !isFiniteNonNegativeNumber(progress.total)
+  ) {
+    throw new Error("Invalid run details response.");
+  }
+  if (
+    !isRecord(capabilities) ||
+    typeof capabilities.inspect !== "boolean" ||
+    typeof capabilities.cancel !== "boolean" ||
+    typeof capabilities.archive !== "boolean" ||
+    typeof capabilities.unarchive !== "boolean" ||
+    typeof capabilities.delete !== "boolean" ||
+    typeof capabilities.export !== "boolean"
+  ) {
+    throw new Error("Invalid run details response.");
+  }
+  if (
+    candidate.stages !== undefined &&
+    (!Array.isArray(candidate.stages) ||
+      candidate.stages.some(
+        (stage) =>
+          !isRecord(stage) ||
+          typeof stage.stage_id !== "string" ||
+          typeof stage.status !== "string"
+      ))
+  ) {
+    throw new Error("Invalid run details response.");
+  }
+  if (
+    candidate.input !== undefined &&
+    candidate.input !== null &&
+    (!isRecord(candidate.input) ||
+      (candidate.input.sources !== undefined &&
+        (!Array.isArray(candidate.input.sources) ||
+          candidate.input.sources.some((source) => !isRunInputSource(source)))))
+  ) {
+    throw new Error("Invalid run details response.");
+  }
+  const debugBundle = candidate.debug_bundle;
+  if (
+    debugBundle !== undefined &&
+    debugBundle !== null &&
+    (!isRecord(debugBundle) ||
+      typeof debugBundle.run_id !== "string" ||
+      typeof debugBundle.status !== "string" ||
+      !["available", "not_ready", "unavailable"].includes(debugBundle.status))
+  ) {
+    throw new Error("Invalid run details response.");
+  }
+  return candidate as unknown as PipelineRunResource;
 }
 
 function parseInteger(value: unknown, fallback: number, minimum: number): number {
@@ -103,10 +220,20 @@ export async function fetchRuns(params?: {
   const path = `/runs${qs ? `?${qs}` : ""}`;
   const res = await apiClient.get<any>(path);
   const payload = isRecord(res.data) ? res.data : null;
-  if (!payload || !Array.isArray(payload.data)) throw new Error("Invalid runs response.");
+  if (!payload || !Array.isArray(payload.data) || !payload.data.every((item) => {
+    if (!isRecord(item)) return false;
+    try {
+      validateRunDetailPayload(item);
+      return true;
+    } catch {
+      return false;
+    }
+  })) {
+    throw new Error("Invalid runs response.");
+  }
   const page = readPage(payload);
   return {
-    data: payload.data as PipelineRunResource[],
+    data: payload.data as unknown as PipelineRunResource[],
     page: page.number,
     page_size: page.size,
     total_items: page.total_items,
@@ -116,11 +243,14 @@ export async function fetchRuns(params?: {
 }
 
 export async function fetchRun(runId: string, signal?: AbortSignal): Promise<PipelineRunResource> {
+  if (!runId || !runId.trim()) {
+    throw new Error("Run ID is required.");
+  }
   const path = `/runs/${encodeURIComponent(runId)}`;
   const res = signal
     ? await apiClient.get<{ data: PipelineRunResource }>(path, { signal })
     : await apiClient.get<{ data: PipelineRunResource }>(path);
-  return (res.data as any)?.data || res.data;
+  return validateRunDetailPayload(res.data, runId);
 }
 
 export async function fetchRunStages(runId: string): Promise<RunStageResource[]> {
@@ -205,7 +335,9 @@ export async function fetchRunJobs(
     ? await apiClient.get<any>(path, { signal: params.signal })
     : await apiClient.get<any>(path);
   const payload = isRecord(res.data) ? res.data : null;
-  if (!payload || !Array.isArray(payload.data)) throw new Error("Invalid jobs response.");
+  if (!payload || !Array.isArray(payload.data) || !payload.data.every(isRecord)) {
+    throw new Error("Invalid jobs response.");
+  }
   const page = readPage(payload);
   return {
     data: (payload.data as RunJobItem[]).map((job: any) => {
@@ -265,7 +397,14 @@ export async function fetchRunEvents(
     : await apiClient.get<unknown>(path);
   const data = isRecord(res.data) ? res.data : null;
   const meta = data && isRecord(data.meta) ? data.meta : null;
-  if (!data || !Array.isArray(data.data) || !meta) throw new Error("Invalid events response.");
+  if (
+    !data ||
+    !Array.isArray(data.data) ||
+    !data.data.every((ev) => isRecord(ev) && typeof ev.event_id === "string" && ev.event_id.trim().length > 0) ||
+    !meta
+  ) {
+    throw new Error("Invalid events response.");
+  }
   if (
     (meta.next_cursor !== null && meta.next_cursor !== undefined && typeof meta.next_cursor !== "string") ||
     (meta.before_cursor !== null && meta.before_cursor !== undefined && typeof meta.before_cursor !== "string") ||
@@ -316,7 +455,7 @@ export async function reconcileRun(
   }
   const meta = isRecord(payload.meta) ? payload.meta : null;
   return {
-    run: payload.data as unknown as PipelineRunResource,
+    run: validateRunDetailPayload(payload.data, runId),
     reconciliation: typeof meta?.reconciliation === "string" ? meta.reconciliation : "checked",
   };
 }
@@ -357,7 +496,19 @@ export async function triggerRun(
     formData,
     { idempotencyKey }
   );
-  return (res.data as any)?.data || res.data;
+  if (isRecord(res.data) && "error" in res.data && res.data.error) {
+    throw new Error("Run launch response did not confirm run acceptance.");
+  }
+  const payload = isRecord(res.data) && "data" in res.data ? res.data.data : res.data;
+  if (
+    !isRecord(payload) ||
+    typeof payload.run_id !== "string" ||
+    !payload.run_id.trim() ||
+    payload.backend_status === "failed"
+  ) {
+    throw new Error("Run launch response did not confirm run acceptance.");
+  }
+  return payload as unknown as PipelineRunResource;
 }
 
 export async function cancelRun(runId: string): Promise<PipelineRunResource> {

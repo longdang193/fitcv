@@ -11,6 +11,100 @@ const EMPTY_SCAN_IDS: string[] = [];
 
 export type ProfileLoadStatus = "idle" | "loading" | "success" | "error";
 
+export type RunLaunchErrorKind = "readiness" | "busy" | "uncertain_transport" | "rejected";
+
+const READINESS_ERROR_CODES = new Set([
+  "local_readiness_required",
+  "local_readiness_unavailable",
+]);
+
+const BUSY_ERROR_CODES = new Set([
+  "local_app_busy",
+  "local_busy",
+  "run_busy",
+  "runs_busy",
+  "executor_busy",
+  "local_executor_busy",
+  "worker_busy",
+  "rejected_busy",
+  "active_run_conflict",
+  "concurrent_run_rejected",
+  "idempotency_in_progress",
+]);
+
+const UNCERTAIN_TRANSPORT_ERROR_CODES = new Set([
+  "unexpected_redirect",
+  "invalid_response_format",
+  "invalid_json_response",
+  "run_enqueue_failed",
+  "unconfirmed_run_acceptance",
+]);
+
+export function classifyRunLaunchError(err: unknown): {
+  kind: RunLaunchErrorKind;
+  message: string;
+  code: string | null;
+  action: string | null;
+  showCheckRuns: boolean;
+} {
+  if (err instanceof ApiClientError) {
+    if (READINESS_ERROR_CODES.has(err.code)) {
+      return {
+        kind: "readiness",
+        message: err.message || "Local readiness is required before launching a run.",
+        code: err.code,
+        action: err.action || null,
+        showCheckRuns: false,
+      };
+    }
+    if (
+      err.status === 429 ||
+      BUSY_ERROR_CODES.has(err.code) ||
+      (err.status === 409 && err.code === "http_409")
+    ) {
+      const detail = err.message?.trim();
+      return {
+        kind: "busy",
+        message:
+          "Another run is already active. Only one run is accepted at a time, so this launch was rejected (not queued)." +
+          (detail ? ` (${detail})` : ""),
+        code: err.code,
+        action: err.action || null,
+        showCheckRuns: true,
+      };
+    }
+    if (err.status >= 500 || UNCERTAIN_TRANSPORT_ERROR_CODES.has(err.code)) {
+      const detail = getApiErrorMessage(err, "Launch confirmation could not be verified.");
+      return {
+        kind: "uncertain_transport",
+        message: `${detail} Check Runs to see whether the run started before making a deliberate retry.`,
+        code: err.code,
+        action: err.action || null,
+        showCheckRuns: true,
+      };
+    }
+    return {
+      kind: "rejected",
+      message: err.message || "Failed to trigger run.",
+      code: err.code,
+      action: err.action || null,
+      showCheckRuns: false,
+    };
+  }
+
+  const rawMessage =
+    err instanceof Error && err.message
+      ? err.message
+      : "Launch outcome could not be confirmed due to a network or transport failure.";
+  return {
+    kind: "uncertain_transport",
+    message: `${rawMessage}. Check Runs to see whether the run was accepted before making a deliberate retry.`,
+    code: null,
+    action: null,
+    showCheckRuns: true,
+  };
+}
+
 export function filterEligibleRunProfiles(profiles: CandidateProfile[]): CandidateProfile[] {
   return profiles.filter((profile) => profile?.capabilities?.use_for_run === true);
 }
@@ -21,7 +115,7 @@ export interface RunErrorActionProps {
 }
 
 export const RunErrorAction: React.FC<RunErrorActionProps> = ({ code, action }) => {
-  if (code !== "local_readiness_required" && !action) {
+  if (!READINESS_ERROR_CODES.has(code || "") && !action) {
     return null;
   }
 
@@ -36,6 +130,7 @@ export interface NewRunDialogProps {
   open: boolean;
   onClose: () => void;
   onSuccess: (runId: string) => void;
+  onCheckRuns?: () => void;
   initialScanIds?: string[];
 }
 
@@ -45,6 +140,7 @@ export const NewRunDialog: React.FC<NewRunDialogProps> = ({
   open,
   onClose,
   onSuccess,
+  onCheckRuns,
   initialScanIds = EMPTY_SCAN_IDS,
 }) => {
   // Profiles
@@ -75,7 +171,18 @@ export const NewRunDialog: React.FC<NewRunDialogProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const [errorAction, setErrorAction] = useState<string | null>(null);
+  const [errorShowCheckRuns, setErrorShowCheckRuns] = useState(false);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+  const submitInFlightRef = useRef(false);
+  const mountedRef = useRef(true);
+  const openSessionRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const isCurrentRequest = (request: { id: number }, id: number) => request.id === id;
 
@@ -128,11 +235,14 @@ export const NewRunDialog: React.FC<NewRunDialogProps> = ({
   }, []);
 
   useEffect(() => {
+    if (submitInFlightRef.current) return;
+    openSessionRef.current += 1;
     if (!open) return;
     const scanIds = initialScanIdsRef.current;
     setError(null);
     setErrorCode(null);
     setErrorAction(null);
+    setErrorShowCheckRuns(false);
     setFieldErrors({});
     setSubmitting(false);
     setFile(null);
@@ -199,11 +309,21 @@ export const NewRunDialog: React.FC<NewRunDialogProps> = ({
     }
   };
 
+  const handleClose = () => {
+    if (!submitInFlightRef.current) {
+      onClose();
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitInFlightRef.current) {
+      return;
+    }
     setError(null);
     setErrorCode(null);
     setErrorAction(null);
+    setErrorShowCheckRuns(false);
     const errors: Record<string, string> = {};
 
     if (profileLoadStatus !== "success" || !selectedProfileId) {
@@ -233,6 +353,8 @@ export const NewRunDialog: React.FC<NewRunDialogProps> = ({
       return;
     }
 
+    const session = openSessionRef.current;
+    submitInFlightRef.current = true;
     setSubmitting(true);
     try {
       const formData = new FormData();
@@ -255,45 +377,63 @@ export const NewRunDialog: React.FC<NewRunDialogProps> = ({
 
       const idempotencyKey = generateIdempotencyKey();
       const res = await triggerRun(formData, idempotencyKey);
+      if (!mountedRef.current || session !== openSessionRef.current) {
+        return;
+      }
+      submitInFlightRef.current = false;
+      setSubmitting(false);
       onSuccess(res.run_id);
       onClose();
-    } catch (err: any) {
-      if (err instanceof ApiClientError) {
-        if (err.fieldErrors) {
-          const mapped: Record<string, string> = {};
-          err.fieldErrors.forEach((fe) => {
-            mapped[fe.field] = fe.message;
-          });
-          setFieldErrors(mapped);
-        }
-        setError(err.message || "Failed to trigger run.");
-        setErrorCode(err.code);
-        setErrorAction(err.action || null);
-        const detailsData = (err.details as any)?.data || (err.details as any);
-        if (detailsData?.run_id) {
-          onSuccess(detailsData.run_id);
-          onClose();
-          return;
-        }
-      } else {
-        setError(err.message || "An unexpected error occurred while starting the run.");
+    } catch (err: unknown) {
+      if (!mountedRef.current || session !== openSessionRef.current) {
+        return;
       }
+      if (err instanceof ApiClientError && err.fieldErrors) {
+        const mapped: Record<string, string> = {};
+        err.fieldErrors.forEach((fe) => {
+          mapped[fe.field] = fe.message;
+        });
+        setFieldErrors(mapped);
+      }
+      const classified = classifyRunLaunchError(err);
+      setError(classified.message);
+      setErrorCode(classified.code);
+      setErrorAction(classified.action);
+      setErrorShowCheckRuns(classified.showCheckRuns);
     } finally {
-      setSubmitting(false);
+      submitInFlightRef.current = false;
+      if (mountedRef.current && session === openSessionRef.current) {
+        setSubmitting(false);
+      }
     }
   };
+
+  const selectedProfile = profiles.find((p) => p.profile_id === selectedProfileId) || null;
+  const profileSummary = selectedProfile
+    ? `${selectedProfile.profile_name || selectedProfile.display_name || selectedProfile.profile_id} (Rev ${selectedProfile.revision})`
+    : "an active Candidate Profile";
+  const jobInputSummary =
+    sourceMode === "upload"
+      ? file
+        ? `uploaded file ${file.name}`
+        : "an uploaded .json or .jsonl jobs file"
+      : sourceMode === "scans"
+      ? selectedScanIds.length > 0
+        ? `${selectedScanIds.length} selected scan${selectedScanIds.length === 1 ? "" : "s"}`
+        : "selected Scan outputs"
+      : `${file ? `uploaded file ${file.name}` : "uploaded file (optional)"} and ${selectedScanIds.length} selected scan${selectedScanIds.length === 1 ? "" : "s"}`;
 
   return (
     <>
       <Dialog
         open={open}
-        onClose={onClose}
+        onClose={handleClose}
         title="Trigger New Run"
         description="Configure and launch a pipeline run with an active Candidate Profile and job sources."
         className="new-run-dialog"
         footer={
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, width: "100%" }}>
-            <Button variant="secondary" onClick={onClose} disabled={submitting}>
+            <Button variant="secondary" onClick={handleClose} disabled={submitting}>
               Cancel
             </Button>
             <Button
@@ -310,13 +450,39 @@ export const NewRunDialog: React.FC<NewRunDialogProps> = ({
           {error && (
             <div className="notice error" role="alert">
               <div>{error}</div>
-              {(errorAction || errorCode === "local_readiness_required") && (
-                <div style={{ marginTop: 6 }}>
-                  <RunErrorAction code={errorCode} action={errorAction} />
+              {(READINESS_ERROR_CODES.has(errorCode || "") || (!errorShowCheckRuns && errorAction) || errorShowCheckRuns) && (
+                <div style={{ marginTop: 6, display: "flex", gap: 12, flexWrap: "wrap", alignItems: "center" }}>
+                  {(READINESS_ERROR_CODES.has(errorCode || "") || (!errorShowCheckRuns && errorAction)) && (
+                    <RunErrorAction code={errorCode} action={errorAction} />
+                  )}
+                  {errorShowCheckRuns && (
+                    <a
+                      href="#/runs"
+                      onClick={() => {
+                        onCheckRuns?.();
+                        onClose();
+                      }}
+                    >
+                      Check Runs
+                    </a>
+                  )}
                 </div>
               )}
             </div>
           )}
+
+          <div
+            className="notice info new-run-guidance"
+            role="note"
+            data-testid="run-launch-guidance"
+          >
+            <div className="new-run-guidance-item">
+              <strong>Execution policy:</strong> Only one run is accepted at a time. Launching while another run is active is rejected immediately, not queued.
+            </div>
+            <div className="new-run-guidance-item">
+              <strong>Selected inputs &amp; processing time:</strong> This run evaluates {jobInputSummary} against {profileSummary}. Inputs are snapshotted at launch, and processing time scales with job count, pipeline stages, and AI model calls.
+            </div>
+          </div>
 
           {profileLoadStatus === "idle" || profileLoadStatus === "loading" ? (
             <LoadingState message="Loading candidate profiles..." />
