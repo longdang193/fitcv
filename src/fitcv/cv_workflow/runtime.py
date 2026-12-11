@@ -10,7 +10,12 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from fitcv.cv_workflow.graph import DEFAULT_MAX_ROUNDS, _strings, build_cv_workflow
+from fitcv.cv_workflow.graph import (
+    DEFAULT_MAX_ROUNDS,
+    _strings,
+    build_cv_workflow,
+    cv_workflow_acceptance_passes,
+)
 from fitcv.prompts.loader import load_prompt_template
 from fitcv.prompts.renderer import render_prompt
 
@@ -21,6 +26,16 @@ class CvWorkflowTechnicalError(RuntimeError):
 
 def _has_usable_cv_content(markdown: str) -> bool:
     return bool(re.sub(r"<!--.*?(?:-->|$)", "", markdown, flags=re.DOTALL).strip())
+
+
+def read_optional_pdf_artifact(path_value: str | Path | None) -> bytes | None:
+    if not path_value:
+        return None
+    try:
+        return Path(path_value).read_bytes()
+    except (OSError, TypeError, ValueError):
+        return None
+
 
 def _max_rounds(config: dict[str, Any]) -> int:
     value = ((config.get("cv") or {}).get("workflow") or {}).get("max_rounds", DEFAULT_MAX_ROUNDS)
@@ -583,10 +598,11 @@ def run_cv_workflow(
     except (CvWorkflowTechnicalError, ValueError, TypeError) as exc:
         latest_stages = _read_stage_checkpoint(destination, fingerprint)
         markdown = ""
-        try:
-            markdown = markdown_path.read_text(encoding="utf-8")
-        except OSError:
-            pass
+        if previous_manifest.get("input_fingerprint") == fingerprint:
+            try:
+                markdown = markdown_path.read_text(encoding="utf-8")
+            except OSError:
+                pass
         if not markdown.strip():
             composer_stage = latest_stages.get("composer")
             if isinstance(composer_stage, dict):
@@ -594,7 +610,12 @@ def run_cv_workflow(
         researcher_stage = latest_stages.get("researcher")
         job_review = str(researcher_stage.get("content") or "") if isinstance(researcher_stage, dict) else ""
         checksum = hashlib.sha256(markdown.encode("utf-8")).hexdigest() if _has_usable_cv_content(markdown) else ""
-        if checksum and checksum == previous_manifest.get("cv_sha256") and previous_manifest.get("outcome") in {"accepted", "review_required", "not_validated"}:
+        if (
+            checksum
+            and previous_manifest.get("input_fingerprint") == fingerprint
+            and checksum == previous_manifest.get("cv_sha256")
+            and previous_manifest.get("outcome") in {"accepted", "review_required", "not_validated"}
+        ):
             manifest = {**previous_manifest, "last_attempt_error": str(exc), "reused": False}
             if manifest.get("pdf_status") not in {"accepted", "generated"}:
                 manifest.update({"pdf_status": "pending", "pdf_sha256": "", "render_acceptance": {}})
@@ -616,11 +637,21 @@ def run_cv_workflow(
                 and validator_checkpoint.get("draft_sha256") == hashlib.sha256(markdown.encode("utf-8")).hexdigest()
                 and int(validator_checkpoint.get("revision_count") or 0) == revision_count
             ):
+                from fitcv.cv_workflow.checks import check_markdown
+
+                check_errors = check_markdown(markdown, list(state.get("required_sections") or []))
                 verdict = str(validator_result.get("verdict") or "").strip().upper()
-                retained_outcome = "accepted" if verdict == "PASS" else "review_required" if verdict in {"REVIEW_REQUIRED", "REVISE"} else "not_validated"
+                corrections = list(validator_result.get("corrections") or [])
+                accepted = cv_workflow_acceptance_passes(check_errors, verdict, corrections)
+                retained_outcome = (
+                    "accepted" if accepted
+                    else "review_required" if check_errors or verdict in {"REVIEW_REQUIRED", "REVISE"} or corrections
+                    else "not_validated"
+                )
                 retained_feedback = {
                     **validator_result,
                     "outcome": retained_outcome,
+                    "check_errors": check_errors,
                     "revision_count": revision_count,
                     "revision_budget": _max_rounds(config),
                     "termination_reason": "composer_technical_failure",

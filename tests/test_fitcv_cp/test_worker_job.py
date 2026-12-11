@@ -5928,6 +5928,8 @@ def test_execute_manual_cv_generation_unranked_preserves_artifacts_and_handles_p
         # Second manual attempt where Markdown finalizes cleanly but PDF rendering fails independently:
         # historical CV versions and Ranking artifacts must stay intact.
         def _fake_workflow_pdf_fail(**_kwargs):
+            pdf_path = tmp_path / "unreadable-cv.pdf"
+            pdf_path.write_bytes(b"%PDF-1.7\noptional artifact")
             return {
                 "outcome": "accepted",
                 "verdict": "PASS",
@@ -5938,11 +5940,19 @@ def test_execute_manual_cv_generation_unranked_preserves_artifacts_and_handles_p
                 "check_errors": [],
                 "pdf_status": "failed",
                 "input_fingerprint": "wf-fp-2",
-                "render_acceptance": {"render_status": "failed"},
+                "render_acceptance": {"render_status": "failed", "artifact_pdf_path": str(pdf_path)},
             }
 
+        original_read_bytes = Path.read_bytes
+
+        def fail_optional_pdf_read(path: Path) -> bytes:
+            if path.name == "unreadable-cv.pdf":
+                raise PermissionError("optional PDF is unavailable")
+            return original_read_bytes(path)
+
         with patch("fitcv.pipeline.retrieve_evidence_bundle", side_effect=RuntimeError("retrieval unavailable")), \
-             patch("fitcv.pipeline.run_cv_workflow", side_effect=_fake_workflow_pdf_fail):
+             patch("fitcv.pipeline.run_cv_workflow", side_effect=_fake_workflow_pdf_fail), \
+             patch.object(Path, "read_bytes", fail_optional_pdf_read):
             execute_manual_cv_generation(
                 run_id="run-worker-unranked",
                 run_job_id="rj-unranked-1",

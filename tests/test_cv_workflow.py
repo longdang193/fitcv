@@ -614,6 +614,93 @@ def test_failure_without_usable_markdown_retains_diagnostic(tmp_path, monkeypatc
     assert not (tmp_path / "cv.md").exists()
 
 
+def test_changed_inputs_never_reuse_previous_accepted_markdown_after_failure(tmp_path, monkeypatch) -> None:
+    from fitcv.cv_workflow import runtime
+
+    fail_composer = False
+
+    def invoke(prompt_id, _state, _config, **_kwargs):
+        if prompt_id.endswith("compose.v1") and fail_composer:
+            raise runtime.CvWorkflowTechnicalError("compose:provider_unavailable")
+        if prompt_id.endswith("validate.v1"):
+            return {"verdict": "PASS", "corrections": [], "warnings": []}
+        if prompt_id.endswith("compose.v1"):
+            return {"text": "# Candidate\n\n## Summary\nOld input content."}
+        return {"text": "# Review\n\nOriginal job requirements."}
+
+    monkeypatch.setattr(runtime, "_invoke_agent", invoke)
+    first = runtime.run_cv_workflow(
+        job={"job_id": "fingerprint-change", "title": "Analyst", "description": "Old input."},
+        profile={}, config={}, artifact_dir=tmp_path,
+    )
+    fail_composer = True
+
+    second = runtime.run_cv_workflow(
+        job={"job_id": "fingerprint-change", "title": "Analyst", "description": "Changed input."},
+        profile={}, config={}, artifact_dir=tmp_path,
+    )
+
+    assert first["outcome"] == "accepted"
+    assert second["input_fingerprint"] != first["input_fingerprint"]
+    assert second["outcome"] == "generation_failed"
+    assert "Old input content" not in second.get("cv_markdown", "")
+
+
+def test_pass_checkpoint_with_missing_required_section_is_not_recovered_as_accepted(tmp_path, monkeypatch) -> None:
+    from fitcv.cv_workflow import runtime
+
+    monkeypatch.setattr(runtime, "_prompt_values", lambda *_args, **_kwargs: {"required_sections": ["Experience"]})
+
+    def invoke(prompt_id, _state, _config, **_kwargs):
+        if prompt_id.endswith("validate.v1"):
+            return {"verdict": "PASS", "corrections": [], "warnings": []}
+        if prompt_id.endswith("compose.v1"):
+            return {"text": "# Candidate\n\n## Summary\nGrounded."}
+        return {"text": "# Review\n\nJob requirements."}
+
+    monkeypatch.setattr(runtime, "_invoke_agent", invoke)
+    original_build = runtime.build_runtime_workflow
+
+    class FailAfterGraph:
+        def __init__(self, graph):
+            self.graph = graph
+
+        def invoke(self, state, *, config):
+            result = self.graph.invoke(state, config=config)
+            assert result["check_errors"] == ["missing_required_section:Experience"]
+            raise runtime.CvWorkflowTechnicalError("post-validator:temporary_failure")
+
+    monkeypatch.setattr(
+        runtime,
+        "build_runtime_workflow",
+        lambda *args, **kwargs: FailAfterGraph(original_build(*args, **kwargs)),
+    )
+    result = runtime.run_cv_workflow(
+        job={"job_id": "invalid-pass-checkpoint", "title": "Analyst", "description": "Build reports."},
+        profile={}, config={"cv": {"workflow": {"max_rounds": 1}}}, artifact_dir=tmp_path,
+    )
+
+    assert result["outcome"] == "review_required"
+    assert "missing_required_section:Experience" in result["cv_markdown"]
+
+
+def test_optional_pdf_read_failure_returns_no_pdf_without_raising(tmp_path, monkeypatch) -> None:
+    from fitcv.cv_workflow.runtime import read_optional_pdf_artifact
+
+    pdf_path = tmp_path / "unreadable.pdf"
+    pdf_path.write_bytes(b"%PDF-1.7")
+    original_read_bytes = Path.read_bytes
+
+    def fail_pdf_read(path: Path) -> bytes:
+        if path == pdf_path:
+            raise PermissionError("PDF is temporarily unavailable")
+        return original_read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", fail_pdf_read)
+
+    assert read_optional_pdf_artifact(str(pdf_path)) is None
+
+
 
 def test_terminal_artifact_reuse_checks_identity_and_markdown_integrity(tmp_path, monkeypatch) -> None:
     import hashlib
@@ -1044,6 +1131,7 @@ def test_mycvs_workflow_derives_required_sections_from_profile(tmp_path, monkeyp
     ]
 
 
+@pytest.mark.render_acceptance
 def test_mycvs_render_proof_resolves_template_sha256_outside_repository_cwd(tmp_path, monkeypatch) -> None:
     import hashlib
     from pathlib import Path

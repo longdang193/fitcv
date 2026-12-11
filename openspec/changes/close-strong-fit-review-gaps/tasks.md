@@ -59,5 +59,6 @@
 - [x] F7 Avoid ranking preparation work and serialization for evidence that cannot fit the final 25,000-character request; preserve relevant candidate and job context before optional evidence and preserve canonical evidence for CV Generation.
 - [x] F8 Run the focused regression suites and strict OpenSpec validation for these corrections; record runtime-only live-probe blockers without repeating provider-backed execution.
 - [x] F9 Allow explicit manual CV recovery for suitable unscored jobs with authoritative identity and usable source context; preserve unavailable score/rank and do not fabricate Ranking or automatic-admission records. Cover API, worker, and user-visible outcomes.
+- [x] F10 Bind CV workflow failure recovery to the current input fingerprint and the same Markdown/check/verdict acceptance predicate as normal graph completion; treat PDF reads as optional at pipeline and worker persistence boundaries. Cover stale-input recovery, incomplete PASS checkpoints, unreadable PDFs, Markdown persistence without PDF proof, and classify renderer-dependent tests in the render-acceptance suite.
 
 F8 verification note: the earlier live probe stopped before Ranking because the local SQLite database lacked the `run_jobs` table. This environment-only blocker is recorded without repeating provider-backed execution.

@@ -1263,7 +1263,9 @@ def _execute_single_job_stage7(
         )
         render_acceptance = dict(generation.get("render_acceptance") or {})
         pdf_path_value = str(render_acceptance.get("artifact_pdf_path") or "").strip()
-        pdf_content = Path(pdf_path_value).read_bytes() if pdf_path_value and Path(pdf_path_value).is_file() else None
+        from fitcv.cv_workflow.runtime import read_optional_pdf_artifact
+
+        pdf_content = read_optional_pdf_artifact(pdf_path_value)
         fit_classification = str(
             analysis.get("fit_classification") or generation.get("fit_classification") or ""
         ).strip().lower()

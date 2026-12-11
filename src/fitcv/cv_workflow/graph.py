@@ -59,6 +59,18 @@ def _strings(value: Any) -> list[str]:
     return [formatted for item in value if (formatted := _format_feedback_item(item))]
 
 
+def cv_workflow_acceptance_passes(
+    check_errors: Any,
+    verdict: Any,
+    corrections: Any,
+) -> bool:
+    return (
+        not _strings(check_errors)
+        and str(verdict or "").strip().upper() == "PASS"
+        and not _strings(corrections)
+    )
+
+
 def build_cv_workflow(
     researcher: Agent,
     composer: Agent,
@@ -123,7 +135,9 @@ def build_cv_workflow(
         )
         if needs_revision and has_budget:
             return "compose"
-        if not state.get("check_errors") and state.get("verdict") == "PASS" and not state.get("corrections"):
+        if cv_workflow_acceptance_passes(
+            state.get("check_errors"), state.get("verdict"), state.get("corrections")
+        ):
             return "accept"
         return "review_required"
 

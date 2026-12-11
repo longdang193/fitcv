@@ -47,13 +47,14 @@ def test_workflow_adapter_keeps_bounded_review_diagnostics_without_validator_tex
     assert "private correction text" not in str(review)
 
 
-def test_workflow_adapter_keeps_pdf_failure_distinct_and_persistable():
+def test_workflow_adapter_keeps_accepted_markdown_when_pdf_render_fails():
     adapted = _adapt_cv_workflow_result(
         {"outcome": "accepted", "verdict": "PASS", "cv_markdown": "# CV\n", "check_errors": [], "pdf_status": "failed"},
         fit_classification="strong",
     )
 
-    assert adapted["status"] == "pdf_failed"
+    assert adapted["status"] == "accepted"
+    assert adapted["pdf_status"] == "failed"
     assert adapted["validation"]["valid"] is True
     assert adapted["structured_cv_final"] is None
     assert _is_persistable_cv_generation_result(adapted)
@@ -83,6 +84,26 @@ def test_workflow_adapter_preserves_accepted_markdown_with_verified_pdf():
     assert adapted["structured_cv_final"] is None
     assert adapted["markdown_final"] == markdown
     assert _is_persistable_cv_generation_result(adapted, config, pdf_content=pdf)
+
+
+def test_accepted_markdown_does_not_require_pdf_proof_for_persistence():
+    markdown = "# CV\n## Summary\nGrounded content\n"
+    config = {"cv": {"final_artifact_acceptance": {"enabled": True}}}
+    adapted = _adapt_cv_workflow_result(
+        {
+            "outcome": "accepted",
+            "verdict": "PASS",
+            "cv_markdown": markdown,
+            "check_errors": [],
+            "pdf_status": "failed",
+            "render_acceptance": {"render_status": "failed"},
+        },
+        fit_classification="strong",
+    )
+
+    assert adapted["status"] == "accepted"
+    assert adapted["pdf_status"] == "failed"
+    assert _is_persistable_cv_generation_result(adapted, config, pdf_content=None)
 
 
 def test_workflow_adapter_rejects_unusable_markdown_but_persists_reviewable_markdown():

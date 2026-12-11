@@ -2198,25 +2198,13 @@ def _is_persistable_cv_generation_result(
 ) -> bool:
     status = str(generation_result.get("status") or "").strip()
     if status == "accepted":
-        native_final_artifact_enabled = bool(
-            ((config or {}).get("cv") or {}).get("final_artifact_acceptance", {}).get("enabled")
-        )
-        if not native_final_artifact_enabled:
-            return True
         markdown = str(generation_result.get("markdown_final") or "")
-        return final_artifact_acceptance_passes(
-            content_acceptance=True,
-            page_fit_status=generation_result.get("page_fit_status"),
-            render_acceptance=generation_result.get("render_acceptance"),
-            content_checksum=hashlib.sha256(markdown.encode("utf-8")).hexdigest() if markdown else None,
-            artifact_bytes=pdf_content,
-            expected_renderer_identity=(
-                build_render_proof_identity(generation_result["structured_cv_final"], config)
-                if isinstance(generation_result.get("structured_cv_final"), dict) and isinstance(config, dict)
-                else build_markdown_render_proof_identity(markdown, config)
-                if generation_result.get("markdown_native") is True and isinstance(config, dict)
-                else None
-            ),
+        validation = generation_result.get("validation")
+        return (
+            _has_usable_cv_content(markdown)
+            and isinstance(validation, dict)
+            and validation.get("valid") is not False
+            and not list(validation.get("missing_sections") or [])
         )
     if status not in {CV_GENERATION_REVIEW_REQUIRED_STATUS, CV_GENERATION_PDF_FAILED_STATUS, "not_validated"}:
         return False
@@ -5739,11 +5727,9 @@ def run_pipeline(
             )
             render_acceptance = dict(generation_result.get("render_acceptance") or {})
             pdf_path = str(render_acceptance.get("artifact_pdf_path") or "").strip()
-            if pdf_path and os.path.isfile(pdf_path):
-                with open(pdf_path, "rb") as pdf_file:
-                    pdf_content = pdf_file.read()
-            else:
-                pdf_content = None
+            from fitcv.cv_workflow.runtime import read_optional_pdf_artifact
+
+            pdf_content = read_optional_pdf_artifact(pdf_path)
             _emit_cv_generation_invoked_event(
                 state=generation_state,
                 cv_generation_model_value=_resolved_cv_generation_model(
