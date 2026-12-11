@@ -21222,6 +21222,15 @@ def test_local_busy_run_submission_does_not_persist_a_run(
     monkeypatch.setattr(local_app, "get_local_job_executor", lambda: executor)
     jobs_file = tmp_path / "jobs.json"
     jobs_file.write_text(json.dumps([_valid_fitcv_job()]), encoding="utf-8")
+    projection_paths: list[Path] = []
+
+    def materialize_projection(run_id: str, artifact: object) -> str:
+        projection = tmp_path / f"{run_id}_jobs.json"
+        projection.write_text(str(getattr(artifact, "json_text")), encoding="utf-8")
+        projection_paths.append(projection)
+        return str(projection)
+
+    monkeypatch.setattr("fitcv_cp.app._materialize_run_jobs_projection", materialize_projection)
     profile_path = tmp_path / "profile.yaml"
     profile_path.write_text(_minimal_valid_profile_yaml(), encoding="utf-8")
     monkeypatch.setattr("fitcv_cp.app.load_active_settings", lambda: {})
@@ -21249,6 +21258,28 @@ def test_local_busy_run_submission_does_not_persist_a_run(
 
     assert response.status_code == 409
     assert app.state.run_store.list_runs(limit=20, include_archived=True) == []
+    assert len(projection_paths) == 1
+    assert not projection_paths[0].exists()
+
+
+def test_run_list_and_detail_sqlite_read_failures_are_structured_retryable_errors() -> None:
+    app = _app()
+    client = TestClient(app)
+
+    def fail_read(*_args: object, **_kwargs: object) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    app.state.run_store.query_runs_fn = fail_read
+    list_response = client.get("/runs")
+    assert list_response.status_code == 503
+    assert list_response.json()["error"]["code"] == "run_storage_unavailable"
+    assert list_response.json()["error"]["retryable"] is True
+
+    app.state.run_store.get_run_detail_fn = fail_read
+    detail_response = client.get("/runs/run-read-failure")
+    assert detail_response.status_code == 503
+    assert detail_response.json()["error"]["code"] == "run_storage_unavailable"
+    assert detail_response.json()["error"]["retryable"] is True
 
 
 def test_local_accepted_upload_is_visible_in_runs_and_run_detail(

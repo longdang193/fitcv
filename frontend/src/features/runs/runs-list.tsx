@@ -822,6 +822,9 @@ export const RunsListPage: React.FC<RunsListPageProps> = ({
         open={isNewRunOpen}
         onClose={() => setIsNewRunOpen(false)}
         initialScanIds={initialScanIds}
+        onCheckRuns={() => {
+          void loadRuns(true);
+        }}
         onSuccess={(runId) => {
           setIsNewRunOpen(false);
           onSelectRun(runId);

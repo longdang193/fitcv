@@ -100,6 +100,16 @@ export function validateRunDetailPayload(
   if (candidate.input !== undefined && candidate.input !== null && !isRecord(candidate.input)) {
     throw new Error("Invalid run details response.");
   }
+  const debugBundle = candidate.debug_bundle;
+  if (
+    debugBundle !== undefined &&
+    debugBundle !== null &&
+    (!isRecord(debugBundle) ||
+      typeof debugBundle.run_id !== "string" ||
+      !["available", "not_ready", "unavailable"].includes(String(debugBundle.status)))
+  ) {
+    throw new Error("Invalid run details response.");
+  }
   return candidate as unknown as PipelineRunResource;
 }
 
@@ -179,7 +189,15 @@ export async function fetchRuns(params?: {
   const path = `/runs${qs ? `?${qs}` : ""}`;
   const res = await apiClient.get<any>(path);
   const payload = isRecord(res.data) ? res.data : null;
-  if (!payload || !Array.isArray(payload.data) || !payload.data.every(isRecord)) {
+  if (!payload || !Array.isArray(payload.data) || !payload.data.every((item) => {
+    if (!isRecord(item)) return false;
+    try {
+      validateRunDetailPayload(item);
+      return true;
+    } catch {
+      return false;
+    }
+  })) {
     throw new Error("Invalid runs response.");
   }
   const page = readPage(payload);

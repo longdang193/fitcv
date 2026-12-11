@@ -14,8 +14,8 @@ The system SHALL allow run-list and existing-run read requests when their persis
 - **THEN** the API returns its normal successful data response without an onboarding redirect or readiness error
 
 #### Scenario: Persisted run storage is unavailable
-- **WHEN** a run-list or existing-run read cannot be served because its required storage is unavailable
-- **THEN** the API returns the existing structured error response and does not substitute onboarding HTML
+- **WHEN** a run-list or existing-run detail read cannot be served because SQLite storage is unavailable or locked
+- **THEN** the API returns a structured, retryable storage error and does not substitute onboarding HTML or a generic server error
 
 #### Scenario: Requested run does not exist
 - **WHEN** a client requests a run identifier that does not exist in available storage
@@ -27,6 +27,10 @@ The system SHALL handle unavailable, redirected, malformed, or incomplete run-de
 #### Scenario: Run detail response cannot be used
 - **WHEN** loading a run returns a network error, non-JSON response, or missing required fields
 - **THEN** the page settles loading, shows an actionable error, and provides an explicit Retry action
+
+#### Scenario: Malformed list or detail payload
+- **WHEN** a successful HTTP response contains a run row or nested display metadata with an invalid shape
+- **THEN** the API boundary rejects that payload and the page shows its recoverable load error instead of rendering malformed data
 
 #### Scenario: Retry after a transient detail failure
 - **WHEN** the user retries and the run API becomes available
@@ -52,7 +56,7 @@ Only an accepted local submission SHALL enter the persisted pipeline-run lifecyc
 
 #### Scenario: Submit while another local run is active
 - **WHEN** a user submits while the single local executor is busy
-- **THEN** the request receives the existing machine-readable busy error, no run record is created for the rejected submission, and the active run is not changed by the rejection
+- **THEN** the request receives the existing machine-readable busy error, no run record or unpersisted jobs projection is left for the rejected submission, and the active run is not changed by the rejection
 
 #### Scenario: Two submissions compete for an available executor
 - **WHEN** two submissions reach local admission while the executor is initially available
@@ -80,6 +84,10 @@ The system SHALL settle uncertain launch requests without automatic resubmission
 - **WHEN** the client loses the response after a launch request may have reached the server
 - **THEN** the UI settles its pending state, explains that acceptance could not be confirmed, directs the user to check Runs before any deliberate retry, and does not automatically resubmit
 
+#### Scenario: Check Runs after an uncertain launch
+- **WHEN** the user chooses Check Runs, including while already on the default Runs route with no active rows
+- **THEN** the dialog closes and the current Runs query is explicitly refreshed so an accepted submission can appear without relying on route navigation or active-run polling
+
 ### Requirement: Run submission explains its effect and progress
 The system SHALL explain the selected inputs and single-slot admission behavior and provide visible feedback while a launch request is pending.
 
@@ -97,6 +105,10 @@ The system SHALL preserve the existing run-list response semantics for bounded p
 #### Scenario: Load a paginated Runs page
 - **WHEN** the client requests a Runs page with filters and pagination
 - **THEN** the response preserves existing filtering, ordering, pagination, status, counts, and required summary metadata for the requested page
+
+#### Scenario: Preserve legacy debug-bundle availability
+- **WHEN** a persisted run contains debug evidence under the legacy `stage_artifacts_json` compatibility field
+- **THEN** the optimized Runs summary continues to report its debug bundle as available
 
 ### Requirement: Runs-list requests remain recoverable
 The system SHALL settle failed initial and refresh requests and keep displayed data associated with its exact query and page identity.

@@ -12849,6 +12849,7 @@ def query_runs(
             OR length(trim(COALESCE(json_extract(p.compatibility_json, '$.effective_settings_json'), ''))) > 0
             OR length(trim(COALESCE(json_extract(p.compatibility_json, '$.cv_generation_debug_json'), ''))) > 0
             OR length(trim(COALESCE(json_extract(p.compatibility_json, '$.stage_transition_artifacts_json'), ''))) > 0
+            OR length(trim(COALESCE(json_extract(p.compatibility_json, '$.stage_artifacts_json'), ''))) > 0
             THEN 1 ELSE 0
         END AS debug_bundle_available,
         i.original_filename AS input_original_filename,

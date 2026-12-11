@@ -130,6 +130,7 @@ export interface NewRunDialogProps {
   open: boolean;
   onClose: () => void;
   onSuccess: (runId: string) => void;
+  onCheckRuns?: () => void;
   initialScanIds?: string[];
 }
 
@@ -139,6 +140,7 @@ export const NewRunDialog: React.FC<NewRunDialogProps> = ({
   open,
   onClose,
   onSuccess,
+  onCheckRuns,
   initialScanIds = EMPTY_SCAN_IDS,
 }) => {
   // Profiles
@@ -449,6 +451,7 @@ export const NewRunDialog: React.FC<NewRunDialogProps> = ({
                     <a
                       href="#/runs"
                       onClick={() => {
+                        onCheckRuns?.();
                         onClose();
                       }}
                     >

@@ -39,6 +39,10 @@ FitCV Local uses one in-process executor. Its onboarding middleware permits the 
 
    *Alternative considered:* require removal of particular data reads or an optimization regardless of the measured cause. Rejected because it may alter useful response semantics or create speculative complexity.
 
+6. **Keep recovery and compatibility at existing boundaries.** Translate SQLite errors from Runs list/detail reads into the existing structured retryable API envelope. Remove the staged jobs projection only when local admission rejects before persistence. Refresh the current Runs query from the existing Check Runs action, validate list/detail response shapes before rendering, and include the legacy stage-artifact alias in the existing summary availability query.
+
+   *Alternative considered:* add a new retry service, state layer, or broader response framework. Rejected because these failures can be handled by the existing API, request callback, SQLite projection, and error state.
+
 ## Local Measurement Evidence
 
 On 2026-12-11, the existing paginated Runs-list query was measured against the actual local SQLite database, which contained two persisted runs, with `page_size=100` and `date_range=all`. Before the projection change, three direct `query_runs` calls took 2.125–2.175 seconds (median 2.161 seconds). A profile attributed about 1.34 seconds of a 1.96-second profiled call to hydrating compatibility JSON into full pipeline models, including parsing 868 JSON nodes; fetching the rows itself accounted for about 0.476 seconds. After changing only the list projection to select its summary fields, three calls took 0.554–0.569 seconds (median 0.567 seconds), about 74% below the measured median. The same updated code through FastAPI `TestClient` returned in 0.641–0.802 seconds.

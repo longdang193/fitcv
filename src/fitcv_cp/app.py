@@ -7360,6 +7360,16 @@ class ApiError(Exception):
         super().__init__(message)
 
 
+def _run_storage_unavailable() -> ApiError:
+    return ApiError(
+        503,
+        "run_storage_unavailable",
+        "Run data could not be loaded from local storage.",
+        retryable=True,
+        action="Check local storage and retry.",
+    )
+
+
 def _data_response(data: Any) -> dict[str, Any]:
     return {"data": data}
 
@@ -10142,6 +10152,14 @@ def create_app(
         run_store = app.state.run_store
         run_persisted = False
 
+        def discard_unpersisted_jobs_projection() -> None:
+            if run_persisted:
+                return
+            try:
+                Path(jobs_path).unlink(missing_ok=True)
+            except OSError:
+                logger.warning("failed to remove unpersisted Run jobs projection: %s", jobs_path)
+
         def persist_run() -> None:
             nonlocal run_persisted
             if (
@@ -10206,9 +10224,10 @@ def create_app(
                     queue_job_id=f"run:{run_id}",
                 )
         except HTTPException as exc:
-            if not run_persisted or (
-                exc.status_code == 409 and "already running a job" in str(exc.detail)
-            ):
+            if not run_persisted:
+                discard_unpersisted_jobs_projection()
+                raise
+            if exc.status_code == 409 and "already running a job" in str(exc.detail):
                 raise
             update_run_status(
                 run_id,
@@ -10228,6 +10247,7 @@ def create_app(
             ) from exc
         except Exception as exc:
             if not run_persisted:
+                discard_unpersisted_jobs_projection()
                 raise
             update_run_status(
                 run_id,
@@ -12506,10 +12526,14 @@ def create_app(
                 action="Fix highlighted fields and retry.",
             )
         store = _resolve_run_store()
-        result = store.query_runs(
-            view=view, search=search, page=page, page_size=page_size,
-            date_range=date_range, timezone=timezone,
-        )
+        try:
+            result = store.query_runs(
+                view=view, search=search, page=page, page_size=page_size,
+                date_range=date_range, timezone=timezone,
+            )
+        except sqlite3.Error as exc:
+            logger.exception("SQLite read failed while loading Runs")
+            raise _run_storage_unavailable() from exc
         resources: list[dict[str, Any]] = []
         for run in result.get("items", []):
             if isinstance(run, PipelineRun):
@@ -12636,7 +12660,11 @@ def create_app(
     @app.get("/runs/{run_id}")
     def get_run_detail(run_id: str) -> dict:
         store = _resolve_run_store()
-        detail = store.get_run_detail(run_id)
+        try:
+            detail = store.get_run_detail(run_id)
+        except sqlite3.Error as exc:
+            logger.exception("SQLite read failed while loading Run details")
+            raise _run_storage_unavailable() from exc
         if detail is None:
             raise ApiError(
                 404,

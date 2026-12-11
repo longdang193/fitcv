@@ -212,7 +212,17 @@ describe("runs feature route and api slice", () => {
   it("normalizes canonical nested pagination for runs", async () => {
     vi.spyOn(apiClient, "get").mockResolvedValueOnce({
       data: {
-        data: [{ run_id: "run-1" }],
+        data: [{
+          run_id: "run-1",
+          backend_status: "succeeded",
+          display_status: "Succeeded",
+          created_at: "2026-09-04T00:00:00Z",
+          counts: { total: 0, passed: 0, rejected: 0, cvs_generated: 0 },
+          progress: { completed: 0, total: 0 },
+          capabilities: {
+            inspect: true, cancel: false, archive: true, unarchive: false, delete: false, export: true,
+          },
+        }],
         page: { number: 2, size: 20, total_items: 21, total_pages: 2 },
         meta: { active_count: 21, archived_count: 0, view: "active", search: "", server_time: "2026-09-04T00:00:00Z" },
       },
@@ -224,6 +234,25 @@ describe("runs feature route and api slice", () => {
     expect(result.page_size).toBe(20);
     expect(result.total_items).toBe(21);
     expect(result.total_pages).toBe(2);
+  });
+
+  it("rejects malformed run rows before the list can render them", async () => {
+    vi.spyOn(apiClient, "get").mockResolvedValueOnce({
+      data: {
+        data: [{
+          run_id: "run-malformed",
+          backend_status: "running",
+          display_status: "Running",
+          created_at: "2026-09-04T00:00:00Z",
+          counts: { total: 0, passed: 0, rejected: 0, cvs_generated: 0 },
+          progress: { completed: 0, total: 0 },
+        }],
+        page: { number: 1, size: 20, total_items: 1, total_pages: 1 },
+      },
+      status: 200,
+    } as any);
+
+    await expect(fetchRuns()).rejects.toThrow("Invalid runs response.");
   });
 
   it("fetches single run detail", async () => {
@@ -261,6 +290,28 @@ describe("runs feature route and api slice", () => {
     expect(getSpy).toHaveBeenCalledWith("/runs/run-002");
     expect(res.run_id).toBe("run-002");
     expect(res.stages?.length).toBe(5);
+  });
+
+  it("rejects malformed optional detail metadata instead of passing it to rendering", async () => {
+    vi.spyOn(apiClient, "get").mockResolvedValueOnce({
+      data: {
+        data: {
+          run_id: "run-bad-detail",
+          backend_status: "succeeded",
+          display_status: "Succeeded",
+          created_at: "2026-09-04T00:00:00Z",
+          counts: { total: 0, passed: 0, rejected: 0, cvs_generated: 0 },
+          progress: { completed: 0, total: 0 },
+          capabilities: {
+            inspect: true, cancel: false, archive: true, unarchive: false, delete: false, export: true,
+          },
+          debug_bundle: { run_id: "run-bad-detail", status: "unexpected" },
+        },
+      },
+      status: 200,
+    } as any);
+
+    await expect(fetchRun("run-bad-detail")).rejects.toThrow("Invalid run details response.");
   });
 
   it("fetches run stages endpoint", async () => {

@@ -1104,6 +1104,7 @@ describe("NewRunDialog candidate profile loading and submission", () => {
     const container = setupDom();
     const onSuccess = vi.fn();
     const onClose = vi.fn();
+    const onCheckRuns = vi.fn();
 
     vi.spyOn(apiClient, "get").mockResolvedValueOnce({
       status: 200,
@@ -1137,6 +1138,7 @@ describe("NewRunDialog candidate profile loading and submission", () => {
           open: true,
           onClose,
           onSuccess,
+          onCheckRuns,
           initialScanIds: ["scan-1"],
         })
       );
@@ -1178,5 +1180,13 @@ describe("NewRunDialog candidate profile loading and submission", () => {
     expect(onSuccess).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();
     expect(findButtonByText(container, "Launch Run")?.disabled).toBe(false);
+
+    const checkRunsLink = container.querySelectorAll("a").find((link) => link.textContent === "Check Runs");
+    expect(checkRunsLink).toBeDefined();
+    await act(async () => {
+      checkRunsLink!.dispatchEvent({ type: "click", bubbles: true });
+    });
+    expect(onCheckRuns).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });
