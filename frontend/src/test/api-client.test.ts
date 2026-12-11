@@ -1,5 +1,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { apiClient, ApiClientError, getApiErrorMessage } from "../lib/api-client";
+import {
+  apiClient,
+  ApiClientError,
+  buildApiErrorDiagnostics,
+  getApiErrorMessage,
+} from "../lib/api-client";
 
 describe("api-client", () => {
   const originalFetch = globalThis.fetch;
@@ -155,5 +160,45 @@ describe("api-client", () => {
       name: "ApiClientError",
       code: "invalid_json_response",
     });
+  });
+
+  it("distinguishes Runs HTTP, response-format, and transport failures without query data", async () => {
+    globalThis.fetch = vi.fn().mockResolvedValueOnce({
+      ok: false,
+      status: 500,
+      statusText: "Internal Server Error",
+      headers: new Headers({ "content-type": "application/json" }),
+      json: async () => ({ error: { code: "run_reconciliation_failed", message: "Failed" } }),
+    });
+    let httpError: unknown;
+    try {
+      await apiClient.get("/runs?search=private-value");
+    } catch (error) {
+      httpError = error;
+    }
+    expect(buildApiErrorDiagnostics(httpError, { method: "GET", path: "/runs?search=private-value" })).toMatchObject({
+      kind: "http_error",
+      method: "GET",
+      path: "/runs",
+      status: 500,
+      code: "run_reconciliation_failed",
+    });
+
+    const responseError = new ApiClientError(200, "unexpected_redirect", "Unexpected HTML", undefined, undefined, undefined, undefined, "/runs?search=private-value", "GET", "2026-12-11T12:00:00.000Z");
+    expect(buildApiErrorDiagnostics(responseError, { method: "GET", path: "/runs" })).toMatchObject({
+      kind: "response_error",
+      status: 200,
+      code: "unexpected_redirect",
+      path: "/runs",
+    });
+
+    const networkError = new TypeError("Failed to fetch");
+    expect(buildApiErrorDiagnostics(networkError, { method: "GET", path: "/runs" })).toMatchObject({
+      kind: "network_error",
+      method: "GET",
+      path: "/runs",
+    });
+    expect(buildApiErrorDiagnostics(new TypeError("Cannot read property x"), { method: "GET", path: "/runs" }).kind).toBe("client_error");
+    expect(JSON.stringify(buildApiErrorDiagnostics(httpError, { method: "GET", path: "/runs?search=private-value" }))).not.toContain("private-value");
   });
 });

@@ -21,6 +21,34 @@ export interface ApiErrorPayload {
   };
 }
 
+export type ApiErrorKind = "http_error" | "network_error" | "response_error" | "client_error";
+
+export interface ApiErrorDiagnostics {
+  kind: ApiErrorKind;
+  method: string;
+  path: string;
+  occurredAt: string;
+  status?: number;
+  code?: string;
+}
+
+export function sanitizeRequestPath(path: string): string {
+  const withoutHash = path.trim().split("#", 1)[0] ?? "";
+  const withoutQuery = withoutHash.split("?", 1)[0] ?? "";
+  let pathname = withoutQuery;
+  if (/^https?:\/\//i.test(withoutQuery)) {
+    try {
+      pathname = new URL(withoutQuery).pathname;
+    } catch {
+      return "/";
+    }
+  }
+  return (pathname || "/").replace(
+    /(^|\/)[0-9a-f]{8}-[0-9a-f-]{27,}(?=\/|$)/gi,
+    "$1[id]"
+  );
+}
+
 export class ApiClientError extends Error {
   public readonly status: number;
   public readonly code: string;
@@ -28,6 +56,9 @@ export class ApiClientError extends Error {
   public readonly fieldErrors?: FieldError[];
   public readonly details?: unknown;
   public readonly retryable?: boolean;
+  public readonly path?: string;
+  public readonly method?: string;
+  public readonly occurredAt?: string;
 
   constructor(
     status: number,
@@ -36,7 +67,10 @@ export class ApiClientError extends Error {
     action?: string,
     fieldErrors?: FieldError[],
     details?: unknown,
-    retryable?: boolean
+    retryable?: boolean,
+    path?: string,
+    method?: string,
+    occurredAt?: string
   ) {
     super(message);
     this.name = "ApiClientError";
@@ -50,7 +84,50 @@ export class ApiClientError extends Error {
         ? (details as { retryable: boolean }).retryable
         : undefined
     );
+    this.path = path ? sanitizeRequestPath(path) : undefined;
+    this.method = method?.toUpperCase();
+    this.occurredAt = occurredAt;
   }
+}
+
+const NETWORK_ERROR_PATTERN =
+  /failed to fetch|networkerror|network request failed|load failed|fetch failed|econnrefused|econnreset|err_connection|proxy/i;
+
+function isNetworkFetchError(error: unknown): boolean {
+  return error instanceof Error && NETWORK_ERROR_PATTERN.test(error.message);
+}
+
+export function buildApiErrorDiagnostics(
+  error: unknown,
+  fallback: { method: string; path: string },
+  occurredAt = new Date().toISOString()
+): ApiErrorDiagnostics {
+  const apiError = error instanceof ApiClientError ? error : undefined;
+  const path = sanitizeRequestPath(apiError?.path || fallback.path);
+  const method = (apiError?.method || fallback.method || "GET").toUpperCase();
+  const timestamp = apiError?.occurredAt || occurredAt;
+
+  if (apiError && apiError.status >= 400) {
+    return {
+      kind: "http_error",
+      method,
+      path,
+      occurredAt: timestamp,
+      status: apiError.status,
+      ...(apiError.code.trim() ? { code: apiError.code.trim() } : {}),
+    };
+  }
+  if (isNetworkFetchError(error)) {
+    return { kind: "network_error", method, path, occurredAt: timestamp };
+  }
+  return {
+    kind: apiError ? "response_error" : "client_error",
+    method,
+    path,
+    occurredAt: timestamp,
+    ...(apiError && Number.isFinite(apiError.status) ? { status: apiError.status } : {}),
+    ...(apiError?.code.trim() ? { code: apiError.code.trim() } : {}),
+  };
 }
 
 export function getApiErrorMessage(error: unknown, fallback: string): string {
@@ -103,11 +180,24 @@ async function throwResponseError(
     fallbackCode?: string;
     fallbackMessage?: string;
     allowRawText?: boolean;
+    requestPath?: string;
+    requestMethod?: string;
   } = {}
 ): Promise<never> {
-  const { fallbackCode, fallbackMessage, allowRawText = true } = options;
+  const {
+    fallbackCode,
+    fallbackMessage,
+    allowRawText = true,
+    requestPath,
+    requestMethod,
+  } = options;
   let errorCode = fallbackCode || `http_${response.status}`;
-  let errorMessage = fallbackMessage || response.statusText || `Request failed with status ${response.status}`;
+  const statusText = response.statusText.trim();
+  let errorMessage = fallbackMessage || (
+    statusText && statusText.toLowerCase() !== "ok"
+      ? statusText
+      : `Request failed with status ${response.status}`
+  );
   let action: string | undefined;
   let fieldErrors: FieldError[] | undefined;
   let details: unknown;
@@ -129,7 +219,7 @@ async function throwResponseError(
       }
     } else if (allowRawText) {
       const text = await response.text();
-      if (text) {
+      if (text.trim() && text.trim().toLowerCase() !== "ok") {
         errorMessage = text;
       }
     }
@@ -137,17 +227,30 @@ async function throwResponseError(
     // Body parse failure; retain fallback message
   }
 
-  throw new ApiClientError(response.status, errorCode, errorMessage, action, fieldErrors, details, retryable);
+  throw new ApiClientError(
+    response.status,
+    errorCode,
+    errorMessage,
+    action,
+    fieldErrors,
+    details,
+    retryable,
+    requestPath,
+    requestMethod,
+    new Date().toISOString()
+  );
 }
 
 async function handleResponse<T>(
   response: Response,
-  expectsJson = true
+  expectsJson = true,
+  requestPath?: string,
+  requestMethod?: string
 ): Promise<ApiResponse<T>> {
   const etag = response.headers.get("ETag");
 
   if (!response.ok) {
-    return throwResponseError(response);
+    return throwResponseError(response, { requestPath, requestMethod });
   }
 
   // 204 No Content
@@ -164,7 +267,14 @@ async function handleResponse<T>(
       throw new ApiClientError(
         response.status,
         "invalid_json_response",
-        "Server returned malformed JSON."
+        "Server returned malformed JSON.",
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        requestPath,
+        requestMethod,
+        new Date().toISOString()
       );
     }
   }
@@ -175,7 +285,14 @@ async function handleResponse<T>(
       response.redirected ? "unexpected_redirect" : "invalid_response_format",
       response.redirected
         ? "Request was redirected to an unexpected non-JSON page."
-        : "Server returned a non-JSON response."
+        : "Server returned a non-JSON response.",
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      requestPath,
+      requestMethod,
+      new Date().toISOString()
     );
   }
 
@@ -231,7 +348,7 @@ export async function apiRequest<T = unknown>(
   };
 
   const response = await fetch(path, fetchOptions);
-  return handleResponse<T>(response, expectsJson);
+  return handleResponse<T>(response, expectsJson, path, String(rest.method || "GET"));
 }
 
 export const apiClient = {

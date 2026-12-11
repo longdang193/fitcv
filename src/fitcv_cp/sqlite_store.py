@@ -194,6 +194,14 @@ class DatabaseSchemaIncompatibleError(RuntimeError):
             f"Database schema is incompatible: found version {found_version}, expected {CONTROL_PLANE_SCHEMA_VERSION}."
         )
 
+
+class UnsupportedPersistedRunValueError(ValueError):
+    def __init__(self, *, run_id: str, field: str) -> None:
+        self.run_id = run_id
+        self.field = field
+        super().__init__(f"Unsupported persisted run value for {field} (run_id={run_id})")
+
+
 class SynonymPolicyRevisionConflict(RuntimeError):
     pass
 
@@ -12934,7 +12942,13 @@ def query_runs(
         }
 
     def list_projection(row: sqlite3.Row) -> dict[str, Any] | None:
-        status = RunStatus(str(row["backend_status"]))
+        try:
+            status = RunStatus(str(row["backend_status"]))
+        except ValueError:
+            raise UnsupportedPersistedRunValueError(
+                run_id=str(row["run_id"]),
+                field="pipeline_runs.backend_status",
+            ) from None
         created_at = _parse_dt(row["created_at"]) or datetime.datetime.now(datetime.timezone.utc)
         started_at = _parse_dt(row["started_at"])
         finished_at = _parse_dt(row["finished_at"])
@@ -14018,9 +14032,19 @@ def _job_result_bucket(
     run_job_id: str,
     evidence: dict[str, Any],
     usable_cv_job_ids: set[str],
+    run_id: str | None = None,
 ) -> ResultBucket | None:
+    try:
+        stage_status = JobStageStatus(status)
+    except ValueError:
+        if run_id is None:
+            raise
+        raise UnsupportedPersistedRunValueError(
+            run_id=run_id,
+            field="run_job_stage_results.status",
+        ) from None
     return result_bucket_for_job_stage(
-        JobStageStatus(status),
+        stage_status,
         has_usable_output=run_job_id in usable_cv_job_ids,
         skip_is_terminal_rejection=bool(evidence.get("skip_is_terminal_rejection")),
     )
@@ -14047,6 +14071,7 @@ def _recomputed_terminal_counts(
             run_job_id=str(row["run_job_id"]),
             evidence=_json_dict(row["evidence_json"]),
             usable_cv_job_ids=usable_cv_job_ids,
+            run_id=run_id,
         )
         if bucket is not None:
             counts[bucket.value] += 1

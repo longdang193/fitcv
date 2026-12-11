@@ -7,9 +7,10 @@ import {
   buildRunsQueryKey,
   RunsPollingCoordinator,
   isRunTerminal,
+  formatRunsErrorDiagnostics,
 } from "../features/runs/runs-list";
 import { PipelineRunResource, RunBackendStatus } from "../features/runs/types";
-import { apiClient } from "../lib/api-client";
+import { apiClient, ApiClientError } from "../lib/api-client";
 import runsListSource from "../features/runs/runs-list.tsx?raw";
 
 function createRunsMountedDom() {
@@ -203,6 +204,17 @@ function createMockRun(runId: string, status: RunBackendStatus): PipelineRunReso
 }
 
 describe("Runs List Polling and Query Identity", () => {
+  it("formats safe request diagnostics for the Runs list", () => {
+    expect(formatRunsErrorDiagnostics({
+      kind: "http_error",
+      method: "GET",
+      path: "/runs",
+      occurredAt: "2026-12-11T12:00:00.000Z",
+      status: 500,
+      code: "run_reconciliation_failed",
+    })).toContain("GET /runs · HTTP error response · HTTP 500 · Code: run_reconciliation_failed");
+  });
+
   beforeEach(() => {
     vi.restoreAllMocks();
   });
@@ -669,7 +681,7 @@ describe("Runs List Polling and Query Identity", () => {
         const parsed = new URL(url, "http://localhost");
         const pageParam = Number(parsed.searchParams.get("page") || "1");
         if (pageParam === 1) {
-          if (failPage1Initial) throw new Error("Initial runs load failed");
+          if (failPage1Initial) throw new ApiClientError(500, "run_reconciliation_failed", "Initial runs load failed");
           if (failPage1Poll) throw new Error("Same-query refresh failed");
           return {
             data: {
@@ -713,6 +725,7 @@ describe("Runs List Polling and Query Identity", () => {
       expect(container.querySelector(".loading-state")).toBeNull();
       expect(container.textContent).not.toContain("No active runs found");
       expect(container.textContent).toContain("Initial runs load failed");
+      expect(container.textContent).toContain("GET /runs · HTTP error response · HTTP 500 · Code: run_reconciliation_failed");
       const initialRetryBtn = container
         .querySelectorAll("button")
         .find((b: any) => b.textContent.trim() === "Retry");

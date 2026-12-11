@@ -11,7 +11,11 @@ import {
   ErrorState,
   Dialog,
 } from "../../components";
-import { getApiErrorMessage } from "../../lib/api-client";
+import {
+  ApiErrorDiagnostics,
+  buildApiErrorDiagnostics,
+  getApiErrorMessage,
+} from "../../lib/api-client";
 import { formatIdentifier, formatTimestamp } from "../../lib/format";
 import {
   fetchRuns as fetchRunsApi,
@@ -252,6 +256,22 @@ export function isDistinctStatusDetail(detail: string | null | undefined, label:
   return Boolean(normalizedDetail && normalizedDetail !== label.trim().toLocaleLowerCase());
 }
 
+export function formatRunsErrorDiagnostics(diagnostics: ApiErrorDiagnostics): string {
+  const kindLabel =
+    diagnostics.kind === "http_error"
+      ? "HTTP error response"
+      : diagnostics.kind === "network_error"
+        ? "Network / proxy failure"
+        : diagnostics.kind === "response_error"
+          ? "Unexpected response"
+          : "Client error";
+  const parts = [`${diagnostics.method} ${diagnostics.path}`, kindLabel];
+  if (diagnostics.status !== undefined) parts.push(`HTTP ${diagnostics.status}`);
+  if (diagnostics.code) parts.push(`Code: ${diagnostics.code}`);
+  parts.push(`Time: ${diagnostics.occurredAt}`);
+  return parts.join(" · ");
+}
+
 export const RunsListPage: React.FC<RunsListPageProps> = ({
   onSelectRun,
   view,
@@ -268,6 +288,7 @@ export const RunsListPage: React.FC<RunsListPageProps> = ({
   const [runs, setRuns] = useState<PipelineRunResource[]>([]);
   const [loading, setLoading] = useState(initialLoading);
   const [error, setError] = useState<string | null>(null);
+  const [errorDiagnostics, setErrorDiagnostics] = useState<ApiErrorDiagnostics | null>(null);
   const [search, setSearch] = useState("");
   const [activeSearch, setActiveSearch] = useState("");
   const [totalItems, setTotalItems] = useState(0);
@@ -336,9 +357,11 @@ export const RunsListPage: React.FC<RunsListPageProps> = ({
           setSelectedRunIds(new Set());
           setLoading(true);
           setError(null);
+          setErrorDiagnostics(null);
         } else if (showLoading) {
           setLoading(true);
           setError(null);
+          setErrorDiagnostics(null);
         }
       },
       onResponse: (data, { queryKey }) => {
@@ -348,6 +371,7 @@ export const RunsListPage: React.FC<RunsListPageProps> = ({
         setRuns(res.data || []);
         setTotalItems(res.total_items || 0);
         setError(null);
+        setErrorDiagnostics(null);
         if (res.meta) {
           if (typeof res.meta.active_count === "number") setActiveCount(res.meta.active_count);
           if (typeof res.meta.archived_count === "number") setArchivedCount(res.meta.archived_count);
@@ -361,6 +385,9 @@ export const RunsListPage: React.FC<RunsListPageProps> = ({
           setRuns([]);
           setTotalItems(0);
         }
+        const diagnostics = buildApiErrorDiagnostics(err, { method: "GET", path: "/runs" });
+        setErrorDiagnostics(diagnostics);
+        console.error("[RunsList] Failed to load runs", diagnostics);
         setError(
           getApiErrorMessage(
             err,
@@ -702,6 +729,15 @@ export const RunsListPage: React.FC<RunsListPageProps> = ({
           }}
         >
           <span>{error}</span>
+          {errorDiagnostics && (
+            <span
+              className="runs-error-diagnostics"
+              data-testid="runs-error-diagnostics"
+              style={{ fontSize: 12, color: "var(--muted)", fontFamily: "var(--font-mono)" }}
+            >
+              {formatRunsErrorDiagnostics(errorDiagnostics)}
+            </span>
+          )}
           <Button
             size="compact"
             variant="secondary"
@@ -769,7 +805,17 @@ export const RunsListPage: React.FC<RunsListPageProps> = ({
               void loadRuns(true);
             }}
             retrying={loading}
-          />
+          >
+            {errorDiagnostics && (
+              <p
+                className="runs-error-diagnostics"
+                data-testid="runs-error-diagnostics"
+                style={{ margin: 0, fontSize: 12, color: "var(--muted)", fontFamily: "var(--font-mono)" }}
+              >
+                {formatRunsErrorDiagnostics(errorDiagnostics)}
+              </p>
+            )}
+          </ErrorState>
         ) : (
           <LoadingState message="Loading runs..." />
         )

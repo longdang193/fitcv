@@ -124,16 +124,24 @@ export const ProviderSettingsCore: React.FC<ProviderSettingsCoreProps> = ({ mode
   const [taskTemperature, setTaskTemperature] = useState<number>(0.2);
 
   const [message, setMessage] = useState("");
-  const [messageKind, setMessageKind] = useState<"info" | "success" | "error">("info");
+  const [messageKind, setMessageKindState] = useState<"info" | "success" | "error">("info");
   const [modelDeleteErrors, setModelDeleteErrors] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const loadRequestId = useRef(0);
+  const messageKindRef = useRef(messageKind);
+  const setMessageKind = useCallback((kind: "info" | "success" | "error") => {
+    messageKindRef.current = kind;
+    setMessageKindState(kind);
+  }, []);
 
   const load = useCallback(async () => {
+    const requestId = ++loadRequestId.current;
     setLoading(true);
     try {
       if (mode === "api-providers") {
         const res = await apiClient.get<{ data: Provider[] }>("/api-providers");
+        if (requestId !== loadRequestId.current) return;
         const next = res.data.data || [];
         setProviders(next);
         const hashId = typeof window !== "undefined" ? getProviderIdFromHash(window.location.hash) : null;
@@ -143,15 +151,21 @@ export const ProviderSettingsCore: React.FC<ProviderSettingsCoreProps> = ({ mode
         selectedIdRef.current = nextSelectedId;
       } else {
         const res = await apiClient.get<{ data: LlmConfig }>("/llm-configuration");
+        if (requestId !== loadRequestId.current) return;
         setLlm(res.data.data);
       }
+      if (messageKindRef.current === "error") {
+        setMessage("");
+        setMessageKind("info");
+      }
     } catch (err: any) {
+      if (requestId !== loadRequestId.current) return;
       setMessage(getApiErrorMessage(err, "Failed to load settings."));
       setMessageKind("error");
     } finally {
-      setLoading(false);
+      if (requestId === loadRequestId.current) setLoading(false);
     }
-  }, [mode]);
+  }, [mode, setMessageKind]);
 
   useEffect(() => { void load(); }, [load]);
 

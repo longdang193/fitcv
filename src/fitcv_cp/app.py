@@ -7362,6 +7362,34 @@ class ApiError(Exception):
         super().__init__(message)
 
 
+def _run_storage_unavailable() -> ApiError:
+    return ApiError(
+        503,
+        "run_storage_unavailable",
+        "Run data is temporarily unavailable.",
+        retryable=True,
+        action="Retry in a moment.",
+    )
+
+
+def _run_data_invalid() -> ApiError:
+    return ApiError(
+        500,
+        "run_data_invalid",
+        "Persisted run data could not be interpreted.",
+        action="Review the stored run data before trying again.",
+    )
+
+
+def _run_reconciliation_failed() -> ApiError:
+    return ApiError(
+        500,
+        "run_reconciliation_failed",
+        "Run reconciliation could not be completed.",
+        action="Review the server logs before trying again.",
+    )
+
+
 def _data_response(data: Any) -> dict[str, Any]:
     return {"data": data}
 
@@ -8336,6 +8364,15 @@ def create_app(
                 or (setup_path == "/settings/pipeline" and request.method.upper() == "GET")
             )
             if not allowed_before_setup and not onboarding_is_complete():
+                accepts_json = "application/json" in request.headers.get("accept", "").lower()
+                if accepts_json:
+                    error = ApiError(
+                        409,
+                        "local_onboarding_required",
+                        "Complete FitCV Local onboarding to use this feature.",
+                        action="Open /local/onboarding and select Finish Setup.",
+                    )
+                    return JSONResponse(status_code=error.status_code, content=error.payload)
                 if unsafe:
                     return Response("FitCV Local onboarding is incomplete", status_code=409)
                 response = RedirectResponse("/local/onboarding", status_code=307)
@@ -12508,14 +12545,35 @@ def create_app(
                 action="Fix highlighted fields and retry.",
             )
         store = _resolve_run_store()
-        result = store.query_runs(
-            view=view, search=search, page=page, page_size=page_size,
-            date_range=date_range, timezone=timezone,
-        )
+        try:
+            result = store.query_runs(
+                view=view, search=search, page=page, page_size=page_size,
+                date_range=date_range, timezone=timezone,
+            )
+        except sqlite3.Error as exc:
+            logger.exception("SQLite read failed while loading Runs")
+            raise _run_storage_unavailable() from exc
+        except sqlite_store_module.UnsupportedPersistedRunValueError as exc:
+            logger.exception(
+                "Unsupported persisted Runs-list value run_id=%s field=%s",
+                exc.run_id,
+                exc.field,
+            )
+            raise _run_data_invalid() from exc
         resources: list[dict[str, Any]] = []
         for run in result.get("items", []):
             if isinstance(run, PipelineRun):
-                run = _reconcile_orphaned_run(run)
+                try:
+                    run = _reconcile_orphaned_run(run)
+                except sqlite3.Error as exc:
+                    logger.exception("SQLite reconciliation failed while loading Runs")
+                    raise _run_storage_unavailable() from exc
+                except Exception as exc:
+                    logger.exception(
+                        "Unexpected Runs reconciliation failure run_id=%s",
+                        run.run_id,
+                    )
+                    raise _run_reconciliation_failed() from exc
                 resources.append(_run_to_dict(run))
                 continue
             resources.append(dict(run))
@@ -12590,15 +12648,25 @@ def create_app(
                     )
             if target_status is None or not run_id:
                 continue
-            persisted = update_run_status(
-                run_id,
-                target_status,
-                started_at=started_at,
-                finished_at=finished_at,
-                error_message=error_message,
-                store=store,
-                expected_row_revision=expected_revision,
-            )
+            try:
+                persisted = update_run_status(
+                    run_id,
+                    target_status,
+                    started_at=started_at,
+                    finished_at=finished_at,
+                    error_message=error_message,
+                    store=store,
+                    expected_row_revision=expected_revision,
+                )
+            except sqlite3.Error as exc:
+                logger.exception("SQLite reconciliation failed while loading Runs")
+                raise _run_storage_unavailable() from exc
+            except Exception as exc:
+                logger.exception(
+                    "Unexpected Runs reconciliation failure run_id=%s",
+                    run_id,
+                )
+                raise _run_reconciliation_failed() from exc
             if persisted.get("persistence_status") != "persisted":
                 continue
             run["backend_status"] = target_status.value
@@ -12610,17 +12678,27 @@ def create_app(
             if error_message is not None:
                 run["errors"] = {"code": None, "message": error_message}
             if event_message:
-                append_event(
-                    RunEvent(
-                        run_id=run_id,
-                        event_id=str(uuid.uuid4()),
-                        stage="run_reconciled",
-                        level="warning" if target_status is RunStatus.RUNNING else "error",
-                        message=event_message,
-                        created_at=now_utc,
-                    ),
-                    client=client,
-                )
+                try:
+                    append_event(
+                        RunEvent(
+                            run_id=run_id,
+                            event_id=str(uuid.uuid4()),
+                            stage="run_reconciled",
+                            level="warning" if target_status is RunStatus.RUNNING else "error",
+                            message=event_message,
+                            created_at=now_utc,
+                        ),
+                        client=client,
+                    )
+                except sqlite3.Error as exc:
+                    logger.exception("SQLite reconciliation failed while loading Runs")
+                    raise _run_storage_unavailable() from exc
+                except Exception as exc:
+                    logger.exception(
+                        "Unexpected Runs reconciliation failure run_id=%s",
+                        run_id,
+                    )
+                    raise _run_reconciliation_failed() from exc
         return _collection_response(
             resources,
             page=page,
