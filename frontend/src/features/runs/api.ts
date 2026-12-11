@@ -31,6 +31,25 @@ function isFiniteNonNegativeNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
+function isOptionalStringField(record: Record<string, unknown>, key: string): boolean {
+  return record[key] === undefined || typeof record[key] === "string";
+}
+
+function isRunInputSource(value: unknown): boolean {
+  if (
+    !isRecord(value) ||
+    (value.type !== "upload" && value.type !== "scan") ||
+    !["filename", "scan_id", "scan_name", "sha256"].every((key) =>
+      isOptionalStringField(value, key)
+    )
+  ) {
+    return false;
+  }
+  return ["record_count", "byte_length"].every(
+    (key) => value[key] === undefined || isFiniteNonNegativeNumber(value[key])
+  );
+}
+
 export function validateRunDetailPayload(
   raw: unknown,
   expectedRunId?: string
@@ -47,7 +66,11 @@ export function validateRunDetailPayload(
     typeof candidate.display_status !== "string" ||
     !candidate.display_status.trim() ||
     typeof candidate.created_at !== "string" ||
-    !candidate.created_at.trim()
+    !candidate.created_at.trim() ||
+    typeof candidate.run_name !== "string" ||
+    (candidate.status_detail !== undefined &&
+      candidate.status_detail !== null &&
+      typeof candidate.status_detail !== "string")
   ) {
     throw new Error("Invalid run details response.");
   }
@@ -97,7 +120,14 @@ export function validateRunDetailPayload(
   ) {
     throw new Error("Invalid run details response.");
   }
-  if (candidate.input !== undefined && candidate.input !== null && !isRecord(candidate.input)) {
+  if (
+    candidate.input !== undefined &&
+    candidate.input !== null &&
+    (!isRecord(candidate.input) ||
+      (candidate.input.sources !== undefined &&
+        (!Array.isArray(candidate.input.sources) ||
+          candidate.input.sources.some((source) => !isRunInputSource(source)))))
+  ) {
     throw new Error("Invalid run details response.");
   }
   const debugBundle = candidate.debug_bundle;
@@ -106,7 +136,8 @@ export function validateRunDetailPayload(
     debugBundle !== null &&
     (!isRecord(debugBundle) ||
       typeof debugBundle.run_id !== "string" ||
-      !["available", "not_ready", "unavailable"].includes(String(debugBundle.status)))
+      typeof debugBundle.status !== "string" ||
+      !["available", "not_ready", "unavailable"].includes(debugBundle.status))
   ) {
     throw new Error("Invalid run details response.");
   }

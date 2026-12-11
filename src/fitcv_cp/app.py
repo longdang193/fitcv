@@ -10159,6 +10159,13 @@ def create_app(
                 Path(jobs_path).unlink(missing_ok=True)
             except OSError:
                 logger.warning("failed to remove unpersisted Run jobs projection: %s", jobs_path)
+            staging_root = Path("artifacts") / f"live_run_{run_id}"
+            try:
+                shutil.rmtree(staging_root)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                logger.warning("failed to remove unpersisted Run staging: %s", staging_root)
 
         def persist_run() -> None:
             nonlocal run_persisted
@@ -12525,8 +12532,8 @@ def create_app(
                 ],
                 action="Fix highlighted fields and retry.",
             )
-        store = _resolve_run_store()
         try:
+            store = _resolve_run_store()
             result = store.query_runs(
                 view=view, search=search, page=page, page_size=page_size,
                 date_range=date_range, timezone=timezone,
@@ -12537,8 +12544,12 @@ def create_app(
         resources: list[dict[str, Any]] = []
         for run in result.get("items", []):
             if isinstance(run, PipelineRun):
-                run = _reconcile_orphaned_run(run)
-                resources.append(_run_to_dict(run))
+                try:
+                    run = _reconcile_orphaned_run(run)
+                    resources.append(_run_to_dict(run))
+                except sqlite3.Error as exc:
+                    logger.exception("SQLite reconciliation failed while loading Runs")
+                    raise _run_storage_unavailable() from exc
                 continue
             resources.append(dict(run))
 
@@ -12612,15 +12623,19 @@ def create_app(
                     )
             if target_status is None or not run_id:
                 continue
-            persisted = update_run_status(
-                run_id,
-                target_status,
-                started_at=started_at,
-                finished_at=finished_at,
-                error_message=error_message,
-                store=store,
-                expected_row_revision=expected_revision,
-            )
+            try:
+                persisted = update_run_status(
+                    run_id,
+                    target_status,
+                    started_at=started_at,
+                    finished_at=finished_at,
+                    error_message=error_message,
+                    store=store,
+                    expected_row_revision=expected_revision,
+                )
+            except sqlite3.Error as exc:
+                logger.exception("SQLite reconciliation failed while loading Runs")
+                raise _run_storage_unavailable() from exc
             if persisted.get("persistence_status") != "persisted":
                 continue
             run["backend_status"] = target_status.value
@@ -12632,17 +12647,21 @@ def create_app(
             if error_message is not None:
                 run["errors"] = {"code": None, "message": error_message}
             if event_message:
-                append_event(
-                    RunEvent(
-                        run_id=run_id,
-                        event_id=str(uuid.uuid4()),
-                        stage="run_reconciled",
-                        level="warning" if target_status is RunStatus.RUNNING else "error",
-                        message=event_message,
-                        created_at=now_utc,
-                    ),
-                    client=client,
-                )
+                try:
+                    append_event(
+                        RunEvent(
+                            run_id=run_id,
+                            event_id=str(uuid.uuid4()),
+                            stage="run_reconciled",
+                            level="warning" if target_status is RunStatus.RUNNING else "error",
+                            message=event_message,
+                            created_at=now_utc,
+                        ),
+                        client=client,
+                    )
+                except sqlite3.Error as exc:
+                    logger.exception("SQLite reconciliation failed while loading Runs")
+                    raise _run_storage_unavailable() from exc
         return _collection_response(
             resources,
             page=page,

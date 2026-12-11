@@ -1189,4 +1189,65 @@ describe("NewRunDialog candidate profile loading and submission", () => {
     expect(onCheckRuns).toHaveBeenCalledTimes(1);
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it("keeps an in-flight launch protected when dismissal or reopening is attempted", async () => {
+    const container = setupDom();
+    const onSuccess = vi.fn();
+    const onClose = vi.fn();
+    let resolveLaunch!: (value: any) => void;
+    const getSpy = vi.spyOn(apiClient, "get").mockResolvedValue({
+      status: 200,
+      data: { data: [makeProfile({ profile_id: "prof-pending" })] },
+    } as any);
+    const postSpy = vi.spyOn(apiClient, "post").mockImplementation(
+      () => new Promise((resolve) => { resolveLaunch = resolve; }) as any
+    );
+
+    const renderDialog = (open: boolean) => {
+      root!.render(React.createElement(NewRunDialog, {
+        open,
+        onClose,
+        onSuccess,
+        initialScanIds: ["scan-1"],
+      }));
+    };
+
+    await act(async () => {
+      root = createRoot(container as any);
+      renderDialog(true);
+    });
+    await flushMountedPromises();
+
+    await act(async () => {
+      findButtonByText(container, "Launch Run")!.dispatchEvent({ type: "click", bubbles: true });
+    });
+    expect(postSpy).toHaveBeenCalledTimes(1);
+    expect(findButtonByText(container, "Triggering...")?.disabled).toBe(true);
+
+    const dialog = container.querySelector("dialog")!;
+    await act(async () => {
+      dialog.dispatchEvent({ type: "cancel", bubbles: false });
+      dialog.dispatchEvent({ type: "mousedown", bubbles: false, clientX: 800, clientY: 500 });
+      dialog.dispatchEvent({ type: "click", bubbles: false, clientX: 800, clientY: 500 });
+    });
+    expect(onClose).not.toHaveBeenCalled();
+
+    await act(async () => renderDialog(false));
+    await flushMountedPromises();
+    await act(async () => renderDialog(true));
+    await flushMountedPromises();
+    expect(findButtonByText(container, "Triggering...")?.disabled).toBe(true);
+    expect(postSpy).toHaveBeenCalledTimes(1);
+    expect(getSpy).toHaveBeenCalled();
+
+    await act(async () => {
+      resolveLaunch({ status: 201, data: { data: { run_id: "run-pending" } } });
+      await Promise.resolve();
+    });
+    await flushMountedPromises();
+
+    expect(onSuccess).toHaveBeenCalledWith("run-pending");
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(postSpy).toHaveBeenCalledTimes(1);
+  });
 });

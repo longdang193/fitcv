@@ -39,7 +39,7 @@ FitCV Local uses one in-process executor. Its onboarding middleware permits the 
 
    *Alternative considered:* require removal of particular data reads or an optimization regardless of the measured cause. Rejected because it may alter useful response semantics or create speculative complexity.
 
-6. **Keep recovery and compatibility at existing boundaries.** Translate SQLite errors from Runs list/detail reads into the existing structured retryable API envelope. Remove the staged jobs projection only when local admission rejects before persistence. Refresh the current Runs query from the existing Check Runs action, validate list/detail response shapes before rendering, and include the legacy stage-artifact alias in the existing summary availability query.
+6. **Keep recovery and compatibility at existing boundaries.** Translate SQLite errors from Runs-list reads and reconciliation into the existing structured retryable API envelope. When local admission rejects before persistence, remove all staging owned by that request, including replay predecessor copies. Keep a pending launch owned until its response settles so dialog dismissal cannot reset duplicate-submission protection. Refresh the current Runs query from the existing Check Runs action, validate the run fields and nested source records consumed by list/detail rendering, and include legacy stage-artifact and settings aliases in the existing summary availability query.
 
    *Alternative considered:* add a new retry service, state layer, or broader response framework. Rejected because these failures can be handled by the existing API, request callback, SQLite projection, and error state.
 

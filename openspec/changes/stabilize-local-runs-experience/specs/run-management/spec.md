@@ -13,8 +13,8 @@ The system SHALL allow run-list and existing-run read requests when their persis
 - **WHEN** a client requests the run list or an existing run's detail, events, or jobs while onboarding is incomplete and the data is available
 - **THEN** the API returns its normal successful data response without an onboarding redirect or readiness error
 
-#### Scenario: Persisted run storage is unavailable
-- **WHEN** a run-list or existing-run detail read cannot be served because SQLite storage is unavailable or locked
+#### Scenario: Run-list storage or reconciliation is unavailable
+- **WHEN** a run-list request or its reconciliation step cannot be completed because SQLite storage is unavailable or locked
 - **THEN** the API returns a structured, retryable storage error and does not substitute onboarding HTML or a generic server error
 
 #### Scenario: Requested run does not exist
@@ -29,7 +29,7 @@ The system SHALL handle unavailable, redirected, malformed, or incomplete run-de
 - **THEN** the page settles loading, shows an actionable error, and provides an explicit Retry action
 
 #### Scenario: Malformed list or detail payload
-- **WHEN** a successful HTTP response contains a run row or nested display metadata with an invalid shape
+- **WHEN** a successful HTTP response contains invalid run-name or status-detail types, malformed nested input sources, or a debug-bundle status that is not a string enum
 - **THEN** the API boundary rejects that payload and the page shows its recoverable load error instead of rendering malformed data
 
 #### Scenario: Retry after a transient detail failure
@@ -56,7 +56,7 @@ Only an accepted local submission SHALL enter the persisted pipeline-run lifecyc
 
 #### Scenario: Submit while another local run is active
 - **WHEN** a user submits while the single local executor is busy
-- **THEN** the request receives the existing machine-readable busy error, no run record or unpersisted jobs projection is left for the rejected submission, and the active run is not changed by the rejection
+- **THEN** the request receives the existing machine-readable busy error, no run record or request-owned staging (including replay predecessor artifacts) is left for the rejected submission, and the active run is not changed by the rejection
 
 #### Scenario: Two submissions compete for an available executor
 - **WHEN** two submissions reach local admission while the executor is initially available
@@ -97,7 +97,11 @@ The system SHALL explain the selected inputs and single-slot admission behavior 
 
 #### Scenario: Submit a run
 - **WHEN** a user launches a valid run
-- **THEN** the UI indicates submission progress, prevents duplicate activation while that request is pending, and navigates to the run only after acceptance is confirmed
+- **THEN** the UI indicates submission progress, prevents duplicate activation while that request is pending, prevents Escape or backdrop dismissal from resetting that protection, and navigates to the run only after acceptance is confirmed
+
+#### Scenario: Submission response is still pending
+- **WHEN** the user attempts to dismiss New Run while a launch request is in flight
+- **THEN** the dialog remains open with submission progress visible until the response settles, so reopening cannot start a second request while acceptance is unresolved
 
 ### Requirement: Runs-list response preserves existing semantics
 The system SHALL preserve the existing run-list response semantics for bounded page requests.
@@ -107,7 +111,7 @@ The system SHALL preserve the existing run-list response semantics for bounded p
 - **THEN** the response preserves existing filtering, ordering, pagination, status, counts, and required summary metadata for the requested page
 
 #### Scenario: Preserve legacy debug-bundle availability
-- **WHEN** a persisted run contains debug evidence under the legacy `stage_artifacts_json` compatibility field
+- **WHEN** a persisted run contains debug evidence under the legacy `stage_artifacts_json` or `settings_used_json` compatibility field
 - **THEN** the optimized Runs summary continues to report its debug bundle as available
 
 ### Requirement: Runs-list requests remain recoverable

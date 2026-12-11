@@ -6053,6 +6053,25 @@ def test_query_runs_keeps_debug_bundle_available_for_legacy_stage_artifact_field
     assert item["debug_bundle"]["status"] == "available"
 
 
+def test_query_runs_keeps_debug_bundle_available_for_legacy_settings_used_field() -> None:
+    run = _make_run("run-legacy-settings-debug-bundle")
+    sqlite_store.insert_run(run)
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+        compatibility = {"settings_used_json": '{"legacy":"available"}'}
+        conn.execute(
+            "UPDATE pipeline_runs SET settings_used_json=NULL, compatibility_json=? WHERE run_id=?",
+            (json.dumps(compatibility), run.run_id),
+        )
+        conn.commit()
+
+    item = next(
+        item for item in sqlite_store.query_runs(view="all")["items"]
+        if item["run_id"] == run.run_id
+    )
+
+    assert item["debug_bundle"]["status"] == "available"
+
+
 def test_query_runs_is_read_only_after_schema_initialization(monkeypatch: pytest.MonkeyPatch) -> None:
     sqlite_store.insert_run(_make_run("run-read-only"))
     statements: list[str] = []

@@ -214,6 +214,7 @@ describe("runs feature route and api slice", () => {
       data: {
         data: [{
           run_id: "run-1",
+          run_name: "Run 1",
           backend_status: "succeeded",
           display_status: "Succeeded",
           created_at: "2026-09-04T00:00:00Z",
@@ -253,6 +254,41 @@ describe("runs feature route and api slice", () => {
     } as any);
 
     await expect(fetchRuns()).rejects.toThrow("Invalid runs response.");
+  });
+
+  it("rejects malformed display fields and nested source records before rendering", async () => {
+    const validRun = {
+      run_id: "run-validation",
+      run_name: "Validation Run",
+      backend_status: "running",
+      display_status: "Running",
+      created_at: "2026-09-04T00:00:00Z",
+      counts: { total: 0, passed: 0, rejected: 0, cvs_generated: 0 },
+      progress: { completed: 0, total: 0 },
+      capabilities: {
+        inspect: true, cancel: false, archive: false, unarchive: false, delete: false, export: true,
+      },
+    };
+    const malformedRows = [
+      { run_name: { text: "not a string" } },
+      { status_detail: { text: "not a string" } },
+      { input: { sources: [null] } },
+      { input: { sources: [{ type: "upload", filename: { text: "not a string" } }] } },
+      { debug_bundle: { run_id: "run-validation", status: ["available"] } },
+    ];
+    const getSpy = vi.spyOn(apiClient, "get");
+
+    for (const malformed of malformedRows) {
+      getSpy.mockResolvedValueOnce({
+        data: {
+          data: [{ ...validRun, ...malformed }],
+          page: { number: 1, size: 20, total_items: 1, total_pages: 1 },
+        },
+        status: 200,
+      } as any);
+
+      await expect(fetchRuns()).rejects.toThrow("Invalid runs response.");
+    }
   });
 
   it("fetches single run detail", async () => {

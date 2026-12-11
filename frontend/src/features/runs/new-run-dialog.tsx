@@ -235,8 +235,8 @@ export const NewRunDialog: React.FC<NewRunDialogProps> = ({
   }, []);
 
   useEffect(() => {
+    if (submitInFlightRef.current) return;
     openSessionRef.current += 1;
-    submitInFlightRef.current = false;
     if (!open) return;
     const scanIds = initialScanIdsRef.current;
     setError(null);
@@ -309,6 +309,12 @@ export const NewRunDialog: React.FC<NewRunDialogProps> = ({
     }
   };
 
+  const handleClose = () => {
+    if (!submitInFlightRef.current) {
+      onClose();
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitInFlightRef.current) {
@@ -374,6 +380,8 @@ export const NewRunDialog: React.FC<NewRunDialogProps> = ({
       if (!mountedRef.current || session !== openSessionRef.current) {
         return;
       }
+      submitInFlightRef.current = false;
+      setSubmitting(false);
       onSuccess(res.run_id);
       onClose();
     } catch (err: unknown) {
@@ -419,13 +427,13 @@ export const NewRunDialog: React.FC<NewRunDialogProps> = ({
     <>
       <Dialog
         open={open}
-        onClose={onClose}
+        onClose={handleClose}
         title="Trigger New Run"
         description="Configure and launch a pipeline run with an active Candidate Profile and job sources."
         className="new-run-dialog"
         footer={
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, width: "100%" }}>
-            <Button variant="secondary" onClick={onClose} disabled={submitting}>
+            <Button variant="secondary" onClick={handleClose} disabled={submitting}>
               Cancel
             </Button>
             <Button
