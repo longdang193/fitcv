@@ -1,5 +1,5 @@
 import type { DateRange } from "../../components/DateRangeFilter";
-import { apiClient } from "../../lib/api-client";
+import { apiClient, ApiClientError } from "../../lib/api-client";
 import {
   PipelineRunResource,
   RunStageResource,
@@ -21,6 +21,50 @@ export interface PaginationEnvelope<T, M = Record<string, unknown>> {
   total_items: number;
   total_pages?: number;
   meta?: M;
+}
+
+export type RunsErrorKind = "http_error" | "network_error" | "response_error" | "client_error";
+
+export interface RunsErrorDiagnostics {
+  kind: RunsErrorKind;
+  path: string;
+  occurredAt: string;
+  status?: number;
+  code?: string;
+}
+
+const NON_HTTP_RESPONSE_CODES = new Set([
+  "invalid_json_response",
+  "unexpected_redirect",
+  "invalid_response_format",
+]);
+
+export function buildRunsErrorDiagnostics(
+  error: unknown,
+  fallbackPath = "/runs",
+  occurredAt = new Date().toISOString()
+): RunsErrorDiagnostics {
+  const path = fallbackPath.split(/[?#]/, 1)[0] || "/";
+  if (error instanceof ApiClientError) {
+    const code = error.code.trim() || undefined;
+    if (code && NON_HTTP_RESPONSE_CODES.has(code)) {
+      return { kind: "response_error", path, occurredAt, code };
+    }
+    if (Number.isInteger(error.status) && error.status >= 400 && error.status <= 599) {
+      return {
+        kind: "http_error",
+        path,
+        occurredAt,
+        status: error.status,
+        ...(code ? { code } : {}),
+      };
+    }
+    return { kind: "client_error", path, occurredAt, ...(code ? { code } : {}) };
+  }
+  if (error instanceof TypeError || (error instanceof Error && /failed to fetch|network|connection|proxy/i.test(error.message))) {
+    return { kind: "network_error", path, occurredAt };
+  }
+  return { kind: "client_error", path, occurredAt };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

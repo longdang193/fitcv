@@ -20762,6 +20762,10 @@ def test_local_bookmarks_are_readable_while_onboarding_is_incomplete(
 
     json_headers = {"Accept": "application/json"}
     response = client.get("/bookmarks", headers=json_headers)
+    scan_list = client.get("/scans", headers=json_headers)
+    tracked_companies = client.get("/tracked-companies", headers=json_headers)
+    company_catalog = client.get("/company-catalog", headers=json_headers)
+    synonym_suggestions = client.get("/synonym-suggestions", headers=json_headers)
     mutating_response = client.post(
         "/bookmarks/actions/remove",
         json={"items": []},
@@ -20772,14 +20776,22 @@ def test_local_bookmarks_are_readable_while_onboarding_is_incomplete(
         },
     )
     unrelated = client.get("/not-an-onboarding-exemption", headers=json_headers)
+    unrelated_synonym = client.get("/synonym-unrelated", headers=json_headers)
 
     assert response.status_code == 200, response.text
     assert response.headers["content-type"].startswith("application/json")
     assert "data" in response.json()
+    for read_response in (scan_list, tracked_companies, company_catalog):
+        assert read_response.status_code == 200, read_response.text
+        assert read_response.headers["content-type"].startswith("application/json")
+    assert synonym_suggestions.status_code == 200, synonym_suggestions.text
+    assert synonym_suggestions.headers["content-type"].startswith("application/json")
     assert mutating_response.status_code == 409
     assert mutating_response.text == "FitCV Local onboarding is incomplete"
     assert unrelated.status_code == 307
     assert unrelated.headers["location"] == "/local/onboarding"
+    assert unrelated_synonym.status_code == 307
+    assert unrelated_synonym.headers["location"] == "/local/onboarding"
 
 
 def test_local_persisted_run_detail_events_and_jobs_are_readable_during_onboarding(

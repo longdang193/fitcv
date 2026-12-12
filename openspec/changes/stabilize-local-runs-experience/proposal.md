@@ -7,7 +7,9 @@ FitCV Local has confirmed run-flow failures: available persisted-run API reads c
 ## What Changes
 
 - Keep available persisted-run list, detail, event, and job reads usable before onboarding completion; preserve existing authorization and use structured API errors for actual read failures.
+- Permit the explicit read endpoints needed to configure scans before onboarding completes, while keeping unrelated paths redirected and other requests subject to their existing onboarding, authorization, and readiness rules.
 - Make detail, event, job, and Runs-list loading failures recoverable, preserving valid data for the current run or query and requiring an explicit retry.
+- Show concise Runs-list diagnostics that distinguish HTTP failures, network failures, and malformed or redirected responses without exposing query values.
 - Admit at most one local run at a time. Busy or competing rejected submissions must create no run record or orphaned jobs projection; uncertain transport outcomes must not trigger automatic resubmission, and checking Runs refreshes the current list.
 - Return retryable structured errors for SQLite failures anywhere in the Runs-list request, validate every run field consumed by list/detail rendering, and preserve legacy debug-bundle availability for both stage-artifact and settings compatibility fields.
 - Keep launch ownership until the submission settles, and remove all run-owned staging, including replay predecessor copies, when admission rejects before persistence.
@@ -26,4 +28,4 @@ None. The repository currently has no synced base specs for these behaviors; com
 
 ## Impact
 
-Potentially affected areas are FitCV Local onboarding middleware and single-slot executor, run submission and listing APIs, and the Runs and Run Details frontend. Preserve the existing local execution model, run persistence, API error conventions, and retry mechanisms. No additional services, workers, workflow stages, or concurrency layer are proposed.
+Potentially affected areas are FitCV Local onboarding middleware and single-slot executor, run submission and listing APIs, and the Runs and Run Details frontend. Preserve the existing local execution model, run persistence, API error conventions, and retry mechanisms. Onboarding exemptions remain an explicit set of reads rather than a broad path prefix. No additional services, workers, workflow stages, or concurrency layer are proposed.

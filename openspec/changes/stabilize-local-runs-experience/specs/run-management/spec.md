@@ -21,6 +21,17 @@ The system SHALL allow run-list and existing-run read requests when their persis
 - **WHEN** a client requests a run identifier that does not exist in available storage
 - **THEN** the API returns its normal structured not-found response without redirecting to HTML
 
+### Requirement: Onboarding read exemptions are explicitly scoped
+While FitCV Local onboarding is incomplete, the system SHALL explicitly allow the existing read endpoints needed to configure scans and review local records; unrelated paths SHALL retain onboarding redirects, and other requests SHALL retain their existing onboarding, authorization, and readiness rules.
+
+#### Scenario: Read setup data before onboarding is complete
+- **WHEN** a client requests GET data from scans, tracked companies, the company catalog, bookmarks, synonym suggestions or policies, synonym processing runs, or the synonym backup export
+- **THEN** the API returns its normal response without redirecting to onboarding
+
+#### Scenario: Request an unrelated path or a guarded write before onboarding completes
+- **WHEN** a client requests an unrelated path or submits a write to an onboarding-guarded resource while onboarding is incomplete
+- **THEN** the unrelated read follows the onboarding redirect and the write is rejected by the existing onboarding guard
+
 ### Requirement: Run detail failures leave the page recoverable
 The system SHALL handle unavailable, redirected, malformed, or incomplete run-detail responses without crashing or leaving the page in an indefinite loading state.
 
@@ -128,6 +139,21 @@ The system SHALL settle failed initial and refresh requests and keep displayed d
 #### Scenario: Runs query or page changes after a request failure
 - **WHEN** the search, filter, date range, or page identity changes after a request failure
 - **THEN** the page does not present data from the previous query or page as the result for the new one
+
+### Requirement: Runs-list diagnostics distinguish failure sources
+The system SHALL present safe diagnostics for Runs-list failures that distinguish HTTP failures from network failures and unusable success responses without exposing query values.
+
+#### Scenario: The Runs API returns an HTTP failure
+- **WHEN** the Runs-list request receives an HTTP 4xx or 5xx API error
+- **THEN** the page identifies it as an HTTP error and may show its status and API code with the path and occurrence time
+
+#### Scenario: The Runs request cannot reach the server
+- **WHEN** the Runs-list request fails at the network or proxy boundary
+- **THEN** the page identifies a network failure without inventing an HTTP status or API code
+
+#### Scenario: A successful HTTP response is malformed or redirected
+- **WHEN** the Runs-list request receives a success status but its response is redirected or cannot be parsed as the expected JSON
+- **THEN** the page identifies an unexpected response rather than an HTTP failure and omits the success status from the error classification
 
 ### Requirement: Run-list performance changes are evidence-led
 The system SHALL preserve the existing run-list implementation unless measurements show avoidable work materially contributes to the observed latency.
