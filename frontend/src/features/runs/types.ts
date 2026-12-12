@@ -186,7 +186,6 @@ export interface RunJobItem {
   reason_code?: string | null;
   bookmarked?: boolean;
   bookmark_id?: string | null;
-  interest_rating?: number | null;
   current_cv_version_id?: string | null;
   cv_versions_count?: number;
   latest_cv_generation_status?: string | null;
@@ -240,8 +239,6 @@ export interface RunJobItem {
   attributes?: Record<string, unknown>;
   capabilities?: {
     bookmark?: boolean;
-    rate?: boolean;
-    interest?: boolean;
     cv_view?: boolean;
     cv_generate?: boolean;
     download_cv?: boolean;

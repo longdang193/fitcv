@@ -780,7 +780,7 @@ describe("CV Stage Projection (CV Analysis + CV Generation -> CV Generation)", (
         status: "passed",
         result_bucket: "passed",
         experience_evidence_summary: { professional_experience: { verified_requirement_ids: ["req-1"] } },
-        capabilities: { bookmark: true, rate: true },
+        capabilities: { bookmark: true },
       }),
       jobRow("a2", {
         stage_id: "cv-analysis",
@@ -788,7 +788,7 @@ describe("CV Stage Projection (CV Analysis + CV Generation -> CV Generation)", (
         status: "failed",
         result_bucket: "rejected",
         reason_code: "insufficient_evidence",
-        capabilities: { bookmark: true, rate: true },
+        capabilities: { bookmark: true },
       }),
     ];
     const projected = projectVisibleStages(legacyStages, {

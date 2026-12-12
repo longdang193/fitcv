@@ -1,5 +1,9 @@
 # FitCV Prototype Runtime Integration Ledger
 
+**Historical note:** Preference Optimization was retired. References in this
+reconciliation record describe the former prototype and are not current UI or
+runtime requirements.
+
 Prototype visual/UI-state owner: `docs/fitcv-settings-ui-prototype.html` blob
 `5950dcd2b6a6c4f68b1d522fcea1c0a29d9aff27`.
 
@@ -29,7 +33,7 @@ Ledger dispositions:
 | Candidate Profiles | list/upload/review/confirm/detail renderers | Candidate Profile templates and shared sections | Candidate Profile models/routes/service/store and canonical field registry | Audit findings `CP-001` through `CP-004` fixed: processing state renders before polling, derived Source appears for evidence refs, replacement notice appears when undo is available, and invalid upload status receives `.error` styling. | change narrowly | `tests/test_fitcv_cp/test_candidate_profile_service.py`, `tests/test_fitcv_cp/test_app.py`, `tests/test_fitcv_cp/test_sqlite_store.py` |
 | Bookmarks | `renderBookmarksPage` | `src/fitcv_cp/templates/bookmarks.html` | Bookmark routes and SQLite store | Follow-up aligns page shell, all seven stage tabs, grouped jobs table, conditional selection panel, page-size controls, stage-aware export naming, canonical async failure ownership, rating/CV row actions, and Run Details stage/CV projections. | already aligned | `tests/test_fitcv_cp/test_app.py`, `tests/test_fitcv_cp/test_store.py`, `tests/test_fitcv_cp/test_sqlite_store.py` |
 | Synonyms | `renderSynonymsPage`, `renderSynonymDetails` | `src/fitcv_cp/templates/synonyms.html` | Synonym routes, policy IO, SQLite store | Follow-up aligns Workspace header/actions, collapsible sections, editor find-next/cancel controls, review table columns/select-all, tab counts, confidence/candidate/evidence fields, occurrence metadata, evidence pagination totals, and structured collapsed processing log. | already aligned | `tests/test_fitcv_cp/test_app.py`, Synonym policy/preview/commit tests |
-| Preference Optimization | list/detail optimization renderers | `src/fitcv_cp/templates/optimization.html` | Optimization routes/service/settings/store | Follow-up aligns prototype empty-state guidance, fallback notice class, canonical ranking-mode selector identity, and PRG stale/retry notice classification. Stale actions reload current state; they do not replay candidate creation. | change narrowly | `tests/test_fitcv_cp/test_optimization_page.py`, `tests/test_inverse_optimization.py`, `tests/test_fitcv_cp/test_sqlite_store.py` |
+| Preference Optimization | retired list/detail prototype | Retired; no runtime template or routes | Retired service/settings/store surface | Historical prototype contract only; implementation and focused feature tests were removed. | retired | `retire-rating-optimization` |
 
 Gate 0 complete on August 4, 2026. All 13 planned slices have explicit
 dispositions. The table is historical parity evidence; current reconciliation

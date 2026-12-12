@@ -33,10 +33,6 @@ test.describe("Full Cross-Slice Integration & Shell Journeys", () => {
     await expect(page).toHaveURL(/#\/synonyms/);
     await expect(page.locator("h2:has-text('Taxonomy & Synonyms')")).toBeVisible();
 
-    // Preference Optimization
-    await page.click("a.nav-link:has-text('Preference Optimization')");
-    await expect(page).toHaveURL(/#\/preference-optimization/);
-    await expect(page.locator("h2:has-text('Preference Optimization')")).toBeVisible();
   });
 
   test("toggles theme and maintains accessibility state", async ({ page }) => {

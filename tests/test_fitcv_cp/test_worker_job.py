@@ -4588,7 +4588,7 @@ def test_shared_progress_snapshot_persists_normalized_pipeline_state() -> None:
 
 
 
-def test_results_export_v4_freezes_decision_feedback_source() -> None:
+def test_new_results_export_does_not_freeze_retired_decision_feedback_source() -> None:
     from fitcv_cp.worker_job import _build_results_export_payload
 
     run_record = MagicMock(
@@ -4677,8 +4677,7 @@ def test_results_export_v4_freezes_decision_feedback_source() -> None:
     )
 
     assert payload["schema_version"] == "results_job_ledger_v4"
-    assert payload["decision_feedback_source"]["schema_version"] == "decision_feedback_source_v1"
-    assert payload["decision_feedback_source"]["alternatives"][0]["alternative_id"] == "raw-1"
+    assert "decision_feedback_source" not in payload
 
 
 def test_verify_jobs_input_projection_accepts_exact_snapshot(tmp_path) -> None:

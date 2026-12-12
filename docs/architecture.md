@@ -92,15 +92,7 @@ Ranking-v2 ownership:
 - canonical writes use `baseline_fit`, `baseline_fit_label`, and `baseline_rank`. `final_score`, `fit_label`, and `final_rank` exist only at explicit legacy read/export boundaries.
 - ranking owns baseline labels. CV analysis consumes persisted `baseline_fit_label`, or derives from persisted `baseline_fit` using the same policy thresholds when the label is absent.
 
-Preference-learning and runtime-policy ownership:
-
-- `config/policy/decision_learning.yaml` owns the exact `decision-learning-v2` optimizer block while preserving the Phase 5 rating-scale and compiler versions.
-- `src/fitcv/inverse_optimization.py` replays complete immutable episode evidence through the existing compiler, learns one bounded embedding-space residual with optional CVXPY + CLARABEL, independently validates plain numeric outputs, and evaluates by held-out episode.
-- `scripts/run_inverse_optimization.py` is the standard-library JSON boundary for pure `train`/`evaluate` plus store-backed `candidate`, `reject`, `activate`, `rollback`, and `inspect` commands.
-- SQLite tables `inverse_training_runs`, `ranking_policy_snapshots`, and `policy_activation_events` form one immutable lifecycle registry. Training and candidate insertion is atomic; lifecycle transitions use short `BEGIN IMMEDIATE` transactions and append audit events in the same commit.
-- Candidate solving and held-out evaluation run outside the writer transaction. Content-addressed IDs make exact retries idempotent; evidence, parent, config, and runtime identities are rechecked before persistence or activation.
-- Pipeline resolves one compatible active snapshot through an injected resolver, checkpoints the exact payload, and reuses it on resume. Missing, invalid, incompatible, or unavailable storage produces a visible zero-residual status for the entire run.
-- New pipeline runs do not activate preference residuals. Historical personalized fields remain readable without being rewritten; baseline score, global baseline rank, `strong | stretch | skip`, CV eligibility, and generation gates remain baseline-derived.
+Ranking uses the canonical AI score and deterministic identity tie-breakers. Candidate-declared profile preferences remain prompt context; historical per-job ratings and learned policy records are inert and do not affect new ranking.
 
 Shortlist ownership:
 
@@ -134,7 +126,7 @@ tables:
 - `cv_review_events`: immutable transitions including independent `stretch`
   review state
 - `bookmarks`: durable bookmark plus display snapshot
-- `run_job_interest`: current 1–5 Application Interest projection
+- Existing rating and learned-policy tables may remain in deployed databases as inert historical records; active run and bookmark projections do not read them.
 - `idempotent_actions`: durable request reservation and replay result
 
 `src/fitcv_cp/run_lifecycle.py` is the public stage/status registry. It owns the
@@ -214,13 +206,6 @@ legacy routes may delegate to shared owners but may not create divergent truth.
 
 
 
-## Decision Feedback Spine
-
-Completed runs now emit `results_job_ledger_v4` with one immutable `decision_feedback_source_v1`. Production scoring rows carry normalized embedding evidence through one URL-boundary adapter, then use `raw_job_fingerprint` as alternative identity. The control plane materializes one canonical episode and complete alternative set on first rating, appends immutable rating events in SQLite sequence order, and derives effective `unrated | 1..5` state through one shared reducer. Phase 5 compiles complete event snapshots into deterministic weighted preference edges with provenance and diagnostics; no edge is persisted or consumed by ranking. GET remains read-only; old v3 runs remain explicitly unrated.
-
-`src/fitcv_cp/optimization_service.py` now owns store-backed candidate creation for both CLI and HTTP adapters. `/admin/optimization` reads the typed request and lifecycle rows through `ControlPlaneStore`, derives its read-only Rating Evidence preview with the shared rating-event reducer, renders bounded newest-first evidence and history, and exposes native manual candidate, activation, rejection, and rollback forms. Candidate creation never activates automatically; SQLite lifecycle transactions remain policy truth.
-
-
 ## Frontend Architecture (`/app`)
 
 The modern FitCV frontend is a Single-Page Application (`frontend/src/`) built with React 19, TypeScript, and Vite, served under `/app` by FastAPI:
@@ -232,8 +217,7 @@ The modern FitCV frontend is a Single-Page Application (`frontend/src/`) built w
   - `candidate-profile`: staged profile creation (upload, baseline, derived, confirm) and catalog.
   - `scans`: tracked companies, scan trigger, output inspection (table/json), and lifecycle actions.
   - `runs`: run submissions, execution progress, stage cards, job outcomes, and event console.
-  - `job-evaluation`: suitability and fit evidence review, independent application interest ratings, and filtered exports.
+  - `job-evaluation`: suitability and fit evidence review, and filtered exports.
   - `cv-review`: grounded CV generation history, safe text/markdown preview renderer, attachment download, and review decisions.
   - `bookmarks`: saved job workspace, search/filtering, and CSV/full-data exports.
-  - `personalization`: core ranking mode configuration with ETag CAS revision conflict handling.
   - `synonyms`: supporting alias taxonomy policies, suggestion review queue, and backup management.

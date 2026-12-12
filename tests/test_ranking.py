@@ -17,7 +17,6 @@ from typing import Any
 import pytest
 import fitcv.ranking as ranking_module
 import fitcv.ranking_contract as ranking_contract
-from fitcv.preference_policy import PreferenceRuntimeContract, ResolvedPreferencePolicy, preference_vector_fingerprint
 
 from fitcv.ranking import (
     compute_declared_preference_fit_details,
@@ -230,101 +229,27 @@ def test_rank_jobs_assigns_baseline_rank():
     assert ranked[1]["baseline_rank"] == 2
 
 
-def test_rank_jobs_personalizes_order_without_changing_baseline_facts() -> None:
-    runtime = PreferenceRuntimeContract.build(
-        domain_id="ranking_v1",
-        baseline_policy_fingerprint="baseline",
-        ranking_contract_fingerprint="ranking",
-        embedding_model="model",
-        embedding_dimension=2,
-        embedding_contract_fingerprint="embedding",
-        learned_alpha=0.05,
-        preference_vector_norm_bound=1.0,
-    )
-    vector = (-1.0, 0.0)
-    resolved = ResolvedPreferencePolicy(
-        schema_version="resolved_preference_policy_v1",
-        resolution_status="active",
-        runtime_contract=runtime,
-        policy_snapshot_id="snapshot",
-        preference_vector=vector,
-        preference_vector_fingerprint=preference_vector_fingerprint(vector),
-        payload_fingerprint="payload",
-        diagnostic_code=None,
-    )
-    jobs = [
-        {
-            "job_url": "u1",
-            "raw_job_fingerprint": "f1",
-            "baseline_fit": 0.51,
-            "baseline_fit_label": "stretch",
-            "normalized_embedding": [1.0, 0.0],
-        },
-        {
-            "job_url": "u2",
-            "raw_job_fingerprint": "f2",
-            "baseline_fit": 0.50,
-            "baseline_fit_label": "stretch",
-            "normalized_embedding": [-1.0, 0.0],
-        },
-    ]
-
-    ranked = rank_jobs(jobs, top_n=1, resolved_preference_policy=resolved)
-
-    assert ranked[0]["job_url"] == "u2"
-    assert ranked[0]["baseline_rank"] == 2
-    assert ranked[0]["baseline_fit"] == 0.50
-    assert ranked[0]["baseline_fit_label"] == "stretch"
-    assert ranked[0]["personalized_rank"] == 1
-    assert jobs[0]["baseline_rank"] == 1
-
-
-def test_new_run_ai_only_order_cannot_be_reranked_by_preferences() -> None:
-    runtime = PreferenceRuntimeContract.build(
-        domain_id="ranking_v1",
-        baseline_policy_fingerprint="baseline",
-        ranking_contract_fingerprint="ranking",
-        embedding_model="model",
-        embedding_dimension=2,
-        embedding_contract_fingerprint="embedding",
-        learned_alpha=0.05,
-        preference_vector_norm_bound=1.0,
-    )
-    vector = (-1.0, 0.0)
-    resolved = ResolvedPreferencePolicy(
-        schema_version="resolved_preference_policy_v1",
-        resolution_status="active",
-        runtime_contract=runtime,
-        policy_snapshot_id="snapshot",
-        preference_vector=vector,
-        preference_vector_fingerprint=preference_vector_fingerprint(vector),
-        payload_fingerprint="payload",
-        diagnostic_code=None,
-    )
+def test_rank_jobs_keeps_canonical_ai_order_and_ignores_historical_preference_fields() -> None:
     jobs = [
         {
             "job_url": "u1", "raw_job_fingerprint": "f1", "baseline_fit": 0.9,
-            "normalized_embedding": [1.0, 0.0],
-            "manual_selected": False, "structured_fit": 0.0,
+            "normalized_embedding": [1.0, 0.0], "personalized_rank_score": -100.0,
+            "preference_policy_snapshot_id": "historical-snapshot",
         },
         {
             "job_url": "u2", "raw_job_fingerprint": "f2", "baseline_fit": 0.8,
-            "normalized_embedding": [-1.0, 0.0],
-            "manual_selected": True, "structured_fit": 1.0,
+            "normalized_embedding": [-1.0, 0.0], "personalized_rank_score": 100.0,
+            "preference_policy_snapshot_id": "historical-snapshot",
         },
     ]
 
-    ranked = rank_jobs(
-        jobs,
-        top_n=2,
-        resolved_preference_policy=resolved,
-        ranking_order_version=AI_ONLY_RANKING_ORDER_VERSION,
-    )
+    ranked = rank_jobs(jobs, top_n=2, ranking_order_version=AI_ONLY_RANKING_ORDER_VERSION)
 
     assert [row["job_url"] for row in ranked] == ["u1", "u2"]
     assert [row["baseline_rank"] for row in ranked] == [1, 2]
     assert [row["final_rank"] for row in ranked] == [1, 2]
-    assert [row["personalized_rank"] for row in ranked] == [1, 2]
+    assert all("personalized_rank" not in row for row in ranked)
+    assert all("preference_policy_snapshot_id" not in row for row in ranked)
 
 
 def test_compute_ranking_runtime_diagnostics_counts_fallback_and_taxonomy_drift() -> None:
@@ -742,7 +667,6 @@ def test_execute_ranking_stage_supports_top_30_ai_only_order_and_unrestricted_co
             run_ai_scoring=fake_score,
             build_ranking_features=build_ranking_features,
             rank_jobs=rank_jobs,
-            preference_policy_resolver=None,
         )
 
     assert len(state["ranked"]) == 30

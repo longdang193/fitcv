@@ -67,7 +67,6 @@ const mockJobs: RunJobItem[] = [
     current_stage_id: "shortlisting",
     stage_id: "shortlisting",
     bookmarked: false,
-    rating: 4,
     current_cv_version_id: "cv-001",
     cv_versions_count: 1,
     source_url: "https://example.com/jobs/001",

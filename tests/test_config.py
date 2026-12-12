@@ -1969,95 +1969,20 @@ def test_load_config_rejects_unknown_ranking_v2_keys(tmp_path: Path) -> None:
         load_config(env_yaml)
 
 
-def _write_decision_learning_policy(root: Path) -> None:
-    (root / "config" / "policy" / "decision_learning.yaml").write_text(
-        "decision_learning_policy:\n"
-        "  policy_version: decision-learning-v2\n"
-        "  domain_id: ranking_v1\n"
-        "  rating_scale:\n"
-        "    version: application-interest-v1\n"
-        "    unrated_label: unrated\n"
-        "    labels:\n"
-        "      '1': definitely not interested\n"
-        "      '2': low application interest\n"
-        "      '3': might consider applying\n"
-        "      '4': strong application interest\n"
-        "      '5': would prioritize applying\n"
-        "  preference_compiler:\n"
-        "    compiler_version: preference-compiler-v1\n"
-        "    minimum_rating_gap: 2\n"
-        "    gap_evidence_weights:\n"
-        "      '1': 1.0\n"
-        "      '2': 2.0\n"
-        "      '3': 3.0\n"
-        "      '4': 4.0\n"
-        "    max_episode_evidence_budget: 12.0\n"
-        "  inverse_optimization:\n"
-        "    optimizer_version: latent-residual-v1\n"
-        "    learned_alpha: 0.05\n"
-        "    learned_alpha_bounds:\n"
-        "      minimum: 0.01\n"
-        "      maximum: 0.10\n"
-        "      step: 0.01\n"
-        "    preference_margin: 0.02\n"
-        "    preference_regularization: 1.0\n"
-        "    preference_vector_norm_bound: 1.0\n"
-        "    solver:\n"
-        "      name: CLARABEL\n"
-        "      max_iter: 200\n"
-        "    numeric_tolerances:\n"
-        "      feasibility_absolute: 1.0e-7\n"
-        "      numeric_equivalence_absolute: 1.0e-6\n"
-        "    evaluation:\n"
-        "      evaluation_version: episode-grouped-v1\n"
-        "      leave_one_episode_out_max_episodes: 8\n"
-        "      grouped_fold_count: 5\n"
-        "    activation:\n"
-        "      activation_version: ranking-policy-lifecycle-v1\n"
-        "      minimum_fold_vector_stability: 0.0\n",
-        encoding="utf-8",
-    )
-
-
-def test_load_config_loads_decision_learning_policy_and_fingerprint(tmp_path: Path) -> None:
+def test_retired_decision_learning_policy_is_optional_and_ignored(tmp_path: Path) -> None:
     env_yaml = _write_minimal_eligibility_config(tmp_path)
-    _write_decision_learning_policy(tmp_path)
 
-    cfg = load_config(env_yaml)
+    config = load_config(env_yaml)
+    assert "decision_learning_policy" not in config
 
-    assert cfg["decision_learning_policy"]["rating_scale"]["version"] == "application-interest-v1"
-    assert cfg["decision_learning_policy"]["preference_compiler"]["minimum_rating_gap"] == 2
-    assert cfg["decision_learning_policy"]["inverse_optimization"]["solver"]["name"] == "CLARABEL"
-    assert cfg["decision_learning_policy"]["inverse_optimization"]["learned_alpha_bounds"] == {
-        "minimum": 0.01,
-        "maximum": 0.10,
-        "step": 0.01,
-    }
-    assert len(cfg["decision_learning_policy_fingerprint"]) == 64
-
-
-def test_load_config_requires_decision_learning_policy_in_strict_mode(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    env_yaml = _write_minimal_eligibility_config(tmp_path)
-    monkeypatch.setenv("FITCV_CONFIG_SSOT_MODE", "strict")
-
-    with pytest.raises(FileNotFoundError, match="decision_learning.yaml"):
-        load_config(env_yaml)
-
-
-def test_load_config_rejects_decision_learning_policy_shadow(tmp_path: Path) -> None:
-    env_yaml = _write_minimal_eligibility_config(tmp_path)
     env_yaml.write_text(
         "gcp_project: test\n"
         "decision_learning_policy:\n"
-        "  policy_version: shadow\n",
+        "  policy_version: obsolete\n",
         encoding="utf-8",
     )
-
-    with pytest.raises(ValueError, match="decision_learning_policy.*canonical"):
-        load_config(env_yaml)
+    legacy_config = load_config(env_yaml)
+    assert "decision_learning_policy" not in legacy_config
 
 
 def test_apply_runtime_synonym_overlay_recompiles_semantic_policy() -> None:
