@@ -1,6 +1,0 @@
-name = "low"
-rank = 1
-harness = "codex"
-model = "combo-low"
-effort = "low"
-provider = "native"
