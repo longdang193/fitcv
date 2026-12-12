@@ -534,7 +534,8 @@ def test_build_export_results_uses_raw_job_fingerprint_when_urls_drift() -> None
         "raw_job_fingerprint": "raw-fp-1",
         "baseline_fit": 0.82,
         "baseline_fit_label": "strong",
-        "baseline_rank": 2,
+        "baseline_rank": None,
+        "personalized_rank": 1,
         "holistic_ai_fit": 0.71,
         "vector_similarity": 0.65,
     }
@@ -560,6 +561,7 @@ def test_build_export_results_uses_raw_job_fingerprint_when_urls_drift() -> None
     assert rows[0]["scores"]["baseline_fit"] == pytest.approx(0.82)
     assert rows[0]["scores"]["baseline_fit_label"] == "strong"
     assert rows[0]["scores"]["final_score"] == pytest.approx(0.82)
+    assert rows[0]["rank"] is None
 
 
 def test_build_export_results_matches_raw_indeed_url_to_normalized_pipeline_rows() -> None:

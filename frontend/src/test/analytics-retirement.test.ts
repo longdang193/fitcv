@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { discoverFeatureRoutes, matchRoute } from "../app/route-registry";
 
 describe("retired analytics dashboard", () => {
@@ -14,6 +16,12 @@ describe("retired analytics dashboard", () => {
     const clientModules = import.meta.glob("../features/analytics-dashboard/api.ts");
 
     expect(Object.keys(clientModules)).toEqual([]);
+  });
+
+  it("does not proxy requests to the retired analytics API", () => {
+    const viteConfig = readFileSync(resolve(process.cwd(), "vite.config.ts"), "utf8");
+
+    expect(viteConfig).not.toContain('"/analytics"');
   });
 
   it("keeps unaffected run navigation available", () => {

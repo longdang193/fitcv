@@ -47,6 +47,9 @@ _OBSOLETE_ENV_KEYS = [
     "service_account_key",
     "vertex_location",
     "decision_learning_policy",
+    "analytics",
+    "analytics_metrics",
+    "published_artifact",
 ]
 
 # Optional — only needed when using the Apify API source
@@ -78,6 +81,7 @@ _DEFAULT_ENV_CANDIDATES = (".env.yaml",)
 _DEFAULT_CONTROL_PLANE_CONFIG_PATH = Path("config/runtime/control_plane.yaml")
 _RETIRED_CONFIG_SURFACES = (
     "live_smoke.yaml",
+    "analytics_metrics.yaml",
 )
 _DEFAULT_ENRICH_PROMPT_ID = "enrich.extraction.v1"
 _DEFAULT_RANKING_AI_SCORE_PROMPT_ID = "ranking.ai_score.v2"

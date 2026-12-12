@@ -1363,6 +1363,39 @@ def test_load_config_ignores_retired_live_smoke_surface(tmp_path: Path, caplog: 
     assert "gemini_model" not in cfg
     assert "Retired config surface detected and ignored" in caplog.text
 
+def test_load_config_ignores_retired_analytics_configuration(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    env_yaml = tmp_path / ".env.yaml"
+    env_yaml.write_text(
+        "gcp_project: test\n"
+        "analytics: {}\n"
+        "analytics_metrics: {}\n"
+        "published_artifact: {}\n",
+        encoding="utf-8",
+    )
+    cfg_dir = tmp_path / "config"
+    cfg_dir.mkdir()
+    (cfg_dir / "analytics_metrics.yaml").write_text("analytics_metrics: {}\n", encoding="utf-8")
+    (cfg_dir / "cv.yaml").write_text(
+        "cv:\n"
+        "  preset: europass\n"
+        "  generation:\n"
+        "    model: cx/gpt-5.4-mini\n"
+        "    prompt_version: v1\n"
+        "  composition:\n"
+        "    summary:\n"
+        "      enabled: true\n"
+        "    experience:\n"
+        "      enabled: true\n"
+        "  validation:\n"
+        "    max_pages: 2\n",
+        encoding="utf-8",
+    )
+
+    cfg = load_config(env_yaml)
+
+    assert not {"analytics", "analytics_metrics", "published_artifact"}.intersection(cfg)
+    assert "Retired config surface detected and ignored" in caplog.text
+
 def test_model_routing_part_owner_is_control_plane_not_pipeline_fallback() -> None:
     routing = resolve_model_routing_part("ranking_ai_score", model_fallback="fallback-only")
     assert routing["provider"] == "openai_compatible"

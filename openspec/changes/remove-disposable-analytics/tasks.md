@@ -16,10 +16,12 @@
 
 - [x] 3.1 Run focused backend and frontend regressions for route/API absence, and verify existing operational run/job/evidence/CV records remain readable.
 - [x] 3.2 Verify Screening, Shortlisting, Ranking, and CV Generation do not require analytics releases; record command output and any environment limitation.
+- [x] 3.3 Remove the retired analytics Vite proxy and ignore legacy analytics config keys/files; verify the UI retirement test, config compatibility regression, and core config validation.
 
 ## Verification evidence
 
 - Backend retirement and independent benchmark: analytics-retirement boundary tests passed; benchmark/comparison/prototype tests: `59 passed`.
 - Core pipeline: Screening through CV Generation suites (`test_pipeline.py`, `test_pipeline_agentic_late_stage.py`, `test_pipeline_stage_resume_parity.py`): `242 passed`.
 - Frontend retirement/profile/run/bookmark checks: `94 passed`; frontend typecheck passed.
+- Follow-up confirms the retired `/analytics` dev proxy is absent and legacy analytics config keys/files are ignored: analytics-retirement frontend suite `4 passed`, frontend typecheck passed, and focused backend selection `33 passed, 219 deselected`; OpenSpec strict validation passed.
 - OpenSpec strict validation: passed for this change.
