@@ -7668,7 +7668,7 @@ def create_app(
             build_local_router,
             local_data_status_resource,
             local_readiness_status,
-            onboarding_is_complete,
+            reconcile_onboarding_completion_if_ready,
         )
 
         @app.middleware("http")
@@ -7751,7 +7751,7 @@ def create_app(
                     )
                 )
             )
-            if not allowed_before_setup and not onboarding_is_complete():
+            if not allowed_before_setup and not reconcile_onboarding_completion_if_ready():
                 if unsafe:
                     return Response("FitCV Local onboarding is incomplete", status_code=409)
                 response = RedirectResponse("/local/onboarding", status_code=307)

@@ -22,14 +22,14 @@ The system SHALL allow run-list and existing-run read requests when their persis
 - **THEN** the API returns its normal structured not-found response without redirecting to HTML
 
 ### Requirement: Onboarding read exemptions are explicitly scoped
-While FitCV Local onboarding is incomplete, the system SHALL explicitly allow the existing read endpoints needed to configure scans and review local records; unrelated paths SHALL retain onboarding redirects, and other requests SHALL retain their existing onboarding, authorization, and readiness rules.
+While FitCV Local onboarding is incomplete, the system SHALL explicitly allow the existing read endpoints needed to configure scans and review local records; unrelated paths SHALL retain onboarding redirects while readiness is unsatisfied, and other requests SHALL retain their existing onboarding, authorization, and readiness rules.
 
 #### Scenario: Read setup data before onboarding is complete
 - **WHEN** a client requests GET data from scans, tracked companies, the company catalog, bookmarks, synonym suggestions or policies, synonym processing runs, or the synonym backup export
 - **THEN** the API returns its normal response without redirecting to onboarding
 
 #### Scenario: Request an unrelated path or a guarded write before onboarding completes
-- **WHEN** a client requests an unrelated path or submits a write to an onboarding-guarded resource while onboarding is incomplete
+- **WHEN** a client requests an unrelated path or submits a write to an onboarding-guarded resource while onboarding is incomplete and local readiness is not satisfied
 - **THEN** the unrelated read follows the onboarding redirect and the write is rejected by the existing onboarding guard
 
 ### Requirement: Run detail failures leave the page recoverable

@@ -20749,6 +20749,79 @@ def test_local_run_reads_keep_json_responses_while_onboarding_is_incomplete(
         assert response.json()["error"]["code"] == "run_not_found"
 
 
+def test_ready_local_setup_reconciles_incomplete_onboarding_before_gating_feature(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from fitcv_cp import local_routes
+
+    monkeypatch.setenv("FITCV_LOCAL_MODE", "1")
+    monkeypatch.setenv("FITCV_LOCAL_DATA_ROOT", str(tmp_path))
+    local_routes.save_onboarding_state(
+        {"version": 1, "current_step": "welcome", "complete": False}
+    )
+    monkeypatch.setattr(
+        local_routes,
+        "local_readiness_status",
+        lambda: {"ready": True, "reasons": []},
+    )
+
+    response = TestClient(_app(), base_url="http://127.0.0.1:8000", follow_redirects=False).get(
+        "/system-settings", headers={"Accept": "application/json"}
+    )
+
+    assert response.status_code == 200
+    assert local_routes.load_onboarding_state()["complete"] is True
+    assert local_routes.load_onboarding_state()["current_step"] == "complete"
+
+
+def test_unready_local_setup_remains_gated_without_completing_onboarding(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from fitcv_cp import local_routes
+
+    monkeypatch.setenv("FITCV_LOCAL_MODE", "1")
+    monkeypatch.setenv("FITCV_LOCAL_DATA_ROOT", str(tmp_path))
+    local_routes.save_onboarding_state(
+        {"version": 1, "current_step": "welcome", "complete": False}
+    )
+    monkeypatch.setattr(
+        local_routes,
+        "local_readiness_status",
+        lambda: {"ready": False, "reasons": ["Candidate profile is not configured"]},
+    )
+
+    response = TestClient(_app(), base_url="http://127.0.0.1:8000", follow_redirects=False).get(
+        "/system-settings", headers={"Accept": "application/json"}
+    )
+
+    assert response.status_code == 307
+    assert response.headers["location"] == "/local/onboarding"
+    assert local_routes.load_onboarding_state()["complete"] is False
+
+
+def test_completed_onboarding_skips_readiness_reconciliation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from fitcv_cp import local_routes
+
+    monkeypatch.setenv("FITCV_LOCAL_MODE", "1")
+    monkeypatch.setenv("FITCV_LOCAL_DATA_ROOT", str(tmp_path))
+    local_routes.save_onboarding_state(
+        {"version": 1, "current_step": "complete", "complete": True}
+    )
+    monkeypatch.setattr(
+        local_routes,
+        "local_readiness_status",
+        lambda: pytest.fail("completed onboarding should skip readiness reconciliation"),
+    )
+
+    response = TestClient(_app(), base_url="http://127.0.0.1:8000", follow_redirects=False).get(
+        "/system-settings", headers={"Accept": "application/json"}
+    )
+
+    assert response.status_code == 200
+
+
 def test_local_bookmarks_are_readable_while_onboarding_is_incomplete(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

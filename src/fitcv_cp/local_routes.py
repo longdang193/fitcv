@@ -241,6 +241,17 @@ def onboarding_is_complete() -> bool:
         return True
 
 
+def reconcile_onboarding_completion_if_ready() -> bool:
+    if onboarding_is_complete():
+        return True
+    if not local_readiness_status().get("ready"):
+        return False
+    state = load_onboarding_state()
+    state.update({"current_step": "complete", "complete": True})
+    save_onboarding_state(state)
+    return True
+
+
 def _provider_setup(form: Any) -> ProviderSetup:
     control_plane = load_control_plane_config()
     provider_id = str(form.get("provider_id") or "openai_compatible").strip().lower()
