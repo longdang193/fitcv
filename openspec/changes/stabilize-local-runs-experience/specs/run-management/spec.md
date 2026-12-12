@@ -155,6 +155,14 @@ The system SHALL present safe diagnostics for Runs-list failures that distinguis
 - **WHEN** the Runs-list request receives a success status but its response is redirected or cannot be parsed as the expected JSON
 - **THEN** the page identifies an unexpected response rather than an HTTP failure and omits the success status from the error classification
 
+#### Scenario: A successful response contains an invalid Runs envelope or row
+- **WHEN** the Runs-list response is JSON but its envelope, pagination, or run records fail validation
+- **THEN** the page identifies an unexpected response rather than a client failure or HTTP error
+
+#### Scenario: An HTTP error contains a malformed diagnostic code
+- **WHEN** an HTTP error includes a non-string or unsafe API code
+- **THEN** the page still identifies the HTTP status, omits the unsafe code, and keeps its retry available
+
 ### Requirement: Run-list performance changes are evidence-led
 The system SHALL preserve the existing run-list implementation unless measurements show avoidable work materially contributes to the observed latency.
 

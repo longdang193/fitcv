@@ -50,7 +50,7 @@ FitCV Local uses one in-process executor. Its onboarding middleware permits sele
 
    *Alternative considered:* add a new retry service, state layer, or broader response framework. Rejected because these failures can be handled by the existing API, request callback, SQLite projection, and error state.
 
-8. **Classify Runs-list diagnostics at the feature boundary.** Use the existing API error object and response-format codes to distinguish HTTP 4xx/5xx errors, network failures, and malformed or redirected success responses. Display only the fixed `/runs` path, status/code when they represent an HTTP failure, and occurrence time; leave shared response handling unchanged.
+8. **Classify Runs-list diagnostics at the feature boundary.** Use the existing API error object and response-format codes to distinguish HTTP 4xx/5xx errors, network failures, and malformed or redirected success responses, including invalid list envelopes and records. Display only the fixed `/runs` path, status and a validated machine-readable code when they represent an HTTP failure, and occurrence time; leave shared response handling unchanged.
 
    *Alternative considered:* modify the shared API response handler or present every `ApiClientError` status as an HTTP error. Rejected because the shared handler affects many unrelated flows and a malformed success response can carry status 200 without being an HTTP failure.
 

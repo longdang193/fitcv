@@ -38,6 +38,11 @@ const NON_HTTP_RESPONSE_CODES = new Set([
   "unexpected_redirect",
   "invalid_response_format",
 ]);
+const SAFE_DIAGNOSTIC_CODE = /^[a-z][a-z0-9_]{0,63}$/;
+
+function readSafeDiagnosticCode(value: unknown): string | undefined {
+  return typeof value === "string" && SAFE_DIAGNOSTIC_CODE.test(value) ? value : undefined;
+}
 
 export function buildRunsErrorDiagnostics(
   error: unknown,
@@ -46,7 +51,7 @@ export function buildRunsErrorDiagnostics(
 ): RunsErrorDiagnostics {
   const path = fallbackPath.split(/[?#]/, 1)[0] || "/";
   if (error instanceof ApiClientError) {
-    const code = error.code.trim() || undefined;
+    const code = readSafeDiagnosticCode(error.code);
     if (code && NON_HTTP_RESPONSE_CODES.has(code)) {
       return { kind: "response_error", path, occurredAt, code };
     }
@@ -264,6 +269,11 @@ export async function fetchRuns(params?: {
   const path = `/runs${qs ? `?${qs}` : ""}`;
   const res = await apiClient.get<any>(path);
   const payload = isRecord(res.data) ? res.data : null;
+  const invalidResponse = () => new ApiClientError(
+    res.status,
+    "invalid_response_format",
+    "Invalid runs response."
+  );
   if (!payload || !Array.isArray(payload.data) || !payload.data.every((item) => {
     if (!isRecord(item)) return false;
     try {
@@ -273,9 +283,14 @@ export async function fetchRuns(params?: {
       return false;
     }
   })) {
-    throw new Error("Invalid runs response.");
+    throw invalidResponse();
   }
-  const page = readPage(payload);
+  let page: ReturnType<typeof readPage>;
+  try {
+    page = readPage(payload);
+  } catch {
+    throw invalidResponse();
+  }
   return {
     data: payload.data as unknown as PipelineRunResource[],
     page: page.number,

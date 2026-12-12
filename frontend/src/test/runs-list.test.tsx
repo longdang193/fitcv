@@ -807,5 +807,31 @@ describe("Runs List Polling and Query Identity", () => {
       expect(diagnostics?.textContent).toContain("unexpected_redirect");
       expect(diagnostics?.textContent).not.toContain("HTTP 200");
     });
+
+    it("keeps HTTP failure and retry visible when the API error code is malformed", async () => {
+      const container = setupDom();
+      vi.spyOn(apiClient, "get").mockRejectedValue(
+        new ApiClientError(500, { secret: "private" } as unknown as string, "Run list failed.")
+      );
+
+      await act(async () => {
+        root = createRoot(container);
+        root.render(React.createElement(RunsListPage, {
+          onSelectRun: () => {},
+          view: "active",
+          onViewChange: () => {},
+          page: 1,
+          onPageChange: () => {},
+        }));
+      });
+      await flushRunsPromises();
+
+      const diagnostics = container.querySelector(".runs-error-diagnostics");
+      expect(diagnostics?.textContent).toContain("HTTP error response");
+      expect(diagnostics?.textContent).toContain("HTTP 500");
+      expect(diagnostics?.textContent).not.toContain("private");
+      const buttons = Array.from(container.querySelectorAll("button") as NodeListOf<HTMLButtonElement>);
+      expect(buttons.some(button => button.textContent?.trim() === "Retry")).toBe(true);
+    });
   });
 });

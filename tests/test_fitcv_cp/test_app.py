@@ -20766,6 +20766,9 @@ def test_local_bookmarks_are_readable_while_onboarding_is_incomplete(
     tracked_companies = client.get("/tracked-companies", headers=json_headers)
     company_catalog = client.get("/company-catalog", headers=json_headers)
     synonym_suggestions = client.get("/synonym-suggestions", headers=json_headers)
+    synonym_policy = client.get("/synonym-policies/skills", headers=json_headers)
+    synonym_processing_runs = client.get("/synonym-processing-runs", headers=json_headers)
+    synonym_backup = client.get("/synonym-backups/export.zip", headers=json_headers)
     mutating_response = client.post(
         "/bookmarks/actions/remove",
         json={"items": []},
@@ -20786,6 +20789,12 @@ def test_local_bookmarks_are_readable_while_onboarding_is_incomplete(
         assert read_response.headers["content-type"].startswith("application/json")
     assert synonym_suggestions.status_code == 200, synonym_suggestions.text
     assert synonym_suggestions.headers["content-type"].startswith("application/json")
+    assert synonym_policy.status_code == 200, synonym_policy.text
+    assert synonym_policy.headers["content-type"].startswith("application/json")
+    assert synonym_processing_runs.status_code == 200, synonym_processing_runs.text
+    assert synonym_processing_runs.headers["content-type"].startswith("application/json")
+    assert synonym_backup.status_code == 200, synonym_backup.text
+    assert "application/zip" in synonym_backup.headers["content-type"]
     assert mutating_response.status_code == 409
     assert mutating_response.text == "FitCV Local onboarding is incomplete"
     assert unrelated.status_code == 307
