@@ -665,6 +665,12 @@ def test_material_report_digest_binds_analysis_input_identity() -> None:
     assert material_report_digest(first) != material_report_digest(changed)
 
 
+def test_material_report_digest_preserves_legacy_gold_effort_field() -> None:
+    report = {"gold_cohort_effort": {"metric": "gold_cohort_effort", "accepted_artifact_count": 2}}
+
+    assert material_report_metrics(report)["gold_cohort_effort"] == report["gold_cohort_effort"]
+
+
 def test_failure_pareto_keeps_missing_costs_unavailable() -> None:
     rows = build_failure_pareto({
         "optimization_scorecard": {"regeneration_causes": {"render_failure": 3}},

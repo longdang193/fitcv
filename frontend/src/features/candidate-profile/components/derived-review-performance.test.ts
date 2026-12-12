@@ -90,6 +90,15 @@ describe("derived review performance and request errors", () => {
     expect(message).not.toMatch(/\b(4\d\d|5\d\d)\b|server error|timeout/i);
   });
 
+  it("does not report arbitrary post-response TypeErrors as connectivity failures", () => {
+    expect(getDerivedReviewRequestErrorMessage(
+      new TypeError("Cannot read properties of undefined"),
+      "Could not load review.",
+      "GET",
+      "/candidate-profile-creation-attempts/att_1/derived"
+    )).toBe("Could not load review.");
+  });
+
   it("preserves HTTP error messages and actions from the shared request handler", () => {
     expect(getDerivedReviewRequestErrorMessage(
       new ApiClientError(503, "review_unavailable", "Review service unavailable.", "Retry the save."),

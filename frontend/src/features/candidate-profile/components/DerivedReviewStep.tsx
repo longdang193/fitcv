@@ -41,9 +41,14 @@ function generateRandomId(prefix: string): string {
 }
 
 export function getDerivedReviewRequestErrorMessage(error: unknown, fallback: string, _method: string, _path: string): string {
-  if (!(error instanceof ApiClientError) && error instanceof TypeError) {
+  if (
+    !(error instanceof ApiClientError) &&
+    error instanceof TypeError &&
+    /^(failed to fetch|load failed|networkerror when attempting to fetch resource\.)$/i.test(error.message.trim())
+  ) {
     return "The request could not reach the server. Check your connection and retry.";
   }
+  if (error instanceof TypeError) return fallback;
   return getApiErrorMessage(error, fallback);
 }
 

@@ -1141,6 +1141,9 @@ def material_report_metrics(report: dict[str, Any]) -> dict[str, Any]:
             "attempted_outcomes",
             "input_manifest",
             "analysis_input_identity",
+            # Keep this key in the digest projection for previously generated
+            # acceptance evidence, even though new reports no longer emit it.
+            "gold_cohort_effort",
             "failure_pareto",
             "optimization_gate",
         )

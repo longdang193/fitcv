@@ -7700,8 +7700,7 @@ def create_app(
             )
             allowed_before_setup = (
                 setup_path == "/app"
-                or setup_path == "/bookmarks"
-                or setup_path.startswith("/bookmarks/")
+                or (setup_method == "GET" and setup_path == "/bookmarks")
                 or setup_path.startswith(
                     (
                         "/app/",
@@ -7744,7 +7743,6 @@ def create_app(
                         or setup_path.startswith("/tracked-companies/")
                         or setup_path == "/company-catalog"
                         or setup_path.startswith("/company-catalog/")
-                        or setup_path == "/bookmarks"
                         or setup_path.startswith("/synonym-")
                         or setup_path.startswith("/synonym-policies/")
                     )
