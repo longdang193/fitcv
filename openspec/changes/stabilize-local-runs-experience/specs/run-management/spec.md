@@ -147,6 +147,10 @@ The system SHALL present safe diagnostics for Runs-list failures that distinguis
 - **WHEN** the Runs-list request receives an HTTP 4xx or 5xx API error
 - **THEN** the page identifies it as an HTTP error and may show its status and API code with the path and occurrence time
 
+#### Scenario: An HTTP status conflicts with a reserved response code
+- **WHEN** an HTTP 4xx or 5xx error uses a code otherwise reserved for malformed successful responses
+- **THEN** the page classifies it as an HTTP error and preserves the HTTP status
+
 #### Scenario: The Runs request cannot reach the server
 - **WHEN** the Runs-list request fails at the network or proxy boundary
 - **THEN** the page identifies a network failure without inventing an HTTP status or API code

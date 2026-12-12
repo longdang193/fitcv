@@ -52,9 +52,6 @@ export function buildRunsErrorDiagnostics(
   const path = fallbackPath.split(/[?#]/, 1)[0] || "/";
   if (error instanceof ApiClientError) {
     const code = readSafeDiagnosticCode(error.code);
-    if (code && NON_HTTP_RESPONSE_CODES.has(code)) {
-      return { kind: "response_error", path, occurredAt, code };
-    }
     if (Number.isInteger(error.status) && error.status >= 400 && error.status <= 599) {
       return {
         kind: "http_error",
@@ -63,6 +60,9 @@ export function buildRunsErrorDiagnostics(
         status: error.status,
         ...(code ? { code } : {}),
       };
+    }
+    if (code && NON_HTTP_RESPONSE_CODES.has(code)) {
+      return { kind: "response_error", path, occurredAt, code };
     }
     return { kind: "client_error", path, occurredAt, ...(code ? { code } : {}) };
   }

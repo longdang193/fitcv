@@ -34,6 +34,7 @@
 - [x] 5.3 Verify the onboarding route behavior and Runs diagnostics with focused backend and frontend regression tests, then run frontend typecheck.
 - [x] 5.4 Validate the updated OpenSpec change against its implementation and scenarios.
 - [x] 5.5 Classify invalid successful Runs-list payloads as response failures, ignore unsafe diagnostic codes without losing HTTP status/retry UI, and cover all explicitly allowed pre-onboarding read routes with focused regression tests.
+- [x] 5.6 Preserve HTTP 4xx/5xx classification when the API error code matches a response-format code; verify through the real API client response path.
 
 ## Verification Evidence
 
@@ -41,6 +42,7 @@
 - Frontend: `npm run typecheck` — passed; `npm test -- --run` — 33 files and 451 tests passed. These include malformed run display/input payload rejection and in-flight submission protection through dismissal/reopen, alongside selected-profile/input submission, uncertain-response recovery, and list/detail retry states.
 - Follow-up regression checks: `uv run pytest -q tests/test_fitcv_cp/test_app.py::test_local_run_reads_keep_json_responses_while_onboarding_is_incomplete tests/test_fitcv_cp/test_app.py::test_local_bookmarks_are_readable_while_onboarding_is_incomplete tests/test_fitcv_cp/test_app.py::test_local_persisted_run_detail_events_and_jobs_are_readable_during_onboarding` — 3 passed; `npm test -- --run src/test/runs.test.ts src/test/runs-list.test.tsx src/test/api-client.test.ts` — 3 files, 61 tests passed; `npm run typecheck` — passed.
 - Final-review regressions: `uv run pytest -q tests/test_fitcv_cp/test_app.py::test_local_bookmarks_are_readable_while_onboarding_is_incomplete` — 1 passed, covering each allowlisted GET family; `npm test -- --run src/test/runs.test.ts src/test/runs-list.test.tsx src/test/api-client.test.ts` — 3 files, 65 tests passed; `npm run typecheck` — passed.
+- Final-review follow-up: `npm test -- --run src/test/runs.test.ts src/test/runs-list.test.tsx src/test/api-client.test.ts` — 3 files, 66 tests passed; includes an actual mocked HTTP 503 ApiClient response carrying a reserved response code; `npm run typecheck` — passed.
 - OpenSpec: `openspec validate stabilize-local-runs-experience --strict --json` — passed (1 change, 0 validation issues); the added route and diagnostics scenarios were checked against implementation and focused regressions.
 - `git diff --check` — passed.
 - Performance evidence and limits are recorded in `design.md`; results are from the actual local two-run SQLite snapshot and are not an SLO.

@@ -97,6 +97,31 @@ describe("api-client", () => {
     expect(buildRunsErrorDiagnostics(caught)).not.toHaveProperty("code");
   });
 
+  it("keeps HTTP status authoritative when an error uses a reserved response code", async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 503,
+      statusText: "Service Unavailable",
+      headers: new Headers({ "content-type": "application/json" }),
+      json: async () => ({ error: { code: "invalid_response_format", message: "Service unavailable." } }),
+    });
+
+    let caught: unknown;
+    try {
+      await fetchRuns();
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(ApiClientError);
+    expect(buildRunsErrorDiagnostics(caught)).toMatchObject({
+      kind: "http_error",
+      status: 503,
+      code: "invalid_response_format",
+      path: "/runs",
+    });
+  });
+
   it("handles 204 No Content gracefully", async () => {
     globalThis.fetch = vi.fn().mockResolvedValue({
       ok: true,
