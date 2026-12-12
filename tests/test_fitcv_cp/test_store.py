@@ -311,153 +311,6 @@ def test_control_plane_store_lists_run_attempt_payloads_from_events() -> None:
     assert payloads[0]["attempt"]["attempt_id"] == "a1"
 
 
-def test_control_plane_store_delegates_decision_feedback() -> None:
-    captured: dict[str, object] = {}
-
-    def _write(episode, alternatives, event):
-        captured["episode"] = episode
-        captured["alternatives"] = alternatives
-        captured["event"] = event
-        return {"persistence_status": "persisted", "degradation_reason": "none"}
-
-    store = ControlPlaneStore(
-        materialize_episode_and_append_rating_fn=_write,
-        list_decision_rating_events_for_run_fn=lambda run_id: [run_id],
-    )
-    result = store.materialize_episode_and_append_rating("episode", ["alternative"], "event")
-
-    assert result["persistence_status"] == "persisted"
-    assert captured == {
-        "episode": "episode",
-        "alternatives": ["alternative"],
-        "event": "event",
-    }
-    assert store.list_decision_rating_events_for_run("run-1") == ["run-1"]
-
-
-def test_control_plane_store_preference_policy_adapters() -> None:
-    captured: dict[str, object] = {}
-    store = ControlPlaneStore(
-        persist_inverse_training_result_fn=lambda row: {**row, "stored": True},
-        insert_ranking_policy_candidate_fn=lambda row: {**row, "inserted": True},
-        resolve_active_ranking_policy_fn=lambda domain, runtime: {
-            "domain_id": domain,
-            "runtime_contract_fingerprint": runtime,
-        },
-        inspect_ranking_policy_lifecycle_fn=lambda domain: {"domain_id": domain},
-        activate_ranking_policy_candidate_fn=lambda snapshot, **kwargs: captured.update(
-            {"snapshot": snapshot, **kwargs}
-        )
-        or {"status": "active"},
-    )
-
-    assert store.persist_inverse_training_result({"id": "training"})["stored"] is True
-    assert store.insert_ranking_policy_candidate({"id": "snapshot"})["inserted"] is True
-    assert store.resolve_active_ranking_policy("ranking_v1", "runtime")["domain_id"] == "ranking_v1"
-    assert store.inspect_ranking_policy_lifecycle("ranking_v1") == {"domain_id": "ranking_v1"}
-    assert store.activate_ranking_policy_candidate(
-        "snapshot", expected_parent_ref="zero_residual:baseline", acted_by="operator"
-    )["status"] == "active"
-    assert captured["snapshot"] == "snapshot"
-
-
-def test_control_plane_store_candidate_attempt_and_evidence_head_adapters() -> None:
-    store = ControlPlaneStore(
-        persist_candidate_attempt_fn=lambda training, snapshot=None, projection=None: {
-            "training_run": training,
-            "snapshot": snapshot,
-            "optimization_run": projection,
-        },
-        get_decision_evidence_head_fn=lambda domain: {
-            "domain_id": domain,
-            "evidence_head_fingerprint": "head",
-        },
-    )
-
-    result = store.persist_candidate_attempt(
-        {"training_run_id": "training"},
-        {"policy_snapshot_id": "snapshot"},
-        {"preference_optimization_run_id": "por_1"},
-    )
-    assert result["snapshot"] == {"policy_snapshot_id": "snapshot"}
-    assert result["optimization_run"] == {"preference_optimization_run_id": "por_1"}
-    assert store.get_decision_evidence_head("ranking_v1")["evidence_head_fingerprint"] == "head"
-
-
-def test_control_plane_store_public_preference_optimization_adapters() -> None:
-    captured: dict[str, object] = {}
-    store = ControlPlaneStore(
-        list_preference_optimization_runs_fn=lambda **kwargs: [kwargs],
-        get_preference_optimization_run_fn=lambda run_id: {
-            "preference_optimization_run_id": run_id
-        },
-        hide_preference_optimization_run_fn=lambda run_id: {
-            "preference_optimization_run_id": run_id,
-            "hidden_at": "now",
-        },
-        activate_preference_optimization_run_fn=lambda run_id, **kwargs: captured.update(
-            {"activation_run_id": run_id, **kwargs}
-        )
-        or {"policy_status": "active"},
-        inactivate_preference_optimization_run_fn=lambda run_id, **kwargs: captured.update(
-            {"inactivation_run_id": run_id, **kwargs}
-        )
-        or {"policy_status": "retired"},
-    )
-
-    assert store.list_preference_optimization_runs(limit=25) == [{"limit": 25}]
-    assert store.get_preference_optimization_run("por_1")[
-        "preference_optimization_run_id"
-    ] == "por_1"
-    assert store.hide_preference_optimization_run("por_1")["hidden_at"] == "now"
-    assert store.activate_preference_optimization_run(
-        "por_1", expected_parent_ref="zero_residual:baseline"
-    )["policy_status"] == "active"
-    assert store.inactivate_preference_optimization_run(
-        "por_1", expected_active_snapshot_id="rps_1"
-    )["policy_status"] == "retired"
-    assert captured == {
-        "activation_run_id": "por_1",
-        "expected_parent_ref": "zero_residual:baseline",
-        "inactivation_run_id": "por_1",
-        "expected_active_snapshot_id": "rps_1",
-    }
-
-def test_control_plane_store_delegates_inverse_optimization_request_and_lifecycle_limit() -> None:
-    request = object()
-    captured: dict[str, object] = {}
-
-    def load_request(domain_id: str):
-        captured["domain_id"] = domain_id
-        return request
-
-    def inspect(
-        domain_id: str,
-        *,
-        limit: int | None = None,
-        runtime_contract_fingerprint: str | None = None,
-    ):
-        captured["inspect_domain_id"] = domain_id
-        captured["limit"] = limit
-        captured["runtime_contract_fingerprint"] = runtime_contract_fingerprint
-        return {"training_runs": [], "snapshots": [], "events": []}
-
-    store = ControlPlaneStore(
-        load_inverse_optimization_request_fn=load_request,
-        inspect_ranking_policy_lifecycle_fn=inspect,
-    )
-
-    assert store.load_inverse_optimization_request("ranking_v1") is request
-    assert store.inspect_ranking_policy_lifecycle(
-        "ranking_v1", limit=25, runtime_contract_fingerprint="runtime"
-    )["events"] == []
-    assert captured == {
-        "domain_id": "ranking_v1",
-        "inspect_domain_id": "ranking_v1",
-        "limit": 25,
-        "runtime_contract_fingerprint": "runtime",
-    }
-
 def test_control_plane_store_delegates_prototype_resources_and_actions() -> None:
     store = ControlPlaneStore(
         create_run_bundle_fn=lambda run, **kwargs: {"run_id": run.run_id, **kwargs},
@@ -466,9 +319,6 @@ def test_control_plane_store_delegates_prototype_resources_and_actions() -> None
         query_run_jobs_fn=lambda run_id, **kwargs: {"items": [{"run_id": run_id, **kwargs}]},
         set_bookmark_fn=lambda run_job_id: {"run_job_id": run_job_id},
         clear_bookmark_fn=lambda run_job_id: {"cleared": run_job_id},
-        set_run_job_interest_fn=lambda run_job_id, rating, **kwargs: {
-            "run_job_id": run_job_id, "rating": rating, **kwargs
-        },
         reserve_idempotent_action_fn=lambda scope, key, fingerprint: {
             "scope": scope, "key": key, "fingerprint": fingerprint
         },
@@ -481,9 +331,6 @@ def test_control_plane_store_delegates_prototype_resources_and_actions() -> None
     assert store.query_run_jobs("run-1", page=1, page_size=10)["items"][0]["page_size"] == 10
     assert store.set_bookmark("job-1")["run_job_id"] == "job-1"
     assert store.clear_bookmark("job-1")["cleared"] == "job-1"
-    assert store.set_run_job_interest(
-        "job-1", 4, rating_contract_revision="interest-v1", action_id="action-1"
-    )["rating"] == 4
     assert store.reserve_idempotent_action("runs:create", "key", "fp")["fingerprint"] == "fp"
 
 
@@ -500,9 +347,6 @@ def test_control_plane_store_delegates_remaining_prototype_store_contracts() -> 
         get_run_detail_fn=lambda run_id: {"run_id": run_id},
         iter_run_jobs_for_export_fn=lambda run_id, **kwargs: iter([{"run_id": run_id, **kwargs}]),
         list_bookmarks_fn=lambda: [{"bookmark_id": "bookmark-1"}],
-        clear_run_job_interest_fn=lambda run_job_id, **kwargs: {
-            "run_job_id": run_job_id, **kwargs
-        },
         complete_idempotent_action_fn=lambda action_id, response: captured.update(
             {"action_id": action_id, "response": response}
         ),
@@ -527,7 +371,6 @@ def test_control_plane_store_delegates_remaining_prototype_store_contracts() -> 
     assert store.get_run_detail("run-1")["run_id"] == "run-1"
     assert list(store.iter_run_jobs_for_export("run-1", stage="screening"))[0]["stage"] == "screening"
     assert store.list_bookmarks()[0]["bookmark_id"] == "bookmark-1"
-    assert store.clear_run_job_interest("job-1", action_id="action-1")["action_id"] == "action-1"
     store.complete_idempotent_action("action-1", {"ok": True})
     assert captured == {"action_id": "action-1", "response": {"ok": True}}
     assert store.list_cv_versions("job-1")[0]["run_job_id"] == "job-1"

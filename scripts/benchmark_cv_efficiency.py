@@ -26,20 +26,6 @@ from fitcv_cp.run_artifact_contracts import (
     collect_normalized_generation_traces,
 )
 from fitcv.contracts import EFFICIENCY_CONTRACT_VERSION
-try:
-    from scripts.fitcv_analytics import (
-        build_bronze_observations,
-        build_gold_cohort_effort,
-        build_silver_facts,
-        compute_projection_input_fingerprint,
-    )
-except ModuleNotFoundError:
-    from fitcv_analytics import (
-        build_bronze_observations,
-        build_gold_cohort_effort,
-        build_silver_facts,
-        compute_projection_input_fingerprint,
-    )
 
 DEFAULT_JSON = REPO_ROOT / "docs/superpowers/evidence/2026-10-02-fitcv-runtime-efficiency-baseline.json"
 DEFAULT_MARKDOWN = REPO_ROOT / "docs/superpowers/evidence/2026-10-02-fitcv-runtime-efficiency-baseline.md"
@@ -1129,84 +1115,6 @@ def build_baseline(
     run_jobs_by_run_id: dict[str, Iterable[Any]] | None = None,
 ) -> dict[str, Any]:
     report = _build_baseline(runs, run_jobs_by_run_id=run_jobs_by_run_id)
-    report["projection_input_fingerprint"] = compute_projection_input_fingerprint(REPO_ROOT)
-    cohort_id = ",".join(str(value) for value in report.get("selection", {}).get("run_ids", [])) or "unclassified"
-    outcomes = [item for item in list(report.get("attempted_outcomes") or []) if isinstance(item, dict)]
-    accepted_artifact_records = [
-        item for item in list(report.get("accepted_artifact_records") or [])
-        if isinstance(item, dict) and str(item.get("artifact_id") or "").strip()
-    ]
-    source_rows: dict[str, list[dict[str, Any]]] = {
-        "provider_attempt": [
-            {
-                "source_id": f"benchmark-provider:{index}",
-                "run_job_id": str(outcome.get("run_job_id") or f"benchmark-job:{index}"),
-                "provider_call_count": outcome.get("provider_call_count"),
-                "token_total": outcome.get("token_total"),
-                "cohort_id": cohort_id,
-                "cohort_type": "benchmark",
-            }
-            for index, outcome in enumerate(outcomes)
-        ],
-        "generation_attempt": [
-            {
-                "source_id": f"benchmark-generation:{index}",
-                "run_job_id": str(outcome.get("run_job_id") or f"benchmark-job:{index}"),
-                "status": "accepted" if str(outcome.get("status") or "").lower() in {"accepted", "succeeded", "success"} else "failed",
-                "attempt_count": outcome.get("attempt_count"),
-                "cohort_id": cohort_id,
-                "cohort_type": "benchmark",
-            }
-            for index, outcome in enumerate(outcomes)
-        ],
-        "accepted_artifact": [
-            {
-                "source_id": f"benchmark-artifact:{index}",
-                "run_job_id": str(artifact.get("run_job_id") or f"benchmark-job:{index}"),
-                "artifact_id": str(artifact["artifact_id"]),
-                "content_checksum": artifact.get("content_checksum"),
-                "status": "accepted",
-                "render_acceptance": artifact.get("render_acceptance"),
-                "page_fit_status": artifact.get("page_fit_status"),
-                "cohort_id": cohort_id,
-                "cohort_type": "benchmark",
-            }
-            for index, artifact in enumerate(accepted_artifact_records)
-        ],
-    }
-    if not outcomes and not accepted_artifact_records:
-        source_rows = {}
-    bronze = build_bronze_observations(
-        source_rows,
-        source_commit="benchmark-report",
-        declared_input_fingerprint=material_report_digest(report),
-        ingested_at="report",
-    )
-    canonical_cohort = build_gold_cohort_effort(build_silver_facts(bronze))
-    report["gold_cohort_effort"] = canonical_cohort[0] if canonical_cohort else {
-        "metric": "gold_cohort_effort",
-        "grain": "cohort",
-        "cohort_id": cohort_id,
-        "cohort_type": "benchmark",
-        "attempted_job_count": 0,
-        "accepted_artifact_count": 0,
-        "provider_call_count": None,
-        "token_total": None,
-        "per_accepted_artifact": None,
-        "unavailable_reason": "no_attempted_jobs",
-        "source_run_job_ids": [],
-    }
-    report["gold_cv_effort"] = {
-        "alias_of": "gold_cohort_effort",
-        "metric": "gold_cohort_effort",
-        "cohort_id": report["gold_cohort_effort"].get("cohort_id"),
-        "accepted_artifact_count": report["gold_cohort_effort"].get("accepted_artifact_count"),
-        "attempted_generation_job_count": report["gold_cohort_effort"].get("attempted_job_count"),
-        "provider_call_count": report["gold_cohort_effort"].get("provider_call_count"),
-        "token_total": report["gold_cohort_effort"].get("token_total"),
-        "per_accepted_artifact": report["gold_cohort_effort"].get("per_accepted_artifact"),
-        "unavailable_reason": report["gold_cohort_effort"].get("unavailable_reason"),
-    }
     report["failure_pareto"] = build_failure_pareto(report)
     report["optimization_gate"] = evaluate_promotion_gate({}, {})
     return report
@@ -1233,7 +1141,6 @@ def material_report_metrics(report: dict[str, Any]) -> dict[str, Any]:
             "attempted_outcomes",
             "input_manifest",
             "analysis_input_identity",
-            "gold_cohort_effort",
             "failure_pareto",
             "optimization_gate",
         )
@@ -1285,7 +1192,6 @@ def _markdown(report: dict[str, Any]) -> str:
     attribution = dict(report.get("attribution") or {})
     timing = dict(report.get("timing") or {})
     scorecard = dict(report.get("optimization_scorecard") or {})
-    gold_effort = dict(report.get("gold_cohort_effort") or {})
     sections = dict(scorecard.get("sections") or {})
     return "\n".join(
         [
@@ -1306,7 +1212,6 @@ def _markdown(report: dict[str, Any]) -> str:
             f"- Provider calls: `{workload.get('provider_call_count', 0)}`",
             f"- Tokens: `{workload.get('token_total', 0)}`",
             f"- Regenerations: `{workload.get('regeneration_count', 0)}`",
-            f"- Gold effort digest source: `{gold_effort.get('metric', 'unavailable')}`",
             f"- Render retries: `{workload.get('render_retry_count', 0)}`",
             f"- Unmatched traces: `{attribution.get('unmatched_trace_count', 0)}`",
             f"- Unattributed accepted artifacts: `{attribution.get('unattributed_accepted_artifact_count', 0)}`",

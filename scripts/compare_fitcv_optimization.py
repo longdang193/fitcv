@@ -56,7 +56,7 @@ def _quality(report: dict[str, Any]) -> dict[str, Any]:
     page_fit = dict(coverage.get("page_fit_success") or {})
     accepted = dict(report.get("accepted_cv") or {})
     return {
-        "accepted_artifact_count": _number(accepted.get("count", report.get("gold_cv_effort", {}).get("accepted_artifact_count"))),
+        "accepted_artifact_count": _number(accepted.get("count")),
         "grounding": dict(coverage.get("grounding") or coverage.get("attribution") or {}),
         "one_page": page_fit,
     }

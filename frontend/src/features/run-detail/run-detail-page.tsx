@@ -34,8 +34,7 @@ import {
   RunStageResource,
   isRunPollingActive,
 } from "../runs/types";
-import { setJobBookmark, clearJobBookmark, setJobInterest, clearJobInterest } from "../job-evaluation/api";
-import { getInterestRatingDisabledReason, InterestRating } from "../job-evaluation/components/InterestRating";
+import { setJobBookmark, clearJobBookmark } from "../job-evaluation/api";
 import { PipelineOutcome } from "../job-evaluation/components/PipelineOutcome";
 import {
   downloadCvVersion,
@@ -1473,37 +1472,6 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
     }
   };
 
-  // Interest rating
-  const handleRateJob = async (job: RunJobItem, newRating: number | null) => {
-    const currentRating = typeof job.rating === "number" ? job.rating : job.interest_rating || null;
-    const resolvedRating = newRating === null || newRating <= 0 ? null : newRating;
-    if (resolvedRating === currentRating) return;
-    setJobs((prev) =>
-      prev.map((j) =>
-        j.run_job_id === job.run_job_id ? { ...j, rating: resolvedRating, interest_rating: resolvedRating } : j
-      )
-    );
-    try {
-      if (resolvedRating === null) {
-        await clearJobInterest(runId, job.run_job_id);
-      } else {
-        await setJobInterest(runId, job.run_job_id, resolvedRating);
-      }
-    } catch (err: any) {
-      setJobs((prev) =>
-        prev.map((j) =>
-          j.run_job_id === job.run_job_id ? { ...j, rating: currentRating, interest_rating: currentRating } : j
-        )
-      );
-      notificationStore.notify({
-        dedupe: "rate:err:" + job.run_job_id,
-        type: "error",
-        title: "Rating failed",
-        message: err.message || "Could not save rating.",
-      });
-    }
-  };
-
   const clearJobDownloadError = (runJobId: string) => {
     setCvDownloadErrors((prev) => {
       if (!(runJobId in prev)) return prev;
@@ -2507,7 +2475,6 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
                           const jobTitle = item.title || "Job";
                           const cvCaps = resolveJobCvCapabilities(item);
                           const cvOutcome = resolveJobCvOutcome(item);
-                          const currentRating = typeof item.rating === "number" ? item.rating : item.interest_rating || 0;
                           const isBookmarked = Boolean(item.bookmarked);
                           const isSelected = selectedJobIds.includes(item.run_job_id);
                           const showCvRowActions =
@@ -2582,15 +2549,8 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
                                     </a>
                                   </div>
 
-                                  {/* Interest Rating & Bookmark */}
+                                  {/* Bookmark */}
                                   <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                                    <InterestRating
-                                      rating={currentRating}
-                                      disabled={item.capabilities?.rate === false}
-                                      disabledReason={getInterestRatingDisabledReason(item)}
-                                      onChange={(newRating) => handleRateJob(item, newRating)}
-                                      ariaLabelPrefix={`Application Interest for ${jobTitle}`}
-                                    />
                                     <button
                                       type="button"
                                       className="small-action bookmark-btn"

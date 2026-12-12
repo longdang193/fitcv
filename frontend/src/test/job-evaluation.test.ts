@@ -2,8 +2,6 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import {
   setJobBookmark,
   clearJobBookmark,
-  setJobInterest,
-  clearJobInterest,
   previewRunJobExport,
   exportRunJobSelection,
 } from "../features/job-evaluation/api";
@@ -12,6 +10,7 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { FitEvidenceDrawer } from "../features/job-evaluation/components/FitEvidenceDrawer";
 import { PipelineOutcome } from "../features/job-evaluation/components/PipelineOutcome";
+import { JobEvaluationTable } from "../features/job-evaluation/components/JobEvaluationTable";
 import { RunJobItem } from "../features/runs/types";
 
 
@@ -66,31 +65,37 @@ describe("job evaluation slice and api", () => {
     expect(clearRes.bookmarked).toBe(false);
   });
 
-  it("sets and clears job interest with application-interest-v1 revision", async () => {
-    const putSpy = vi.spyOn(apiClient, "put").mockResolvedValueOnce({
-      data: {
-        data: { run_job_id: "job-2", rating: 5, rating_contract_revision: "application-interest-v1" },
-      },
-      status: 200,
-    } as any);
+  it("omits interest ratings from job evaluation while preserving job actions", () => {
+    const markup = renderToStaticMarkup(
+      React.createElement(JobEvaluationTable, {
+        jobs: [{
+          run_job_id: "job-2",
+          job_id: "external-2",
+          title: "Platform Engineer",
+          company: "Acme",
+          current_stage_id: "ranking",
+          status: "evaluated",
+          result_bucket: "passed",
+          bookmarked: true,
+          interest_rating: 5,
+          capabilities: { bookmark: true, rate: true },
+        }] as RunJobItem[],
+        loading: false,
+        page: 1,
+        pageSize: 20,
+        total: 1,
+        onPageChange: () => undefined,
+        onToggleBookmark: () => undefined,
+        onChangeInterest: () => undefined,
+        onInspectEvidence: () => undefined,
+      } as any)
+    );
 
-    const deleteSpy = vi.spyOn(apiClient, "delete").mockResolvedValueOnce({
-      data: {
-        data: { run_job_id: "job-2", rating: null },
-      },
-      status: 200,
-    } as any);
-
-    const interestRes = await setJobInterest("run-1", "job-2", 5);
-    expect(putSpy).toHaveBeenCalledWith("/runs/run-1/jobs/job-2/interest", {
-      rating: 5,
-      rating_contract_revision: "application-interest-v1",
-    });
-    expect(interestRes.rating).toBe(5);
-
-    const clearRes = await clearJobInterest("run-1", "job-2");
-    expect(deleteSpy).toHaveBeenCalledWith("/runs/run-1/jobs/job-2/interest");
-    expect(clearRes.rating).toBeNull();
+    expect(markup).not.toContain("Application Interest");
+    expect(markup).not.toContain("Rate 1 star");
+    expect(markup).toContain("Platform Engineer");
+    expect(markup).toContain('aria-label="Remove Platform Engineer from bookmarks"');
+    expect(markup).toContain("Evidence");
   });
 
   it("handles preview and export of filtered run jobs", async () => {

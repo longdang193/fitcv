@@ -192,7 +192,6 @@ This matrix defines current SSOT ownership for migration execution.
 | `config/policy/cv.yaml` | CV generation and validation policy | Owns nested `cv.*` contract (`preset`, composition, validation, generation defaults). |
 | `config/policy/eligibility.yaml` | location/language eligibility policy | Sole mutable owner of factor modes and absolute normalization values; ranking/runtime/env config may not shadow `eligibility_policy`. |
 | `config/policy/ranking.yaml` | ranking-v2 baseline policy | Sole mutable owner of exact ranking policy, absolute defaults, fixed weights, label thresholds, active baseline mode, and label-migration gate. |
-| `config/policy/decision_learning.yaml` | decision-learning policy | Sole owner of ordinal 1–5 application-interest labels, compiler policy, latent-residual optimizer/evaluation policy, and Phase 7 activation threshold/version. Not exposed as a runtime setting. |
 | `config/taxonomy/taxonomy.yaml` | shared business taxonomy and enum families | Owns seniority taxonomy, location/contract/experience enums, role taxonomy maps. |
 | `config/taxonomy/skill_synonyms.yaml` | global skill alias policy | Alias keys are unique after normalization and compile directly to terminal canonical values. |
 | `config/taxonomy/domain_synonyms.yaml` | global domain alias policy | Uses same duplicate rejection and terminal compilation contract as skill aliases. |
@@ -486,22 +485,6 @@ the non-secret routing overlay.
 - [architecture.md](architecture.md)
 
 
-
-## Decision Feedback Policy
-
-- `decision-learning-v1` owns one ordinal `application-interest-v1` scale.
-- Stars capture personal application interest after eligibility; they do not record applications or change ranking.
-- Strict SSOT mode requires `config/policy/decision_learning.yaml` and rejects environment or other-policy shadows.
-- Phase 4 exposes no optimizer, learned vector, pairwise compiler, or settings control.
-- Phase 5 compiler policy owns versioned minimum gaps, gap weights, and episode evidence budget; compiler output remains non-persistent and inactive.
-## Offline Preference Learning
-
-- `decision_learning_policy.policy_version` is `decision-learning-v2`; rating scale remains `application-interest-v1` and compiler remains `preference-compiler-v1`.
-- `inverse_optimization` owns fixed alpha, margin, regularization, norm bound, CLARABEL iteration limit, numeric tolerances, and episode-grouped evaluation settings. No CLI numeric override or admin setting exists.
-- Install local solver support with `uv run --extra inverse-optimization ...`. The shared control-plane Docker image installs the same `.[inverse-optimization]` extra for both web and worker; optimizer parameters remain config-only and are never accepted from HTTP forms.
-- Activation config is exact: `activation_version: ranking-policy-lifecycle-v1` and `minimum_fold_vector_stability: 0.0`. Existing `numeric_equivalence_absolute` owns metric tolerance and vector no-op equivalence; no CLI override exists.
-- Pure commands remain `train --domain <id> --input <bundle>` and `evaluate ... [--parent <path>]`. Lifecycle commands are `candidate`, `reject`, `activate`, `rollback`, and `inspect`; all emit canonical JSON and use atomic file replacement when `--output` is supplied. `/admin/optimization` adapts stored SQLite evidence into the same shared candidate operation and exposes no numeric optimizer settings.
-- Exit codes are `0` for valid terminal/action results, `2` for invalid input or unknown identity, `3` for solver/dependency/storage failure, and `4` for promotion rejection, stale/conflicting lifecycle state, or incompatibility.
 
 ## Ranking-to-CV and Renderer Configuration
 

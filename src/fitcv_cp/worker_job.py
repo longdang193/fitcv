@@ -27,7 +27,6 @@ from typing import Any, Mapping
 
 import yaml
 
-from fitcv.decision_feedback import build_decision_feedback_source
 from fitcv.candidate import canonical_candidate_checksum, runtime_profile_value
 from fitcv.cv_generator import (
     build_markdown_render_proof_identity,
@@ -63,12 +62,6 @@ from fitcv.ranking_contract import (
     normalize_score_state,
     ranking_cv_handoff_sha256,
     validate_ranking_cv_handoff,
-)
-from fitcv.preference_policy import (
-    PreferenceRuntimeContract,
-    ResolvedPreferencePolicy,
-    resolve_zero_residual_policy,
-    resolved_preference_policy_from_snapshot,
 )
 from fitcv.pipeline_contracts import (
     PIPELINE_STAGE_SEQUENCE,
@@ -115,7 +108,6 @@ from fitcv_cp.sqlite_store import (
     update_run_settings_used,
     update_run_stage_transition_artifacts,
     update_run_status,
-    resolve_active_ranking_policy,
     ensure_control_plane_database,
     resolve_candidate_profile_path,
 )
@@ -486,26 +478,6 @@ def _persist_cv_validation_quarantine_records(
         record["submission_clearance"] = "blocked"
 
 
-def _resolve_worker_preference_policy(
-    runtime_contract: PreferenceRuntimeContract,
-) -> ResolvedPreferencePolicy:
-    snapshot = resolve_active_ranking_policy(
-        runtime_contract.domain_id,
-        runtime_contract.runtime_contract_fingerprint,
-    )
-    if snapshot is None:
-        return resolve_zero_residual_policy(
-            runtime_contract,
-            status="zero_residual_no_active",
-        )
-    try:
-        return resolved_preference_policy_from_snapshot(runtime_contract, snapshot)
-    except (TypeError, ValueError):
-        return resolve_zero_residual_policy(
-            runtime_contract,
-            status="zero_residual_invalid",
-            diagnostic_code="invalid_active_snapshot",
-        )
 _NON_SKILL_MIN_SUPPORT_FOR_PROPOSAL = 2
 _WINDOWS_ABSOLUTE_PATH_PATTERN = re.compile(r"^[A-Za-z]:[\\/]")
 
@@ -2118,16 +2090,6 @@ def _build_results_export_payload(
             decoded_profile = None
         if isinstance(decoded_profile, dict):
             candidate_profile = decoded_profile
-    if effective_config and candidate_profile:
-        try:
-            payload["decision_feedback_source"] = build_decision_feedback_source(
-                run_id=run_id,
-                candidate_profile=candidate_profile,
-                config=effective_config,
-                scoring_rows=export_results,
-            )
-        except ValueError as exc:
-            logger.warning("[run_id=%s] Decision feedback unavailable: %s", run_id, exc)
     if diagnostic_support["late_stage_reuse_snapshots"]:
         payload["diagnostic_support"] = diagnostic_support
     require_payload_keys(
@@ -3755,7 +3717,6 @@ def execute_pipeline_run(
                     checkpoint_payload=checkpoint_payload,
                     reuse_snapshots=late_stage_reuse_snapshots,
                     stage_progress_callback=_stage_progress_callback if run_mode == "run_all" else None,
-                    preference_policy_resolver=_resolve_worker_preference_policy,
                 )
 
             paused_after_stage = str(summary.get("paused_after_stage") or "").strip() or None

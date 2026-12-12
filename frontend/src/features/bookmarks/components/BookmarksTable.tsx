@@ -2,7 +2,6 @@ import type { DateRange } from "../../../components/DateRangeFilter";
 import React from "react";
 import { DataTable, TableColumn, Button, LoadingState } from "../../../components";
 import { BookmarkItem } from "../types";
-import { getInterestRatingDisabledReason, InterestRating } from "../../job-evaluation/components/InterestRating";
 import { PipelineOutcome } from "../../job-evaluation/components/PipelineOutcome";
 import { formatDisplayValue, formatIdentifier } from "../../../lib/format";
 import { extractRequiredJobSkills } from "../../runs/api";
@@ -19,7 +18,6 @@ export interface BookmarksTableProps {
   onToggleSelectAll: () => void;
   onRemoveSingle: (bookmark: BookmarkItem) => void;
   onInspectEvidence: (bookmark: BookmarkItem) => void;
-  onChangeInterest?: (bookmark: BookmarkItem, rating: number | null) => void;
   onSelectRun?: (runId: string) => void;
   hasFilters?: boolean;
   dateRange?: DateRange;
@@ -38,7 +36,6 @@ export const BookmarksTable: React.FC<BookmarksTableProps> = ({
   onToggleSelectAll,
   onRemoveSingle,
   onInspectEvidence,
-  onChangeInterest,
   onSelectRun,
   hasFilters = false,
   dateRange,
@@ -109,15 +106,6 @@ export const BookmarksTable: React.FC<BookmarksTableProps> = ({
             >
               {item.title || "Untitled Job"}
             </a> : <strong style={{ fontSize: 14 }}>{item.title || "Untitled Job"}</strong>}
-          </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <InterestRating
-              rating={item.rating}
-              disabled={!onChangeInterest || item.capabilities?.rate === false}
-              disabledReason={getInterestRatingDisabledReason(item)}
-              onChange={(newRating) => onChangeInterest?.(item, newRating)}
-              ariaLabelPrefix={`Application Interest for ${item.title}`}
-            />
           </div>
         </div>
       ),

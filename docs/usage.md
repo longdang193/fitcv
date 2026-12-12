@@ -134,19 +134,6 @@ Archive and delete stay separate on purpose:
 - delete uses `archived_at` age, defaults to `Older than 30 days`, submits threshold only, and relies on backend `deleted_count` for the final result.
 - delete does not clear shared caches, embeddings, bookmarks, or settings.
 
-## Preference Optimization
-
-Use `/admin/optimization` after rating jobs with 1-5-star application interest.
-
-1. Review evidence counts, active policy mode, and policy fingerprints.
-2. Review **Rating Evidence** for up to 50 newest effective saved ratings, including run, job, saved baseline rank, baseline fit/label, and ordinal stars.
-3. Select **Optimize Current Evidence** to create an inactive candidate.
-4. Inspect solver, evaluation, coverage, and blocking reasons.
-5. Activate or reject candidate manually with an operator label.
-6. Roll back compatible learned policy to prior eligible snapshot or `zero_residual`.
-
-All actions use redirect-after-POST. Page accepts no optimizer numeric parameters, and missing or stale evidence produces bounded notices rather than raw errors.
-
 ## Settings Workflow
 
 Use `/admin/settings` to tune future-run defaults.
@@ -184,7 +171,6 @@ second-instance reuse, shutdown, process exit, and fixed size/startup/memory bud
 - `GET /admin/runs`
 - `GET /admin/runs/{run_id}`
 - `GET /admin/settings`
-- `GET /admin/optimization`
 - `GET /local/onboarding`
 - `GET /local/data`
 - `GET /local/system`
@@ -204,8 +190,7 @@ The modern FitCV application is available at `/app` (or `/app/#/<route>`):
 2. **Candidate Profile (`#/candidate-profile`)**: Catalog and step-by-step profile creation wizard.
 3. **Scans (`#/scans`)**: Company scanner workflows, job collection, and output views.
 4. **Runs (`#/runs`)**: Pipeline run execution, live event stream, and stage debugging.
-5. **Job Evaluation (`#/job-evaluation`)**: Job fit evidence inspection and independent application interest rating.
+5. **Job Evaluation (`#/job-evaluation`)**: Inspect job-fit evidence.
 6. **CV Review (`#/cv-review`)**: Versioned tailored CV history, safe preview, decision recording, and download.
 7. **Bookmarks (`#/bookmarks`)**: Saved job management with CSV and full-data ZIP export.
 8. **Synonyms (`#/synonyms`)**: Skill/domain/role-family synonym editor and review queue.
-9. **Personalization (`#/settings/personalization`)**: Baseline vs. personalized ranking configuration.

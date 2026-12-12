@@ -19,7 +19,6 @@ from dataclasses import dataclass
 from collections.abc import Iterator
 from typing import Any, Protocol, cast
 
-from fitcv.inverse_optimization import InverseOptimizationRequest
 from fitcv_cp.backend_runtime import BackendRuntime, set_backend_runtime
 from fitcv_cp import sqlite_store
 from fitcv_cp.models import PipelineRun, RunEvent
@@ -115,8 +114,6 @@ class RunStore(Protocol):
     def resolve_job_selection(self, run_job_ids: list[str], **kwargs: Any) -> dict[str, Any]: ...
     def remove_bookmarks(self, run_job_ids: list[str], **kwargs: Any) -> dict[str, Any]: ...
     def list_selected_jobs(self, run_job_ids: list[str], **kwargs: Any) -> list[dict[str, Any]]: ...
-    def set_run_job_interest(self, run_job_id: str, rating: int, **kwargs: Any) -> dict[str, Any]: ...
-    def clear_run_job_interest(self, run_job_id: str, **kwargs: Any) -> dict[str, Any]: ...
     def reserve_idempotent_action(self, scope: str, key: str, fingerprint: str) -> dict[str, Any]: ...
     def fail_idempotent_action(self, action_id: str) -> None: ...
     def complete_idempotent_action(self, action_id: str, response: dict[str, Any]) -> None: ...
@@ -189,34 +186,6 @@ class RunStore(Protocol):
         expected_row_revision: int | None = None,
     ) -> dict[str, str]: ...
     def update_run_stage_transition_artifacts(self, run_id: str, stage_transition_artifacts_json: str) -> dict[str, str]: ...
-    def materialize_episode_and_append_rating(self, episode: Any, alternatives: Any, event: Any) -> dict[str, str]: ...
-    def list_decision_rating_events_for_run(self, run_id: str) -> list[Any]: ...
-    def persist_inverse_training_result(self, row: dict[str, Any]) -> dict[str, Any]: ...
-    def insert_ranking_policy_candidate(self, row: dict[str, Any]) -> dict[str, Any]: ...
-    def persist_candidate_attempt(
-        self,
-        training: dict[str, Any],
-        snapshot: dict[str, Any] | None = None,
-        projection: dict[str, Any] | None = None,
-    ) -> dict[str, Any]: ...
-    def list_preference_optimization_runs(self, *, limit: int = 100) -> list[dict[str, Any]]: ...
-    def get_preference_optimization_run(self, run_id: str) -> dict[str, Any]: ...
-    def hide_preference_optimization_run(self, run_id: str) -> dict[str, Any]: ...
-    def activate_preference_optimization_run(self, run_id: str, **kwargs: Any) -> dict[str, Any]: ...
-    def inactivate_preference_optimization_run(self, run_id: str, **kwargs: Any) -> dict[str, Any]: ...
-    def get_decision_evidence_head(self, domain_id: str) -> dict[str, Any]: ...
-    def load_inverse_optimization_request(self, domain_id: str) -> InverseOptimizationRequest: ...
-    def activate_ranking_policy_candidate(self, snapshot_id: str, **kwargs: Any) -> dict[str, Any]: ...
-    def reject_ranking_policy_candidate(self, snapshot_id: str, **kwargs: Any) -> dict[str, Any]: ...
-    def rollback_ranking_policy(self, domain_id: str, **kwargs: Any) -> dict[str, Any]: ...
-    def resolve_active_ranking_policy(self, domain_id: str, runtime_fingerprint: str) -> dict[str, Any] | None: ...
-    def inspect_ranking_policy_lifecycle(
-        self,
-        domain_id: str,
-        *,
-        limit: int | None = None,
-        runtime_contract_fingerprint: str | None = None,
-    ) -> dict[str, Any]: ...
     def insert_cv_version_row(self, row: dict[str, Any]) -> list[Any]: ...
 
 
@@ -337,23 +306,6 @@ class ControlPlaneStore:
     update_run_synonym_proposals_fn: Any | None = None
     update_run_cv_generation_debug_fn: Any | None = None
     update_run_stage_transition_artifacts_fn: Any | None = None
-    materialize_episode_and_append_rating_fn: Any | None = None
-    list_decision_rating_events_for_run_fn: Any | None = None
-    persist_inverse_training_result_fn: Any | None = None
-    insert_ranking_policy_candidate_fn: Any | None = None
-    persist_candidate_attempt_fn: Any | None = None
-    list_preference_optimization_runs_fn: Any | None = None
-    get_preference_optimization_run_fn: Any | None = None
-    hide_preference_optimization_run_fn: Any | None = None
-    activate_preference_optimization_run_fn: Any | None = None
-    inactivate_preference_optimization_run_fn: Any | None = None
-    get_decision_evidence_head_fn: Any | None = None
-    load_inverse_optimization_request_fn: Any | None = None
-    activate_ranking_policy_candidate_fn: Any | None = None
-    reject_ranking_policy_candidate_fn: Any | None = None
-    rollback_ranking_policy_fn: Any | None = None
-    resolve_active_ranking_policy_fn: Any | None = None
-    inspect_ranking_policy_lifecycle_fn: Any | None = None
     insert_cv_version_row_fn: Any | None = None
     create_run_bundle_fn: Any | None = None
     query_runs_fn: Any | None = None
@@ -368,8 +320,6 @@ class ControlPlaneStore:
     resolve_job_selection_fn: Any | None = None
     remove_bookmarks_fn: Any | None = None
     list_selected_jobs_fn: Any | None = None
-    set_run_job_interest_fn: Any | None = None
-    clear_run_job_interest_fn: Any | None = None
     reserve_idempotent_action_fn: Any | None = None
     fail_idempotent_action_fn: Any | None = None
     complete_idempotent_action_fn: Any | None = None
@@ -996,23 +946,6 @@ class ControlPlaneStore:
             **kwargs,
         )
 
-    def set_run_job_interest(self, run_job_id: str, rating: int, **kwargs: Any) -> dict[str, Any]:
-        return self._call_dict(
-            self.set_run_job_interest_fn,
-            sqlite_store.set_run_job_interest,
-            run_job_id,
-            rating,
-            **kwargs,
-        )
-
-    def clear_run_job_interest(self, run_job_id: str, **kwargs: Any) -> dict[str, Any]:
-        return self._call_dict(
-            self.clear_run_job_interest_fn,
-            sqlite_store.clear_run_job_interest,
-            run_job_id,
-            **kwargs,
-        )
-
     def reserve_idempotent_action(self, scope: str, key: str, fingerprint: str) -> dict[str, Any]:
         return self._call_dict(
             self.reserve_idempotent_action_fn,
@@ -1434,175 +1367,6 @@ class ControlPlaneStore:
             sqlite_store.update_run_stage_transition_artifacts,
             run_id,
             stage_transition_artifacts_json,
-        )
-
-    def materialize_episode_and_append_rating(
-        self,
-        episode: Any,
-        alternatives: Any,
-        event: Any,
-    ) -> dict[str, str]:
-        return self._call_dict(
-            self.materialize_episode_and_append_rating_fn,
-            sqlite_store.materialize_episode_and_append_rating,
-            episode,
-            alternatives,
-            event,
-        )
-
-    def list_decision_rating_events_for_run(self, run_id: str) -> list[Any]:
-        return self._call_list(
-            self.list_decision_rating_events_for_run_fn,
-            sqlite_store.list_decision_rating_events_for_run,
-            run_id,
-        )
-
-    def persist_inverse_training_result(self, row: dict[str, Any]) -> dict[str, Any]:
-        return self._call_dict(
-            self.persist_inverse_training_result_fn,
-            sqlite_store.persist_inverse_training_result,
-            row,
-        )
-
-    def insert_ranking_policy_candidate(self, row: dict[str, Any]) -> dict[str, Any]:
-        return self._call_dict(
-            self.insert_ranking_policy_candidate_fn,
-            sqlite_store.insert_ranking_policy_candidate,
-            row,
-        )
-
-    def persist_candidate_attempt(
-        self,
-        training: dict[str, Any],
-        snapshot: dict[str, Any] | None = None,
-        projection: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        return self._call_dict(
-            self.persist_candidate_attempt_fn,
-            sqlite_store.persist_candidate_attempt,
-            training,
-            snapshot,
-            projection,
-        )
-
-    def list_preference_optimization_runs(
-        self, *, limit: int = 100
-    ) -> list[dict[str, Any]]:
-        return self._call_list(
-            self.list_preference_optimization_runs_fn,
-            sqlite_store.list_preference_optimization_runs,
-            limit=limit,
-        )
-
-    def get_preference_optimization_run(self, run_id: str) -> dict[str, Any]:
-        return self._call_dict(
-            self.get_preference_optimization_run_fn,
-            sqlite_store.get_preference_optimization_run,
-            run_id,
-        )
-
-    def hide_preference_optimization_run(self, run_id: str) -> dict[str, Any]:
-        return self._call_dict(
-            self.hide_preference_optimization_run_fn,
-            sqlite_store.hide_preference_optimization_run,
-            run_id,
-        )
-
-    def activate_preference_optimization_run(
-        self, run_id: str, **kwargs: Any
-    ) -> dict[str, Any]:
-        return self._call_dict(
-            self.activate_preference_optimization_run_fn,
-            sqlite_store.activate_preference_optimization_run,
-            run_id,
-            **kwargs,
-        )
-
-    def inactivate_preference_optimization_run(
-        self, run_id: str, **kwargs: Any
-    ) -> dict[str, Any]:
-        return self._call_dict(
-            self.inactivate_preference_optimization_run_fn,
-            sqlite_store.inactivate_preference_optimization_run,
-            run_id,
-            **kwargs,
-        )
-
-    def get_decision_evidence_head(self, domain_id: str) -> dict[str, Any]:
-        return self._call_dict(
-            self.get_decision_evidence_head_fn,
-            sqlite_store.get_decision_evidence_head,
-            domain_id,
-        )
-
-    def load_inverse_optimization_request(
-        self, domain_id: str
-    ) -> InverseOptimizationRequest:
-        return cast(
-            InverseOptimizationRequest,
-            self._call(
-                self.load_inverse_optimization_request_fn,
-                sqlite_store.load_inverse_optimization_request,
-                domain_id,
-            ),
-        )
-
-    def activate_ranking_policy_candidate(self, snapshot_id: str, **kwargs: Any) -> dict[str, Any]:
-        return self._call_dict(
-            self.activate_ranking_policy_candidate_fn,
-            sqlite_store.activate_ranking_policy_candidate,
-            snapshot_id,
-            **kwargs,
-        )
-
-    def reject_ranking_policy_candidate(self, snapshot_id: str, **kwargs: Any) -> dict[str, Any]:
-        return self._call_dict(
-            self.reject_ranking_policy_candidate_fn,
-            sqlite_store.reject_ranking_policy_candidate,
-            snapshot_id,
-            **kwargs,
-        )
-
-    def rollback_ranking_policy(self, domain_id: str, **kwargs: Any) -> dict[str, Any]:
-        return self._call_dict(
-            self.rollback_ranking_policy_fn,
-            sqlite_store.rollback_ranking_policy,
-            domain_id,
-            **kwargs,
-        )
-
-    def resolve_active_ranking_policy(
-        self,
-        domain_id: str,
-        runtime_fingerprint: str,
-    ) -> dict[str, Any] | None:
-        return cast(
-            dict[str, Any] | None,
-            self._call(
-                self.resolve_active_ranking_policy_fn,
-                sqlite_store.resolve_active_ranking_policy,
-                domain_id,
-                runtime_fingerprint,
-            ),
-        )
-
-    def inspect_ranking_policy_lifecycle(
-        self,
-        domain_id: str,
-        *,
-        limit: int | None = None,
-        runtime_contract_fingerprint: str | None = None,
-    ) -> dict[str, Any]:
-        kwargs: dict[str, Any] = {}
-        if limit is not None:
-            kwargs["limit"] = limit
-        if runtime_contract_fingerprint is not None:
-            kwargs["runtime_contract_fingerprint"] = runtime_contract_fingerprint
-        return self._call_dict(
-            self.inspect_ranking_policy_lifecycle_fn,
-            sqlite_store.inspect_ranking_policy_lifecycle,
-            domain_id,
-            **kwargs,
         )
 
     def insert_cv_version_row(self, row: dict[str, Any]) -> list[Any]:

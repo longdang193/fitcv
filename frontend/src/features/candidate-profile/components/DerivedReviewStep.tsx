@@ -22,6 +22,7 @@ import { SourceDialog } from "./SourceDialog";
 import { getCandidateProfileFailurePresentation } from "./ProcessingStep";
 import { EvidenceReferenceButton } from "./EvidenceReferenceButton";
 import { ReviewLogConsole } from "./ReviewLogConsole";
+import { buildApiErrorDiagnostics, getApiErrorMessage } from "../../../lib/api-client";
 
 function controlId(...parts: string[]): string {
   return parts.map((part) => encodeURIComponent(part)).join("-");
@@ -39,6 +40,14 @@ function generateRandomId(prefix: string): string {
   return `${prefix}_${Math.random().toString(36).substring(2, 9)}`;
 }
 
+export function getDerivedReviewRequestErrorMessage(error: unknown, fallback: string, method: string, path: string): string {
+  const diagnostics = buildApiErrorDiagnostics(error, { method, path });
+  if (diagnostics.kind === "network_error") {
+    return "The request could not reach the server. Check your connection and retry.";
+  }
+  return getApiErrorMessage(error, fallback);
+}
+
 interface EvidenceLookupItem {
   id: string;
   section: string;
@@ -46,6 +55,23 @@ interface EvidenceLookupItem {
   title?: string;
   text?: string;
   source_refs?: Array<{ document_id?: string; locator?: Record<string, any> }>;
+}
+
+export function updateDerivedClaimDocument(document: Record<string, any>, sectionId: string, claimId: string, fieldName: string, value: unknown): Record<string, any> {
+  const section = document[sectionId] || [];
+  if (!section.some((claim: any) => claim.id === claimId)) return document;
+  return {
+    ...document,
+    [sectionId]: section.map((claim: any) => claim.id !== claimId ? claim : {
+      ...claim,
+      [fieldName]: value,
+      ...(fieldName === "evidence_refs" ? { support_status: Array.isArray(value) && value.length ? "supported" : "unsupported" } : {}),
+    }),
+  };
+}
+
+export function getVisibleEvidenceChoices(items: EvidenceLookupItem[], pickerOpen: boolean): EvidenceLookupItem[] {
+  return pickerOpen ? items : [];
 }
 
 export const DerivedReviewStep: React.FC<DerivedReviewStepProps> = ({
@@ -75,6 +101,7 @@ export const DerivedReviewStep: React.FC<DerivedReviewStepProps> = ({
   const [sourceDialogOpen, setSourceDialogOpen] = useState(false);
   const [activeClaimName, setActiveClaimName] = useState("");
   const [activeReferencedEvidence, setActiveReferencedEvidence] = useState<EvidenceLookupItem[]>([]);
+  const [activeEvidencePicker, setActiveEvidencePicker] = useState<string | null>(null);
 
   const reconciliationKey = `fitcv_recon_derived_${attemptId}`;
 
@@ -118,7 +145,7 @@ export const DerivedReviewStep: React.FC<DerivedReviewStepProps> = ({
       setLoading(false);
       setStatusMessage("Derived claims loaded.");
     } catch (err: any) {
-      setError(err.message || "Failed to load derived review.");
+      setError(getDerivedReviewRequestErrorMessage(err, "Failed to load derived review.", "GET", `/candidate-profile-creation-attempts/${attemptId}/derived`));
       setLoading(false);
     }
   }, [attemptId, onBackToBaseline]);
@@ -153,6 +180,10 @@ export const DerivedReviewStep: React.FC<DerivedReviewStepProps> = ({
 
     return list;
   }, [baselineDoc]);
+  const baselineEvidenceById = useMemo(
+    () => new Map(allBaselineEvidence.map((item) => [item.id, item])),
+    [allBaselineEvidence]
+  );
 
   // Queue operation
   const queueOperation = (op: CandidateProfileReviewOperation) => {
@@ -175,17 +206,14 @@ export const DerivedReviewStep: React.FC<DerivedReviewStepProps> = ({
   // Field change on a derived claim
   const handleClaimFieldChange = (sectionId: string, claimId: string, fieldName: string, value: any) => {
     const path = `/${sectionId}/${claimId}/${fieldName}`;
-    const doc = JSON.parse(JSON.stringify(documentRef.current));
-    const section = doc[sectionId] || [];
+    const currentDoc = documentRef.current;
+    const section = currentDoc[sectionId] || [];
     const claim = section.find((c: any) => c.id === claimId);
     if (claim) {
-      claim[fieldName] = value;
-      if (fieldName === "evidence_refs") {
-        claim.support_status = Array.isArray(value) && value.length > 0 ? "supported" : "unsupported";
-      }
+      const doc = updateDerivedClaimDocument(currentDoc, sectionId, claimId, fieldName, value);
+      documentRef.current = doc;
+      setDocument(doc);
     }
-    documentRef.current = doc;
-    setDocument(doc);
 
     queueOperation({ operation: "replace", path, value });
   };
@@ -214,9 +242,7 @@ export const DerivedReviewStep: React.FC<DerivedReviewStepProps> = ({
       evidence_refs: [],
     };
 
-    const doc = JSON.parse(JSON.stringify(documentRef.current));
-    if (!Array.isArray(doc[sectionId])) doc[sectionId] = [];
-    doc[sectionId].push(newClaim);
+    const doc = { ...documentRef.current, [sectionId]: [...(documentRef.current[sectionId] || []), newClaim] };
     documentRef.current = doc;
     setDocument(doc);
 
@@ -225,10 +251,7 @@ export const DerivedReviewStep: React.FC<DerivedReviewStepProps> = ({
 
   // Remove a claim
   const handleRemoveClaim = (sectionId: string, claimId: string) => {
-    const doc = JSON.parse(JSON.stringify(documentRef.current));
-    if (Array.isArray(doc[sectionId])) {
-      doc[sectionId] = doc[sectionId].filter((c: any) => c.id !== claimId);
-    }
+    const doc = { ...documentRef.current, [sectionId]: (documentRef.current[sectionId] || []).filter((c: any) => c.id !== claimId) };
     documentRef.current = doc;
     setDocument(doc);
 
@@ -267,7 +290,7 @@ export const DerivedReviewStep: React.FC<DerivedReviewStepProps> = ({
         } catch {}
         setStaleError("Review draft updated on server. Reload latest draft to reapply your unsaved changes.");
       } else {
-        setError(err.message || "Failed to save draft changes.");
+        setError(getDerivedReviewRequestErrorMessage(err, "Failed to save draft changes.", "PATCH", `/candidate-profile-creation-attempts/${attemptId}/derived`));
       }
       throw err;
     }
@@ -312,7 +335,7 @@ export const DerivedReviewStep: React.FC<DerivedReviewStepProps> = ({
       if (e.status === 409 || e.code === "candidate_profile_revision_conflict" || e.code === "candidate_profile_fingerprint_conflict") {
         setStaleError("Conflict persists on server. Reload latest draft to inspect recent changes.");
       } else {
-        setError("Failed to reapply unsaved changes: " + e.message);
+        setError(getDerivedReviewRequestErrorMessage(e, "Failed to reapply unsaved changes.", "PATCH", `/candidate-profile-creation-attempts/${attemptId}/derived`));
       }
     } finally {
       setSaving(false);
@@ -335,7 +358,7 @@ export const DerivedReviewStep: React.FC<DerivedReviewStepProps> = ({
       await loadReview();
       setStatusMessage("Regeneration complete.");
     } catch (err: any) {
-      setError([err.message, err.action].filter(Boolean).join(" ") || "Regeneration failed.");
+      setError(getDerivedReviewRequestErrorMessage(err, "Regeneration failed.", "POST", `/candidate-profile-creation-attempts/${attemptId}/derived/actions/regenerate`));
     } finally {
       setSaving(false);
     }
@@ -359,7 +382,7 @@ export const DerivedReviewStep: React.FC<DerivedReviewStepProps> = ({
       setSaving(false);
       setStatusMessage("Regeneration undone.");
     } catch (err: any) {
-      setError(err.message || "Failed to undo regeneration.");
+      setError(getDerivedReviewRequestErrorMessage(err, "Failed to undo regeneration.", "POST", `/candidate-profile-creation-attempts/${attemptId}/derived/actions/undo`));
       setSaving(false);
     }
   };
@@ -393,7 +416,7 @@ export const DerivedReviewStep: React.FC<DerivedReviewStepProps> = ({
       onApproveSuccess();
     } catch (err: any) {
       setApproving(false);
-      setError(err.message || "Failed to approve derived review.");
+      setError(getDerivedReviewRequestErrorMessage(err, "Failed to approve derived review.", "POST", `/candidate-profile-creation-attempts/${attemptId}/derived/actions/approve`));
     }
   };
 
@@ -675,7 +698,14 @@ export const DerivedReviewStep: React.FC<DerivedReviewStepProps> = ({
                           </div>
                         </div>
 
-                        {/* Evidence References Selector */}
+                        {/* Evidence References: show selected items inline; mount the full selector only on demand. */}
+                        {(() => {
+                          const pickerKey = `${section.id}:${claimId}`;
+                          const pickerId = controlId("derived", section.id, claimId, "evidence-picker");
+                          const selectedRefs: string[] = Array.isArray(claim.evidence_refs) ? claim.evidence_refs : [];
+                          const selectedEvidence = selectedRefs.map((id) => baselineEvidenceById.get(id));
+                          const pickerOpen = activeEvidencePicker === pickerKey;
+                          return (
                         <fieldset
                           style={{
                             border: "1px solid var(--border-soft)",
@@ -685,27 +715,56 @@ export const DerivedReviewStep: React.FC<DerivedReviewStepProps> = ({
                           }}
                         >
                           <legend style={{ fontSize: 11, fontWeight: 700, textTransform: "uppercase", color: "var(--muted)", padding: "0 6px" }}>
-                            Evidence References ({claim.evidence_refs?.length || 0} selected)
+                            Evidence References ({selectedRefs.length} selected)
                           </legend>
+
+                          {selectedRefs.length > 0 && (
+                            <ul aria-label="Selected evidence references" style={{ margin: "0 0 8px", paddingLeft: 20, fontSize: 12 }}>
+                              {selectedRefs.map((id, index) => {
+                                const item = selectedEvidence[index];
+                                const sourceTrace = item?.source_refs?.map((source) => source.document_id).filter(Boolean).join(", ");
+                                return (
+                                  <li key={id}>
+                                    <code>{id}</code>
+                                    {item ? ` · ${item.parentTitle}${item.title ? ` — ${item.title}` : ""}` : " · Evidence details unavailable"}
+                                    {sourceTrace ? <span style={{ color: "var(--muted)" }}> · Source: {sourceTrace}</span> : null}
+                                  </li>
+                                );
+                              })}
+                            </ul>
+                          )}
 
                           {allBaselineEvidence.length === 0 ? (
                             <span style={{ fontSize: 12, color: "var(--muted)", fontStyle: "italic" }}>
                               No approved baseline evidence items available.
                             </span>
                           ) : (
-                            <div
-                              style={{
-                                display: "grid",
-                                gridTemplateColumns: "repeat(auto-fill, minmax(260px, 1fr))",
-                                gap: 6,
-                                maxHeight: 180,
-                                overflowY: "auto",
-                                padding: "4px 0",
-                              }}
-                            >
-                              {allBaselineEvidence.map((ev) => {
-                                const isChecked = (claim.evidence_refs || []).includes(ev.id);
+                            <>
+                              <button
+                                type="button"
+                                className="btn-subtle"
+                                aria-expanded={pickerOpen}
+                                aria-controls={pickerId}
+                                onClick={() => setActiveEvidencePicker(pickerOpen ? null : pickerKey)}
+                              >
+                                {pickerOpen ? "Close evidence picker" : "Choose baseline evidence"}
+                              </button>
+                              {pickerOpen && <div
+                                id={pickerId}
+                                aria-label={`Baseline evidence for ${claim.name || claimId}`}
+                                style={{
+                                  display: "grid",
+                                  gridTemplateColumns: "repeat(auto-fill, minmax(260px, 1fr))",
+                                  gap: 6,
+                                  maxHeight: 180,
+                                  overflowY: "auto",
+                                  padding: "8px 0",
+                                }}
+                              >
+                              {getVisibleEvidenceChoices(allBaselineEvidence, pickerOpen).map((ev) => {
+                                const isChecked = selectedRefs.includes(ev.id);
                                 const evidenceCheckboxId = controlId("derived", section.id, claimId, "evidence", ev.id);
+                                const sourceDescription = ev.source_refs?.map((source) => source.document_id).filter(Boolean).join(", ");
 
                                 return (
                                   <label
@@ -731,32 +790,25 @@ export const DerivedReviewStep: React.FC<DerivedReviewStepProps> = ({
                                       onChange={() => handleToggleEvidenceRef(section.id, claimId, ev.id)}
                                       style={{ marginTop: 2, flexShrink: 0 }}
                                     />
-                                    <div style={{ minWidth: 0, flex: 1, lineHeight: 1.3 }}>
-                                      <code style={{ fontSize: 11, color: isChecked ? "var(--accent)" : "var(--text)" }}>
-                                        {ev.id}
-                                      </code>
-                                      <span
-                                        title={ev.text ? `${ev.parentTitle}: ${ev.title ? ev.title + " — " : ""}${ev.text}` : `${ev.parentTitle}: ${ev.title || ""}`}
-                                        style={{
-                                          display: "block",
-                                          color: "var(--muted)",
-                                          fontSize: 11,
-                                          whiteSpace: "normal",
-                                          overflowWrap: "anywhere",
-                                        }}
-                                      >
+                                    <span style={{ minWidth: 0, flex: 1, lineHeight: 1.3 }}>
+                                      <code style={{ fontSize: 11, color: isChecked ? "var(--accent)" : "var(--text)" }}>{ev.id}</code>
+                                      <span style={{ display: "block", color: "var(--muted)", fontSize: 11, overflowWrap: "anywhere" }}>
                                         {ev.parentTitle}: {ev.title ? `${ev.title}${ev.text ? " — " : ""}` : ""}{ev.text || ""}
                                       </span>
-                                    </div>
+                                      {sourceDescription && <span style={{ display: "block", color: "var(--muted)", fontSize: 10 }}>Source: {sourceDescription}</span>}
+                                    </span>
                                   </label>
                                 );
                               })}
-                            </div>
+                              </div>}
+                            </>
                           )}
                           <small style={{ display: "block", marginTop: 6, fontSize: 11, color: "var(--muted)" }}>
                             Claims must link to nested evidence IDs.
                           </small>
                         </fieldset>
+                          );
+                        })()}
                       </article>
                     );
                   })}

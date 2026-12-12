@@ -3546,15 +3546,7 @@ def test_build_stage_transition_artifacts_reports_six_feature_ranking_contract()
             "baseline_fit": 0.85,
             "baseline_fit_label": "strong",
             "baseline_rank": 2,
-            "personalized_rank": 1,
-            "preference_residual": 0.01,
-            "personalized_rank_score": 0.86,
-            "personalized_display_score": 0.86,
-            "score_was_clipped": False,
-            "preference_policy_snapshot_id": "snapshot-1",
-            "preference_vector_fingerprint": "vector-fp",
-            "preference_runtime_contract_fingerprint": "runtime-fp",
-            "preference_policy_resolution_status": "active",
+            "final_rank": 2,
             "shortlist_origin": "vector_search",
             "ranking_input_diagnostics": {
                 "candidate_skill_count": 2,
@@ -3592,20 +3584,6 @@ def test_build_stage_transition_artifacts_reports_six_feature_ranking_contract()
         cv_generation_debug_records=[],
         profile={"preferences": {"target_role": "Data Engineer"}},
         config=_minimal_config(),
-        resolved_preference_policy={
-            "schema_version": "resolved_preference_policy_v1",
-            "resolution_status": "active",
-            "runtime_contract": {
-                "runtime_contract_fingerprint": "runtime-fp",
-                "learned_alpha": 0.05,
-                "preference_vector_norm_bound": 1.0,
-            },
-            "policy_snapshot_id": "snapshot-1",
-            "preference_vector": [0.1, -0.1],
-            "preference_vector_fingerprint": "vector-fp",
-            "payload_fingerprint": "payload-fp",
-            "diagnostic_code": None,
-        },
     )
 
     ranking_block = artifacts["stages"]["ranking"]
@@ -3621,20 +3599,11 @@ def test_build_stage_transition_artifacts_reports_six_feature_ranking_contract()
     assert ranking_block["inputs_sample"][0]["normalized_factors"]["declared_preference_fit"]["value"] == pytest.approx(1.0)
     assert ranking_block["inputs_sample"][0]["ranking_input_diagnostics"]["selected_evidence_ids"] == ["ev-1"]
     assert ranking_block["scorer_input_diagnostics"]["https://example.com/1"]["selected_evidence_ids"] == ["ev-1"]
-    assert ranking_block["outputs_sample"][0]["personalized_rank"] == 1
-    assert ranking_block["outputs_sample"][0]["personalized_rank_score"] == pytest.approx(0.86)
-    assert ranking_block["outputs_sample"][0]["personalized_display_score"] == pytest.approx(0.86)
-    assert ranking_block["outputs_sample"][0]["preference_residual"] == pytest.approx(0.01)
-    assert ranking_block["outputs_sample"][0]["score_was_clipped"] is False
-    assert ranking_block["outputs_sample"][0]["preference_policy_snapshot_id"] == "snapshot-1"
-    assert ranking_block["outputs_sample"][0]["preference_vector_fingerprint"] == "vector-fp"
-    assert ranking_block["outputs_sample"][0]["preference_runtime_contract_fingerprint"] == "runtime-fp"
-    assert ranking_block["outputs_sample"][0]["preference_policy_resolution_status"] == "active"
-    personalization = decision_summary["personalization"]
-    assert personalization["resolution_status"] == "active"
-    assert personalization["preference_vector"] == [0.1, -0.1]
-    assert personalization["residual_mean"] == pytest.approx(0.01)
-    assert json.dumps(ranking_block, sort_keys=True).count('"preference_vector"') == 1
+    assert ranking_block["outputs_sample"][0]["baseline_rank"] == 2
+    assert ranking_block["outputs_sample"][0]["final_rank"] == 2
+    assert "personalized_rank" not in ranking_block["outputs_sample"][0]
+    assert "personalization" not in decision_summary
+    assert "preference_vector" not in json.dumps(ranking_block, sort_keys=True)
 
 
 

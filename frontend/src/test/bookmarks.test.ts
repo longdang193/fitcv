@@ -7,7 +7,6 @@ import {
   exportBookmarkSelection,
   exportBookmarkFullSelection,
   removeBookmarkSelection,
-  updateBookmarkInterest,
   generateIdempotencyKey,
 } from "../features/bookmarks/api";
 import {
@@ -140,6 +139,9 @@ describe("bookmarks slice and api", () => {
             title: "Senior Platform Engineer",
             company: "Tech Corp",
             rating: 5,
+            interest_rating: 3,
+            rating_contract_revision: "application-interest-v1",
+            capabilities: { bookmark: true, rate: true, interest: true, remove: true },
             cv_available: 1,
             result_bucket: "passed",
           },
@@ -164,29 +166,10 @@ describe("bookmarks slice and api", () => {
     );
     expect(result.data.length).toBe(1);
     expect(result.data[0].title).toBe("Senior Platform Engineer");
-  });
-
-  it("updates and clears bookmark interest via rating endpoint", async () => {
-    const putSpy = vi.spyOn(apiClient, "put").mockResolvedValueOnce({
-      data: { run_job_id: "rj-01", rating: 4, rating_contract_revision: "application-interest-v1" },
-      status: 200,
-    } as any);
-
-    const setRes = await updateBookmarkInterest("run-01", "rj-01", 4);
-    expect(putSpy).toHaveBeenCalledWith("/runs/run-01/jobs/rj-01/interest", {
-      rating: 4,
-      rating_contract_revision: "application-interest-v1",
-    });
-    expect(setRes.rating).toBe(4);
-
-    const deleteSpy = vi.spyOn(apiClient, "delete").mockResolvedValueOnce({
-      data: { run_job_id: "rj-01", rating: null },
-      status: 200,
-    } as any);
-
-    const clearRes = await updateBookmarkInterest("run-01", "rj-01", null);
-    expect(deleteSpy).toHaveBeenCalledWith("/runs/run-01/jobs/rj-01/interest");
-    expect(clearRes.rating).toBeNull();
+    expect(result.data[0]).not.toHaveProperty("rating");
+    expect(result.data[0]).not.toHaveProperty("interest_rating");
+    expect(result.data[0]).not.toHaveProperty("rating_contract_revision");
+    expect(result.data[0].capabilities).toEqual({ bookmark: true, remove: true });
   });
 
   it("handles export preview and removal of bookmarks", async () => {
@@ -289,7 +272,6 @@ describe("bookmarks slice and api", () => {
       role_family: "Product Management",
       domain: "Data Platforms",
       skills: ["Product Strategy", "SQL", "Data Modeling", "Roadmapping", "Stakeholder Management", "Experimentation"],
-      rating: 4,
       status: "passed",
       result_bucket: "passed",
       outcome_code: "Passed Shortlisting",
@@ -309,7 +291,6 @@ describe("bookmarks slice and api", () => {
         onToggleSelectAll: () => {},
         onRemoveSingle: () => {},
         onInspectEvidence: () => {},
-        onChangeInterest: () => {},
         onSelectRun: () => {},
       })
     );
@@ -321,7 +302,7 @@ describe("bookmarks slice and api", () => {
     expect(markup).toContain("Pipeline Outcome");
     expect(markup).toContain("Evidence");
     expect(markup).toContain("Remove");
-    expect(markup).toContain("Application Interest for Senior Data Product Manager");
+    expect(markup).not.toContain("Application Interest");
     expect(markup).toContain("+1 more");
   });
 
@@ -846,7 +827,7 @@ describe("Bookmarks Search Debounce and Stale Request Rejection", () => {
     expect(markup).toContain("Show All");
   });
 
-  it("disables rating controls when backend marks bookmark as ineligible", () => {
+  it("omits per-job rating controls while preserving bookmark actions", () => {
     const markup = renderToStaticMarkup(
       React.createElement(BookmarksTable, {
         bookmarks: [{
@@ -870,11 +851,13 @@ describe("Bookmarks Search Debounce and Stale Request Rejection", () => {
         onToggleSelectAll: () => {},
         onRemoveSingle: () => {},
         onInspectEvidence: () => {},
-        onChangeInterest: () => {},
       })
     );
 
-    expect(markup).toContain('disabled=""');
-    expect(markup).toContain("Rating unavailable: this job was not selected for shortlist decision feedback.");
+    expect(markup).not.toContain("Application interest");
+    expect(markup).not.toContain("Rate 1 star");
+    expect(markup).toContain("Ineligible Job");
+    expect(markup).toContain("Remove Ineligible Job from bookmarks");
+    expect(markup).toContain("Evidence");
   });
 });

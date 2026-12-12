@@ -342,11 +342,19 @@ export async function fetchRunJobs(
   return {
     data: (payload.data as RunJobItem[]).map((job: any) => {
       const skills = extractJobSkills(job);
+      const jobData = { ...job };
+      delete jobData.rating;
+      delete jobData.interest_rating;
+      delete jobData.rating_contract_revision;
+      if (isRecord(job.capabilities)) {
+        jobData.capabilities = { ...job.capabilities };
+        delete jobData.capabilities.rate;
+        delete jobData.capabilities.interest;
+      }
       return {
-        ...job,
+        ...jobData,
         skills,
         required_skills: extractRequiredJobSkills(job),
-        interest_rating: job.interest_rating ?? (typeof job.rating === 'number' ? job.rating : null),
       };
     }),
     page: page.number,

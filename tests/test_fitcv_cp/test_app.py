@@ -1112,7 +1112,7 @@ def test_candidate_profile_mock_admin_flow_renders_staged_review_contract() -> N
     prototype_blob = hashlib.sha1(
         f"blob {len(prototype)}\0".encode() + prototype
     ).hexdigest()
-    assert prototype_blob == "5950dcd2b6a6c4f68b1d522fcea1c0a29d9aff27"
+    assert prototype_blob == "a20e51e2d62f5b84a7f37398d9ff75b88924a1d1"
 
     client = TestClient(_candidate_profile_mock_app())
 
@@ -2744,7 +2744,6 @@ def test_admin_route_manifest_matches_native_fastapi_contract() -> None:
         ("/admin/runs/{run_id}/cv-generation-trace.json", ("GET",), "download_run_cv_generation_trace_json", "DefaultPlaceholder"),
         ("/admin/runs/{run_id}/cv-review-action", ("POST",), "admin_run_cv_review_action", "DefaultPlaceholder"),
         ("/admin/runs/{run_id}/cv-review-batch-action", ("POST",), "admin_run_cv_review_batch_action", "DefaultPlaceholder"),
-        ("/admin/runs/{run_id}/decision-feedback/{alternative_id}", ("POST",), "admin_run_decision_feedback", "DefaultPlaceholder"),
         ("/admin/runs/{run_id}/enriched/export-filtered.zip", ("GET",), "download_run_enriched_filtered_zip", "DefaultPlaceholder"),
         ("/admin/runs/{run_id}/export.json", ("GET",), "download_run_results_json", "DefaultPlaceholder"),
         ("/admin/runs/{run_id}/hitl-review-audit.json", ("GET",), "download_run_hitl_review_audit_json", "DefaultPlaceholder"),
@@ -5929,19 +5928,8 @@ def test_cancel_and_unarchive_repeats_are_idempotent() -> None:
     unarchive.assert_not_called()
 
 
-def test_bookmark_and_interest_actions_use_run_job_identity() -> None:
+def test_bookmark_action_uses_run_job_identity_without_rating_support() -> None:
     app = _app()
-    _config, _source, payload = _decision_feedback_fixture()
-    app.state.run_store.get_run_fn = lambda run_id: PipelineRun(
-        run_id=run_id,
-        status=RunStatus.SUCCEEDED,
-        triggered_by="admin",
-        trigger_source="ui",
-        jobs_path="data/jobs.json",
-        config_path=".env.yaml",
-        created_at=datetime.datetime(2026, 3, 27, 9, 0, 0, tzinfo=datetime.timezone.utc),
-        results_export_json=payload,
-    )
     app.state.run_store.get_run_job_fn = lambda run_id, run_job_id: {
         "run_id": run_id,
         "run_job_id": run_job_id,
@@ -5952,153 +5940,18 @@ def test_bookmark_and_interest_actions_use_run_job_identity() -> None:
         "run_job_id": run_job_id,
         "bookmark_id": "bookmark-1",
     }
-    app.state.run_store.set_run_job_interest_fn = lambda run_job_id, rating, **kwargs: {
-        "run_job_id": run_job_id,
-        "rating": rating,
-        "rating_contract_revision": kwargs["rating_contract_revision"],
-    }
+    app.state.run_store.clear_bookmark_fn = lambda run_job_id: None
 
-    bookmark = TestClient(app).put("/runs/run-detail-test/jobs/job-1/bookmark")
-    interest = TestClient(app).put(
+    client = TestClient(app)
+    bookmark = client.put("/runs/run-detail-test/jobs/job-1/bookmark")
+    rating = client.put(
         "/runs/run-detail-test/jobs/job-1/interest",
         json={"rating": 5, "rating_contract_revision": "application-interest-v1"},
     )
 
     assert bookmark.status_code == 200
     assert bookmark.json()["data"]["bookmarked"] is True
-    assert interest.status_code == 200
-    assert interest.json()["data"]["rating"] == 5
-
-
-def test_bookmark_interest_clear_and_stale_rating_contract() -> None:
-    app = _app()
-    _config, _source, payload = _decision_feedback_fixture()
-    app.state.run_store.get_run_fn = lambda run_id: PipelineRun(
-        run_id=run_id,
-        status=RunStatus.SUCCEEDED,
-        triggered_by="admin",
-        trigger_source="ui",
-        jobs_path="data/jobs.json",
-        config_path=".env.yaml",
-        created_at=datetime.datetime(2026, 3, 27, 9, 0, 0, tzinfo=datetime.timezone.utc),
-        results_export_json=payload,
-    )
-    app.state.run_store.get_run_job_fn = lambda run_id, run_job_id: {
-        "run_id": run_id,
-        "run_job_id": run_job_id,
-        "source_url": "https://jobs.example.com/1",
-        "source_snapshot": {"raw_job_fingerprint": "raw-job-1"},
-    }
-    cleared_bookmarks: list[str] = []
-    app.state.run_store.clear_bookmark_fn = cleared_bookmarks.append
-    app.state.run_store.clear_run_job_interest_fn = lambda run_job_id, **_kwargs: {
-        "run_job_id": run_job_id,
-        "rating_contract_revision": "application-interest-v1",
-    }
-    app.state.run_store.materialize_episode_and_append_rating_fn = lambda *_args: {
-        "persistence_status": "persisted"
-    }
-
-    bookmark = TestClient(app).delete("/runs/run-detail-test/jobs/job-1/bookmark")
-    interest = TestClient(app).delete("/runs/run-detail-test/jobs/job-1/interest")
-    stale = TestClient(app).put(
-        "/runs/run-detail-test/jobs/job-1/interest",
-        json={"rating": 4, "rating_contract_revision": "application-interest-v0"},
-    )
-
-    assert bookmark.json()["data"]["bookmarked"] is False
-    assert interest.json()["data"]["rating"] is None
-    assert cleared_bookmarks == ["job-1"]
-    assert stale.status_code == 409
-    assert stale.json()["error"]["code"] == "rating_contract_stale"
-
-
-def test_interest_rating_materializes_decision_evidence_with_actor_and_revision() -> None:
-    _config, source, payload = _decision_feedback_fixture()
-    run = PipelineRun(
-        run_id="run-detail-test",
-        status=RunStatus.SUCCEEDED,
-        triggered_by="admin",
-        trigger_source="ui",
-        jobs_path="data/jobs.json",
-        config_path=".env.yaml",
-        created_at=datetime.datetime(2026, 3, 27, 9, 0, 0, tzinfo=datetime.timezone.utc),
-        results_export_json=payload,
-    )
-    app = _app()
-    app.state.run_store.get_run_job_fn = lambda run_id, run_job_id: {
-        "run_id": run_id,
-        "run_job_id": run_job_id,
-        "source_url": "https://jobs.example.com/1",
-        "source_snapshot": {"raw_job_fingerprint": "raw-job-1"},
-    }
-    app.state.run_store.get_run_fn = lambda run_id: run
-    app.state.run_store.set_run_job_interest_fn = lambda run_job_id, rating, **kwargs: {
-        "run_job_id": run_job_id,
-        "rating": rating,
-        "rating_contract_revision": kwargs["rating_contract_revision"],
-    }
-    materialize = MagicMock(return_value={"persistence_status": "persisted"})
-    app.state.run_store.materialize_episode_and_append_rating_fn = materialize
-
-    response = TestClient(app).put(
-        "/runs/run-detail-test/jobs/job-1/interest",
-        json={
-            "rating": 5,
-            "rating_contract_revision": "application-interest-v1",
-            "actor": "  reviewer-1  ",
-        },
-    )
-
-    assert response.status_code == 200
-    materialize.assert_called_once()
-    episode, alternatives, event = materialize.call_args.args
-    assert episode.run_id == source["run_id"]
-    assert event.alternative_id == "raw-job-1"
-    assert event.rating == 5
-    assert event.acted_by == "reviewer-1"
-    assert event.rating_scale_version == "application-interest-v1"
-
-
-def test_interest_rating_rejects_stale_evidence_before_persistence() -> None:
-    _config, _source, payload = _decision_feedback_fixture()
-    run = PipelineRun(
-        run_id="run-detail-test",
-        status=RunStatus.SUCCEEDED,
-        triggered_by="admin",
-        trigger_source="ui",
-        jobs_path="data/jobs.json",
-        config_path=".env.yaml",
-        created_at=datetime.datetime(2026, 3, 27, 9, 0, 0, tzinfo=datetime.timezone.utc),
-        results_export_json=payload,
-    )
-    app = _app()
-    app.state.run_store.get_run_fn = lambda run_id: run
-    app.state.run_store.get_run_job_fn = lambda run_id, run_job_id: {
-        "run_id": run_id,
-        "run_job_id": run_job_id,
-        "source_url": "https://jobs.example.com/1",
-        "source_snapshot": {"raw_job_fingerprint": "raw-job-1"},
-    }
-    app.state.run_store.get_decision_evidence_head_fn = lambda domain_id: {
-        "domain_id": domain_id,
-        "evidence_head_fingerprint": "current-head",
-    }
-    materialize = MagicMock()
-    app.state.run_store.materialize_episode_and_append_rating_fn = materialize
-
-    response = TestClient(app).put(
-        "/runs/run-detail-test/jobs/job-1/interest",
-        json={
-            "rating": 5,
-            "rating_contract_revision": "application-interest-v1",
-            "expected_evidence_head_fingerprint": "stale-head",
-        },
-    )
-
-    assert response.status_code == 409
-    assert response.json()["error"]["code"] == "decision_evidence_stale"
-    materialize.assert_not_called()
+    assert rating.status_code == 404
 
 
 def test_jobs_export_uses_full_filtered_rows_and_escapes_formulas() -> None:
@@ -6131,11 +5984,11 @@ def test_jobs_export_uses_full_filtered_rows_and_escapes_formulas() -> None:
     assert resp.headers["content-type"].startswith("text/csv")
     assert resp.text.splitlines()[0] == (
         "Job Title,Listing URL,Location,Work Mode,Language,Seniority,Job Family,Domain,"
-        "Required Skills,Result,Pipeline Outcome,Reason,Application Interest"
+        "Required Skills,Result,Pipeline Outcome,Reason"
     )
     csv_rows = list(csv.reader(io.StringIO(resp.text)))
     assert len(csv_rows) == 2
-    assert len(csv_rows[0]) == len(csv_rows[1]) == 13
+    assert len(csv_rows[0]) == len(csv_rows[1]) == 12
     assert "'=SUM(1,1)" in resp.text
 
 
@@ -6447,69 +6300,6 @@ def test_cv_preview_integrity_failure_is_not_retryable() -> None:
 
     assert response.status_code == 409
     assert response.json()["error"]["retryable"] is False
-
-
-def test_personalization_resource_uses_one_settings_snapshot() -> None:
-    app = _app()
-    snapshot = {
-        "preference_optimization.ranking_mode": "baseline",
-        "preference_optimization.personalization_strength": 0.05,
-    }
-
-    with patch("fitcv_cp.app.load_active_settings", return_value=snapshot) as load:
-        response = TestClient(app).get("/personalization")
-
-    assert response.status_code == 200
-    assert load.call_count == 1
-    assert "updated_at" not in response.json()["data"]
-
-
-def test_personalization_baseline_ignores_stored_dark_theme_without_policy_lookup() -> None:
-    app = _app()
-    snapshot = {
-        "theme": "dark",
-        "preference_optimization.ranking_mode": "baseline",
-        "preference_optimization.personalization_strength": 0.05,
-    }
-    app.state.run_store.resolve_active_ranking_policy_fn = lambda *_args: (_ for _ in ()).throw(
-        AssertionError("baseline personalization must not resolve an active policy")
-    )
-
-    with patch("fitcv_cp.app.load_active_settings", return_value=snapshot):
-        response = TestClient(app).get("/personalization")
-
-    assert response.status_code == 200
-    assert response.json()["data"]["ranking_mode"] == "baseline"
-    assert response.json()["data"]["effective_ranking_mode"] == "baseline"
-    assert response.json()["data"]["active_policy_id"] is None
-
-
-def test_personalization_json_contract_uses_settings_revision() -> None:
-    app = _app()
-    client = TestClient(app)
-
-    initial = client.get("/personalization")
-    revision = initial.json()["data"]["revision"]
-    updated = client.patch(
-        "/personalization",
-        json={
-            "ranking_mode": "personalized",
-            "expected_revision": revision,
-            "updated_by": "test",
-        },
-    )
-    stale = client.patch(
-        "/personalization",
-        json={"ranking_mode": "baseline", "expected_revision": revision},
-    )
-
-    assert initial.status_code == 200
-    assert initial.headers["etag"] == f'"{revision}"'
-    assert updated.status_code == 200
-    assert updated.json()["data"]["ranking_mode"] == "personalized"
-    assert updated.json()["data"]["baseline_fallback"] is True
-    assert stale.status_code == 409
-    assert stale.json()["error"]["code"] == "personalization_revision_conflict"
 
 
 def test_cv_regeneration_replays_completed_action_without_enqueue() -> None:
@@ -15461,7 +15251,8 @@ def test_run_detail_uses_shared_recovery_and_url_owned_result_state() -> None:
     assert "const sort = event.target.closest('#jobResultsSort')" in response.text
     assert "form.querySelector('[name=\"page\"]').value = '1'" in response.text
     assert "event.key !== 'ArrowLeft' && event.key !== 'ArrowRight'" in response.text
-    assert "[data-interest-rating], [data-clear-interest], [data-cv-regenerate]" in response.text
+    assert "[data-interest-rating]" not in response.text
+    assert "[data-cv-regenerate]" in response.text
     assert "fitcvRenderAsyncState(actionState" in response.text
     assert "document.visibilityState === 'hidden'" in response.text
 
@@ -19078,194 +18869,6 @@ def test_normalize_hitl_resolution_status_uses_shared_review_identity_truth() ->
 
 
 
-def _decision_feedback_fixture():
-    from fitcv.decision_feedback import build_decision_feedback_source
-
-    config = {
-        "decision_learning_policy": {
-            "policy_version": "decision-learning-v2",
-            "domain_id": "ranking_v1",
-            "rating_scale": {
-                "version": "application-interest-v1",
-                "unrated_label": "unrated",
-                "labels": {
-                    "1": "definitely not interested",
-                    "2": "low application interest",
-                    "3": "might consider applying",
-                    "4": "strong application interest",
-                    "5": "would prioritize applying",
-                },
-            },
-            "preference_compiler": {
-                "compiler_version": "preference-compiler-v1",
-                "minimum_rating_gap": 2,
-                "gap_evidence_weights": {"1": 1.0, "2": 2.0, "3": 3.0, "4": 4.0},
-                "max_episode_evidence_budget": 12.0,
-            },
-            "inverse_optimization": {
-                "optimizer_version": "latent-residual-v1",
-                "learned_alpha": 0.05,
-                "learned_alpha_bounds": {
-                    "minimum": 0.01,
-                    "maximum": 0.10,
-                    "step": 0.01,
-                },
-                "preference_margin": 0.02,
-                "preference_regularization": 1.0,
-                "preference_vector_norm_bound": 1.0,
-                "solver": {"name": "CLARABEL", "max_iter": 200},
-                "numeric_tolerances": {
-                    "feasibility_absolute": 1.0e-7,
-                    "numeric_equivalence_absolute": 1.0e-6,
-                },
-                "evaluation": {
-                    "evaluation_version": "episode-grouped-v1",
-                    "leave_one_episode_out_max_episodes": 8,
-                    "grouped_fold_count": 5,
-                },
-                "activation": {
-                    "activation_version": "ranking-policy-lifecycle-v1",
-                    "minimum_fold_vector_stability": 0.0,
-                },
-            },
-        },
-        "ranking_policy": {"policy_version": "ranking-v2"},
-        "ranking_contract": {"ranking_contract_fingerprint": "ranking-contract"},
-        "embedding_model": "test-model",
-    }
-    source = build_decision_feedback_source(
-        run_id="run-detail-test",
-        candidate_profile={"preferences": {"preferred_locations": ["Berlin"]}},
-        config=config,
-        scoring_rows=[
-            {
-                "raw_job_fingerprint": "raw-job-1",
-                "source_job_url": "https://jobs.example.com/1",
-                "shortlist_origin": "vector_search",
-                "scores": {"baseline_fit": 0.9, "baseline_fit_label": "strong"},
-                "normalized_embedding": [1.0, 0.0],
-                "embedding_contract_fingerprint": "embedding-contract",
-            }
-        ],
-    )
-    payload = json.dumps(
-        {
-            "schema_version": "results_job_ledger_v4",
-            "decision_feedback_source": source,
-            "results": [
-                {
-                    "job_url": "https://jobs.example.com/1",
-                    "raw_job_fingerprint": "raw-job-1",
-                    "pipeline_status": "ranked_no_cv",
-                }
-            ],
-        }
-    )
-    return config, source, payload
-
-
-def test_decision_feedback_post_and_no_js_form() -> None:
-    config, source, payload = _decision_feedback_fixture()
-    patches = _run_detail_patches(
-        enriched_jobs=[
-            {
-                "job_url": "https://jobs.example.com/1",
-                "raw_job_fingerprint": "raw-job-1",
-                "title": "Data Engineer",
-                "location": "Munich, Bavaria, Germany",
-                "location_type": "hybrid",
-                "required_skills": [],
-            }
-        ],
-        filter_results=[
-            {
-                "job_url": "https://jobs.example.com/1",
-                "passed": True,
-                "reasons": [],
-                "fit_factor_results": {
-                    "language_fit": {
-                        "evaluation": {
-                            "evidence": {
-                                "requirements": [
-                                    {
-                                        "language": "English",
-                                        "requirement_type": "required",
-                                        "truth": "met",
-                                    }
-                                ]
-                            }
-                        }
-                    }
-                },
-            }
-        ],
-        results_export_json=payload,
-    )
-    store = MagicMock()
-    store.list_decision_rating_events_for_run.return_value = []
-    store.materialize_episode_and_append_rating.return_value = {
-        "persistence_status": "persisted",
-        "degradation_reason": "none",
-    }
-    with patches[0], patches[1], patches[2], patches[3], patches[4], \
-         patch("fitcv_cp.app._resolve_run_store", return_value=store), \
-         patch("fitcv_cp.app.load_config", return_value=config):
-        client = TestClient(_app())
-        page = client.get("/admin/runs/run-detail-test/tabs/enriched")
-        response = client.post(
-            "/admin/runs/run-detail-test/decision-feedback/raw-job-1",
-            data={
-                "rating": "5",
-                "rating_scale_version": "application-interest-v1",
-                "source_stage_artifact_fingerprint": source["source_stage_artifact_fingerprint"],
-                "return_to": "/admin/runs/run-detail-test/tabs/enriched?page=2&q=python&unsafe=x",
-            },
-            follow_redirects=False,
-        )
-    assert page.status_code == 200
-    assert "<fieldset" in page.text
-    assert "Personal application interest after eligibility" in page.text
-    assert "decision-feedback/raw-job-1" in page.text
-    assert 'class="application-interest-stars"' in page.text
-    assert page.text.count('class="btn-secondary application-interest-star"') == 5
-    assert ':has(.application-interest-star:nth-child(5):hover)' in page.text
-    assert 'aria-label="Set application interest to 5 of 5 stars"' in page.text
-    assert "flex-direction: column" in page.text
-    assert "<span>Location</span><strong>Munich, Bavaria, Germany</strong>" in page.text
-    assert "<span>Work Mode</span><strong>hybrid</strong>" in page.text
-    assert "<span>Language</span><strong>" in page.text
-    assert "English" in page.text
-    assert "level unspecified" in page.text
-    assert "onclick=" not in page.text
-    assert response.status_code == 303
-    assert response.headers["location"] == "/admin/runs/run-detail-test#pane-enriched"
-    store.materialize_episode_and_append_rating.assert_called_once()
-
-
-def test_decision_feedback_rejects_old_run_and_unknown_scale() -> None:
-    config, source, payload = _decision_feedback_fixture()
-    old_patches = _run_detail_patches(results_export_json=json.dumps({"schema_version": "results_job_ledger_v3", "results": []}))
-    with old_patches[0], old_patches[1], old_patches[2], old_patches[3], old_patches[4]:
-        old_response = TestClient(_app()).post(
-            "/admin/runs/run-detail-test/decision-feedback/raw-job-1",
-            data={"rating": "4", "rating_scale_version": "application-interest-v1"},
-        )
-    assert old_response.status_code == 409
-
-    patches = _run_detail_patches(results_export_json=payload)
-    with patches[0], patches[1], patches[2], patches[3], patches[4], \
-         patch("fitcv_cp.app.load_config", return_value=config):
-        bad_scale = TestClient(_app()).post(
-            "/admin/runs/run-detail-test/decision-feedback/raw-job-1",
-            data={
-                "rating": "4",
-                "rating_scale_version": "unknown",
-                "source_stage_artifact_fingerprint": source["source_stage_artifact_fingerprint"],
-            },
-        )
-    assert bad_scale.status_code == 422
-
-
 def test_call_synonym_triage_provider_routes_through_llm_runtime(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -21144,6 +20747,26 @@ def test_local_run_reads_keep_json_responses_while_onboarding_is_incomplete(
         assert response.status_code == 404
         assert response.headers["content-type"].startswith("application/json")
         assert response.json()["error"]["code"] == "run_not_found"
+
+
+def test_local_bookmarks_are_readable_while_onboarding_is_incomplete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fitcv_cp import local_routes
+
+    monkeypatch.setenv("FITCV_LOCAL_MODE", "1")
+    monkeypatch.setattr(local_routes, "onboarding_is_complete", lambda: False)
+    client = TestClient(_app(), base_url="http://127.0.0.1:8000")
+
+    json_headers = {"Accept": "application/json"}
+    response = client.get("/bookmarks", headers=json_headers)
+    unrelated = client.get("/not-an-onboarding-exemption", headers=json_headers)
+
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"].startswith("application/json")
+    assert "data" in response.json()
+    assert unrelated.status_code == 409
+    assert unrelated.json()["error"]["code"] == "local_onboarding_required"
 
 
 def test_local_persisted_run_detail_events_and_jobs_are_readable_during_onboarding(
