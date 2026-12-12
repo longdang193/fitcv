@@ -20750,13 +20750,15 @@ def test_local_run_reads_keep_json_responses_while_onboarding_is_incomplete(
 
 
 def test_local_bookmarks_are_readable_while_onboarding_is_incomplete(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from fitcv_cp import local_routes
 
     monkeypatch.setenv("FITCV_LOCAL_MODE", "1")
+    monkeypatch.setenv("FITCV_LOCAL_DATA_ROOT", str(tmp_path / "fitcv-local"))
     monkeypatch.setattr(local_routes, "onboarding_is_complete", lambda: False)
-    client = TestClient(_app(), base_url="http://127.0.0.1:8000")
+    client = TestClient(_app(), base_url="http://127.0.0.1:8000", follow_redirects=False)
 
     json_headers = {"Accept": "application/json"}
     response = client.get("/bookmarks", headers=json_headers)
@@ -20765,8 +20767,8 @@ def test_local_bookmarks_are_readable_while_onboarding_is_incomplete(
     assert response.status_code == 200, response.text
     assert response.headers["content-type"].startswith("application/json")
     assert "data" in response.json()
-    assert unrelated.status_code == 409
-    assert unrelated.json()["error"]["code"] == "local_onboarding_required"
+    assert unrelated.status_code == 307
+    assert unrelated.headers["location"] == "/local/onboarding"
 
 
 def test_local_persisted_run_detail_events_and_jobs_are_readable_during_onboarding(
@@ -20811,7 +20813,7 @@ def test_local_persisted_run_detail_events_and_jobs_are_readable_during_onboardi
     assert events.json()["data"][0]["event_id"] == "onboarding-readable-event"
 
 
-def test_local_run_lifecycle_actions_and_optimization_settings_are_available_during_onboarding(
+def test_local_run_lifecycle_actions_remain_available_and_optimization_routes_are_retired_during_onboarding(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from fitcv_cp import local_routes
@@ -20833,9 +20835,9 @@ def test_local_run_lifecycle_actions_and_optimization_settings_are_available_dur
     sqlite_store.insert_run(run)
     client = TestClient(app, base_url="http://127.0.0.1:8000")
 
-    personalization_settings = client.get("/personalization")
     optimization_page = client.get("/admin/optimization")
     optimization_settings = client.get("/personalization/optimization")
+    personalization_settings = client.get("/personalization")
     # Establish the local CSRF cookie before posting lifecycle actions.
     client.get("/runs")
     headers = {"Origin": "http://127.0.0.1:8000"}
@@ -20846,11 +20848,9 @@ def test_local_run_lifecycle_actions_and_optimization_settings_are_available_dur
         f"/runs/{run.run_id}/actions/unarchive", headers=headers
     )
 
-    assert personalization_settings.status_code == 200, personalization_settings.text
-    assert personalization_settings.headers["content-type"].startswith("application/json")
-    assert optimization_page.status_code == 200, optimization_page.text
-    assert optimization_settings.status_code == 200, optimization_settings.text
-    assert optimization_settings.headers["content-type"].startswith("application/json")
+    assert personalization_settings.status_code == 404, personalization_settings.text
+    assert optimization_page.status_code == 404, optimization_page.text
+    assert optimization_settings.status_code == 404, optimization_settings.text
     assert archived.status_code == 200, archived.text
     assert archived.json()["data"]["archived_at"] is not None
     assert unarchived.status_code == 200, unarchived.text

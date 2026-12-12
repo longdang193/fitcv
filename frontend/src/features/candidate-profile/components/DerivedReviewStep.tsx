@@ -22,7 +22,7 @@ import { SourceDialog } from "./SourceDialog";
 import { getCandidateProfileFailurePresentation } from "./ProcessingStep";
 import { EvidenceReferenceButton } from "./EvidenceReferenceButton";
 import { ReviewLogConsole } from "./ReviewLogConsole";
-import { buildApiErrorDiagnostics, getApiErrorMessage } from "../../../lib/api-client";
+import { ApiClientError, getApiErrorMessage } from "../../../lib/api-client";
 
 function controlId(...parts: string[]): string {
   return parts.map((part) => encodeURIComponent(part)).join("-");
@@ -40,9 +40,8 @@ function generateRandomId(prefix: string): string {
   return `${prefix}_${Math.random().toString(36).substring(2, 9)}`;
 }
 
-export function getDerivedReviewRequestErrorMessage(error: unknown, fallback: string, method: string, path: string): string {
-  const diagnostics = buildApiErrorDiagnostics(error, { method, path });
-  if (diagnostics.kind === "network_error") {
+export function getDerivedReviewRequestErrorMessage(error: unknown, fallback: string, _method: string, _path: string): string {
+  if (!(error instanceof ApiClientError) && error instanceof TypeError) {
     return "The request could not reach the server. Check your connection and retry.";
   }
   return getApiErrorMessage(error, fallback);

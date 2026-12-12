@@ -1937,12 +1937,9 @@ def test_ranking_stage_freezes_route_until_next_invocation(monkeypatch: pytest.M
             set_span_attributes=lambda _: None, cancellation_check=None, cancellation_error_cls=RuntimeError,
             ranking_ai_score_reuse_index={}, build_ai_score_input_fingerprint=fingerprint, extract_job_url=lambda job: job["job_url"],
             run_ai_scoring=score, build_ranking_features=lambda *_a, **_k: [], rank_jobs=lambda *_a, **_k: [],
-            preference_policy_resolver=lambda _: None,
         )
 
     monkeypatch.setattr("fitcv.pipeline_stage_runner.resolve_llm_routing", lambda *_a, **_k: first if len(seen) < 2 else second)
-    monkeypatch.setattr("fitcv.pipeline_stage_runner.resolve_run_preference_policy", lambda **_: object())
-    monkeypatch.setattr("fitcv.pipeline_stage_runner.resolved_preference_policy_to_dict", lambda _: {})
     invoke("one")
     assert seen == [("fingerprint", "model-one", .1), ("execute", "model-one", .1)]
     invoke("two")
@@ -1961,8 +1958,6 @@ def test_stage_runner_recomputes_invalid_cached_score(monkeypatch: pytest.Monkey
         def store_final_ranking(self, *_: Any) -> None: pass
 
     monkeypatch.setattr("fitcv.pipeline_stage_runner.resolve_llm_routing", lambda *_a, **_k: route)
-    monkeypatch.setattr("fitcv.pipeline_stage_runner.resolve_run_preference_policy", lambda **_: object())
-    monkeypatch.setattr("fitcv.pipeline_stage_runner.resolved_preference_policy_to_dict", lambda _: {})
     execute_ranking_stage(
         run_id="r", state={}, shortlist=[{"job_url": "u"}], candidate_summary="candidate", profile={},
         config={"pipeline": {"ai_score_top_n": 1}, "reuse": {"ranking": {"enabled": True}}}, final_top_n=1,
@@ -1971,7 +1966,7 @@ def test_stage_runner_recomputes_invalid_cached_score(monkeypatch: pytest.Monkey
         ranking_ai_score_reuse_index={"fp": {"job_url": "u", "ai_score": "malformed", "score_status": "invalid"}},
         build_ai_score_input_fingerprint=lambda *_a, **_k: {"fingerprint": "fp"}, extract_job_url=lambda job: job["job_url"],
         run_ai_scoring=lambda jobs, *_a, **_k: calls.extend(["recomputed"]) or [{"job_url": jobs[0]["job_url"], "ai_score": .5}],
-        build_ranking_features=lambda *_a, **_k: [], rank_jobs=lambda *_a, **_k: [], preference_policy_resolver=lambda _: None,
+        build_ranking_features=lambda *_a, **_k: [], rank_jobs=lambda *_a, **_k: [],
     )
     assert calls == ["recomputed"]
 
@@ -2017,8 +2012,6 @@ def test_ranking_stage_persists_selected_evidence_and_scorer_diagnostics(monkeyp
             "backend_id": "structured_jobs_lexical",
         }
     }
-    monkeypatch.setattr("fitcv.pipeline_stage_runner.resolve_run_preference_policy", lambda **_kwargs: object())
-    monkeypatch.setattr("fitcv.pipeline_stage_runner.resolved_preference_policy_to_dict", lambda _policy: {})
     execute_ranking_stage(
         run_id="run-1",
         state=state,
@@ -2039,7 +2032,6 @@ def test_ranking_stage_persists_selected_evidence_and_scorer_diagnostics(monkeyp
         run_ai_scoring=score,
         build_ranking_features=lambda *_args, **_kwargs: [],
         rank_jobs=lambda *_args, **_kwargs: [],
-        preference_policy_resolver=lambda _contract: None,
     )
 
     identity = "url:https://example.com/agent-role"
