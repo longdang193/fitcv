@@ -21,12 +21,14 @@
 ## 4. Verify core workflow
 
 - [x] 4.1 Verify Screening, Shortlisting, Ranking, and CV Generation with historical ratings/policies present and absent, and verify bookmarks and operational history remain readable; record focused project-native test output and any environment limitation.
+- [x] 4.2 Ignore retired preference-policy metadata when resuming lexical checkpoints while continuing to validate retrieval strategy metadata; verify both historical policy shapes pass the checkpoint regression.
 
 ## Verification evidence
 
 - Canonical ranking and historical-field regressions: `82 passed` across ranking, contract, and ranking evaluation suites.
 - Persistence, store adapters, and settings compatibility: `427 passed, 1 skipped`; config and worker result export: `245 passed`.
 - Pipeline and resume behavior: `242 passed`; API retirement/bookmark regressions: `5 passed`.
+- Follow-up checkpoint regression confirms both legacy preference-policy payload shapes are ignored while retrieval-strategy validation remains active: checkpoint/config/pipeline focused selection `33 passed, 219 deselected`; OpenSpec strict validation passed.
 - Frontend affected views and retirement routes: `94 passed`; frontend typecheck passed.
 - Full control-plane app suite: `601 passed` after updating the expected hash for the explicitly labeled historical prototype.
 - OpenSpec strict validation: passed for this change.

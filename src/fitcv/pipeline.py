@@ -1399,7 +1399,7 @@ def _build_export_results(
                 ),
                 "decision_chain": decision_chain,
                 "failure_diagnostic": failure_diagnostic,
-                "rank": score_source.get("final_rank") or score_source.get("baseline_rank") or score_source.get("personalized_rank"),
+                "rank": score_source.get("final_rank") or score_source.get("baseline_rank"),
                 "cv": (
                     {
                         key: value
@@ -4176,19 +4176,6 @@ def run_pipeline(
             config=config,
         )
         effective_strategy = _validate_checkpoint_retrieval_strategy(state)
-        checkpoint_policy = dict(state.get("resolved_preference_policy") or {})
-        if effective_strategy == "lexical_v1" and checkpoint_policy.get("diagnostic_code") not in {
-            None,
-            "embedding_strategy_incompatible",
-        }:
-            raise ValueError("incompatible preference policy in lexical checkpoint")
-        checkpoint_runtime_contract = checkpoint_policy.get("runtime_contract")
-        if effective_strategy == "lexical_v1" and isinstance(checkpoint_runtime_contract, dict):
-            if (
-                checkpoint_policy.get("resolution_status") == "active"
-                or str(checkpoint_runtime_contract.get("embedding_contract_fingerprint") or "") != "lexical_v1"
-            ):
-                raise ValueError("incompatible preference policy in lexical checkpoint")
         normalized_reuse_snapshots = _normalize_late_stage_reuse_snapshots(reuse_snapshots)
         ranking_ai_score_reuse_index = _index_late_stage_reuse_rows(
             normalized_reuse_snapshots["ranking_ai_scores"],

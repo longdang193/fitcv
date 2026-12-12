@@ -140,38 +140,37 @@ def test_pipeline_state_rejects_vector_row_mismatch_with_lexical_diagnostics() -
         )
 
 
-def test_pipeline_resume_rejects_lexical_checkpoint_with_active_vector_policy() -> None:
-    from fitcv.pipeline import run_pipeline
+@pytest.mark.parametrize(
+    "legacy_policy",
+    [
+        {
+            "diagnostic_code": "active_policy",
+            "runtime_contract": {"embedding_contract_fingerprint": "vector_cosine_v1"},
+        },
+        {
+            "resolution_status": "active",
+            "runtime_contract": {"embedding_contract_fingerprint": "vector_cosine_v1"},
+        },
+    ],
+)
+def test_pipeline_resume_ignores_retired_preference_policy_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+    legacy_policy: dict[str, object],
+) -> None:
+    import fitcv.pipeline as pipeline
 
-    with pytest.raises(ValueError, match="incompatible preference policy in lexical checkpoint"):
-        run_pipeline(
+    def reached_late_stage_reuse(*_args: object, **_kwargs: object) -> dict[str, list[object]]:
+        raise RuntimeError("reached-late-stage-reuse")
+
+    monkeypatch.setattr(pipeline, "_normalize_late_stage_reuse_snapshots", reached_late_stage_reuse)
+    with pytest.raises(RuntimeError, match="reached-late-stage-reuse"):
+        pipeline.run_pipeline(
             "data/sample_jobs.json",
             config={"pipeline": {}},
             checkpoint_payload={
                 "shortlist_diagnostics": {"retrieval_strategy": "lexical_v1"},
                 "shortlist": [{"job_url": "x", "vector_rank": 1, "retrieval_strategy": "lexical_v1"}],
-                "resolved_preference_policy": {
-                    "diagnostic_code": "active_policy",
-                    "runtime_contract": {"embedding_contract_fingerprint": "vector_cosine_v1"},
-                },
-            },
-        )
-
-
-def test_pipeline_resume_rejects_active_vector_policy_with_mixed_shortlist_metadata() -> None:
-    from fitcv.pipeline import run_pipeline
-
-    with pytest.raises(ValueError, match="incompatible preference policy in lexical checkpoint"):
-        run_pipeline(
-            "data/sample_jobs.json",
-            config={"pipeline": {}},
-            checkpoint_payload={
-                "raw_shortlist": [{"job_url": "x", "vector_rank": 1, "retrieval_strategy": "lexical_v1"}],
-                "shortlist": [{"job_url": "x", "vector_rank": 1}],
-                "resolved_preference_policy": {
-                    "resolution_status": "active",
-                    "runtime_contract": {"embedding_contract_fingerprint": "vector_cosine_v1"},
-                },
+                "resolved_preference_policy": legacy_policy,
             },
         )
 
