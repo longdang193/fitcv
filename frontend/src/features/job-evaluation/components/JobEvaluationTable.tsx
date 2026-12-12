@@ -1,7 +1,6 @@
 import React from "react";
 import { DataTable, TableColumn, StatusBadge, Button } from "../../../components";
 import { RunJobItem } from "../../runs/types";
-import { getInterestRatingDisabledReason, InterestRating } from "./InterestRating";
 
 export interface JobEvaluationTableProps {
   jobs: RunJobItem[];
@@ -11,7 +10,6 @@ export interface JobEvaluationTableProps {
   total: number;
   onPageChange: (page: number) => void;
   onToggleBookmark: (job: RunJobItem) => void;
-  onChangeInterest: (job: RunJobItem, rating: number | null) => void;
   onInspectEvidence: (job: RunJobItem) => void;
   selectedJobIds?: string[];
   onToggleSelectJob?: (runJobId: string) => void;
@@ -26,7 +24,6 @@ export const JobEvaluationTable: React.FC<JobEvaluationTableProps> = ({
   total,
   onPageChange,
   onToggleBookmark,
-  onChangeInterest,
   onInspectEvidence,
   selectedJobIds = [],
   onToggleSelectJob,
@@ -87,20 +84,6 @@ export const JobEvaluationTable: React.FC<JobEvaluationTableProps> = ({
         }
         return <StatusBadge status="neutral" label={item.status || "Pending"} />;
       },
-    },
-    {
-      key: "interest",
-      header: "Application Interest",
-      width: "160px",
-      render: (item) => (
-        <InterestRating
-          rating={item.interest_rating}
-          disabled={item.capabilities?.rate === false}
-          disabledReason={getInterestRatingDisabledReason(item)}
-          onChange={(newRating) => onChangeInterest(item, newRating)}
-          ariaLabelPrefix={`Application interest for ${item.title}`}
-        />
-      ),
     },
     {
       key: "actions",

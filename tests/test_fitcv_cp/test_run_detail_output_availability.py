@@ -80,9 +80,9 @@ def test_enriched_tab_matches_prototype_job_actions_and_attributes() -> None:
     content = open(
         "src/fitcv_cp/templates/run_detail_tab_enriched.html", encoding="utf-8"
     ).read()
-    assert "Application Interest" in content
-    assert "data-interest-rating" in content
-    assert "data-clear-interest" in content
+    assert "Application Interest" not in content
+    assert "data-interest-rating" not in content
+    assert "data-clear-interest" not in content
     assert "data-cv-download" in content
     assert "data-cv-regenerate" in content
     assert "cv-review" in content
@@ -108,12 +108,12 @@ def test_enriched_tab_uses_canonical_cv_capability_keys() -> None:
     assert "job.capabilities.download_cv" not in content
     assert "job.capabilities.regenerate_cv" not in content
 
-def test_run_detail_exposes_status_detail_and_prototype_interest_control_styles() -> None:
+def test_run_detail_exposes_status_detail_and_bookmark_controls_without_interest_styles() -> None:
     detail = open("src/fitcv_cp/templates/run_detail.html", encoding="utf-8").read()
     enriched = open(
         "src/fitcv_cp/templates/run_detail_tab_enriched.html", encoding="utf-8"
     ).read()
     assert "run.status_detail" in detail
-    assert ".star-btn" in enriched
-    assert ".clear-rating" in enriched
+    assert ".star-btn" not in enriched
+    assert ".clear-rating" not in enriched
     assert ".bookmark-btn" in enriched

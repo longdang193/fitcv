@@ -44,14 +44,6 @@ export interface SelectionExportPayload extends SelectionContextPayload {
   preview_revision: string;
 }
 
-export interface InterestUpdateResult {
-  run_job_id: string;
-  rating?: number | null;
-  rating_contract_revision?: string;
-  action_id?: string;
-  [key: string]: unknown;
-}
-
 export interface BookmarkUpdateResult {
   run_job_id: string;
   bookmarked: boolean;

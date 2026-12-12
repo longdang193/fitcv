@@ -81,14 +81,6 @@ from fitcv.candidate import (
     candidate_profile_field_schema,
     validate_candidate_profile_v2,
 )
-from fitcv.decision_feedback import (
-    DecisionRatingEvent,
-    RatingEventType,
-    RatingValue,
-    build_episode_records,
-    reduce_rating_event_states,
-    reduce_rating_events,
-)
 from fitcv.enrich import derive_required_skills_display
 from fitcv.ingest import (
     CanonicalJobs,
@@ -103,7 +95,6 @@ from fitcv.job_sources import (
     list_provider_options,
     verify_scanner_portal,
 )
-from fitcv.inverse_optimization import InverseOptimizationRequest
 from fitcv.llm_runtime import (
     LlmAdapterResponse,
     LlmTaskRequest,
@@ -154,13 +145,6 @@ from fitcv.late_stage_contract import (
 )
 from fitcv.tracker import create_cv_version_record
 import fitcv_cp.sqlite_store as sqlite_store_module
-from fitcv_cp.analytics_dashboard import (
-    AnalyticsUnavailable,
-    dashboard_payload,
-    load_published_analytics,
-    trace_payload,
-    unavailable_payload,
-)
 from fitcv_cp.backend_runtime import BackendRuntime
 from fitcv_cp import provider_registry
 from fitcv_cp.company_catalog import BUNDLED_COMPANY_CATALOG
@@ -177,8 +161,6 @@ from fitcv_cp.models import (
     CandidateProfileReviewPatchRequest,
     CandidateProfileRetryRequest,
     CandidateProfileSourceBlockEnvelope,
-    AnalyticsDashboardEnvelope,
-    AnalyticsTraceEnvelope,
     CandidateProfileUndoRegenerationRequest,
     CandidateProfileConfirmationEnvelope,
     PipelineRun,
@@ -306,11 +288,6 @@ from fitcv_cp.synonym_policy_io import (
 from fitcv_cp.data_plane import data_plane_contract_payload
 from fitcv_cp.observability import emit_observability_event
 from fitcv_cp.store import ControlPlaneStore
-from fitcv_cp.optimization_service import (
-    create_ranking_policy_candidate,
-    current_activation_provenance,
-    materialize_run_job_rating,
-)
 from fitcv_cp.review_identity import (
     ensure_review_item_id,
     is_review_resolution_pending,
@@ -4673,15 +4650,6 @@ def _format_pipeline_outcome_detail(row: dict[str, Any]) -> str | None:
     return str(row.get("stage_owned_subreason") or "").strip() or None
 
 
-def _decision_feedback_source_from_run(run: PipelineRun) -> dict[str, Any] | None:
-    payload = decode_json_object_or_none(run.results_export_json)
-    if payload is None or payload.get("schema_version") != "results_job_ledger_v4":
-        return None
-    source = payload.get("decision_feedback_source")
-    if not isinstance(source, dict) or source.get("schema_version") != "decision_feedback_source_v1":
-        return None
-    return dict(source)
-
 def _results_export_rows(run: PipelineRun) -> list[dict[str, Any]]:
     if not run.results_export_json:
         return []
@@ -5321,13 +5289,6 @@ def _safe_admin_redirect_target(candidate: str | None, *, fallback: str) -> str:
     return fallback
 
 
-def _safe_decision_feedback_redirect_target(
-    candidate: str | None,
-    *,
-    run_id: str,
-) -> str:
-    return f"/admin/runs/{run_id}#pane-enriched"
-
 def _coerce_positive_int(value: Any, *, default: int, minimum: int = 1, maximum: int = 200) -> int:
     try:
         parsed = int(value)
@@ -5583,20 +5544,6 @@ def _build_enriched_tab_context(
     if sort not in {"score_desc", "title_asc"}:
         raise ValueError("sort must be score_desc or title_asc")
     results_rows = _results_export_rows(run)
-    decision_feedback_source = _decision_feedback_source_from_run(run)
-    decision_feedback_alternatives = {
-        str(row.get("alternative_id") or ""): dict(row)
-        for row in (decision_feedback_source or {}).get("alternatives", [])
-        if isinstance(row, dict) and str(row.get("alternative_id") or "").strip()
-    }
-    effective_ratings: dict[tuple[str, str], RatingValue | str] = {}
-    decision_episode_id = ""
-    if decision_feedback_source is not None:
-        episode, _ = build_episode_records(decision_feedback_source)
-        decision_episode_id = episode.episode_id
-        effective_ratings = reduce_rating_events(
-            _resolve_run_store(client=client).list_decision_rating_events_for_run(run_id)
-        )
     run_store = _resolve_run_store(client=client)
     enriched_jobs = list_run_structured_jobs(run_id, client=client)
     canonical_job_page: dict[str, Any] = {}
@@ -5643,8 +5590,6 @@ def _build_enriched_tab_context(
                 **{
                     key: canonical_job[key]
                     for key in (
-                        "rating",
-                        "rating_contract_revision",
                         "capabilities",
                         "current_cv_version_id",
                     )
@@ -5876,14 +5821,6 @@ def _build_enriched_tab_context(
     visible_source_rows = filtered_rows if include_all_rows else filtered_rows[pager["start"]:pager["end"]]
     for job in visible_source_rows:
         row = dict(job)
-        alternative_id = str(row.get("raw_job_fingerprint") or "").strip()
-        alternative = decision_feedback_alternatives.get(alternative_id)
-        row["decision_feedback_alternative"] = alternative
-        row["decision_rating"] = (
-            effective_ratings.get((decision_episode_id, alternative_id), "unrated")
-            if alternative is not None
-            else None
-        )
         row["filter_result_lookup_key"] = _best_lookup_key_for_row(
             row,
             filter_results_by_job_url,
@@ -6031,19 +5968,6 @@ def _build_enriched_tab_context(
         "enriched_next_url": next_url,
         "enriched_page_numbers": page_numbers,
         "enriched_download_url": download_url,
-        "decision_feedback_available": decision_feedback_source is not None,
-        "decision_feedback_scale_version": str((decision_feedback_source or {}).get("rating_scale_version") or ""),
-        "decision_feedback_source_fingerprint": str((decision_feedback_source or {}).get("source_stage_artifact_fingerprint") or ""),
-        "decision_feedback_return_to": _build_enriched_tab_url(
-            run_id=run_id,
-            stage=normalized_stage,
-            page=nav_pager["current_page"],
-            page_size=page_size,
-            filter_name=normalized_filter,
-            query=query,
-            sort=sort,
-            pipeline_outcomes=normalized_pipeline_outcomes,
-        ),
     }
 
 def _timeline_human_job_label(job_url: str) -> str:
@@ -7012,20 +6936,6 @@ class SelectionPreviewEnvelope(BaseModel):
     data: SelectionPreviewResource
 
 
-class InterestRequest(BaseModel):
-    rating: int
-    rating_contract_revision: str
-    actor: str = "local_operator"
-    expected_evidence_head_fingerprint: str | None = None
-
-    @field_validator("rating")
-    @classmethod
-    def rating_in_range(cls, value: int) -> int:
-        if value not in range(1, 6):
-            raise ValueError("rating must be between 1 and 5")
-        return value
-
-
 class CvRegenerateRequest(BaseModel):
     parent_cv_version_id: str | None = None
 
@@ -7035,59 +6945,6 @@ class CvManualGenerateRequest(BaseModel):
 
     reason: str
     actor: str | None = None
-
-
-class PersonalizationPatchRequest(BaseModel):
-    model_config = {"extra": "forbid"}
-
-    ranking_mode: Literal["baseline", "personalized"]
-    personalization_strength: float | None = None
-    expected_revision: str
-    updated_by: str = "admin"
-
-
-class PersonalizationOptimizationCandidateRequest(BaseModel):
-    model_config = {"extra": "forbid"}
-
-    expected_evidence_head_fingerprint: str
-    expected_parent_ref: str
-
-
-class PersonalizationOptimizationActivationRequest(BaseModel):
-    model_config = {"extra": "forbid"}
-
-    actor: str
-    expected_evidence_head_fingerprint: str
-    expected_parent_ref: str
-
-
-class PersonalizationOptimizationResource(BaseModel):
-    model_config = {"extra": "forbid"}
-
-    domain_id: str
-    ranking_mode: Literal["baseline", "personalized"]
-    effective_ranking_mode: Literal["baseline", "personalized"]
-    personalization_strength: float
-    baseline_fallback: bool
-    active_policy_id: str | None
-    settings_revision: str
-    evidence_head_fingerprint: str
-    evidence_ready: bool
-    episode_count: int
-    rating_event_count: int
-    rating_evidence: list[dict[str, Any]]
-    current_parent_ref: str
-    latest_candidate: dict[str, Any] | None
-    candidate_activation_eligible: bool
-    status: str | None = None
-    error_code: str | None = None
-    message: str | None = None
-    policy_snapshot_id: str | None = None
-    preference_optimization_run_id: str | None = None
-
-
-class PersonalizationOptimizationEnvelope(BaseModel):
-    data: PersonalizationOptimizationResource
 
 
 class BulkRunActionRequest(BaseModel):
@@ -7688,7 +7545,6 @@ _RUN_JOBS_CSV_COLUMNS: tuple[tuple[str, str, Callable[[Any], str]], ...] = (
     ("Result", "result_bucket", _csv_cell),
     ("Pipeline Outcome", "outcome_code", _csv_cell),
     ("Reason", "reason_code", _csv_cell),
-    ("Application Interest", "rating", _csv_cell),
 )
 
 
@@ -7749,483 +7605,6 @@ class SynonymBatchActionRequest(BaseModel):
     note: str | None = None
 
 
-_OPTIMIZATION_DOMAIN_ID = "ranking_v1"
-_OPTIMIZATION_HISTORY_LIMIT = 25
-_OPTIMIZATION_EVIDENCE_LIMIT = 50
-_OPTIMIZATION_NOTICE_MESSAGES = {
-    "candidate_created": ("success", "Candidate created. Activation remains manual."),
-    "activation_completed": ("success", "Candidate activated."),
-    "rejection_completed": ("success", "Candidate rejected."),
-    "rollback_completed": ("success", "Policy rollback completed."),
-    "ranking_mode_saved": ("success", "Ranking Mode saved."),
-    "personalization_strength_saved": ("success", "Personalization Strength saved."),
-    "inactivation_completed": ("success", "Policy inactivated. Baseline Ranking is used until another policy becomes active."),
-    "optimization_run_removed": ("success", "Optimization Run removed from the default view."),
-    "insufficient_evidence": ("warning", "More clearly different 1-5-star ratings are required."),
-    "zero_rating_evidence": ("warning", "More clearly different 1-5-star ratings are required."),
-    "no_op": ("info", "Current evidence produced no meaningful preference change."),
-    "evaluation_rejected": ("warning", "Candidate failed promotion checks and was not activated."),
-    "stale_evidence": ("warning", "Saved rating evidence changed. Review current state and retry."),
-    "candidate_parent_changed": ("warning", "Active policy changed. Review current state and retry."),
-    "candidate_evidence_changed": ("warning", "Candidate evidence changed. Create a new candidate."),
-    "candidate_runtime_contract_changed": ("warning", "Runtime contract changed. Create a new candidate."),
-    "candidate_compiler_policy_changed": ("warning", "Compiler policy changed. Create a new candidate."),
-    "candidate_activation_policy_changed": ("warning", "Activation policy changed. Create a new candidate."),
-    "candidate_optimizer_policy_changed": ("warning", "Optimizer policy changed. Create a new candidate."),
-    "candidate_decision_learning_policy_changed": ("warning", "Decision-learning policy changed. Create a new candidate."),
-    "active_snapshot_changed": ("warning", "Active policy changed. Review current state and retry."),
-    "rollback_target_incompatible": ("warning", "Selected rollback target is incompatible."),
-    "snapshot_not_found": ("error", "Policy snapshot was not found."),
-    "snapshot_not_candidate": ("warning", "Policy snapshot is no longer a candidate."),
-    "actor_required": ("error", "Operator label is required."),
-    "reason_required": ("error", "Rejection reason is required."),
-    "confirmation_required": ("error", "Rollback confirmation is required."),
-    "inactivation_confirmation_required": ("error", "Confirm policy inactivation."),
-    "personalized_ranking_required": ("warning", "Choose Personalized Ranking to use this action."),
-    "active_policy_must_be_inactivated": ("warning", "Inactivate Policy before changing Personalization Strength."),
-    "settings_revision_conflict": ("warning", "Settings changed. Review current values and retry."),
-    "optimization_precondition_changed": ("warning", "Optimization inputs changed. Review current state and retry."),
-    "invalid_ranking_mode": ("error", "Choose Baseline Ranking or Personalized Ranking."),
-    "invalid_personalization_strength": ("error", "Personalization Strength is outside the allowed range."),
-    "optimization_run_not_found": ("error", "Optimization Run was not found."),
-    "optimization_run_hidden": ("warning", "Removed Optimization Run cannot be changed."),
-    "optimization_run_has_no_policy": ("warning", "This Optimization Run did not create a policy."),
-    "invalid_domain": ("error", "Optimization domain is invalid."),
-    "invalid_target": ("error", "Rollback target is invalid."),
-    "operation_failed": ("error", "Optimization action failed. Review current state and retry."),
-}
-
-
-_OPTIMIZATION_STALE_NOTICE_CODES = {
-    "stale_evidence",
-    "candidate_parent_changed",
-    "candidate_evidence_changed",
-    "candidate_runtime_contract_changed",
-    "candidate_compiler_policy_changed",
-    "candidate_activation_policy_changed",
-    "candidate_optimizer_policy_changed",
-    "candidate_decision_learning_policy_changed",
-    "active_snapshot_changed",
-    "settings_revision_conflict",
-    "optimization_precondition_changed",
-}
-
-
-def _optimization_notice_projection(code: str | None) -> dict[str, Any] | None:
-    projected = _OPTIMIZATION_NOTICE_MESSAGES.get(str(code or ""))
-    if projected is None:
-        return None
-    level, message = projected
-    normalized_code = str(code)
-    kind = (
-        "stale"
-        if normalized_code in _OPTIMIZATION_STALE_NOTICE_CODES
-        else "retryable"
-        if normalized_code == "operation_failed"
-        else "success"
-        if level == "success"
-        else "non_retryable"
-    )
-    return {
-        "code": normalized_code,
-        "level": level,
-        "message": message,
-        "kind": kind,
-        "action": "Reload current state" if kind in {"stale", "retryable"} else None,
-    }
-
-
-def _optimization_error_notice(exc: BaseException) -> str:
-    return {
-        "active snapshot changed": "active_snapshot_changed",
-        "candidate parent changed": "candidate_parent_changed",
-        "candidate evidence changed": "candidate_evidence_changed",
-        "candidate runtime contract changed": "candidate_runtime_contract_changed",
-        "candidate compiler policy changed": "candidate_compiler_policy_changed",
-        "candidate activation policy changed": "candidate_activation_policy_changed",
-        "candidate optimizer policy changed": "candidate_optimizer_policy_changed",
-        "candidate decision learning policy changed": "candidate_decision_learning_policy_changed",
-        "rollback target is incompatible": "rollback_target_incompatible",
-        "snapshot is not candidate": "snapshot_not_candidate",
-        "active_policy_must_be_inactivated": "active_policy_must_be_inactivated",
-        "optimization_run_hidden": "optimization_run_hidden",
-        "optimization_run_has_no_policy": "optimization_run_has_no_policy",
-    }.get(str(exc), "operation_failed")
-
-def _optimization_display_status(status: str) -> str:
-    if status == "candidate_created":
-        return "Succeeded"
-    if status == "no_op":
-        return "No Change"
-    if status in {"evaluation_rejected", "insufficient_evidence"}:
-        return "Not Created"
-    return "Failed"
-
-def _optimization_console_for_run(
-    process_console: dict[str, Any],
-    optimization_run: dict[str, Any],
-) -> dict[str, Any]:
-    target_refs = {
-        str(value)
-        for value in (
-            optimization_run.get("preference_optimization_run_id"),
-            optimization_run.get("policy_snapshot_id"),
-        )
-        if value
-    }
-
-    def _matches(event: Any) -> bool:
-        refs = getattr(event, "diagnostic_refs", None) or getattr(
-            event, "diagnostic_refs_json", None
-        )
-        if refs is None and isinstance(event, dict):
-            refs = event.get("diagnostic_refs") or event.get("diagnostic_refs_json")
-        return any(target in str(refs or "") for target in target_refs)
-
-    events = [event for event in process_console.get("events", []) if _matches(event)]
-    return {**process_console, "events": events, "total_count": len(events)}
-
-
-def _optimization_rating_evidence(
-    request: InverseOptimizationRequest,
-    store: ControlPlaneStore,
-) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    jobs_by_run: dict[str, dict[str, dict[str, Any]]] = {}
-    for item in request.episodes:
-        states = reduce_rating_event_states(item.events)
-        events_by_id = {event.event_id: event for event in item.events}
-        run_id = str(item.episode.run_id)
-        if run_id not in jobs_by_run:
-            jobs = store.query_run_jobs(run_id, page=1, page_size=50).get("items", [])
-            jobs_by_run[run_id] = {
-                str(job.get("source_url") or "").strip(): job
-                for job in jobs
-                if str(job.get("source_url") or "").strip()
-            }
-        for alternative in item.alternatives:
-            state = states.get((item.episode.episode_id, alternative.alternative_id))
-            if state is None or state.rating == "unrated" or state.source_event_id is None:
-                continue
-            source_event = events_by_id[state.source_event_id]
-            job = jobs_by_run[run_id].get(str(alternative.source_job_url).strip(), {})
-            rows.append(
-                {
-                    "run_id": item.episode.run_id,
-                    "alternative_id": alternative.alternative_id,
-                    "job_label": str(job.get("title") or alternative.source_job_url),
-                    "source_job_url": alternative.source_job_url,
-                    "displayed_rank": alternative.displayed_rank,
-                    "baseline_fit": alternative.baseline_fit,
-                    "baseline_fit_label": alternative.baseline_fit_label,
-                    "rating": int(state.rating),
-                    "rated_at": source_event.created_at,
-                }
-            )
-    return sorted(
-        rows,
-        key=lambda row: (row["rated_at"], row["run_id"], row["displayed_rank"]),
-        reverse=True,
-    )[:_OPTIMIZATION_EVIDENCE_LIMIT]
-
-
-def _optimization_page_context(
-    store: ControlPlaneStore,
-    *,
-    notice_code: str | None = None,
-) -> dict[str, Any]:
-    config = load_config()
-    policy = config["decision_learning_policy"]
-    domain_id = str(policy["domain_id"])
-    if domain_id != _OPTIMIZATION_DOMAIN_ID:
-        raise ValueError("invalid optimization domain configuration")
-    lifecycle = store.inspect_ranking_policy_lifecycle(
-        domain_id,
-        limit=_OPTIMIZATION_HISTORY_LIMIT,
-    )
-    active_settings = load_active_settings()
-    ranking_mode = str(
-        active_settings.get("preference_optimization.ranking_mode", "baseline")
-    )
-    personalization_strength = float(
-        active_settings.get(
-            "preference_optimization.personalization_strength",
-            config["decision_learning_policy"]["inverse_optimization"]["learned_alpha"],
-        )
-    )
-    evidence = store.get_decision_evidence_head(domain_id)
-    optimization_request = store.load_inverse_optimization_request(domain_id)
-    provenance = current_activation_provenance(
-        {"domain_id": domain_id},
-        config,
-        personalization_strength=personalization_strength,
-    )
-    compatible_active = store.resolve_active_ranking_policy(
-        domain_id,
-        provenance["current_runtime_contract_fingerprint"],
-    )
-    active_any = lifecycle.get("active_snapshot") or next(
-        (row for row in lifecycle["snapshots"] if row.get("status") == "active"),
-        None,
-    )
-    baseline_fingerprint = build_contract_fingerprint(config["ranking_policy"])
-    current_parent_ref = (
-        f"learned:{compatible_active['policy_snapshot_id']}"
-        if compatible_active is not None
-        else f"zero_residual:{baseline_fingerprint}"
-    )
-    current_mode = (
-        "learned active"
-        if compatible_active is not None
-        else "incompatible"
-        if active_any is not None
-        else "zero residual"
-    )
-    active_snapshot_id = (
-        str(active_any.get("policy_snapshot_id")) if active_any is not None else None
-    )
-    compatible_snapshot_id = (
-        str(compatible_active.get("policy_snapshot_id"))
-        if compatible_active is not None
-        else None
-    )
-    rating_evidence = _optimization_rating_evidence(optimization_request, store)
-    optimization_runs = [
-        {
-            **row,
-            "display_status": _optimization_display_status(str(row.get("status") or "")),
-            "is_active": bool(
-                row.get("policy_snapshot_id")
-                and row.get("policy_snapshot_id") == active_snapshot_id
-            ),
-            "is_compatible_active": bool(
-                row.get("policy_snapshot_id")
-                and row.get("policy_snapshot_id") == compatible_snapshot_id
-            ),
-        }
-        for row in store.list_preference_optimization_runs(
-            limit=_OPTIMIZATION_HISTORY_LIMIT
-        )
-    ]
-    training_by_id = {
-        str(row.get("training_run_id")): row for row in lifecycle["training_runs"]
-    }
-    latest_candidate = next(iter(lifecycle["snapshots"]), None)
-    candidate_training = (
-        training_by_id.get(str(latest_candidate.get("training_run_id")))
-        if latest_candidate is not None
-        else None
-    )
-    candidate_result = (
-        dict(candidate_training.get("result_json") or {})
-        if candidate_training is not None
-        else {}
-    )
-    candidate_evidence_head = str(candidate_result.get("evidence_head_fingerprint") or "")
-    provenance_fields = {
-        "runtime_contract_fingerprint": "current_runtime_contract_fingerprint",
-        "compiler_policy_fingerprint": "current_compiler_policy_fingerprint",
-        "decision_learning_policy_fingerprint": "current_decision_learning_policy_fingerprint",
-        "optimizer_policy_fingerprint": "current_optimizer_policy_fingerprint",
-        "activation_policy_fingerprint": "current_activation_policy_fingerprint",
-    }
-    candidate_activation_eligible = bool(
-        latest_candidate is not None
-        and latest_candidate.get("status") == "candidate"
-        and latest_candidate.get("parent_policy_ref") == current_parent_ref
-        and candidate_evidence_head == evidence["evidence_head_fingerprint"]
-        and all(
-            latest_candidate.get(snapshot_field) == provenance[current_field]
-            for snapshot_field, current_field in provenance_fields.items()
-        )
-    )
-    episode_count = len(evidence["episodes"])
-    rating_event_count = len(rating_evidence)
-    return {
-        "domain_id": domain_id,
-        "notice": _optimization_notice_projection(notice_code),
-        "settings_revision": settings_revision(active_settings),
-        "ranking_mode": ranking_mode,
-        "personalization_strength": personalization_strength,
-        "personalization_strength_meta": next(
-            entry
-            for entry in SETTINGS_SCHEMA
-            if entry["key"] == "preference_optimization.personalization_strength"
-        ),
-        "evidence": evidence,
-        "rating_evidence": rating_evidence,
-        "episode_count": episode_count,
-        "rating_event_count": rating_event_count,
-        "evidence_ready": bool(rating_evidence),
-        "current_mode": current_mode,
-        "personalized_enabled": ranking_mode == "personalized",
-        "baseline_fallback": ranking_mode == "personalized" and compatible_active is None,
-        "active_not_in_use": active_any is not None and compatible_active is None,
-        "current_parent_ref": current_parent_ref,
-        "compatible_active": compatible_active,
-        "active_any": active_any,
-        "provenance": provenance,
-        "decision_learning_policy_fingerprint": config[
-            "decision_learning_policy_fingerprint"
-        ],
-        "optimizer_policy_fingerprint": provenance[
-            "current_optimizer_policy_fingerprint"
-        ],
-        "latest_candidate": latest_candidate,
-        "candidate_training": candidate_training,
-        "candidate_result": candidate_result,
-        "candidate_evidence_head": candidate_evidence_head,
-        "candidate_activation_eligible": candidate_activation_eligible,
-        "rollback_targets": [
-            row for row in lifecycle["snapshots"] if row.get("rollback_eligible")
-        ],
-        "history": lifecycle,
-        "optimization_runs": optimization_runs,
-        "process_console": store.get_process_events("optimization", domain_id, limit=200),
-    }
-
-
-def _personalization_optimization_resource(
-    store: ControlPlaneStore,
-    *,
-    result: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    context = _optimization_page_context(store)
-    candidate = context["latest_candidate"]
-    candidate_summary = (
-        {
-            key: candidate.get(key)
-            for key in (
-                "policy_snapshot_id",
-                "domain_id",
-                "status",
-                "parent_policy_ref",
-                "created_at",
-                "event_watermark",
-            )
-            if key in candidate
-        }
-        if candidate is not None
-        else None
-    )
-    action_result = dict(result or {})
-    status = action_result.get("status")
-    error_code = action_result.get("error_code")
-    notice = _optimization_notice_projection(str(error_code or status or ""))
-    payload = {
-        "domain_id": context["domain_id"],
-        "ranking_mode": context["ranking_mode"],
-        "effective_ranking_mode": (
-            "baseline" if context["baseline_fallback"] else context["ranking_mode"]
-        ),
-        "personalization_strength": context["personalization_strength"],
-        "baseline_fallback": context["baseline_fallback"],
-        "active_policy_id": (
-            str(context["compatible_active"]["policy_snapshot_id"])
-            if context["compatible_active"] is not None
-            else None
-        ),
-        "settings_revision": context["settings_revision"],
-        "evidence_head_fingerprint": context["evidence"]["evidence_head_fingerprint"],
-        "evidence_ready": context["evidence_ready"],
-        "episode_count": context["episode_count"],
-        "rating_event_count": context["rating_event_count"],
-        "rating_evidence": context["rating_evidence"],
-        "current_parent_ref": context["current_parent_ref"],
-        "latest_candidate": candidate_summary,
-        "candidate_activation_eligible": context["candidate_activation_eligible"],
-        "status": status,
-        "error_code": error_code,
-        "message": notice["message"] if notice is not None else None,
-        "policy_snapshot_id": action_result.get("policy_snapshot_id")
-        or (candidate_summary or {}).get("policy_snapshot_id"),
-        "preference_optimization_run_id": action_result.get(
-            "preference_optimization_run_id"
-        ),
-    }
-    return jsonable_encoder(PersonalizationOptimizationResource.model_validate(payload))
-
-
-def _raise_personalization_optimization_error(
-    result: dict[str, Any], resource: dict[str, Any]
-) -> None:
-    error_code = str(result.get("error_code") or result.get("status") or "operation_failed")
-    notice = _optimization_notice_projection(error_code)
-    status_code = (
-        409
-        if error_code in _OPTIMIZATION_STALE_NOTICE_CODES
-        else 404
-        if error_code == "snapshot_not_found"
-        else 422
-    )
-    raise ApiError(
-        status_code,
-        error_code,
-        notice["message"] if notice is not None else "Optimization action failed.",
-        action=notice["action"] if notice is not None else "Review current state and retry.",
-        data=resource,
-    )
-
-def _optimization_detail_context(
-    store: ControlPlaneStore,
-    preference_optimization_run_id: str,
-    *,
-    notice_code: str | None = None,
-) -> dict[str, Any]:
-    if not preference_optimization_run_id.startswith("por_"):
-        raise HTTPException(status_code=404, detail="Optimization Run not found")
-    try:
-        optimization_run = store.get_preference_optimization_run(
-            preference_optimization_run_id
-        )
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail="Optimization Run not found") from exc
-    context = _optimization_page_context(store, notice_code=notice_code)
-    policy_snapshot_id = optimization_run.get("policy_snapshot_id")
-    return {
-        **context,
-        "detail_view": True,
-        "optimization_run": optimization_run,
-        "rating_evidence": list(
-            optimization_run.get("rating_evidence_rows_json") or []
-        ),
-        "display_status": _optimization_display_status(
-            str(optimization_run.get("status") or "")
-        ),
-        "is_active": bool(
-            context["active_any"] is not None
-            and policy_snapshot_id
-            == context["active_any"].get("policy_snapshot_id")
-        ),
-        "is_compatible_active": bool(
-            context["compatible_active"] is not None
-            and policy_snapshot_id
-            == context["compatible_active"].get("policy_snapshot_id")
-        ),
-        "removed": optimization_run.get("hidden_at") is not None,
-        "process_console": _optimization_console_for_run(
-            context["process_console"], optimization_run
-        ),
-    }
-
-
-def _optimization_redirect(
-    notice_code: str,
-    preference_optimization_run_id: str | None = None,
-) -> RedirectResponse:
-    bounded_code = (
-        notice_code if notice_code in _OPTIMIZATION_NOTICE_MESSAGES else "operation_failed"
-    )
-    path = (
-        f"/admin/optimization/runs/{preference_optimization_run_id}"
-        if preference_optimization_run_id is not None
-        else "/admin/optimization"
-    )
-    return RedirectResponse(
-        url=f"{path}?{urlencode({'notice': bounded_code})}", status_code=303
-    )
-
-
 def create_app(
     *,
     redis_url: str,
@@ -8257,13 +7636,6 @@ def create_app(
         update_run_synonym_proposals_fn=sqlite_store_module.update_run_synonym_proposals,
         update_run_cv_generation_debug_fn=sqlite_store_module.update_run_cv_generation_debug,
         update_run_stage_transition_artifacts_fn=sqlite_store_module.update_run_stage_transition_artifacts,
-        get_decision_evidence_head_fn=sqlite_store_module.get_decision_evidence_head,
-        load_inverse_optimization_request_fn=sqlite_store_module.load_inverse_optimization_request,
-        activate_ranking_policy_candidate_fn=sqlite_store_module.activate_ranking_policy_candidate,
-        reject_ranking_policy_candidate_fn=sqlite_store_module.reject_ranking_policy_candidate,
-        rollback_ranking_policy_fn=sqlite_store_module.rollback_ranking_policy,
-        resolve_active_ranking_policy_fn=sqlite_store_module.resolve_active_ranking_policy,
-        inspect_ranking_policy_lifecycle_fn=sqlite_store_module.inspect_ranking_policy_lifecycle,
         insert_cv_version_row_fn=sqlite_store_module.insert_cv_version_row,
     )
     app = FastAPI(title="FitCV Admin Control Plane", lifespan=lifespan)
@@ -8339,6 +7711,8 @@ def create_app(
             setup_path = request.url.path
             allowed_before_setup = (
                 setup_path == "/app"
+                or setup_path == "/bookmarks"
+                or setup_path.startswith("/bookmarks/")
                 or setup_path.startswith(
                     (
                         "/app/",
@@ -9390,32 +8764,6 @@ def create_app(
             in {"1", "true", "yes", "on"},
             "database_available": bool(configured_database_path and Path(configured_database_path).exists()),
         }
-
-    @app.get("/analytics/semantic-metrics", response_model=AnalyticsDashboardEnvelope)
-    def get_analytics_semantic_metrics() -> dict[str, Any]:
-        try:
-            return _data_response(dashboard_payload(load_published_analytics(REPO_ROOT)))
-        except AnalyticsUnavailable as exc:
-            return _data_response(unavailable_payload(str(exc)))
-
-    @app.get("/analytics/trace/{posting_id}", response_model=AnalyticsTraceEnvelope)
-    def get_analytics_trace(posting_id: str) -> dict[str, Any]:
-        try:
-            published = load_published_analytics(REPO_ROOT)
-        except AnalyticsUnavailable as exc:
-            payload = unavailable_payload(str(exc))
-            return _data_response(
-                {
-                    "coverage": payload["coverage"],
-                    "posting": None,
-                    "requirements": [],
-                    "candidate_evidence_gaps": [],
-                }
-            )
-        trace = trace_payload(published, posting_id)
-        if trace is None:
-            raise HTTPException(status_code=404, detail="Posting trace not found")
-        return _data_response(trace)
 
     @app.get("/admin/diagnostics/orchestration-schema")
     def admin_orchestration_schema_diagnostics() -> dict[str, Any]:
@@ -13092,111 +12440,6 @@ def create_app(
         _resolve_run_store().clear_bookmark(run_job_id)
         return _data_response({"run_job_id": run_job_id, "bookmarked": False, "bookmark_id": None})
 
-    @app.put("/runs/{run_id}/jobs/{run_job_id}/interest")
-    def set_canonical_interest(
-        run_id: str,
-        run_job_id: str,
-        body: InterestRequest,
-    ) -> dict[str, Any]:
-        store = _resolve_run_store()
-        run_job = _require_canonical_run_job(run_id, run_job_id)
-        if body.rating_contract_revision != "application-interest-v1":
-            raise ApiError(
-                409,
-                "rating_contract_stale",
-                "Application Interest contract is stale.",
-                action="Refresh Pipeline Results and retry.",
-            )
-        if not body.actor.strip():
-            raise ApiError(
-                422,
-                "actor_required",
-                "Operator label is required.",
-                action="Provide an operator label and retry.",
-            )
-        run = store.get_run(run_id)
-        if run is None:
-            raise ApiError(404, "run_not_found", "Run not found.", action="Refresh Runs.")
-        source = _decision_feedback_source_from_run(run)
-        if source is None:
-            raise ApiError(
-                409,
-                "decision_feedback_unavailable",
-                "Decision evidence is unavailable for this Run.",
-                action="Rate an eligible completed Run and retry.",
-            )
-        action_id = str(uuid.uuid4())
-        try:
-            evidence_result = materialize_run_job_rating(
-                run_id=run_id,
-                run_job=run_job,
-                source=source,
-                rating=body.rating,
-                rating_contract_revision=body.rating_contract_revision,
-                acted_by=body.actor,
-                action_id=action_id,
-                store=store,
-                expected_evidence_head_fingerprint=body.expected_evidence_head_fingerprint,
-            )
-            interest_result = store.set_run_job_interest(
-                run_job_id,
-                body.rating,
-                rating_contract_revision=body.rating_contract_revision,
-                action_id=action_id,
-            )
-        except RuntimeError as exc:
-            raise ApiError(
-                409,
-                "decision_evidence_stale",
-                "Decision evidence changed since it was loaded.",
-                action="Refresh Run evidence and retry.",
-            ) from exc
-        except ValueError as exc:
-            raise ApiError(
-                409,
-                "decision_feedback_invalid",
-                str(exc),
-                action="Refresh Run evidence and retry.",
-            ) from exc
-        return _data_response({**interest_result, **evidence_result})
-
-    @app.delete("/runs/{run_id}/jobs/{run_job_id}/interest")
-    def clear_canonical_interest(run_id: str, run_job_id: str) -> dict[str, Any]:
-        store = _resolve_run_store()
-        run_job = _require_canonical_run_job(run_id, run_job_id)
-        run = store.get_run(run_id)
-        if run is None:
-            raise ApiError(404, "run_not_found", "Run not found.", action="Refresh Runs.")
-        source = _decision_feedback_source_from_run(run)
-        if source is None:
-            raise ApiError(
-                409,
-                "decision_feedback_unavailable",
-                "Decision evidence is unavailable for this Run.",
-                action="Refresh Run evidence and retry.",
-            )
-        action_id = str(uuid.uuid4())
-        try:
-            evidence_result = materialize_run_job_rating(
-                run_id=run_id,
-                run_job=run_job,
-                source=source,
-                rating=None,
-                rating_contract_revision=str(source["rating_scale_version"]),
-                acted_by="local_operator",
-                action_id=action_id,
-                store=store,
-            )
-            result = store.clear_run_job_interest(run_job_id, action_id=action_id)
-        except (RuntimeError, ValueError) as exc:
-            raise ApiError(
-                409,
-                "decision_feedback_invalid",
-                str(exc),
-                action="Refresh Run evidence and retry.",
-            ) from exc
-        return _data_response({**result, **evidence_result, "rating": None})
-
     @app.get("/runs/{run_id}/jobs/export.csv")
     def export_canonical_run_jobs(
         request: Request,
@@ -14944,213 +14187,6 @@ def create_app(
     def get_settings_view() -> dict:
         return load_active_settings()
 
-    def _personalization_resource() -> dict[str, Any]:
-        config = load_config()
-        policy = config["decision_learning_policy"]
-        domain_id = str(policy["domain_id"])
-        strength_entry = next(
-            entry for entry in SETTINGS_SCHEMA
-            if entry["key"] == "preference_optimization.personalization_strength"
-        )
-        active = load_active_settings()
-        ranking_mode = str(active.get("preference_optimization.ranking_mode", "baseline"))
-        strength = float(
-            active.get(
-                "preference_optimization.personalization_strength",
-                strength_entry["default"],
-            )
-        )
-        compatible = None
-        if ranking_mode == "personalized":
-            provenance = current_activation_provenance(
-                {"domain_id": domain_id}, config, personalization_strength=strength
-            )
-            compatible = _resolve_run_store().resolve_active_ranking_policy(
-                domain_id, provenance["current_runtime_contract_fingerprint"]
-            )
-        fallback = ranking_mode == "personalized" and compatible is None
-        return {
-            "ranking_mode": ranking_mode,
-            "effective_ranking_mode": "baseline" if fallback else ranking_mode,
-            "personalization_strength": strength,
-            "baseline_fallback": fallback,
-            "active_policy_id": (
-                str(compatible["policy_snapshot_id"]) if compatible is not None else None
-            ),
-            "revision": settings_revision(active),
-            "bounds": {
-                "minimum": float(strength_entry["min"]),
-                "maximum": float(strength_entry["max"]),
-                "step": float(strength_entry["step"]),
-            },
-        }
-
-    @app.get("/personalization")
-    def get_personalization(response: Response) -> dict[str, Any]:
-        resource = _personalization_resource()
-        response.headers["ETag"] = f'"{resource["revision"]}"'
-        return _data_response(resource)
-
-    @app.patch("/personalization")
-    def patch_personalization(
-        body: PersonalizationPatchRequest, response: Response
-    ) -> dict[str, Any]:
-        changes = {"preference_optimization.ranking_mode": body.ranking_mode}
-        if body.personalization_strength is not None:
-            changes["preference_optimization.personalization_strength"] = body.personalization_strength
-        try:
-            mutate_settings_atomically(
-                changes=changes,
-                updated_by=body.updated_by,
-                expected_revision=body.expected_revision,
-            )
-        except SettingsRevisionConflict as exc:
-            raise ApiError(
-                409,
-                "personalization_revision_conflict",
-                "Personalization changed since last read.",
-                action="Reload Personalization and retry.",
-            ) from exc
-        except ValidationError as exc:
-            raise ApiError(
-                422,
-                "validation_failed",
-                str(exc),
-                action="Review Personalization values and retry.",
-            ) from exc
-        resource = _personalization_resource()
-        response.headers["ETag"] = f'"{resource["revision"]}"'
-        return _data_response(resource)
-
-    @app.get(
-        "/personalization/optimization",
-        response_model=PersonalizationOptimizationEnvelope,
-    )
-    def get_personalization_optimization(response: Response) -> dict[str, Any]:
-        resource = _personalization_optimization_resource(_resolve_run_store())
-        response.headers["ETag"] = f'"{resource["settings_revision"]}"'
-        return _data_response(resource)
-
-    @app.post(
-        "/personalization/optimization/candidate",
-        response_model=PersonalizationOptimizationEnvelope,
-    )
-    def create_personalization_optimization_candidate(
-        body: PersonalizationOptimizationCandidateRequest,
-    ) -> dict[str, Any]:
-        store = _resolve_run_store()
-        active_settings = load_active_settings()
-        if active_settings.get("preference_optimization.ranking_mode") != "personalized":
-            result = {
-                "status": "invalid_input",
-                "error_code": "personalized_ranking_required",
-            }
-            _raise_personalization_optimization_error(
-                result, _personalization_optimization_resource(store, result=result)
-            )
-        context = _optimization_page_context(store)
-        if not context["evidence_ready"]:
-            result = {
-                "status": "insufficient_evidence",
-                "error_code": "zero_rating_evidence",
-            }
-            return _data_response(_personalization_optimization_resource(store, result=result))
-        try:
-            result = create_ranking_policy_candidate(
-                store.load_inverse_optimization_request(_OPTIMIZATION_DOMAIN_ID),
-                store=store,
-                config=load_config(),
-                ranking_mode=str(
-                    active_settings["preference_optimization.ranking_mode"]
-                ),
-                personalization_strength=float(
-                    active_settings[
-                        "preference_optimization.personalization_strength"
-                    ]
-                ),
-                settings_revision=settings_revision(active_settings),
-                expected_evidence_head_fingerprint=(
-                    body.expected_evidence_head_fingerprint
-                ),
-                expected_parent_ref=body.expected_parent_ref,
-            )
-        except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
-            result = {"status": "failed", "error_code": _optimization_error_notice(exc)}
-        resource = _personalization_optimization_resource(store, result=result)
-        if result.get("status") not in {
-            "candidate_created",
-            "insufficient_evidence",
-            "no_op",
-            "evaluation_rejected",
-        }:
-            _raise_personalization_optimization_error(result, resource)
-        return _data_response(resource)
-
-    @app.post(
-        "/personalization/optimization/candidates/{snapshot_id}/activate",
-        response_model=PersonalizationOptimizationEnvelope,
-    )
-    def activate_personalization_optimization_candidate(
-        snapshot_id: str,
-        body: PersonalizationOptimizationActivationRequest,
-    ) -> dict[str, Any]:
-        actor = body.actor.strip()
-        if not actor:
-            raise ApiError(
-                422,
-                "actor_required",
-                "Operator label is required.",
-                action="Provide an operator label and retry.",
-            )
-        store = _resolve_run_store()
-        context = _optimization_page_context(store)
-        snapshot = next(
-            (
-                row
-                for row in context["history"]["snapshots"]
-                if row.get("policy_snapshot_id") == snapshot_id
-            ),
-            None,
-        )
-        if snapshot is None:
-            raise ApiError(
-                404,
-                "snapshot_not_found",
-                "Policy snapshot was not found.",
-                action="Reload current personalization state.",
-            )
-        if not context["evidence_ready"]:
-            result = {
-                "status": "insufficient_evidence",
-                "error_code": "zero_rating_evidence",
-            }
-            _raise_personalization_optimization_error(
-                result, _personalization_optimization_resource(store, result=result)
-            )
-        try:
-            result = store.activate_ranking_policy_candidate(
-                snapshot_id,
-                expected_parent_ref=body.expected_parent_ref,
-                evidence_head_fingerprint=body.expected_evidence_head_fingerprint,
-                acted_by=actor,
-                **current_activation_provenance(snapshot, load_config()),
-            )
-        except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
-            result = {
-                "status": "failed",
-                "error_code": _optimization_error_notice(exc),
-            }
-        else:
-            result = {
-                **result,
-                "status": "activation_completed",
-                "policy_snapshot_id": snapshot_id,
-            }
-        resource = _personalization_optimization_resource(store, result=result)
-        if result.get("status") != "activation_completed":
-            _raise_personalization_optimization_error(result, resource)
-        return _data_response(resource)
-
     @app.get("/settings/pipeline")
     def get_pipeline_settings(response: Response) -> dict:
         try:
@@ -15581,353 +14617,6 @@ def create_app(
             return _section_error_response({keys[0]: f"Save failed: {exc}"})
 
         return _Redirect("/admin/settings", status_code=303)
-
-    def admin_optimization(request: Request) -> HTMLResponse:
-        context = _optimization_page_context(
-            _resolve_run_store(),
-            notice_code=request.query_params.get("notice"),
-        )
-        return templates.TemplateResponse(
-            request=request,
-            name="optimization.html",
-            context=context,
-        )
-
-    async def admin_optimization_candidate(request: Request) -> RedirectResponse:
-        form = await request.form()
-        domain_id = str(form.get("domain_id") or "").strip()
-        if domain_id != _OPTIMIZATION_DOMAIN_ID:
-            return _optimization_redirect("invalid_domain")
-        store = _resolve_run_store()
-        active_settings = load_active_settings()
-        if active_settings.get("preference_optimization.ranking_mode") != "personalized":
-            return _optimization_redirect("personalized_ranking_required")
-        try:
-            result = create_ranking_policy_candidate(
-                store.load_inverse_optimization_request(domain_id),
-                store=store,
-                config=load_config(),
-                ranking_mode=str(
-                    active_settings["preference_optimization.ranking_mode"]
-                ),
-                personalization_strength=float(
-                    active_settings[
-                        "preference_optimization.personalization_strength"
-                    ]
-                ),
-                settings_revision=settings_revision(active_settings),
-                expected_evidence_head_fingerprint=str(
-                    form.get("evidence_head_fingerprint") or ""
-                ),
-                expected_parent_ref=str(form.get("expected_parent_ref") or ""),
-            )
-        except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
-            return _optimization_redirect(_optimization_error_notice(exc))
-        error_code = str(result.get("error_code") or "")
-        notice_code = (
-            error_code
-            if error_code in _OPTIMIZATION_STALE_NOTICE_CODES
-            else str(result.get("status") or error_code)
-        )
-        return _optimization_redirect(notice_code)
-
-    async def admin_optimization_activate(
-        request: Request,
-        snapshot_id: str,
-    ) -> RedirectResponse:
-        form = await request.form()
-        actor = str(form.get("actor") or "").strip()
-        if not actor:
-            return _optimization_redirect("actor_required")
-        store = _resolve_run_store()
-        lifecycle = store.inspect_ranking_policy_lifecycle(
-            _OPTIMIZATION_DOMAIN_ID,
-            limit=_OPTIMIZATION_HISTORY_LIMIT,
-        )
-        snapshot = next(
-            (
-                row
-                for row in lifecycle["snapshots"]
-                if row.get("policy_snapshot_id") == snapshot_id
-            ),
-            None,
-        )
-        if snapshot is None:
-            return _optimization_redirect("snapshot_not_found")
-        try:
-            store.activate_ranking_policy_candidate(
-                snapshot_id,
-                expected_parent_ref=str(form.get("expected_parent_ref") or ""),
-                evidence_head_fingerprint=str(
-                    form.get("evidence_head_fingerprint") or ""
-                ),
-                acted_by=actor,
-                **current_activation_provenance(snapshot, load_config()),
-            )
-        except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
-            return _optimization_redirect(_optimization_error_notice(exc))
-        return _optimization_redirect("activation_completed")
-
-    async def admin_optimization_reject(
-        request: Request,
-        snapshot_id: str,
-    ) -> RedirectResponse:
-        form = await request.form()
-        actor = str(form.get("actor") or "").strip()
-        reason = str(form.get("reason") or "").strip()
-        if not actor:
-            return _optimization_redirect("actor_required")
-        if not reason or len(reason) > 200:
-            return _optimization_redirect("reason_required")
-        store = _resolve_run_store()
-        context = _optimization_page_context(store)
-        candidate = next(
-            (
-                row
-                for row in context["history"]["snapshots"]
-                if row.get("policy_snapshot_id") == snapshot_id
-            ),
-            None,
-        )
-        if candidate is None:
-            return _optimization_redirect("snapshot_not_found")
-        if str(form.get("expected_parent_ref") or "") != context["current_parent_ref"]:
-            return _optimization_redirect("candidate_parent_changed")
-        if (
-            str(form.get("evidence_head_fingerprint") or "")
-            != context["evidence"]["evidence_head_fingerprint"]
-        ):
-            return _optimization_redirect("stale_evidence")
-        try:
-            store.reject_ranking_policy_candidate(
-                snapshot_id,
-                acted_by=actor,
-                reason=reason,
-            )
-        except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
-            return _optimization_redirect(_optimization_error_notice(exc))
-        return _optimization_redirect("rejection_completed")
-
-    async def admin_optimization_rollback(request: Request) -> RedirectResponse:
-        form = await request.form()
-        actor = str(form.get("actor") or "").strip()
-        if not actor:
-            return _optimization_redirect("actor_required")
-        if str(form.get("confirm") or "") != "on":
-            return _optimization_redirect("confirmation_required")
-        expected_active = str(form.get("expected_active") or "").strip()
-        target = str(form.get("target") or "").strip()
-        context = _optimization_page_context(_resolve_run_store())
-        allowed_targets = {
-            "zero_residual",
-            *(str(row["policy_snapshot_id"]) for row in context["rollback_targets"]),
-        }
-        if target not in allowed_targets:
-            return _optimization_redirect("invalid_target")
-        try:
-            _resolve_run_store().rollback_ranking_policy(
-                _OPTIMIZATION_DOMAIN_ID,
-                expected_active=expected_active,
-                target=target,
-                acted_by=actor,
-            )
-        except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
-            return _optimization_redirect(_optimization_error_notice(exc))
-        return _optimization_redirect("rollback_completed")
-
-    def admin_optimization_detail(
-        request: Request,
-        preference_optimization_run_id: str,
-    ) -> HTMLResponse:
-        context = _optimization_detail_context(
-            _resolve_run_store(),
-            preference_optimization_run_id,
-            notice_code=request.query_params.get("notice"),
-        )
-        return templates.TemplateResponse(
-            request=request,
-            name="optimization.html",
-            context=context,
-        )
-
-    async def admin_optimization_ranking_mode(request: Request) -> RedirectResponse:
-        form = await request.form()
-        ranking_mode = str(form.get("ranking_mode") or "").strip().lower()
-        if ranking_mode not in {"baseline", "personalized"}:
-            return _optimization_redirect("invalid_ranking_mode")
-        try:
-            mutate_settings_atomically(
-                changes={"preference_optimization.ranking_mode": ranking_mode},
-                updated_by="local_workspace",
-                expected_revision=str(form.get("settings_revision") or ""),
-            )
-        except SettingsRevisionConflict:
-            return _optimization_redirect("settings_revision_conflict")
-        except (RuntimeError, ValidationError, ValueError):
-            return _optimization_redirect("operation_failed")
-        return _optimization_redirect("ranking_mode_saved")
-
-    async def admin_optimization_personalization_strength(
-        request: Request,
-    ) -> RedirectResponse:
-        form = await request.form()
-        active_settings = load_active_settings()
-        if active_settings.get("preference_optimization.ranking_mode") != "personalized":
-            return _optimization_redirect("personalized_ranking_required")
-        lifecycle = _resolve_run_store().inspect_ranking_policy_lifecycle(
-            _OPTIMIZATION_DOMAIN_ID,
-            limit=_OPTIMIZATION_HISTORY_LIMIT,
-        )
-        if lifecycle.get("active_snapshot") or any(
-            row.get("status") == "active" for row in lifecycle.get("snapshots", [])
-        ):
-            return _optimization_redirect("active_policy_must_be_inactivated")
-        try:
-            strength = _coerce_and_validate_single_setting(
-                "preference_optimization.personalization_strength",
-                form.get("value"),
-            )
-            mutate_settings_atomically(
-                changes={
-                    "preference_optimization.personalization_strength": strength
-                },
-                updated_by="local_workspace",
-                expected_revision=str(form.get("settings_revision") or ""),
-            )
-        except SettingsRevisionConflict:
-            return _optimization_redirect("settings_revision_conflict")
-        except (HTTPException, RuntimeError, ValidationError, ValueError):
-            return _optimization_redirect("invalid_personalization_strength")
-        return _optimization_redirect("personalization_strength_saved")
-
-    async def admin_optimization_run_activate(
-        request: Request,
-        preference_optimization_run_id: str,
-    ) -> RedirectResponse:
-        form = await request.form()
-        active_settings = load_active_settings()
-        if active_settings.get("preference_optimization.ranking_mode") != "personalized":
-            return _optimization_redirect(
-                "personalized_ranking_required", preference_optimization_run_id
-            )
-        store = _resolve_run_store()
-        try:
-            optimization_run = store.get_preference_optimization_run(
-                preference_optimization_run_id
-            )
-            store.activate_preference_optimization_run(
-                preference_optimization_run_id,
-                expected_parent_ref=str(form.get("expected_parent_ref") or ""),
-                evidence_head_fingerprint=str(
-                    form.get("evidence_head_fingerprint") or ""
-                ),
-                **current_activation_provenance(
-                    {"domain_id": optimization_run["domain_id"]},
-                    load_config(),
-                    personalization_strength=float(
-                        active_settings[
-                            "preference_optimization.personalization_strength"
-                        ]
-                    ),
-                ),
-            )
-        except KeyError:
-            return _optimization_redirect(
-                "optimization_run_not_found", preference_optimization_run_id
-            )
-        except (OSError, RuntimeError, TypeError, ValueError) as exc:
-            return _optimization_redirect(
-                _optimization_error_notice(exc), preference_optimization_run_id
-            )
-        return _optimization_redirect(
-            "activation_completed", preference_optimization_run_id
-        )
-
-    async def admin_optimization_run_inactivate(
-        request: Request,
-        preference_optimization_run_id: str,
-    ) -> RedirectResponse:
-        form = await request.form()
-        active_settings = load_active_settings()
-        if active_settings.get("preference_optimization.ranking_mode") != "personalized":
-            return _optimization_redirect(
-                "personalized_ranking_required", preference_optimization_run_id
-            )
-        if str(form.get("confirm") or "") != "on":
-            return _optimization_redirect(
-                "inactivation_confirmation_required",
-                preference_optimization_run_id,
-            )
-        try:
-            _resolve_run_store().inactivate_preference_optimization_run(
-                preference_optimization_run_id,
-                expected_active_snapshot_id=str(
-                    form.get("expected_active_snapshot_id") or ""
-                ),
-            )
-        except KeyError:
-            return _optimization_redirect(
-                "optimization_run_not_found", preference_optimization_run_id
-            )
-        except (OSError, RuntimeError, TypeError, ValueError) as exc:
-            return _optimization_redirect(
-                _optimization_error_notice(exc), preference_optimization_run_id
-            )
-        return _optimization_redirect(
-            "inactivation_completed", preference_optimization_run_id
-        )
-
-    async def admin_optimization_run_remove(
-        preference_optimization_run_id: str,
-    ) -> RedirectResponse:
-        active_settings = load_active_settings()
-        if active_settings.get("preference_optimization.ranking_mode") != "personalized":
-            return _optimization_redirect(
-                "personalized_ranking_required", preference_optimization_run_id
-            )
-        try:
-            _resolve_run_store().hide_preference_optimization_run(
-                preference_optimization_run_id
-            )
-        except KeyError:
-            return _optimization_redirect(
-                "optimization_run_not_found", preference_optimization_run_id
-            )
-        except (OSError, RuntimeError, TypeError, ValueError) as exc:
-            return _optimization_redirect(
-                _optimization_error_notice(exc), preference_optimization_run_id
-            )
-        return _optimization_redirect("optimization_run_removed")
-
-    if local_mode:
-        app.get("/admin/optimization", response_class=HTMLResponse)(admin_optimization)
-        app.post("/admin/optimization/candidate")(admin_optimization_candidate)
-        app.get(
-            "/admin/optimization/runs/{preference_optimization_run_id}",
-            response_class=HTMLResponse,
-        )(admin_optimization_detail)
-        app.post("/admin/optimization/ranking-mode")(
-            admin_optimization_ranking_mode
-        )
-        app.post("/admin/optimization/personalization-strength")(
-            admin_optimization_personalization_strength
-        )
-        app.post(
-            "/admin/optimization/runs/{preference_optimization_run_id}/activate"
-        )(admin_optimization_run_activate)
-        app.post(
-            "/admin/optimization/runs/{preference_optimization_run_id}/inactivate"
-        )(admin_optimization_run_inactivate)
-        app.post(
-            "/admin/optimization/runs/{preference_optimization_run_id}/remove"
-        )(admin_optimization_run_remove)
-        app.post("/admin/optimization/candidates/{snapshot_id}/activate")(
-            admin_optimization_activate
-        )
-        app.post("/admin/optimization/candidates/{snapshot_id}/reject")(
-            admin_optimization_reject
-        )
-        app.post("/admin/optimization/rollback")(admin_optimization_rollback)
 
     @app.get("/admin/scans", response_class=HTMLResponse)
     def admin_scans(request: Request) -> HTMLResponse:
@@ -18063,84 +16752,6 @@ def create_app(
             headers={"Content-Disposition": 'attachment; filename="fitcv-global-role-family-aliases.yaml"'},
         )
 
-    @app.post("/admin/runs/{run_id}/decision-feedback/{alternative_id}")
-    async def admin_run_decision_feedback(
-        request: Request,
-        run_id: str,
-        alternative_id: str,
-    ) -> Response:
-        run = get_run(run_id, client=client)
-        if run is None:
-            raise HTTPException(status_code=404, detail="Run not found")
-        source = _decision_feedback_source_from_run(run)
-        if source is None:
-            raise HTTPException(status_code=409, detail="Decision feedback source unavailable")
-        form = await request.form()
-        rating_raw = str(form.get("rating") or "").strip()
-        action = str(form.get("action") or "").strip()
-        submitted_scale = str(form.get("rating_scale_version") or "").strip()
-        submitted_source_fingerprint = str(form.get("source_stage_artifact_fingerprint") or "").strip()
-        if (bool(rating_raw) + bool(action)) != 1 or (action and action != "clear_rating"):
-            raise HTTPException(status_code=422, detail="Exactly one rating command is required")
-        try:
-            config = load_config(run.config_path)
-            policy_scale = str(config["decision_learning_policy"]["rating_scale"]["version"])
-        except (FileNotFoundError, KeyError, TypeError, ValueError) as exc:
-            raise HTTPException(status_code=409, detail="Decision-learning policy unavailable") from exc
-        if not submitted_scale or submitted_scale != policy_scale:
-            raise HTTPException(status_code=422, detail="Unknown rating scale")
-        source_scale = str(source.get("rating_scale_version") or "")
-        if source_scale != submitted_scale:
-            raise HTTPException(status_code=409, detail="Rating scale conflicts with source")
-        source_fingerprint = str(source.get("source_stage_artifact_fingerprint") or "")
-        if not submitted_source_fingerprint or submitted_source_fingerprint != source_fingerprint:
-            raise HTTPException(status_code=409, detail="Decision feedback source is stale")
-        source_alternatives = {
-            str(row.get("alternative_id") or ""): row
-            for row in source.get("alternatives") or []
-            if isinstance(row, dict)
-        }
-        if alternative_id not in source_alternatives:
-            raise HTTPException(status_code=404, detail="Decision alternative not found")
-        if rating_raw:
-            try:
-                rating = RatingValue(int(rating_raw))
-            except (TypeError, ValueError) as exc:
-                raise HTTPException(status_code=422, detail="Rating must be 1 through 5") from exc
-            event_type = RatingEventType.SET_RATING
-        else:
-            rating = None
-            event_type = RatingEventType.CLEAR_RATING
-        created_at = datetime.datetime.now(datetime.timezone.utc)
-        episode, alternatives = build_episode_records(source, created_at=created_at)
-        event = DecisionRatingEvent(
-            event_sequence=None,
-            event_id=str(uuid.uuid4()),
-            episode_id=episode.episode_id,
-            alternative_id=alternative_id,
-            event_type=event_type,
-            rating=rating,
-            rating_scale_version=submitted_scale,
-            acted_by="local_operator",
-            created_at=created_at,
-        )
-        try:
-            _resolve_run_store(client=client).materialize_episode_and_append_rating(
-                episode,
-                alternatives,
-                event,
-            )
-        except NotImplementedError as exc:
-            raise HTTPException(status_code=501, detail="Decision feedback persistence unsupported") from exc
-        except (ValueError, sqlite3.IntegrityError) as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        return RedirectResponse(
-            url=_safe_decision_feedback_redirect_target(
-                str(form.get("return_to") or ""),
-                run_id=run_id,
-            ),
-            status_code=303,
-        )
     @app.get("/admin/runs/{run_id}/tabs/enriched", response_class=HTMLResponse)
     def admin_run_detail_tab_enriched(
         request: Request,

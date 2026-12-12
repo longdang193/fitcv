@@ -19,7 +19,6 @@ import re
 from typing import Any
 
 from fitcv.candidate import canonicalize_role_title, infer_role_family
-from fitcv.preference_policy import ResolvedPreferencePolicy, project_personalized_score
 from fitcv.ranking_contract import (
     AI_ONLY_RANKING_ORDER_VERSION,
     SCORE_STATUS_VALID,
@@ -332,10 +331,9 @@ def rank_jobs(
     jobs: list[dict[str, Any]],
     top_n: int,
     *,
-    resolved_preference_policy: ResolvedPreferencePolicy | None = None,
     ranking_order_version: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Rank valid AI-scored jobs, retaining personalization only for legacy callers."""
+    """Rank valid AI-scored jobs using the canonical deterministic AI order."""
     scored_jobs: list[dict[str, Any]] = []
     for job in jobs:
         if not str(job.get("raw_job_fingerprint") or "").strip():
@@ -354,71 +352,24 @@ def rank_jobs(
             str(j.get("job_url") or ""),
         ),
     )
-    preference_policy = (
-        None
-        if ranking_order_version == AI_ONLY_RANKING_ORDER_VERSION
-        else resolved_preference_policy
-    )
-
     for index, job in enumerate(sorted_jobs, start=1):
         job["baseline_rank"] = index
         job["final_rank"] = index
         if ranking_order_version is not None:
             job["ranking_order_version"] = str(ranking_order_version)
-        baseline_fit = float(job["baseline_fit"])
-        residual = 0.0
-        raw_score = baseline_fit
-        display_score = baseline_fit
-        clipped = False
-        if preference_policy is not None:
-            embedding = job.get("normalized_embedding")
-            if not isinstance(embedding, list) and any(preference_policy.preference_vector):
-                raise ValueError("ranking row requires normalized_embedding for personalization")
-            if isinstance(embedding, list):
-                projection = project_personalized_score(
-                    runtime_contract=preference_policy.runtime_contract,
-                    baseline_fit=baseline_fit,
-                    preference_vector=preference_policy.preference_vector,
-                    normalized_embedding=tuple(float(value) for value in embedding),
-                )
-                residual = projection.preference_residual
-                raw_score = projection.personalized_rank_score
-                display_score = projection.personalized_display_score
-                clipped = projection.score_was_clipped
-        job["preference_residual"] = residual
-        job["personalized_rank_score"] = raw_score
-        job["personalized_display_score"] = display_score
-        job["score_was_clipped"] = clipped
-        job["preference_policy_snapshot_id"] = (
-            preference_policy.policy_snapshot_id if preference_policy else None
-        )
-        job["preference_vector_fingerprint"] = (
-            preference_policy.preference_vector_fingerprint
-            if preference_policy
-            else None
-        )
-        job["preference_runtime_contract_fingerprint"] = (
-            preference_policy.runtime_contract.runtime_contract_fingerprint
-            if preference_policy
-            else None
-        )
-        job["preference_policy_resolution_status"] = (
-            preference_policy.resolution_status
-            if preference_policy
-            else "zero_residual_no_active"
-        )
-
-    personalized = sorted(
-        sorted_jobs,
-        key=lambda job: (
-            -float(job["personalized_rank_score"]),
-            str(job["raw_job_fingerprint"]),
-            str(job.get("job_url") or ""),
-        ),
-    )
-    for index, job in enumerate(personalized, start=1):
-        job["personalized_rank"] = index
-    return personalized[:top_n]
+        for key in (
+            "personalized_rank",
+            "preference_residual",
+            "personalized_rank_score",
+            "personalized_display_score",
+            "score_was_clipped",
+            "preference_policy_snapshot_id",
+            "preference_vector_fingerprint",
+            "preference_runtime_contract_fingerprint",
+            "preference_policy_resolution_status",
+        ):
+            job.pop(key, None)
+    return sorted_jobs[:top_n]
 
 
 # ── integration: persist results ─────────────────────────────────────────────

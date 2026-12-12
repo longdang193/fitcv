@@ -18,6 +18,15 @@ from fitcv_cp.run_artifact_contracts import accepted_cv_artifact_event_v1 as _ac
 PDF_BYTES = b"%PDF-1.7\nefficiency fixture\n"
 
 
+def test_baseline_reports_effort_without_analytics_layer_contracts() -> None:
+    report = build_baseline([])
+
+    assert "gold_cohort_effort" not in report
+    assert "gold_cv_effort" not in report
+    assert "projection_input_fingerprint" not in report
+    assert report["workload"]["attempted_generation_job_count"] == 0
+
+
 def accepted_cv_artifact_event_v1(**kwargs):
     kwargs.setdefault("page_fit_status", "pass")
     kwargs.setdefault("artifact_bytes", PDF_BYTES)
@@ -33,6 +42,8 @@ def accepted_cv_artifact_event_v1(**kwargs):
             "template_sha256": "c" * 64,
             "render_config_fingerprint": "d" * 64,
             "renderer_contract_version": "fitcv_native_render_v1",
+            "native_page_geometry": "A4",
+            "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
         },
     )
     return _accepted_cv_artifact_event_v1(**kwargs)
@@ -41,8 +52,8 @@ def accepted_cv_artifact_event_v1(**kwargs):
 def test_empty_baseline_has_no_synthetic_run_job() -> None:
     report = build_baseline([])
 
-    assert report["gold_cohort_effort"]["attempted_job_count"] == 0
-    assert report["gold_cohort_effort"]["source_run_job_ids"] == []
+    assert report["workload"]["attempted_generation_job_count"] == 0
+    assert report["attempted_outcomes"] == []
 
 
 def test_baseline_preserves_trace_run_job_ids_in_gold() -> None:
@@ -54,7 +65,7 @@ def test_baseline_preserves_trace_run_job_ids_in_gold() -> None:
         ]}}
     )])
 
-    assert report["gold_cohort_effort"]["source_run_job_ids"] == ["job-1", "job-2"]
+    assert [item["run_job_id"] for item in report["attempted_outcomes"]] == ["job-1", "job-2"]
 
 
 def test_baseline_does_not_fabricate_accepted_artifact_from_successful_trace() -> None:
@@ -64,7 +75,7 @@ def test_baseline_does_not_fabricate_accepted_artifact_from_successful_trace() -
     )])
 
     assert report["accepted_cv"]["count"] == 0
-    assert report["gold_cohort_effort"]["accepted_artifact_count"] == 0
+    assert report["accepted_cv"]["count"] == 0
 
 
 def test_baseline_run_scopes_fallback_job_identity() -> None:
@@ -75,7 +86,7 @@ def test_baseline_run_scopes_fallback_job_identity() -> None:
 
     report = build_baseline(runs)
 
-    assert report["gold_cohort_effort"]["attempted_job_count"] == 2
+    assert report["workload"]["attempted_generation_job_count"] == 2
 
 
 def test_baseline_supports_input_output_token_telemetry() -> None:
@@ -84,7 +95,7 @@ def test_baseline_supports_input_output_token_telemetry() -> None:
 
     report = build_baseline([_run("run-tokens", {"cv_generation_trace": {"records": [trace]}, "accepted_artifact_events": [artifact]})])
 
-    assert report["gold_cohort_effort"]["token_total"] == 10
+    assert report["workload"]["token_total"] == 10
 
 
 def test_baseline_propagates_valid_render_proof_to_gold_metrics() -> None:
@@ -110,8 +121,8 @@ def test_baseline_propagates_valid_render_proof_to_gold_metrics() -> None:
         {"cv_generation_trace": {"records": [trace]}, "accepted_artifact_events": [artifact]},
     )])
 
-    assert report["gold_cohort_effort"]["verified_one_page_count"] == 1
-    assert report["gold_cohort_effort"]["verified_one_page_rate"] == 1.0
+    assert report["accepted_cv"]["page_fit_success"]["count"] == 1
+    assert report["accepted_cv"]["page_fit_success"]["rate"] == 1.0
 
 
 def test_baseline_keeps_missing_render_proof_unavailable() -> None:
@@ -138,8 +149,7 @@ def test_baseline_keeps_missing_render_proof_unavailable() -> None:
         {"cv_generation_trace": {"records": [trace]}, "accepted_artifact_events": [artifact]},
     )])
 
-    assert report["gold_cohort_effort"]["verified_one_page_count"] == 0
-    assert report["gold_cohort_effort"]["verified_one_page_rate"] is None
+    assert report["accepted_cv"]["page_fit_success"]["count"] == 0
 
 
 def test_baseline_rejects_malformed_attempt_history_for_first_pass() -> None:
@@ -150,8 +160,7 @@ def test_baseline_rejects_malformed_attempt_history_for_first_pass() -> None:
 
     report = build_baseline([_run("run-attempt-history", {"cv_generation_trace": {"records": traces}})])
 
-    assert report["gold_cohort_effort"]["first_pass_success_rate"] is None
-    assert report["gold_cohort_effort"]["generation_attempt_coverage"] == "unavailable"
+    assert all(item["attempt_history_coverage"] == "unavailable" for item in report["attempted_outcomes"])
 
 
 def test_baseline_rejects_reversed_attempt_sequence_for_first_pass() -> None:
@@ -167,8 +176,7 @@ def test_baseline_rejects_reversed_attempt_sequence_for_first_pass() -> None:
 
     report = build_baseline([_run("run-reversed-attempts", {"cv_generation_trace": {"records": [trace]}})])
 
-    assert report["gold_cohort_effort"]["first_pass_success_rate"] is None
-    assert report["gold_cohort_effort"]["generation_attempt_coverage"] == "unavailable"
+    assert report["attempted_outcomes"][0]["attempt_history_coverage"] == "unavailable"
 
 
 def test_baseline_fallback_acceptance_requires_durable_artifact_for_gold_first_pass() -> None:
@@ -181,8 +189,7 @@ def test_baseline_fallback_acceptance_requires_durable_artifact_for_gold_first_p
     report = build_baseline([_run("run-fallback-status", {"cv_generation_trace": {"records": [trace]}})])
 
     assert report["yield"]["first_pass_acceptance_count"] == 1
-    assert report["gold_cohort_effort"]["first_pass_success_count"] == 0
-    assert report["gold_cohort_effort"]["first_pass_success_rate"] == 0.0
+    assert report["accepted_cv"]["count"] == 0
 
 
 def test_baseline_rejects_fractional_and_boolean_trace_tokens() -> None:
@@ -194,7 +201,7 @@ def test_baseline_rejects_fractional_and_boolean_trace_tokens() -> None:
             "efficiency_summary": {"token_usage": [{"total_tokens": value}]},
         }
         report = build_baseline([_run(f"run-token-{value}", {"cv_generation_trace": {"records": [trace]}})])
-        assert report["gold_cohort_effort"]["token_total"] is None
+        assert report["attempted_outcomes"][0]["token_total"] is None
 
 
 def test_baseline_marks_malformed_or_negative_token_telemetry_unavailable() -> None:
@@ -203,7 +210,7 @@ def test_baseline_marks_malformed_or_negative_token_telemetry_unavailable() -> N
 
     report = build_baseline([_run("run-bad-tokens", {"cv_generation_trace": {"records": [trace]}, "accepted_artifact_events": [artifact]})])
 
-    assert report["gold_cohort_effort"]["token_total"] is None
+    assert report["attempted_outcomes"][0]["token_total"] is None
 
 
 def test_baseline_aligns_legacy_artifact_with_run_scoped_trace_identity() -> None:
@@ -212,8 +219,8 @@ def test_baseline_aligns_legacy_artifact_with_run_scoped_trace_identity() -> Non
 
     report = build_baseline([_run("run-legacy", {"cv_generation_trace": {"records": [trace]}, "accepted_artifact_events": [artifact]})])
 
-    assert report["gold_cohort_effort"]["attempted_job_count"] == 1
-    assert report["gold_cohort_effort"]["token_total"] == 5
+    assert report["workload"]["attempted_generation_job_count"] == 1
+    assert report["workload"]["token_total"] == 5
 
 
 def test_run_manifest_rejects_duplicate_run_ids(tmp_path: Path) -> None:
@@ -680,7 +687,7 @@ def test_markdown_exposes_same_gold_metric_and_material_digest_as_json() -> None
     report = build_baseline([])
     report["material_metrics_sha256"] = material_report_digest(report)
     markdown = _markdown(report)
-    assert "Gold effort digest source: `gold_cohort_effort`" in markdown
+    assert "Gold effort digest source" not in markdown
     assert f"Material metrics SHA-256: `{report['material_metrics_sha256']}`" in markdown
 
 

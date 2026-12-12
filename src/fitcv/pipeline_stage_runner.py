@@ -46,12 +46,6 @@ from fitcv.contracts import (
     build_stage_6_to_7_handoff,
     validate_coverage_fingerprints,
 )
-from fitcv.preference_policy import (
-    PreferenceRuntimeContract,
-    ResolvedPreferencePolicy,
-    resolve_run_preference_policy,
-    resolved_preference_policy_to_dict,
-)
 from fitcv.runtime_routing import resolve_llm_routing
 from fitcv.vector_search import VECTOR_RETRIEVAL_STRATEGY
 from fitcv.shortlist_selection import (
@@ -1049,10 +1043,6 @@ def execute_ranking_stage(
     run_ai_scoring: Callable[..., list[dict[str, Any]]],
     build_ranking_features: Callable[..., list[dict[str, Any]]],
     rank_jobs: Callable[..., list[dict[str, Any]]],
-    preference_policy_resolver: Callable[
-        [PreferenceRuntimeContract], ResolvedPreferencePolicy
-    ]
-    | None = None,
     profile_for_projection: dict[str, Any] | None = None,
     evidence_projection: dict[str, Any] | None = None,
     runtime_observation_callback: Callable[[dict[str, Any]], None] | None = None,
@@ -1312,19 +1302,6 @@ def execute_ranking_stage(
 
     with observe_span("pipeline.ranking", attributes={"run_id": run_id, "final_top_n": final_top_n}):
         ranking_inputs = build_ranking_features(shortlist, ai_scores, profile, config)
-        # A supplied resolver is the explicit legacy compatibility path. New runs
-        # leave historical preference state untouched and rank by ai_score only.
-        resolved_preference_policy = None
-        if preference_policy_resolver is not None:
-            resolved_preference_policy = resolve_run_preference_policy(
-                ranking_rows=ranking_inputs,
-                config=config,
-                existing_payload=dict(state.get("resolved_preference_policy") or {}),
-                resolver=preference_policy_resolver,
-            )
-            state["resolved_preference_policy"] = resolved_preference_policy_to_dict(
-                resolved_preference_policy
-            )
         ranked = rank_jobs(
             ranking_inputs,
             top_n=final_top_n,

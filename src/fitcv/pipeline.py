@@ -254,12 +254,6 @@ from fitcv.pipeline_stage_artifacts import truncate_stage_value as _truncate_sta
 from fitcv.reuse import build_reuse_decision
 from fitcv.reuse import resolve_reuse_stage_policy
 from fitcv.pipeline_store import PipelineStore
-from fitcv.preference_policy import (
-    PreferenceRuntimeContract,
-    ResolvedPreferencePolicy,
-    resolve_run_preference_policy,
-    resolved_preference_policy_to_dict,
-)
 from fitcv.pipeline_stage_context import (
     PipelineState,
     infer_last_completed_stage_from_state,
@@ -1378,23 +1372,6 @@ def _build_export_results(
                 "rule_filter_marks": rule_filter_marks,
                 "scores": {
                     **score_projection,
-                    "personalized_rank": score_source.get("personalized_rank"),
-                    "preference_residual": score_source.get("preference_residual"),
-                    "personalized_rank_score": score_source.get("personalized_rank_score"),
-                    "personalized_display_score": score_source.get("personalized_display_score"),
-                    "score_was_clipped": score_source.get("score_was_clipped"),
-                    "preference_policy_snapshot_id": score_source.get(
-                        "preference_policy_snapshot_id"
-                    ),
-                    "preference_vector_fingerprint": score_source.get(
-                        "preference_vector_fingerprint"
-                    ),
-                    "preference_runtime_contract_fingerprint": score_source.get(
-                        "preference_runtime_contract_fingerprint"
-                    ),
-                    "preference_policy_resolution_status": score_source.get(
-                        "preference_policy_resolution_status"
-                    ),
                     "holistic_ai_fit": score_source.get("holistic_ai_fit"),
                     "structured_fit": score_source.get("structured_fit"),
                     "normalized_factors": score_source.get("normalized_factors"),
@@ -1417,7 +1394,7 @@ def _build_export_results(
                 ),
                 "decision_chain": decision_chain,
                 "failure_diagnostic": failure_diagnostic,
-                "rank": score_source.get("personalized_rank") or score_source.get("baseline_rank"),
+                "rank": score_source.get("final_rank") or score_source.get("baseline_rank") or score_source.get("personalized_rank"),
                 "cv": (
                     {
                         key: value
@@ -1895,7 +1872,6 @@ def _build_stage_progress_summary(
         profile=candidate_profile,
         config=config,
         last_completed_stage=last_completed_stage,
-        resolved_preference_policy=dict(state.get("resolved_preference_policy") or {}),
     )
     completed_stages = completed_pipeline_stages_through(last_completed_stage)
     next_stage = next_pipeline_stage(last_completed_stage)
@@ -3652,7 +3628,6 @@ def _build_stage_transition_artifacts(
     ranking_admission_manifest: dict[str, Any] | None = None,
     enrich_llm_runtime_observations: list[dict[str, Any]] | None = None,
     ranking_llm_runtime_observations: list[dict[str, Any]] | None = None,
-    resolved_preference_policy: dict[str, Any] | None = None,
     last_completed_stage: str | None = None,
 ) -> dict[str, Any]:
     """@capability cv_system.stage-artifact-diagnostics"""
@@ -3954,7 +3929,6 @@ def _build_stage_transition_artifacts(
                 ai_score_model_resolver=get_ranking_ai_score_model,
                 effective_preferences_resolver=infer_effective_preferences,
                 llm_runtime_observations=ranking_llm_runtime_observations,
-                resolved_preference_policy=resolved_preference_policy,
             ),
             "cv_generation": _build_cv_generation_stage_block_artifacts(
                 cv_generation_reached=cv_generation_reached,
@@ -4126,10 +4100,6 @@ def run_pipeline(
     checkpoint_payload: dict[str, Any] | None = None,
     reuse_snapshots: dict[str, Any] | None = None,
     stage_progress_callback: Callable[[dict[str, Any]], None] | None = None,
-    preference_policy_resolver: Callable[
-        [PreferenceRuntimeContract], ResolvedPreferencePolicy
-    ]
-    | None = None,
 ) -> dict[str, Any]:
     """Run the full FitCV candidate pipeline end-to-end.
 
@@ -4766,7 +4736,6 @@ def run_pipeline(
                 run_ai_scoring=run_ai_scoring,
                 build_ranking_features=build_ranking_features,
                 rank_jobs=rank_jobs,
-                preference_policy_resolver=preference_policy_resolver,
                 profile_for_projection=converge_candidate_profile_for_runtime(profile or {}),
                 evidence_projection=evidence_projection,
                 runtime_observation_callback=ranking_llm_runtime_observations.append,
@@ -6214,7 +6183,6 @@ def run_pipeline(
             cv_generation_debug_records=cv_generation_debug_records,
             profile=profile,
             config=config,
-            resolved_preference_policy=dict(state.get("resolved_preference_policy") or {}),
         )
         late_stage_reuse_snapshots = _build_late_stage_reuse_snapshots(
             ai_scores=ai_scores,

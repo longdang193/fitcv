@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-12
+goal: Remove unused analytical projections and their maintenance burden without
+  affecting core FitCV workflows.

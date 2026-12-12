@@ -87,12 +87,6 @@ _EXCLUDED_AGENTIC_KEYS: frozenset[str] = frozenset(
 
 _DEFAULT_CONFIG = load_config()
 _RANKING_POLICY_DEFAULTS = dict(_DEFAULT_CONFIG.get("ranking_policy") or {})
-_INVERSE_OPTIMIZATION_DEFAULTS = dict(
-    (_DEFAULT_CONFIG.get("decision_learning_policy") or {}).get("inverse_optimization") or {}
-)
-_LEARNED_ALPHA_BOUNDS = dict(
-    _INVERSE_OPTIMIZATION_DEFAULTS.get("learned_alpha_bounds") or {}
-)
 
 def _ranking_policy_setting(
     section: str,
@@ -443,29 +437,6 @@ SETTINGS_SCHEMA: list[dict[str, Any]] = [
         "description": "Safety guard for unfinished runs. Lower values fail or cancel stuck runs sooner; higher values allow longer recovery windows.",
         "group": "run_lifecycle",
         "config_path": ["run_lifecycle", "max_runtime_minutes"],
-    },
-    # ── Preference Optimization ───────────────────────────────────────────────
-    {
-        "key": "preference_optimization.ranking_mode",
-        "type": "str",
-        "default": "baseline",
-        "label": "Ranking Mode",
-        "description": "Choose Baseline Ranking or apply an active compatible personalized policy.",
-        "options": ["baseline", "personalized"],
-        "group": "ranking",
-        "config_path": ["preference_optimization", "ranking_mode"],
-    },
-    {
-        "key": "preference_optimization.personalization_strength",
-        "type": "float",
-        "default": float(_INVERSE_OPTIMIZATION_DEFAULTS["learned_alpha"]),
-        "min": float(_LEARNED_ALPHA_BOUNDS["minimum"]),
-        "max": float(_LEARNED_ALPHA_BOUNDS["maximum"]),
-        "step": float(_LEARNED_ALPHA_BOUNDS["step"]),
-        "label": "Personalization Strength",
-        "description": "Higher values let saved ratings move results further from Baseline Ranking.",
-        "group": "ranking",
-        "config_path": ["preference_optimization", "personalization_strength"],
     },
     # ── Ranking Policy ────────────────────────────────────────────────────────
     *[
@@ -848,6 +819,8 @@ RETIRED_SETTINGS_KEYS = {
     "cv.workflow.mode",
     "stage_runtime.cv_analysis.concurrency",
     "reuse.cv_analysis.enabled",
+    "preference_optimization.ranking_mode",
+    "preference_optimization.personalization_strength",
 }
 NON_OVERRIDABLE_SETTINGS_KEYS = frozenset({"cv.workflow.regenerate"})
 _METADATA_ONLY_KEYS: frozenset[str] = frozenset(
@@ -1888,13 +1861,6 @@ def merge_and_validate_settings(
                 raise ValidationError(str(exc)) from exc
 
     changed_keys = {canonical_settings_key(key) for key in changes}
-    if (
-        "preference_optimization.personalization_strength" in changed_keys
-        and effective["preference_optimization.ranking_mode"] != "personalized"
-    ):
-        raise ValidationError(
-            "Select Personalized Ranking before changing Personalization Strength."
-        )
     if changed_keys & _AGENTIC_ADVANCED_QUALITY_TARGET_KEYS and not effective[
         "cv_analysis.semantic_alignment.enabled"
     ]:

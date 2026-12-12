@@ -35,10 +35,10 @@ not a second UX SSOT. Active prototype remains file under `docs/`.
 | Candidate Profile creation | Upload, processing, Baseline, Controlled Derivation, Confirmation | Candidate Profile creation-attempt, source, review, confirmation, retry, catalog, archive, restore, delete routes | **Aligned.** Bind staged lifecycle, CAS revisions, fingerprints, capabilities, idempotency, polling, and immutable successor revisions. | Candidate Profile Lifecycle |
 | Job collection | Scans list, New Scan, Scan Details, output Table/JSON | `/tracked-companies*`, `/scans*`, scan events/jobs/output, cancel, run-again, archive/unarchive, delete preview/delete | **Aligned.** Use server capabilities and one immutable output for Table and JSON views. | Job Collection and Scans |
 | Run trigger and continuity | Runs list, Trigger Run, Run Details, stage/job result views | `POST /runs`, `/runs`, `/runs/{run_id}`, stages, jobs, cancel/archive/unarchive/delete, events, debug bundle | **Aligned.** Use managed trigger, active confirmed profile, server-owned statuses, immutable snapshots, cursor events, and retryable queue-failure semantics. | Run Continuity and Recovery |
-| Fit evaluation and interest | Pipeline Results, fit reasons, Application Interest, job selection | `/runs/{run_id}/jobs`, bookmark and interest routes, filtered CSV export | **Aligned.** Fit and interest remain separate; do not infer suitability from preference or rating. | Job Evaluation and Personalization |
+| Fit evaluation | Pipeline Results, fit reasons, job selection | `/runs/{run_id}/jobs`, bookmark routes, filtered CSV export | **Historical row retired.** Application Interest and rating routes were removed; fit evidence and bookmarks remain supported. | Job Evaluation |
 | Bookmarks | Bookmarks workspace, search/filter, revisit, remove, CSV/full-data export | `/bookmarks`, remove, export preview/export, full export, run-job bookmark mutations | **Aligned.** Preserve bookmark identity, selection preview, filtered CSV/full-data export, and dependent-removal truth. | Job Evaluation and Personalization |
 | Grounded CV review | View CV, Download CV, Regenerate CV, review state | CV history, `/cv-versions/{version_id}/preview`, `/cv-versions/{version_id}/download`, regeneration action, persisted evaluation/review state | **Aligned.** Preview returns exact safe text bytes for selected immutable version; download remains attachment-only and review/evaluation truth stays separate. | Grounded CV Generation and Review |
-| Preference Optimization | Baseline/Personalized Ranking, optimization history/details, policy actions | `/personalization`; legacy `/admin/optimization*` remains supporting administration | **Aligned for completion-critical journey.** JSON read/update exposes only ranking preference and truthful fallback; optimization history/admin remains supporting and is not exposed as legacy HTML API. | Job Evaluation and Personalization; supporting optimization child |
+| Preference Optimization | Baseline/Personalized Ranking, optimization history/details, policy actions | Retired; no runtime routes | **Retired.** Ranking keeps its canonical AI order; historical records remain inert and readable where required. | Retired by `retire-rating-optimization` |
 | Synonym management | Synonyms list/details, approve/decline/clear, import/export | `/synonym-policies*`, `/synonym-suggestions*`, `/synonym-processing-runs`, backup routes | **Aligned; supporting only.** It cannot block Personal FitCV unless it breaks a core journey or makes results untruthful. | Job Evaluation and Personalization |
 | History, notifications, and diagnostics | Global notification bell, per-run/scan console, prior decisions, recovery actions | Run/Scan immutable events and debug bundle; client-owned transient notification projection | **Aligned.** Notification semantics are session-scoped client state with deduplication, clear-one, clear-all, and zero-badge behavior; durable history remains Run/Scan events. | Decision and History Truth; Reliability and Diagnostics |
 
@@ -73,13 +73,11 @@ unsafe HTML/script execution, rejects unsafe URL schemes, renders plain text as
 text, and falls back to plain text when safe rich rendering is unavailable.
 Version identity, evaluation/review state, and download behavior remain intact.
 
-### G-03 Preference Optimization transport — resolved
+### G-03 Preference Optimization — retired
 
-`GET /personalization` and `PATCH /personalization` expose only ranking mode,
-effective mode, strength, fallback, active policy ID, revision, and bounds.
-Revision is the global active-settings snapshot CAS value; no `updated_at` field
-is exposed. Legacy optimization administration remains a temporary supporting
-HTML-only transition surface and is not a new frontend API.
+The former personalization and optimization endpoints have been removed.
+Ranking follows its canonical AI order, and historical preference records are
+not consumed by new runs.
 
 ### G-04 Local onboarding entry flow — resolved
 
@@ -96,7 +94,7 @@ Focused proposed specs were independently reviewed, then backend contracts for
 G-02, G-03, and G-04 were implemented and directly verified. G-01 remains
 client-owned by design; no persistent notification infrastructure was added.
 
-- `tests/test_fitcv_cp/test_app.py`: CV preview and personalization boundary tests pass.
+- `tests/test_fitcv_cp/test_app.py`: CV preview and retired-rating route boundary tests pass.
 - `tests/test_fitcv_cp/test_sqlite_store.py`: immutable preview, checksum, pending, and missing-state tests pass.
 - `tests/test_fitcv_cp/test_local_routes.py`: canonical profile readiness, legacy-flag rejection, and malformed-state tests pass.
 - Focused corrective suite: `635 passed` (`pytest tests/test_fitcv_cp/test_app.py tests/test_fitcv_cp/test_local_routes.py tests/test_fitcv_cp/test_sqlite_store.py`).

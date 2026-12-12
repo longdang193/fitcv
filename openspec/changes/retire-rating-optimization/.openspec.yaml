@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-12
+goal: Reduce redundant ranking and persistence complexity while preserving
+  evidence-based job selection and historical data.

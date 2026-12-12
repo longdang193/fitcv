@@ -271,7 +271,7 @@ document.addEventListener('click', event => {
 });
 
 document.addEventListener('click', async event => {
-  const button = event.target.closest('[data-interest-rating], [data-clear-interest], [data-cv-regenerate]');
+  const button = event.target.closest('[data-cv-regenerate]');
   if (!button) return;
   const root = button.closest('[data-run-job-selection-root]');
   if (!root) return;
@@ -284,25 +284,6 @@ document.addEventListener('click', async event => {
   });
   await fitcvRunLocked(button, async () => {
     try {
-      if (button.matches('[data-interest-rating]')) {
-        const rating = Number(button.dataset.interestRating);
-        await fitcvApiRequest(`/runs/${encodeURIComponent(root.dataset.runId)}/jobs/${encodeURIComponent(runJobId)}/interest`, {
-          method: 'PUT',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({rating, rating_contract_revision: 'application-interest-v1'}),
-        });
-        button.closest('.interest-rating')?.querySelectorAll('[data-interest-rating]').forEach((star) => star.setAttribute('aria-pressed', String(Number(star.dataset.interestRating) <= rating)));
-        const clear = button.closest('.interest-rating')?.querySelector('[data-clear-interest]');
-        if (clear) clear.disabled = false;
-        if (notice) notice.textContent = 'Application Interest saved.';
-        return;
-      }
-      if (button.matches('[data-clear-interest]')) {
-        await fitcvApiRequest(`/runs/${encodeURIComponent(root.dataset.runId)}/jobs/${encodeURIComponent(runJobId)}/interest`, {method: 'DELETE'});
-        button.closest('.interest-rating')?.querySelectorAll('[data-interest-rating]').forEach((star) => star.setAttribute('aria-pressed', 'false'));
-        if (notice) notice.textContent = 'Application Interest cleared.';
-        return;
-      }
       await fitcvApiRequest(`/runs/${encodeURIComponent(root.dataset.runId)}/jobs/${encodeURIComponent(runJobId)}/cvs/actions/regenerate`, {
         method: 'POST',
         headers: {'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID()},
@@ -310,7 +291,7 @@ document.addEventListener('click', async event => {
       });
       if (notice) notice.textContent = 'CV regeneration queued.';
     } catch (error) {
-      fail(error, button.matches('[data-cv-regenerate]') ? 'Could not regenerate CV.' : 'Could not update Application Interest.');
+      fail(error, 'Could not regenerate CV.');
     }
   });
 });

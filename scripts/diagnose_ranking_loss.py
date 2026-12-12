@@ -182,8 +182,8 @@ def diagnose_calibration_loss(fixture_path: Path) -> dict[str, Any]:
                 {
                     "candidate_id": candidate_id,
                     "retrieval_rank": retrieval_rank_by_id[candidate_id],
-                    "ranking_score": ranked_row.get("personalized_rank_score"),
-                    "final_rank": ranked_row.get("personalized_rank"),
+                    "ranking_score": ranked_row.get("baseline_fit"),
+                    "final_rank": ranked_row.get("final_rank") or ranked_row.get("baseline_rank"),
                     "relevance_grade": source.get("relevance_grade"),
                     "removal_reason": "ranking_cutoff",
                 }
@@ -192,7 +192,7 @@ def diagnose_calibration_loss(fixture_path: Path) -> dict[str, Any]:
             full_ranked,
             key=lambda row: (
                 -(
-                    1 / (60 + int(row["personalized_rank"]))
+                    1 / (60 + int(row["final_rank"]))
                     + 1 / (60 + retrieval_rank_by_id[str(row["candidate_id"])])
                 ),
                 str(row["candidate_id"]),

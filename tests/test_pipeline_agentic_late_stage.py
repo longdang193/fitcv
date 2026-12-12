@@ -1494,13 +1494,6 @@ def _minimal_config() -> dict:
             "policy_version": "ranking-v2",
             "fit_label_thresholds": {"strong": 0.70, "stretch": 0.40},
         },
-        "decision_learning_policy": {
-            "domain_id": "ranking_v1",
-            "inverse_optimization": {
-                "learned_alpha": 0.05,
-                "preference_vector_norm_bound": 1.0,
-            },
-        },
         "cv": {
             "generation": {
                 "model": "cx/gpt-5.4-mini",

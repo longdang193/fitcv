@@ -51,8 +51,6 @@ function createMockJob(jobId: string, title: string): RunJobItem {
     current_stage_id: "ranking",
     status: "evaluated",
     result_bucket: "passed",
-    rating: 0,
-    interest_rating: 0,
     bookmarked: false,
     decision: "passed",
     reason_code: null,
@@ -570,7 +568,6 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
         cv_versions_count: 2,
         capabilities: {
           bookmark: true,
-          rate: true,
           download_md: true,
           download_pdf: true,
           download_zip: true,
@@ -609,23 +606,21 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
       expect(markup).toContain("small-action-secondary");
       expect(markup).toContain(">Regenerate CV</button>");
       expect(markup).toContain('aria-label="Bookmark Engineer"');
-      expect(markup).toContain("Application Interest for Engineer");
+      expect(markup).not.toContain("Application Interest for Engineer");
       expect(markup).not.toContain("View CV");
       expect(markup).not.toContain("Download CV");
       expect(markup).not.toContain("CV Review");
       expect(markup).not.toContain(">Evidence</button>");
     });
 
-    it("disables only unavailable artifact formats and keeps Bookmark and interest usable", () => {
+    it("disables only unavailable artifact formats and keeps Bookmark usable", () => {
       const pdfFailedJob: RunJobItem = {
         ...createMockJob("job-pdf-fail", "Platform Engineer"),
         current_cv_version_id: "cv-version-2",
         latest_cv_generation_status: "pdf_failed",
         bookmarked: true,
-        rating: 4,
         capabilities: {
           bookmark: true,
-          rate: true,
           download_md: true,
           download_pdf: false,
           download_zip: true,
@@ -649,7 +644,7 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
       expect(markup).toContain('aria-label="MD download for Platform Engineer"');
       expect(markup).toContain('aria-label="ZIP archive for Platform Engineer"');
       expect(markup).toContain('aria-label="Bookmarked — remove Platform Engineer"');
-      expect(markup).toContain("Application Interest for Platform Engineer");
+      expect(markup).not.toContain("Application Interest for Platform Engineer");
       expect(markup).not.toContain(">Regenerate CV</button>");
     });
 
@@ -658,7 +653,7 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
         ...createMockJob("job-hist", "Historical Role"),
         current_cv_version_id: "cv-hist-1",
         cv_versions_count: 1,
-        capabilities: { bookmark: true, rate: true, download_cv: true, regenerate_cv: false },
+        capabilities: { bookmark: true, download_cv: true, regenerate_cv: false },
       };
       const retainedDraftOnlyJob: RunJobItem = {
         ...createMockJob("job-draft", "Draft Role"),
@@ -667,7 +662,7 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
         status: "review_required",
         latest_cv_generation_status: "review_required",
         result_bucket: "rejected",
-        capabilities: { bookmark: true, rate: true, download_md: false, download_pdf: false, download_zip: true, regenerate_cv: false },
+        capabilities: { bookmark: true, download_md: false, download_pdf: false, download_zip: true, regenerate_cv: false },
       };
       const markup = renderToStaticMarkup(
         React.createElement(RunDetailPage, {
@@ -1794,7 +1789,6 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
         result_bucket: "passed",
         capabilities: {
           bookmark: true,
-          rate: true,
           download_md: true,
           download_pdf: true,
           download_zip: true,
@@ -1880,7 +1874,6 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
         cv_versions_count: 1,
         capabilities: {
           bookmark: true,
-          rate: true,
           download_md: true,
           download_pdf: true,
           download_zip: true,
@@ -1896,7 +1889,6 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
         latest_cv_generation_status: "pdf_failed",
         capabilities: {
           bookmark: true,
-          rate: true,
           download_md: true,
           download_pdf: false,
           download_zip: true,
@@ -1913,7 +1905,6 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
         reason_code: "validation_failed",
         capabilities: {
           bookmark: true,
-          rate: true,
           download_md: false,
           download_pdf: false,
           download_zip: false,
@@ -1982,7 +1973,7 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
         status: "passed",
         result_bucket: "passed",
         experience_evidence_summary: { gaps: [{ requirement: "Missing Kubernetes evidence" }] },
-        capabilities: { bookmark: true, rate: true },
+        capabilities: { bookmark: true },
       };
       const analysisFailed: RunJobItem = {
         ...createMockJob("ana-fail", "Legacy Failed Role"),
@@ -1991,7 +1982,7 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
         status: "failed",
         result_bucket: "rejected",
         reason_code: "insufficient_evidence",
-        capabilities: { bookmark: true, rate: true },
+        capabilities: { bookmark: true },
       };
 
       const markup = renderToStaticMarkup(
@@ -2037,7 +2028,7 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
       expect(markup).toContain('aria-label="ZIP unavailable for Legacy Analysis Role"');
       expect(markup).not.toContain(">Regenerate CV</button>");
       expect(markup).toContain('aria-label="Bookmark Legacy Analysis Role"');
-      expect(markup).toContain("Application Interest for Legacy Analysis Role");
+      expect(markup).not.toContain("Application Interest for Legacy Analysis Role");
     });
 
     it("renders complete analysis-plus-generation history and partially populated dual-stage history with deduplicated counts", () => {
@@ -2065,14 +2056,14 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
               current_cv_version_id: "v-d1",
               cv_versions_count: 1,
               experience_evidence_summary: { professional_experience: { verified_requirement_ids: ["req-1"] } },
-              capabilities: { bookmark: true, rate: true, download_md: true, download_pdf: true, download_zip: true, regenerate_cv: true },
+              capabilities: { bookmark: true, download_md: true, download_pdf: true, download_zip: true, regenerate_cv: true },
             },
             {
               ...createMockJob("dual-2", "Solutions Architect"),
               stage_id: "cv-generation",
               current_cv_version_id: "v-d2",
               cv_versions_count: 1,
-              capabilities: { bookmark: true, rate: true, download_md: true, download_pdf: true, download_zip: true, regenerate_cv: true },
+              capabilities: { bookmark: true, download_md: true, download_pdf: true, download_zip: true, regenerate_cv: true },
             },
           ],
         })
@@ -2102,7 +2093,7 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
           current_stage_id: "cv-generation",
           current_cv_version_id: "v-p1",
           cv_versions_count: 1,
-          capabilities: { bookmark: true, rate: true, download_md: true, download_pdf: true, download_zip: true, regenerate_cv: true },
+          capabilities: { bookmark: true, download_md: true, download_pdf: true, download_zip: true, regenerate_cv: true },
         },
         {
           ...createMockJob("p2", "Pdf Failed Dual"),
@@ -2110,7 +2101,7 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
           current_stage_id: "cv-generation",
           current_cv_version_id: "v-p2",
           latest_cv_generation_status: "pdf_failed",
-          capabilities: { bookmark: true, rate: true, download_md: true, download_pdf: false, download_zip: true, regenerate_cv: true },
+          capabilities: { bookmark: true, download_md: true, download_pdf: false, download_zip: true, regenerate_cv: true },
         },
         {
           ...createMockJob("p3", "Analysis Failed Dual"),
@@ -2119,7 +2110,7 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
           status: "failed",
           result_bucket: "rejected",
           reason_code: "insufficient_evidence",
-          capabilities: { bookmark: true, rate: true },
+          capabilities: { bookmark: true },
         },
         {
           ...createMockJob("p4", "Analysis Only Partial"),
@@ -2127,7 +2118,7 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
           current_stage_id: "cv-analysis",
           status: "passed",
           result_bucket: "passed",
-          capabilities: { bookmark: true, rate: true },
+          capabilities: { bookmark: true },
         },
         {
           ...createMockJob("p5", "Review Draft Partial"),
@@ -2138,7 +2129,7 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
           result_bucket: "rejected",
           current_cv_version_id: null,
           cv_versions_count: 1,
-          capabilities: { bookmark: true, rate: true, download_md: false, download_pdf: false, download_zip: true, regenerate_cv: false },
+          capabilities: { bookmark: true, download_md: false, download_pdf: false, download_zip: true, regenerate_cv: false },
         },
       ];
 
@@ -2199,7 +2190,6 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
         rating: 3,
         capabilities: {
           bookmark: true,
-          rate: true,
           download_md: false,
           download_pdf: false,
           download_zip: true,
@@ -2217,7 +2207,6 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
         rating: 5,
         capabilities: {
           bookmark: true,
-          rate: true,
           download_md: true,
           download_pdf: false,
           download_zip: true,
@@ -2253,11 +2242,12 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
       expect(markup).toContain('id="cv-unavailable-job-rr-accepted"');
       expect(markup).toContain("PDF unavailable");
 
-      // Bookmark and interest controls remain intact
+      // Bookmark remains intact while per-job interest controls are retired.
       expect(markup).toContain('aria-label="Bookmark Draft Only Role"');
       expect(markup).toContain('aria-label="Bookmarked — remove Accepted Prior Role"');
-      expect(markup).toContain("Application Interest for Draft Only Role");
-      expect(markup).toContain("Application Interest for Accepted Prior Role");
+      expect(markup).not.toContain("Application Interest for Draft Only Role");
+      expect(markup).not.toContain("Application Interest for Accepted Prior Role");
+      expect(markup).not.toContain("Rate 1 star");
     });
   });
 
@@ -3309,7 +3299,7 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
           pdf_status: "generated",
           current_cv_version_id: "cv-val-1",
           cv_versions_count: 1,
-          capabilities: { bookmark: true, rate: true, download_md: true, download_pdf: true, download_zip: true },
+          capabilities: { bookmark: true, download_md: true, download_pdf: true, download_zip: true },
         },
         {
           ...createMockJob("j-rr", "Budget Exhausted Architect"),
@@ -3325,7 +3315,7 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
           current_cv_version_id: "cv-rr-1",
           cv_versions_count: 1,
           bookmarked: true,
-          capabilities: { bookmark: true, rate: true, download_md: true, download_pdf: true, download_zip: true },
+          capabilities: { bookmark: true, download_md: true, download_pdf: true, download_zip: true },
         },
         {
           ...createMockJob("j-nv", "Not Validated Analyst"),
@@ -3340,7 +3330,7 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
           pdf_error_message: "Renderer exited non-zero",
           current_cv_version_id: "cv-nv-1",
           cv_versions_count: 1,
-          capabilities: { bookmark: true, rate: true, download_md: true, download_pdf: false, download_zip: true },
+          capabilities: { bookmark: true, download_md: true, download_pdf: false, download_zip: true },
         },
         {
           ...createMockJob("j-gf", "Failed Role"),
@@ -3352,7 +3342,7 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
           result_bucket: "rejected",
           current_cv_version_id: null,
           cv_versions_count: 0,
-          capabilities: { bookmark: true, rate: true, download_md: false, download_pdf: false, download_zip: false },
+          capabilities: { bookmark: true, download_md: false, download_pdf: false, download_zip: false },
         },
       ];
 
@@ -3503,7 +3493,7 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
           latest_cv_generation_status: "generated",
           pdf_status: "generated",
           current_cv_version_id: "v-mx-1",
-          capabilities: { bookmark: true, rate: true, download_md: true, download_pdf: true, download_zip: true },
+          capabilities: { bookmark: true, download_md: true, download_pdf: true, download_zip: true },
         },
         {
           ...createMockJob("mx-2", "Review Job"),
@@ -3515,7 +3505,7 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
           verdict: "REVIEW_REQUIRED",
           pdf_status: "generated",
           current_cv_version_id: "v-mx-2",
-          capabilities: { bookmark: true, rate: true, download_md: true, download_pdf: true, download_zip: true },
+          capabilities: { bookmark: true, download_md: true, download_pdf: true, download_zip: true },
         },
         {
           ...createMockJob("mx-3", "Isolated Failure Job"),
@@ -3526,7 +3516,7 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
           reason_code: "provider_timeout",
           result_bucket: "rejected",
           current_cv_version_id: null,
-          capabilities: { bookmark: true, rate: true, download_md: false, download_pdf: false, download_zip: false },
+          capabilities: { bookmark: true, download_md: false, download_pdf: false, download_zip: false },
         },
       ];
 
@@ -3625,7 +3615,7 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
           current_cv_version_id: "cv-run-val-1",
           cv_versions_count: 1,
           bookmarked: true,
-          capabilities: { bookmark: true, rate: true, download_md: true, download_pdf: false, download_zip: true, regenerate_cv: false },
+          capabilities: { bookmark: true, download_md: true, download_pdf: false, download_zip: true, regenerate_cv: false },
         },
         {
           ...createMockJob("j-fail-rr", "Preserved Review Role"),
@@ -3642,7 +3632,7 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
           pdf_status: "generated",
           current_cv_version_id: "cv-rr-prior-1",
           cv_versions_count: 2,
-          capabilities: { bookmark: true, rate: true, download_md: true, download_pdf: true, download_zip: true, regenerate_cv: false },
+          capabilities: { bookmark: true, download_md: true, download_pdf: true, download_zip: true, regenerate_cv: false },
         },
         {
           ...createMockJob("j-fail-nv", "Preserved Unvalidated Role"),
@@ -3656,7 +3646,7 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
           pdf_status: "failed",
           current_cv_version_id: "cv-nv-prior-1",
           cv_versions_count: 2,
-          capabilities: { bookmark: true, rate: true, download_md: true, download_pdf: false, download_zip: true, regenerate_cv: false },
+          capabilities: { bookmark: true, download_md: true, download_pdf: false, download_zip: true, regenerate_cv: false },
         },
         {
           ...createMockJob("j-no-md", "No Usable Draft Role"),
@@ -3668,7 +3658,7 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
           result_bucket: "rejected",
           current_cv_version_id: null,
           cv_versions_count: 0,
-          capabilities: { bookmark: true, rate: true, download_md: false, download_pdf: false, download_zip: false, regenerate_cv: false },
+          capabilities: { bookmark: true, download_md: false, download_pdf: false, download_zip: false, regenerate_cv: false },
         },
       ];
 
@@ -3782,7 +3772,6 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
         bookmarked: true,
         capabilities: {
           bookmark: true,
-          rate: true,
           download_md: true,
           download_pdf: pdfRecovered,
           download_zip: true,
@@ -3930,7 +3919,7 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
           pdf_status: "generated",
           current_cv_version_id: "cv-legacy-valid-1",
           cv_versions_count: 1,
-          capabilities: { bookmark: true, rate: true, download_md: true, download_pdf: true, download_zip: true },
+          capabilities: { bookmark: true, download_md: true, download_pdf: true, download_zip: true },
         },
         {
           ...createMockJob("j-pending-pdf", "Interrupted Pending Role"),
@@ -3944,7 +3933,6 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
           cv_versions_count: 1,
           capabilities: {
             bookmark: true,
-            rate: true,
             download_md: true,
             download_pdf: pendingRecovered,
             download_zip: true,
@@ -4088,7 +4076,7 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
         outside_final_top_n: true,
         current_cv_version_id: null,
         cv_versions_count: 0,
-        capabilities: { bookmark: true, rate: true, cv_generate: true, regenerate_cv: false },
+        capabilities: { bookmark: true, cv_generate: true, regenerate_cv: false },
       };
 
       const unscoredJob: RunJobItem = {
@@ -4107,7 +4095,7 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
         outside_final_top_n: false,
         current_cv_version_id: null,
         cv_versions_count: 0,
-        capabilities: { bookmark: true, rate: false, cv_generate: false, regenerate_cv: false },
+        capabilities: { bookmark: true, cv_generate: false, regenerate_cv: false },
       };
 
       const outsideJobAfter: RunJobItem = {
@@ -4133,7 +4121,6 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
         },
         capabilities: {
           bookmark: true,
-          rate: true,
           cv_generate: false,
           download_md: true,
           download_pdf: true,

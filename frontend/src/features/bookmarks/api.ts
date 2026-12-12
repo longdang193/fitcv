@@ -1,6 +1,5 @@
 import { DateRange } from "../../components/DateRangeFilter";
 import { apiClient } from "../../lib/api-client";
-import { setJobInterest, clearJobInterest } from "../job-evaluation/api";
 import {
   BookmarksPaginationEnvelope,
   SelectionContextPayload,
@@ -60,7 +59,20 @@ export async function fetchBookmarks(params?: {
     1
   );
   return {
-    data,
+    data: data.map((item: any) => {
+      if (!isRecord(item)) return item;
+      const bookmarkData = { ...item };
+      delete bookmarkData.rating;
+      delete bookmarkData.interest_rating;
+      delete bookmarkData.rating_contract_revision;
+      if (isRecord(item.capabilities)) {
+        const bookmarkCapabilities = { ...item.capabilities };
+        delete bookmarkCapabilities.rate;
+        delete bookmarkCapabilities.interest;
+        bookmarkData.capabilities = bookmarkCapabilities;
+      }
+      return bookmarkData;
+    }),
     page: pageNumber,
     page_size: pageSize,
     total_items: totalItems,
@@ -71,19 +83,6 @@ export async function fetchBookmarks(params?: {
     ),
     meta: isRecord(payload.meta) ? payload.meta : undefined,
   };
-}
-
-export async function updateBookmarkInterest(
-  runId: string,
-  runJobId: string,
-  rating: number | null
-): Promise<{ rating: number | null }> {
-  if (rating === null || rating <= 0) {
-    const res = await clearJobInterest(runId, runJobId);
-    return { rating: res.rating ?? null };
-  }
-  const res = await setJobInterest(runId, runJobId, rating);
-  return { rating: res.rating ?? rating };
 }
 
 export async function previewBookmarkExport(

@@ -294,7 +294,9 @@ describe("runs feature route and api slice", () => {
             result_bucket: "passed",
             bookmarked: false,
             rating: 5,
+            interest_rating: 3,
             rating_contract_revision: "application-interest-v1",
+            capabilities: { bookmark: true, rate: true, cv_generate: true },
             cv_versions_count: 1,
           },
         ],
@@ -330,8 +332,11 @@ describe("runs feature route and api slice", () => {
     expect(getSpy).toHaveBeenCalledWith("/runs/run-004/jobs?page=1&page_size=50&search=Software&stage=screening&result_bucket=passed&sort=score_desc&job_title_include=AI&job_title_include=Data+Scientist&job_title_exclude=duales");
     expect(res.data.length).toBe(1);
     expect(res.data[0].title).toBe("Software Engineer");
-    expect(res.data[0].interest_rating).toBe(5);
-    expect(res.data[0].rating_contract_revision).toBe("application-interest-v1");
+    expect(res.data[0].bookmarked).toBe(false);
+    expect(res.data[0].capabilities).toEqual({ bookmark: true, cv_generate: true });
+    expect(res.data[0]).not.toHaveProperty("rating");
+    expect(res.data[0]).not.toHaveProperty("interest_rating");
+    expect(res.data[0]).not.toHaveProperty("rating_contract_revision");
   });
 
   it("normalizes nested job pagination and required skills aliases", async () => {

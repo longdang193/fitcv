@@ -8,7 +8,6 @@ import {
   previewBookmarkExport,
   exportBookmarkSelection,
   exportBookmarkFullSelection,
-  updateBookmarkInterest,
 } from "./api";
 import { BookmarkItem, BookmarksPaginationEnvelope } from "./types";
 import { RunJobItem } from "../runs/types";
@@ -517,38 +516,12 @@ export const BookmarksPage: React.FC = () => {
       status: bm.status as any || "passed",
       result_bucket: (bm.result_bucket as any) || null,
       bookmarked: true,
-      interest_rating: bm.rating,
       attributes: {
         reasons: bm.reason_code ? [bm.reason_code] : [],
         fit_factor_results: bm.evidence || {},
       },
     };
     setInspectingJob(projectedJob);
-  };
-
-  const handleChangeInterest = async (bookmark: BookmarkItem, newRating: number | null) => {
-    const oldRating = bookmark.rating;
-    setBookmarks((prev) =>
-      prev.map((b) =>
-        b.run_job_id === bookmark.run_job_id ? { ...b, rating: newRating } : b
-      )
-    );
-
-    try {
-      await updateBookmarkInterest(bookmark.run_id, bookmark.run_job_id, newRating);
-    } catch (err: any) {
-      setBookmarks((prev) =>
-        prev.map((b) =>
-          b.run_job_id === bookmark.run_job_id ? { ...b, rating: oldRating } : b
-        )
-      );
-      notificationStore.notify({
-        dedupe: `interest:err:${bookmark.run_job_id}`,
-        type: "error",
-        title: "Interest update failed",
-        message: err.message || "Could not update interest rating.",
-      });
-    }
   };
 
   const handleConfirmRemove = async () => {
@@ -757,7 +730,6 @@ export const BookmarksPage: React.FC = () => {
               })
             }
             onInspectEvidence={handleInspect}
-            onChangeInterest={handleChangeInterest}
             onSelectRun={handleSelectRun}
             hasFilters={stageFilter !== "all" || Boolean(activeSearch) || dateRange !== "all"}
             dateRange={dateRange}

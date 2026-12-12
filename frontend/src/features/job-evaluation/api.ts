@@ -3,11 +3,8 @@ import {
   SelectionContextPayload,
   SelectionPreviewResponse,
   SelectionExportPayload,
-  InterestUpdateResult,
   BookmarkUpdateResult,
 } from "./types";
-
-export const RATING_CONTRACT_REVISION = "application-interest-v1";
 
 export async function setJobBookmark(
   runId: string,
@@ -25,32 +22,6 @@ export async function clearJobBookmark(
 ): Promise<BookmarkUpdateResult> {
   const res = await apiClient.delete<{ data: BookmarkUpdateResult }>(
     `/runs/${encodeURIComponent(runId)}/jobs/${encodeURIComponent(runJobId)}/bookmark`
-  );
-  return (res.data as any)?.data || res.data;
-}
-
-export async function setJobInterest(
-  runId: string,
-  runJobId: string,
-  rating: number,
-  revision = RATING_CONTRACT_REVISION
-): Promise<InterestUpdateResult> {
-  const res = await apiClient.put<{ data: InterestUpdateResult }>(
-    `/runs/${encodeURIComponent(runId)}/jobs/${encodeURIComponent(runJobId)}/interest`,
-    {
-      rating,
-      rating_contract_revision: revision,
-    }
-  );
-  return (res.data as any)?.data || res.data;
-}
-
-export async function clearJobInterest(
-  runId: string,
-  runJobId: string
-): Promise<InterestUpdateResult> {
-  const res = await apiClient.delete<{ data: InterestUpdateResult }>(
-    `/runs/${encodeURIComponent(runId)}/jobs/${encodeURIComponent(runJobId)}/interest`
   );
   return (res.data as any)?.data || res.data;
 }

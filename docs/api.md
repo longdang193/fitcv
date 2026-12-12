@@ -190,25 +190,6 @@ the `/settings/pipeline` resource.
 
 Run records persist one authoritative `run_inputs` snapshot at trigger time, including selected profile revision when present. Null or empty legacy snapshots remain historical records and display as such; never backfill from current settings.
 
-### Personalization
-
-`GET /personalization` and `PATCH /personalization` expose only the
-completion-critical ranking preference. Responses use the standard `data`
-envelope and include `ranking_mode`, `effective_ranking_mode`,
-`personalization_strength`, `baseline_fallback`, `active_policy_id`,
-`revision`, and `bounds`. `revision` is the canonical global active-settings
-snapshot revision used for compare-and-set updates. `ETag` equals `revision` in
-quotes. The resource has no `updated_at` field.
-
-`PATCH` requires `ranking_mode`, `expected_revision`, and optional
-`personalization_strength` and `updated_by`. Unknown fields are rejected.
-Settings CAS failures return `409 personalization_revision_conflict`; invalid
-settings return `422 validation_failed`. Optimization history and operator
-administration remain outside this JSON resource. Legacy optimization
-administration is a temporary supporting transition surface during legacy
-frontend retirement, not a new API contract.
-
-
 ### Field schema
 
 `GET /candidate-profile-field-schema` returns the executable v2 field registry,
@@ -383,7 +364,7 @@ Query parameters:
 
 Metadata includes `total_evaluated`, `passed`, and `rejected` for the full
 filtered set. Rows include stable job identity, attributes, skills, current
-stage/outcome, capabilities, bookmark, Application Interest, CV summary, and
+stage/outcome, capabilities, bookmark, CV summary, and
 evaluation/review state.
 
 ### Lifecycle actions
@@ -398,15 +379,10 @@ Cancel/archive/unarchive are repeat-safe and return the refreshed Run.
 `{"run_ids":["..."]}`. Every selected Run must exist and be archived or the
 whole request returns `409 run_state_conflict`; no partial deletion occurs.
 
-### Bookmark and Application Interest
+### Bookmarks
 
 - `PUT /runs/{run_id}/jobs/{run_job_id}/bookmark`
 - `DELETE /runs/{run_id}/jobs/{run_job_id}/bookmark`
-- `PUT /runs/{run_id}/jobs/{run_job_id}/interest`
-- `DELETE /runs/{run_id}/jobs/{run_job_id}/interest`
-
-Interest body is `{"rating":1..5,"rating_contract_revision":"application-interest-v1"}`.
-A stale contract returns `409 rating_contract_stale`.
 
 ### `GET /runs/{run_id}/jobs/export.csv`
 
