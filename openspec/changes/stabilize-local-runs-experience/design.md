@@ -2,12 +2,14 @@
 
 ## Context
 
-FitCV Local uses one in-process executor. Its onboarding middleware permits the Runs page and list API but may redirect run-specific reads to onboarding HTML. Run submission can be persisted before busy-executor rejection is surfaced. The frontend has separate run, events, jobs, and list requests whose failures need to remain isolated. See `proposal.md` for the confirmed symptoms and evidence limits.
+FitCV Local uses one in-process executor. Its onboarding middleware permits selected setup reads and the Runs page/API while redirecting unrelated navigation; broad synonym-prefix matching could exempt unrelated paths. Run submission can be persisted before busy-executor rejection is surfaced. The frontend has separate run, events, jobs, and list requests whose failures need to remain isolated. See `proposal.md` for the confirmed symptoms and evidence limits.
 
 ## Goals / Non-Goals
 
 **Goals:**
 - Preserve available persisted-run reads and existing list response behavior across onboarding and transient request failures.
+- Keep setup-related onboarding reads available through a narrow explicit allowlist, without opening unrelated paths or changing existing write handling.
+- Show Runs-list diagnostics that distinguish HTTP, transport, and malformed-response failures without exposing request query values.
 - Make local executor admission the boundary between rejected submissions and persisted run lifecycle records.
 - Keep user retries explicit when submission acceptance is uncertain.
 - Optimize run-list latency only when measurement establishes avoidable material work.
@@ -15,6 +17,7 @@ FitCV Local uses one in-process executor. Its onboarding middleware permits the 
 **Non-Goals:**
 - Add parallel execution, a queue, distributed lock, service, workflow stage, state framework, or automatic launch retry.
 - Add a new API error taxonomy or have the UI parse human-readable error strings.
+- Change the shared API response handler solely to support Runs-list diagnostics.
 - Set a latency SLO without representative evidence or attribute “Failed to fetch” to latency without proof.
 
 ## Decisions
@@ -23,25 +26,33 @@ FitCV Local uses one in-process executor. Its onboarding middleware permits the 
 
    *Alternative considered:* replace the onboarding redirect with a structured error for all run APIs. Rejected because it would leave persisted runs inaccessible even when their data can be read.
 
-2. **Make executor admission and run persistence one observable outcome.** Use the existing single-executor synchronization as the admission authority. A request that loses admission must not create a run record; only a request accepted into the normal local lifecycle may persist one. The active run may continue normal progress while a competing request is rejected. Reuse existing synchronization and persistence, without introducing a second lock or queue.
+2. **Keep onboarding GET exemptions explicit.** Allow the existing scans, tracked-company, company-catalog, bookmarks, synonym suggestion and policy, synonym processing-run, and synonym backup-export reads needed by setup. Match the actual route families and exact singleton routes; unrelated prefixes continue to redirect, and guarded non-GET setup requests retain existing rejection behavior.
+
+   *Alternative considered:* allow every path sharing a broad `/synonym-` prefix. Rejected because unrelated endpoints would bypass the onboarding redirect without a setup need.
+
+3. **Make executor admission and run persistence one observable outcome.** Use the existing single-executor synchronization as the admission authority. A request that loses admission must not create a run record; only a request accepted into the normal local lifecycle may persist one. The active run may continue normal progress while a competing request is rejected. Reuse existing synchronization and persistence, without introducing a second lock or queue.
 
    *Alternative considered:* check `is_busy` before creating a run record. Rejected because two concurrent requests can both pass a separate check. Persisting first and leaving a failed or pending record is also rejected because it misrepresents a request that was never accepted.
 
-3. **Use existing error identity and explicit user recovery.** Keep the current API error envelope and use its machine-readable code/status for busy and readiness UI behavior. For a transport failure that leaves acceptance unknown, settle the UI, direct the user to Runs to inspect persisted state, and require a deliberate user action before another submission. Do not retry automatically or create a new idempotency subsystem.
+4. **Use existing error identity and explicit user recovery.** Keep the current API error envelope and use its machine-readable code/status for busy and readiness UI behavior. For a transport failure that leaves acceptance unknown, settle the UI, direct the user to Runs to inspect persisted state, and require a deliberate user action before another submission. Do not retry automatically or create a new idempotency subsystem.
 
    *Alternative considered:* infer busy or readiness from display text, or automatically resubmit after transport failure. Rejected because text is unstable and a lost response does not prove that the server rejected the launch.
 
-4. **Keep run subrequests independent and query-scoped.** Validate required run-detail fields at the response boundary. Failures for events, jobs, or list refreshes should leave valid same-run/same-query data visible with a scoped retry; when the requested run or list query changes, old data must not be presented as the new result. Reuse existing request identity and loading state rather than adding a second state model.
+5. **Keep run subrequests independent and query-scoped.** Validate required run-detail fields at the response boundary. Failures for events, jobs, or list refreshes should leave valid same-run/same-query data visible with a scoped retry; when the requested run or list query changes, old data must not be presented as the new result. Reuse existing request identity and loading state rather than adding a second state model.
 
    *Alternative considered:* make one secondary request failure blank the complete Run Details page. Rejected because each response supplies independently useful content.
 
-5. **Preserve list semantics and profile before optimization.** Keep existing filtering, ordering, pagination, status, counts, and summary metadata. Measure the existing request under recorded local data conditions. Change its work only if measurement identifies avoidable work that materially contributes to latency; if not, retain the implementation and record the evidence and uncertainty. Compare before and after only when a justified optimization is made.
+6. **Preserve list semantics and profile before optimization.** Keep existing filtering, ordering, pagination, status, counts, and summary metadata. Measure the existing request under recorded local data conditions. Change its work only if measurement identifies avoidable work that materially contributes to latency; if not, retain the implementation and record the evidence and uncertainty. Compare before and after only when a justified optimization is made.
 
    *Alternative considered:* require removal of particular data reads or an optimization regardless of the measured cause. Rejected because it may alter useful response semantics or create speculative complexity.
 
-6. **Keep recovery and compatibility at existing boundaries.** Translate SQLite errors from Runs-list reads and reconciliation into the existing structured retryable API envelope. When local admission rejects before persistence, remove all staging owned by that request, including replay predecessor copies. Keep a pending launch owned until its response settles so dialog dismissal cannot reset duplicate-submission protection. Refresh the current Runs query from the existing Check Runs action, validate the run fields and nested source records consumed by list/detail rendering, and include legacy stage-artifact and settings aliases in the existing summary availability query.
+7. **Keep recovery and compatibility at existing boundaries.** Translate SQLite errors from Runs-list reads and reconciliation into the existing structured retryable API envelope. When local admission rejects before persistence, remove all staging owned by that request, including replay predecessor copies. Keep a pending launch owned until its response settles so dialog dismissal cannot reset duplicate-submission protection. Refresh the current Runs query from the existing Check Runs action, validate the run fields and nested source records consumed by list/detail rendering, and include legacy stage-artifact and settings aliases in the existing summary availability query.
 
    *Alternative considered:* add a new retry service, state layer, or broader response framework. Rejected because these failures can be handled by the existing API, request callback, SQLite projection, and error state.
+
+8. **Classify Runs-list diagnostics at the feature boundary.** Use the existing API error object and response-format codes to distinguish HTTP 4xx/5xx errors, network failures, and malformed or redirected success responses, including invalid list envelopes and records. HTTP status determines HTTP failure classification before the error code is considered. Display only the fixed `/runs` path, status and a validated machine-readable code when they represent an HTTP failure, and occurrence time; leave shared response handling unchanged.
+
+   *Alternative considered:* modify the shared API response handler or present every `ApiClientError` status as an HTTP error. Rejected because the shared handler affects many unrelated flows and a malformed success response can carry status 200 without being an HTTP failure.
 
 ## Local Measurement Evidence
 

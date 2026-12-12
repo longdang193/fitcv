@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { apiClient, ApiClientError, getApiErrorMessage } from "../lib/api-client";
+import { buildRunsErrorDiagnostics, fetchRuns } from "../features/runs/api";
 
 describe("api-client", () => {
   const originalFetch = globalThis.fetch;
@@ -69,6 +70,56 @@ describe("api-client", () => {
         return true;
       }
     );
+  });
+
+  it("keeps malformed API error codes from breaking Runs HTTP diagnostics", async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 500,
+      statusText: "Internal Server Error",
+      headers: new Headers({ "content-type": "application/json" }),
+      json: async () => ({ error: { code: { secret: "private" }, message: "Run list failed." } }),
+    });
+
+    let caught: unknown;
+    try {
+      await fetchRuns();
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(ApiClientError);
+    expect(buildRunsErrorDiagnostics(caught)).toEqual(expect.objectContaining({
+      kind: "http_error",
+      status: 500,
+      path: "/runs",
+    }));
+    expect(buildRunsErrorDiagnostics(caught)).not.toHaveProperty("code");
+  });
+
+  it("keeps HTTP status authoritative when an error uses a reserved response code", async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 503,
+      statusText: "Service Unavailable",
+      headers: new Headers({ "content-type": "application/json" }),
+      json: async () => ({ error: { code: "invalid_response_format", message: "Service unavailable." } }),
+    });
+
+    let caught: unknown;
+    try {
+      await fetchRuns();
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(ApiClientError);
+    expect(buildRunsErrorDiagnostics(caught)).toMatchObject({
+      kind: "http_error",
+      status: 503,
+      code: "invalid_response_format",
+      path: "/runs",
+    });
   });
 
   it("handles 204 No Content gracefully", async () => {

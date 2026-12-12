@@ -7743,8 +7743,11 @@ def create_app(
                         or setup_path.startswith("/tracked-companies/")
                         or setup_path == "/company-catalog"
                         or setup_path.startswith("/company-catalog/")
-                        or setup_path.startswith("/synonym-")
+                        or setup_path == "/synonym-suggestions"
+                        or setup_path.startswith("/synonym-suggestions/")
                         or setup_path.startswith("/synonym-policies/")
+                        or setup_path == "/synonym-processing-runs"
+                        or setup_path == "/synonym-backups/export.zip"
                     )
                 )
             )

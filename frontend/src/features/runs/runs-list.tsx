@@ -21,6 +21,8 @@ import {
   previewDeleteArchivedRuns,
   deleteArchivedRuns,
   generateIdempotencyKey,
+  buildRunsErrorDiagnostics,
+  type RunsErrorDiagnostics,
 } from "./api";
 import {
   PipelineRunResource,
@@ -40,6 +42,22 @@ export interface RunsListPageProps {
   dateRange?: DateRange;
   onDateRangeChange?: (newRange: DateRange) => void;
   initialLoading?: boolean;
+}
+
+export function formatRunsErrorDiagnostics(diagnostics: RunsErrorDiagnostics): string {
+  const kindLabel =
+    diagnostics.kind === "http_error"
+      ? "HTTP error response"
+      : diagnostics.kind === "network_error"
+      ? "Network / proxy failure"
+      : diagnostics.kind === "response_error"
+      ? "Unexpected server response"
+      : "Client error";
+  const parts = [kindLabel];
+  if (diagnostics.status !== undefined) parts.push(`HTTP ${diagnostics.status}`);
+  if (diagnostics.code) parts.push(`Code: ${diagnostics.code}`);
+  parts.push(`Path: ${diagnostics.path}`, `Time: ${diagnostics.occurredAt}`);
+  return parts.join(" · ");
 }
 
 const statusMap: Record<string, { variant: StatusVariant; label: string }> = {
@@ -268,6 +286,7 @@ export const RunsListPage: React.FC<RunsListPageProps> = ({
   const [runs, setRuns] = useState<PipelineRunResource[]>([]);
   const [loading, setLoading] = useState(initialLoading);
   const [error, setError] = useState<string | null>(null);
+  const [errorDiagnostics, setErrorDiagnostics] = useState<RunsErrorDiagnostics | null>(null);
   const [search, setSearch] = useState("");
   const [activeSearch, setActiveSearch] = useState("");
   const [totalItems, setTotalItems] = useState(0);
@@ -336,9 +355,11 @@ export const RunsListPage: React.FC<RunsListPageProps> = ({
           setSelectedRunIds(new Set());
           setLoading(true);
           setError(null);
+          setErrorDiagnostics(null);
         } else if (showLoading) {
           setLoading(true);
           setError(null);
+          setErrorDiagnostics(null);
         }
       },
       onResponse: (data, { queryKey }) => {
@@ -348,6 +369,7 @@ export const RunsListPage: React.FC<RunsListPageProps> = ({
         setRuns(res.data || []);
         setTotalItems(res.total_items || 0);
         setError(null);
+        setErrorDiagnostics(null);
         if (res.meta) {
           if (typeof res.meta.active_count === "number") setActiveCount(res.meta.active_count);
           if (typeof res.meta.archived_count === "number") setArchivedCount(res.meta.archived_count);
@@ -361,6 +383,7 @@ export const RunsListPage: React.FC<RunsListPageProps> = ({
           setRuns([]);
           setTotalItems(0);
         }
+        setErrorDiagnostics(buildRunsErrorDiagnostics(err));
         setError(
           getApiErrorMessage(
             err,
@@ -450,6 +473,7 @@ export const RunsListPage: React.FC<RunsListPageProps> = ({
       if (!(await loadRuns())) setActionNotice(null);
     } catch (err: any) {
       setActionNotice(null);
+      setErrorDiagnostics(null);
       setError(getApiErrorMessage(err, `Failed to ${confirmAction.type} run.`));
     } finally {
       setActionInProgress(false);
@@ -460,6 +484,7 @@ export const RunsListPage: React.FC<RunsListPageProps> = ({
     if (selectedRunIds.size === 0) return;
     setActionInProgress(true);
     setError(null);
+    setErrorDiagnostics(null);
     try {
       const preview = await previewDeleteArchivedRuns(Array.from(selectedRunIds));
       setDeletePreview(preview);
@@ -475,6 +500,7 @@ export const RunsListPage: React.FC<RunsListPageProps> = ({
     if (!deletePreview) return;
     setActionInProgress(true);
     setError(null);
+    setErrorDiagnostics(null);
     try {
       const idempotencyKey = generateIdempotencyKey();
       await deleteArchivedRuns(
@@ -701,7 +727,14 @@ export const RunsListPage: React.FC<RunsListPageProps> = ({
             flexWrap: "wrap",
           }}
         >
-          <span>{error}</span>
+          <div style={{ display: "grid", gap: 4 }}>
+            <span>{error}</span>
+            {errorDiagnostics && (
+              <span className="runs-error-diagnostics" data-testid="runs-error-diagnostics">
+                {formatRunsErrorDiagnostics(errorDiagnostics)}
+              </span>
+            )}
+          </div>
           <Button
             size="compact"
             variant="secondary"
@@ -769,7 +802,13 @@ export const RunsListPage: React.FC<RunsListPageProps> = ({
               void loadRuns(true);
             }}
             retrying={loading}
-          />
+          >
+            {errorDiagnostics && (
+              <p className="runs-error-diagnostics" data-testid="runs-error-diagnostics">
+                {formatRunsErrorDiagnostics(errorDiagnostics)}
+              </p>
+            )}
+          </ErrorState>
         ) : (
           <LoadingState message="Loading runs..." />
         )

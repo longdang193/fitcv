@@ -5,6 +5,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
+  buildRunsErrorDiagnostics,
   fetchRuns,
   fetchRun,
   fetchRunStages,
@@ -24,7 +25,7 @@ import {
   generateIdempotencyKey,
   extractRequiredJobSkills,
 } from "../features/runs/api";
-import { apiClient } from "../lib/api-client";
+import { apiClient, ApiClientError } from "../lib/api-client";
 import { discoverFeatureRoutes, matchRoute } from "../app/route-registry";
 import { parseRunSourceIds, parseRunsRoute } from "../features/runs/route";
 import { EventConsole } from "../features/run-detail/components/EventConsole";
@@ -36,6 +37,85 @@ import { DataTable } from "../components/table";
 describe("runs feature route and api slice", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it("classifies HTTP failures separately from malformed or redirected success responses", () => {
+    expect(buildRunsErrorDiagnostics(
+      new ApiClientError(500, "runs_list_failed", "Runs failed."),
+      "/runs?search=private",
+      "2026-12-12T12:00:00.000Z"
+    )).toEqual({
+      kind: "http_error",
+      status: 500,
+      code: "runs_list_failed",
+      path: "/runs",
+      occurredAt: "2026-12-12T12:00:00.000Z",
+    });
+
+    for (const code of ["invalid_json_response", "unexpected_redirect", "invalid_response_format"]) {
+      const diagnostics = buildRunsErrorDiagnostics(
+        new ApiClientError(200, code, "The response could not be read."),
+        "/runs?search=private",
+        "2026-12-12T12:00:00.000Z"
+      );
+      expect(diagnostics).toEqual({
+        kind: "response_error",
+        code,
+        path: "/runs",
+        occurredAt: "2026-12-12T12:00:00.000Z",
+      });
+      expect("status" in diagnostics).toBe(false);
+    }
+
+    expect(buildRunsErrorDiagnostics(
+      new TypeError("Failed to fetch"),
+      "/runs?search=private",
+      "2026-12-12T12:00:00.000Z"
+    )).toEqual({
+      kind: "network_error",
+      path: "/runs",
+      occurredAt: "2026-12-12T12:00:00.000Z",
+    });
+  });
+
+  it("classifies malformed Runs list payloads as unusable success responses", async () => {
+    const invalidPayloads = [
+      { data: [null], page: { number: 1, size: 20, total_items: 0, total_pages: 1 } },
+      { data: [], page: { number: "first", size: 20, total_items: 0, total_pages: 1 } },
+      { data: null, page: { number: 1, size: 20, total_items: 0, total_pages: 1 } },
+    ];
+    const getSpy = vi.spyOn(apiClient, "get");
+
+    for (const payload of invalidPayloads) {
+      getSpy.mockResolvedValueOnce({ data: payload, status: 200 } as any);
+      let caught: unknown;
+      try {
+        await fetchRuns({ search: "private-query" });
+      } catch (error) {
+        caught = error;
+      }
+
+      expect(caught).toBeInstanceOf(ApiClientError);
+      expect(buildRunsErrorDiagnostics(caught, "/runs?search=private-query")).toMatchObject({
+        kind: "response_error",
+        code: "invalid_response_format",
+        path: "/runs",
+      });
+      expect(buildRunsErrorDiagnostics(caught, "/runs?search=private-query")).not.toHaveProperty("status");
+    }
+  });
+
+  it("omits malformed and non-code API values from diagnostics", () => {
+    const nonString = new ApiClientError(500, { secret: "private" } as unknown as string, "Server failed.");
+    const arbitrary = new ApiClientError(500, "private request body <script>", "Server failed.");
+
+    expect(buildRunsErrorDiagnostics(nonString)).toEqual(expect.objectContaining({
+      kind: "http_error",
+      status: 500,
+      path: "/runs",
+    }));
+    expect(buildRunsErrorDiagnostics(nonString)).not.toHaveProperty("code");
+    expect(buildRunsErrorDiagnostics(arbitrary)).not.toHaveProperty("code");
   });
 
   it("treats only completed run statuses as terminal", () => {

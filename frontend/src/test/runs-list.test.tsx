@@ -9,7 +9,7 @@ import {
   isRunTerminal,
 } from "../features/runs/runs-list";
 import { PipelineRunResource, RunBackendStatus } from "../features/runs/types";
-import { apiClient } from "../lib/api-client";
+import { apiClient, ApiClientError } from "../lib/api-client";
 import runsListSource from "../features/runs/runs-list.tsx?raw";
 
 function createRunsMountedDom() {
@@ -782,6 +782,56 @@ describe("Runs List Polling and Query Identity", () => {
       await flushRunsPromises();
       expect(container.textContent).toContain("Page Two Historical Run");
       expect(container.textContent).not.toContain("Page 2 load failed");
+    });
+
+    it("shows malformed success responses as response errors without misreporting HTTP 200", async () => {
+      const container = setupDom();
+      vi.spyOn(apiClient, "get").mockRejectedValue(
+        new ApiClientError(200, "unexpected_redirect", "Request was redirected to HTML.")
+      );
+
+      await act(async () => {
+        root = createRoot(container);
+        root.render(React.createElement(RunsListPage, {
+          onSelectRun: () => {},
+          view: "active",
+          onViewChange: () => {},
+          page: 1,
+          onPageChange: () => {},
+        }));
+      });
+      await flushRunsPromises();
+
+      const diagnostics = container.querySelector(".runs-error-diagnostics");
+      expect(diagnostics?.textContent).toContain("Unexpected server response");
+      expect(diagnostics?.textContent).toContain("unexpected_redirect");
+      expect(diagnostics?.textContent).not.toContain("HTTP 200");
+    });
+
+    it("keeps HTTP failure and retry visible when the API error code is malformed", async () => {
+      const container = setupDom();
+      vi.spyOn(apiClient, "get").mockRejectedValue(
+        new ApiClientError(500, { secret: "private" } as unknown as string, "Run list failed.")
+      );
+
+      await act(async () => {
+        root = createRoot(container);
+        root.render(React.createElement(RunsListPage, {
+          onSelectRun: () => {},
+          view: "active",
+          onViewChange: () => {},
+          page: 1,
+          onPageChange: () => {},
+        }));
+      });
+      await flushRunsPromises();
+
+      const diagnostics = container.querySelector(".runs-error-diagnostics");
+      expect(diagnostics?.textContent).toContain("HTTP error response");
+      expect(diagnostics?.textContent).toContain("HTTP 500");
+      expect(diagnostics?.textContent).not.toContain("private");
+      const buttons = Array.from(container.querySelectorAll("button") as NodeListOf<HTMLButtonElement>);
+      expect(buttons.some(button => button.textContent?.trim() === "Retry")).toBe(true);
     });
   });
 });

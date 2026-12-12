@@ -1,5 +1,5 @@
 import type { DateRange } from "../../components/DateRangeFilter";
-import { apiClient } from "../../lib/api-client";
+import { apiClient, ApiClientError } from "../../lib/api-client";
 import {
   PipelineRunResource,
   RunStageResource,
@@ -21,6 +21,55 @@ export interface PaginationEnvelope<T, M = Record<string, unknown>> {
   total_items: number;
   total_pages?: number;
   meta?: M;
+}
+
+export type RunsErrorKind = "http_error" | "network_error" | "response_error" | "client_error";
+
+export interface RunsErrorDiagnostics {
+  kind: RunsErrorKind;
+  path: string;
+  occurredAt: string;
+  status?: number;
+  code?: string;
+}
+
+const NON_HTTP_RESPONSE_CODES = new Set([
+  "invalid_json_response",
+  "unexpected_redirect",
+  "invalid_response_format",
+]);
+const SAFE_DIAGNOSTIC_CODE = /^[a-z][a-z0-9_]{0,63}$/;
+
+function readSafeDiagnosticCode(value: unknown): string | undefined {
+  return typeof value === "string" && SAFE_DIAGNOSTIC_CODE.test(value) ? value : undefined;
+}
+
+export function buildRunsErrorDiagnostics(
+  error: unknown,
+  fallbackPath = "/runs",
+  occurredAt = new Date().toISOString()
+): RunsErrorDiagnostics {
+  const path = fallbackPath.split(/[?#]/, 1)[0] || "/";
+  if (error instanceof ApiClientError) {
+    const code = readSafeDiagnosticCode(error.code);
+    if (Number.isInteger(error.status) && error.status >= 400 && error.status <= 599) {
+      return {
+        kind: "http_error",
+        path,
+        occurredAt,
+        status: error.status,
+        ...(code ? { code } : {}),
+      };
+    }
+    if (code && NON_HTTP_RESPONSE_CODES.has(code)) {
+      return { kind: "response_error", path, occurredAt, code };
+    }
+    return { kind: "client_error", path, occurredAt, ...(code ? { code } : {}) };
+  }
+  if (error instanceof TypeError || (error instanceof Error && /failed to fetch|network|connection|proxy/i.test(error.message))) {
+    return { kind: "network_error", path, occurredAt };
+  }
+  return { kind: "client_error", path, occurredAt };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -220,6 +269,11 @@ export async function fetchRuns(params?: {
   const path = `/runs${qs ? `?${qs}` : ""}`;
   const res = await apiClient.get<any>(path);
   const payload = isRecord(res.data) ? res.data : null;
+  const invalidResponse = () => new ApiClientError(
+    res.status,
+    "invalid_response_format",
+    "Invalid runs response."
+  );
   if (!payload || !Array.isArray(payload.data) || !payload.data.every((item) => {
     if (!isRecord(item)) return false;
     try {
@@ -229,9 +283,14 @@ export async function fetchRuns(params?: {
       return false;
     }
   })) {
-    throw new Error("Invalid runs response.");
+    throw invalidResponse();
   }
-  const page = readPage(payload);
+  let page: ReturnType<typeof readPage>;
+  try {
+    page = readPage(payload);
+  } catch {
+    throw invalidResponse();
+  }
   return {
     data: payload.data as unknown as PipelineRunResource[],
     page: page.number,
