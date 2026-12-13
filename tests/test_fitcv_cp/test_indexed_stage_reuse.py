@@ -606,5 +606,3 @@ def test_lookup_reusable_stage_results_batches_and_obeys_query_connection_budget
     fixed_queries = [s for s in statements if "FROM sqlite_master" in s]
     assert len(indexed_queries) == math.ceil(n_total / batch_size)
     assert len(fixed_queries) <= sqlite_store.RANKING_REUSE_FIXED_QUERY_OVERHEAD
-
-\n

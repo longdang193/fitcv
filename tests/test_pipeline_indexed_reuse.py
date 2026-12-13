@@ -908,5 +908,3 @@ def test_run_pipeline_cv_generation_reports_incomplete_when_scan_cap_reached_wit
     finally:
         shutil.rmtree(Path("artifacts") / "live_run_run-cap-prime", ignore_errors=True)
         shutil.rmtree(Path("artifacts") / "live_run_run-cap-hit", ignore_errors=True)
-
-\n
