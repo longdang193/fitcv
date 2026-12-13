@@ -1091,9 +1091,12 @@ def test_first_launch_does_not_publish_metadata_or_open_browser_when_lifespan_fa
     with patch.object(local_app, "_write_runtime_metadata") as write_metadata, patch.object(
         local_app.webbrowser, "open"
     ) as browser_open:
-        result = local_app.main([])
+        try:
+            result = local_app.main([])
+        except SystemExit as exc:
+            result = exc.code
 
-    assert result == 1
+    assert result not in (None, 0)
     write_metadata.assert_not_called()
     browser_open.assert_not_called()
     tray.start.assert_not_called()

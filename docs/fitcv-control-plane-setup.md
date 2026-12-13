@@ -85,7 +85,8 @@ check follows the tracked `start_web.ps1` parent, so both repository virtualenv
 Python and PATH-resolved Python are recognized without accepting a sibling
 checkout with a similar name. It also stops matching local worker processes. Shutdown requests
 graceful backend stop through the local API, waits up to five seconds, then
-rechecks process ownership before using force-stop as a fallback. Processes
+rechecks process ownership before using force-stop as a fallback after a bounded
+wait of up to five seconds. Processes
 that cannot be positively identified are left running; inspect the reported PID
 and resolve the port conflict manually before relaunching. The source server
 runs through `python -m fitcv_cp.dev_server`, which connects the shutdown endpoint to
