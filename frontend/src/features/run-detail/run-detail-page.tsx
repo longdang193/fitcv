@@ -331,6 +331,37 @@ export function buildRunJobsQueryKey(
   return `${runId}::${stage}::${resultBucket}::${search.trim()}::${jobTitleInclude.join(",")}::${jobTitleExclude.join(",")}::${sort}::${page}::${pageSize}`;
 }
 
+export function readJobResultRevision(value: unknown): number | null {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : null;
+}
+
+export function shouldRefreshActivePollJobs(params: {
+  run: PipelineRunResource | null | undefined;
+  currentQueryKey: string;
+  lastLoadedQueryKey: string | null;
+  lastLoadedRevision: number | null;
+  hasJobsError?: boolean;
+  inFlightQueryKey?: string | null;
+  inFlightStartedAtRevision?: number | null;
+}): boolean {
+  if (!params.run) return false;
+  const runRevision = readJobResultRevision(params.run.job_result_revision);
+  if (
+    params.inFlightQueryKey === params.currentQueryKey &&
+    runRevision !== null &&
+    params.inFlightStartedAtRevision !== null &&
+    params.inFlightStartedAtRevision !== undefined &&
+    runRevision <= params.inFlightStartedAtRevision
+  ) {
+    return false;
+  }
+  if (params.hasJobsError) return true;
+  if (runRevision === null) return true;
+  if (params.lastLoadedQueryKey !== params.currentQueryKey) return true;
+  if (params.lastLoadedRevision === null) return true;
+  return runRevision > params.lastLoadedRevision;
+}
+
 export interface RunJobsMetaCounts {
   total_evaluated: number;
   passed: number;
@@ -497,6 +528,14 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
   const lastReconcileAtRef = useRef(0);
   const wasNonTerminalRef = useRef(Boolean(validInitialRun && !isTerminalRunStatus(validInitialRun.backend_status)));
   const loadedJobsQueryKeyRef = useRef<string | null>(null);
+  const lastLoadedJobsRevisionRef = useRef<number | null>(null);
+  const inFlightJobsRequestRef = useRef<{
+    requestId: number;
+    queryKey: string;
+    startedAtRevision: number | null;
+  } | null>(null);
+  const jobsErrorRef = useRef<string | null>(jobsError);
+  jobsErrorRef.current = jobsError;
   const pollTimerRef = useRef<number | null>(null);
   const searchDebounceRef = useRef<number | null>(null);
   const detailRequestIdRef = useRef(0);
@@ -567,6 +606,8 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
   }, [jobs]);
   const clearStaleJobsState = useCallback(
     (options?: { clearPopulation?: boolean; clearError?: boolean; clearBreakdown?: boolean }) => {
+      loadedJobsQueryKeyRef.current = null;
+      lastLoadedJobsRevisionRef.current = null;
       setJobs([]);
       setJobsTotal(0);
       setJobsMeta(null);
@@ -579,6 +620,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
         setCvPopulationState(null);
       }
       if (options?.clearError) {
+        jobsErrorRef.current = null;
         setJobsError(null);
       }
     },
@@ -600,6 +642,8 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
       ),
     [runId, stageFilter, resultBucketFilter, activeJobSearch, jobSort, jobsPage, jobsPageSize, activeJobTitleInclude, activeJobTitleExclude]
   );
+  const currentJobsQueryKeyRef = useRef(currentJobsQueryKey);
+  currentJobsQueryKeyRef.current = currentJobsQueryKey;
   const runReady = shouldLoadRunJobs(activeRun);
 
   useEffect(() => {
@@ -760,14 +804,22 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
 
       const requestId = ++jobsRequestIdRef.current;
       jobsKeyRef.current = queryKey;
+      const currentRun = runRef.current;
+      inFlightJobsRequestRef.current = {
+        requestId,
+        queryKey,
+        startedAtRevision: readJobResultRevision(currentRun?.job_result_revision),
+      };
       if (!isSameQueryRefresh) {
         clearStaleJobsState({ clearBreakdown: stageFilter !== "cv-generation" });
       }
       if (!quiet) setJobsLoading(true);
-      if (!quiet) setJobsError(null);
+      if (!quiet) {
+        jobsErrorRef.current = null;
+        setJobsError(null);
+      }
 
       try {
-        const currentRun = runRef.current;
         const queryCvStageKey = getCvStageStateKey(currentRun);
         const cachedPopulation =
           !quiet &&
@@ -818,6 +870,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
         }
 
         loadedJobsQueryKeyRef.current = queryKey;
+        lastLoadedJobsRevisionRef.current = readJobResultRevision(res.meta?.job_result_revision);
         if (resolvedCvBreakdown !== null) {
           setCvBreakdown(resolvedCvBreakdown);
         } else if (stageFilter === "cv-generation") {
@@ -844,6 +897,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
           }
         }
         setJobs(res.data || []);
+        jobsErrorRef.current = null;
         setJobsError(null);
         if (currentRun && isTerminalRunStatus(currentRun.backend_status)) {
           finalJobsCompleteRef.current = true;
@@ -874,15 +928,18 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
           if (!isSameQueryRefresh) {
             clearStaleJobsState({ clearPopulation: true, clearBreakdown: true });
           }
-          setJobsError(
-            getApiErrorMessage(
-              err,
-              isSameQueryRefresh ? "Failed to refresh jobs." : "Failed to load jobs."
-            )
+          const nextJobsError = getApiErrorMessage(
+            err,
+            isSameQueryRefresh ? "Failed to refresh jobs." : "Failed to load jobs."
           );
+          jobsErrorRef.current = nextJobsError;
+          setJobsError(nextJobsError);
         }
         return false;
       } finally {
+        if (inFlightJobsRequestRef.current?.requestId === requestId) {
+          inFlightJobsRequestRef.current = null;
+        }
         if (mountedRef.current && requestId === jobsRequestIdRef.current && jobsKeyRef.current === queryKey) {
           setJobsLoading(false);
         }
@@ -1166,6 +1223,8 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
     finalEventsCompleteRef.current = false;
     wasNonTerminalRef.current = Boolean(matchingInitialRun && !isTerminalRunStatus(matchingInitialRun.backend_status));
     loadedJobsQueryKeyRef.current = null;
+    lastLoadedJobsRevisionRef.current = null;
+    inFlightJobsRequestRef.current = null;
     afterCursorRef.current = null;
     beforeCursorRef.current = null;
     hasMoreBeforeRef.current = false;
@@ -1207,6 +1266,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
           : null;
       cvPopulationStateRef.current = initialCvState;
       setCvPopulationState(initialCvState);
+      jobsErrorRef.current = null;
       setJobsError(null);
     }
     setError(null);
@@ -1224,6 +1284,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
       detailRequestIdRef.current += 1;
       eventsRequestIdRef.current += 1;
       jobsRequestIdRef.current += 1;
+      inFlightJobsRequestRef.current = null;
       controller?.abort();
       detailAbortRef.current?.abort();
       eventsAbortRef.current?.abort();
@@ -1297,10 +1358,21 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
         }
         await pollEvents(controller?.signal, eventsSessionRef.current);
         if (!mountedRef.current || pollingSession !== pollingSessionRef.current) return;
-        if (stageFilterRef.current !== "cv-generation") {
-          invalidateCvPopulationCache();
+        const shouldRefreshJobs = shouldRefreshActivePollJobs({
+          run: updatedRun,
+          currentQueryKey: currentJobsQueryKeyRef.current,
+          lastLoadedQueryKey: loadedJobsQueryKeyRef.current,
+          lastLoadedRevision: lastLoadedJobsRevisionRef.current,
+          hasJobsError: jobsErrorRef.current !== null,
+          inFlightQueryKey: inFlightJobsRequestRef.current?.queryKey ?? null,
+          inFlightStartedAtRevision: inFlightJobsRequestRef.current?.startedAtRevision ?? null,
+        });
+        if (shouldRefreshJobs) {
+          if (stageFilterRef.current !== "cv-generation") {
+            invalidateCvPopulationCache();
+          }
+          await loadJobs(undefined, undefined, true);
         }
-        await loadJobs(undefined, undefined, true);
       } catch (err: any) {
         if (
           mountedRef.current &&

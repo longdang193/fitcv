@@ -423,6 +423,40 @@ def _seed_storage_db(
                 )
             conn.commit()
 
+    # Keep a pristine normalized run for the stage-delta comparison. The query
+    # workload above intentionally edits stage rows directly to model its fixture;
+    # those edits invalidate the aggregate projection required by delta writes.
+    snapshot_run_id = "bench-snapshot-stage-delta-500"
+    snapshot_jobs = _synthetic_jobs(500)
+    snapshot_run = PipelineRun(
+        run_id=snapshot_run_id,
+        run_name="Benchmark Snapshot Paths 500",
+        status=RunStatus.RUNNING,
+        triggered_by="benchmark",
+        trigger_source="benchmark",
+        jobs_path="benchmark.json",
+        config_path="benchmark.yaml",
+        created_at=base_time,
+        started_at=base_time,
+        total_jobs=500,
+        progress_completed=0,
+        progress_total=7,
+    )
+    sqlite_store.create_run_bundle(
+        snapshot_run,
+        input_resource={
+            "original_filename": "jobs-snapshot-500.json",
+            "media_type": "application/json",
+            "jobs_snapshot_json": json.dumps(snapshot_jobs),
+            "jobs_manifest_json": "{}",
+            "candidate_profile_name": "Benchmark Profile",
+            "candidate_profile_json": json.dumps({"name": "Benchmark"}),
+            "settings_revision": "bench-rev-1",
+            "settings_snapshot_json": json.dumps({"pipeline": {"final_top_n": 10}}),
+        },
+        jobs=snapshot_jobs,
+    )
+
     # Seed Console events, deliveries, SQLite conflicts, and pending journal files on the largest run
     console_run_id = run_ids[max(run_sizes)]
     with sqlite_store._sqlite_connection(db_path) as conn:
@@ -477,6 +511,7 @@ def _seed_storage_db(
 
     return {
         "run_ids": run_ids,
+        "snapshot_run_id": snapshot_run_id,
         "console_run_id": console_run_id,
         "pdf_blob_bytes_actual": len(pdf_payload),
     }
@@ -513,6 +548,256 @@ def _summarize_runs(samples: list[dict[str, Any]]) -> dict[str, Any]:
             "max": round(max(locks), 3),
         },
     }
+
+
+def _benchmark_ranking_reuse_batches(
+    sqlite_store: Any,
+    *,
+    source_run_id: str,
+    unique_count: int,
+    batch_sizes: tuple[int, ...] = (50, 100, 200),
+    warmups: int,
+    iterations: int,
+) -> dict[str, Any]:
+    """Measure batched ranking reuse lookup query/connection budgets across batch sizes."""
+    cand_id = "bench-cand-1"
+    cfg_fp = "bench-cfg-1"
+    pol_fp = "bench-pol-1"
+    seeded_fps = [hashlib.sha256(f"bench-rank-hit:{idx}".encode("utf-8")).hexdigest() for idx in range(unique_count)]
+    missed_fps = [hashlib.sha256(f"bench-rank-miss:{idx}".encode("utf-8")).hexdigest() for idx in range(unique_count)]
+    sqlite_store.store_reusable_stage_entries(
+        [
+            {
+                "stage_id": "ranking_ai_score",
+                "input_fingerprint": fp,
+                "candidate_identity": cand_id,
+                "config_fingerprint": cfg_fp,
+                "policy_fingerprint": pol_fp,
+                "scope": "succeeded",
+                "source_run_id": source_run_id,
+                "result_status": "valid",
+                "payload": {
+                    "job_url": f"https://jobs.example.test/bench/{idx}",
+                    "ai_score": 0.85,
+                    "fit_label": "strong",
+                    "score_status": "valid",
+                },
+            }
+            for idx, fp in enumerate(seeded_fps)
+        ]
+    )
+    half = unique_count // 2
+    scenarios: dict[str, list[str]] = {
+        "all_hit": list(seeded_fps),
+        "mixed": [*seeded_fps[:half], *missed_fps[half:]],
+        "all_miss": list(missed_fps),
+    }
+    fixed_overhead = int(getattr(sqlite_store, "RANKING_REUSE_FIXED_QUERY_OVERHEAD", 1))
+    results: dict[str, Any] = {}
+    for batch_size in batch_sizes:
+        max_indexed = math.ceil(unique_count / batch_size)
+        for scenario_name, fps in scenarios.items():
+            for _ in range(warmups):
+                sqlite_store.lookup_reusable_stage_results(
+                    "ranking_ai_score",
+                    fps,
+                    candidate_identity=cand_id,
+                    config_fingerprint=cfg_fp,
+                    policy_fingerprint=pol_fp,
+                    source_scope="succeeded",
+                    limit=unique_count,
+                    batch_size=batch_size,
+                )
+            samples: list[dict[str, Any]] = []
+            matched_count = 0
+            for _ in range(iterations):
+                with _measure_sqlite(sqlite_store) as m:
+                    found = sqlite_store.lookup_reusable_stage_results(
+                        "ranking_ai_score",
+                        fps,
+                        candidate_identity=cand_id,
+                        config_fingerprint=cfg_fp,
+                        policy_fingerprint=pol_fp,
+                        source_scope="succeeded",
+                        limit=unique_count,
+                        batch_size=batch_size,
+                    )
+                matched_count = len(found)
+                samples.append(m)
+            summary = _summarize_runs(samples)
+            select_count = int(statistics.median(s["sql_select_statements"] for s in samples))
+            total_budget = max_indexed + fixed_overhead
+            results[f"n_{unique_count}_b_{batch_size}_{scenario_name}"] = {
+                **summary,
+                "unique_fingerprints": unique_count,
+                "batch_size": batch_size,
+                "max_indexed_queries_budget": max_indexed,
+                "fixed_overhead_queries": fixed_overhead,
+                "max_total_select_budget": total_budget,
+                "sql_select_statements": select_count,
+                "estimated_indexed_queries": max(0, select_count - fixed_overhead),
+                "matched_entries": matched_count,
+                "within_budget": bool(summary["connections_opened"] <= 1 and select_count <= total_budget),
+            }
+    return results
+
+
+def _benchmark_snapshot_paths(
+    sqlite_store: Any,
+    *,
+    run_id: str,
+    job_count: int,
+    warmups: int,
+    iterations: int,
+) -> dict[str, Any]:
+    """Compare atomic worker stage deltas with the full-snapshot compatibility writer."""
+    from fitcv_cp.models import RunStatus
+
+    timestamp = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+    summary = {
+        "total_jobs": job_count,
+        "passed_filter": job_count // 2,
+        "rejected_jobs": job_count - (job_count // 2),
+        "completed_stages": ["enrichment", "screening"],
+        "stage_transition_artifacts": {
+            "stages": {"screening": {"status": "completed", "output_counts": {"passed": job_count // 2}}}
+        },
+        "export_results": [
+            {
+                "job_url": f"https://jobs.benchmark.test/job/{idx:05d}",
+                "pipeline_status": "passed" if idx % 2 == 0 else "rejected",
+                "job_outcome": {
+                    "job_key": f"input:{idx}",
+                    "stage": "screening",
+                    "outcome": "passed" if idx % 2 == 0 else "rejected",
+                    "reason_code": "bench_snapshot",
+                },
+            }
+            for idx in range(job_count)
+        ],
+    }
+
+    def apply_result_revision(revision: int) -> None:
+        # Alternate every job's persisted outcome on each call so every measured
+        # write has 500 actual result changes instead of replaying an identical snapshot.
+        outcome_a, outcome_b = ("passed", "rejected") if revision % 2 == 0 else ("rejected", "passed")
+        for idx, row in enumerate(summary["export_results"]):
+            outcome = outcome_a if idx % 2 == 0 else outcome_b
+            row["pipeline_status"] = outcome
+            row["job_outcome"]["outcome"] = outcome
+
+    mutation_revision = 0
+
+    def persist_changed_revision(persist: Any) -> None:
+        nonlocal mutation_revision
+        apply_result_revision(mutation_revision)
+        persist()
+        mutation_revision += 1
+
+    def atomic_stage_delta() -> None:
+        result = sqlite_store.commit_run_lifecycle_transition(
+            run_id,
+            status=RunStatus.RUNNING,
+            progress_completed=2,
+            progress_total=7,
+            snapshot_summary=summary,
+            snapshot_stage_delta=True,
+            snapshot_status=RunStatus.RUNNING,
+            snapshot_at=timestamp,
+        )
+        if result.get("persistence_status") != "persisted":
+            raise RuntimeError(f"atomic stage-delta persistence failed: {result}")
+
+    def full_snapshot_compatibility() -> None:
+        sqlite_store.persist_pipeline_snapshot(
+            run_id,
+            summary,
+            run_status=RunStatus.RUNNING,
+            snapshot_at=timestamp,
+            stage_delta=False,
+        )
+
+    paths = {
+        "atomic_worker_stage_delta": atomic_stage_delta,
+        "full_snapshot_compatibility": full_snapshot_compatibility,
+    }
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+        if not sqlite_store._stage_snapshot_projection_is_consistent(conn, run_id):
+            raise RuntimeError("controlled snapshot run is not eligible for atomic stage-delta persistence")
+    measurements: dict[str, Any] = {}
+    semantic_rows: dict[str, list[tuple[str, str, str]]] = {}
+    for path_name, persist in paths.items():
+        for _ in range(warmups):
+            persist_changed_revision(persist)
+        samples: list[dict[str, Any]] = []
+        for _ in range(iterations):
+            with _measure_sqlite(sqlite_store) as metrics:
+                persist_changed_revision(persist)
+            samples.append(metrics)
+        measurements[path_name] = _summarize_runs(samples)
+
+        page_size = 50
+        first_page = sqlite_store.query_run_jobs(
+            run_id, page=1, page_size=page_size, stage="all", result_bucket="all", sort="score_desc"
+        )
+        items = list(first_page["items"])
+        for page in range(2, math.ceil(job_count / page_size) + 1):
+            items.extend(
+                sqlite_store.query_run_jobs(
+                    run_id,
+                    page=page,
+                    page_size=page_size,
+                    stage="all",
+                    result_bucket="all",
+                    sort="score_desc",
+                )["items"]
+            )
+        semantic_rows[path_name] = sorted(
+            (
+                str(item.get("run_job_id") or ""),
+                str(item.get("stage_id") or ""),
+                str(item.get("status") or item.get("pipeline_status") or "").lower(),
+            )
+            for item in items
+        )
+        measurements[path_name]["returned_jobs_for_semantics"] = len(items)
+        measurements[path_name]["matched_jobs_for_semantics"] = int(first_page["total"])
+
+    unchanged_replay: dict[str, Any] = {}
+    for path_name, persist in paths.items():
+        samples = []
+        for _ in range(iterations):
+            with _measure_sqlite(sqlite_store) as metrics:
+                persist()
+            samples.append(metrics)
+        unchanged_replay[path_name] = _summarize_runs(samples)
+
+    delta_metrics = measurements["atomic_worker_stage_delta"]
+    compatibility_metrics = measurements["full_snapshot_compatibility"]
+    measurements["result_semantics"] = {
+        "changed_result_mutation_volume_per_write": job_count,
+        "measured_writes_per_path": iterations,
+        "unchanged_replay_measured_separately": True,
+        "atomic_worker_stage_delta": {
+            "matched_jobs": delta_metrics.pop("matched_jobs_for_semantics"),
+            "returned_jobs": delta_metrics.pop("returned_jobs_for_semantics"),
+        },
+        "full_snapshot_compatibility": {
+            "matched_jobs": compatibility_metrics.pop("matched_jobs_for_semantics"),
+            "returned_jobs": compatibility_metrics.pop("returned_jobs_for_semantics"),
+        },
+        "read_model_projection_matches": semantic_rows["atomic_worker_stage_delta"]
+        == semantic_rows["full_snapshot_compatibility"],
+    }
+    valid_counts = all(
+        result["matched_jobs"] == job_count and result["returned_jobs"] == job_count
+        for result in measurements["result_semantics"].values()
+        if isinstance(result, dict)
+    )
+    if not valid_counts or not measurements["result_semantics"]["read_model_projection_matches"]:
+        raise AssertionError(f"snapshot path result semantics differ: {measurements['result_semantics']}")
+    measurements["unchanged_replay"] = unchanged_replay
+    return measurements
 
 
 class _MockLlmServer(ThreadingHTTPServer):
@@ -586,7 +871,7 @@ class _MockLlmHandler(BaseHTTPRequestHandler):
         return
 
 
-def _benchmark_llm_transport(*, calls_per_stage: int, iterations: int) -> dict[str, Any]:
+def _benchmark_llm_transport(*, calls_per_stage: int, warmups: int, iterations: int) -> dict[str, Any]:
     import httpx
     from fitcv import ai_score, enrich, llm_runtime, runtime_routing
     from fitcv.cv_workflow import runtime as cv_workflow_runtime
@@ -673,7 +958,7 @@ def _benchmark_llm_transport(*, calls_per_stage: int, iterations: int) -> dict[s
             tcp_accepted_runs: list[int] = []
             http_reqs_runs: list[int] = []
 
-            for _ in range(iterations):
+            for sample_index in range(warmups + iterations):
                 llm_runtime.close_ranking_transport_pool()
                 counter = {"created": 0, "closed": 0}
                 start_tcp = server.accepted_tcp_connections
@@ -729,17 +1014,20 @@ def _benchmark_llm_transport(*, calls_per_stage: int, iterations: int) -> dict[s
                             )
                             assert res.get("text")
                 finally:
-                    latencies.append((time.perf_counter() - started) * 1000.0)
+                    elapsed_ms = (time.perf_counter() - started) * 1000.0
                     _cur, peak = tracemalloc.get_traced_memory()
                     tracemalloc.stop()
-                    peaks.append(peak)
+                    if sample_index >= warmups:
+                        latencies.append(elapsed_ms)
+                        peaks.append(peak)
                     llm_runtime.close_ranking_transport_pool()
                     httpx.Client = original_client_cls  # type: ignore[misc]
 
-                clients_created_runs.append(counter["created"])
-                clients_closed_runs.append(counter["closed"])
-                tcp_accepted_runs.append(server.accepted_tcp_connections - start_tcp)
-                http_reqs_runs.append(server.requests_received - start_reqs)
+                if sample_index >= warmups:
+                    clients_created_runs.append(counter["created"])
+                    clients_closed_runs.append(counter["closed"])
+                    tcp_accepted_runs.append(server.accepted_tcp_connections - start_tcp)
+                    http_reqs_runs.append(server.requests_received - start_reqs)
 
             stage_results[stage_name] = {
                 "measured": True,
@@ -771,9 +1059,9 @@ def _benchmark_llm_transport(*, calls_per_stage: int, iterations: int) -> dict[s
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Control-plane operational overhead baseline benchmark.")
-    parser.add_argument("--sizes", default="50,250,1000", help="Comma-separated run job counts.")
-    parser.add_argument("--warmups", type=int, default=1)
-    parser.add_argument("--iterations", type=int, default=5)
+    parser.add_argument("--sizes", default="100,500,2000", help="Comma-separated run job counts (default preserves the recorded workload).")
+    parser.add_argument("--warmups", type=int, default=2)
+    parser.add_argument("--iterations", type=int, default=10)
     parser.add_argument("--pdf-blob-bytes", type=int, default=8192)
     parser.add_argument("--cv-jobs-per-run", type=int, default=10)
     parser.add_argument("--console-events", type=int, default=500)
@@ -787,6 +1075,8 @@ def main() -> None:
     run_sizes = [int(v.strip()) for v in args.sizes.split(",") if v.strip()]
     if not run_sizes or any(s < 1 for s in run_sizes):
         parser.error("--sizes must contain positive integers")
+    if 500 not in run_sizes:
+        parser.error("--sizes must include 500 for the controlled stage-delta/full-snapshot comparison")
     if args.warmups < 0 or args.iterations < 1:
         parser.error("--warmups must be >= 0 and --iterations >= 1")
 
@@ -823,6 +1113,7 @@ def main() -> None:
         "limitations": [
             "stdlib sqlite3 does not expose C-level B-tree rows/pages scanned prior to WHERE filtering; sqlite_rows_returned and sqlite_payload_bytes_returned measure rows and column payloads materialized across cursor fetch calls.",
             "LLM transport benchmark uses a local loopback ThreadingHTTPServer with instant mock JSON responses; measured latency reflects client/transport/runtime overhead and excludes remote provider inference time.",
+            "Polling cadence, end-to-end CV generation, retry behavior, and cold-cache behavior are unavailable in this local seeded benchmark and are not measured.",
         ],
     }
 
@@ -916,6 +1207,14 @@ def main() -> None:
                 list_samples.append(m)
             report["storage_reads"]["get_run_detail_largest"] = _summarize_runs(detail_samples)
             report["storage_reads"]["list_runs_50"] = _summarize_runs(list_samples)
+            report["storage_reads"]["ranking_reuse_lookup_batched"] = _benchmark_ranking_reuse_batches(
+                sqlite_store,
+                source_run_id=largest_run_id,
+                unique_count=max(120, min(max(run_sizes), 250)),
+                batch_sizes=(50, 100, 200),
+                warmups=args.warmups,
+                iterations=args.iterations,
+            )
 
             # 4. Storage writes: update_run_status and persist_pipeline_snapshot
             medium_size = run_sizes[min(1, len(run_sizes) - 1)]
@@ -967,9 +1266,18 @@ def main() -> None:
             report["storage_writes"][f"update_run_status_size_{medium_size}"] = _summarize_runs(status_samples)
             report["storage_writes"][f"persist_pipeline_snapshot_size_{medium_size}"] = _summarize_runs(snapshot_samples)
 
+            report["storage_writes"]["controlled_500_job_snapshot_paths"] = _benchmark_snapshot_paths(
+                sqlite_store,
+                run_id=seed_info["snapshot_run_id"],
+                job_count=500,
+                warmups=args.warmups,
+                iterations=args.iterations,
+            )
+
         # 5. LLM transport benchmark
         report["llm_transport"] = _benchmark_llm_transport(
             calls_per_stage=args.llm_calls_per_stage,
+            warmups=args.warmups,
             iterations=args.iterations,
         )
     finally:

@@ -96,6 +96,51 @@ one-page acceptance; `submission_clearance` remains `blocked` until generation,
 PDF, and review conditions all pass. The external converter contract is disabled
 until its revisions and reproducibility evidence are pinned.
 
+For reused CVs (`cv_generation_reuse_status = "reused_exact_match"`):
+
+- Stored PDF artifacts with a verified `render_proof` matching content checksum,
+  PDF byte integrity, and current renderer identity follow the fast path without
+  rerendering.
+- If stored PDF bytes are missing or corrupt, or the proof is missing,
+  mismatched, or from an obsolete renderer identity, `run_pipeline` routes the
+  exact reused Markdown through the canonical renderer
+  (`render_cv_native_acceptance(..., markdown_native=True)`) and verifies the
+  newly produced proof.
+- Durable publication of the verified PDF bytes, render proof, and run-scoped
+  `cv_versions` association is required before reporting `generated`/`accepted`
+  or `submission_clearance = "eligible"`.
+- On canonical rerender or durable PDF persistence failure for a reused CV, the
+  validated Markdown remains available as a reviewable draft with
+  `generation_status = "pdf_failed"`, `pdf_status = "failed"`, and
+  `submission_clearance = "blocked"`, bounded diagnostics (`pdf_error_code`,
+  `pdf_error_message`) are recorded, and any stale PDF on the source record is
+  detached from current/downloadable/submittable state (`detach_stale_cv_pdf`)
+  while preserving historical `pdf_content_blob` bytes where supported.
+
+### Bounded CV Preparation and Generation Scheduling
+
+`cv_generation` resolves `stage_runtime.cv_generation.concurrency` (default `1`)
+into `effective_concurrency = min(max(configured_concurrency, 1), candidate_count)`.
+When `candidate_count > 0`, `run_pipeline` streams per-job preparation (handoff
+and eligibility checks, evidence retrieval, work-item construction, and optional
+reuse fingerprint calculation) into a bounded producer-consumer generation
+scheduler instead of blocking on an all-items preparation barrier:
+
+- in-flight preparation workers are bounded by `effective_concurrency`
+- in-flight generation workers are bounded by `effective_concurrency`
+- combined in-flight preparation plus queued prepared items waiting for a
+  generation slot are bounded by `effective_concurrency`, applying backpressure so
+  excess candidates do not prepare or accumulate unbounded state when generation
+  slots are occupied
+- prepared items admit in earliest input order among ready buffered items, and
+  completed runtime/settlement buffers flush into `cv_results` and
+  `cv_generation_debug_records` in deterministic input order as contiguous
+  prefixes settle
+- `store_cv_version`, reuse lookups, item settlement, and cooperative
+  `cancellation_check` handling stay on the single coordinator thread to
+  preserve per-job failure isolation, existing artifact publication, and
+  single-writer SQLite safety
+
 ## Candidate Evidence Projection
 
 CV analysis converges every immutable Candidate Profile revision before retrieval:
@@ -441,6 +486,17 @@ New failures emit typed diagnostics with a stable `code`, `category`, `severity`
 Validation failures that have usable structured or Markdown drafts are stored separately as quarantined validation drafts. Quarantine is retry/debug context only: it is excluded from accepted CV lists, downloads, exports, review approval, and reuse cache hits. A retry creates a new linked attempt and leaves the original quarantine immutable.
 
 Stage 7 reuse/checkpoint compatibility includes validation-policy, diagnostic-schema, section-policy, and skill-provenance versions. Affected generation/validation work is invalidated without invalidating compatible Stage 6 ranking work.
+
+### Indexed Stage-Result Reuse
+
+Ranking AI scoring (`ranking_ai_score`) and CV generation (`cv_generation`) reuse prior eligible results through bounded indexed SQLite lookups (`stage_reuse_entries` via `ix_stage_reuse_entries_lookup`, and `cv_versions` via `ix_cv_versions_reuse_fingerprint`) rather than scanning historical run exports or ineligible records:
+
+- Reuse requires an exact match across all five authoritative identity dimensions enforced by `fitcv.reuse_law_engine` (`build_indexed_reuse_key` / `verify_indexed_reuse_candidate`): `input_fingerprint`, `candidate_identity`, `config_fingerprint`, `policy_fingerprint`, and eligible `scope` (`succeeded_only` vs `succeeded_or_checkpointed`).
+- Missing, null, empty, or mismatched values on any identity dimension remain a cache miss and fall through to fresh computation.
+- Ineligible historical or legacy records—including failed, cancelled, running, `review_required`, `not_validated`, `submission_clearance != 'eligible'`, quarantined drafts, empty Markdown, or legacy rows lacking complete identity fingerprints—are excluded as cache misses while preserving read compatibility.
+- When `cv_generation` hits an eligible indexed `cv_versions` record (`generation_status = 'generated'`, `submission_clearance = 'eligible'`, verified content/identity, and `cv.workflow.regenerate` is not set), `run_pipeline` consumes the stored validated Markdown (and verified PDF/render proof on the fast path, or canonical rerender on stale/missing proof) with zero new workflow or LLM invocations and records `cv_generation_reuse_status = "reused_exact_match"` on the new run-scoped `cv_versions` row.
+- **Bounded CV Reuse Scanning & Cap Handling**: `lookup_reusable_cv_versions_with_status` filters by candidate identity, config/policy fingerprints, scope, and legacy compatibility (`source_profile_revision`, `source_settings_revision`, `reuse_identity`, missing `pipeline_runs` link) across ordered keyset pages (`page_size`, default `100`) without hydrating `cv_markdown` or `pdf_content_blob` during scan. If an explicit `max_scan_rows` cap stops scanning before source exhaustion without filling the requested matches, lookup returns `lookup_status = "incomplete"` (`scan_cap_reached = True`, `source_exhausted = False`), and `run_pipeline` records a bounded `lookup_incomplete` failure instead of misclassifying the bounded scan as a cache miss or falling back to fresh `run_cv_workflow`.
+- **Batched Ranking Reuse Budget**: `_IndexedRankingReuseMapping` resolves `N` unique `ranking_ai_score` fingerprints in bounded batches (`reuse.ranking.batch_size` = `B`, default `100`) over one read-only SQLite connection (`<= ceil(N/B)` indexed `stage_reuse_entries` queries plus `RANKING_REUSE_FIXED_QUERY_OVERHEAD = 1` fixed table-discovery query), retaining all five identity checks and zero-DB-op bounded snapshot fallback for unresolved fingerprints (rejecting stale or cross-candidate snapshot rows).
 
 ## Execution Modes
 

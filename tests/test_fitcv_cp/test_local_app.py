@@ -616,7 +616,7 @@ def test_second_launch_opens_existing_url_and_exits(tmp_path: Path) -> None:
     ), patch.object(local_app, "_bundle_root", return_value=tmp_path), patch.object(
         local_app.os, "chdir"
     ), patch.object(
-        local_app, "ensure_control_plane_database", ensure_database
+        local_app, "startup_control_plane_database", ensure_database
     ), patch.object(
         local_app, "migrate_packaged_local_integration_state"
     ), patch.object(local_app.webbrowser, "open") as browser_open:
@@ -659,15 +659,19 @@ def test_first_launch_runs_uvicorn_on_prebound_socket(tmp_path: Path) -> None:
     server.run.side_effect = lambda **_kwargs: browser_opened.wait(timeout=2.0)
     executor = MagicMock()
     tray = MagicMock()
-    startup_database = MagicMock()
+    startup_events: list[str] = []
+    startup_database = MagicMock(side_effect=lambda *_args: startup_events.append("startup"))
     migrate_state = MagicMock()
+    migrate_state.side_effect = lambda *_args: startup_events.append("local_migration")
     uvicorn_module = types.ModuleType("uvicorn")
     uvicorn_module.Config = MagicMock(return_value="config")
     uvicorn_module.Server = MagicMock(return_value=server)
     main_module = types.ModuleType("fitcv_cp.main")
     main_module.build_app = MagicMock(return_value=application)
     reconciler_module = types.ModuleType("fitcv_cp.reconciler")
-    reconciler_module.reconcile_abandoned_attempts = MagicMock()
+    reconciler_module.reconcile_abandoned_attempts = MagicMock(
+        side_effect=lambda *_args: startup_events.append("reconcile")
+    )
 
     with patch.dict(
         "sys.modules",
@@ -689,7 +693,7 @@ def test_first_launch_runs_uvicorn_on_prebound_socket(tmp_path: Path) -> None:
     ), patch.object(local_app, "get_local_job_executor", return_value=executor), patch.object(
         local_app, "WindowsTray", return_value=tray
     ), patch.object(
-        local_app, "ensure_control_plane_database", startup_database
+        local_app, "startup_control_plane_database", startup_database
     ), patch.object(local_app, "migrate_packaged_local_integration_state", migrate_state
     ), patch.object(
         local_app.webbrowser, "open", side_effect=lambda _url: browser_opened.set()
@@ -697,6 +701,7 @@ def test_first_launch_runs_uvicorn_on_prebound_socket(tmp_path: Path) -> None:
         result = local_app.main()
 
     assert result == 0
+    assert startup_events == ["startup", "local_migration", "reconcile"]
     startup_database.assert_called_once_with(paths.sqlite_path, paths.candidate_profile_path)
     migrate_state.assert_called_once_with(paths)
     probe_ready.assert_called_once_with("127.0.0.1", 23456, "/healthz", timeout=0.5)
@@ -924,14 +929,26 @@ def test_first_launch_waits_for_http_readiness_before_publishing_url_and_opening
     monkeypatch.setattr(local_app, "_WindowsMutex", lambda _name: mutex)
     monkeypatch.setattr(local_app, "_bundle_root", lambda: tmp_path)
     monkeypatch.setattr(local_app.os, "chdir", lambda _path: None)
-    monkeypatch.setattr(local_app, "ensure_control_plane_database", lambda *_args: None)
-    monkeypatch.setattr(local_app, "migrate_packaged_local_integration_state", lambda _paths: None)
+    monkeypatch.setattr(
+        local_app,
+        "startup_control_plane_database",
+        lambda *_args: events.append("startup"),
+    )
+    monkeypatch.setattr(
+        local_app,
+        "migrate_packaged_local_integration_state",
+        lambda _paths: events.append("local_migration"),
+    )
     monkeypatch.setattr(local_app, "get_local_job_executor", lambda: executor)
     monkeypatch.setattr(local_app, "WindowsTray", lambda **_kwargs: tray)
     monkeypatch.setattr(local_app, "_write_runtime_metadata", record_write_metadata)
     monkeypatch.setattr(local_app.webbrowser, "open", record_browser_open)
     monkeypatch.setattr(main_module, "build_app", lambda: test_app)
-    monkeypatch.setattr(reconciler_module, "reconcile_abandoned_attempts", lambda _store: None)
+    monkeypatch.setattr(
+        reconciler_module,
+        "reconcile_abandoned_attempts",
+        lambda _store: events.append("reconcile"),
+    )
 
     result_holder: list[object] = []
 
@@ -946,6 +963,7 @@ def test_first_launch_waits_for_http_readiness_before_publishing_url_and_opening
 
     try:
         assert lifespan_entered.wait(timeout=5.0), "server never entered lifespan startup"
+        assert events[:3] == ["startup", "local_migration", "reconcile"]
         assert not metadata_path.exists(), "runtime metadata published before HTTP readiness"
         assert browser_urls == [], "browser opened before HTTP readiness"
 
@@ -1081,7 +1099,7 @@ def test_first_launch_does_not_publish_metadata_or_open_browser_when_lifespan_fa
     monkeypatch.setattr(local_app, "_WindowsMutex", lambda _name: mutex)
     monkeypatch.setattr(local_app, "_bundle_root", lambda: tmp_path)
     monkeypatch.setattr(local_app.os, "chdir", lambda _path: None)
-    monkeypatch.setattr(local_app, "ensure_control_plane_database", lambda *_args: None)
+    monkeypatch.setattr(local_app, "startup_control_plane_database", lambda *_args: None)
     monkeypatch.setattr(local_app, "migrate_packaged_local_integration_state", lambda _paths: None)
     monkeypatch.setattr(local_app, "get_local_job_executor", lambda: executor)
     monkeypatch.setattr(local_app, "WindowsTray", lambda **_kwargs: tray)

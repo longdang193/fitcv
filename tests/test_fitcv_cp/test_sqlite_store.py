@@ -558,6 +558,8 @@ def test_control_plane_schema_initializes_normalized_tables_and_foreign_keys() -
             "run_stage_executions",
             "run_jobs",
             "run_job_stage_results",
+            "run_job_result_aggregates",
+            "run_job_result_contributions",
             "cv_versions",
             "cv_evaluations",
             "cv_review_events",
@@ -576,7 +578,7 @@ def test_control_plane_schema_initializes_normalized_tables_and_foreign_keys() -
             "scan_outputs",
             "run_scan_inputs",
         } <= tables
-        assert sqlite_store.CONTROL_PLANE_SCHEMA_VERSION == 10
+        assert sqlite_store.CONTROL_PLANE_SCHEMA_VERSION == 12
         assert conn.execute("PRAGMA user_version").fetchone()[0] == sqlite_store.CONTROL_PLANE_SCHEMA_VERSION
         assert any(row[2] == "pipeline_runs" and row[6] == "CASCADE" for row in conn.execute("PRAGMA foreign_key_list(run_inputs)"))
         assert any(row[2] == "candidate_profiles" and row[6] == "RESTRICT" for row in conn.execute("PRAGMA foreign_key_list(candidate_profile_revisions)"))
@@ -601,7 +603,7 @@ def test_concurrent_startup_converges_on_one_initialized_database(tmp_path: Path
     }
 
     def bootstrap() -> None:
-        sqlite_store.ensure_control_plane_database(
+        sqlite_store.startup_control_plane_database(
             database_path,
             tmp_path / "missing-profile.yaml",
             synonym_paths=synonym_paths,
@@ -2888,6 +2890,80 @@ def test_initialize_control_plane_database_seeds_active_synonym_bundle_and_defau
     }
 
 
+def test_control_plane_startup_preserves_candidate_profile_referenced_by_run_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile_path = tmp_path / "candidate_profile.yaml"
+    profile_path.write_text(
+        "experiences: []\nskills: []\nprojects: []\nachievements: []\npreferences: {}\n",
+        encoding="utf-8",
+    )
+    database_path = tmp_path / "fitcv.sqlite3"
+    monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(database_path))
+    sqlite_store.initialize_control_plane_database(database_path, profile_path)
+    run = _make_run("run-with-profile-input")
+    sqlite_store.insert_run(run, database_path=database_path)
+
+    with sqlite3.connect(database_path) as connection:
+        profile_id, profile_name, revision_id, revision, checksum, schema_version, profile_json = connection.execute(
+            """SELECT p.candidate_profile_id, p.profile_name, r.profile_revision_id,
+                      r.revision, r.checksum, r.schema_revision, r.profile_json
+               FROM candidate_profiles p
+               JOIN candidate_profile_revisions r USING (candidate_profile_id)
+               WHERE p.is_default = 1"""
+        ).fetchone()
+        connection.execute(
+            """INSERT INTO run_inputs (
+                   run_id, original_filename, media_type, byte_length, sha256,
+                   record_count, jobs_snapshot_json, jobs_manifest_json,
+                   candidate_profile_id, candidate_profile_revision_id,
+                   candidate_profile_revision, candidate_profile_schema_version,
+                   candidate_profile_checksum, candidate_profile_name,
+                   candidate_profile_json, settings_revision, settings_snapshot_json,
+                   created_at
+               ) VALUES (?, 'jobs.json', 'application/json', 2, 'sha256', 0, '[]', '{}',
+                         ?, ?, ?, ?, ?, ?, ?, 'settings', '{}', 'now')""",
+            (
+                run.run_id, profile_id, revision_id, revision, schema_version,
+                checksum, profile_name, profile_json,
+            ),
+        )
+        connection.commit()
+
+    sqlite_store.startup_control_plane_database(database_path, profile_path)
+
+    with sqlite3.connect(database_path) as connection:
+        assert connection.execute(
+            "SELECT candidate_profile_revision_id FROM run_inputs WHERE run_id = ?",
+            (run.run_id,),
+        ).fetchone() == (revision_id,)
+
+
+def test_schema_v9_migration_adds_projection_columns_before_score_index(tmp_path: Path) -> None:
+    database_path = tmp_path / "fitcv-v9.sqlite3"
+    sqlite_store.initialize_control_plane_database(
+        database_path, tmp_path / "missing-profile.yaml"
+    )
+    with sqlite_store._sqlite_connection(database_path) as connection:
+        connection.execute("DROP INDEX ix_run_jobs_score_sort")
+        connection.execute("ALTER TABLE run_jobs DROP COLUMN ai_score")
+        connection.execute("PRAGMA user_version = 9")
+        connection.commit()
+
+    sqlite_store.initialize_control_plane_database(
+        database_path, tmp_path / "missing-profile.yaml"
+    )
+
+    with sqlite_store._sqlite_connection(database_path, read_only=True) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == sqlite_store.CONTROL_PLANE_SCHEMA_VERSION
+        assert "ai_score" in {
+            str(row[1]) for row in connection.execute("PRAGMA table_info(run_jobs)")
+        }
+        assert connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_run_jobs_score_sort'"
+        ).fetchone() is not None
+
+
 def test_invalid_synonym_draft_preserves_active_bundle(tmp_path: Path) -> None:
     database_path = tmp_path / "fitcv.sqlite3"
     with sqlite3.connect(database_path) as connection:
@@ -3029,6 +3105,59 @@ def test_ensure_control_plane_database_does_not_rewrite_taxonomy_mirrors(tmp_pat
         sqlite_store.ensure_control_plane_database(database_path, candidate_profile_path)
 
     repair_mock.assert_not_called()
+
+
+def test_control_plane_startup_recovers_global_journals_once(tmp_path: Path) -> None:
+    database_path = tmp_path / "startup.sqlite3"
+    profile_path = tmp_path / "missing-profile.yaml"
+    sqlite_store.initialize_control_plane_database(database_path, profile_path)
+    with sqlite3.connect(database_path) as connection:
+        connection.execute("PRAGMA journal_mode=DELETE")
+
+    with patch.object(sqlite_store, "recover_all_process_event_journals") as recover_all:
+        sqlite_store.startup_control_plane_database(database_path, profile_path)
+        sqlite_store.startup_control_plane_database(database_path, profile_path)
+
+    recover_all.assert_called_once_with()
+    with sqlite3.connect(database_path) as connection:
+        assert connection.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+
+
+def test_ordinary_database_compatibility_check_skips_global_recovery_and_setup(
+    tmp_path: Path,
+) -> None:
+    database_path = tmp_path / "compatibility.sqlite3"
+    profile_path = tmp_path / "missing-profile.yaml"
+    sqlite_store.initialize_control_plane_database(database_path, profile_path)
+
+    with patch.object(sqlite_store, "recover_all_process_event_journals") as recover_all, patch.object(
+        sqlite_store, "_ensure_process_event_tables"
+    ) as ensure_event_tables:
+        sqlite_store.ensure_control_plane_database(database_path, profile_path)
+
+    recover_all.assert_not_called()
+    ensure_event_tables.assert_not_called()
+
+
+def test_compatibility_check_requires_explicit_database_initialization(tmp_path: Path) -> None:
+    database_path = tmp_path / "not-initialized.sqlite3"
+
+    with pytest.raises(FileNotFoundError, match="startup_control_plane_database"):
+        sqlite_store.ensure_control_plane_database(
+            database_path,
+            tmp_path / "missing-profile.yaml",
+        )
+
+    assert not database_path.exists()
+
+
+def test_sqlite_write_connection_does_not_configure_wal_per_operation(tmp_path: Path) -> None:
+    database_path = tmp_path / "ordinary-connection.sqlite3"
+
+    with sqlite_store._sqlite_connection(database_path) as connection:
+        mode = connection.execute("PRAGMA journal_mode").fetchone()[0]
+
+    assert str(mode).lower() == "delete"
 
 @pytest.mark.parametrize("failure_call", [1, 2, 3])
 def test_repair_active_synonym_policy_mirrors_recovers_after_each_replace_failure(
@@ -4504,7 +4633,7 @@ def test_query_runs_is_read_only_after_schema_initialization(monkeypatch: pytest
 
 def test_ordinary_control_plane_reads_are_write_free(monkeypatch: pytest.MonkeyPatch) -> None:
     database_path = Path(os.environ["FITCV_CP_SQLITE_PATH"])
-    sqlite_store.ensure_control_plane_database(database_path, database_path.with_name("missing-profile.yaml"))
+    sqlite_store.startup_control_plane_database(database_path, database_path.with_name("missing-profile.yaml"))
     statements: list[str] = []
     original_connect = sqlite_store.sqlite3.connect
 
@@ -4946,7 +5075,7 @@ def test_process_event_retry_runs_on_subsequent_append_and_startup(
     )
     sqlite_store.append_process_event(startup_event)
     monkeypatch.setattr(sqlite_store, "_insert_process_event", original_insert)
-    sqlite_store.ensure_control_plane_database(
+    sqlite_store.startup_control_plane_database(
         Path(sqlite_store._local_sqlite_path()), tmp_path / "missing-profile.yaml"
     )
     assert list(sqlite_store._process_event_journal_dir("pipeline", "startup-recovery").glob("*.json")) == []
@@ -5033,7 +5162,9 @@ def test_terminal_run_settlement_retries_pending_process_event_journal(
     ]
 
 
-def test_run_job_pages_return_unfiltered_full_population_cv_outcomes() -> None:
+def test_run_job_pages_return_unfiltered_full_population_cv_outcomes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     run_id = "run-cv-outcome-totals"
     job_ids = _create_normalized_run_with_jobs(
         run_id, [{"title": f"Job {index}"} for index in range(9)]
@@ -5067,6 +5198,9 @@ def test_run_job_pages_return_unfiltered_full_population_cv_outcomes() -> None:
             "VALUES (?, ?, ?, '{}')",
             [(job_ids[index], stage_id, status) for index, stage_id, status in result_rows],
         )
+        sqlite_store._refresh_run_job_result_aggregates_in_conn(
+            conn, run_id, run_job_ids=job_ids
+        )
         conn.commit()
 
     expected = {
@@ -5082,6 +5216,13 @@ def test_run_job_pages_return_unfiltered_full_population_cv_outcomes() -> None:
         "analysis_only": 1,
         "running": 1,
     }
+    monkeypatch.setattr(
+        sqlite_store,
+        "_cv_outcome_totals_sql",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("maintained CV outcome aggregate should serve valid reads")
+        ),
+    )
     unfiltered = sqlite_store.query_run_jobs(run_id, page_size=10)
     filtered = sqlite_store.query_run_jobs(
         run_id, page_size=10, search="no matching job", stage="ranking", result_bucket="rejected"
@@ -5090,6 +5231,14 @@ def test_run_job_pages_return_unfiltered_full_population_cv_outcomes() -> None:
     assert unfiltered["cv_outcomes"] == expected
     assert filtered["items"] == []
     assert filtered["cv_outcomes"] == expected
+    from fastapi.testclient import TestClient
+    from fitcv_cp.app import create_app
+
+    response = TestClient(create_app(redis_url="redis://localhost:6379/0")).get(
+        f"/runs/{run_id}/jobs?page=1&page_size=10&sort=title_asc"
+    )
+    assert response.status_code == 200
+    assert response.json()["meta"]["cv_outcomes"] == expected
 
 
 def test_paged_job_listing_uses_cv_hints_without_draft_inventory_scan(
@@ -6831,6 +6980,179 @@ def test_persist_pipeline_snapshot_maps_stage_aliases_and_job_outcomes() -> None
     assert ("ranking", "skipped") in rows
 
 
+def test_stage_delta_falls_back_to_full_reconciliation_and_replay_is_idempotent() -> None:
+    run_id = "run-stage-delta-reconcile"
+    run_job_id = _create_normalized_run_with_jobs(
+        run_id, [{"title": "Analyst", "job_url": "https://example.com/reconcile"}]
+    )[0]
+    summary = {
+        "total_jobs": 1,
+        "completed_stages": [],
+        "stage_transition_artifacts": {"stages": {}},
+        "export_results": [{
+            "job_url": "https://example.com/reconcile",
+            "job_outcome": {
+                "job_key": "input:0",
+                "stage": "ranking",
+                "outcome": "accepted",
+                "reason_code": "eligible",
+            },
+        }],
+    }
+    now = datetime.datetime(2026, 7, 20, 12, tzinfo=datetime.timezone.utc)
+    sqlite_store.persist_pipeline_snapshot(
+        run_id, summary, run_status=RunStatus.RUNNING, snapshot_at=now, stage_delta=True
+    )
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+        before = conn.execute(
+            "SELECT job_result_revision FROM pipeline_runs WHERE run_id=?", (run_id,)
+        ).fetchone()[0]
+        conn.execute("DELETE FROM run_stage_executions WHERE run_id=? AND stage_id='ranking'", (run_id,))
+        conn.execute("DELETE FROM run_job_result_contributions WHERE run_job_id=?", (run_job_id,))
+        conn.execute(
+            "DELETE FROM run_job_stage_results WHERE run_job_id=? AND stage_id='ranking'", (run_job_id,)
+        )
+
+    sqlite_store.persist_pipeline_snapshot(
+        run_id, summary, run_status=RunStatus.RUNNING, snapshot_at=now, stage_delta=True
+    )
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+        repaired_row_revision = conn.execute(
+            "SELECT row_revision FROM run_job_stage_results WHERE run_job_id=? AND stage_id='ranking'",
+            (run_job_id,),
+        ).fetchone()[0]
+    sqlite_store.persist_pipeline_snapshot(
+        run_id, summary, run_status=RunStatus.RUNNING, snapshot_at=now, stage_delta=True
+    )
+
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+        stage_exists = conn.execute(
+            "SELECT 1 FROM run_stage_executions WHERE run_id=? AND stage_id='ranking'", (run_id,)
+        ).fetchone()
+        result = conn.execute(
+            "SELECT status, row_revision FROM run_job_stage_results WHERE run_job_id=? AND stage_id='ranking'",
+            (run_job_id,),
+        ).fetchone()
+        aggregate = conn.execute(
+            "SELECT job_result_revision FROM pipeline_runs WHERE run_id=?", (run_id,)
+        ).fetchone()[0]
+        contribution_count = conn.execute(
+            "SELECT COUNT(*) FROM run_job_result_contributions WHERE run_id=?", (run_id,)
+        ).fetchone()[0]
+    assert stage_exists is not None
+    assert tuple(result) == ("passed", 1)
+    assert result[1] == repaired_row_revision
+    assert aggregate == before
+    assert contribution_count == 1
+
+
+def test_full_snapshot_cancellation_replay_preserves_result_revision() -> None:
+    run_id = "run-full-snapshot-cancel-replay"
+    _create_normalized_run_with_jobs(
+        run_id,
+        [
+            {"title": "Analyst", "job_url": "https://example.com/cancel-1"},
+            {"title": "Engineer", "job_url": "https://example.com/cancel-2"},
+        ],
+    )
+    now = datetime.datetime(2026, 7, 20, 12, tzinfo=datetime.timezone.utc)
+    summary = {"total_jobs": 2, "completed_stages": [], "export_results": []}
+    sqlite_store.persist_pipeline_snapshot(
+        run_id, summary, run_status=RunStatus.CANCELLED, snapshot_at=now
+    )
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+        first_revision = conn.execute(
+            "SELECT job_result_revision FROM pipeline_runs WHERE run_id=?", (run_id,)
+        ).fetchone()[0]
+    sqlite_store.persist_pipeline_snapshot(
+        run_id, summary, run_status=RunStatus.CANCELLED, snapshot_at=now
+    )
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+        cancelled_count = conn.execute(
+            "SELECT COUNT(*) FROM run_job_stage_results r JOIN run_jobs j ON j.run_job_id=r.run_job_id "
+            "WHERE j.run_id=? AND r.status='skipped' AND r.outcome_code='run_cancelled'",
+            (run_id,),
+        ).fetchone()[0]
+        revision = conn.execute(
+            "SELECT job_result_revision FROM pipeline_runs WHERE run_id=?", (run_id,)
+        ).fetchone()[0]
+        contributions = conn.execute(
+            "SELECT COUNT(*) FROM run_job_result_contributions WHERE run_id=?", (run_id,)
+        ).fetchone()[0]
+    assert cancelled_count > 0
+    assert contributions == 2
+    assert revision == first_revision
+
+
+def test_full_snapshot_transition_retries_atomically_and_resumes() -> None:
+    run_id = "run-full-snapshot-transition-retry"
+    _create_normalized_run_with_jobs(
+        run_id, [{"title": "Analyst", "job_url": "https://example.com/retry"}]
+    )
+    summary = {
+        "total_jobs": 1,
+        "completed_stages": [],
+        "export_results": [{
+            "job_url": "https://example.com/retry",
+            "job_outcome": {
+                "job_key": "input:0",
+                "stage": "ranking",
+                "outcome": "passed",
+            },
+        }],
+    }
+    checkpoint = {
+        "checkpoint_status": "queued_for_continue",
+        "next_stage": "ranking",
+        "last_completed_stage": "shortlist",
+        "completed_stages": ["enrich", "shortlist"],
+        "checkpoint_payload_json": json.dumps({"remaining_ids": ["job-0"]}),
+    }
+    transition = {
+        "status": RunStatus.AWAITING_CONTINUE,
+        "snapshot_summary": summary,
+        "snapshot_stage_delta": False,
+        "snapshot_status": RunStatus.AWAITING_CONTINUE,
+        "snapshot_at": datetime.datetime(2026, 7, 20, 12, tzinfo=datetime.timezone.utc),
+        "checkpoint": checkpoint,
+    }
+
+    with patch(
+        "fitcv_cp.sqlite_store._apply_run_status_in_conn",
+        side_effect=RuntimeError("simulated interruption before commit"),
+    ), pytest.raises(RuntimeError, match="simulated interruption"):
+        sqlite_store.commit_run_lifecycle_transition(run_id, **transition)
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM run_job_stage_results WHERE run_job_id IN "
+            "(SELECT run_job_id FROM run_jobs WHERE run_id=?)", (run_id,)
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT backend_status FROM pipeline_runs WHERE run_id=?", (run_id,)
+        ).fetchone()[0] != RunStatus.AWAITING_CONTINUE.value
+
+    sqlite_store.commit_run_lifecycle_transition(run_id, **transition)
+    revision_after_retry = sqlite_store.get_run(run_id).job_result_revision
+    sqlite_store.commit_run_lifecycle_transition(run_id, **transition)
+    assert sqlite_store.get_run(run_id).job_result_revision == revision_after_retry
+
+    sqlite_store.commit_run_lifecycle_transition(
+        run_id,
+        status=RunStatus.RUNNING,
+        checkpoint={
+            "checkpoint_status": None,
+            "next_stage": "ranking",
+            "last_completed_stage": "shortlist",
+            "completed_stages": ["enrich", "shortlist"],
+            "checkpoint_payload_json": None,
+        },
+    )
+    resumed = sqlite_store.get_run(run_id)
+    assert resumed is not None
+    assert resumed.status is RunStatus.RUNNING
+    assert resumed.checkpoint_status is None
+
+
 def test_persist_direct_generation_snapshot_reconciles_disjoint_job_outcomes() -> None:
     run_id = "run-direct-generation-outcomes"
     run_job_ids = _create_normalized_run_with_jobs(
@@ -7986,6 +8308,9 @@ def test_query_run_jobs_sql_selection_matches_legacy_and_bounds_payload_decoding
                     (jid, json.dumps({"skip_is_terminal_rejection": False, "marker": f"EVIDENCE_MARKER_{index:03d}_END"})),
                 )
                 conn.execute("UPDATE run_jobs SET current_stage_id='screening' WHERE run_job_id=?", (jid,))
+        sqlite_store._refresh_run_job_result_aggregates_in_conn(
+            conn, run_id, run_job_ids=run_job_ids
+        )
         conn.commit()
 
     query_cases = [
@@ -8261,50 +8586,278 @@ def test_schema_v9_migrates_to_v10_and_backfills_run_job_query_projections(tmp_p
             os.environ["FITCV_CP_SQLITE_PATH"] = old_env
 
 
-def test_control_plane_startup_preserves_candidate_profile_referenced_by_run_input(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    profile_path = tmp_path / "candidate_profile.yaml"
-    profile_path.write_text(
-        "experiences: []\nskills: []\nprojects: []\nachievements: []\npreferences: {}\n",
-        encoding="utf-8",
+def test_detach_stale_cv_pdf_blocks_download_and_submission_while_retaining_history() -> None:
+    run_job_id = _create_normalized_run_with_jobs("run-detach-stale-pdf", [{"title": "CV Job"}])[0]
+    markdown = b"# Candidate\n## Experience\nBuilt reliable pipelines.\n"
+    stale_pdf = b"%PDF-1.7\nstale-historical-pdf\n%%EOF\n"
+    stale_proof = {
+        "render_status": "pass",
+        "renderer_status": "rendered",
+        "page_count": 1,
+        "page_fit_status": "pass",
+        "artifact_checksum": hashlib.sha256(stale_pdf).hexdigest(),
+        "content_sha256": hashlib.sha256(b"# Different Markdown\n").hexdigest(),
+        "template_sha256": "c" * 64,
+        "render_config_fingerprint": "d" * 64,
+        "renderer_contract_version": "fitcv_native_render_v1",
+        "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
+    }
+    sqlite_store.insert_cv_version_row(
+        {
+            "version_id": "cv-stale-detach-1",
+            "run_job_id": run_job_id,
+            "generation_status": "generated",
+            "submission_clearance": "eligible",
+            "content_blob": markdown,
+            "pdf_status": "generated",
+            "pdf_filename": "stale.pdf",
+            "pdf_media_type": "application/pdf",
+            "pdf_content_blob": stale_pdf,
+            "pdf_content_length": len(stale_pdf),
+            "pdf_content_checksum": hashlib.sha256(stale_pdf).hexdigest(),
+            "quality_warnings_json": json.dumps(
+                {
+                    "artifact_version_id": "cv-stale-detach-1",
+                    "content_checksum": hashlib.sha256(markdown).hexdigest(),
+                    "render_proof": stale_proof,
+                }
+            ),
+        }
     )
-    database_path = tmp_path / "fitcv.sqlite3"
-    monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(database_path))
-    sqlite_store.initialize_control_plane_database(database_path, profile_path)
-    run = _make_run("run-with-profile-input")
-    sqlite_store.insert_run(run, database_path=database_path)
 
-    with sqlite3.connect(database_path) as connection:
-        profile_id, profile_name, revision_id, revision, checksum, schema_version, profile_json = connection.execute(
-            """SELECT p.candidate_profile_id, p.profile_name, r.profile_revision_id,
-                      r.revision, r.checksum, r.schema_revision, r.profile_json
-               FROM candidate_profiles p
-               JOIN candidate_profile_revisions r USING (candidate_profile_id)
-               WHERE p.is_default = 1"""
+    detached = sqlite_store.detach_stale_cv_pdf(
+        "cv-stale-detach-1",
+        reason="pdf_render_proof_mismatch",
+        error_message="PDF proof no longer matches canonical Markdown.",
+    )
+    assert detached is not None
+    assert detached["generation_status"] == "pdf_failed"
+    assert detached["pdf_status"] == "failed"
+    assert detached["submission_clearance"] == "blocked"
+    assert detached["pdf_error_code"] == "pdf_render_proof_mismatch"
+    assert sqlite_store.get_cv_pdf_download("cv-stale-detach-1") is None
+    md_download = sqlite_store.get_cv_download("cv-stale-detach-1")
+    assert md_download is not None and md_download["content"] == markdown
+
+    job_state = sqlite_store.get_run_job("run-detach-stale-pdf", run_job_id)
+    assert job_state["capabilities"]["download_md"] is True
+    assert job_state["capabilities"]["download_pdf"] is False
+    assert job_state["capabilities"]["retry_pdf"] is True
+
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path()), read_only=True) as conn:
+        raw_row = conn.execute(
+            "SELECT pdf_content_blob, pdf_filename, pdf_media_type, submission_clearance, generation_status FROM cv_versions WHERE version_id=?",
+            ("cv-stale-detach-1",),
         ).fetchone()
-        connection.execute(
-            """INSERT INTO run_inputs (
-                   run_id, original_filename, media_type, byte_length, sha256,
-                   record_count, jobs_snapshot_json, jobs_manifest_json,
-                   candidate_profile_id, candidate_profile_revision_id,
-                   candidate_profile_revision, candidate_profile_schema_version,
-                   candidate_profile_checksum, candidate_profile_name,
-                   candidate_profile_json, settings_revision, settings_snapshot_json,
-                   created_at
-               ) VALUES (?, 'jobs.json', 'application/json', 2, 'sha256', 0, '[]', '{}',
-                         ?, ?, ?, ?, ?, ?, ?, 'settings', '{}', 'now')""",
+    assert raw_row is not None
+    assert bytes(raw_row[0]) == stale_pdf
+    assert raw_row[1] is None and raw_row[2] is None
+    assert tuple(raw_row[3:]) == ("blocked", "pdf_failed")
+
+
+def test_lookup_reusable_cv_versions_pages_past_ineligible_and_duplicate_rows_and_marks_incomplete_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fitcv.reuse_law_engine import build_indexed_reuse_envelope, build_indexed_reuse_key
+
+    run_job_id = _create_normalized_run_with_jobs("run-cv-paging", [{"title": "Paging Job"}])[0]
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+        conn.execute("UPDATE pipeline_runs SET backend_status='succeeded' WHERE run_id='run-cv-paging'")
+        conn.commit()
+    eligible_key = build_indexed_reuse_key(
+        stage="cv_generation",
+        input_fingerprint="fp-page-target",
+        candidate_identity="cand-target",
+        config_fingerprint="cfg-target",
+        policy_fingerprint="pol-target",
+        scope="succeeded",
+    )
+    assert eligible_key is not None
+    # Insert 1 older eligible legacy row (no pipeline_runs link for run_id='legacy-run', relies on reuse_identity.scope)
+    # and 7 newer ineligible / duplicate rows spanning multiple pages of page_size=2.
+    large_blob = b"%PDF-1.7\n" + (b"Z" * 16384)
+    legacy_md = b"# Legacy Eligible\n## Summary\nOld eligible CV.\n"
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+        conn.execute(
+            """INSERT INTO cv_versions (
+                version_id, run_id, job_url, generation_status, submission_clearance, generated_at,
+                filename, media_type, content_length, content_checksum, content_blob, cv_markdown,
+                cv_generation_input_fingerprint, source_profile_revision, source_settings_revision,
+                input_snapshot_json, input_checksum, pdf_content_blob, pdf_content_length, pdf_content_checksum
+            ) VALUES (?, ?, ?, 'generated', 'eligible', ?, 'legacy.md', 'text/markdown; charset=utf-8', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
-                run.run_id, profile_id, revision_id, revision, schema_version,
-                checksum, profile_name, profile_json,
+                "cv-eligible-old-legacy",
+                "legacy-unlinked-run",
+                "https://example.com/legacy",
+                "2026-01-01T00:00:00+00:00",
+                len(legacy_md),
+                hashlib.sha256(legacy_md).hexdigest(),
+                legacy_md,
+                legacy_md.decode("utf-8"),
+                "fp-page-target",
+                "cand-target",
+                "cfg-target",
+                json.dumps({"reuse_identity": build_indexed_reuse_envelope(eligible_key)}),
+                eligible_key.reuse_key,
+                large_blob,
+                len(large_blob),
+                hashlib.sha256(large_blob).hexdigest(),
             ),
         )
-        connection.commit()
+        conn.commit()
+    # Also insert a second eligible row for a duplicate fingerprint when limit=2
+    key_dup = build_indexed_reuse_key(
+        stage="cv_generation",
+        input_fingerprint="fp-dup",
+        candidate_identity="cand-target",
+        config_fingerprint="cfg-target",
+        policy_fingerprint="pol-target",
+        scope="succeeded",
+    )
+    assert key_dup is not None
+    for idx in range(3):
+        dup_md = f"# Dup {idx}\n## Summary\nDup.\n".encode("utf-8")
+        with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+            conn.execute(
+                """INSERT INTO cv_versions (
+                    version_id, run_job_id, run_id, ordinal, job_url, generation_status, submission_clearance, generated_at,
+                    filename, media_type, content_length, content_checksum, content_blob, cv_markdown,
+                    cv_generation_input_fingerprint, source_profile_revision, source_settings_revision,
+                    input_snapshot_json, input_checksum
+                ) VALUES (?, ?, 'run-cv-paging', ?, 'https://example.com/dup', 'generated', 'eligible', ?, 'dup.md', 'text/markdown; charset=utf-8', ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    f"cv-dup-{idx}",
+                    run_job_id,
+                    idx + 1,
+                    f"2026-02-01T00:0{idx}:00+00:00",
+                    len(dup_md),
+                    hashlib.sha256(dup_md).hexdigest(),
+                    dup_md,
+                    dup_md.decode("utf-8"),
+                    "fp-dup",
+                    "cand-target",
+                    "cfg-target",
+                    json.dumps({"reuse_identity": build_indexed_reuse_envelope(key_dup)}),
+                    key_dup.reuse_key,
+                ),
+            )
+            conn.commit()
+    # 5 newer ineligible rows for fp-page-target (wrong candidate/config/policy/scope)
+    for idx in range(5):
+        wrong_key = build_indexed_reuse_key(
+            stage="cv_generation",
+            input_fingerprint="fp-page-target",
+            candidate_identity=f"cand-wrong-{idx}",
+            config_fingerprint="cfg-target",
+            policy_fingerprint="pol-target",
+            scope="succeeded",
+        )
+        assert wrong_key is not None
+        wrong_md = b"# Wrong Candidate\n## Summary\nNo.\n"
+        with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+            conn.execute(
+                """INSERT INTO cv_versions (
+                    version_id, run_id, job_url, generation_status, submission_clearance, generated_at,
+                    filename, media_type, content_length, content_checksum, content_blob, cv_markdown,
+                    cv_generation_input_fingerprint, source_profile_revision, source_settings_revision,
+                    input_snapshot_json, input_checksum, pdf_content_blob, pdf_content_length, pdf_content_checksum
+                ) VALUES (?, 'legacy-unlinked-run', 'https://example.com/ineligible', 'generated', 'eligible', ?, 'wrong.md', 'text/markdown; charset=utf-8', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    f"cv-ineligible-{idx}",
+                    f"2026-03-01T00:0{idx}:00+00:00",
+                    len(wrong_md),
+                    hashlib.sha256(wrong_md).hexdigest(),
+                    wrong_md,
+                    wrong_md.decode("utf-8"),
+                    "fp-page-target",
+                    f"cand-wrong-{idx}",
+                    "cfg-target",
+                    json.dumps({"reuse_identity": build_indexed_reuse_envelope(wrong_key)}),
+                    wrong_key.reuse_key,
+                    large_blob,
+                    len(large_blob),
+                    hashlib.sha256(large_blob).hexdigest(),
+                ),
+            )
+            conn.commit()
 
-    sqlite_store.startup_control_plane_database(database_path, profile_path)
+    traced_sql: list[str] = []
+    original_connect = sqlite_store.sqlite3.connect
 
-    with sqlite3.connect(database_path) as connection:
-        assert connection.execute(
-            "SELECT candidate_profile_revision_id FROM run_inputs WHERE run_id = ?",
-            (run.run_id,),
-        ).fetchone() == (revision_id,)
+    def traced_connect(*args: object, **kwargs: object) -> sqlite3.Connection:
+        conn = original_connect(*args, **kwargs)
+        conn.set_trace_callback(traced_sql.append)
+        return conn
+
+    monkeypatch.setattr(sqlite_store.sqlite3, "connect", traced_connect)
+
+    # Even with limit=1 and page_size=2, paging continues past all 5 newer ineligible rows and finds cv-eligible-old-legacy.
+    result = sqlite_store.lookup_reusable_cv_versions_with_status(
+        ["fp-page-target"],
+        limit=1,
+        candidate_identity="cand-target",
+        config_fingerprint="cfg-target",
+        policy_fingerprint="pol-target",
+        source_scope="succeeded_only",
+        require_identity_match=True,
+        page_size=2,
+    )
+    assert result["lookup_status"] == "complete"
+    assert result["scan_cap_reached"] is False
+    assert list(result["matches"]) == ["fp-page-target"]
+    assert result["matches"]["fp-page-target"]["version_id"] == "cv-eligible-old-legacy"
+    assert result["pages_scanned"] >= 3
+    # Bounded page memory: page scan queries must not pull pdf_content_blob or cv_markdown.
+    scan_queries = [s for s in traced_sql if "FROM cv_versions" in s and "WHERE cv.version_id IN" not in s]
+    assert scan_queries
+    assert all("pdf_content_blob" not in s.split("FROM")[0] for s in scan_queries)
+    assert all("cv_markdown" not in s.split("FROM")[0] for s in scan_queries)
+
+    # Duplicates for fp-dup must not consume limit=2 and hide fp-page-target.
+    multi = sqlite_store.lookup_reusable_cv_versions_with_status(
+        ["fp-dup", "fp-page-target"],
+        limit=2,
+        candidate_identity="cand-target",
+        config_fingerprint="cfg-target",
+        policy_fingerprint="pol-target",
+        source_scope="succeeded_only",
+        require_identity_match=True,
+        page_size=2,
+    )
+    assert multi["lookup_status"] == "complete"
+    assert set(multi["matches"]) == {"fp-dup", "fp-page-target"}
+    assert multi["matches"]["fp-dup"]["version_id"] == "cv-dup-2"
+    assert multi["matches"]["fp-page-target"]["version_id"] == "cv-eligible-old-legacy"
+
+    # Source exhaustion without match -> complete & source_exhausted=True
+    exhausted = sqlite_store.lookup_reusable_cv_versions_with_status(
+        ["fp-page-target"],
+        limit=1,
+        candidate_identity="cand-nonexistent",
+        config_fingerprint="cfg-target",
+        policy_fingerprint="pol-target",
+        source_scope="succeeded_only",
+        require_identity_match=True,
+        page_size=2,
+    )
+    assert exhausted["matches"] == {}
+    assert exhausted["lookup_status"] == "complete"
+    assert exhausted["source_exhausted"] is True
+    assert exhausted["scan_cap_reached"] is False
+
+    # Explicit total scan cap reached before exhaustion -> incomplete/unknown, NOT a true miss.
+    capped = sqlite_store.lookup_reusable_cv_versions_with_status(
+        ["fp-page-target"],
+        limit=1,
+        candidate_identity="cand-target",
+        config_fingerprint="cfg-target",
+        policy_fingerprint="pol-target",
+        source_scope="succeeded_only",
+        require_identity_match=True,
+        page_size=2,
+        max_scan_rows=4,
+    )
+    assert capped["matches"] == {}
+    assert capped["lookup_status"] == "incomplete"
+    assert capped["scan_cap_reached"] is True
+    assert capped["source_exhausted"] is False

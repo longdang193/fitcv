@@ -290,6 +290,7 @@ def test_query_run_jobs_cv_stage_fallback_and_cv_outcomes_population() -> None:
             ),
         )
         conn.execute("UPDATE run_jobs SET current_cv_version_id='ver-1' WHERE run_job_id=?", (run_job_ids[0],))
+        sqlite_store._refresh_run_job_result_aggregates_in_conn(conn, "run-cv-outcomes")
         conn.commit()
 
     # stage='cv-generation' falls back to cv-analysis when cv-generation row is absent

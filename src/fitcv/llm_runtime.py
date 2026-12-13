@@ -28,7 +28,7 @@ import threading
 import time
 from typing import Any, Callable, Literal, TypeAlias
 
-from fitcv.config import SUPPORTED_PROVIDER_IDS
+from fitcv.config import DEFAULT_LLM_PROVIDER_MAX_IN_FLIGHT, SUPPORTED_PROVIDER_IDS
 from fitcv_cp.retry_policy import normalize_retry_policy
 from fitcv.openai_compat import (
     decode_openai_compat_response_body,
@@ -79,17 +79,134 @@ _LLM_TRANSPORT_POOL: LlmTransportPool | None = None
 _LLM_TRANSPORT_POOL_LOCK = threading.Lock()
 
 
+def _resolve_provider_max_in_flight(route: LlmRouting) -> int:
+    max_in_flight = getattr(route, "max_in_flight", None)
+    if max_in_flight is None:
+        return DEFAULT_LLM_PROVIDER_MAX_IN_FLIGHT
+    if isinstance(max_in_flight, bool) or not isinstance(max_in_flight, int) or max_in_flight < 1:
+        raise ValueError("LLM routing max_in_flight must be a positive integer.")
+    return max_in_flight
+
+
+class _ProviderSlotState:
+    def __init__(self) -> None:
+        self.condition = threading.Condition()
+        self.in_flight = 0
+
+
+class _ProviderConcurrencyLimiter:
+    """Bound simultaneous in-flight requests per provider without cross-provider blocking."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._states: dict[str, _ProviderSlotState] = {}
+        self._held = threading.local()
+
+    def _state_for(self, provider: str) -> _ProviderSlotState:
+        with self._lock:
+            state = self._states.get(provider)
+            if state is None:
+                state = _ProviderSlotState()
+                self._states[provider] = state
+            return state
+
+    def in_flight_count(self, provider: str | None = None) -> int:
+        with self._lock:
+            if provider is not None:
+                normalized = str(provider or "").strip().lower() or "default"
+                state = self._states.get(normalized)
+                states = [state] if state is not None else []
+            else:
+                states = list(self._states.values())
+        total = 0
+        for state in states:
+            with state.condition:
+                total += state.in_flight
+        return total
+
+    def notify_all(self) -> None:
+        with self._lock:
+            states = list(self._states.values())
+        for state in states:
+            with state.condition:
+                state.condition.notify_all()
+
+    @contextmanager
+    def acquire(
+        self,
+        route: LlmRouting,
+        *,
+        abort_check: Callable[[], bool] | None = None,
+    ):
+        provider = str(route.provider or "").strip().lower() or "default"
+        limit = _resolve_provider_max_in_flight(route)
+        held_counts: dict[str, int] | None = getattr(self._held, "counts", None)
+        if held_counts is None:
+            held_counts = {}
+            self._held.counts = held_counts
+        depth = held_counts.get(provider, 0)
+        if depth > 0:
+            held_counts[provider] = depth + 1
+            try:
+                yield
+            finally:
+                held_counts[provider] -= 1
+            return
+
+        state = self._state_for(provider)
+        with state.condition:
+            while state.in_flight >= limit:
+                if abort_check is not None and abort_check():
+                    raise RuntimeError("LLM transport scope is closed")
+                state.condition.wait()
+            if abort_check is not None and abort_check():
+                raise RuntimeError("LLM transport scope is closed")
+            state.in_flight += 1
+        held_counts[provider] = 1
+        try:
+            yield
+        finally:
+            held_counts.pop(provider, None)
+            with state.condition:
+                state.in_flight -= 1
+                state.condition.notify_all()
+
+
+_DEFAULT_PROVIDER_LIMITER = _ProviderConcurrencyLimiter()
+
+
 class LlmTransportPool:
-    def __init__(self, *, max_clients: int = 8, client_factory: Callable[..., Any] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        max_clients: int = 8,
+        client_factory: Callable[..., Any] | None = None,
+        provider_limiter: _ProviderConcurrencyLimiter | None = None,
+    ) -> None:
         if max_clients < 1:
             raise ValueError("max_clients must be positive")
         self.max_clients = max_clients
         self._client_factory = client_factory
+        self._provider_limiter = provider_limiter or _ProviderConcurrencyLimiter()
         self._clients: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
         self._active: dict[int, int] = {}
         self._retired: dict[int, Any] = {}
         self._closed = False
         self._lock = threading.RLock()
+
+    def _is_closed(self) -> bool:
+        with self._lock:
+            return self._closed
+
+    def in_flight_count(self, provider: str | None = None) -> int:
+        return self._provider_limiter.in_flight_count(provider)
+
+    @contextmanager
+    def provider_slot(self, route: LlmRouting):
+        if self._is_closed():
+            raise RuntimeError("LLM transport scope is closed")
+        with self._provider_limiter.acquire(route, abort_check=self._is_closed):
+            yield
 
     def get(self, route: LlmRouting, api_key: str) -> Any:
         import httpx
@@ -102,7 +219,11 @@ class LlmTransportPool:
             if client is not None:
                 self._clients[key] = client
                 return client
-            limits = httpx.Limits(max_connections=8, max_keepalive_connections=8)
+            connection_limit = max(8, _resolve_provider_max_in_flight(route))
+            limits = httpx.Limits(
+                max_connections=connection_limit,
+                max_keepalive_connections=connection_limit,
+            )
             if self._client_factory is None:
                 client = httpx.Client(
                     timeout=route.timeout_seconds,
@@ -128,23 +249,26 @@ class LlmTransportPool:
 
     @contextmanager
     def lease(self, route: LlmRouting, api_key: str):
-        with self._lock:
-            client = self.get(route, api_key)
-            identity = id(client)
-            self._active[identity] = self._active.get(identity, 0) + 1
-        try:
-            yield client
-        finally:
-            dispose = None
+        if self._is_closed():
+            raise RuntimeError("LLM transport scope is closed")
+        with self._provider_limiter.acquire(route, abort_check=self._is_closed):
             with self._lock:
-                remaining = self._active.get(identity, 1) - 1
-                if remaining:
-                    self._active[identity] = remaining
-                else:
-                    self._active.pop(identity, None)
-                    dispose = self._retired.pop(identity, None)
-            if dispose is not None:
-                dispose.close()
+                client = self.get(route, api_key)
+                identity = id(client)
+                self._active[identity] = self._active.get(identity, 0) + 1
+            try:
+                yield client
+            finally:
+                dispose = None
+                with self._lock:
+                    remaining = self._active.get(identity, 1) - 1
+                    if remaining:
+                        self._active[identity] = remaining
+                    else:
+                        self._active.pop(identity, None)
+                        dispose = self._retired.pop(identity, None)
+                if dispose is not None:
+                    dispose.close()
 
     def close(self) -> None:
         with self._lock:
@@ -153,6 +277,7 @@ class LlmTransportPool:
             self._clients.clear()
             for client in clients:
                 self._retire(client)
+        self._provider_limiter.notify_all()
 
     def discard(self, route: LlmRouting, api_key: str, client: Any | None = None) -> None:
         key = (route.base_url.rstrip("/"), api_key, route.timeout_seconds)
@@ -170,7 +295,7 @@ def get_llm_transport_pool() -> LlmTransportPool:
     global _LLM_TRANSPORT_POOL
     with _LLM_TRANSPORT_POOL_LOCK:
         if _LLM_TRANSPORT_POOL is None:
-            _LLM_TRANSPORT_POOL = LlmTransportPool()
+            _LLM_TRANSPORT_POOL = LlmTransportPool(provider_limiter=_DEFAULT_PROVIDER_LIMITER)
         return _LLM_TRANSPORT_POOL
 
 
@@ -445,6 +570,20 @@ def _payload_fingerprint(payload: dict[str, Any]) -> str:
     canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
+@contextmanager
+def _acquire_provider_slot(
+    route: LlmRouting,
+    *,
+    transport_pool: LlmTransportPool | None = None,
+):
+    if transport_pool is not None:
+        with transport_pool.provider_slot(route):
+            yield
+        return
+    with _DEFAULT_PROVIDER_LIMITER.acquire(route):
+        yield
+
+
 def _wait_for_provider_request_start(route: LlmRouting) -> None:
     interval = route.request_start_interval_secs
     if interval <= 0.0:
@@ -637,11 +776,12 @@ def execute_llm_task(
 
     for attempt_number in range(1, maximum_attempts + 1):
         try:
-            _wait_for_provider_request_start(route)
-            if default_adapter:
-                response = selected_adapter(logical_request, route, api_key, transport_pool=transport_pool)
-            else:
-                response = selected_adapter(logical_request, route, api_key)
+            with _acquire_provider_slot(route, transport_pool=transport_pool):
+                _wait_for_provider_request_start(route)
+                if default_adapter:
+                    response = selected_adapter(logical_request, route, api_key, transport_pool=transport_pool)
+                else:
+                    response = selected_adapter(logical_request, route, api_key)
         except LlmAdapterError as exc:
             failure = LlmRuntimeFailure(
                 stage="adapter",

@@ -100,13 +100,16 @@ published, the browser is not opened, and the launcher exits with a failure
 status. Settings writes that hit a recognized SQLite disk error return a
 retryable storage error and leave database-family recovery to the local runtime.
 
-At startup, FitCV initializes a missing control-plane database and checks the
-schema version of an existing database before serving requests or running a
-worker. Initialization owns schema creation, supported migrations, seeds, and
-backfills; routine API and worker operations perform only the compatibility
-check. If startup reports an incompatible schema, stop using that database
-with this build and follow the reported recovery or migration path before
-retrying.
+FitCV Local acquires its primary-instance mutex before initializing the
+control-plane database. Startup creates a missing database or applies supported
+migrations, then recovers global process-event journals before packaged
+compatibility setup, abandoned-attempt reconciliation, or HTTP readiness. The
+same startup boundary is safe to call from both the Local wrapper and ASGI
+lifespan. Unsupported or newer schemas and failed migrations stop startup
+without admitting work or modifying the existing database. If startup reports
+an incompatible schema, stop using that database with this build and follow the
+reported recovery or migration path before retrying. Routine API and worker
+operations perform only the compatibility check.
 
 For intentional Redis/RQ mode:
 
@@ -211,6 +214,10 @@ $env:FITCV_OTEL_SERVICE_NAME="fitcv-control-plane"
 
 This matches the local `start_web.ps1` default for Langfuse. Set
 `FITCV_LANGFUSE_ENABLED="false"` and `FITCV_OTEL_ENABLED="false"` when no local
-collector is available.
+collector is available. When no external Langfuse rich-IO sink is configured
+(disabled or missing credentials/base URL), the local app and queue worker skip
+starting a background telemetry delivery polling loop. When configured, one
+process-owned drainer serves each local app or queue worker process with durable
+retries and bounded shutdown final drain.
 
 Exporter failure is non-destructive. Stage artifacts remain authoritative.

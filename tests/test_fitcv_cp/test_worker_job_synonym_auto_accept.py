@@ -4,6 +4,24 @@ import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _isolated_control_plane_database(monkeypatch, tmp_path: Path) -> None:
+    from fitcv_cp import sqlite_store
+    from fitcv_cp.backend_runtime import set_backend_runtime
+
+    set_backend_runtime(None)
+    database_path = tmp_path / "fitcv.sqlite3"
+    monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(database_path))
+    sqlite_store.initialize_control_plane_database(
+        database_path,
+        tmp_path / "missing-profile.yaml",
+    )
+    yield
+    set_backend_runtime(None)
+
 
 def _auto_accept_run(checkpoint_payload_json: str | None = None) -> MagicMock:
     run = MagicMock(

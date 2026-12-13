@@ -209,6 +209,7 @@ PROVIDER_REGISTRY = {
 }
 MAX_PROMPT_ADDENDUM_CHARS = 4000
 LOCAL_CONTROLLER_OVERLAY_VERSION = 1
+DEFAULT_LLM_PROVIDER_MAX_IN_FLIGHT = 8
 SYSTEM_SETTINGS_DEFAULTS = RETRY_POLICY_DEFAULTS
 SYSTEM_SETTING_BOUNDS = RETRY_POLICY_BOUNDS
 _SUPPORTED_PROVIDER_IDS = SUPPORTED_PROVIDER_IDS
@@ -336,6 +337,24 @@ def _overlay_mapping(value: Any, *, field: str) -> dict[str, Any]:
     return dict(value)
 
 
+def _parse_positive_int(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if value >= 1 else None
+    if isinstance(value, float):
+        if math.isfinite(value) and value.is_integer() and value >= 1:
+            return int(value)
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text or not text.isdigit():
+            return None
+        parsed = int(text)
+        return parsed if parsed >= 1 else None
+    return None
+
+
 def _bounded_int(value: Any, *, field: str, minimum: int, maximum: int) -> int:
     if isinstance(value, bool):
         raise ValueError(f"{field} must be an integer")
@@ -363,7 +382,7 @@ def validate_local_controller_overlay(payload: dict[str, Any]) -> dict[str, Any]
 
     providers = _overlay_mapping(payload.get("providers"), field="providers")
     normalized_providers: dict[str, Any] = {}
-    provider_fields = {"base_url", "auth_mode", "wire_api", "timeout_seconds"}
+    provider_fields = {"base_url", "auth_mode", "wire_api", "timeout_seconds", "max_in_flight"}
     for provider_id, raw_provider in providers.items():
         provider_name = str(provider_id).strip().lower()
         if provider_name not in SUPPORTED_PROVIDER_IDS:
@@ -395,6 +414,11 @@ def validate_local_controller_overlay(payload: dict[str, Any]) -> dict[str, Any]
             if timeout_seconds <= 0:
                 raise ValueError("timeout_seconds must be positive")
             clean["timeout_seconds"] = timeout_seconds
+        if "max_in_flight" in provider:
+            max_in_flight = _parse_positive_int(provider["max_in_flight"])
+            if max_in_flight is None:
+                raise ValueError("max_in_flight must be a positive integer")
+            clean["max_in_flight"] = max_in_flight
         if clean:
             normalized_providers[provider_name] = clean
     if normalized_providers:
@@ -665,6 +689,11 @@ def _validate_control_plane_defaults(control_plane: dict[str, Any]) -> None:
             raise ValueError(f"control_plane.providers.{provider_name}.wire_api is unsupported")
         if float(provider["timeout_seconds"]) <= 0:
             raise ValueError(f"control_plane.providers.{provider_name}.timeout_seconds must be positive")
+        if "max_in_flight" in provider and provider["max_in_flight"] is not None:
+            if _parse_positive_int(provider["max_in_flight"]) is None:
+                raise ValueError(
+                    f"control_plane.providers.{provider_name}.max_in_flight must be a positive integer"
+                )
     model_routing = _overlay_mapping(control_plane.get("model_routing"), field="control_plane.model_routing")
     parts = _overlay_mapping(model_routing.get("parts"), field="control_plane.model_routing.parts")
     for part_name in SUPPORTED_ROUTING_PARTS:
@@ -781,7 +810,7 @@ def resolve_model_routing_part(
     wire_api = str(provider_cfg.get("wire_api") or "").strip()
     timeout_seconds = str(provider_cfg.get("timeout_seconds") or "").strip()
     auth_mode = str(provider_cfg.get("auth_mode") or "").strip().lower()
-    return {
+    resolved = {
         "provider": provider_name,
         "model": model_name,
         "base_url": base_url,
@@ -789,6 +818,10 @@ def resolve_model_routing_part(
         "timeout_seconds": timeout_seconds,
         "auth_mode": auth_mode,
     }
+    max_in_flight = _parse_positive_int(provider_cfg.get("max_in_flight"))
+    if max_in_flight is not None:
+        resolved["max_in_flight"] = str(max_in_flight)
+    return resolved
 
 def resolve_cv_generation_runtime_expectation(
     *,
@@ -1753,6 +1786,67 @@ def get_llm_request_start_interval_secs(config: dict[str, Any]) -> float:
     except (TypeError, ValueError):
         return 0.0
     return value if math.isfinite(value) and value >= 0.0 else 0.0
+
+
+def get_llm_provider_max_in_flight(
+    config: dict[str, Any] | None,
+    *,
+    provider: str | None = None,
+    provider_default: Any = None,
+    default: int = DEFAULT_LLM_PROVIDER_MAX_IN_FLIGHT,
+) -> int:
+    """Return the positive per-provider in-flight request limit.
+
+    Precedence:
+      1. llm_runtime.provider_max_in_flight.<provider>
+      2. llm_runtime.providers.<provider>.max_in_flight
+      3. provider_default (e.g. control_plane.providers.<provider>.max_in_flight)
+      4. config.control_plane.providers.<provider>.max_in_flight
+      5. llm_runtime.max_in_flight
+      6. default (DEFAULT_LLM_PROVIDER_MAX_IN_FLIGHT = 8)
+    """
+    cfg = config if isinstance(config, dict) else {}
+    llm_runtime = cfg.get("llm_runtime")
+    llm_runtime_cfg = llm_runtime if isinstance(llm_runtime, dict) else {}
+    normalized_provider = str(provider or "").strip().lower()
+
+    if normalized_provider:
+        provider_limits = llm_runtime_cfg.get("provider_max_in_flight")
+        if isinstance(provider_limits, dict):
+            for key, raw_limit in provider_limits.items():
+                if str(key or "").strip().lower() == normalized_provider:
+                    parsed = _parse_positive_int(raw_limit)
+                    if parsed is not None:
+                        return parsed
+
+        runtime_providers = llm_runtime_cfg.get("providers")
+        if isinstance(runtime_providers, dict):
+            for key, raw_provider in runtime_providers.items():
+                if str(key or "").strip().lower() == normalized_provider and isinstance(raw_provider, dict):
+                    parsed = _parse_positive_int(raw_provider.get("max_in_flight"))
+                    if parsed is not None:
+                        return parsed
+
+    parsed_provider_default = _parse_positive_int(provider_default)
+    if parsed_provider_default is not None:
+        return parsed_provider_default
+
+    if normalized_provider:
+        control_plane = cfg.get("control_plane")
+        cp_providers = control_plane.get("providers") if isinstance(control_plane, dict) else None
+        if isinstance(cp_providers, dict):
+            for key, raw_provider in cp_providers.items():
+                if str(key or "").strip().lower() == normalized_provider and isinstance(raw_provider, dict):
+                    parsed = _parse_positive_int(raw_provider.get("max_in_flight"))
+                    if parsed is not None:
+                        return parsed
+
+    parsed_global = _parse_positive_int(llm_runtime_cfg.get("max_in_flight"))
+    if parsed_global is not None:
+        return parsed_global
+
+    parsed_default = _parse_positive_int(default)
+    return parsed_default if parsed_default is not None else DEFAULT_LLM_PROVIDER_MAX_IN_FLIGHT
 
 
 def _get_frozen_system_int(config: dict[str, Any], field: str) -> int:

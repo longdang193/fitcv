@@ -120,6 +120,10 @@ tables:
 - `run_stage_executions`: exactly six prototype stage rows per Run
 - `run_jobs`: stable per-input job identity and current stage/CV/evaluation refs
 - `run_job_stage_results`: one job-stage outcome projection per stage
+- Worker progress snapshots use an explicit stage-delta boundary: changed job-stage
+  results, result aggregates, checkpoint, and lifecycle fields commit together, while
+  unchanged result rows are left untouched. Direct and legacy snapshot entry points
+  retain full-snapshot behavior.
 - `cv_versions`: versioned generation state, input fingerprint, metadata, and
   persisted file/content evidence
 - `cv_evaluations`: LLM evaluation status, score, classification, and evidence
@@ -128,6 +132,9 @@ tables:
 - `bookmarks`: durable bookmark plus display snapshot
 - Existing rating and learned-policy tables may remain in deployed databases as inert historical records; active run and bookmark projections do not read them.
 - `idempotent_actions`: durable request reservation and replay result
+- `run_attempts`: exclusive active run-attempt ownership (`ux_run_attempts_active_run`),
+  `owner_token`, worker identity/PID, queue job binding, heartbeat timestamps,
+  lease expiration, and reconciler diagnostic state
 
 `src/fitcv_cp/run_lifecycle.py` is the public stage/status registry. It owns the
 six IDs/order/labels, alias normalization, result-bucket projection, Run display
@@ -135,10 +142,14 @@ projection, capabilities, and terminal decision rules used by list, detail,
 stage, job, CSV, action, and worker paths.
 
 `initialize_control_plane_database` owns schema creation, migrations, seeds,
-and backfills. Startup and worker entry points call
-`ensure_control_plane_database`, which initializes a missing database and
-checks compatibility for an existing one; routine repository operations do
-not run schema DDL. Run lists and admission checks use lightweight summaries
+and backfills. The local app lifespan and queue worker entry call
+`startup_control_plane_database` once per process and database. Startup ensures
+the schema and event tables, configures WAL, and scans global process-event
+journals once. `ensure_control_plane_database` is a compatibility check for
+ordinary run paths; it does not initialize schema, configure WAL, or scan
+journals. Run completion and explicit recovery actions retain run-scoped journal
+recovery. Direct setup and packaging flows call the initialization/startup API
+explicitly. Run lists and admission checks use lightweight summaries
 and active-run queries. Explicit detail and export routes retain full
 compatibility materialization. Run-job queries apply filters, ordering, and
 page boundaries in SQLite before hydrating the selected rows, without reading
@@ -160,6 +171,67 @@ requested cursor page and scalar delivery/conflict metadata.
 5. Terminal projection uses persisted required failures, unresolved jobs,
    partial stages, cancellation, and usable-result count. Partial outputs remain
    queryable after failed/cancelled completion.
+
+Worker snapshots use stage-delta persistence only when the run is normalized and
+the snapshot includes export results, completed-stage metadata, and stage
+transition artifacts. Legacy run records and partial snapshot shapes use the
+full-snapshot reconciliation path. The storage layer also selects full
+reconciliation when any of the six normalized stage rows is missing, stored
+stage totals disagree with job-stage results, or the per-job aggregate
+contributions are incomplete. Reconciliation restores missing stage rows,
+rebuilds aggregate contributions from normalized jobs, and applies the supplied
+snapshot in the same lifecycle transaction. Retries and replays are safe:
+unchanged job-stage rows do not advance their row revisions or the run's
+job-result revision. Cancellation, checkpoint resume, and interrupted commits
+use the same atomic boundary.
+
+Each logical lifecycle transition calculates its run-level status, timestamps,
+progress, errors, checkpoint, result revision, and compatibility projection
+before issuing one final `pipeline_runs` update. That update advances
+`row_revision` once; conflicts and failures roll back the snapshot and related
+event writes within the same transaction.
+
+#### Run-Attempt Ownership and Reconciliation Semantics
+
+`src/fitcv_cp/run_attempt_store.py` owns durable lease, claim, renewal,
+verification, release, reconciliation-transition, diagnostic, and listing SQL
+for `run_attempts`. `sqlite_store.py` remains the compatibility facade for
+existing callers and retains the shared SQLite connection, schema validation,
+and table initialization primitives; the extracted operations use those same
+primitives and keep their existing transaction boundaries.
+
+`execute_pipeline_run` claims exclusive ownership in `run_attempts` with a
+unique `owner_token` before marking a run `running` or starting pipeline stages.
+Duplicate or concurrent execution attempts for a run that already has a live
+`running` owner are rejected (`run_attempt_rejected`) without mutating run state
+or disturbing the active worker.
+
+- **Quiet-active attempts**: a worker background heartbeat thread renews
+  `heartbeat_at` and `lease_expires_at` in `run_attempts` independently of
+  pipeline event emission or cooperative checkpoints, keeping long quiet provider
+  calls alive without flooding `process_events`.
+- **Expired attempts**: `reconcile_abandoned_attempts` marks an attempt
+  abandoned and retries or terminalizes the run only when both persisted
+  ownership (`lease_expires_at < now`, verified atomically in SQLite) and
+  connected queue state (`terminal`, `missing`, or unbound) prove no worker
+  remains responsible. Requeued retries update `pipeline_runs.queue_job_id` so
+  subsequent reconciler ticks track the replacement queue job.
+- **Uncertain ownership**: missing/unparseable lease timestamps, active queue
+  jobs (`queued`, `started`, `deferred`), or unverified cross-process `inline-`
+  jobs preserve the current run state and record a deduplicated, retryable
+  `run_reconcile_diagnostic` event (`ownership_uncertain` or
+  `queue_job_still_active`).
+- **Disconnected queue**: Redis/RQ connection, timeout, or unconfigured-URL
+  errors are classified as `disconnected` (never `missing`), preserving run
+  state and recording a retryable `queue_disconnected` diagnostic until the
+  queue backend reconnects.
+- **Lost ownership and fencing**: workers verify `owner_token` ownership at
+  heartbeats, cooperative cancellation checks, progress callbacks, checkpoints,
+  and terminal commits. If an attempt is superseded or abandoned externally, the
+  stale worker aborts via `AttemptOwnershipLostError` without overwriting
+  `pipeline_runs`. When a run remains `running` (or `queued` with a dead queue
+  job) after its attempt released or lost ownership without run completion,
+  reconciliation recovers it safely without double-requeuing active queued retries.
 
 CV regeneration follows the same reservation rule: a child `cv_versions` row is
 persisted before enqueue, queue failure becomes `generation_failed`, successful
@@ -197,6 +269,7 @@ legacy routes may delegate to shared owners but may not create divergent truth.
 
 - queue orchestration is supported by default with persisted run/orchestration bindings
 - structured run events and stage artifacts back operator inspection flows
+- process-event telemetry delivery uses one process-owned drainer (`acquire_process_event_delivery_loop` / `release_process_event_delivery_loop` in `src/fitcv_cp/reporter.py`) shared across the local app lifespan (`src/fitcv_cp/main.py`) or queue worker (`run_simple_worker` in `src/fitcv_cp/queue.py` / `src/fitcv_cp/worker_job.py`), preventing duplicate polling loops across concurrent runs; when no external telemetry sink is configured (`FITCV_LANGFUSE_RICH_IO_ENABLED`, credentials, and `FITCV_LANGFUSE_BASE_URL`, with `FITCV_LANGFUSE_ENABLED` not falsy), no polling drainer is started and `PipelineReporter.emit()` skips enqueueing `process_event_deliveries`, while configured sinks retain durable SQLite retry claims and bounded shutdown final drain without delaying run artifacts
 - stage-transition artifacts use pipeline schema `stage_transition_artifacts_v8`; checkpoint schema remains v1 with centralized legacy ranking adaptation
 - operator-facing exports are primary inspection evidence surfaces
 - CV analysis and generation share the `stage_execution_trace` family; `cv-generation-trace.json` is canonical, while the legacy trace route remains read-only compatibility
@@ -231,7 +304,7 @@ The modern FitCV frontend is a Single-Page Application (`frontend/src/`) built w
 - **Production Slices**:
   - `candidate-profile`: staged profile creation (upload, baseline, derived, confirm) and catalog.
   - `scans`: tracked companies, scan trigger, output inspection (table/json), and lifecycle actions.
-  - `runs`: run submissions, execution progress, stage cards, job outcomes, and event console.
+  - `runs` / `run-detail`: run submissions, execution progress, stage cards, job outcomes, and event console. Active Run Details polling refreshes run summary and incremental cursor events, and gates `GET /runs/{run_id}/jobs` refreshes on `job_result_revision` (skipping unchanged active-poll job fetches while refreshing on revision advances including same-count replacements, falling back when revision metadata is absent, and preserving terminal, `awaiting_continue`, cancellation, manual Refresh/Retry/CV-action, and filter-change refreshes with request-identity stale-response rejection and same-query error retention).
   - `job-evaluation`: suitability and fit evidence review, and filtered exports.
   - `cv-review`: grounded CV generation history, safe text/markdown preview renderer, attachment download, and review decisions.
   - `bookmarks`: saved job workspace, search/filtering, and CSV/full-data exports.

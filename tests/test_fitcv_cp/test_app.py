@@ -5689,6 +5689,7 @@ def test_run_stages_and_jobs_use_canonical_envelopes(monkeypatch: pytest.MonkeyP
         "items": [{"run_job_id": "job-1", "run_id": run_id, "title": "Analyst"}],
         "total": 1,
         "total_evaluated": 1,
+        "job_result_revision": 4,
         "cv_outcomes": {"total": 5, "accepted": 2},
         "passed": 1,
         "rejected": 0,
@@ -5718,6 +5719,7 @@ def test_run_stages_and_jobs_use_canonical_envelopes(monkeypatch: pytest.MonkeyP
         "search": "",
         "sort": "title_asc",
         "total_evaluated": 1,
+        "job_result_revision": 4,
         "cv_outcomes": {"total": 5, "accepted": 2},
         "passed": 1,
         "rejected": 0,
@@ -9535,7 +9537,7 @@ def test_review_finalize_replaces_same_artifact_identity_in_sqlite(tmp_path, mon
 
     db_path = tmp_path / "fitcv.sqlite3"
     monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(db_path))
-    sqlite_store.ensure_control_plane_database(db_path, tmp_path / "missing-profile.yaml")
+    sqlite_store.initialize_control_plane_database(db_path, tmp_path / "missing-profile.yaml")
     monkeypatch.setattr("fitcv_cp.app.render_cv_native_acceptance", lambda *_args, **_kwargs: _native_one_page_render_acceptance())
     run = PipelineRun(
         run_id="run-review-approve-sqlite",
@@ -20590,7 +20592,7 @@ def test_manual_cv_generate_sqlite_unranked_preserves_ranking_and_enforces_scree
 
     sqlite_path = tmp_path / "manual-unranked.db"
     monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(sqlite_path))
-    sqlite_store.ensure_control_plane_database(
+    sqlite_store.initialize_control_plane_database(
         sqlite_path,
         tmp_path / "missing-candidate-profile.yaml",
     )

@@ -19,7 +19,10 @@ import json
 import logging
 import os
 import re
+import socket
+import sqlite3
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -27,7 +30,14 @@ from typing import Any, Mapping
 
 import yaml
 
-from fitcv.candidate import canonical_candidate_checksum, runtime_profile_value
+from fitcv.ai_score import build_ai_score_input_fingerprint, build_ranking_job_input
+from fitcv.candidate import (
+    canonical_candidate_checksum,
+    converge_candidate_profile_for_runtime,
+    load_profile_json_text,
+    load_profile_yaml,
+    runtime_profile_value,
+)
 from fitcv.cv_generator import (
     build_markdown_render_proof_identity,
     build_render_proof_identity,
@@ -38,24 +48,43 @@ from fitcv.evidence import (
     EXPERIENCE_EVIDENCE_POLICY_VERSION,
     build_evidence_projection,
     resolve_experience_evidence_mode,
+    select_ranking_evidence,
 )
 from fitcv.config import (
     apply_runtime_skill_synonym_overlay,
     get_stage_runtime_concurrency,
+    load_config,
     parse_skill_synonym_overlay_yaml,
 )
 from fitcv.late_stage_contract import (
     CV_DEBUG_ANALYSIS_OMISSION_STATUSES,
     CV_GENERATION_ATTEMPTED_STATUSES,
 )
-from fitcv.runtime_routing import build_runtime_routing_snapshot
+from fitcv.runtime_routing import build_runtime_routing_snapshot, resolve_llm_routing
 from fitcv.reuse import build_reuse_decision, resolve_reuse_stage_policy
+from fitcv.reuse_law_engine import (
+    build_indexed_reuse_key,
+    eligible_source_scopes,
+    verify_indexed_reuse_candidate,
+)
 from fitcv.contracts import (
     MAPPING_SUGGESTIONS_SCHEMA_VERSION,
     STAGE_TRANSITION_ARTIFACTS_RUN_SCHEMA_VERSION,
     SETTINGS_USED_SCHEMA_VERSION,
 )
-from fitcv.pipeline import PipelineCancelled, is_confirmed_screening_excluded, run_pipeline
+from fitcv.pipeline import (
+    PipelineCancelled,
+    _build_candidate_reuse_identity,
+    _build_stage_config_fingerprint,
+    _build_stage_policy_fingerprint,
+    is_confirmed_screening_excluded,
+    lookup_reusable_stage_results,
+    run_pipeline,
+)
+from fitcv.pipeline_stage_runner import _annotate_ranking_evidence_from_shortlist_coverage
+from fitcv.pipeline_stages.common import extract_job_url
+from fitcv.semantic_snapshot import compile_semantic_policy
+from fitcv.vector_search import build_candidate_query_text
 from fitcv.ranking_contract import (
     SCORE_STATUS_VALID,
     build_ranking_cv_handoff,
@@ -75,7 +104,9 @@ from fitcv.telemetry import (
 )
 from fitcv_cp.backend_runtime import resolve_backend_runtime, resolve_backend_runtime_or_active, set_backend_runtime
 from fitcv_cp.sqlite_store import (
+    DatabaseSchemaIncompatibleError,
     append_event,
+    claim_run_attempt,
     get_cv_pdf_download,
     apply_synonym_suggestion_action,
     commit_run_lifecycle_transition,
@@ -95,6 +126,8 @@ from fitcv_cp.sqlite_store import (
     preflight_synonym_suggestion_automation,
     record_manual_cv_stage_result,
     record_synonym_automation_checkpoint,
+    release_run_attempt,
+    renew_run_attempt_lease,
     reserve_cv_regeneration,
     insert_cv_validation_quarantine,
     update_cv_evaluation,
@@ -111,7 +144,10 @@ from fitcv_cp.sqlite_store import (
     update_run_status,
     ensure_control_plane_database,
     resolve_candidate_profile_path,
+    startup_control_plane_database,
+    verify_run_attempt_ownership,
 )
+from fitcv_cp.run_attempt_store import record_run_attempt_failure_intent
 from fitcv_cp.models import PipelineRun, RunEvent, RunStatus
 from fitcv_cp.data_plane import data_plane_contract_payload
 from fitcv_cp.env_defaults import load_dotenv_defaults
@@ -170,7 +206,6 @@ logger = logging.getLogger(__name__)
 
 _MAX_DEBUG_MARKDOWN_CHARS = 4000
 _MAX_DEBUG_TRACE_ATTEMPTS = 8
-_LATE_STAGE_REUSE_RUN_SCAN_LIMIT = 50
 _SETTINGS_COMPATIBILITY_KEYS = {
     "vector_top_n",
     "rerank_top_n",
@@ -179,6 +214,294 @@ _SETTINGS_COMPATIBILITY_KEYS = {
     "cv_max_pages",
     "required_cv_sections",
 }
+
+
+class AttemptOwnershipLostError(RuntimeError):
+    """Raised when an active worker loses exclusive run-attempt ownership."""
+
+
+def _resolve_worker_identity() -> tuple[str, int]:
+    """Return a host+pid worker identifier and OS process ID."""
+    pid = os.getpid()
+    host = str(os.environ.get("HOSTNAME") or socket.gethostname() or "local").strip() or "local"
+    return f"{host}:{pid}", pid
+
+
+def _run_attempt_event_payload(
+    *,
+    attempt_id: str,
+    status: str,
+    owner_token: str | None = None,
+    worker_pid: int | None = None,
+    heartbeat_at: datetime.datetime | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Build a run_attempt.v1 payload enriched with ownership and heartbeat metadata."""
+    payload = run_attempt_payload_v1(attempt_id=attempt_id, status=status, **kwargs)
+    attempt = payload["attempt"]
+    if owner_token:
+        attempt["owner_token"] = owner_token
+    if worker_pid is not None:
+        attempt["worker_pid"] = worker_pid
+    if heartbeat_at is not None:
+        attempt["heartbeat_at"] = iso_or_none(heartbeat_at)
+    return payload
+
+
+class _AttemptLeaseController:
+    """Own durable attempt claiming, independent heartbeat renewal, and fencing."""
+
+    def __init__(
+        self,
+        *,
+        run_id: str,
+        attempt_id: str,
+        owner_token: str,
+        worker_id: str,
+        worker_pid: int,
+        queue_job_id: str | None,
+        lease_seconds: float | int,
+        database_path: Path | None,
+        client: Any = None,
+    ) -> None:
+        self.run_id = run_id
+        self.attempt_id = attempt_id
+        self.owner_token = owner_token
+        self.worker_id = worker_id
+        self.worker_pid = worker_pid
+        self.queue_job_id = queue_job_id
+        self.lease_seconds = float(lease_seconds)
+        self.database_path = database_path
+        self.client = client
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._ownership_lost = threading.Event()
+        self._ownership_lost_reason: str | None = None
+        self._thread: threading.Thread | None = None
+        self._claimed_in_sqlite = False
+        self._released = False
+        self._last_renew_monotonic = time.monotonic()
+
+    @property
+    def ownership_lost(self) -> bool:
+        return self._ownership_lost.is_set()
+
+    @property
+    def ownership_lost_reason(self) -> str | None:
+        return self._ownership_lost_reason
+
+    def _sqlite_available(self) -> bool:
+        return self.database_path is not None and self.database_path.exists()
+
+    def _renew_interval_seconds(self) -> float:
+        if self.lease_seconds <= 0:
+            return 0.0
+        return max(0.05, min(30.0, self.lease_seconds / 3.0))
+
+    def claim(self, *, now: datetime.datetime | None = None) -> dict[str, Any]:
+        if not self._sqlite_available():
+            return {"claimed": True, "reason": "non_sqlite_fallback"}
+        try:
+            result = claim_run_attempt(
+                run_id=self.run_id,
+                attempt_id=self.attempt_id,
+                owner_token=self.owner_token,
+                worker_id=self.worker_id,
+                worker_pid=self.worker_pid,
+                queue_job_id=self.queue_job_id,
+                lease_seconds=self.lease_seconds,
+                now=now,
+                database_path=self.database_path,
+            )
+        except (FileNotFoundError, DatabaseSchemaIncompatibleError):
+            return {"claimed": True, "reason": "schema_fallback"}
+        if result.get("claimed"):
+            self._claimed_in_sqlite = True
+            self._last_renew_monotonic = time.monotonic()
+        else:
+            self._ownership_lost_reason = str(result.get("reason") or "claim_rejected")
+            self._ownership_lost.set()
+        return result
+
+    def start_heartbeat(self) -> None:
+        interval = self._renew_interval_seconds()
+        if interval <= 0 or not self._claimed_in_sqlite:
+            return
+        if self._thread is not None and self._thread.is_alive():
+            return
+
+        def _heartbeat_loop() -> None:
+            while not self._stop_event.wait(interval):
+                if not self.renew(force=True, liveness_source="worker_heartbeat"):
+                    if self._ownership_lost.is_set():
+                        return
+
+        self._thread = threading.Thread(
+            target=_heartbeat_loop,
+            name=f"fitcv-attempt-lease-{self.attempt_id[:8]}",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop_heartbeat(self) -> None:
+        self._stop_event.set()
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+
+    def renew(
+        self,
+        *,
+        force: bool = False,
+        liveness_source: str = "worker_checkpoint",
+    ) -> bool:
+        if self._ownership_lost.is_set() or self.lease_seconds <= 0:
+            return not self._ownership_lost.is_set()
+        interval = self._renew_interval_seconds()
+        with self._lock:
+            if self._ownership_lost.is_set() or self._released:
+                return not self._ownership_lost.is_set()
+            now_monotonic = time.monotonic()
+            if not force and (now_monotonic - self._last_renew_monotonic) < interval:
+                return True
+            renewed_at = datetime.datetime.now(datetime.timezone.utc)
+            if self._claimed_in_sqlite and self._sqlite_available():
+                try:
+                    result = renew_run_attempt_lease(
+                        run_id=self.run_id,
+                        attempt_id=self.attempt_id,
+                        owner_token=self.owner_token,
+                        lease_seconds=self.lease_seconds,
+                        now=renewed_at,
+                        liveness_source=liveness_source,
+                        database_path=self.database_path,
+                    )
+                except (sqlite3.Error, OSError) as exc:
+                    logger.warning(
+                        "[run_id=%s] Transient failure renewing attempt %s lease: %s",
+                        self.run_id,
+                        self.attempt_id,
+                        exc,
+                    )
+                    return True
+                if result.get("ownership_lost"):
+                    self._ownership_lost_reason = str(result.get("reason") or "ownership_lost")
+                    self._ownership_lost.set()
+                    self._stop_event.set()
+                    return False
+                self._last_renew_monotonic = now_monotonic
+                return True
+
+            # Legacy/non-SQLite fallback retains event-based renewal.
+            self._last_renew_monotonic = now_monotonic
+            renewed_expires_at = renewed_at + datetime.timedelta(
+                seconds=max(1, int(self.lease_seconds))
+            )
+            try:
+                append_event(
+                    RunEvent(
+                        run_id=self.run_id,
+                        event_id=str(uuid.uuid4()),
+                        stage="run_attempt",
+                        level="info",
+                        message="Run attempt lease renewed",
+                        created_at=renewed_at,
+                        payload_json=json.dumps(
+                            _run_attempt_event_payload(
+                                attempt_id=self.attempt_id,
+                                status=RunStatus.RUNNING.value,
+                                rq_job_id=self.queue_job_id,
+                                worker_id=self.worker_id,
+                                worker_pid=self.worker_pid,
+                                owner_token=self.owner_token,
+                                heartbeat_at=renewed_at,
+                                lease_started_at=renewed_at,
+                                lease_expires_at=renewed_expires_at,
+                            ),
+                            ensure_ascii=False,
+                        ),
+                    ),
+                    client=self.client,
+                )
+            except Exception as inner:
+                logger.warning(
+                    "[run_id=%s] Failed to renew run attempt lease: %s",
+                    self.run_id,
+                    inner,
+                )
+            return True
+
+    def verify_ownership(self) -> bool:
+        if self._ownership_lost.is_set():
+            return False
+        if not self._claimed_in_sqlite or not self._sqlite_available():
+            return True
+        try:
+            result = verify_run_attempt_ownership(
+                run_id=self.run_id,
+                attempt_id=self.attempt_id,
+                owner_token=self.owner_token,
+                database_path=self.database_path,
+            )
+        except (sqlite3.Error, OSError) as exc:
+            logger.warning(
+                "[run_id=%s] Transient failure verifying attempt %s ownership: %s",
+                self.run_id,
+                self.attempt_id,
+                exc,
+            )
+            return True
+        if not result.get("owned"):
+            self._ownership_lost_reason = str(result.get("reason") or "ownership_lost")
+            self._ownership_lost.set()
+            self._stop_event.set()
+            return False
+        return True
+
+    def assert_owned(self) -> None:
+        if not self.verify_ownership():
+            raise AttemptOwnershipLostError(
+                f"Run attempt {self.attempt_id} lost ownership ({self._ownership_lost_reason or 'unknown'})"
+            )
+
+    def release(
+        self,
+        status: str,
+        *,
+        now: datetime.datetime | None = None,
+        diagnostic_code: str | None = None,
+        diagnostic_message: str | None = None,
+    ) -> dict[str, Any]:
+        self.stop_heartbeat()
+        with self._lock:
+            if self._released:
+                return {"released": True, "ownership_lost": self._ownership_lost.is_set()}
+            self._released = True
+            if not self._claimed_in_sqlite or not self._sqlite_available():
+                return {"released": True, "ownership_lost": self._ownership_lost.is_set()}
+            try:
+                result = release_run_attempt(
+                    run_id=self.run_id,
+                    attempt_id=self.attempt_id,
+                    owner_token=self.owner_token,
+                    status=status,
+                    now=now,
+                    diagnostic_code=diagnostic_code,
+                    diagnostic_message=diagnostic_message,
+                    database_path=self.database_path,
+                )
+            except (sqlite3.Error, OSError) as exc:
+                logger.warning(
+                    "[run_id=%s] Failed to release attempt %s cleanly: %s",
+                    self.run_id,
+                    self.attempt_id,
+                    exc,
+                )
+                return {"released": False, "ownership_lost": self._ownership_lost.is_set()}
+            if result.get("ownership_lost"):
+                self._ownership_lost_reason = str(result.get("reason") or "ownership_lost")
+                self._ownership_lost.set()
+            return result
 
 
 def _load_requirement_resolutions(run: Any, profile: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1083,13 +1406,22 @@ def _execute_single_job_stage7(
     allow_outside_cutoff_export_fallback: bool = False,
 ) -> None:
     load_dotenv_defaults()
-    from fitcv_cp.reporter import ProcessEventDeliveryLoop
+    from fitcv_cp.reporter import (
+        ProcessEventDeliveryLease,
+        acquire_process_event_delivery_loop,
+        release_process_event_delivery_loop,
+    )
 
-    delivery_loop: ProcessEventDeliveryLoop | None = None
+    delivery_lease: ProcessEventDeliveryLease | None = None
     runtime = resolve_backend_runtime()
     set_backend_runtime(runtime)
+    if str(runtime.sqlite_path or "").strip():
+        database_path = Path(runtime.sqlite_path)
+        candidate_profile_path = resolve_candidate_profile_path()
+        startup_control_plane_database(database_path, candidate_profile_path)
+        ensure_control_plane_database(database_path, candidate_profile_path)
     client = None
-    delivery_loop = ProcessEventDeliveryLoop(limit=20).start()
+    delivery_lease = acquire_process_event_delivery_loop(limit=20)
     now = datetime.datetime.now(datetime.timezone.utc)
     reserved_version_id: str | None = str(cv_version_id or "").strip() or None
     evaluation_id: str | None = None
@@ -1600,7 +1932,8 @@ def _execute_single_job_stage7(
         )
         raise
     finally:
-        delivery_loop.stop(
+        release_process_event_delivery_loop(
+            delivery_lease,
             final_drain=True,
             shutdown_deadline=time.monotonic() + 5.5,
         )
@@ -2101,119 +2434,248 @@ def _build_results_export_payload(
     return encode_json_object(payload)
 
 
-def _collect_late_stage_reuse_snapshots(
+def _resolve_worker_reuse_profile(
+    *,
+    run_record: Any,
+    effective_config: dict[str, Any],
+) -> dict[str, Any]:
+    raw_profile = getattr(run_record, "candidate_profile_json", None) if run_record is not None else None
+    if isinstance(raw_profile, dict) and raw_profile:
+        return dict(raw_profile)
+    if isinstance(raw_profile, str) and raw_profile.strip():
+        decoded = decode_json_object_or_none(raw_profile)
+        if isinstance(decoded, dict) and decoded:
+            return decoded
+    runtime_profile_json = (effective_config.get("runtime_inputs") or {}).get("candidate_profile_json")
+    if isinstance(runtime_profile_json, str) and runtime_profile_json.strip():
+        try:
+            loaded = load_profile_json_text(runtime_profile_json)
+            if isinstance(loaded, dict) and loaded:
+                return loaded
+        except Exception:
+            pass
+    profile_path_str = str((effective_config.get("paths") or {}).get("candidate_profile") or "").strip()
+    if profile_path_str and Path(profile_path_str).is_file():
+        try:
+            loaded = load_profile_yaml(profile_path_str)
+            if isinstance(loaded, dict) and loaded:
+                return loaded
+        except Exception:
+            pass
+    return {}
+
+
+def _resolve_worker_reuse_jobs(
+    *,
+    run_id: str,
+    run_record: Any,
+    checkpoint_payload: dict[str, Any] | None,
+    jobs_path: str | None,
+    ai_top_n: int,
+) -> list[dict[str, Any]]:
+    candidate_limit = max(1, int(ai_top_n))
+    if isinstance(checkpoint_payload, Mapping):
+        shortlist = checkpoint_payload.get("shortlist")
+        if isinstance(shortlist, list) and shortlist:
+            return [dict(item) for item in shortlist if isinstance(item, Mapping)][:candidate_limit]
+        enriched = checkpoint_payload.get("enriched")
+        if isinstance(enriched, list) and enriched:
+            return [dict(item) for item in enriched if isinstance(item, Mapping)][:candidate_limit]
+    try:
+        structured = list_run_structured_jobs(run_id)
+        if isinstance(structured, list) and structured:
+            return [dict(item) for item in structured if isinstance(item, Mapping)][:candidate_limit]
+    except Exception:
+        pass
+    raw_jobs_json = getattr(run_record, "jobs_input_json", None) if run_record is not None else None
+    if isinstance(raw_jobs_json, list) and raw_jobs_json:
+        return [dict(item) for item in raw_jobs_json if isinstance(item, Mapping)][:candidate_limit]
+    if isinstance(raw_jobs_json, str) and raw_jobs_json.strip():
+        try:
+            decoded = json.loads(raw_jobs_json)
+            if isinstance(decoded, list) and decoded:
+                return [dict(item) for item in decoded if isinstance(item, Mapping)][:candidate_limit]
+        except Exception:
+            pass
+    # A path is only a locator, not evidence that these bytes belong to this run.
+    # Indexed reuse must miss when the current run's durable job snapshot is absent.
+    return []
+
+
+def _collect_indexed_stage_reuse_snapshots(
     *,
     current_run_id: str,
-    allow_checkpointed_sources: bool,
-    client: Any,
+    run_record: Any,
+    effective_config: dict[str, Any] | None,
+    config_path: str | None,
+    jobs_path: str | None,
+    checkpoint_payload: dict[str, Any] | None,
 ) -> dict[str, Any]:
+    """Collect exact eligible indexed reuse matches for the current run's jobs without scanning prior runs."""
     snapshots: dict[str, Any] = {
         "schema_version": "late_stage_reuse_v1",
         "ranking_ai_scores": [],
         "cv_analysis_records": [],
     }
-    try:
-        prior_runs = list_runs(
-            client=client,
-            limit=_LATE_STAGE_REUSE_RUN_SCAN_LIMIT,
-            include_archived=True,
-        )
-    except Exception as exc:
-        logger.warning("[run_id=%s] Failed to list prior runs for reuse lookup: %s", current_run_id, exc)
+    cfg = dict(effective_config or {})
+    if not cfg and config_path and Path(config_path).is_file():
+        try:
+            cfg = dict(load_config(config_path) or {})
+        except Exception:
+            cfg = {}
+    if not cfg:
         return snapshots
 
-    def _merge_reuse_payload(source_payload: dict[str, Any]) -> None:
-        diagnostic_support = dict(source_payload.get("diagnostic_support") or {})
-        reuse_payload = dict(
-            diagnostic_support.get("late_stage_reuse_snapshots")
-            or source_payload.get("late_stage_reuse_snapshots")
-            or {}
-        )
-        snapshots["ranking_ai_scores"].extend(
-            [
-                dict(item)
-                for item in list(reuse_payload.get("ranking_ai_scores") or [])
-                if isinstance(item, dict)
-            ]
-        )
-        snapshots["cv_analysis_records"].extend(
-            [
-                dict(item)
-                for item in list(reuse_payload.get("cv_analysis_records") or [])
-                if isinstance(item, dict)
-            ]
-        )
-        if snapshots["ranking_ai_scores"] or snapshots["cv_analysis_records"]:
-            return
-        stage_root = dict(source_payload.get("artifacts") or source_payload)
-        stage_blocks = dict(stage_root.get("stages") or {})
-        ranking_block = dict(stage_blocks.get("ranking") or {})
-        ranking_rows = [item for item in list(ranking_block.get("outputs_sample") or []) if isinstance(item, dict)]
-        for row in ranking_rows:
-            fingerprint = str(row.get("ai_score_input_fingerprint") or "").strip()
-            job_url = str(row.get("job_url") or "").strip()
-            if not fingerprint or not job_url:
+    ranking_policy = resolve_reuse_stage_policy(cfg, "ranking")
+    if not ranking_policy.enabled:
+        return snapshots
+
+    allowed_scopes = eligible_source_scopes(ranking_policy.source_scope)
+    if not allowed_scopes:
+        return snapshots
+
+    profile = _resolve_worker_reuse_profile(run_record=run_record, effective_config=cfg)
+    if not profile:
+        return snapshots
+
+    try:
+        converged_profile = converge_candidate_profile_for_runtime(profile)
+        evidence_projection = build_evidence_projection(converged_profile)
+    except Exception:
+        return snapshots
+
+    candidate_identity = _build_candidate_reuse_identity(profile, evidence_projection)
+    config_fingerprint = _build_stage_config_fingerprint(cfg, stage="ranking")
+    policy_fingerprint = _build_stage_policy_fingerprint(cfg, stage="ranking")
+    if not candidate_identity or not config_fingerprint or not policy_fingerprint:
+        return snapshots
+
+    ai_top_n = max(1, int(((cfg.get("pipeline") or {}).get("ai_score_top_n")) or 50))
+    current_jobs = _resolve_worker_reuse_jobs(
+        run_id=current_run_id,
+        run_record=run_record,
+        checkpoint_payload=checkpoint_payload,
+        jobs_path=jobs_path,
+        ai_top_n=ai_top_n,
+    )
+    if not current_jobs:
+        return snapshots
+
+    try:
+        resolved_route = resolve_llm_routing("ranking_ai_score", runtime_config=cfg)
+    except Exception:
+        resolved_route = None
+
+    try:
+        candidate_summary = build_candidate_query_text(profile, cfg)
+    except Exception:
+        return snapshots
+
+    profile_evidence_pool = list(evidence_projection.get("items") or [])
+    semantic_policy = cfg.get("semantic_policy")
+    if not isinstance(semantic_policy, dict):
+        try:
+            semantic_policy = compile_semantic_policy(cfg)
+        except Exception:
+            semantic_policy = {}
+
+    fp_to_job_url: dict[str, str] = {}
+    for job in current_jobs:
+        job_url = extract_job_url(job)
+        if not job_url:
+            continue
+        try:
+            selected_evidence = select_ranking_evidence(
+                profile_evidence_pool,
+                job,
+                limit=None,
+                semantic_policy=semantic_policy,
+            )
+            coverage = job.get("coverage") or job.get("coverage_summary")
+            selected_evidence = _annotate_ranking_evidence_from_shortlist_coverage(
+                selected_evidence,
+                coverage if isinstance(coverage, Mapping) else None,
+            )
+            ranking_profile = {**profile, "_projected_evidence_pool": selected_evidence}
+            ranking_input = build_ranking_job_input(job, ranking_profile, cfg)
+            top_evidence = [str(item.get("text") or "") for item in selected_evidence if item.get("text")]
+            fp_record = build_ai_score_input_fingerprint(
+                job,
+                candidate_summary,
+                top_evidence,
+                cfg,
+                ranking_input=ranking_input,
+                resolved_route=resolved_route,
+            )
+            fp = str(fp_record.get("fingerprint") or "").strip()
+        except Exception:
+            fp = ""
+        if fp and fp not in fp_to_job_url:
+            fp_to_job_url[fp] = job_url
+
+    if not fp_to_job_url:
+        return snapshots
+
+    fingerprints = list(fp_to_job_url.keys())
+    batch_size = 500
+    for start in range(0, len(fingerprints), batch_size):
+        batch = fingerprints[start : start + batch_size]
+        try:
+            matches = lookup_reusable_stage_results(
+                "ranking_ai_score",
+                batch,
+                candidate_identity=candidate_identity,
+                config_fingerprint=config_fingerprint,
+                policy_fingerprint=policy_fingerprint,
+                source_scope=ranking_policy.source_scope,
+                allowed_statuses=("valid",),
+                limit=len(batch),
+            )
+        except Exception as exc:
+            logger.warning(
+                "[run_id=%s] Indexed ranking reuse lookup failed: %s",
+                current_run_id,
+                exc,
+            )
+            return snapshots
+
+        for fp in batch:
+            entry = matches.get(fp)
+            if not isinstance(entry, Mapping):
+                continue
+            expected_key = build_indexed_reuse_key(
+                stage="ranking_ai_score",
+                input_fingerprint=fp,
+                candidate_identity=candidate_identity,
+                config_fingerprint=config_fingerprint,
+                policy_fingerprint=policy_fingerprint,
+                scope=ranking_policy.source_scope,
+            )
+            matched, _reason = verify_indexed_reuse_candidate(
+                expected_key,
+                entry,
+                allowed_scopes=allowed_scopes,
+                allowed_statuses=("valid",),
+            )
+            payload = entry.get("payload")
+            if (
+                not matched
+                or not isinstance(payload, dict)
+                or normalize_score_state(payload)["score_status"] != SCORE_STATUS_VALID
+            ):
                 continue
             snapshots["ranking_ai_scores"].append(
                 {
-                    "job_url": job_url,
-                    "ai_score_input_fingerprint": fingerprint,
-                    "ai_score_row": dict(row),
+                    "job_url": fp_to_job_url[fp],
+                    "ai_score_input_fingerprint": fp,
+                    "candidate_identity": candidate_identity,
+                    "config_fingerprint": config_fingerprint,
+                    "policy_fingerprint": policy_fingerprint,
+                    "scope": str(entry.get("scope") or ""),
+                    "source_run_id": entry.get("source_run_id"),
+                    "ai_score_row": dict(payload),
                 }
             )
-        cv_analysis_block = dict(stage_blocks.get("cv_analysis") or {})
-        cv_analysis_rows = []
-        cv_analysis_rows.extend(
-            [item for item in list(cv_analysis_block.get("outputs_sample") or []) if isinstance(item, dict)]
-        )
-        cv_analysis_rows.extend(
-            [item for item in list(cv_analysis_block.get("dropped_or_changed_sample") or []) if isinstance(item, dict)]
-        )
-        for row in cv_analysis_rows:
-            fingerprint = str(row.get("analysis_input_fingerprint") or "").strip()
-            job_url = str(row.get("job_url") or "").strip()
-            if not fingerprint or not job_url:
-                continue
-            snapshots["cv_analysis_records"].append(
-                {
-                    "job_url": job_url,
-                    "analysis_input_fingerprint": fingerprint,
-                    "analysis_record": dict(row),
-                }
-            )
-
-    for prior_run in prior_runs:
-        if prior_run.run_id == current_run_id:
-            continue
-        if prior_run.status == RunStatus.SUCCEEDED and prior_run.results_export_json:
-            try:
-                payload = json.loads(prior_run.results_export_json)
-            except Exception as exc:
-                logger.warning(
-                    "[run_id=%s] Failed to parse prior results_export_json for reuse lookup [source_run_id=%s]: %s",
-                    current_run_id,
-                    prior_run.run_id,
-                    exc,
-                )
-            else:
-                _merge_reuse_payload(payload)
-                continue
-        if not allow_checkpointed_sources:
-            continue
-        stage_payload_raw = str(getattr(prior_run, "stage_transition_artifacts_json", "") or "").strip()
-        if not stage_payload_raw:
-            continue
-        try:
-            stage_payload = json.loads(stage_payload_raw)
-        except Exception as exc:
-            logger.warning(
-                "[run_id=%s] Failed to parse prior stage_transition_artifacts_json for reuse lookup [source_run_id=%s]: %s",
-                current_run_id,
-                prior_run.run_id,
-                exc,
-            )
-            continue
-        _merge_reuse_payload(stage_payload)
     return snapshots
 
 
@@ -3160,6 +3622,16 @@ def _sync_central_synonym_suggestions(
             checkpoint = next_checkpoint
             remaining_ids = next_remaining
 
+def _snapshot_stage_delta_is_safe(run_record: Any, summary: dict[str, Any]) -> bool:
+    """Use deltas only for normalized runs with the complete current snapshot shape."""
+    return (
+        isinstance(run_record, PipelineRun)
+        and isinstance(summary.get("export_results"), list)
+        and isinstance(summary.get("stage_transition_artifacts"), dict)
+        and isinstance(summary.get("completed_stages"), list)
+    )
+
+
 def _persist_shared_progress_snapshot(
     *,
     run_id: str,
@@ -3188,12 +3660,12 @@ def _persist_shared_progress_snapshot(
         transition["error_message"] = error_message
     if error_stage is not None:
         transition["error_stage"] = error_stage
-    if isinstance(run_record, PipelineRun):
-        transition.update(
-            snapshot_summary=summary,
-            snapshot_status=run_status,
-            snapshot_at=snapshot_at,
-        )
+    transition.update(
+        snapshot_summary=summary,
+        snapshot_stage_delta=_snapshot_stage_delta_is_safe(run_record, summary),
+        snapshot_status=run_status,
+        snapshot_at=snapshot_at,
+    )
     transition_artifacts_json = _build_stage_transition_artifacts_payload(
         run_id=run_id,
         summary=summary,
@@ -3242,12 +3714,12 @@ def _persist_terminal_pipeline_snapshot(
         transition["error_message"] = error_message
     if error_stage is not None:
         transition["error_stage"] = error_stage
-    if isinstance(run_record, PipelineRun):
-        transition.update(
-            snapshot_summary=summary,
-            snapshot_status=run_status,
-            snapshot_at=snapshot_at,
-        )
+    transition.update(
+        snapshot_summary=summary,
+        snapshot_stage_delta=_snapshot_stage_delta_is_safe(run_record, summary),
+        snapshot_status=run_status,
+        snapshot_at=snapshot_at,
+    )
     commit_run_lifecycle_transition(run_id, **transition)
 
 
@@ -3379,21 +3851,32 @@ def execute_pipeline_run(
 ) -> None:
     load_dotenv_defaults()
     jobs_path = str(_resolve_run_path(jobs_path, config_path=config_path))
-    from fitcv_cp.reporter import PipelineReporter, ProcessEventDeliveryLoop
+    from fitcv_cp.reporter import (
+        PipelineReporter,
+        ProcessEventDeliveryLease,
+        acquire_process_event_delivery_loop,
+        release_process_event_delivery_loop,
+    )
 
-    delivery_loop: ProcessEventDeliveryLoop | None = None
+    delivery_lease: ProcessEventDeliveryLease | None = None
     runtime = resolve_backend_runtime()
     set_backend_runtime(runtime)
+    database_path: Path | None = None
     if str(runtime.sqlite_path or "").strip():
-        ensure_control_plane_database(
-            Path(runtime.sqlite_path), resolve_candidate_profile_path(config_path=config_path)
-        )
+        database_path = Path(runtime.sqlite_path)
+        candidate_profile_path = resolve_candidate_profile_path(config_path=config_path)
+        startup_control_plane_database(database_path, candidate_profile_path)
+        ensure_control_plane_database(database_path, candidate_profile_path)
     client = None
 
     summary: dict[str, Any] = {}
     run_record: Any | None = None
     attempt_id = str(attempt_id or uuid.uuid4())
     attempt_queue_job_id = str(queue_job_id or "").strip() or None
+    worker_id, worker_pid = _resolve_worker_identity()
+    owner_token = f"{attempt_id}:{uuid.uuid4().hex}"
+    lease_controller: _AttemptLeaseController | None = None
+    settings: Any | None = None
 
     if attempt_queue_job_id is None:
         try:
@@ -3405,7 +3888,7 @@ def execute_pipeline_run(
         except Exception:
             pass
 
-    delivery_loop = ProcessEventDeliveryLoop(limit=20).start()
+    delivery_lease = acquire_process_event_delivery_loop(limit=20)
 
     with observe_span(
         "fitcv.worker_job",
@@ -3446,7 +3929,69 @@ def execute_pipeline_run(
                 )
                 set_span_attributes({"run_terminal_status": str(RunStatus.CANCELLED)})
                 return
-            # ── Step 1: Mark running ──────────────────────────────────────────────
+            # ── Step 1: Claim exclusive attempt ownership & mark running ─────────
+            from fitcv_cp.retry_settings import get_run_retry_settings
+
+            settings = get_run_retry_settings(current_run_record)
+            lease_seconds = settings.lease_seconds
+            lease_started_at = datetime.datetime.now(datetime.timezone.utc)
+            lease_expires_at = lease_started_at + datetime.timedelta(
+                seconds=max(1, int(lease_seconds)) if float(lease_seconds) > 0 else 1
+            )
+            lease_controller = _AttemptLeaseController(
+                run_id=run_id,
+                attempt_id=attempt_id,
+                owner_token=owner_token,
+                worker_id=worker_id,
+                worker_pid=worker_pid,
+                queue_job_id=attempt_queue_job_id,
+                lease_seconds=lease_seconds,
+                database_path=database_path,
+                client=client,
+            )
+            claim_result = lease_controller.claim(now=lease_started_at)
+            if not claim_result.get("claimed"):
+                reject_reason = str(claim_result.get("reason") or "active_owner_exists")
+                active_attempt = claim_result.get("active_attempt") or claim_result.get("attempt") or {}
+                logger.warning(
+                    "[run_id=%s] Skipping duplicate/unowned attempt %s (%s; active_attempt=%s)",
+                    run_id,
+                    attempt_id,
+                    reject_reason,
+                    active_attempt.get("attempt_id"),
+                )
+                try:
+                    append_event(
+                        RunEvent(
+                            run_id=run_id,
+                            event_id=str(uuid.uuid4()),
+                            stage="run_attempt_rejected",
+                            level="warning",
+                            message=f"Rejected duplicate or unowned run attempt ({reject_reason})",
+                            created_at=lease_started_at,
+                            payload_json=json.dumps(
+                                {
+                                    "attempt_id": attempt_id,
+                                    "reason": reject_reason,
+                                    "queue_job_id": attempt_queue_job_id,
+                                    "active_attempt_id": active_attempt.get("attempt_id"),
+                                    "active_worker_id": active_attempt.get("worker_id"),
+                                },
+                                ensure_ascii=False,
+                            ),
+                        ),
+                        client=client,
+                    )
+                except Exception as inner:
+                    logger.warning("[run_id=%s] Failed to append run_attempt_rejected event: %s", run_id, inner)
+                set_span_attributes(
+                    {
+                        "run_attempt_rejected": True,
+                        "run_attempt_reject_reason": reject_reason,
+                    }
+                )
+                return
+
             update_run_status(
                 run_id, RunStatus.RUNNING, client=client,
                 started_at=(
@@ -3456,12 +4001,6 @@ def execute_pipeline_run(
                 ),
             )
 
-            from fitcv_cp.retry_settings import get_run_retry_settings
-
-            settings = get_run_retry_settings(current_run_record)
-            lease_seconds = settings.lease_seconds
-            lease_started_at = datetime.datetime.now(datetime.timezone.utc)
-            lease_expires_at = lease_started_at + datetime.timedelta(seconds=max(1, lease_seconds))
             append_event(
                 RunEvent(
                     run_id=run_id,
@@ -3471,11 +4010,14 @@ def execute_pipeline_run(
                     message="Run attempt started",
                     created_at=lease_started_at,
                     payload_json=json.dumps(
-                        run_attempt_payload_v1(
+                        _run_attempt_event_payload(
                             attempt_id=attempt_id,
                             status=RunStatus.RUNNING.value,
                             rq_job_id=attempt_queue_job_id,
-                            worker_id=os.environ.get("HOSTNAME"),
+                            worker_id=worker_id,
+                            worker_pid=worker_pid,
+                            owner_token=owner_token,
+                            heartbeat_at=lease_started_at,
                             lease_started_at=lease_started_at,
                             lease_expires_at=lease_expires_at,
                         ),
@@ -3484,45 +4026,12 @@ def execute_pipeline_run(
                 ),
                 client=client,
             )
-
-            _last_lease_renew_at = 0.0
+            lease_controller.start_heartbeat()
 
             def _maybe_renew_attempt_lease() -> None:
-                nonlocal _last_lease_renew_at
-                if lease_seconds <= 0:
-                    return
-                now_monotonic = time.monotonic()
-                renew_interval = max(5.0, float(lease_seconds) / 3.0)
-                if (now_monotonic - _last_lease_renew_at) < renew_interval:
-                    return
-                _last_lease_renew_at = now_monotonic
-                renewed_at = datetime.datetime.now(datetime.timezone.utc)
-                renewed_expires_at = renewed_at + datetime.timedelta(seconds=max(1, lease_seconds))
-                try:
-                    append_event(
-                        RunEvent(
-                            run_id=run_id,
-                            event_id=str(uuid.uuid4()),
-                            stage="run_attempt",
-                            level="info",
-                            message="Run attempt lease renewed",
-                            created_at=renewed_at,
-                            payload_json=json.dumps(
-                                run_attempt_payload_v1(
-                                    attempt_id=attempt_id,
-                                    status=RunStatus.RUNNING.value,
-                                    rq_job_id=attempt_queue_job_id,
-                                    worker_id=os.environ.get("HOSTNAME"),
-                                    lease_started_at=renewed_at,
-                                    lease_expires_at=renewed_expires_at,
-                                ),
-                                ensure_ascii=False,
-                            ),
-                        ),
-                        client=client,
-                    )
-                except Exception as inner:
-                    logger.warning("[run_id=%s] Failed to renew run attempt lease: %s", run_id, inner)
+                if lease_controller is not None:
+                    if not lease_controller.renew(force=False, liveness_source="worker_checkpoint"):
+                        lease_controller.assert_owned()
 
             # ── Step 2: Read current row (reads cancel_requested_at + config snapshot)
             with observe_span(
@@ -3630,14 +4139,20 @@ def execute_pipeline_run(
             def _cancellation_check() -> bool:
                 """Lightweight re-read to check if cancel was requested mid-flight."""
                 nonlocal _last_cancel_check_at, _last_cancel_check_result
+                if lease_controller is not None and lease_controller.ownership_lost:
+                    lease_controller.assert_owned()
                 now = time.monotonic()
                 if (now - _last_cancel_check_at) < 2.0:
                     return _last_cancel_check_result
                 _last_cancel_check_at = now
                 try:
+                    if lease_controller is not None:
+                        lease_controller.assert_owned()
                     current = get_run(run_id, client=client)
                     _last_cancel_check_result = current is not None and current.cancel_requested_at is not None
                     _maybe_renew_attempt_lease()
+                except AttemptOwnershipLostError:
+                    raise
                 except Exception:  # noqa: BLE001
                     # Cancellation is best-effort; if run state store is transiently unavailable,
                     # keep pipeline progressing instead of failing mid-run.
@@ -3647,18 +4162,18 @@ def execute_pipeline_run(
             _last_cancel_check_at = 0.0
             _last_cancel_check_result = False
 
-            reuse_policy_stages = ("ranking", "cv_analysis", "cv_generation", "synonym_triage")
-            allow_checkpointed_sources = any(
-                resolve_reuse_stage_policy(effective_config or {}, stage).source_scope == "succeeded_or_checkpointed"
-                for stage in reuse_policy_stages
-            )
-            late_stage_reuse_snapshots = _collect_late_stage_reuse_snapshots(
+            late_stage_reuse_snapshots = _collect_indexed_stage_reuse_snapshots(
                 current_run_id=run_id,
-                allow_checkpointed_sources=allow_checkpointed_sources,
-                client=client,
+                run_record=run_record,
+                effective_config=effective_config,
+                config_path=config_path,
+                jobs_path=jobs_path,
+                checkpoint_payload=checkpoint_payload,
             )
 
             def _stage_progress_callback(progress_summary: dict[str, Any]) -> None:
+                if lease_controller is not None:
+                    lease_controller.assert_owned()
                 if run_mode != "run_all":
                     return
                 snapshot_time = datetime.datetime.now(datetime.timezone.utc)
@@ -3731,6 +4246,8 @@ def execute_pipeline_run(
             if paused_after_stage is not None and _stage_technical_failure(summary) is not None:
                 paused_after_stage = None
             if paused_after_stage is not None:
+                if lease_controller is not None:
+                    lease_controller.assert_owned()
                 checkpoint_time = datetime.datetime.now(datetime.timezone.utc)
                 checkpoint_payload_json = _build_manual_checkpoint_payload(
                     run_id=run_id,
@@ -3774,6 +4291,10 @@ def execute_pipeline_run(
                         ),
                     }
                     commit_run_lifecycle_transition(run_id, **transition)
+                    if lease_controller is not None:
+                        lease_controller.release("paused", now=checkpoint_time)
+                except AttemptOwnershipLostError:
+                    raise
                 except Exception as exc:
                     failure_code = "checkpoint_persistence_failed"
                     logger.exception(
@@ -4012,6 +4533,8 @@ def execute_pipeline_run(
                     }
                 )
                 attempt_terminal_persisted = False
+                if lease_controller is not None:
+                    lease_controller.assert_owned()
                 try:
                     append_event(
                         RunEvent(
@@ -4022,11 +4545,14 @@ def execute_pipeline_run(
                             message="Run attempt finished",
                             created_at=datetime.datetime.now(datetime.timezone.utc),
                             payload_json=json.dumps(
-                                run_attempt_payload_v1(
+                                _run_attempt_event_payload(
                                     attempt_id=attempt_id,
                                     status=str(terminal_status.value),
                                     rq_job_id=attempt_queue_job_id,
-                                    worker_id=os.environ.get("HOSTNAME"),
+                                    worker_id=worker_id,
+                                    worker_pid=worker_pid,
+                                    owner_token=owner_token,
+                                    heartbeat_at=finished_at,
                                     finished_at=finished_at,
                                 ),
                                 ensure_ascii=False,
@@ -4153,6 +4679,8 @@ def execute_pipeline_run(
                         snapshot_at=artifact_snapshot_at,
                     )
                 commit_run_lifecycle_transition(run_id, **terminal_transition)
+                if lease_controller is not None:
+                    lease_controller.release(str(terminal_status.value), now=finished_at)
                 export_results = list(summary.get("export_results") or [])
                 try:
                     update_run_results_export(
@@ -4344,8 +4872,65 @@ def execute_pipeline_run(
                 except Exception as mirror_exc:
                     logger.warning("[run_id=%s] Failed to persist terminal artifact mirror: %s", run_id, mirror_exc)
 
+        except AttemptOwnershipLostError as exc:
+            # ── Step 5 (fenced): Ownership lost to another worker/reconciler ──────
+            if lease_controller is not None:
+                lease_controller.stop_heartbeat()
+            lost_at = datetime.datetime.now(datetime.timezone.utc)
+            reason = (
+                lease_controller.ownership_lost_reason
+                if lease_controller is not None and lease_controller.ownership_lost_reason
+                else "ownership_lost"
+            )
+            logger.warning(
+                "[run_id=%s] Aborting attempt %s after ownership loss (%s): %s",
+                run_id,
+                attempt_id,
+                reason,
+                exc,
+            )
+            set_span_attributes(
+                {
+                    "run_attempt_ownership_lost": True,
+                    "run_attempt_ownership_lost_reason": reason,
+                }
+            )
+            try:
+                append_event(
+                    RunEvent(
+                        run_id=run_id,
+                        event_id=str(uuid.uuid4()),
+                        stage="run_attempt_ownership_lost",
+                        level="warning",
+                        message=f"Run attempt aborted after ownership loss ({reason})",
+                        created_at=lost_at,
+                        payload_json=json.dumps(
+                            {
+                                "attempt_id": attempt_id,
+                                "owner_token": owner_token,
+                                "worker_id": worker_id,
+                                "reason": reason,
+                            },
+                            ensure_ascii=False,
+                        ),
+                    ),
+                    client=client,
+                )
+            except Exception as inner:
+                logger.warning("[run_id=%s] Failed to append ownership_lost event: %s", run_id, inner)
+            return
+
         except PipelineCancelled as exc:
             # ── Step 5 (alt): Pipeline was cancelled at a checkpoint ──────────────
+            if lease_controller is not None:
+                lease_controller.stop_heartbeat()
+                if not lease_controller.verify_ownership():
+                    logger.warning(
+                        "[run_id=%s] Skipping cancelled terminalization for attempt %s after ownership loss",
+                        run_id,
+                        attempt_id,
+                    )
+                    return
             logger.info("[run_id=%s] Pipeline cancelled at checkpoint: %s", run_id, exc)
             cancelled_at = datetime.datetime.now(datetime.timezone.utc)
             set_span_attributes({"run_terminal_status": str(RunStatus.CANCELLED)})
@@ -4359,11 +4944,14 @@ def execute_pipeline_run(
                         message="Run attempt cancelled",
                         created_at=cancelled_at,
                         payload_json=json.dumps(
-                            run_attempt_payload_v1(
+                            _run_attempt_event_payload(
                                 attempt_id=attempt_id,
                                 status=RunStatus.CANCELLED.value,
                                 rq_job_id=attempt_queue_job_id,
-                                worker_id=os.environ.get("HOSTNAME"),
+                                worker_id=worker_id,
+                                worker_pid=worker_pid,
+                                owner_token=owner_token,
+                                heartbeat_at=cancelled_at,
                                 finished_at=cancelled_at,
                                 error_classification="canceled",
                                 error_summary="cancel_requested",
@@ -4376,6 +4964,10 @@ def execute_pipeline_run(
                 )
             except Exception as inner:
                 logger.warning("[run_id=%s] Failed to append run attempt cancelled event: %s", run_id, inner)
+            if lease_controller is not None:
+                release_res = lease_controller.release(RunStatus.CANCELLED.value, now=cancelled_at)
+                if release_res.get("ownership_lost"):
+                    return
             if isinstance(summary, dict) and summary:
                 try:
                     _persist_shared_progress_snapshot(
@@ -4421,14 +5013,87 @@ def execute_pipeline_run(
 
         except Exception as exc:
             # ── Step 7: Unexpected pipeline failure ───────────────────────────────
+            if lease_controller is not None:
+                lease_controller.stop_heartbeat()
+                if not lease_controller.verify_ownership():
+                    logger.warning(
+                        "[run_id=%s] Skipping failure terminalization for attempt %s after ownership loss: %s",
+                        run_id,
+                        attempt_id,
+                        exc,
+                    )
+                    return
             logger.exception("[run_id=%s] Pipeline failed: %s", run_id, exc)
             failed_at = datetime.datetime.now(datetime.timezone.utc)
+            if lease_controller is not None and lease_controller._claimed_in_sqlite:
+                # The owner-token-conditional SQLite write is the authority. The
+                # event below is only a best-effort history/display record.
+                classification = classify_exception_for_retry(exc)
+                intent_event = RunEvent(
+                    run_id=run_id,
+                    event_id=str(uuid.uuid4()),
+                    stage="run_attempt_failure_intent",
+                    level="error",
+                    message="Run attempt failure intent recorded; awaiting owner exit",
+                    created_at=failed_at,
+                    payload_json=json.dumps(
+                        {
+                            "attempt_id": attempt_id,
+                            "owner_token": owner_token,
+                            "worker_id": worker_id,
+                            "worker_pid": worker_pid,
+                            "queue_job_id": attempt_queue_job_id,
+                            "failure_at": iso_or_none(failed_at),
+                            "error_classification": classification.classification,
+                            "error_summary": classification.summary,
+                            "error_details": classification.details,
+                        },
+                        ensure_ascii=False,
+                    ),
+                )
+                try:
+                    durable_intent = record_run_attempt_failure_intent(
+                        run_id=run_id,
+                        attempt_id=attempt_id,
+                        owner_token=owner_token,
+                        diagnostic_message=intent_event.payload_json,
+                        now=failed_at,
+                        database_path=database_path,
+                    )
+                    if not durable_intent.get("recorded"):
+                        logger.warning(
+                            "[run_id=%s] Failure intent rejected for attempt %s: %s",
+                            run_id,
+                            attempt_id,
+                            durable_intent.get("reason"),
+                        )
+                    else:
+                        set_span_attributes({
+                            "run_terminal_status": str(RunStatus.FAILED),
+                            "run_attempt_failure_intent": True,
+                        })
+                        try:
+                            append_event(intent_event, client=client)
+                        except Exception as event_exc:
+                            logger.warning(
+                                "[run_id=%s] Failure intent is durable but history event append failed: %s",
+                                run_id,
+                                event_exc,
+                            )
+                except Exception as intent_exc:
+                    logger.warning(
+                        "[run_id=%s] Failed to persist failure intent; retaining attempt ownership: %s",
+                        run_id,
+                        intent_exc,
+                    )
+                return
             set_span_attributes({
                 "run_terminal_status": str(RunStatus.FAILED),
                 "error.message": str(exc),
             })
+            error_detail_limit = getattr(settings, "error_detail_limit", 2048) if settings is not None else 2048
+            classification = classify_exception_for_retry(exc)
             try:
-                classification = classify_exception_for_retry(exc)
                 append_event(
                     RunEvent(
                         run_id=run_id,
@@ -4438,16 +5103,19 @@ def execute_pipeline_run(
                         message="Run attempt failed",
                         created_at=failed_at,
                         payload_json=json.dumps(
-                            run_attempt_payload_v1(
+                            _run_attempt_event_payload(
                                 attempt_id=attempt_id,
                                 status=RunStatus.FAILED.value,
                                 rq_job_id=attempt_queue_job_id,
-                                worker_id=os.environ.get("HOSTNAME"),
+                                worker_id=worker_id,
+                                worker_pid=worker_pid,
+                                owner_token=owner_token,
+                                heartbeat_at=failed_at,
                                 finished_at=failed_at,
                                 error_classification=classification.classification,
                                 error_summary=classification.summary,
                                 error_details=classification.details,
-                                error_details_max_chars=settings.error_detail_limit,
+                                error_details_max_chars=error_detail_limit,
                                 retry_eligible=(classification.classification in {"transient", "unknown"}),
                             ),
                             ensure_ascii=False,
@@ -4457,6 +5125,15 @@ def execute_pipeline_run(
                 )
             except Exception as inner:
                 logger.warning("[run_id=%s] Failed to append run attempt failed event: %s", run_id, inner)
+            if lease_controller is not None:
+                release_res = lease_controller.release(
+                    RunStatus.FAILED.value,
+                    now=failed_at,
+                    diagnostic_code=classification.classification,
+                    diagnostic_message=classification.summary,
+                )
+                if release_res.get("ownership_lost"):
+                    return
             if isinstance(summary, dict) and summary:
                 try:
                     _persist_shared_progress_snapshot(
@@ -4520,8 +5197,11 @@ def execute_pipeline_run(
                 logger.warning("[run_id=%s] Failed to persist terminal artifact mirror: %s", run_id, mirror_exc)
 
         finally:
-            if delivery_loop is not None:
-                delivery_loop.stop(
+            if lease_controller is not None:
+                lease_controller.stop_heartbeat()
+            if delivery_lease is not None:
+                release_process_event_delivery_loop(
+                    delivery_lease,
                     final_drain=True,
                     shutdown_deadline=time.monotonic() + 5.5,
                 )

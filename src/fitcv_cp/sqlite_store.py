@@ -26,12 +26,13 @@ import os
 import re
 import shutil
 import sqlite3
+import threading
 import time
 import unicodedata
 import uuid
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from typing import Any, Callable, Optional
 from urllib.parse import quote
 
@@ -40,6 +41,11 @@ from fitcv.persistence import get_local_sqlite_path
 from fitcv.shortlist_runtime import build_contract_fingerprint
 from fitcv.ranking_contract import normalize_score_state
 from fitcv.rule_filter import evaluate_title_filter, normalize_title_keywords
+from fitcv.reuse_law_engine import (
+    build_indexed_reuse_key,
+    eligible_source_scopes,
+    verify_indexed_reuse_candidate,
+)
 from fitcv.pipeline_stages.common import job_identity_index_keys, job_identity_keys
 from fitcv_cp.backend_runtime import get_backend_runtime
 from fitcv_cp.candidate_profile_seeds import build_candidate_profile_seeds
@@ -135,7 +141,7 @@ _EVENT_APPEND_RETRY_DELAY_SECONDS = 0.2
 _DEGRADATION_REASON_NONE = "none"
 _SQLITE_OPEN_RETRY_ATTEMPTS = 3
 _SQLITE_OPEN_RETRY_DELAY_SECONDS = 0.2
-CONTROL_PLANE_SCHEMA_VERSION = 10
+CONTROL_PLANE_SCHEMA_VERSION = 12
 _CV_PDF_STATUSES = {"pending", "generated", "failed"}
 _CV_SUBMISSION_CLEARANCES = {"blocked", "eligible"}
 _USABLE_CV_GENERATION_STATUSES = frozenset({"generated", "review_required", "not_validated", "pdf_failed"})
@@ -220,6 +226,114 @@ def _ensure_cv_lifecycle_columns(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE cv_versions ADD COLUMN pdf_content_checksum TEXT")
     if "pdf_content_blob" not in columns:
         conn.execute("ALTER TABLE cv_versions ADD COLUMN pdf_content_blob BLOB")
+
+
+def _ensure_run_attempts_table(conn: sqlite3.Connection) -> None:
+    """Create durable run-attempt ownership and liveness table."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS run_attempts (
+            attempt_id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL,
+            owner_token TEXT NOT NULL,
+            worker_id TEXT NOT NULL,
+            worker_pid INTEGER,
+            queue_job_id TEXT,
+            status TEXT NOT NULL CHECK (
+                status IN ('running', 'paused', 'succeeded', 'failed', 'cancelled', 'abandoned', 'superseded')
+            ),
+            lease_started_at TEXT NOT NULL,
+            heartbeat_at TEXT NOT NULL,
+            lease_expires_at TEXT NOT NULL,
+            released_at TEXT,
+            finished_at TEXT,
+            renewal_count INTEGER NOT NULL DEFAULT 0 CHECK (renewal_count >= 0),
+            liveness_source TEXT NOT NULL DEFAULT 'worker_claim',
+            last_diagnostic_code TEXT,
+            last_diagnostic_message TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            CHECK (length(trim(attempt_id)) > 0),
+            CHECK (length(trim(run_id)) > 0),
+            CHECK (length(trim(owner_token)) > 0),
+            CHECK (length(trim(worker_id)) > 0)
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS ix_run_attempts_run_status
+            ON run_attempts(run_id, status, lease_expires_at DESC, updated_at DESC)
+        """
+    )
+    conn.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS ux_run_attempts_active_run
+            ON run_attempts(run_id)
+            WHERE status = 'running'
+        """
+    )
+
+
+def _ensure_stage_reuse_schema_objects(conn: sqlite3.Connection) -> None:
+    """Create indexed stage-reuse table and CV reuse fingerprint index."""
+    cv_columns = {
+        str(row[1] or "")
+        for row in conn.execute("PRAGMA table_info(cv_versions)").fetchall()
+    }
+    if {
+        "cv_generation_input_fingerprint",
+        "generation_status",
+        "submission_clearance",
+        "generated_at",
+    } <= cv_columns:
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS ix_cv_versions_reuse_fingerprint
+                ON cv_versions(
+                    cv_generation_input_fingerprint,
+                    generation_status,
+                    submission_clearance,
+                    generated_at DESC
+                )
+                WHERE cv_generation_input_fingerprint IS NOT NULL
+            """
+        )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS stage_reuse_entries (
+            reuse_key TEXT PRIMARY KEY,
+            stage_id TEXT NOT NULL,
+            input_fingerprint TEXT NOT NULL,
+            candidate_identity TEXT NOT NULL,
+            config_fingerprint TEXT NOT NULL,
+            policy_fingerprint TEXT NOT NULL,
+            scope TEXT NOT NULL,
+            source_run_id TEXT,
+            result_status TEXT NOT NULL DEFAULT 'valid',
+            payload_json TEXT NOT NULL CHECK (json_valid(payload_json)),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            CHECK (length(trim(stage_id)) > 0),
+            CHECK (length(trim(input_fingerprint)) > 0),
+            CHECK (length(trim(candidate_identity)) > 0),
+            CHECK (length(trim(config_fingerprint)) > 0),
+            CHECK (length(trim(policy_fingerprint)) > 0),
+            CHECK (length(trim(scope)) > 0)
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS ix_stage_reuse_entries_lookup
+            ON stage_reuse_entries(
+                stage_id,
+                input_fingerprint,
+                result_status,
+                updated_at DESC
+            )
+        """
+    )
 
 
 def _legacy_profile_name(profile_name: Any, original_filename: Any) -> str:
@@ -417,7 +531,6 @@ def _configure_sqlite_connection(conn: sqlite3.Connection) -> None:
                 raise
             raise
 
-    _safe_pragma("PRAGMA journal_mode=WAL;", "journal_mode")
     _safe_pragma("PRAGMA synchronous=NORMAL;", "synchronous")
     _safe_pragma("PRAGMA busy_timeout=30000;", "busy_timeout")
     _safe_pragma("PRAGMA foreign_keys=ON;", "foreign_keys")
@@ -884,7 +997,7 @@ def _ensure_control_plane_schema(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
         )
     }
-    if version not in {0, 3, 4, 5, 6, 7, 8, 9, CONTROL_PLANE_SCHEMA_VERSION} or (version == 0 and existing_tables):
+    if version not in {0, 3, 4, 5, 6, 7, 8, 9, 10, 11, CONTROL_PLANE_SCHEMA_VERSION} or (version == 0 and existing_tables):
         raise DatabaseSchemaIncompatibleError(version)
     validate_catalog(tuple(record.as_dict() for record in BUNDLED_COMPANY_CATALOG))
     if version == CONTROL_PLANE_SCHEMA_VERSION and "integration_migrations" in existing_tables:
@@ -1067,9 +1180,25 @@ def _ensure_control_plane_schema(
         projected_structured_count INTEGER NOT NULL DEFAULT 0 CHECK (projected_structured_count >= 0),
         results_export_dirty INTEGER NOT NULL DEFAULT 0 CHECK (results_export_dirty IN (0, 1)),
         row_revision INTEGER NOT NULL DEFAULT 1 CHECK (row_revision > 0),
+        job_result_revision INTEGER NOT NULL DEFAULT 0 CHECK (job_result_revision >= 0),
         compatibility_json TEXT NOT NULL CHECK (json_valid(compatibility_json)),
         CHECK (finished_at IS NULL OR backend_status IN ('cancelled', 'succeeded', 'failed')),
         CHECK (archived_at IS NULL OR backend_status NOT IN ('queued', 'running', 'awaiting_continue', 'cancelling'))
+    );
+
+    CREATE TABLE IF NOT EXISTS run_job_result_aggregates (
+        run_id TEXT PRIMARY KEY REFERENCES pipeline_runs(run_id) ON DELETE CASCADE,
+        stage_totals_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(stage_totals_json)),
+        cv_outcomes_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(cv_outcomes_json)),
+        result_fingerprint TEXT NOT NULL DEFAULT ''
+    );
+
+    CREATE TABLE IF NOT EXISTS run_job_result_contributions (
+        run_job_id TEXT PRIMARY KEY REFERENCES run_jobs(run_job_id) ON DELETE CASCADE,
+        run_id TEXT NOT NULL REFERENCES pipeline_runs(run_id) ON DELETE CASCADE,
+        stage_totals_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(stage_totals_json)),
+        cv_outcomes_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(cv_outcomes_json)),
+        result_fingerprint TEXT NOT NULL DEFAULT ''
     );
     CREATE INDEX IF NOT EXISTS ix_pipeline_runs_created ON pipeline_runs(created_at DESC, run_id DESC);
     CREATE INDEX IF NOT EXISTS ix_pipeline_runs_archived ON pipeline_runs(archived_at, created_at DESC);
@@ -1224,7 +1353,6 @@ def _ensure_control_plane_schema(
     );
     CREATE INDEX IF NOT EXISTS ix_run_jobs_title ON run_jobs(run_id, title COLLATE NOCASE, run_job_id);
     CREATE INDEX IF NOT EXISTS ix_run_jobs_fingerprint ON run_jobs(source_fingerprint);
-    CREATE INDEX IF NOT EXISTS ix_run_jobs_score_sort ON run_jobs(run_id, (ai_score IS NULL), ai_score DESC, title_sort_key, source_url, run_job_id);
 
     CREATE TABLE IF NOT EXISTS run_job_stage_results (
         run_job_id TEXT NOT NULL REFERENCES run_jobs(run_job_id) ON DELETE CASCADE,
@@ -1662,6 +1790,10 @@ def _ensure_control_plane_schema(
             str(row[1] or "")
             for row in conn.execute("PRAGMA table_info(pipeline_runs)").fetchall()
         }
+        if "job_result_revision" not in pipeline_run_columns:
+            conn.execute(
+                "ALTER TABLE pipeline_runs ADD COLUMN job_result_revision INTEGER NOT NULL DEFAULT 0"
+            )
         if "settings_used_json" not in pipeline_run_columns:
             conn.execute("ALTER TABLE pipeline_runs ADD COLUMN settings_used_json TEXT")
         if "search_text_normalized" not in pipeline_run_columns:
@@ -1704,12 +1836,15 @@ def _ensure_control_plane_schema(
         if version in {6, 7, 8}:
             _migrate_control_plane_schema_8_to_9(conn)
         _ensure_run_job_query_projection_columns(conn, existing_version=version)
+        _ensure_run_job_result_aggregates(conn, existing_version=version)
         _quarantine_legacy_example_companies(conn)
         conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS ux_tracked_companies_catalog_identity "
             "ON tracked_companies(catalog_source, catalog_id) "
             "WHERE catalog_source IS NOT NULL AND catalog_id IS NOT NULL"
         )
+        _ensure_stage_reuse_schema_objects(conn)
+        _ensure_run_attempts_table(conn)
         if version == 4:
             _migrate_candidate_profiles_v4_to_v5(conn)
         if candidate_profiles is not None:
@@ -1948,6 +2083,39 @@ def initialize_control_plane_database(
         conn.execute("BEGIN IMMEDIATE")
         _seed_synonym_policy_bundle(conn, policies)
         conn.commit()
+
+    _configure_sqlite_wal(database_path)
+
+
+_STARTED_CONTROL_PLANE_DATABASES: set[tuple[int, str]] = set()
+_CONTROL_PLANE_STARTUP_LOCK = threading.Lock()
+
+
+def _configure_sqlite_wal(database_path: Path) -> None:
+    with _sqlite_connection(database_path) as conn:
+        conn.execute("PRAGMA journal_mode=WAL;")
+
+
+def startup_control_plane_database(
+    database_path: Path,
+    candidate_profile_path: Path,
+    *,
+    synonym_paths: dict[str, Path] | None = None,
+) -> None:
+    """Initialize shared SQLite state and recover journals once per process/database."""
+    key = (os.getpid(), str(database_path.resolve()))
+    with _CONTROL_PLANE_STARTUP_LOCK:
+        if key in _STARTED_CONTROL_PLANE_DATABASES:
+            return
+        initialize_control_plane_database(
+            database_path,
+            candidate_profile_path,
+            synonym_paths=synonym_paths,
+        )
+        recover_all_process_event_journals()
+        _STARTED_CONTROL_PLANE_DATABASES.add(key)
+
+
 def ensure_control_plane_database(
     database_path: Path,
     candidate_profile_path: Path,
@@ -1955,17 +2123,12 @@ def ensure_control_plane_database(
     synonym_paths: dict[str, Path] | None = None,
 ) -> None:
     if not database_path.exists():
-        initialize_control_plane_database(
-            database_path,
-            candidate_profile_path,
-            synonym_paths=synonym_paths,
+        raise FileNotFoundError(
+            f"control-plane database is not initialized: {database_path}; "
+            "call startup_control_plane_database at process startup"
         )
-        recover_all_process_event_journals()
-        return
     with _sqlite_connection(database_path) as conn:
         _require_control_plane_schema(conn)
-        _ensure_process_event_tables(conn)
-    recover_all_process_event_journals()
 
 def _synonym_policy_resource(conn: sqlite3.Connection, synonym_type: str) -> dict[str, Any]:
     conn.row_factory = sqlite3.Row
@@ -8553,61 +8716,678 @@ def get_events(run_id: str, *_compat_args: Any, **_compat_kwargs: Any) -> list[R
     ]
 
 
+def _resolve_effective_reuse_scope(
+    source_run_status: Any,
+    stored_scope: Any,
+) -> str:
+    """Resolve authoritative source scope from run status when linked, else stored scope."""
+    run_status = str(source_run_status or "").strip().lower()
+    if run_status:
+        if run_status == "succeeded":
+            return "succeeded"
+        if run_status == "awaiting_continue":
+            return "checkpointed"
+        return ""
+    return str(stored_scope or "").strip().lower()
+
+
+def _sql_run_scope_predicate(source_scope: str | None, *, run_alias: str = "pr") -> str | None:
+    """Return SQL filter for pipeline_runs lifecycle eligibility, or None if invalid scope."""
+    normalized = str(source_scope or "succeeded_or_checkpointed").strip().lower()
+    if normalized in {"succeeded_only", "succeeded"}:
+        return f"({run_alias}.run_id IS NULL OR {run_alias}.backend_status = 'succeeded')"
+    if normalized == "succeeded_or_checkpointed":
+        return f"({run_alias}.run_id IS NULL OR {run_alias}.backend_status IN ('succeeded', 'awaiting_continue'))"
+    if normalized in {"checkpointed", "awaiting_continue"}:
+        return f"({run_alias}.run_id IS NULL OR {run_alias}.backend_status = 'awaiting_continue')"
+    return None
+
+
+DEFAULT_CV_REUSE_PAGE_SIZE = 100
+DEFAULT_RANKING_REUSE_BATCH_SIZE = 100
+RANKING_REUSE_FIXED_QUERY_OVERHEAD = 1
+_CV_REUSE_FP_CHUNK_SIZE = 400
+_UNSET_CURSOR = object()
+
+
+def _verify_cv_reuse_candidate_row(
+    row_dict: dict[str, Any],
+    *,
+    candidate_identity: str | None,
+    config_fingerprint: str | None,
+    policy_fingerprint: str | None,
+    source_scope: str | None,
+    effective_scope_policy: str,
+    allowed_scopes: tuple[str, ...],
+    require_identity_match: bool,
+) -> dict[str, Any] | None:
+    fingerprint = str(row_dict.get("cv_generation_input_fingerprint") or "").strip()
+    if not fingerprint:
+        return None
+    input_snapshot = _decode_json_or_none(row_dict.get("input_snapshot_json"))
+    reuse_identity = (
+        dict(input_snapshot.get("reuse_identity") or {})
+        if isinstance(input_snapshot, dict) and isinstance(input_snapshot.get("reuse_identity"), dict)
+        else {}
+    )
+    effective_scope = _resolve_effective_reuse_scope(
+        row_dict.get("source_run_status"),
+        reuse_identity.get("scope"),
+    )
+    row_candidate_identity = str(
+        reuse_identity.get("candidate_identity")
+        or row_dict.get("source_profile_revision")
+        or ""
+    ).strip()
+    row_config_fingerprint = str(
+        reuse_identity.get("config_fingerprint")
+        or row_dict.get("source_settings_revision")
+        or ""
+    ).strip()
+    row_policy_fingerprint = str(reuse_identity.get("policy_fingerprint") or "").strip()
+
+    if require_identity_match:
+        expected_key = build_indexed_reuse_key(
+            stage="cv_generation",
+            input_fingerprint=fingerprint,
+            candidate_identity=candidate_identity,
+            config_fingerprint=config_fingerprint,
+            policy_fingerprint=policy_fingerprint,
+            scope=effective_scope_policy,
+        )
+        matched, _reason = verify_indexed_reuse_candidate(
+            expected_key,
+            {
+                "stage": str(reuse_identity.get("stage") or "cv_generation"),
+                "input_fingerprint": fingerprint,
+                "candidate_identity": row_candidate_identity,
+                "config_fingerprint": row_config_fingerprint,
+                "policy_fingerprint": row_policy_fingerprint,
+                "scope": effective_scope,
+                "generation_status": row_dict.get("generation_status"),
+            },
+            allowed_scopes=allowed_scopes,
+            allowed_statuses=("generated",),
+        )
+        if not matched:
+            return None
+    else:
+        if candidate_identity is not None and row_candidate_identity != str(candidate_identity).strip():
+            return None
+        if config_fingerprint is not None and row_config_fingerprint != str(config_fingerprint).strip():
+            return None
+        if policy_fingerprint is not None and row_policy_fingerprint != str(policy_fingerprint).strip():
+            return None
+        if source_scope is not None:
+            if not effective_scope or effective_scope not in allowed_scopes:
+                return None
+        elif row_dict.get("source_run_status") is not None and effective_scope not in allowed_scopes:
+            return None
+
+    return {
+        "input_snapshot": input_snapshot if isinstance(input_snapshot, dict) else None,
+        "reuse_identity": {
+            **reuse_identity,
+            "stage": str(reuse_identity.get("stage") or "cv_generation"),
+            "input_fingerprint": fingerprint,
+            "candidate_identity": row_candidate_identity,
+            "config_fingerprint": row_config_fingerprint,
+            "policy_fingerprint": row_policy_fingerprint,
+            "scope": effective_scope,
+        },
+    }
+
+
+def lookup_reusable_cv_versions_with_status(
+    fingerprints: list[str],
+    *_compat_args: Any,
+    limit: int = 500,
+    candidate_identity: str | None = None,
+    config_fingerprint: str | None = None,
+    policy_fingerprint: str | None = None,
+    source_scope: str | None = None,
+    require_identity_match: bool = False,
+    page_size: int = DEFAULT_CV_REUSE_PAGE_SIZE,
+    max_scan_rows: int | None = None,
+    **_compat_kwargs: Any,
+) -> dict[str, Any]:
+    """Select eligible reusable CV versions across bounded keyset pages with explicit cap status."""
+    normalized = list(
+        dict.fromkeys(
+            str(item or "").strip() for item in fingerprints if str(item or "").strip()
+        )
+    )
+    empty_result = {
+        "matches": {},
+        "lookup_status": "complete",
+        "source_exhausted": True,
+        "scan_cap_reached": False,
+        "rows_scanned": 0,
+        "pages_scanned": 0,
+    }
+    if not normalized:
+        return empty_result
+    if candidate_identity is not None and not str(candidate_identity).strip():
+        return empty_result
+    if config_fingerprint is not None and not str(config_fingerprint).strip():
+        return empty_result
+    if policy_fingerprint is not None and not str(policy_fingerprint).strip():
+        return empty_result
+    if source_scope is not None and not eligible_source_scopes(source_scope):
+        return empty_result
+    if require_identity_match and not (
+        str(candidate_identity or "").strip()
+        and str(config_fingerprint or "").strip()
+        and str(policy_fingerprint or "").strip()
+        and eligible_source_scopes(source_scope)
+    ):
+        return empty_result
+
+    effective_scope_policy = str(source_scope or "succeeded_or_checkpointed").strip().lower()
+    allowed_scopes = eligible_source_scopes(effective_scope_policy)
+    if not allowed_scopes:
+        return empty_result
+
+    db_path = Path(_local_sqlite_path())
+    if not db_path.exists():
+        return empty_result
+    resolved_limit = max(1, min(int(limit or 500), 1000))
+    target_distinct = min(resolved_limit, len(normalized))
+    resolved_page_size = max(1, min(int(page_size or DEFAULT_CV_REUSE_PAGE_SIZE), 500))
+    resolved_max_scan = int(max_scan_rows) if max_scan_rows is not None and int(max_scan_rows) > 0 else None
+
+    rows_scanned = 0
+    pages_scanned = 0
+    scan_cap_reached = False
+    source_exhausted = True
+    matched_version_ids: list[str] = []
+    matched_meta_by_version_id: dict[str, tuple[str, dict[str, Any]]] = {}
+    matched_fingerprints: set[str] = set()
+    hydrated: dict[str, dict[str, Any]] = {}
+
+    with _sqlite_connection(db_path, read_only=True) as conn:
+        present_tables = {
+            str(row[0] or "")
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('cv_versions', 'pipeline_runs')"
+            ).fetchall()
+        }
+        if "cv_versions" not in present_tables:
+            return empty_result
+        cv_columns = {
+            str(row[1] or "")
+            for row in conn.execute("PRAGMA table_info(cv_versions)").fetchall()
+        }
+        required_cv_columns = {
+            "version_id",
+            "cv_generation_input_fingerprint",
+            "generation_status",
+            "submission_clearance",
+            "cv_markdown",
+        }
+        if not (required_cv_columns <= cv_columns):
+            return empty_result
+        has_pipeline_runs = "pipeline_runs" in present_tables
+        scope_predicate = _sql_run_scope_predicate(effective_scope_policy) if has_pipeline_runs else None
+        if has_pipeline_runs and scope_predicate is None:
+            return empty_result
+
+        scan_select_parts = [
+            "cv.version_id",
+            "cv.run_id",
+            "cv.generated_at",
+            "cv.cv_generation_input_fingerprint",
+            "cv.generation_status",
+            "cv.submission_clearance",
+            "cv.source_profile_revision" if "source_profile_revision" in cv_columns else "NULL AS source_profile_revision",
+            "cv.source_settings_revision" if "source_settings_revision" in cv_columns else "NULL AS source_settings_revision",
+            "cv.input_snapshot_json" if "input_snapshot_json" in cv_columns else "NULL AS input_snapshot_json",
+            "cv.input_checksum" if "input_checksum" in cv_columns else "NULL AS input_checksum",
+            "pr.backend_status AS source_run_status" if has_pipeline_runs else "NULL AS source_run_status",
+        ]
+        join_sql = "LEFT JOIN pipeline_runs pr ON pr.run_id = cv.run_id" if has_pipeline_runs else ""
+        conn.row_factory = sqlite3.Row
+
+        for chunk_start in range(0, len(normalized), _CV_REUSE_FP_CHUNK_SIZE):
+            if len(matched_fingerprints) >= target_distinct:
+                break
+            fp_chunk = normalized[chunk_start : chunk_start + _CV_REUSE_FP_CHUNK_SIZE]
+            base_where_parts = [
+                f"cv.cv_generation_input_fingerprint IN ({','.join('?' for _ in fp_chunk)})",
+                "cv.cv_generation_input_fingerprint IS NOT NULL",
+                "trim(cv.cv_generation_input_fingerprint) != ''",
+                "cv.generation_status = 'generated'",
+                "cv.submission_clearance = 'eligible'",
+                "cv.cv_markdown IS NOT NULL",
+                "trim(cv.cv_markdown) != ''",
+            ]
+            if scope_predicate:
+                base_where_parts.append(scope_predicate)
+
+            cursor_generated_at: Any = _UNSET_CURSOR
+            cursor_version_id: str | None = None
+            while len(matched_fingerprints) < target_distinct:
+                if resolved_max_scan is not None:
+                    remaining_budget = resolved_max_scan - rows_scanned
+                    if remaining_budget <= 0:
+                        scan_cap_reached = True
+                        source_exhausted = False
+                        break
+                    fetch_limit = min(resolved_page_size, remaining_budget)
+                else:
+                    fetch_limit = resolved_page_size
+
+                where_parts = list(base_where_parts)
+                params: list[Any] = list(fp_chunk)
+                if cursor_generated_at is not _UNSET_CURSOR and cursor_version_id is not None:
+                    if cursor_generated_at is None:
+                        where_parts.append("(cv.generated_at IS NULL AND cv.version_id < ?)")
+                        params.append(cursor_version_id)
+                    else:
+                        where_parts.append(
+                            "((cv.generated_at < ?) OR (cv.generated_at = ? AND cv.version_id < ?) OR cv.generated_at IS NULL)"
+                        )
+                        params.extend([cursor_generated_at, cursor_generated_at, cursor_version_id])
+                params.append(fetch_limit)
+
+                page_rows = conn.execute(
+                    f"""
+                    SELECT {", ".join(scan_select_parts)}
+                    FROM cv_versions cv
+                    {join_sql}
+                    WHERE {" AND ".join(where_parts)}
+                    ORDER BY cv.generated_at DESC, cv.version_id DESC
+                    LIMIT ?
+                    """,
+                    tuple(params),
+                ).fetchall()
+                pages_scanned += 1
+                rows_scanned += len(page_rows)
+                if not page_rows:
+                    break
+
+                for row in page_rows:
+                    row_dict = dict(row)
+                    fingerprint = str(row_dict.get("cv_generation_input_fingerprint") or "").strip()
+                    if not fingerprint or fingerprint in matched_fingerprints:
+                        continue
+                    verified_meta = _verify_cv_reuse_candidate_row(
+                        row_dict,
+                        candidate_identity=candidate_identity,
+                        config_fingerprint=config_fingerprint,
+                        policy_fingerprint=policy_fingerprint,
+                        source_scope=source_scope,
+                        effective_scope_policy=effective_scope_policy,
+                        allowed_scopes=allowed_scopes,
+                        require_identity_match=require_identity_match,
+                    )
+                    if verified_meta is None:
+                        continue
+                    vid = str(row_dict["version_id"])
+                    matched_fingerprints.add(fingerprint)
+                    matched_version_ids.append(vid)
+                    matched_meta_by_version_id[vid] = (fingerprint, verified_meta)
+                    if len(matched_fingerprints) >= target_distinct:
+                        break
+
+                if len(matched_fingerprints) >= target_distinct:
+                    break
+                if len(page_rows) < fetch_limit:
+                    break
+                if resolved_max_scan is not None and rows_scanned >= resolved_max_scan:
+                    scan_cap_reached = True
+                    source_exhausted = False
+                    break
+                last_row = page_rows[-1]
+                cursor_generated_at = last_row["generated_at"]
+                cursor_version_id = str(last_row["version_id"])
+
+            if scan_cap_reached:
+                break
+
+        if matched_version_ids:
+            select_parts = [
+                "cv.version_id",
+                "cv.run_id",
+                "cv.job_url",
+                "cv.fit_classification",
+                "cv.generated_at",
+                "cv.cv_generation_model",
+                "cv.cv_prompt_version",
+                "cv.cv_schema_version",
+                "cv.cv_structured_json",
+                "cv.cv_markdown",
+                "cv.cv_generation_input_fingerprint",
+                "cv.cv_generation_reuse_status",
+                "cv.quality_warnings_json",
+                "cv.generation_status",
+                "cv.submission_clearance",
+                "cv.source_profile_revision" if "source_profile_revision" in cv_columns else "NULL AS source_profile_revision",
+                "cv.source_settings_revision" if "source_settings_revision" in cv_columns else "NULL AS source_settings_revision",
+                "cv.input_snapshot_json" if "input_snapshot_json" in cv_columns else "NULL AS input_snapshot_json",
+                "cv.input_checksum" if "input_checksum" in cv_columns else "NULL AS input_checksum",
+                "cv.content_checksum" if "content_checksum" in cv_columns else "NULL AS content_checksum",
+                "cv.pdf_status" if "pdf_status" in cv_columns else "'pending' AS pdf_status",
+                "cv.pdf_content_length" if "pdf_content_length" in cv_columns else "NULL AS pdf_content_length",
+                "cv.pdf_content_checksum" if "pdf_content_checksum" in cv_columns else "NULL AS pdf_content_checksum",
+                "cv.pdf_content_blob" if "pdf_content_blob" in cv_columns else "NULL AS pdf_content_blob",
+                "pr.backend_status AS source_run_status" if has_pipeline_runs else "NULL AS source_run_status",
+            ]
+            rows_by_id = {
+                str(r["version_id"]): dict(r)
+                for r in conn.execute(
+                    f"""
+                    SELECT {", ".join(select_parts)}
+                    FROM cv_versions cv
+                    {join_sql}
+                    WHERE cv.version_id IN ({",".join("?" for _ in matched_version_ids)})
+                    """,
+                    tuple(matched_version_ids),
+                ).fetchall()
+            }
+            for vid in matched_version_ids:
+                row_dict = rows_by_id.get(vid)
+                if row_dict is None:
+                    continue
+                fingerprint, verified_meta = matched_meta_by_version_id[vid]
+                row_dict["cv_structured"] = _decode_json_or_none(row_dict.get("cv_structured_json"))
+                row_dict["quality_warnings"] = _decode_json_or_none(row_dict.get("quality_warnings_json"))
+                row_dict["input_snapshot"] = verified_meta["input_snapshot"]
+                row_dict["reuse_identity"] = verified_meta["reuse_identity"]
+                hydrated[fingerprint] = row_dict
+
+    if len(hydrated) >= target_distinct:
+        source_exhausted = False
+        scan_cap_reached = False
+
+    return {
+        "matches": hydrated,
+        "lookup_status": "incomplete" if scan_cap_reached else "complete",
+        "source_exhausted": source_exhausted,
+        "scan_cap_reached": scan_cap_reached,
+        "rows_scanned": rows_scanned,
+        "pages_scanned": pages_scanned,
+    }
+
+
 def lookup_reusable_cv_versions(
     fingerprints: list[str],
     *_compat_args: Any,
     limit: int = 500,
+    candidate_identity: str | None = None,
+    config_fingerprint: str | None = None,
+    policy_fingerprint: str | None = None,
+    source_scope: str | None = None,
+    require_identity_match: bool = False,
+    page_size: int = DEFAULT_CV_REUSE_PAGE_SIZE,
+    max_scan_rows: int | None = None,
     **_compat_kwargs: Any,
 ) -> dict[str, dict[str, Any]]:
-    normalized = [str(item or "").strip() for item in fingerprints if str(item or "").strip()]
-    if not normalized:
+    return lookup_reusable_cv_versions_with_status(
+        fingerprints,
+        limit=limit,
+        candidate_identity=candidate_identity,
+        config_fingerprint=config_fingerprint,
+        policy_fingerprint=policy_fingerprint,
+        source_scope=source_scope,
+        require_identity_match=require_identity_match,
+        page_size=page_size,
+        max_scan_rows=max_scan_rows,
+    )["matches"]
+
+
+def store_reusable_stage_entries(
+    entries: list[dict[str, Any]],
+    *_compat_args: Any,
+    **_compat_kwargs: Any,
+) -> int:
+    """Persist validated indexed stage reuse entries keyed by 5-dimension reuse identity."""
+    if not entries:
+        return 0
+    db_path = Path(_local_sqlite_path())
+    if not db_path.exists():
+        return 0
+    prepared: list[tuple[str, str, str, str, str, str, str, str | None, str, str, str, str]] = []
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        payload = entry.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        result_status = str(entry.get("result_status") or "valid").strip().lower()
+        if not result_status:
+            continue
+        key = build_indexed_reuse_key(
+            stage=str(entry.get("stage_id") or entry.get("stage") or ""),
+            input_fingerprint=str(entry.get("input_fingerprint") or ""),
+            candidate_identity=str(entry.get("candidate_identity") or ""),
+            config_fingerprint=str(entry.get("config_fingerprint") or ""),
+            policy_fingerprint=str(entry.get("policy_fingerprint") or ""),
+            scope=str(entry.get("scope") or ""),
+        )
+        if key is None:
+            continue
+        prepared.append(
+            (
+                key.reuse_key,
+                key.stage,
+                key.input_fingerprint,
+                key.candidate_identity,
+                key.config_fingerprint,
+                key.policy_fingerprint,
+                key.scope,
+                str(entry.get("source_run_id") or "").strip() or None,
+                result_status,
+                json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False),
+                now,
+                now,
+            )
+        )
+    if not prepared:
+        return 0
+    with _sqlite_connection(db_path) as conn:
+        has_table = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'stage_reuse_entries' LIMIT 1"
+            ).fetchone()
+            is not None
+        )
+        if not has_table:
+            version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            if version != CONTROL_PLANE_SCHEMA_VERSION:
+                return 0
+            _ensure_stage_reuse_schema_objects(conn)
+        _ensure_run_attempts_table(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.executemany(
+                """
+                INSERT INTO stage_reuse_entries (
+                    reuse_key, stage_id, input_fingerprint, candidate_identity,
+                    config_fingerprint, policy_fingerprint, scope, source_run_id,
+                    result_status, payload_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(reuse_key) DO UPDATE SET
+                    source_run_id=excluded.source_run_id,
+                    result_status=excluded.result_status,
+                    payload_json=excluded.payload_json,
+                    updated_at=excluded.updated_at
+                """,
+                prepared,
+            )
+            conn.commit()
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+    return len(prepared)
+
+
+def lookup_reusable_stage_results(
+    stage_id: str,
+    input_fingerprints: list[str],
+    *,
+    candidate_identity: str | None = None,
+    config_fingerprint: str | None = None,
+    policy_fingerprint: str | None = None,
+    source_scope: str | None = None,
+    allowed_statuses: tuple[str, ...] = ("valid",),
+    limit: int = 500,
+    batch_size: int = DEFAULT_RANKING_REUSE_BATCH_SIZE,
+) -> dict[str, dict[str, Any]]:
+    """Perform bounded batched indexed lookup of reusable stage results matching all 5 identity dimensions.
+
+    Query budget for N unique fingerprints and batch size B (1 <= B <= 500):
+    at most ceil(N / B) indexed stage_reuse_entries queries plus RANKING_REUSE_FIXED_QUERY_OVERHEAD (1)
+    table-discovery query over a single read-only SQLite connection.
+    """
+    stage_val = str(stage_id or "").strip()
+    normalized = list(
+        dict.fromkeys(
+            str(item or "").strip()
+            for item in input_fingerprints
+            if str(item or "").strip()
+        )
+    )
+    cand_val = str(candidate_identity or "").strip()
+    cfg_val = str(config_fingerprint or "").strip()
+    pol_val = str(policy_fingerprint or "").strip()
+    scope_val = str(source_scope or "").strip().lower()
+    allowed_scopes = eligible_source_scopes(scope_val)
+    statuses = tuple(
+        dict.fromkeys(str(item or "").strip().lower() for item in allowed_statuses if str(item or "").strip())
+    )
+    if (
+        not stage_val
+        or not normalized
+        or not cand_val
+        or not cfg_val
+        or not pol_val
+        or not allowed_scopes
+        or not statuses
+    ):
         return {}
     db_path = Path(_local_sqlite_path())
     if not db_path.exists():
         return {}
+    resolved_limit = max(1, min(int(limit or 500), 1000))
+    resolved_batch_size = max(1, min(int(batch_size or DEFAULT_RANKING_REUSE_BATCH_SIZE), 500))
+
+    results: dict[str, dict[str, Any]] = {}
     with _sqlite_connection(db_path, read_only=True) as conn:
-        has_cv_versions = (
-            conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cv_versions' LIMIT 1"
-            ).fetchone()
-            is not None
-        )
-        if not has_cv_versions:
+        present_tables = {
+            str(row[0] or "")
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('stage_reuse_entries', 'pipeline_runs')"
+            ).fetchall()
+        }
+        if "stage_reuse_entries" not in present_tables:
+            return {}
+        has_pipeline_runs = "pipeline_runs" in present_tables
+        scope_predicate = _sql_run_scope_predicate(scope_val) if has_pipeline_runs else None
+        if has_pipeline_runs and scope_predicate is None:
             return {}
         conn.row_factory = sqlite3.Row
-        placeholders = ",".join("?" for _ in normalized)
-        rows = conn.execute(
-            f"""
-            SELECT
-                version_id,
-                run_id,
-                job_url,
-                fit_classification,
-                generated_at,
-                cv_generation_model,
-                cv_prompt_version,
-                cv_schema_version,
-                cv_structured_json,
-                cv_markdown,
-                cv_generation_input_fingerprint,
-                cv_generation_reuse_status,
-                quality_warnings_json
-            FROM cv_versions
-            WHERE cv_generation_input_fingerprint IN ({placeholders})
-            ORDER BY generated_at DESC
-            """,
-            tuple(normalized),
-        ).fetchall()
-    indexed: dict[str, dict[str, Any]] = {}
-    for row in rows:
-        row_dict = dict(row)
-        fingerprint = str(row_dict.get("cv_generation_input_fingerprint") or "").strip()
-        if not fingerprint or fingerprint in indexed:
-            continue
-        row_dict["cv_structured"] = _decode_json_or_none(row_dict.get("cv_structured_json"))
-        row_dict["quality_warnings"] = _decode_json_or_none(row_dict.get("quality_warnings_json"))
-        indexed[fingerprint] = row_dict
-    return indexed
+        st_placeholders = ",".join("?" for _ in statuses)
+        join_sql = "LEFT JOIN pipeline_runs pr ON pr.run_id = s.source_run_id" if has_pipeline_runs else ""
+        select_run_cols = (
+            "pr.backend_status AS source_run_status"
+            if has_pipeline_runs
+            else "NULL AS source_run_status"
+        )
+        scope_clause = f"AND {scope_predicate}" if scope_predicate else ""
+
+        for batch_start in range(0, len(normalized), resolved_batch_size):
+            if len(results) >= resolved_limit:
+                break
+            batch = normalized[batch_start : batch_start + resolved_batch_size]
+            fp_placeholders = ",".join("?" for _ in batch)
+            batch_sql_limit = min(max(len(batch) * max(len(statuses) * 2, 4), 4), 2000)
+            rows = conn.execute(
+                f"""
+                SELECT
+                    s.reuse_key,
+                    s.stage_id,
+                    s.input_fingerprint,
+                    s.candidate_identity,
+                    s.config_fingerprint,
+                    s.policy_fingerprint,
+                    s.scope,
+                    s.source_run_id,
+                    s.result_status,
+                    s.payload_json,
+                    s.created_at,
+                    s.updated_at,
+                    {select_run_cols}
+                FROM stage_reuse_entries s
+                {join_sql}
+                WHERE s.stage_id = ?
+                  AND s.input_fingerprint IN ({fp_placeholders})
+                  AND s.candidate_identity = ?
+                  AND s.config_fingerprint = ?
+                  AND s.policy_fingerprint = ?
+                  AND s.result_status IN ({st_placeholders})
+                  {scope_clause}
+                ORDER BY s.updated_at DESC, s.reuse_key DESC
+                LIMIT ?
+                """,
+                (stage_val, *batch, cand_val, cfg_val, pol_val, *statuses, batch_sql_limit),
+            ).fetchall()
+
+            for row in rows:
+                row_dict = dict(row)
+                fp = str(row_dict.get("input_fingerprint") or "").strip()
+                if not fp or fp in results:
+                    continue
+                effective_scope = _resolve_effective_reuse_scope(
+                    row_dict.get("source_run_status"),
+                    row_dict.get("scope"),
+                )
+                expected = build_indexed_reuse_key(
+                    stage=stage_val,
+                    input_fingerprint=fp,
+                    candidate_identity=cand_val,
+                    config_fingerprint=cfg_val,
+                    policy_fingerprint=pol_val,
+                    scope=scope_val,
+                )
+                matched, _reason = verify_indexed_reuse_candidate(
+                    expected,
+                    {
+                        "stage_id": row_dict.get("stage_id"),
+                        "input_fingerprint": fp,
+                        "candidate_identity": row_dict.get("candidate_identity"),
+                        "config_fingerprint": row_dict.get("config_fingerprint"),
+                        "policy_fingerprint": row_dict.get("policy_fingerprint"),
+                        "scope": effective_scope,
+                        "result_status": row_dict.get("result_status"),
+                    },
+                    allowed_scopes=allowed_scopes,
+                    allowed_statuses=statuses,
+                )
+                if not matched:
+                    continue
+                payload = _decode_json_or_none(row_dict.get("payload_json"))
+                if not isinstance(payload, dict):
+                    continue
+                results[fp] = {
+                    "reuse_key": str(row_dict.get("reuse_key") or ""),
+                    "stage_id": stage_val,
+                    "input_fingerprint": fp,
+                    "candidate_identity": str(row_dict.get("candidate_identity") or ""),
+                    "config_fingerprint": str(row_dict.get("config_fingerprint") or ""),
+                    "policy_fingerprint": str(row_dict.get("policy_fingerprint") or ""),
+                    "scope": effective_scope,
+                    "source_run_id": row_dict.get("source_run_id"),
+                    "result_status": str(row_dict.get("result_status") or ""),
+                    "payload": payload,
+                    "created_at": row_dict.get("created_at"),
+                    "updated_at": row_dict.get("updated_at"),
+                }
+                if len(results) >= resolved_limit:
+                    break
+    return results
 
 
 
@@ -8765,7 +9545,7 @@ _RUN_SUMMARY_COLUMNS = (
     "trigger_mode, created_at, started_at, finished_at, archived_at, archived_by, "
     "queue_job_id, orchestration_backend, orchestration_run_id, total_jobs, passed_jobs, "
     "rejected_jobs, cvs_generated, progress_completed, progress_total, warning_json, "
-    "error_code, error_message, partial_completion, row_revision"
+    "error_code, error_message, partial_completion, row_revision, job_result_revision"
 )
 
 _ACTIVE_RUN_STATUS_SQL = "('queued', 'running', 'awaiting_continue', 'cancelling')"
@@ -8800,6 +9580,7 @@ def _normalized_run_summary_from_row(row: sqlite3.Row) -> PipelineRun:
         error_stage=row["error_code"],
         error_message=row["error_message"],
         partial_completion=bool(row["partial_completion"]),
+        job_result_revision=int(row["job_result_revision"] or 0),
     )
     setattr(run, "row_revision", int(row["row_revision"]))
     return run
@@ -8842,6 +9623,7 @@ def _run_summary_dict_from_row(row: sqlite3.Row) -> dict[str, Any]:
         "errors": {"code": row["error_code"], "message": row["error_message"]},
         "partial_completion": bool(row["partial_completion"]),
         "row_revision": int(row["row_revision"]),
+        "job_result_revision": int(row["job_result_revision"] or 0),
     }
 
 
@@ -8870,6 +9652,7 @@ def _normalized_run_from_row(row: sqlite3.Row) -> PipelineRun | None:
     run.partial_completion = bool(row["partial_completion"])
     run.progress_completed = int(row["progress_completed"])
     run.progress_total = int(row["progress_total"])
+    run.job_result_revision = int(row["job_result_revision"] or 0)
     setattr(run, "row_revision", int(row["row_revision"]))
     return run
 
@@ -9054,6 +9837,7 @@ def _apply_run_status_in_conn(
     summary: Optional[dict[str, Any]] = None,
     error_message: Optional[str] = None,
     error_stage: Optional[str] = None,
+    queue_job_id: str | None = None,
     clear_finished_at: bool = False,
     clear_started_at: bool = False,
     clear_error: bool = False,
@@ -9062,6 +9846,10 @@ def _apply_run_status_in_conn(
     progress_total: int | None = None,
     expected_row_revision: int | None = None,
     reset_stage_progress: bool = False,
+    snapshot_fields: dict[str, Any] | None = None,
+    checkpoint: dict[str, Any] | None = None,
+    compatibility_fields: dict[str, Any] | None = None,
+    job_result_revision_delta: int = 0,
 ) -> PersistenceResult:
     row = conn.execute(
         """SELECT run_id, backend_status, status_detail, started_at, finished_at,
@@ -9113,6 +9901,7 @@ def _apply_run_status_in_conn(
     next_passed_jobs = stored_passed_jobs
     next_rejected_jobs = stored_rejected_jobs
     next_cvs_generated = int(row["cvs_generated"] or 0)
+    next_status_detail = row["status_detail"]
     ranked_value: int | None = None
     if summary:
         if summary.get("total_jobs") is not None:
@@ -9125,6 +9914,19 @@ def _apply_run_status_in_conn(
             next_cvs_generated = int(summary["cvs_generated"])
         if summary.get("ranked") is not None:
             ranked_value = int(summary["ranked"])
+
+    if snapshot_fields:
+        next_total_jobs = int(snapshot_fields.get("total_jobs", next_total_jobs))
+        next_passed_jobs = int(snapshot_fields.get("passed_jobs", next_passed_jobs))
+        next_rejected_jobs = int(snapshot_fields.get("rejected_jobs", next_rejected_jobs))
+        next_cvs_generated = int(snapshot_fields.get("cvs_generated", next_cvs_generated))
+        next_progress_completed = int(snapshot_fields.get("progress_completed", next_progress_completed))
+        next_progress_total = int(snapshot_fields.get("progress_total", next_progress_total))
+        next_partial = bool(snapshot_fields.get("partial_completion", next_partial))
+        next_status_detail = str(snapshot_fields.get("status_detail", next_status_detail))
+        snapshot_finished_at = snapshot_fields.get("finished_at")
+        if snapshot_finished_at is not None:
+            next_finished_at = row["finished_at"] or snapshot_finished_at
 
     if status is RunStatus.AWAITING_CONTINUE:
         terminal_counts = _terminal_counts_for_run(
@@ -9143,12 +9945,13 @@ def _apply_run_status_in_conn(
         next_rejected_jobs = terminal_counts["rejected"]
         next_progress_total = len(PROTOTYPE_STAGES)
 
+    terminal_result_job_ids: list[str] = []
     if status in {RunStatus.FAILED, RunStatus.CANCELLED}:
         effective_finished = finished_at or datetime.datetime.now(datetime.timezone.utc)
         terminal_job_status = (
             JobStageStatus.SKIPPED if status is RunStatus.CANCELLED else JobStageStatus.FAILED
         )
-        _materialize_terminal_job_results(
+        terminal_result_job_ids = _materialize_terminal_job_results(
             conn,
             run_id,
             effective_finished,
@@ -9188,6 +9991,14 @@ def _apply_run_status_in_conn(
             (run_id,),
         )
 
+    if status in {RunStatus.FAILED, RunStatus.CANCELLED}:
+        job_result_revision_delta += _refresh_run_job_result_aggregates_in_conn(
+            conn,
+            run_id,
+            run_job_ids=terminal_result_job_ids,
+            defer_revision_update=True,
+        )
+
     compat_assignments: list[str] = []
     compat_params: list[Any] = []
     if status in {RunStatus.FAILED, RunStatus.CANCELLED}:
@@ -9214,11 +10025,61 @@ def _apply_run_status_in_conn(
         compat_assignments.extend(["'$.ranked'", "?"])
         compat_params.append(ranked_value)
 
+    compat_json_updates: dict[str, Any] = {}
+    if checkpoint is not None:
+        completed_stages = checkpoint.get("completed_stages")
+        compat_json_updates.update({
+            "checkpoint_status": checkpoint.get("checkpoint_status"),
+            "next_stage": checkpoint.get("next_stage"),
+            "last_completed_stage": checkpoint.get("last_completed_stage"),
+            "completed_stages": json.dumps(completed_stages, ensure_ascii=False)
+            if completed_stages is not None else None,
+            "checkpoint_payload_json": checkpoint.get("checkpoint_payload_json"),
+        })
+    if compatibility_fields:
+        for field_name in compatibility_fields:
+            _validate_pipeline_runs_json_field_name(field_name)
+        compat_json_updates.update(compatibility_fields)
+    for field_name, field_value in compat_json_updates.items():
+        compat_assignments.extend([
+            f"'$.{field_name}'",
+            "json(?)" if field_name == "completed_stages" and field_value is not None else "?",
+        ])
+        compat_params.append(field_value)
+        if field_name == "stage_transition_artifacts_json":
+            compat_assignments.extend(["'$.stage_artifacts_json'", "?"])
+            compat_params.append(field_value)
+
+    settings_used = compat_json_updates.get("settings_used_json")
+    effective_settings = compat_json_updates.get("effective_settings_json")
+    extra_assignments: list[str] = []
+    extra_params: list[Any] = []
+    if queue_job_id is not None:
+        extra_assignments.append("queue_job_id = ?")
+        extra_params.append(queue_job_id)
+    if "settings_used_json" in compat_json_updates:
+        extra_assignments.extend([
+            "settings_used_json = ?",
+            "settings_revision = CASE WHEN length(trim(COALESCE(json_extract(compatibility_json, '$.effective_settings_json'), ''))) > 0 "
+            "THEN settings_revision ELSE ? END",
+        ])
+        extra_params.extend([
+            settings_used,
+            hashlib.sha256(str(settings_used or "{}").encode("utf-8")).hexdigest(),
+        ])
+    elif "effective_settings_json" in compat_json_updates:
+        extra_assignments.append("settings_revision = ?")
+        extra_params.append(hashlib.sha256(str(effective_settings or "{}").encode("utf-8")).hexdigest())
+
     compat_sql = (
         f", compatibility_json = json_set(compatibility_json, {', '.join(compat_assignments)})"
         if compat_assignments
         else ""
     )
+    if job_result_revision_delta:
+        extra_assignments.append("job_result_revision = job_result_revision + ?")
+        extra_params.append(int(job_result_revision_delta))
+    extra_sql = f", {', '.join(extra_assignments)}" if extra_assignments else ""
     conn.execute(
         f"""
         UPDATE pipeline_runs SET
@@ -9230,12 +10091,13 @@ def _apply_run_status_in_conn(
             partial_completion = ?,
             progress_completed = ?,
             progress_total = ?,
+            status_detail = ?,
             total_jobs = ?,
             passed_jobs = ?,
             rejected_jobs = ?,
             cvs_generated = ?,
             row_revision = row_revision + 1
-            {compat_sql}
+            {compat_sql}{extra_sql}
         WHERE run_id = ?
         """,
         (
@@ -9247,11 +10109,13 @@ def _apply_run_status_in_conn(
             int(next_partial),
             next_progress_completed,
             next_progress_total,
+            next_status_detail,
             next_total_jobs,
             next_passed_jobs,
             next_rejected_jobs,
             next_cvs_generated,
             *compat_params,
+            *extra_params,
             run_id,
         ),
     )
@@ -9391,6 +10255,7 @@ def commit_run_lifecycle_transition(
     summary: Optional[dict[str, Any]] = None,
     error_message: Optional[str] = None,
     error_stage: Optional[str] = None,
+    queue_job_id: str | None = None,
     clear_finished_at: bool = False,
     clear_started_at: bool = False,
     clear_error: bool = False,
@@ -9401,6 +10266,7 @@ def commit_run_lifecycle_transition(
     reset_stage_progress: bool = False,
     checkpoint: dict[str, Any] | None = None,
     snapshot_summary: dict[str, Any] | None = None,
+    snapshot_stage_delta: bool = False,
     snapshot_status: RunStatus | None = None,
     snapshot_at: datetime.datetime | None = None,
     compatibility_fields: dict[str, Any] | None = None,
@@ -9415,7 +10281,7 @@ def commit_run_lifecycle_transition(
             _require_process_event_tables(conn)
         conn.execute("BEGIN IMMEDIATE")
         try:
-            if expected_row_revision is not None and status is None:
+            if expected_row_revision is not None:
                 row = conn.execute(
                     "SELECT row_revision FROM pipeline_runs WHERE run_id = ?", (run_id,)
                 ).fetchone()
@@ -9426,6 +10292,8 @@ def commit_run_lifecycle_transition(
                     conn.rollback()
                     return _persistence_result("degraded", "run_revision_conflict")
 
+            snapshot_fields: dict[str, Any] | None = None
+            result_revision_delta = 0
             if snapshot_summary is not None:
                 effective_snapshot_status = snapshot_status or status
                 if effective_snapshot_status is None:
@@ -9436,15 +10304,26 @@ def commit_run_lifecycle_transition(
                         conn.rollback()
                         return _persistence_result("degraded", "run_not_found")
                     effective_snapshot_status = RunStatus(str(row["backend_status"]))
-                persist_pipeline_snapshot(
+                snapshot_fields = persist_pipeline_snapshot(
                     run_id,
                     snapshot_summary,
                     run_status=effective_snapshot_status,
                     snapshot_at=snapshot_at or datetime.datetime.now(datetime.timezone.utc),
                     _conn=conn,
+                    stage_delta=snapshot_stage_delta,
+                    defer_run_update=True,
                 )
+                result_revision_delta = int(snapshot_fields.pop("_job_result_revision_delta", 0))
 
-            if status is not None:
+            if status is not None or checkpoint is not None or compatibility_fields or snapshot_fields:
+                if status is None:
+                    row = conn.execute(
+                        "SELECT backend_status FROM pipeline_runs WHERE run_id = ?", (run_id,)
+                    ).fetchone()
+                    if row is None:
+                        conn.rollback()
+                        return _persistence_result("degraded", "run_not_found")
+                    status = RunStatus(str(row["backend_status"]))
                 status_result = _apply_run_status_in_conn(
                     conn,
                     run_id,
@@ -9454,6 +10333,7 @@ def commit_run_lifecycle_transition(
                     summary=summary,
                     error_message=error_message,
                     error_stage=error_stage,
+                    queue_job_id=queue_job_id,
                     clear_finished_at=clear_finished_at,
                     clear_started_at=clear_started_at,
                     clear_error=clear_error,
@@ -9462,33 +10342,14 @@ def commit_run_lifecycle_transition(
                     progress_total=progress_total,
                     expected_row_revision=expected_row_revision,
                     reset_stage_progress=reset_stage_progress,
+                    snapshot_fields=snapshot_fields,
+                    checkpoint=checkpoint,
+                    compatibility_fields=compatibility_fields,
+                    job_result_revision_delta=result_revision_delta,
                 )
                 if status_result["persistence_status"] != "persisted":
                     conn.rollback()
                     return status_result
-
-            if checkpoint is not None:
-                cp_result = _apply_run_checkpoint_in_conn(
-                    conn,
-                    run_id,
-                    checkpoint_status=checkpoint.get("checkpoint_status"),
-                    next_stage=checkpoint.get("next_stage"),
-                    last_completed_stage=checkpoint.get("last_completed_stage"),
-                    completed_stages=checkpoint.get("completed_stages"),
-                    checkpoint_payload_json=checkpoint.get("checkpoint_payload_json"),
-                )
-                if cp_result["persistence_status"] != "persisted":
-                    conn.rollback()
-                    return cp_result
-
-            if compatibility_fields:
-                for field_name, field_value in compatibility_fields.items():
-                    field_result = _apply_run_compatibility_field_in_conn(
-                        conn, run_id, field_name, field_value
-                    )
-                    if field_result["persistence_status"] != "persisted":
-                        conn.rollback()
-                        return field_result
 
             if event is not None:
                 _insert_process_event(conn, event)
@@ -9500,6 +10361,69 @@ def commit_run_lifecycle_transition(
             raise
     if status in {RunStatus.SUCCEEDED, RunStatus.FAILED, RunStatus.CANCELLED}:
         recover_process_event_journal("pipeline", run_id)
+    return _persistence_result("persisted")
+
+
+def finalize_run_attempt_failure(
+    run_id: str,
+    *,
+    attempt_id: str,
+    owner_token: str,
+    finished_at: datetime.datetime,
+    error_message: str,
+    expected_row_revision: int | None = None,
+    database_path: Path | None = None,
+) -> PersistenceResult:
+    """Atomically fail the run and its intent-bearing attempt after owner exit."""
+    db_path = database_path or Path(_local_sqlite_path())
+    current_iso = finished_at.isoformat()
+    with _sqlite_connection(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        _require_control_plane_schema(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            attempt = conn.execute(
+                "SELECT * FROM run_attempts WHERE attempt_id = ? AND run_id = ?",
+                (attempt_id, run_id),
+            ).fetchone()
+            if attempt is None:
+                conn.rollback()
+                return _persistence_result("degraded", "attempt_not_found")
+            if str(attempt["owner_token"]) != owner_token:
+                conn.rollback()
+                return _persistence_result("degraded", "owner_token_mismatch")
+            if str(attempt["status"]) != "running":
+                conn.rollback()
+                return _persistence_result("degraded", f"attempt_{attempt['status']}")
+
+            status_result = _apply_run_status_in_conn(
+                conn,
+                run_id,
+                RunStatus.FAILED,
+                finished_at=finished_at,
+                error_message=error_message,
+                expected_row_revision=expected_row_revision,
+            )
+            if status_result["persistence_status"] != "persisted":
+                conn.rollback()
+                return status_result
+            changed = conn.execute(
+                """UPDATE run_attempts
+                   SET status = 'failed', released_at = ?, finished_at = ?,
+                       last_diagnostic_code = 'worker_failure_intent_finalized',
+                       last_diagnostic_message = ?, updated_at = ?
+                   WHERE attempt_id = ? AND run_id = ? AND owner_token = ? AND status = 'running'""",
+                (current_iso, current_iso, error_message, current_iso, attempt_id, run_id, owner_token),
+            ).rowcount
+            if changed != 1:
+                conn.rollback()
+                return _persistence_result("degraded", "attempt_transition_conflict")
+            conn.commit()
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+    recover_process_event_journal("pipeline", run_id)
     return _persistence_result("persisted")
 
 
@@ -9763,6 +10687,9 @@ def create_run_bundle(
             conn.execute(
                 "UPDATE pipeline_runs SET projected_structured_count=0, results_export_dirty=0 WHERE run_id=?",
                 (run.run_id,),
+            )
+            _refresh_run_job_result_aggregates_in_conn(
+                conn, run.run_id, run_job_ids=run_job_ids
             )
             if owns_transaction:
                 conn.commit()
@@ -11377,8 +12304,9 @@ def request_run_cancel(
             conn.rollback()
             return False
         updated = mutate(run)
+        terminal_result_job_ids: list[str] = []
         if updated.status is RunStatus.CANCELLED:
-            _materialize_cancelled_job_results(conn, run_id, now)
+            terminal_result_job_ids = _materialize_cancelled_job_results(conn, run_id, now)
             terminal_counts = _recomputed_terminal_counts(
                 conn, run_id, _usable_cv_job_ids(conn, run_id, metadata_only=True)
             )
@@ -11415,6 +12343,10 @@ def request_run_cancel(
                    SET status='cancelled', finished_at=COALESCE(finished_at, ?), row_revision=row_revision+1
                    WHERE run_id=? AND status IN ('pending','running')""",
                 (now.isoformat(), run_id),
+            )
+        if updated.status is RunStatus.CANCELLED:
+            _refresh_run_job_result_aggregates_in_conn(
+                conn, run_id, run_job_ids=terminal_result_job_ids
             )
         conn.commit()
         return True
@@ -11545,6 +12477,16 @@ def delete_archived_runs(
         deleted_cv_generation_provider_outputs = 0
         if eligible:
             placeholders = ",".join("?" for _ in eligible)
+            if (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='run_attempts'"
+                ).fetchone()
+                is not None
+            ):
+                conn.execute(
+                    f"DELETE FROM run_attempts WHERE run_id IN ({placeholders})",
+                    eligible,
+                )
             deleted_cv_generation_provider_outputs = int(conn.execute(
                 f"DELETE FROM cv_generation_provider_outputs WHERE run_id IN ({placeholders})",
                 eligible,
@@ -11587,6 +12529,21 @@ def delete_archived_runs(
         ),
     }
 
+
+from fitcv_cp.run_attempt_store import (
+    _parse_run_attempt_iso,
+    _run_attempt_lease_delta,
+    _run_attempt_row_to_dict,
+    _run_attempt_utc,
+    _run_attempts_table_exists,
+    claim_run_attempt,
+    list_run_attempts,
+    record_run_attempt_diagnostic,
+    reconcile_abandon_run_attempt,
+    release_run_attempt,
+    renew_run_attempt_lease,
+    verify_run_attempt_ownership,
+)
 
 def update_run_queue_job_id(
     run_id: str,
@@ -11705,6 +12662,20 @@ def update_run_results_export(run_id: str, results_export_json: str, *_args: Any
         _require_control_plane_schema(conn)
         conn.execute("BEGIN IMMEDIATE")
         try:
+            run_row = conn.execute(
+                "SELECT compatibility_json FROM pipeline_runs WHERE run_id=?", (run_id,)
+            ).fetchone()
+            previous_compatibility = _decode_json_or_none(run_row[0]) if run_row else None
+            previous_export = _decode_json_or_none(
+                previous_compatibility.get("results_export_json")
+                if isinstance(previous_compatibility, dict) else None
+            )
+            next_export = _decode_json_or_none(results_export_json)
+            previous_results = previous_export.get("results") if isinstance(previous_export, dict) else None
+            next_results = next_export.get("results") if isinstance(next_export, dict) else None
+            export_results_changed = json.dumps(
+                previous_results, ensure_ascii=False, sort_keys=True, default=str
+            ) != json.dumps(next_results, ensure_ascii=False, sort_keys=True, default=str)
             result = _apply_run_compatibility_field_in_conn(
                 conn, run_id, "results_export_json", results_export_json
             )
@@ -11712,6 +12683,11 @@ def update_run_results_export(run_id: str, results_export_json: str, *_args: Any
                 conn.rollback()
                 return result
             _refresh_run_job_query_projections_in_conn(conn, run_id)
+            if export_results_changed:
+                conn.execute(
+                    "UPDATE pipeline_runs SET job_result_revision=job_result_revision+1 WHERE run_id=?",
+                    (run_id,),
+                )
             conn.commit()
             return result
         except Exception:
@@ -11843,6 +12819,15 @@ def replace_filter_results(run_id: str, rows: list[dict[str, Any]]) -> None:
             for key in job_identity_keys(identity):
                 if key.startswith("url:"):
                     legacy_job_ids_by_url.setdefault(key, []).append(str(job["run_job_id"]))
+        affected_job_ids = {
+            str(row[0])
+            for row in conn.execute(
+                """SELECT run_job_id FROM run_job_stage_results
+                   WHERE stage_id='screening' AND run_job_id IN
+                     (SELECT run_job_id FROM run_jobs WHERE run_id=?)""",
+                (run_id,),
+            ).fetchall()
+        }
         conn.execute(
             "DELETE FROM run_job_stage_results WHERE stage_id='screening' AND run_job_id IN (SELECT run_job_id FROM run_jobs WHERE run_id=?)",
             (run_id,),
@@ -11870,6 +12855,7 @@ def replace_filter_results(run_id: str, rows: list[dict[str, Any]]) -> None:
                     run_job_id = matching_job_ids[0]
             if run_job_id is None:
                 raise ValueError("job_not_found")
+            affected_job_ids.add(run_job_id)
             evidence = {
                 "source_job_url": row.get("source_job_url") or row.get("job_url"),
                 "raw_job_fingerprint": row.get("raw_job_fingerprint"),
@@ -11892,6 +12878,9 @@ def replace_filter_results(run_id: str, rows: list[dict[str, Any]]) -> None:
                     str(row.get("filtered_at") or datetime.datetime.now(datetime.timezone.utc).isoformat()),
                 ),
             )
+        _refresh_run_job_result_aggregates_in_conn(
+            conn, run_id, run_job_ids=affected_job_ids
+        )
         conn.commit()
 
 
@@ -12071,7 +13060,7 @@ def _materialize_terminal_job_results(
     *,
     job_status: JobStageStatus,
     outcome_code: str,
-) -> None:
+) -> list[str]:
     stage_order = {stage.stage_id: stage.ordinal for stage in PROTOTYPE_STAGES}
     jobs = conn.execute(
         "SELECT run_job_id, current_stage_id FROM run_jobs WHERE run_id=?",
@@ -12093,6 +13082,7 @@ def _materialize_terminal_job_results(
     stage_id_updates: list[tuple[str, str]] = []
     inserts: list[tuple[str, str, str, str, str, str, str]] = []
     updates: list[tuple[str, str, str, str, str, str, str]] = []
+    changed_job_ids: set[str] = set()
 
     for job in jobs:
         run_job_id = str(job["run_job_id"])
@@ -12101,17 +13091,20 @@ def _materialize_terminal_job_results(
         if not stage_id:
             stage_id = max(existing, key=lambda value: stage_order.get(value, 0), default=PROTOTYPE_STAGES[0].stage_id)
             stage_id_updates.append((stage_id, run_job_id))
+            changed_job_ids.add(run_job_id)
         current_status = existing.get(stage_id)
         if current_status is None:
             inserts.append((
                 run_job_id, stage_id, job_status.value, outcome_code, outcome_code,
                 evidence_json, finished_iso,
             ))
+            changed_job_ids.add(run_job_id)
         elif current_status in {JobStageStatus.PENDING.value, "running"}:
             updates.append((
                 job_status.value, outcome_code, outcome_code, evidence_json,
                 finished_iso, run_job_id, stage_id,
             ))
+            changed_job_ids.add(run_job_id)
 
     if stage_id_updates:
         conn.executemany(
@@ -12133,14 +13126,15 @@ def _materialize_terminal_job_results(
                WHERE run_job_id=? AND stage_id=?""",
             updates,
         )
+    return sorted(changed_job_ids)
 
 
 def _materialize_cancelled_job_results(
     conn: sqlite3.Connection,
     run_id: str,
     finished_at: datetime.datetime,
-) -> None:
-    _materialize_terminal_job_results(
+) -> list[str]:
+    return _materialize_terminal_job_results(
         conn,
         run_id,
         finished_at,
@@ -12304,6 +13298,7 @@ def get_run_detail(run_id: str, *_args: Any, **_kwargs: Any) -> dict[str, Any] |
             input_payload["candidate_profile"] = profile_identity
     return {
         "run_id": run.run_id,
+        "job_result_revision": int(run_row["job_result_revision"] or 0),
         "run_name": str(run_row["run_name"]),
         "backend_status": run.status.value,
         "display_status": run_display_status(run.status),
@@ -13216,7 +14211,14 @@ _SQL_SELECTED_CATEGORY_EXPR = """CASE
 END"""
 
 
-def _cv_outcome_totals_sql(conn: sqlite3.Connection, run_id: str) -> dict[str, int]:
+def _cv_outcome_totals_sql(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    run_job_id: str | None = None,
+    run_job_ids: Iterable[str] | None = None,
+    by_job: bool = False,
+) -> dict[str, int] | dict[str, dict[str, int]]:
     outcomes = {
         key: 0
         for key in (
@@ -13224,8 +14226,25 @@ def _cv_outcome_totals_sql(conn: sqlite3.Connection, run_id: str) -> dict[str, i
             "not_validated", "pdf_failed", "failed", "analysis_only", "running",
         )
     }
+    selected_job_ids = list(dict.fromkeys(str(value) for value in (run_job_ids or ()) if str(value)))
     rows = conn.execute(
-        """WITH cv_base AS (
+        f"""WITH filtered_jobs AS (
+             SELECT j.* FROM run_jobs j
+             WHERE j.run_id = ? AND (? IS NULL OR j.run_job_id = ?)
+               AND (? = 0 OR j.run_job_id IN (SELECT value FROM json_each(?)))
+           ),
+           latest_cv AS (
+             SELECT run_job_id, generation_status, pdf_status
+             FROM (
+               SELECT v.run_job_id, v.generation_status, v.pdf_status,
+                      ROW_NUMBER() OVER (
+                        PARTITION BY v.run_job_id
+                        ORDER BY v.ordinal DESC, v.created_at DESC, v.version_id DESC
+                      ) AS version_rank
+               FROM cv_versions v JOIN filtered_jobs j ON j.run_job_id=v.run_job_id
+             ) WHERE version_rank=1
+           ),
+           cv_base AS (
              SELECT
                j.run_job_id,
                CASE
@@ -13266,24 +14285,14 @@ def _cv_outcome_totals_sql(conn: sqlite3.Connection, run_id: str) -> dict[str, i
                      AND r_nr.status = 'skipped'
                  )
                ) AS cv_not_reached,
-               COALESCE((
-                 SELECT latest.generation_status FROM cv_versions latest
-                 WHERE latest.run_job_id = j.run_job_id
-                 ORDER BY latest.ordinal DESC, latest.created_at DESC, latest.version_id DESC
-                 LIMIT 1
-               ), '') AS generation_status,
-               COALESCE((
-                 SELECT latest.pdf_status FROM cv_versions latest
-                 WHERE latest.run_job_id = j.run_job_id
-                 ORDER BY latest.ordinal DESC, latest.created_at DESC, latest.version_id DESC
-                 LIMIT 1
-               ), '') AS pdf_status
-             FROM run_jobs j
+               COALESCE(latest_cv.generation_status, '') AS generation_status,
+               COALESCE(latest_cv.pdf_status, '') AS pdf_status
+             FROM filtered_jobs j
+             LEFT JOIN latest_cv ON latest_cv.run_job_id=j.run_job_id
              LEFT JOIN run_job_stage_results r_gen
                ON r_gen.run_job_id = j.run_job_id AND r_gen.stage_id = 'cv-generation'
              LEFT JOIN run_job_stage_results r_ana
                ON r_ana.run_job_id = j.run_job_id AND r_ana.stage_id = 'cv-analysis'
-             WHERE j.run_id = ?
            ),
            cv_classified AS (
              SELECT
@@ -13297,9 +14306,10 @@ def _cv_outcome_totals_sql(conn: sqlite3.Connection, run_id: str) -> dict[str, i
                END AS result_bucket
              FROM cv_base
            )
-           SELECT category, bucket, COUNT(*) AS cnt
+           SELECT {"run_job_id, " if by_job else ""}category, bucket, COUNT(*) AS cnt
            FROM (
              SELECT
+               run_job_id,
                CASE
                  WHEN result_status IN ('running', 'queued', 'cancelling')
                    OR generation_status IN ('running', 'queued', 'cancelling') THEN 'running'
@@ -13343,9 +14353,26 @@ def _cv_outcome_totals_sql(conn: sqlite3.Connection, run_id: str) -> dict[str, i
                END AS bucket
              FROM cv_classified
            )
-           GROUP BY category, bucket""",
-        (run_id,),
+           GROUP BY {"run_job_id, " if by_job else ""}category, bucket""",
+        (
+            run_id,
+            run_job_id,
+            run_job_id,
+            int(bool(selected_job_ids)),
+            json.dumps(selected_job_ids),
+        ),
     ).fetchall()
+    if by_job:
+        by_job_outcomes = {job_id: dict(outcomes) for job_id in selected_job_ids}
+        for row in rows:
+            job_outcomes = by_job_outcomes.setdefault(str(row[0]), dict(outcomes))
+            category, bucket, count = row[1], row[2], int(row[3] or 0)
+            job_outcomes["total"] += count
+            if category in job_outcomes:
+                job_outcomes[str(category)] += count
+            if bucket in {"passed", "rejected"}:
+                job_outcomes[str(bucket)] += count
+        return by_job_outcomes
     for row in rows:
         category = str(row[0])
         bucket = row[1]
@@ -13356,6 +14383,448 @@ def _cv_outcome_totals_sql(conn: sqlite3.Connection, run_id: str) -> dict[str, i
         if bucket in {"passed", "rejected"}:
             outcomes[str(bucket)] += count
     return outcomes
+
+
+def _read_run_job_cv_outcome_aggregate(
+    conn: sqlite3.Connection, run_id: str
+) -> dict[str, int] | None:
+    """Return a complete maintained CV summary, or None to use the legacy calculation."""
+    row = conn.execute(
+        "SELECT cv_outcomes_json FROM run_job_result_aggregates WHERE run_id=?",
+        (run_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    outcomes = _decode_json_or_none(row[0])
+    keys = (
+        "total", "passed", "rejected", "skipped", "accepted", "review_required",
+        "not_validated", "pdf_failed", "failed", "analysis_only", "running",
+    )
+    if not isinstance(outcomes, dict) or set(outcomes) != set(keys):
+        return None
+    if any(type(outcomes[key]) is not int or outcomes[key] < 0 for key in keys):
+        return None
+    classified_total = sum(
+        outcomes[key]
+        for key in (
+            "skipped", "accepted", "review_required", "not_validated", "pdf_failed",
+            "failed", "analysis_only", "running",
+        )
+    )
+    if classified_total != outcomes["total"]:
+        return None
+    return {key: outcomes[key] for key in keys}
+
+
+def _run_job_result_contribution(
+    conn: sqlite3.Connection, run_id: str, run_job_id: str
+) -> dict[str, Any] | None:
+    job = conn.execute(
+        """SELECT run_job_id, current_stage_id, current_cv_version_id,
+                  current_cv_evaluation_id FROM run_jobs
+           WHERE run_id=? AND run_job_id=?""",
+        (run_id, run_job_id),
+    ).fetchone()
+    if job is None:
+        return None
+    stages = [
+        tuple(row)
+        for row in conn.execute(
+            """SELECT run_job_id, stage_id, status, outcome_code, reason_code,
+                      evidence_json, skip_is_terminal_rejection
+               FROM run_job_stage_results WHERE run_job_id=? ORDER BY stage_id""",
+            (run_job_id,),
+        ).fetchall()
+    ]
+    stage_totals: dict[str, dict[str, int]] = {}
+    for row in stages:
+        stage_totals.setdefault(str(row[1]), {})[str(row[2])] = 1
+    versions = [
+        tuple(row)
+        for row in conn.execute(
+            """SELECT version_id, run_job_id, ordinal, generation_status, pdf_status,
+                      content_length, content_checksum, pdf_content_length,
+                      pdf_content_checksum, submission_clearance
+               FROM cv_versions WHERE run_job_id=? ORDER BY ordinal, version_id""",
+            (run_job_id,),
+        ).fetchall()
+    ]
+    evaluations = [
+        tuple(row)
+        for row in conn.execute(
+            """SELECT e.cv_evaluation_id, e.cv_version_id, e.status,
+                      e.fit_classification, e.score, e.reason, e.evidence_json,
+                      e.error_code, e.is_current
+               FROM cv_evaluations e JOIN cv_versions v ON v.version_id=e.cv_version_id
+               WHERE v.run_job_id=? ORDER BY e.cv_version_id, e.cv_evaluation_id""",
+            (run_job_id,),
+        ).fetchall()
+    ]
+    cv_outcomes = _cv_outcome_totals_sql(conn, run_id, run_job_id=run_job_id)
+    fingerprint = hashlib.sha256(
+        json.dumps(
+            {"job": tuple(job), "stages": stages, "cv_versions": versions,
+             "cv_evaluations": evaluations},
+            ensure_ascii=False,
+            sort_keys=True,
+            default=str,
+        ).encode("utf-8")
+    ).hexdigest()
+    return {
+        "stage_totals": stage_totals,
+        "cv_outcomes": cv_outcomes,
+        "result_fingerprint": fingerprint,
+    }
+
+
+def _adjust_result_totals(
+    totals: dict[str, Any], contribution: dict[str, Any], sign: int
+) -> None:
+    for stage_id, statuses in dict(contribution.get("stage_totals") or {}).items():
+        bucket = totals.setdefault(str(stage_id), {})
+        for status, count in dict(statuses).items():
+            next_count = int(bucket.get(str(status), 0)) + sign * int(count)
+            if next_count > 0:
+                bucket[str(status)] = next_count
+            else:
+                bucket.pop(str(status), None)
+        if not bucket:
+            totals.pop(str(stage_id), None)
+
+
+def _adjust_cv_totals(totals: dict[str, int], contribution: dict[str, Any], sign: int) -> None:
+    for key, count in dict(contribution.get("cv_outcomes") or {}).items():
+        totals[str(key)] = int(totals.get(str(key), 0)) + sign * int(count)
+
+
+def _execute_values_in_chunks(
+    conn: sqlite3.Connection,
+    prefix: str,
+    row_template: str,
+    suffix: str,
+    rows: Iterable[tuple[Any, ...]],
+    *,
+    chunk_size: int = 100,
+) -> None:
+    values = list(rows)
+    for offset in range(0, len(values), chunk_size):
+        batch = values[offset : offset + chunk_size]
+        sql = prefix + ",".join(row_template for _ in batch) + suffix
+        params = tuple(value for row in batch for value in row)
+        conn.execute(sql, params)
+
+
+def _run_job_result_contributions(
+    conn: sqlite3.Connection,
+    run_id: str,
+    run_job_ids: Iterable[str],
+    *,
+    cv_outcomes_by_job: Mapping[str, dict[str, int]] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Build result contributions with a fixed number of queries for a changed subset."""
+    job_ids = list(dict.fromkeys(str(value) for value in run_job_ids if str(value)))
+    if not job_ids:
+        return {}
+    ids_json = json.dumps(job_ids)
+    jobs = {
+        str(row[0]): tuple(row)
+        for row in conn.execute(
+            """SELECT run_job_id, current_stage_id, current_cv_version_id,
+                      current_cv_evaluation_id FROM run_jobs
+               WHERE run_id=? AND run_job_id IN (SELECT value FROM json_each(?))""",
+            (run_id, ids_json),
+        ).fetchall()
+    }
+    stages: dict[str, list[tuple[Any, ...]]] = {job_id: [] for job_id in job_ids}
+    for row in conn.execute(
+        """SELECT run_job_id, stage_id, status, outcome_code, reason_code,
+                  evidence_json, skip_is_terminal_rejection
+           FROM run_job_stage_results
+           WHERE run_job_id IN (SELECT value FROM json_each(?))
+           ORDER BY run_job_id, stage_id""",
+        (ids_json,),
+    ).fetchall():
+        stages.setdefault(str(row[0]), []).append(tuple(row))
+    versions: dict[str, list[tuple[Any, ...]]] = {job_id: [] for job_id in job_ids}
+    for row in conn.execute(
+        """SELECT version_id, run_job_id, ordinal, generation_status, pdf_status,
+                  content_length, content_checksum, pdf_content_length,
+                  pdf_content_checksum, submission_clearance
+           FROM cv_versions WHERE run_job_id IN (SELECT value FROM json_each(?))
+           ORDER BY run_job_id, ordinal, version_id""",
+        (ids_json,),
+    ).fetchall():
+        versions.setdefault(str(row[1]), []).append(tuple(row))
+    evaluations: dict[str, list[tuple[Any, ...]]] = {job_id: [] for job_id in job_ids}
+    for row in conn.execute(
+        """SELECT v.run_job_id, e.cv_evaluation_id, e.cv_version_id, e.status,
+                  e.fit_classification, e.score, e.reason, e.evidence_json,
+                  e.error_code, e.is_current
+           FROM cv_evaluations e JOIN cv_versions v ON v.version_id=e.cv_version_id
+           WHERE v.run_job_id IN (SELECT value FROM json_each(?))
+           ORDER BY v.run_job_id, e.cv_version_id, e.cv_evaluation_id""",
+        (ids_json,),
+    ).fetchall():
+        evaluations.setdefault(str(row[0]), []).append(tuple(row[1:]))
+    if cv_outcomes_by_job is not None and all(
+        job_id in cv_outcomes_by_job for job_id in job_ids
+    ):
+        cv_outcomes = cv_outcomes_by_job
+    else:
+        cv_outcomes = _cv_outcome_totals_sql(
+            conn, run_id, run_job_ids=job_ids, by_job=True
+        )
+        assert isinstance(cv_outcomes, dict)
+    contributions: dict[str, dict[str, Any]] = {}
+    for job_id, job in jobs.items():
+        job_stages = stages.get(job_id, [])
+        job_versions = versions.get(job_id, [])
+        job_evaluations = evaluations.get(job_id, [])
+        stage_totals: dict[str, dict[str, int]] = {}
+        for row in job_stages:
+            stage_totals.setdefault(str(row[1]), {})[str(row[2])] = 1
+        fingerprint = hashlib.sha256(
+            json.dumps(
+                {
+                    "job": job,
+                    "stages": job_stages,
+                    "cv_versions": job_versions,
+                    "cv_evaluations": job_evaluations,
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+                default=str,
+            ).encode("utf-8")
+        ).hexdigest()
+        contributions[job_id] = {
+            "stage_totals": stage_totals,
+            "cv_outcomes": cv_outcomes.get(job_id, {}),
+            "result_fingerprint": fingerprint,
+        }
+    return contributions
+
+
+def _refresh_run_job_result_aggregates_in_conn(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    run_job_ids: Iterable[str] | None = None,
+    seed_only: bool = False,
+    defer_revision_update: bool = False,
+    reuse_cv_outcomes: bool = False,
+) -> int:
+    """Apply per-job result deltas; ``None`` is reserved for reconciliation/backfill."""
+    previous = conn.execute(
+        """SELECT stage_totals_json, cv_outcomes_json, result_fingerprint
+           FROM run_job_result_aggregates WHERE run_id=?""",
+        (run_id,),
+    ).fetchone()
+    stage_totals = _decode_json_or_none(previous[0]) if previous else {}
+    cv_outcomes = _decode_json_or_none(previous[1]) if previous else {}
+    stage_totals = dict(stage_totals) if isinstance(stage_totals, dict) else {}
+    cv_outcomes = dict(cv_outcomes) if isinstance(cv_outcomes, dict) else {}
+    changed = False
+    fingerprint = str(previous[2] or "") if previous else ""
+
+    if run_job_ids is None:
+        # Full replacement is intentionally limited to schema backfill and explicit repair.
+        job_ids = [str(row[0]) for row in conn.execute(
+            "SELECT run_job_id FROM run_jobs WHERE run_id=? ORDER BY run_job_id", (run_id,)
+        ).fetchall()]
+        conn.execute("DELETE FROM run_job_result_contributions WHERE run_id=?", (run_id,))
+        stage_totals, cv_outcomes = {}, {}
+        fingerprints: list[tuple[str, str]] = []
+        contributions = _run_job_result_contributions(conn, run_id, job_ids)
+        contribution_rows: list[tuple[str, str, str, str, str]] = []
+        for job_id in job_ids:
+            contribution = contributions.get(job_id)
+            if contribution is None:
+                continue
+            _adjust_result_totals(stage_totals, contribution, 1)
+            _adjust_cv_totals(cv_outcomes, contribution, 1)
+            fingerprints.append((job_id, str(contribution["result_fingerprint"])))
+            contribution_rows.append(
+                (
+                    job_id,
+                    run_id,
+                    json.dumps(contribution["stage_totals"], sort_keys=True, separators=(",", ":")),
+                    json.dumps(contribution["cv_outcomes"], sort_keys=True, separators=(",", ":")),
+                    str(contribution["result_fingerprint"]),
+                )
+            )
+        if contribution_rows:
+            _execute_values_in_chunks(
+                conn,
+                """INSERT INTO run_job_result_contributions
+                   (run_job_id, run_id, stage_totals_json, cv_outcomes_json, result_fingerprint)
+                   VALUES """,
+                "(?, ?, ?, ?, ?)",
+                "",
+                contribution_rows,
+            )
+        fingerprint = hashlib.sha256(
+            json.dumps(fingerprints, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        changed = previous is not None and str(previous[2] or "") != fingerprint
+    else:
+        affected_job_ids = list(
+            dict.fromkeys(str(value) for value in run_job_ids if str(value))
+        )
+        affected_ids_json = json.dumps(affected_job_ids)
+        old_contributions = {
+            str(row[0]): {
+                "stage_totals": _decode_json_or_none(row[1]) or {},
+                "cv_outcomes": _decode_json_or_none(row[2]) or {},
+                "result_fingerprint": str(row[3] or ""),
+            }
+            for row in conn.execute(
+                """SELECT run_job_id, stage_totals_json, cv_outcomes_json, result_fingerprint
+                   FROM run_job_result_contributions
+                   WHERE run_id=? AND run_job_id IN (SELECT value FROM json_each(?))""",
+                (run_id, affected_ids_json),
+            ).fetchall()
+        }
+        reusable_cv_outcomes = (
+            {
+                job_id: old["cv_outcomes"]
+                for job_id, old in old_contributions.items()
+            }
+            if reuse_cv_outcomes
+            else None
+        )
+        new_contributions = (
+            {
+                affected_job_ids[0]: contribution
+            }
+            if len(affected_job_ids) == 1
+            and not reuse_cv_outcomes
+            and (
+                contribution := _run_job_result_contribution(
+                    conn, run_id, affected_job_ids[0]
+                )
+            ) is not None
+            else _run_job_result_contributions(
+                conn,
+                run_id,
+                affected_job_ids,
+                cv_outcomes_by_job=reusable_cv_outcomes,
+            )
+        )
+        deltas: list[tuple[str, str]] = []
+        contribution_upserts: list[tuple[str, str, str, str, str]] = []
+        contribution_deletes: list[str] = []
+        for job_id in affected_job_ids:
+            old = old_contributions.get(job_id)
+            new = new_contributions.get(job_id)
+            if old is not None and new is not None and old["result_fingerprint"] == new["result_fingerprint"]:
+                continue
+            if old is not None:
+                _adjust_result_totals(stage_totals, old, -1)
+                _adjust_cv_totals(cv_outcomes, old, -1)
+            if new is not None:
+                _adjust_result_totals(stage_totals, new, 1)
+                _adjust_cv_totals(cv_outcomes, new, 1)
+                contribution_upserts.append(
+                    (
+                        job_id,
+                        run_id,
+                        json.dumps(new["stage_totals"], sort_keys=True, separators=(",", ":")),
+                        json.dumps(new["cv_outcomes"], sort_keys=True, separators=(",", ":")),
+                        str(new["result_fingerprint"]),
+                    )
+                )
+            else:
+                contribution_deletes.append(job_id)
+            changed = True
+            deltas.append((job_id, str(new["result_fingerprint"]) if new else "<deleted>"))
+        if contribution_upserts:
+            _execute_values_in_chunks(
+                conn,
+                """INSERT INTO run_job_result_contributions
+                     (run_job_id, run_id, stage_totals_json, cv_outcomes_json, result_fingerprint)
+                   VALUES """,
+                "(?, ?, ?, ?, ?)",
+                """ ON CONFLICT(run_job_id) DO UPDATE SET run_id=excluded.run_id,
+                     stage_totals_json=excluded.stage_totals_json,
+                     cv_outcomes_json=excluded.cv_outcomes_json,
+                     result_fingerprint=excluded.result_fingerprint""",
+                contribution_upserts,
+            )
+        if contribution_deletes:
+            conn.executemany(
+                "DELETE FROM run_job_result_contributions WHERE run_id=? AND run_job_id=?",
+                [(run_id, job_id) for job_id in contribution_deletes],
+            )
+        if changed:
+            fingerprint = hashlib.sha256(
+                (fingerprint + json.dumps(deltas, separators=(",", ":"))).encode("utf-8")
+            ).hexdigest()
+
+    conn.execute(
+        """INSERT INTO run_job_result_aggregates
+             (run_id, stage_totals_json, cv_outcomes_json, result_fingerprint)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(run_id) DO UPDATE SET
+             stage_totals_json=excluded.stage_totals_json,
+             cv_outcomes_json=excluded.cv_outcomes_json,
+             result_fingerprint=excluded.result_fingerprint""",
+        (run_id,
+         json.dumps(stage_totals, sort_keys=True, separators=(",", ":")),
+         json.dumps(cv_outcomes, sort_keys=True, separators=(",", ":")), fingerprint),
+    )
+    if changed and not seed_only and not defer_revision_update:
+        conn.execute(
+            "UPDATE pipeline_runs SET job_result_revision=job_result_revision+1 WHERE run_id=?",
+            (run_id,),
+        )
+    row = conn.execute(
+        "SELECT job_result_revision FROM pipeline_runs WHERE run_id=?", (run_id,)
+    ).fetchone()
+    if defer_revision_update:
+        return int(changed and not seed_only)
+    return int(row[0] or 0) if row else 0
+
+
+def _ensure_run_job_result_aggregates(
+    conn: sqlite3.Connection, *, existing_version: int
+) -> None:
+    columns = {str(row[1] or "") for row in conn.execute("PRAGMA table_info(pipeline_runs)")}
+    if "job_result_revision" not in columns:
+        conn.execute(
+            "ALTER TABLE pipeline_runs ADD COLUMN job_result_revision INTEGER NOT NULL DEFAULT 0"
+        )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS run_job_result_aggregates (
+             run_id TEXT PRIMARY KEY REFERENCES pipeline_runs(run_id) ON DELETE CASCADE,
+             stage_totals_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(stage_totals_json)),
+             cv_outcomes_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(cv_outcomes_json)),
+             result_fingerprint TEXT NOT NULL DEFAULT '')"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS run_job_result_contributions (
+             run_job_id TEXT PRIMARY KEY REFERENCES run_jobs(run_job_id) ON DELETE CASCADE,
+             run_id TEXT NOT NULL REFERENCES pipeline_runs(run_id) ON DELETE CASCADE,
+             stage_totals_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(stage_totals_json)),
+             cv_outcomes_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(cv_outcomes_json)),
+             result_fingerprint TEXT NOT NULL DEFAULT '')"""
+    )
+    conn.execute(
+        """CREATE INDEX IF NOT EXISTS ix_run_job_result_contributions_run
+           ON run_job_result_contributions(run_id, run_job_id)"""
+    )
+    if existing_version < CONTROL_PLANE_SCHEMA_VERSION:
+        run_ids = [str(row[0]) for row in conn.execute("SELECT run_id FROM pipeline_runs").fetchall()]
+    else:
+        run_ids = [str(row[0]) for row in conn.execute(
+            """SELECT r.run_id FROM pipeline_runs r
+               LEFT JOIN run_job_result_aggregates a ON a.run_id=r.run_id
+               WHERE a.run_id IS NULL OR EXISTS (
+                 SELECT 1 FROM run_jobs j LEFT JOIN run_job_result_contributions c
+                   ON c.run_job_id=j.run_job_id WHERE j.run_id=r.run_id AND c.run_job_id IS NULL
+               )"""
+        ).fetchall()]
+    for run_id in run_ids:
+        _refresh_run_job_result_aggregates_in_conn(conn, run_id, seed_only=True)
 
 
 def _select_run_job_ids_sql(
@@ -13390,7 +14859,10 @@ def _select_run_job_ids_sql(
         category = str(row[0])
         if category in totals:
             totals[category] = int(row[1] or 0)
-    totals["cv_outcomes"] = _cv_outcome_totals_sql(conn, run_id)
+    totals["cv_outcomes"] = (
+        _read_run_job_cv_outcome_aggregate(conn, run_id)
+        or _cv_outcome_totals_sql(conn, run_id)
+    )
 
     where_clauses = ["j.run_id = ?"]
     where_params: list[Any] = [run_id]
@@ -14060,6 +15532,9 @@ def query_run_jobs(
         conn.row_factory = sqlite3.Row
         _require_control_plane_schema(conn)
         conn.execute("BEGIN")
+        revision_row = conn.execute(
+            "SELECT job_result_revision FROM pipeline_runs WHERE run_id=?", (run_id,)
+        ).fetchone()
         offset = (page_number - 1) * page_size
         selection_context: dict[str, Any] = {}
         page_ids, total_matching, totals = _select_run_job_ids(
@@ -14092,6 +15567,7 @@ def query_run_jobs(
         "skipped": totals["skipped"],
         "page": page_number,
         "page_size": page_size,
+        "job_result_revision": int(revision_row[0] or 0) if revision_row is not None else 0,
     }
 
 
@@ -14421,6 +15897,8 @@ def _cv_pdf_metadata_available(
     *,
     raw_quality_warnings: Any,
 ) -> bool:
+    if str(row["pdf_status"] or "").strip().lower() == "failed":
+        return False
     pdf_length = int(row["pdf_content_length"] or 0)
     pdf_checksum = str(row["pdf_content_checksum"] or "").strip().lower()
     if pdf_length <= 0 or not pdf_checksum:
@@ -15142,6 +16620,10 @@ def insert_cv_version_row(row: dict[str, Any], *_args: Any, **_kwargs: Any) -> l
                     row.get("action_id"), row.get("idempotency_key"), now,
                 ),
             )
+        if run_id is not None and run_job_id is not None:
+            _refresh_run_job_result_aggregates_in_conn(
+                conn, run_id, run_job_ids=[run_job_id]
+            )
         conn.commit()
     return []
 
@@ -15229,6 +16711,9 @@ def reserve_cv_regeneration(
             conn.execute(
                 "UPDATE run_jobs SET current_cv_version_id=?, row_revision=row_revision+1 WHERE run_job_id=?",
                 (normalized_version_id, normalized_job_id),
+            )
+            _refresh_run_job_result_aggregates_in_conn(
+                conn, str(job["run_id"]), run_job_ids=[normalized_job_id]
             )
             row = conn.execute(
                 "SELECT * FROM cv_versions WHERE version_id=?", (normalized_version_id,)
@@ -15349,6 +16834,14 @@ def update_cv_version(
                 ),
             )
             row = conn.execute("SELECT * FROM cv_versions WHERE version_id=?", (version_id,)).fetchone()
+            if row is not None and row["run_job_id"]:
+                affected_run = conn.execute(
+                    "SELECT run_id FROM run_jobs WHERE run_job_id=?", (row["run_job_id"],)
+                ).fetchone()
+                if affected_run is not None:
+                    _refresh_run_job_result_aggregates_in_conn(
+                        conn, str(affected_run[0]), run_job_ids=[str(row["run_job_id"])]
+                    )
             conn.commit()
             return _cv_projection(conn, row)
         except Exception:
@@ -15390,6 +16883,14 @@ def insert_cv_evaluation_row(row: dict[str, Any]) -> dict[str, Any]:
                 """UPDATE run_jobs SET current_cv_evaluation_id=?, row_revision=row_revision+1
                    WHERE current_cv_version_id=?""",
                 (evaluation_id, version_id),
+            )
+        affected_run = conn.execute(
+            """SELECT j.run_id, j.run_job_id FROM cv_versions v JOIN run_jobs j ON j.run_job_id=v.run_job_id
+               WHERE v.version_id=?""", (version_id,)
+        ).fetchone()
+        if affected_run is not None:
+            _refresh_run_job_result_aggregates_in_conn(
+                conn, str(affected_run[0]), run_job_ids=[str(affected_run[1])]
             )
         conn.commit()
     return dict(row)
@@ -15440,6 +16941,14 @@ def update_cv_evaluation(
         row = conn.execute(
             "SELECT * FROM cv_evaluations WHERE cv_evaluation_id=?", (cv_evaluation_id,)
         ).fetchone()
+        affected_run = conn.execute(
+            """SELECT j.run_id, j.run_job_id FROM cv_versions v JOIN run_jobs j ON j.run_job_id=v.run_job_id
+               WHERE v.version_id=?""", (row["cv_version_id"],)
+        ).fetchone()
+        if affected_run is not None:
+            _refresh_run_job_result_aggregates_in_conn(
+                conn, str(affected_run[0]), run_job_ids=[str(affected_run[1])]
+            )
         conn.commit()
         return dict(row)
 
@@ -15468,6 +16977,14 @@ def insert_cv_review_event(row: dict[str, Any]) -> dict[str, Any]:
                WHERE version_id=?""",
             (to_state, row.get("cv_version_id")),
         )
+        affected_run = conn.execute(
+            """SELECT run_id, run_job_id FROM cv_versions WHERE version_id=?""",
+            (row.get("cv_version_id"),),
+        ).fetchone()
+        if affected_run is not None and affected_run[0] and affected_run[1]:
+            _refresh_run_job_result_aggregates_in_conn(
+                conn, str(affected_run[0]), run_job_ids=[str(affected_run[1])]
+            )
         conn.commit()
     return {**row, "created_at": created_at}
 
@@ -15817,6 +17334,8 @@ def get_cv_pdf_download(version_id: str, *_args: Any, **_kwargs: Any) -> dict[st
     content = bytes(row["pdf_content_blob"] or b"")
     if not content:
         return None
+    if str(row["pdf_status"] or "").strip().lower() == "failed":
+        return None
     if (
         not content
         or int(row["pdf_content_length"] or -1) != len(content)
@@ -15838,6 +17357,81 @@ def get_cv_pdf_download(version_id: str, *_args: Any, **_kwargs: Any) -> dict[st
             _cv_filename_status(row, pdf_verified=True),
         ),
     }
+
+
+def detach_stale_cv_pdf(
+    version_id: str,
+    *,
+    reason: str = "pdf_render_proof_mismatch",
+    error_message: str | None = None,
+) -> dict[str, Any] | None:
+    """Detach stale PDF from current/downloadable/submittable state while preserving historical bytes."""
+    normalized_id = str(version_id or "").strip()
+    if not normalized_id:
+        return None
+    bounded_reason = "".join(
+        ch if ch.isalnum() or ch in "._:-" else "_" for ch in str(reason or "pdf_render_proof_mismatch").strip()
+    )[:64] or "pdf_render_proof_mismatch"
+    bounded_message = " ".join(str(error_message or "Stale PDF proof no longer matches canonical Markdown.").split())[:240]
+    db_path = Path(_local_sqlite_path())
+    if not db_path.exists():
+        return None
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    with _sqlite_connection(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        _require_control_plane_schema(conn)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM cv_versions WHERE version_id=?", (normalized_id,)
+            ).fetchone()
+            if row is None:
+                conn.commit()
+                return None
+            current_status = str(row["generation_status"] or "")
+            next_status = "pdf_failed" if current_status == "generated" else current_status
+            raw_quality = _decode_json_or_none(row["quality_warnings_json"])
+            updated_quality = dict(raw_quality) if isinstance(raw_quality, dict) else {}
+            updated_quality.pop("render_proof", None)
+            updated_quality.pop("render_acceptance", None)
+            updated_quality["evidence_state"] = "missing"
+            updated_quality["detached_stale_pdf"] = {
+                "reason": bounded_reason,
+                "detached_at": now_iso,
+                "historical_pdf_checksum": str(row["pdf_content_checksum"] or "") or None,
+            }
+            conn.execute(
+                """UPDATE cv_versions
+                   SET generation_status=?,
+                       pdf_status='failed',
+                       pdf_error_code=?,
+                       pdf_error_message=?,
+                       pdf_filename=NULL,
+                       pdf_media_type=NULL,
+                       submission_clearance='blocked',
+                       quality_warnings_json=?
+                   WHERE version_id=?""",
+                (
+                    next_status,
+                    bounded_reason,
+                    bounded_message,
+                    json.dumps(updated_quality, ensure_ascii=False, sort_keys=True),
+                    normalized_id,
+                ),
+            )
+            if row["run_id"] and row["run_job_id"]:
+                _refresh_run_job_result_aggregates_in_conn(
+                    conn, str(row["run_id"]), run_job_ids=[str(row["run_job_id"])]
+                )
+            updated = conn.execute(
+                "SELECT * FROM cv_versions WHERE version_id=?", (normalized_id,)
+            ).fetchone()
+            conn.commit()
+            return _cv_projection(conn, updated) if updated is not None else None
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
 
 
 def get_cv_pdf_retry_context(version_id: str) -> dict[str, Any] | None:
@@ -16185,6 +17779,9 @@ def record_manual_cv_stage_result(
                     run_id,
                 ),
             )
+            _refresh_run_job_result_aggregates_in_conn(
+                conn, run_id, run_job_ids=[run_job_id]
+            )
             conn.commit()
         except Exception:
             conn.rollback()
@@ -16198,6 +17795,65 @@ def record_manual_cv_stage_result(
     }
 
 
+def _stage_snapshot_projection_is_consistent(
+    conn: sqlite3.Connection, run_id: str
+) -> bool:
+    """Check the run-scoped projections required by the incremental snapshot writer."""
+    expected_stage_ids = {stage.stage_id for stage in PROTOTYPE_STAGES}
+    stage_rows = conn.execute(
+        "SELECT stage_id FROM run_stage_executions WHERE run_id=?", (run_id,)
+    ).fetchall()
+    if {str(row[0]) for row in stage_rows} != expected_stage_ids:
+        return False
+
+    job_count = int(
+        conn.execute("SELECT COUNT(*) FROM run_jobs WHERE run_id=?", (run_id,)).fetchone()[0]
+    )
+    contribution_count = int(
+        conn.execute(
+            """SELECT COUNT(*) FROM run_job_result_contributions c
+               JOIN run_jobs j ON j.run_job_id=c.run_job_id WHERE j.run_id=?""",
+            (run_id,),
+        ).fetchone()[0]
+    )
+    if contribution_count != job_count:
+        return False
+    aggregate_row = conn.execute(
+        "SELECT stage_totals_json FROM run_job_result_aggregates WHERE run_id=?",
+        (run_id,),
+    ).fetchone()
+    if aggregate_row is None:
+        return False
+
+    # Compare the lightweight stage projection with the normalized aggregate,
+    # whose per-job contributions are checked above. Recounting every result
+    # row here turns each no-op snapshot into a population scan.
+    aggregate_totals = _decode_json_or_none(aggregate_row[0])
+    if not isinstance(aggregate_totals, dict):
+        return False
+    stored_counts = {
+        str(row[0]): tuple(int(value or 0) for value in row[1:])
+        for row in conn.execute(
+            """SELECT stage_id, passed_count, rejected_count,
+                      review_required_count, skipped_count
+               FROM run_stage_executions WHERE run_id=?""",
+            (run_id,),
+        ).fetchall()
+    }
+    for stage_id in expected_stage_ids:
+        totals = aggregate_totals.get(stage_id)
+        totals = totals if isinstance(totals, dict) else {}
+        expected = (
+            sum(int(totals.get(status, 0) or 0) for status in ("passed", "generated")),
+            sum(int(totals.get(status, 0) or 0) for status in ("rejected", "blocked", "failed")),
+            int(totals.get("review_required", 0) or 0),
+            int(totals.get("skipped", 0) or 0),
+        )
+        if stored_counts.get(stage_id, (0, 0, 0, 0)) != expected:
+            return False
+    return True
+
+
 def persist_pipeline_snapshot(
     run_id: str,
     summary: dict[str, Any],
@@ -16205,6 +17861,8 @@ def persist_pipeline_snapshot(
     run_status: RunStatus,
     snapshot_at: datetime.datetime,
     _conn: sqlite3.Connection | None = None,
+    stage_delta: bool = False,
+    defer_run_update: bool = False,
 ) -> dict[str, Any]:
     snapshot_iso = snapshot_at.isoformat()
     active_stage_ids = {stage.stage_id for stage in PROTOTYPE_STAGES}
@@ -16221,6 +17879,7 @@ def persist_pipeline_snapshot(
         dict(row) for row in list(summary.get("export_results") or []) if isinstance(row, dict)
     ]
     stage_ordinal = {stage.stage_id: stage.ordinal for stage in PROTOTYPE_STAGES}
+    cv_outcome_stage_ids = {"cv-analysis", "cv-generation", "shortlisting", "ranking"}
     summary_total_jobs = int(summary.get("total_jobs") or 0)
 
     # Precompute serialized stage and job-stage payloads before opening the write lock.
@@ -16330,6 +17989,51 @@ def persist_pipeline_snapshot(
         try:
             if owns_transaction:
                 conn.execute("BEGIN IMMEDIATE")
+            if stage_delta and not _stage_snapshot_projection_is_consistent(conn, run_id):
+                # Incremental writes assume the normalized stage and aggregate projections
+                # are already complete. Fall back to the canonical rebuild when an older
+                # or interrupted writer left either projection partial.
+                stage_delta = False
+            if not stage_delta:
+                for stage in PROTOTYPE_STAGES:
+                    conn.execute(
+                        """INSERT OR IGNORE INTO run_stage_executions
+                           (run_id, stage_id, ordinal, status)
+                           VALUES (?, ?, ?, 'pending')""",
+                        (run_id, stage.stage_id, stage.ordinal),
+                    )
+            if stage_block_updates:
+                changed_stage_block_updates: list[tuple[Any, ...]] = []
+                for values in stage_block_updates:
+                    (
+                        status_value, progress_completed, progress_total,
+                        started_at, terminal_status, finished_at, warning_json,
+                        error_code, error_message, evidence_reference, update_run_id,
+                        stage_id,
+                    ) = values
+                    existing = conn.execute(
+                        """SELECT status, progress_completed, progress_total, started_at,
+                                  finished_at, warning_json, error_code, error_message,
+                                  evidence_reference
+                           FROM run_stage_executions WHERE run_id=? AND stage_id=?""",
+                        (update_run_id, stage_id),
+                    ).fetchone()
+                    if existing is None:
+                        continue
+                    next_started = existing[3] or started_at
+                    next_finished = (
+                        (existing[4] or finished_at)
+                        if terminal_status in {"succeeded", "warning", "partial", "failed", "cancelled", "skipped"}
+                        else existing[4]
+                    )
+                    next_values = (
+                        status_value, progress_completed, progress_total, next_started,
+                        next_finished, warning_json, error_code, error_message,
+                        evidence_reference,
+                    )
+                    if tuple(existing) != next_values:
+                        changed_stage_block_updates.append(values)
+                stage_block_updates = changed_stage_block_updates
             if stage_block_updates:
                 conn.executemany(
                     """UPDATE run_stage_executions SET status=?, progress_completed=?,
@@ -16361,9 +18065,31 @@ def persist_pipeline_snapshot(
                 str(row["run_job_id"]): str(row["current_stage_id"] or "") for row in job_rows
             }
 
+            exported_job_ids = list(
+                dict.fromkeys(
+                    jobs_by_index[source_index]
+                    for source_index, *_ in prepared_export_entries
+                    if source_index in jobs_by_index
+                )
+            )
+            existing_result_rows: dict[tuple[str, str], tuple[Any, ...]] = {}
+            if exported_job_ids:
+                placeholders = ",".join("?" for _ in exported_job_ids)
+                existing_result_rows = {
+                    (str(row[0]), str(row[1])): tuple(row[2:])
+                    for row in conn.execute(
+                        f"""SELECT run_job_id, stage_id, status, outcome_code, reason_code, evidence_json
+                            FROM run_job_stage_results
+                            WHERE run_job_id IN ({placeholders})""",
+                        exported_job_ids,
+                    ).fetchall()
+                }
+
             prior_stage_rows: list[tuple[str, str, str, str]] = []
             terminal_stage_rows: list[tuple[str, str, str, Any, Any, str, str, str]] = []
             current_stage_updates: list[tuple[str, str]] = []
+            affected_result_job_ids: set[str] = set()
+            cv_outcomes_may_change = False
             for source_index, stage_id, job_status_val, outcome_val, reason_val, evidence_json in prepared_export_entries:
                 run_job_id = jobs_by_index.get(source_index)
                 if run_job_id is None:
@@ -16374,21 +18100,34 @@ def persist_pipeline_snapshot(
                         break
                     if "cv_analysis" not in stage_blocks and prior_stage.stage_id == "cv-analysis":
                         continue
-                    prior_stage_rows.append(
-                        (run_job_id, prior_stage.stage_id, snapshot_iso, snapshot_iso)
-                    )
-                terminal_stage_rows.append(
-                    (
-                        run_job_id,
-                        stage_id,
-                        job_status_val,
-                        outcome_val,
-                        reason_val,
-                        evidence_json,
-                        snapshot_iso,
-                        snapshot_iso,
-                    )
+                    prior_key = (run_job_id, prior_stage.stage_id)
+                    if prior_key not in existing_result_rows:
+                        prior_stage_rows.append(
+                            (run_job_id, prior_stage.stage_id, snapshot_iso, snapshot_iso)
+                        )
+                        affected_result_job_ids.add(run_job_id)
+                        if prior_stage.stage_id in cv_outcome_stage_ids:
+                            cv_outcomes_may_change = True
+                terminal_key = (run_job_id, stage_id)
+                expected_terminal = (
+                    job_status_val, outcome_val, reason_val, evidence_json
                 )
+                if existing_result_rows.get(terminal_key) != expected_terminal:
+                    terminal_stage_rows.append(
+                        (
+                            run_job_id,
+                            stage_id,
+                            job_status_val,
+                            outcome_val,
+                            reason_val,
+                            evidence_json,
+                            snapshot_iso,
+                            snapshot_iso,
+                        )
+                    )
+                    affected_result_job_ids.add(run_job_id)
+                    if stage_id in cv_outcome_stage_ids:
+                        cv_outcomes_may_change = True
                 if current_stage_by_job_id.get(run_job_id) != stage_id:
                     current_stage_updates.append((stage_id, run_job_id))
 
@@ -16409,7 +18148,11 @@ def persist_pipeline_snapshot(
                     ON CONFLICT(run_job_id, stage_id) DO UPDATE SET
                         status=excluded.status, outcome_code=excluded.outcome_code,
                         reason_code=excluded.reason_code, evidence_json=excluded.evidence_json,
-                        finished_at=excluded.finished_at, row_revision=run_job_stage_results.row_revision+1""",
+                        finished_at=excluded.finished_at, row_revision=run_job_stage_results.row_revision+1
+                    WHERE run_job_stage_results.status IS NOT excluded.status
+                       OR run_job_stage_results.outcome_code IS NOT excluded.outcome_code
+                       OR run_job_stage_results.reason_code IS NOT excluded.reason_code
+                       OR run_job_stage_results.evidence_json IS NOT excluded.evidence_json""",
                     terminal_stage_rows,
                 )
             if current_stage_updates:
@@ -16419,41 +18162,65 @@ def persist_pipeline_snapshot(
                 )
 
             if run_status is RunStatus.CANCELLED:
-                _materialize_cancelled_job_results(conn, run_id, snapshot_at)
-
-            grouped_stage_counts = {
-                str(row[0]): (
-                    int(row[1] or 0),
-                    int(row[2] or 0),
-                    int(row[3] or 0),
-                    int(row[4] or 0),
-                    int(row[5] or 0),
+                cv_outcomes_may_change = True
+                affected_result_job_ids.update(
+                    _materialize_cancelled_job_results(conn, run_id, snapshot_at)
                 )
-                for row in conn.execute(
-                    """SELECT
-                           r.stage_id,
-                           SUM(r.status IN ('passed','generated')),
-                           SUM(r.status IN ('rejected','blocked','failed')),
-                           SUM(r.status = 'review_required'),
-                           SUM(r.status = 'skipped'),
-                           COUNT(*)
-                       FROM run_job_stage_results r
-                       JOIN run_jobs j ON j.run_job_id=r.run_job_id
-                       WHERE j.run_id=?
-                       GROUP BY r.stage_id""",
-                    (run_id,),
-                ).fetchall()
-            }
-            conn.executemany(
-                """UPDATE run_stage_executions SET passed_count=?, rejected_count=?,
+
+            should_update_stage_counts = not stage_delta or bool(affected_result_job_ids)
+            all_result_jobs_changed = bool(jobs_by_index) and (
+                len(affected_result_job_ids) == len(jobs_by_index)
+            )
+            result_revision_delta = _refresh_run_job_result_aggregates_in_conn(
+                conn,
+                run_id,
+                run_job_ids=(
+                    None
+                    if not stage_delta or all_result_jobs_changed
+                    else affected_result_job_ids
+                ),
+                defer_revision_update=True,
+                reuse_cv_outcomes=(
+                    stage_delta and not all_result_jobs_changed and not cv_outcomes_may_change
+                ),
+            )
+            aggregate_row = conn.execute(
+                "SELECT stage_totals_json FROM run_job_result_aggregates WHERE run_id=?",
+                (run_id,),
+            ).fetchone()
+            aggregate_stage_totals = (
+                _decode_json_or_none(aggregate_row[0]) if aggregate_row else {}
+            )
+            aggregate_stage_totals = (
+                aggregate_stage_totals if isinstance(aggregate_stage_totals, dict) else {}
+            )
+            grouped_stage_counts = {}
+            if should_update_stage_counts:
+                for stage_id, raw_totals in aggregate_stage_totals.items():
+                    totals = raw_totals if isinstance(raw_totals, dict) else {}
+                    grouped_stage_counts[str(stage_id)] = (
+                        sum(int(totals.get(key, 0) or 0) for key in ("passed", "generated")),
+                        sum(int(totals.get(key, 0) or 0) for key in ("rejected", "blocked", "failed")),
+                        int(totals.get("review_required", 0) or 0),
+                        int(totals.get("skipped", 0) or 0),
+                        sum(int(count or 0) for count in totals.values()),
+                    )
+            stage_count_updates = [
+                (*grouped_stage_counts.get(stage.stage_id, (0, 0, 0, 0, 0)), run_id, stage.stage_id)
+                for stage in PROTOTYPE_STAGES
+            ] if should_update_stage_counts else []
+            stage_count_sql = """UPDATE run_stage_executions SET passed_count=?, rejected_count=?,
                    review_required_count=?, skipped_count=?,
                    progress_completed=MAX(progress_completed, ?), row_revision=row_revision+1
-                   WHERE run_id=? AND stage_id=?""",
-                [
-                    (*grouped_stage_counts.get(stage.stage_id, (0, 0, 0, 0, 0)), run_id, stage.stage_id)
-                    for stage in PROTOTYPE_STAGES
-                ],
-            )
+                   WHERE run_id=? AND stage_id=?"""
+            stage_count_sql += """ AND (passed_count IS NOT ? OR rejected_count IS NOT ?
+                OR review_required_count IS NOT ? OR skipped_count IS NOT ?
+                OR progress_completed < ?)"""
+            stage_count_updates = [
+                (*values, *values[:4], values[4]) for values in stage_count_updates
+            ]
+            if stage_count_updates:
+                conn.executemany(stage_count_sql, stage_count_updates)
 
             terminal_counts = _terminal_counts_for_run(
                 conn,
@@ -16505,32 +18272,50 @@ def persist_pipeline_snapshot(
             )
             total_jobs = summary_total_jobs or len(jobs_by_index)
             passed_jobs = terminal_counts["passed"]
-            conn.execute(
-                """UPDATE pipeline_runs SET backend_status=?, finished_at=CASE
-                   WHEN ? IN ('cancelled','succeeded','failed') THEN COALESCE(finished_at, ?)
-                   ELSE NULL END, total_jobs=?, passed_jobs=?,
-                   rejected_jobs=?, cvs_generated=?, progress_completed=?, progress_total=?,
-                   partial_completion=?, status_detail=?, row_revision=row_revision+1
-                   WHERE run_id=?""",
-                (
-                    run_status.value,
-                    run_status.value,
-                    snapshot_iso,
-                    total_jobs,
-                    passed_jobs,
-                    terminal_counts["rejected"],
-                    int(summary.get("cvs_generated") or 0),
-                    completed_stage_count,
-                    max(len(PROTOTYPE_STAGES), stage_count),
-                    int(partial_completion if terminal else False),
-                    status_detail if terminal else run_status.value,
-                    run_id,
-                ),
-            )
+            if not defer_run_update:
+                conn.execute(
+                    """UPDATE pipeline_runs SET backend_status=?, finished_at=CASE
+                       WHEN ? IN ('cancelled','succeeded','failed') THEN COALESCE(finished_at, ?)
+                       ELSE NULL END, total_jobs=?, passed_jobs=?,
+                       rejected_jobs=?, cvs_generated=?, progress_completed=?, progress_total=?,
+                       partial_completion=?, status_detail=?, job_result_revision=job_result_revision+?,
+                       row_revision=row_revision+1
+                       WHERE run_id=?""",
+                    (
+                        run_status.value,
+                        run_status.value,
+                        snapshot_iso,
+                        total_jobs,
+                        passed_jobs,
+                        terminal_counts["rejected"],
+                        int(summary.get("cvs_generated") or 0),
+                        completed_stage_count,
+                        max(len(PROTOTYPE_STAGES), stage_count),
+                        int(partial_completion if terminal else False),
+                        status_detail if terminal else run_status.value,
+                        result_revision_delta,
+                        run_id,
+                    ),
+                )
             if owns_transaction:
                 conn.commit()
         except Exception:
             if owns_transaction:
                 conn.rollback()
             raise
+    if defer_run_update:
+        return {
+            "run_id": run_id,
+            "status": run_status.value,
+            "total_jobs": total_jobs,
+            "passed_jobs": passed_jobs,
+            "rejected_jobs": terminal_counts["rejected"],
+            "cvs_generated": int(summary.get("cvs_generated") or 0),
+            "progress_completed": completed_stage_count,
+            "progress_total": max(len(PROTOTYPE_STAGES), stage_count),
+            "partial_completion": bool(partial_completion if terminal else False),
+            "status_detail": status_detail if terminal else run_status.value,
+            "finished_at": snapshot_iso if terminal else None,
+            "_job_result_revision_delta": result_revision_delta,
+        }
     return {"run_id": run_id, "status": run_status.value}

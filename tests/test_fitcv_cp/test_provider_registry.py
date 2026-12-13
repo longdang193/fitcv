@@ -14,7 +14,7 @@ def _local_registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     set_backend_runtime(None)
     db_path = tmp_path / "fitcv.sqlite3"
     monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(db_path))
-    sqlite_store.ensure_control_plane_database(db_path, tmp_path / "missing-profile.yaml")
+    sqlite_store.initialize_control_plane_database(db_path, tmp_path / "missing-profile.yaml")
     yield
     set_backend_runtime(None)
 

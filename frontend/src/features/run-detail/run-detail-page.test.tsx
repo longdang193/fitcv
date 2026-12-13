@@ -13,9 +13,11 @@ import {
   isTerminalRunStatus,
   loadMergedCvJobsPage,
   mergeRunEvents,
+  readJobResultRevision,
   resolveDefaultResultsStage,
   retainEventCursor,
   shouldLoadRunJobs,
+  shouldRefreshActivePollJobs,
 } from "./run-detail-page";
 import { parsePipelineResultTitleFilters } from "./title-filters";
 import { isRunPollingActive, PipelineRunResource, RunEventRecord, RunJobItem } from "../runs/types";
@@ -4439,6 +4441,714 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
       expect(container.textContent).not.toContain("Transient jobs failure");
       expect(container.querySelectorAll(".console-line")).toHaveLength(1);
       expect(container.querySelector(".jobs-table")?.querySelector("tbody")?.querySelectorAll("tr")).toHaveLength(1);
+    });
+  });
+
+  describe("Result Revision Polling Gating (OpenSpec Task 2.3)", () => {
+    const prevDoc = globalThis.document;
+    const prevWindow = globalThis.window;
+    const prevIframe = (globalThis as any).HTMLIFrameElement;
+    const prevActEnv = (globalThis as any).IS_REACT_ACT_ENVIRONMENT;
+    let root: Root | null = null;
+
+    afterEach(async () => {
+      vi.useRealTimers();
+      if (root) {
+        const mountedRoot = root;
+        root = null;
+        await act(async () => {
+          mountedRoot.unmount();
+        });
+      }
+      globalThis.document = prevDoc;
+      globalThis.window = prevWindow;
+      (globalThis as any).HTMLIFrameElement = prevIframe;
+      (globalThis as any).IS_REACT_ACT_ENVIRONMENT = prevActEnv;
+    });
+
+    function setupDom() {
+      const doc = createMountedTestDom();
+      globalThis.document = doc;
+      globalThis.window = globalThis as any;
+      (globalThis as any).HTMLIFrameElement = function HTMLIFrameElement() {};
+      (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+      return doc.createElement("div");
+    }
+
+    it("evaluates readJobResultRevision and shouldRefreshActivePollJobs accurately", () => {
+      expect(readJobResultRevision(0)).toBe(0);
+      expect(readJobResultRevision(7)).toBe(7);
+      expect(readJobResultRevision(undefined)).toBeNull();
+      expect(readJobResultRevision(null)).toBeNull();
+      expect(readJobResultRevision(-1)).toBeNull();
+      expect(readJobResultRevision(1.5)).toBeNull();
+      expect(readJobResultRevision(Number.NaN)).toBeNull();
+      expect(readJobResultRevision("2")).toBeNull();
+
+      const q1 = buildRunJobsQueryKey("r1", "ranking", "all", "", "score_desc", 1, 10);
+      const q2 = buildRunJobsQueryKey("r1", "ranking", "passed", "", "score_desc", 1, 10);
+
+      expect(
+        shouldRefreshActivePollJobs({
+          run: null,
+          currentQueryKey: q1,
+          lastLoadedQueryKey: q1,
+          lastLoadedRevision: 0,
+        })
+      ).toBe(false);
+
+      // Unchanged revision (including 0) skips refresh
+      expect(
+        shouldRefreshActivePollJobs({
+          run: { ...createMockRun("r1", "running"), job_result_revision: 0 },
+          currentQueryKey: q1,
+          lastLoadedQueryKey: q1,
+          lastLoadedRevision: 0,
+        })
+      ).toBe(false);
+      expect(
+        shouldRefreshActivePollJobs({
+          run: { ...createMockRun("r1", "running"), job_result_revision: 3 },
+          currentQueryKey: q1,
+          lastLoadedQueryKey: q1,
+          lastLoadedRevision: 3,
+        })
+      ).toBe(false);
+
+      // Slightly older run summary than already-loaded jobs does not re-fetch
+      expect(
+        shouldRefreshActivePollJobs({
+          run: { ...createMockRun("r1", "running"), job_result_revision: 3 },
+          currentQueryKey: q1,
+          lastLoadedQueryKey: q1,
+          lastLoadedRevision: 4,
+        })
+      ).toBe(false);
+
+      // Advanced revision triggers refresh
+      expect(
+        shouldRefreshActivePollJobs({
+          run: { ...createMockRun("r1", "running"), job_result_revision: 4 },
+          currentQueryKey: q1,
+          lastLoadedQueryKey: q1,
+          lastLoadedRevision: 3,
+        })
+      ).toBe(true);
+
+      // Missing revision compatibility on either summary or last jobs response
+      expect(
+        shouldRefreshActivePollJobs({
+          run: createMockRun("r1", "running"),
+          currentQueryKey: q1,
+          lastLoadedQueryKey: q1,
+          lastLoadedRevision: 3,
+        })
+      ).toBe(true);
+      expect(
+        shouldRefreshActivePollJobs({
+          run: { ...createMockRun("r1", "running"), job_result_revision: 3 },
+          currentQueryKey: q1,
+          lastLoadedQueryKey: q1,
+          lastLoadedRevision: null,
+        })
+      ).toBe(true);
+
+      // Different query key or retained jobs error triggers refresh
+      expect(
+        shouldRefreshActivePollJobs({
+          run: { ...createMockRun("r1", "running"), job_result_revision: 3 },
+          currentQueryKey: q2,
+          lastLoadedQueryKey: q1,
+          lastLoadedRevision: 3,
+        })
+      ).toBe(true);
+      expect(
+        shouldRefreshActivePollJobs({
+          run: { ...createMockRun("r1", "running"), job_result_revision: 3 },
+          currentQueryKey: q1,
+          lastLoadedQueryKey: q1,
+          lastLoadedRevision: 3,
+          hasJobsError: true,
+        })
+      ).toBe(true);
+
+      // Identical in-flight request at >= runRevision is not aborted/duplicated
+      expect(
+        shouldRefreshActivePollJobs({
+          run: { ...createMockRun("r1", "running"), job_result_revision: 4 },
+          currentQueryKey: q1,
+          lastLoadedQueryKey: null,
+          lastLoadedRevision: null,
+          hasJobsError: true,
+          inFlightQueryKey: q1,
+          inFlightStartedAtRevision: 4,
+        })
+      ).toBe(false);
+      expect(
+        shouldRefreshActivePollJobs({
+          run: { ...createMockRun("r1", "running"), job_result_revision: 5 },
+          currentQueryKey: q1,
+          lastLoadedQueryKey: null,
+          lastLoadedRevision: null,
+          inFlightQueryKey: q1,
+          inFlightStartedAtRevision: 4,
+        })
+      ).toBe(true);
+    });
+
+    it("skips active-poll jobs fetches when job_result_revision is unchanged (including 0) and refreshes on same-count revision advance", async () => {
+      vi.useFakeTimers();
+      const container = setupDom();
+      const getUrls: string[] = [];
+      let currentRevision = 0;
+      let upgradedToPdfReady = false;
+      const recentTime = new Date().toISOString();
+
+      const buildRun = (): PipelineRunResource => ({
+        ...createMockRun("run-rev-poll", "running"),
+        job_result_revision: currentRevision,
+        created_at: recentTime,
+        started_at: recentTime,
+        default_results_stage: "cv-generation",
+        counts: { total: 2, passed: 2, rejected: 0, skipped: 0, cvs_generated: 2 },
+        stages: [
+          {
+            stage_id: "cv-generation",
+            label: "CV Generation",
+            ordinal: 5,
+            status: "running",
+            results_available: true,
+            recomputed_counts: { passed: 2, rejected: 0 },
+          },
+        ],
+      });
+
+      vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+        getUrls.push(url);
+        if (url === "/runs/run-rev-poll") {
+          return { data: { data: buildRun() }, status: 200 } as any;
+        }
+        if (url.startsWith("/runs/run-rev-poll/events")) {
+          return {
+            data: {
+              data: [],
+              meta: {
+                next_cursor: null,
+                before_cursor: null,
+                has_more_before: false,
+                has_more_after: false,
+                pending_recovery_count: 0,
+                total_count: 0,
+                integrity_conflicts: 0,
+              },
+            },
+            status: 200,
+          } as any;
+        }
+        if (url.startsWith("/runs/run-rev-poll/jobs")) {
+          return {
+            data: {
+              data: [
+                {
+                  ...createMockJob("rev-j1", "Revision Gated Role"),
+                  stage_id: "cv-generation",
+                  current_stage_id: "cv-generation",
+                  status: "generated",
+                  latest_cv_generation_status: upgradedToPdfReady ? "generated" : "pdf_failed",
+                  current_cv_version_id: upgradedToPdfReady ? "v-rev-2" : "v-rev-1",
+                  capabilities: { download_md: true, download_pdf: upgradedToPdfReady, download_zip: true },
+                },
+              ],
+              page: { number: 1, size: 10, total_items: 2, total_pages: 1 },
+              meta: {
+                run_id: "run-rev-poll",
+                stage: "cv-generation",
+                result_bucket: "all",
+                search: "",
+                total_evaluated: 2,
+                passed: 2,
+                rejected: 0,
+                skipped: 0,
+                job_result_revision: currentRevision,
+                cv_outcomes: {
+                  total: 2,
+                  passed: 2,
+                  rejected: 0,
+                  skipped: 0,
+                  accepted: upgradedToPdfReady ? 2 : 1,
+                  review_required: 0,
+                  pdf_failed: upgradedToPdfReady ? 0 : 1,
+                  failed: 0,
+                  analysis_only: 0,
+                  running: 0,
+                },
+              },
+            },
+            status: 200,
+          } as any;
+        }
+        throw new Error(`Unexpected GET ${url}`);
+      });
+
+      await act(async () => {
+        root = createRoot(container);
+        root.render(
+          React.createElement(RunDetailPage, {
+            runId: "run-rev-poll",
+            onBack: () => {},
+            initialRun: buildRun(),
+          })
+        );
+      });
+      await flushMountedPromises();
+
+      const jobsCount = () => getUrls.filter((u) => u.startsWith("/runs/run-rev-poll/jobs")).length;
+      const runCount = () => getUrls.filter((u) => u === "/runs/run-rev-poll").length;
+      const eventsCount = () => getUrls.filter((u) => u.startsWith("/runs/run-rev-poll/events")).length;
+
+      expect(jobsCount()).toBe(1);
+      expect(container.querySelector('[aria-label="PDF unavailable for Revision Gated Role"]')).not.toBeNull();
+
+      // Poll ticks 1 & 2 with revision=0 unchanged: run summary & events poll, /jobs is skipped
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2500);
+      });
+      await flushMountedPromises();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2500);
+      });
+      await flushMountedPromises();
+
+      expect(runCount()).toBe(3);
+      expect(eventsCount()).toBe(3);
+      expect(jobsCount()).toBe(1);
+
+      // Same-count replacement advances revision 0 -> 1: next poll refreshes /jobs once
+      currentRevision = 1;
+      upgradedToPdfReady = true;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2500);
+      });
+      await flushMountedPromises();
+
+      expect(jobsCount()).toBe(2);
+      expect(container.querySelector('[aria-label="PDF download for Revision Gated Role"]')).not.toBeNull();
+      expect(container.querySelector(".cv-stage-summary-counts")?.textContent).toContain("2 total · 2 accepted");
+
+      // Subsequent poll tick with revision=1 unchanged: /jobs is skipped again
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2500);
+      });
+      await flushMountedPromises();
+      expect(runCount()).toBe(5);
+      expect(eventsCount()).toBe(5);
+      expect(jobsCount()).toBe(2);
+    });
+
+    it("preserves jobs refreshes on paused awaiting_continue, terminal transition, manual Refresh, and Cancel even when revision is unchanged", async () => {
+      vi.useFakeTimers();
+      const container = setupDom();
+      const getUrls: string[] = [];
+      let status: PipelineRunResource["backend_status"] = "running";
+      const stableRevision = 3;
+      const recentTime = new Date().toISOString();
+
+      const buildRun = (): PipelineRunResource => ({
+        ...createMockRun("run-rev-preserved", status),
+        job_result_revision: stableRevision,
+        created_at: recentTime,
+        started_at: recentTime,
+      });
+
+      vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+        getUrls.push(url);
+        if (url === "/runs/run-rev-preserved") {
+          return { data: { data: buildRun() }, status: 200 } as any;
+        }
+        if (url.startsWith("/runs/run-rev-preserved/events")) {
+          return {
+            data: {
+              data: [],
+              meta: {
+                next_cursor: null,
+                before_cursor: null,
+                has_more_before: false,
+                has_more_after: false,
+                pending_recovery_count: 0,
+                total_count: 0,
+                integrity_conflicts: 0,
+              },
+            },
+            status: 200,
+          } as any;
+        }
+        if (url.startsWith("/runs/run-rev-preserved/jobs")) {
+          return {
+            data: {
+              data: [createMockJob("pres-1", `Job in ${status}`)],
+              page: { number: 1, size: 10, total_items: 1, total_pages: 1 },
+              meta: {
+                run_id: "run-rev-preserved",
+                stage: "ranking",
+                result_bucket: "all",
+                search: "",
+                total_evaluated: 1,
+                passed: 1,
+                rejected: 0,
+                skipped: 0,
+                job_result_revision: stableRevision,
+              },
+            },
+            status: 200,
+          } as any;
+        }
+        throw new Error(`Unexpected GET ${url}`);
+      });
+
+      vi.spyOn(apiClient, "post").mockImplementation(async (url: string) => {
+        if (url === "/runs/run-rev-preserved/actions/cancel") {
+          status = "cancelled";
+          return { data: { data: buildRun() }, status: 200 } as any;
+        }
+        throw new Error(`Unexpected POST ${url}`);
+      });
+
+      await act(async () => {
+        root = createRoot(container);
+        root.render(
+          React.createElement(RunDetailPage, {
+            runId: "run-rev-preserved",
+            onBack: () => {},
+            initialRun: buildRun(),
+          })
+        );
+      });
+      await flushMountedPromises();
+
+      const jobsCount = () => getUrls.filter((u) => u.startsWith("/runs/run-rev-preserved/jobs")).length;
+      expect(jobsCount()).toBe(1);
+
+      // Active poll with unchanged revision=3 skips /jobs
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2500);
+      });
+      await flushMountedPromises();
+      expect(jobsCount()).toBe(1);
+
+      // Transition to awaiting_continue with unchanged revision=3 -> paused checkpoint refresh fetches /jobs
+      status = "awaiting_continue";
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2500);
+      });
+      await flushMountedPromises();
+      expect(jobsCount()).toBe(2);
+      expect(container.textContent).toContain("Job in awaiting_continue");
+
+      // Manual Refresh with unchanged revision=3 -> fetches /jobs
+      const refreshBtn = container
+        .querySelectorAll("button")
+        .find((b: MiniElement) => b.textContent.trim() === "Refresh");
+      expect(refreshBtn).toBeDefined();
+      await act(async () => {
+        refreshBtn!.dispatchEvent({ type: "click", bubbles: true });
+      });
+      await flushMountedPromises();
+      expect(jobsCount()).toBe(3);
+
+      // Unmount and verify terminal transition + Cancel Run on active run with unchanged revision
+      const prevRoot = root!;
+      root = null;
+      await act(async () => {
+        prevRoot.unmount();
+      });
+
+      getUrls.length = 0;
+      status = "running";
+      const termContainer = setupDom();
+      await act(async () => {
+        root = createRoot(termContainer);
+        root.render(
+          React.createElement(RunDetailPage, {
+            runId: "run-rev-preserved",
+            onBack: () => {},
+            initialRun: buildRun(),
+          })
+        );
+      });
+      await flushMountedPromises();
+      expect(jobsCount()).toBe(1);
+
+      // Transition to succeeded with unchanged revision=3 -> final terminal refresh fetches /jobs
+      status = "succeeded";
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2500);
+      });
+      await flushMountedPromises();
+      expect(jobsCount()).toBe(2);
+      expect(termContainer.textContent).toContain("Job in succeeded");
+
+      // Unmount and verify Cancel Run with unchanged revision=3 refreshes /jobs
+      const termRoot = root!;
+      root = null;
+      await act(async () => {
+        termRoot.unmount();
+      });
+
+      getUrls.length = 0;
+      status = "running";
+      const cancelContainer = setupDom();
+      await act(async () => {
+        root = createRoot(cancelContainer);
+        root.render(
+          React.createElement(RunDetailPage, {
+            runId: "run-rev-preserved",
+            onBack: () => {},
+            initialRun: buildRun(),
+          })
+        );
+      });
+      await flushMountedPromises();
+      expect(jobsCount()).toBe(1);
+
+      const cancelTrigger = cancelContainer
+        .querySelectorAll("button")
+        .find((b: MiniElement) => b.textContent.trim() === "Cancel Run");
+      await act(async () => {
+        cancelTrigger!.dispatchEvent({ type: "click", bubbles: true });
+      });
+      await flushMountedPromises();
+      const confirmBtn = cancelContainer
+        .querySelector("dialog")
+        ?.querySelectorAll("button")
+        .find((b: MiniElement) => b.textContent.trim() === "Confirm");
+      await act(async () => {
+        confirmBtn!.dispatchEvent({ type: "click", bubbles: true });
+      });
+      await flushMountedPromises(6);
+
+      expect(jobsCount()).toBeGreaterThanOrEqual(2);
+      expect(cancelContainer.textContent).toContain("Job in cancelled");
+    });
+
+    it("falls back to active-poll jobs refreshes when job_result_revision is omitted from jobs meta or run summary", async () => {
+      vi.useFakeTimers();
+      const container = setupDom();
+      let jobsCallIndex = 0;
+      const recentTime = new Date().toISOString();
+
+      const activeRunWithSummaryRev: PipelineRunResource = {
+        ...createMockRun("run-legacy-meta", "running"),
+        job_result_revision: 5,
+        created_at: recentTime,
+        started_at: recentTime,
+      };
+
+      vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+        if (url === "/runs/run-legacy-meta") {
+          return { data: { data: activeRunWithSummaryRev }, status: 200 } as any;
+        }
+        if (url.startsWith("/runs/run-legacy-meta/events")) {
+          return {
+            data: {
+              data: [],
+              meta: { next_cursor: null, before_cursor: null, has_more_before: false, has_more_after: false, pending_recovery_count: 0, total_count: 0, integrity_conflicts: 0 },
+            },
+            status: 200,
+          } as any;
+        }
+        if (url.startsWith("/runs/run-legacy-meta/jobs")) {
+          jobsCallIndex += 1;
+          return {
+            data: {
+              data: [createMockJob("leg-1", `Legacy Jobs Call ${jobsCallIndex}`)],
+              page: { number: 1, size: 10, total_items: 1, total_pages: 1 },
+              meta: {
+                run_id: "run-legacy-meta",
+                stage: "ranking",
+                result_bucket: "all",
+                search: "",
+                total_evaluated: 1,
+                passed: 1,
+                rejected: 0,
+                skipped: 0,
+              },
+            },
+            status: 200,
+          } as any;
+        }
+        throw new Error(`Unexpected GET ${url}`);
+      });
+
+      await act(async () => {
+        root = createRoot(container);
+        root.render(
+          React.createElement(RunDetailPage, {
+            runId: "run-legacy-meta",
+            onBack: () => {},
+            initialRun: activeRunWithSummaryRev,
+          })
+        );
+      });
+      await flushMountedPromises();
+      expect(jobsCallIndex).toBe(1);
+      expect(container.textContent).toContain("Legacy Jobs Call 1");
+
+      // Because meta.job_result_revision was omitted, active poll falls back to refreshing /jobs
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2500);
+      });
+      await flushMountedPromises();
+      expect(jobsCallIndex).toBe(2);
+      expect(container.textContent).toContain("Legacy Jobs Call 2");
+    });
+
+    it("rejects stale jobs responses without regressing recorded job_result_revision and retries failed revision refreshes while retaining rows", async () => {
+      vi.useFakeTimers();
+      const container = setupDom();
+      let currentRevision = 1;
+      let failNextJobs = false;
+      let resolveStaleJobs: ((val: any) => void) | null = null;
+      let jobsCallCount = 0;
+      const recentTime = new Date().toISOString();
+
+      const buildRun = (): PipelineRunResource => ({
+        ...createMockRun("run-rev-stale-fail", "running"),
+        job_result_revision: currentRevision,
+        created_at: recentTime,
+        started_at: recentTime,
+      });
+
+      vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+        if (url === "/runs/run-rev-stale-fail") {
+          return { data: { data: buildRun() }, status: 200 } as any;
+        }
+        if (url.startsWith("/runs/run-rev-stale-fail/events")) {
+          return {
+            data: {
+              data: [],
+              meta: { next_cursor: null, before_cursor: null, has_more_before: false, has_more_after: false, pending_recovery_count: 0, total_count: 0, integrity_conflicts: 0 },
+            },
+            status: 200,
+          } as any;
+        }
+        if (url.startsWith("/runs/run-rev-stale-fail/jobs")) {
+          jobsCallCount += 1;
+          if (jobsCallCount === 1) {
+            // Delayed first response at revision 1
+            return await new Promise((res) => {
+              resolveStaleJobs = res;
+            });
+          }
+          if (failNextJobs) {
+            throw new Error("Background revision refresh failed");
+          }
+          const revSnapshot = currentRevision;
+          return {
+            data: {
+              data: [createMockJob(`j-rev-${revSnapshot}`, `Role At Rev ${revSnapshot}`)],
+              page: { number: 1, size: 10, total_items: 1, total_pages: 1 },
+              meta: {
+                run_id: "run-rev-stale-fail",
+                stage: "ranking",
+                result_bucket: "all",
+                search: "",
+                total_evaluated: 1,
+                passed: 1,
+                rejected: 0,
+                skipped: 0,
+                job_result_revision: revSnapshot,
+              },
+            },
+            status: 200,
+          } as any;
+        }
+        throw new Error(`Unexpected GET ${url}`);
+      });
+
+      await act(async () => {
+        root = createRoot(container);
+        root.render(
+          React.createElement(RunDetailPage, {
+            runId: "run-rev-stale-fail",
+            onBack: () => {},
+            initialRun: buildRun(),
+          })
+        );
+      });
+      await flushMountedPromises();
+      expect(jobsCallCount).toBe(1);
+
+      // Manual Refresh starts request #2 while request #1 (rev 1) is still pending
+      currentRevision = 2;
+      const refreshBtn = container
+        .querySelectorAll("button")
+        .find((b: MiniElement) => b.textContent.trim() === "Refresh");
+      await act(async () => {
+        refreshBtn!.dispatchEvent({ type: "click", bubbles: true });
+      });
+      await flushMountedPromises();
+      expect(jobsCallCount).toBe(2);
+      expect(container.textContent).toContain("Role At Rev 2");
+
+      // Stale request #1 (rev 1) resolves late -> MUST be rejected (neither overwrites UI nor regresses revision to 1)
+      await act(async () => {
+        resolveStaleJobs!({
+          data: {
+            data: [createMockJob("j-rev-1", "Stale Role At Rev 1")],
+            page: { number: 1, size: 10, total_items: 1, total_pages: 1 },
+            meta: {
+              run_id: "run-rev-stale-fail",
+              stage: "ranking",
+              result_bucket: "all",
+              search: "",
+              total_evaluated: 1,
+              passed: 1,
+              rejected: 0,
+              skipped: 0,
+              job_result_revision: 1,
+            },
+          },
+          status: 200,
+        });
+      });
+      await flushMountedPromises();
+      expect(container.textContent).toContain("Role At Rev 2");
+      expect(container.textContent).not.toContain("Stale Role At Rev 1");
+
+      // Next poll at rev 2 skips /jobs because recorded revision is still 2
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2500);
+      });
+      await flushMountedPromises();
+      expect(jobsCallCount).toBe(2);
+
+      // Revision advances to 3, background /jobs fails -> retains Rev 2 row and shows error, keeps recorded revision at 2
+      currentRevision = 3;
+      failNextJobs = true;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2500);
+      });
+      await flushMountedPromises();
+      expect(jobsCallCount).toBe(3);
+      expect(container.textContent).toContain("Role At Rev 2");
+      expect(container.textContent).toContain("Background revision refresh failed");
+
+      // Next poll still sees rev 3 -> retries because rev 3 was never committed, recovers and clears error
+      failNextJobs = false;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2500);
+      });
+      await flushMountedPromises();
+      expect(jobsCallCount).toBe(4);
+      expect(container.textContent).toContain("Role At Rev 3");
+      expect(container.textContent).not.toContain("Background revision refresh failed");
+
+      // Subsequent poll at rev 3 skips /jobs
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2500);
+      });
+      await flushMountedPromises();
+      expect(jobsCallCount).toBe(4);
     });
   });
 });

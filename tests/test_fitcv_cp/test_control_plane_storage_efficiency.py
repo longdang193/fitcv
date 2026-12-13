@@ -23,7 +23,7 @@ def _configure_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     profile_path.write_text("name: Test Candidate\n", encoding="utf-8")
     monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(db_path))
     monkeypatch.setenv("FITCV_CANDIDATE_PROFILE_PATH", str(profile_path))
-    sqlite_store.ensure_control_plane_database(db_path, profile_path)
+    sqlite_store.initialize_control_plane_database(db_path, profile_path)
     return db_path
 
 
@@ -364,6 +364,273 @@ def test_narrow_lifecycle_writes_preserve_compatibility_json_fields(
     assert db_path.exists()
 
 
+def test_job_result_aggregates_and_revision_track_result_replacements(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure_db(tmp_path, monkeypatch)
+    run = _make_run("run-result-revision", status=RunStatus.RUNNING)
+    sqlite_store.create_run_bundle(
+        run,
+        input_resource={
+            "original_filename": "jobs.json",
+            "media_type": "application/json",
+            "byte_length": len(run.jobs_input_json or ""),
+            "sha256": "abc",
+            "jobs_snapshot_json": run.jobs_input_json or "[]",
+            "jobs_manifest_json": "{}",
+            "candidate_profile_name": "Test Candidate",
+            "candidate_profile_json": "{}",
+            "settings_revision": "rev-1",
+            "settings_snapshot_json": run.settings_used_json or "{}",
+        },
+        jobs=[
+            {"title": "Backend Engineer", "job_url": "https://example.com/1"},
+            {"title": "Platform Engineer", "job_url": "https://example.com/2"},
+        ],
+    )
+
+    initial = sqlite_store.get_run_summary(run.run_id)
+    assert initial is not None
+    initial_revision = initial["job_result_revision"]
+    sqlite_store.update_run_effective_settings(run.run_id, json.dumps({"limit": 20}))
+    assert sqlite_store.get_run_summary(run.run_id)["job_result_revision"] == initial_revision
+
+    def replace_results(first_passed: bool) -> None:
+        sqlite_store.replace_filter_results(
+            run.run_id,
+            [
+                {
+                    "job_url": "https://example.com/1",
+                    "passed": first_passed,
+                    "reasons": ["changed"],
+                },
+                {
+                    "job_url": "https://example.com/2",
+                    "passed": True,
+                    "reasons": [],
+                },
+            ],
+        )
+
+    replace_results(True)
+    first_revision = sqlite_store.get_run_summary(run.run_id)["job_result_revision"]
+    replace_results(False)
+    second_revision = sqlite_store.get_run_summary(run.run_id)["job_result_revision"]
+    assert second_revision > first_revision
+
+    with sqlite3.connect(sqlite_store._local_sqlite_path()) as conn:
+        run_job_ids = [
+            str(row[0])
+            for row in conn.execute(
+                "SELECT run_job_id FROM run_jobs WHERE run_id=? ORDER BY source_index",
+                (run.run_id,),
+            )
+        ]
+    generated = sqlite_store.reserve_cv_regeneration(
+        run_job_ids[0],
+        version_id="cv-generated-parity",
+        idempotency_key="cv-generated-parity-key",
+        action_id="cv-generated-parity-action",
+        input_snapshot={"test": "mixed aggregate parity"},
+    )
+    sqlite_store.update_cv_version(
+        generated["version_id"], generation_status="generated", content=b"generated cv"
+    )
+    with sqlite3.connect(sqlite_store._local_sqlite_path()) as conn:
+        conn.execute(
+            """INSERT INTO run_job_stage_results (
+                   run_job_id, stage_id, status, outcome_code, evidence_json
+               ) VALUES (?, 'cv-analysis', 'passed', 'legacy-analysis', '{}')""",
+            (run_job_ids[1],),
+        )
+        sqlite_store._refresh_run_job_result_aggregates_in_conn(
+            conn, run.run_id, run_job_ids=[run_job_ids[1]]
+        )
+        aggregate = conn.execute(
+            "SELECT cv_outcomes_json FROM run_job_result_aggregates WHERE run_id=?",
+            (run.run_id,),
+        ).fetchone()
+        mixed_cv_outcomes = json.loads(aggregate[0])
+        assert mixed_cv_outcomes == sqlite_store._cv_outcome_totals_sql(conn, run.run_id)
+        batched = sqlite_store._run_job_result_contributions(conn, run.run_id, run_job_ids)
+        legacy = {
+            job_id: sqlite_store._run_job_result_contribution(conn, run.run_id, job_id)
+            for job_id in run_job_ids
+        }
+        assert batched == legacy
+        assert mixed_cv_outcomes["accepted"] == 1
+        assert mixed_cv_outcomes["analysis_only"] == 1
+        mixed_revision = int(
+            conn.execute(
+                "SELECT job_result_revision FROM pipeline_runs WHERE run_id=?",
+                (run.run_id,),
+            ).fetchone()[0]
+        )
+        sqlite_store._refresh_run_job_result_aggregates_in_conn(
+            conn, run.run_id, run_job_ids=run_job_ids
+        )
+        assert int(
+            conn.execute(
+                "SELECT job_result_revision FROM pipeline_runs WHERE run_id=?",
+                (run.run_id,),
+            ).fetchone()[0]
+        ) == mixed_revision
+    second_revision = mixed_revision
+
+    with sqlite3.connect(sqlite_store._local_sqlite_path()) as conn:
+        aggregate = conn.execute(
+            "SELECT stage_totals_json, cv_outcomes_json FROM run_job_result_aggregates WHERE run_id=?",
+            (run.run_id,),
+        ).fetchone()
+        assert aggregate is not None
+        stage_totals = json.loads(aggregate[0])
+        cv_outcomes = json.loads(aggregate[1])
+        assert stage_totals["screening"] == {"passed": 1, "rejected": 1}
+        assert cv_outcomes == sqlite_store._cv_outcome_totals_sql(conn, run.run_id)
+
+    with sqlite3.connect(sqlite_store._local_sqlite_path()) as conn:
+        conn.execute("DELETE FROM run_job_result_aggregates WHERE run_id=?", (run.run_id,))
+    sqlite_store.initialize_control_plane_database(
+        tmp_path / "control-plane.db", tmp_path / "candidate-profile.yaml"
+    )
+    with sqlite3.connect(sqlite_store._local_sqlite_path()) as conn:
+        backfilled = conn.execute(
+            "SELECT stage_totals_json, cv_outcomes_json FROM run_job_result_aggregates WHERE run_id=?",
+            (run.run_id,),
+        ).fetchone()
+        assert backfilled is not None
+        assert json.loads(backfilled[0]) == stage_totals
+        assert json.loads(backfilled[1]) == cv_outcomes
+    assert sqlite_store.get_run_summary(run.run_id)["job_result_revision"] == second_revision
+
+    client = TestClient(create_app(redis_url="redis://localhost:6379/0"))
+    run_detail = client.get(f"/runs/{run.run_id}").json()["data"]
+    jobs_page = client.get(f"/runs/{run.run_id}/jobs").json()["meta"]
+    assert run_detail["job_result_revision"] == second_revision
+    assert jobs_page["job_result_revision"] == second_revision
+
+
+def test_single_job_cv_mutation_refreshes_only_that_job_contribution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure_db(tmp_path, monkeypatch)
+    run = _make_run("run-single-job-aggregate", status=RunStatus.RUNNING)
+    sqlite_store.create_run_bundle(
+        run,
+        input_resource={
+            "original_filename": "jobs.json",
+            "media_type": "application/json",
+            "byte_length": len(run.jobs_input_json or ""),
+            "sha256": "abc",
+            "jobs_snapshot_json": run.jobs_input_json or "[]",
+            "jobs_manifest_json": "{}",
+            "candidate_profile_name": "Test Candidate",
+            "candidate_profile_json": "{}",
+            "settings_revision": "rev-1",
+            "settings_snapshot_json": run.settings_used_json or "{}",
+        },
+        jobs=[
+            {"title": f"Engineer {index}", "job_url": f"https://example.com/{index}"}
+            for index in range(12)
+        ],
+    )
+    with sqlite3.connect(sqlite_store._local_sqlite_path()) as conn:
+        target_job_id = str(
+            conn.execute(
+                "SELECT run_job_id FROM run_jobs WHERE run_id=? ORDER BY source_index LIMIT 1",
+                (run.run_id,),
+            ).fetchone()[0]
+        )
+    reserved = sqlite_store.reserve_cv_regeneration(
+        target_job_id,
+        version_id="cv-single-job",
+        idempotency_key="cv-single-job-key",
+        action_id="cv-single-job-action",
+        input_snapshot={"test": "single job refresh"},
+    )
+    sqlite_store.insert_cv_evaluation_row(
+        {
+            "cv_evaluation_id": "evaluation-single-job",
+            "cv_version_id": reserved["version_id"],
+            "status": "pending",
+            "is_current": True,
+        }
+    )
+
+    visited_jobs: list[str] = []
+    original_contribution = sqlite_store._run_job_result_contribution
+
+    def track_contribution(conn: sqlite3.Connection, run_id: str, run_job_id: str):
+        visited_jobs.append(run_job_id)
+        return original_contribution(conn, run_id, run_job_id)
+
+    monkeypatch.setattr(sqlite_store, "_run_job_result_contribution", track_contribution)
+    statements = _trace_statements(monkeypatch)
+    sqlite_store.update_cv_evaluation(
+        "evaluation-single-job",
+        status="succeeded",
+        fit_classification="strong",
+        score=0.9,
+    )
+
+    assert visited_jobs == [target_job_id]
+    aggregate_reads = [
+        statement.lower()
+        for statement in statements
+        if "from run_jobs" in statement.lower()
+        and "where run_id=" in statement.lower()
+        and "run_job_id=" not in statement.lower()
+    ]
+    assert aggregate_reads == []
+
+
+@pytest.mark.parametrize("damage", ["missing", "invalid"])
+def test_query_run_jobs_falls_back_when_cv_aggregate_is_unavailable_or_invalid(
+    damage: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure_db(tmp_path, monkeypatch)
+    run = _make_run("run-cv-aggregate-fallback", status=RunStatus.RUNNING)
+    sqlite_store.create_run_bundle(
+        run,
+        input_resource={
+            "original_filename": "jobs.json",
+            "media_type": "application/json",
+            "jobs_snapshot_json": run.jobs_input_json or "[]",
+            "jobs_manifest_json": "{}",
+            "candidate_profile_name": "Test Candidate",
+            "candidate_profile_json": "{}",
+        },
+        jobs=[
+            {"title": "Accepted", "job_url": "https://example.com/accepted"},
+            {"title": "Pending", "job_url": "https://example.com/pending"},
+        ],
+    )
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+        expected = sqlite_store._cv_outcome_totals_sql(conn, run.run_id)
+        if damage == "missing":
+            conn.execute("DELETE FROM run_job_result_aggregates WHERE run_id=?", (run.run_id,))
+        else:
+            conn.execute(
+                "UPDATE run_job_result_aggregates SET cv_outcomes_json='{}' WHERE run_id=?",
+                (run.run_id,),
+            )
+        conn.commit()
+
+    fallback_calls: list[str] = []
+    original = sqlite_store._cv_outcome_totals_sql
+
+    def track_fallback(conn: sqlite3.Connection, run_id: str, **kwargs: object):
+        fallback_calls.append(run_id)
+        return original(conn, run_id, **kwargs)
+
+    monkeypatch.setattr(sqlite_store, "_cv_outcome_totals_sql", track_fallback)
+    result = sqlite_store.query_run_jobs(run.run_id, page=1, page_size=10, sort="title_asc")
+
+    assert fallback_calls == [run.run_id]
+    assert result["cv_outcomes"] == expected
+    assert [item["title"] for item in result["items"]] == ["Accepted", "Pending"]
+
+
 def test_commit_run_lifecycle_transition_is_atomic_and_batches_snapshot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -439,7 +706,7 @@ def test_commit_run_lifecycle_transition_is_atomic_and_batches_snapshot(
     # Failure during the same transaction must roll back prior writes (event / snapshot / status).
     monkeypatch.setattr(
         sqlite_store,
-        "_apply_run_checkpoint_in_conn",
+        "_apply_run_status_in_conn",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("injected checkpoint failure")),
     )
     bad_ev = build_process_event(
@@ -460,3 +727,423 @@ def test_commit_run_lifecycle_transition_is_atomic_and_batches_snapshot(
 
     assert sqlite_store.get_run_summary(run.run_id)["backend_status"] == RunStatus.AWAITING_CONTINUE.value
     assert not any(item.event_id == bad_ev.event_id for item in sqlite_store.get_events(run.run_id))
+
+
+def test_stage_delta_transition_updates_only_changed_results_atomically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure_db(tmp_path, monkeypatch)
+    run = _make_run("run-stage-delta", status=RunStatus.RUNNING)
+    sqlite_store.create_run_bundle(
+        run,
+        input_resource={
+            "original_filename": "jobs.json",
+            "media_type": "application/json",
+            "jobs_snapshot_json": run.jobs_input_json or "[]",
+            "jobs_manifest_json": "{}",
+            "candidate_profile_name": "Test Candidate",
+            "candidate_profile_json": "{}",
+        },
+        jobs=[
+            {"title": "Backend Engineer", "job_url": "https://example.com/1"},
+            {"title": "Platform Engineer", "job_url": "https://example.com/2"},
+        ],
+    )
+    with sqlite3.connect(sqlite_store._local_sqlite_path()) as conn:
+        first_job_id = str(
+            conn.execute(
+                "SELECT run_job_id FROM run_jobs WHERE run_id=? ORDER BY source_index LIMIT 1",
+                (run.run_id,),
+            ).fetchone()[0]
+        )
+    generated_cv = sqlite_store.reserve_cv_regeneration(
+        first_job_id,
+        version_id="cv-stage-delta-reuse",
+        idempotency_key="cv-stage-delta-reuse-key",
+        action_id="cv-stage-delta-reuse-action",
+        input_snapshot={"test": "stage delta CV outcome reuse"},
+    )
+    sqlite_store.update_cv_version(
+        generated_cv["version_id"], generation_status="generated", content=b"generated cv"
+    )
+
+    def summary(first_outcome: str) -> dict[str, object]:
+        return {
+            "total_jobs": 2,
+            "passed_filter": 1,
+            "rejected_jobs": 1,
+            "stage_transition_artifacts": {
+                "stages": {"screening": {"status": "completed", "output_counts": {"passed": 1}}}
+            },
+            "export_results": [
+                {
+                    "job_outcome": {
+                        "job_key": f"input:{index}",
+                        "stage": "screening",
+                        "outcome": first_outcome if index == 0 else "rejected",
+                        "reason_code": "delta-test",
+                    }
+                }
+                for index in range(2)
+            ],
+        }
+
+    timestamp = datetime.datetime(2026, 12, 13, tzinfo=datetime.timezone.utc)
+    sqlite_store.persist_pipeline_snapshot(
+        run.run_id, summary("accepted"), run_status=RunStatus.RUNNING, snapshot_at=timestamp
+    )
+    with sqlite3.connect(sqlite_store._local_sqlite_path()) as conn:
+        rows_before = conn.execute(
+            """SELECT j.source_index, r.status, r.row_revision
+               FROM run_job_stage_results r JOIN run_jobs j USING (run_job_id)
+               WHERE j.run_id=? AND r.stage_id='screening' ORDER BY j.source_index""",
+            (run.run_id,),
+        ).fetchall()
+        result_revision_before = conn.execute(
+            "SELECT job_result_revision FROM pipeline_runs WHERE run_id=?", (run.run_id,)
+        ).fetchone()[0]
+    assert [(row[0], row[1]) for row in rows_before] == [(0, "passed"), (1, "rejected")]
+
+    before_summary = sqlite_store.get_run_summary(run.run_id)
+    before_checkpoint = sqlite_store.get_run(run.run_id).checkpoint_status
+    original_checkpoint = sqlite_store._apply_run_status_in_conn
+    monkeypatch.setattr(
+        sqlite_store,
+        "_apply_run_status_in_conn",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("delta checkpoint failure")),
+    )
+    with pytest.raises(RuntimeError, match="delta checkpoint failure"):
+        sqlite_store.commit_run_lifecycle_transition(
+            run.run_id,
+            status=RunStatus.AWAITING_CONTINUE,
+            snapshot_summary=summary("rejected"),
+            snapshot_stage_delta=True,
+            snapshot_status=RunStatus.AWAITING_CONTINUE,
+            snapshot_at=timestamp + datetime.timedelta(minutes=1),
+            checkpoint={"checkpoint_status": "awaiting_continue", "next_stage": "ranking"},
+        )
+    monkeypatch.setattr(sqlite_store, "_apply_run_status_in_conn", original_checkpoint)
+    assert sqlite_store.get_run_summary(run.run_id)["backend_status"] == before_summary["backend_status"]
+    assert sqlite_store.get_run(run.run_id).checkpoint_status == before_checkpoint
+
+    changed_subset_statements = _trace_statements(monkeypatch)
+    result = sqlite_store.commit_run_lifecycle_transition(
+        run.run_id,
+        status=RunStatus.AWAITING_CONTINUE,
+        snapshot_summary=summary("rejected"),
+        snapshot_stage_delta=True,
+        snapshot_status=RunStatus.AWAITING_CONTINUE,
+        snapshot_at=timestamp + datetime.timedelta(minutes=1),
+        checkpoint={"checkpoint_status": "awaiting_continue", "next_stage": "ranking"},
+    )
+    assert result["persistence_status"] == "persisted"
+    persisted = sqlite_store.get_run(run.run_id)
+    assert persisted.status is RunStatus.AWAITING_CONTINUE
+    assert persisted.checkpoint_status == "awaiting_continue"
+    assert persisted.next_stage == "ranking"
+
+    with sqlite3.connect(sqlite_store._local_sqlite_path()) as conn:
+        rows_after = conn.execute(
+            """SELECT j.source_index, r.status, r.row_revision
+               FROM run_job_stage_results r JOIN run_jobs j USING (run_job_id)
+               WHERE j.run_id=? AND r.stage_id='screening' ORDER BY j.source_index""",
+            (run.run_id,),
+        ).fetchall()
+        result_revision_after = conn.execute(
+            "SELECT job_result_revision FROM pipeline_runs WHERE run_id=?", (run.run_id,)
+        ).fetchone()[0]
+    assert rows_after[0][1] == "rejected"
+    assert rows_after[0][2] == rows_before[0][2] + 1
+    assert rows_after[1] == rows_before[1]
+    assert result_revision_after == result_revision_before + 1
+    changed_sql = [statement.strip().lower() for statement in changed_subset_statements]
+    assert sum("with filtered_jobs as" in statement for statement in changed_sql) == 0
+    assert not any("group by r.stage_id" in statement for statement in changed_sql)
+    assert sum(statement.startswith("begin immediate") for statement in changed_sql) == 1
+    assert len(changed_sql) <= 60
+    assert sum(
+        "select run_job_id, current_stage_id, current_cv_version_id" in statement
+        for statement in changed_sql
+    ) == 1
+    with sqlite3.connect(sqlite_store._local_sqlite_path()) as conn:
+        stored_cv_outcomes = json.loads(
+            conn.execute(
+                "SELECT cv_outcomes_json FROM run_job_result_aggregates WHERE run_id=?",
+                (run.run_id,),
+            ).fetchone()[0]
+        )
+        assert stored_cv_outcomes == sqlite_store._cv_outcome_totals_sql(conn, run.run_id)
+
+    # Replaying an identical normalized snapshot must not reread every result
+    # contribution or rewrite the stage counters and contribution rows.
+    statements = _trace_statements(monkeypatch)
+    repeated_at = timestamp + datetime.timedelta(minutes=2)
+    repeated = sqlite_store.commit_run_lifecycle_transition(
+        run.run_id,
+        status=RunStatus.AWAITING_CONTINUE,
+        snapshot_summary=summary("rejected"),
+        snapshot_stage_delta=True,
+        snapshot_status=RunStatus.AWAITING_CONTINUE,
+        snapshot_at=repeated_at,
+        checkpoint={"checkpoint_status": "awaiting_continue", "next_stage": "ranking"},
+    )
+    assert repeated["persistence_status"] == "persisted"
+    normalized_statements = [statement.strip().lower() for statement in statements]
+    assert sum(statement.startswith("begin immediate") for statement in normalized_statements) == 1
+    assert len(normalized_statements) <= 40
+    assert not any(
+        "group by r.stage_id" in statement
+        or "update run_stage_executions set passed_count" in statement
+        or "insert into run_job_result_contributions" in statement
+        or "insert or ignore into run_job_stage_results" in statement
+        or "insert into run_job_stage_results" in statement
+        or "update run_jobs set current_stage_id" in statement
+        for statement in normalized_statements
+    )
+
+    persisted = sqlite_store.get_run(run.run_id)
+    assert persisted.status is RunStatus.AWAITING_CONTINUE
+    assert persisted.checkpoint_status == "awaiting_continue"
+    assert persisted.next_stage == "ranking"
+    with sqlite3.connect(sqlite_store._local_sqlite_path()) as conn:
+        aggregate_json = conn.execute(
+            "SELECT stage_totals_json FROM run_job_result_aggregates WHERE run_id=?",
+            (run.run_id,),
+        ).fetchone()[0]
+        stage_counts = conn.execute(
+            """SELECT passed_count, rejected_count, review_required_count, skipped_count
+               FROM run_stage_executions WHERE run_id=? AND stage_id='screening'""",
+            (run.run_id,),
+        ).fetchone()
+        current_stages = conn.execute(
+            "SELECT current_stage_id FROM run_jobs WHERE run_id=? ORDER BY source_index",
+            (run.run_id,),
+        ).fetchall()
+        final_result_revision = conn.execute(
+            "SELECT job_result_revision FROM pipeline_runs WHERE run_id=?", (run.run_id,)
+        ).fetchone()[0]
+    assert json.loads(aggregate_json) == {
+        "enrichment": {"passed": 2},
+        "screening": {"rejected": 2},
+    }
+    assert tuple(stage_counts) == (0, 2, 0, 0)
+    assert [row[0] for row in current_stages] == ["screening", "screening"]
+    assert final_result_revision == result_revision_after
+
+
+def test_stage_delta_repairs_incomplete_projection_through_full_snapshot_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure_db(tmp_path, monkeypatch)
+    run = _make_run("run-stage-delta-incomplete", status=RunStatus.RUNNING)
+    sqlite_store.create_run_bundle(
+        run,
+        input_resource={
+            "original_filename": "jobs.json",
+            "media_type": "application/json",
+            "jobs_snapshot_json": run.jobs_input_json or "[]",
+            "jobs_manifest_json": "{}",
+            "candidate_profile_name": "Test Candidate",
+            "candidate_profile_json": "{}",
+        },
+        jobs=[
+            {"title": "Backend Engineer", "job_url": "https://example.com/1"},
+            {"title": "Platform Engineer", "job_url": "https://example.com/2"},
+        ],
+    )
+    with sqlite3.connect(sqlite_store._local_sqlite_path()) as conn:
+        conn.execute(
+            "DELETE FROM run_job_result_contributions WHERE run_job_id = "
+            "(SELECT run_job_id FROM run_jobs WHERE run_id=? ORDER BY source_index LIMIT 1)",
+            (run.run_id,),
+        )
+
+    summary = {
+        "total_jobs": 2,
+        "stage_transition_artifacts": {"stages": {}},
+        "export_results": [
+            {
+                "job_outcome": {
+                    "job_key": f"input:{index}",
+                    "stage": "screening",
+                    "outcome": "accepted",
+                    "reason_code": "fallback-test",
+                }
+            }
+            for index in range(2)
+        ],
+    }
+    statements = _trace_statements(monkeypatch)
+    result = sqlite_store.commit_run_lifecycle_transition(
+        run.run_id,
+        status=RunStatus.RUNNING,
+        snapshot_summary=summary,
+        snapshot_stage_delta=True,
+        snapshot_status=RunStatus.RUNNING,
+        snapshot_at=datetime.datetime(2026, 12, 13, tzinfo=datetime.timezone.utc),
+    )
+
+    assert result["persistence_status"] == "persisted"
+    assert not any("group by r.stage_id" in statement.lower() for statement in statements)
+    with sqlite3.connect(sqlite_store._local_sqlite_path()) as conn:
+        contribution_count = conn.execute(
+            "SELECT COUNT(*) FROM run_job_result_contributions WHERE run_id=?", (run.run_id,)
+        ).fetchone()[0]
+        stage_counts = conn.execute(
+            """SELECT passed_count, rejected_count, review_required_count, skipped_count
+               FROM run_stage_executions WHERE run_id=? AND stage_id='screening'""",
+            (run.run_id,),
+        ).fetchone()
+    assert contribution_count == 2
+    assert tuple(stage_counts) == (2, 0, 0, 0)
+
+
+@pytest.mark.parametrize("with_snapshot", [False, True])
+def test_lifecycle_transition_updates_pipeline_run_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_snapshot: bool
+) -> None:
+    _configure_db(tmp_path, monkeypatch)
+    run = _make_run(f"run-single-lifecycle-update-{with_snapshot}", status=RunStatus.RUNNING)
+    sqlite_store.create_run_bundle(
+        run,
+        input_resource={
+            "original_filename": "jobs.json",
+            "media_type": "application/json",
+            "jobs_snapshot_json": run.jobs_input_json or "[]",
+            "jobs_manifest_json": "{}",
+            "candidate_profile_name": "Test Candidate",
+            "candidate_profile_json": "{}",
+        },
+        jobs=[
+            {"title": "Backend Engineer", "job_url": "https://example.com/1"},
+            {"title": "Platform Engineer", "job_url": "https://example.com/2"},
+        ],
+    )
+    with sqlite3.connect(sqlite_store._local_sqlite_path()) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE lifecycle_update_observations (
+                previous_revision INTEGER, next_revision INTEGER,
+                previous_result_revision INTEGER, next_result_revision INTEGER
+            );
+            CREATE TRIGGER observe_lifecycle_update AFTER UPDATE ON pipeline_runs
+            BEGIN
+                INSERT INTO lifecycle_update_observations VALUES (
+                    OLD.row_revision, NEW.row_revision,
+                    OLD.job_result_revision, NEW.job_result_revision
+                );
+            END;
+            """
+        )
+        before = conn.execute(
+            "SELECT row_revision, job_result_revision FROM pipeline_runs WHERE run_id=?",
+            (run.run_id,),
+        ).fetchone()
+
+    kwargs: dict[str, object] = {
+        "status": RunStatus.AWAITING_CONTINUE,
+        "checkpoint": {
+            "checkpoint_status": "awaiting_continue",
+            "next_stage": "ranking",
+            "last_completed_stage": "screening",
+            "completed_stages": ["enrich", "screening"],
+            "checkpoint_payload_json": json.dumps({"remaining": ["job-1"]}),
+        },
+        "compatibility_fields": {"results_export_json": json.dumps({"transition": True})},
+    }
+    if with_snapshot:
+        kwargs.update(
+            snapshot_summary={
+                "total_jobs": 2,
+                "completed_stages": ["screening"],
+                "stage_transition_artifacts": {
+                    "stages": {"screening": {"status": "completed"}}
+                },
+                "export_results": [
+                    {
+                        "job_outcome": {
+                            "job_key": "input:0",
+                            "stage": "screening",
+                            "outcome": "accepted",
+                        }
+                    }
+                ],
+            },
+            snapshot_stage_delta=True,
+            snapshot_status=RunStatus.AWAITING_CONTINUE,
+        )
+
+    assert sqlite_store.commit_run_lifecycle_transition(run.run_id, **kwargs)["persistence_status"] == "persisted"
+    with sqlite3.connect(sqlite_store._local_sqlite_path()) as conn:
+        observed = conn.execute(
+            "SELECT previous_revision, next_revision, previous_result_revision, next_result_revision "
+            "FROM lifecycle_update_observations"
+        ).fetchall()
+    assert len(observed) == 1
+    assert observed[0][1] == before[0] + 1
+    assert observed[0][3] == before[1] + int(with_snapshot)
+
+    persisted = sqlite_store.get_run(run.run_id)
+    assert persisted is not None
+    assert persisted.status is RunStatus.AWAITING_CONTINUE
+    assert persisted.checkpoint_status == "awaiting_continue"
+    assert persisted.completed_stages == ["enrich", "screening"]
+    assert persisted.results_export_json == json.dumps({"transition": True})
+
+
+def test_lifecycle_snapshot_conflict_and_failure_roll_back_all_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure_db(tmp_path, monkeypatch)
+    run = _make_run("run-lifecycle-conflict-rollback", status=RunStatus.RUNNING)
+    sqlite_store.create_run_bundle(
+        run,
+        input_resource={
+            "original_filename": "jobs.json",
+            "media_type": "application/json",
+            "jobs_snapshot_json": run.jobs_input_json or "[]",
+            "jobs_manifest_json": "{}",
+            "candidate_profile_name": "Test Candidate",
+            "candidate_profile_json": "{}",
+        },
+        jobs=[{"title": "Backend Engineer", "job_url": "https://example.com/1"}],
+    )
+    transition: dict[str, object] = {
+        "status": RunStatus.AWAITING_CONTINUE,
+        "expected_row_revision": 999,
+        "snapshot_summary": {
+            "total_jobs": 1,
+            "completed_stages": [],
+            "stage_transition_artifacts": {"stages": {}},
+            "export_results": [
+                {"job_outcome": {"job_key": "input:0", "stage": "ranking", "outcome": "accepted"}}
+            ],
+        },
+        "snapshot_stage_delta": True,
+        "checkpoint": {"checkpoint_status": "awaiting_continue", "next_stage": "ranking"},
+    }
+    conflict = sqlite_store.commit_run_lifecycle_transition(run.run_id, **transition)
+    assert conflict["persistence_status"] == "degraded"
+    assert conflict["degradation_reason"] == "run_revision_conflict"
+    assert sqlite_store.get_run(run.run_id).status is RunStatus.RUNNING
+    with sqlite3.connect(sqlite_store._local_sqlite_path()) as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM run_job_stage_results WHERE run_job_id IN "
+            "(SELECT run_job_id FROM run_jobs WHERE run_id=?)", (run.run_id,)
+        ).fetchone()[0] == 0
+
+    transition.pop("expected_row_revision")
+    monkeypatch.setattr(
+        sqlite_store,
+        "_apply_run_status_in_conn",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("final lifecycle write failed")),
+    )
+    with pytest.raises(RuntimeError, match="final lifecycle write failed"):
+        sqlite_store.commit_run_lifecycle_transition(run.run_id, **transition)
+    assert sqlite_store.get_run(run.run_id).status is RunStatus.RUNNING
+    assert sqlite_store.get_run(run.run_id).checkpoint_status is None
+    with sqlite3.connect(sqlite_store._local_sqlite_path()) as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM run_job_stage_results WHERE run_job_id IN "
+            "(SELECT run_job_id FROM run_jobs WHERE run_id=?)", (run.run_id,)
+        ).fetchone()[0] == 0

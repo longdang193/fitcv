@@ -289,3 +289,74 @@ def test_resolve_llm_routing_rejects_missing_canonical_transport_fields() -> Non
     ):
         with pytest.raises(ValueError, match="wire_api is required"):
             resolve_llm_routing("ranking_ai_score")
+
+
+def test_resolve_llm_routing_carries_provider_max_in_flight_and_default() -> None:
+    route_payload = {
+        "provider": "openai_compatible",
+        "model": "cx/test-model",
+        "base_url": "https://provider.example/v1",
+        "wire_api": "responses",
+        "timeout_seconds": "42",
+        "auth_mode": "required",
+    }
+    with patch("fitcv.runtime_routing.resolve_model_routing_part", return_value=route_payload):
+        default_route = resolve_llm_routing("ranking_ai_score")
+        overridden_route = resolve_llm_routing(
+            "ranking_ai_score",
+            runtime_config={"llm_runtime": {"provider_max_in_flight": {"openai_compatible": 3}}},
+        )
+
+    assert default_route.max_in_flight == 8
+    assert overridden_route.max_in_flight == 3
+
+    with patch(
+        "fitcv.runtime_routing.resolve_model_routing_part",
+        return_value={**route_payload, "max_in_flight": "2"},
+    ):
+        provider_configured = resolve_llm_routing("cv_generation_structured_write")
+        cv_route = resolve_cv_generation_routing({})
+
+    assert provider_configured.max_in_flight == 2
+    assert cv_route.max_in_flight == 2
+
+
+def test_resolve_llm_routing_local_mode_applies_provider_max_in_flight(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FITCV_LOCAL_MODE", "1")
+    snapshot = {
+        "revision": 2,
+        "tasks": {
+            "ranking_ai_score": {
+                "provider": "openai",
+                "base_url": "https://api.openai.com/v1",
+                "wire_api": "responses",
+                "model": "gpt-5",
+                "timeout_seconds": 60,
+                "temperature": 0.1,
+            }
+        },
+    }
+    with patch("fitcv.runtime_routing.build_packaged_llm_configuration_snapshot", return_value=snapshot):
+        route = resolve_llm_routing(
+            "ranking_ai_score",
+            runtime_config={"llm_runtime": {"provider_max_in_flight": {"openai": 4}}},
+        )
+
+    assert route.max_in_flight == 4
+
+
+def test_validate_llm_routing_ready_rejects_invalid_max_in_flight() -> None:
+    from fitcv.runtime_routing import LlmRouting
+
+    with patch("fitcv.runtime_routing.resolve_openai_compatible_api_key", return_value="secret"):
+        for invalid in (0, -1, True):
+            route = LlmRouting(
+                provider="openai_compatible",
+                base_url="https://provider.example/v1",
+                wire_api="responses",
+                model="cx/test-model",
+                timeout_seconds=12.0,
+                max_in_flight=invalid,  # type: ignore[arg-type]
+            )
+            with pytest.raises(RuntimeError, match="max_in_flight"):
+                validate_llm_routing_ready(route)

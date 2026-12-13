@@ -16,6 +16,8 @@ tags:
 import hashlib
 import json
 import pytest
+import threading
+import time
 from contextlib import nullcontext
 from copy import deepcopy
 from pathlib import Path
@@ -25,6 +27,7 @@ from unittest.mock import MagicMock, patch
 from fitcv import agentic_cv_generation as generation_module
 from fitcv.candidate import canonical_candidate_checksum, converge_candidate_profile_for_runtime
 from fitcv.pipeline import (
+    PipelineCancelled,
     _build_direct_cv_generation_inputs,
     _build_ranking_cv_handoff_for_analysis,
     _is_persistable_cv_generation_result,
@@ -93,6 +96,9 @@ def _write_review_pdf(generation_result: dict[str, Any]):
 
 def test_cv_artifact_capture_keeps_invalid_markdown_history_and_lineage(tmp_path: Path) -> None:
     database_path = tmp_path / "fitcv.sqlite3"
+    sqlite_store.initialize_control_plane_database(
+        database_path, tmp_path / "missing-profile.yaml"
+    )
     artifact_dir = tmp_path / "cv" / "run-job-1"
     capture = generation_module._build_cv_artifact_capture(
         artifact_dir,
@@ -922,6 +928,9 @@ def test_failed_rule_ids_are_derived_from_validation_diagnostics() -> None:
 
 def test_provider_output_artifact_capture_persists_attempt_record(tmp_path: Path) -> None:
     database_path = tmp_path / "control.sqlite3"
+    sqlite_store.initialize_control_plane_database(
+        database_path, tmp_path / "missing-profile.yaml"
+    )
     capture = generation_module._build_cv_artifact_capture(
         tmp_path / "artifacts",
         {
@@ -3801,6 +3810,9 @@ def test_artifact_capture_failure_is_best_effort_and_typed(tmp_path: Path) -> No
     blocked_dir = tmp_path / "not-a-directory"
     blocked_dir.write_text("blocked", encoding="utf-8")
     database_path = tmp_path / "fitcv.sqlite3"
+    sqlite_store.initialize_control_plane_database(
+        database_path, tmp_path / "missing-profile.yaml"
+    )
     capture = generation_module._build_cv_artifact_capture(
         blocked_dir,
         {"run_id": "run-1", "run_job_id": "job-1", "database_path": database_path},
@@ -3822,9 +3834,13 @@ def test_metadata_failure_does_not_publish_dangling_pdf_parent(
     mock_insert: MagicMock,
     tmp_path: Path,
 ) -> None:
+    database_path = tmp_path / "fitcv.sqlite3"
+    sqlite_store.initialize_control_plane_database(
+        database_path, tmp_path / "missing-profile.yaml"
+    )
     capture = generation_module._build_cv_artifact_capture(
         tmp_path / "artifacts",
-        {"run_id": "run-1", "run_job_id": "job-1", "database_path": tmp_path / "fitcv.sqlite3"},
+        {"run_id": "run-1", "run_job_id": "job-1", "database_path": database_path},
     )
     markdown = capture({"attempt_kind": "initial", "markdown": "# Candidate\n"})
     pdf_path = tmp_path / "render.pdf"
@@ -3838,6 +3854,9 @@ def test_metadata_failure_does_not_publish_dangling_pdf_parent(
 
 def test_pdf_capture_uses_explicit_markdown_lineage(tmp_path: Path) -> None:
     database_path = tmp_path / "fitcv.sqlite3"
+    sqlite_store.initialize_control_plane_database(
+        database_path, tmp_path / "missing-profile.yaml"
+    )
     artifact_dir = tmp_path / "artifacts"
     capture = generation_module._build_cv_artifact_capture(
         artifact_dir,
@@ -3875,6 +3894,9 @@ def test_pdf_capture_uses_explicit_markdown_lineage(tmp_path: Path) -> None:
 
 def test_repeated_execution_scopes_attempt_identity(tmp_path: Path) -> None:
     database_path = tmp_path / "fitcv.sqlite3"
+    sqlite_store.initialize_control_plane_database(
+        database_path, tmp_path / "missing-profile.yaml"
+    )
     artifact_dir = tmp_path / "artifacts"
     first = generation_module._build_cv_artifact_capture(
         artifact_dir,
@@ -4076,7 +4098,9 @@ def test_normal_pipeline_preserves_ranking_top_n_to_researcher_composer_validato
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Task 3.3: normal generation passes Ranking final Top N -> Researcher -> Composer -> independent Validator."""
+    import datetime
     import shutil
+    import sqlite3
 
     shutil.copytree(Path.cwd() / "config", tmp_path / "config")
     (tmp_path / "data").mkdir()
@@ -4942,3 +4966,959 @@ def test_ranking_prompt_omission_preserves_canonical_evidence_and_markdown_pdf_i
     assert store_attempts[0]["pdf_content_blob"] == pdf_bytes
     assert store_attempts[1]["cv_markdown"] == stored_versions[0]["cv_markdown"]
     assert "pdf_content_blob" not in store_attempts[1]
+
+
+def _build_streaming_cv_test_fixture(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    job_count: int,
+    concurrency: int,
+) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
+    import datetime
+    import shutil
+    import sqlite3
+
+    if not (tmp_path / "config").exists():
+        shutil.copytree(Path.cwd() / "config", tmp_path / "config")
+    monkeypatch.chdir(tmp_path)
+    profile = {
+        **_minimal_profile(),
+        "candidate_profile_id": "prof-stream-1",
+        "revision": "rev-stream-1",
+    }
+    config = {
+        **_minimal_config(),
+        "pipeline": {**_minimal_config()["pipeline"], "final_top_n": max(job_count, 5), "evidence_top_k": 3},
+        "stage_runtime": {"cv_generation": {"concurrency": concurrency}},
+    }
+    ranked_jobs: list[dict[str, Any]] = []
+    for idx in range(job_count):
+        rank = idx + 1
+        url = f"https://example.com/jobs/stream-{rank}"
+        job = {
+            **_minimal_job(url),
+            "run_job_id": f"rj-stream-{rank}",
+            "title": f"Data Engineer {rank}",
+            "description": f"Build distributed Python pipelines for stream job {rank}.",
+            "raw_job_fingerprint": f"fp-stream-{rank}",
+            "canonical_job_identity": f"fp-stream-{rank}",
+            "ai_score": round(0.95 - (idx * 0.02), 4),
+            "baseline_fit": round(0.95 - (idx * 0.02), 4),
+            "baseline_fit_label": "strong",
+            "score_status": "valid",
+            "baseline_rank": rank,
+            "final_rank": rank,
+            "ranking_order_version": "ai_only_v1",
+            "ranking_policy_version": "ranking-v2",
+            "ranking_contract_version": "ranking_score_v1",
+        }
+        job.pop("final_score", None)
+        ranked_jobs.append(job)
+    checkpoint_payload = {
+        "last_completed_stage": "ranking",
+        "raw_jobs": list(ranked_jobs),
+        "enriched": list(ranked_jobs),
+        "deduplicated": list(ranked_jobs),
+        "pre_filter_rejected": [],
+        "candidate_filter_rejected": [],
+        "passed": list(ranked_jobs),
+        "raw_shortlist": list(ranked_jobs),
+        "shortlist": list(ranked_jobs),
+        "shortlist_diagnostics": {"retrieval_strategy": "vector_cosine_v1"},
+        "ai_scores": list(ranked_jobs),
+        "ranking_inputs": list(ranked_jobs),
+        "ranked": list(ranked_jobs),
+        "cv_generation_debug_records": [],
+    }
+    return config, profile, ranked_jobs, checkpoint_payload
+
+
+def test_run_pipeline_cv_preparation_and_generation_overlap_and_first_result(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, profile, ranked_jobs, checkpoint_payload = _build_streaming_cv_test_fixture(
+        tmp_path, monkeypatch, job_count=3, concurrency=2
+    )
+    job_1_url = ranked_jobs[0]["job_url"]
+    first_result_persisted = threading.Event()
+    timeline: list[str] = []
+    timeline_lock = threading.Lock()
+
+    def _retrieve_evidence(_profile: dict[str, Any], job_ctx: dict[str, Any], *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        url = str(job_ctx.get("job_url") or "")
+        with timeline_lock:
+            timeline.append(f"prep_start:{url}")
+        if url != job_1_url:
+            assert first_result_persisted.wait(timeout=5.0), "job-1 must publish before later prep finishes"
+        with timeline_lock:
+            timeline.append(f"prep_done:{url}")
+        return {"selected_evidence": [], "evidence_selection_summary": {}}
+
+    def _run_workflow(*, job: dict[str, Any], artifact_dir: Path, **_kwargs: Any) -> dict[str, Any]:
+        url = str(job["job_url"])
+        with timeline_lock:
+            timeline.append(f"gen:{url}")
+        Path(artifact_dir).mkdir(parents=True, exist_ok=True)
+        return {
+            "outcome": "accepted",
+            "verdict": "PASS",
+            "cv_markdown": f"# Candidate\n## Summary\nTailored for {url}\n",
+            "check_errors": [],
+            "pdf_status": "not_started",
+            "render_acceptance": {},
+        }
+
+    stored_urls: list[str] = []
+
+    def _store_cv(version: dict[str, Any], _cfg: dict[str, Any]) -> None:
+        url = str(version["job_url"])
+        stored_urls.append(url)
+        with timeline_lock:
+            timeline.append(f"store:{url}")
+        if url == job_1_url:
+            first_result_persisted.set()
+
+    with patch("fitcv.pipeline.load_config", return_value=config), \
+         patch("fitcv.pipeline.load_profile_yaml", return_value=profile), \
+         patch("fitcv.pipeline.load_candidate_profile"), \
+         patch("fitcv.pipeline.retrieve_evidence_bundle", side_effect=_retrieve_evidence), \
+         patch("fitcv.pipeline.run_cv_workflow", side_effect=_run_workflow), \
+         patch("fitcv.pipeline.store_cv_version", side_effect=_store_cv):
+        result = run_pipeline(
+            str(tmp_path / "jobs.json"),
+            config_path=".env.yaml",
+            run_id="run-overlap-1",
+            start_stage="cv_generation",
+            checkpoint_payload=checkpoint_payload,
+        )
+
+    assert first_result_persisted.is_set()
+    assert stored_urls[0] == job_1_url
+    assert set(stored_urls) == {job["job_url"] for job in ranked_jobs}
+    assert [row["job_url"] for row in result["checkpoint_payload"]["cv_results"]] == [
+        job["job_url"] for job in ranked_jobs
+    ]
+    assert result["cvs_generated"] == len(ranked_jobs)
+    assert timeline.index(f"store:{job_1_url}") < timeline.index(f"prep_done:{ranked_jobs[1]['job_url']}")
+    assert timeline.index(f"store:{job_1_url}") < timeline.index(f"prep_done:{ranked_jobs[2]['job_url']}")
+
+
+def test_run_pipeline_cv_generation_enforces_bounded_backpressure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, profile, ranked_jobs, checkpoint_payload = _build_streaming_cv_test_fixture(
+        tmp_path, monkeypatch, job_count=5, concurrency=1
+    )
+    job_1_url = ranked_jobs[0]["job_url"]
+    job_2_url = ranked_jobs[1]["job_url"]
+    gen_1_entered = threading.Event()
+    prep_2_done = threading.Event()
+    release_gen_1 = threading.Event()
+    prep_started: list[str] = []
+    prep_lock = threading.Lock()
+
+    def _retrieve_evidence(_profile: dict[str, Any], job_ctx: dict[str, Any], *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        url = str(job_ctx.get("job_url") or "")
+        with prep_lock:
+            prep_started.append(url)
+        if url == job_2_url:
+            prep_2_done.set()
+        return {"selected_evidence": [], "evidence_selection_summary": {}}
+
+    def _run_workflow(*, job: dict[str, Any], artifact_dir: Path, **_kwargs: Any) -> dict[str, Any]:
+        url = str(job["job_url"])
+        if url == job_1_url:
+            gen_1_entered.set()
+            assert release_gen_1.wait(timeout=5.0)
+        Path(artifact_dir).mkdir(parents=True, exist_ok=True)
+        return {
+            "outcome": "accepted",
+            "verdict": "PASS",
+            "cv_markdown": f"# Candidate\n## Summary\nBackpressure {url}\n",
+            "check_errors": [],
+            "pdf_status": "not_started",
+            "render_acceptance": {},
+        }
+
+    stored_urls: list[str] = []
+    pipeline_result_holder: dict[str, Any] = {}
+    pipeline_errors: list[BaseException] = []
+
+    def _runner() -> None:
+        try:
+            with patch("fitcv.pipeline.load_config", return_value=config), \
+                 patch("fitcv.pipeline.load_profile_yaml", return_value=profile), \
+                 patch("fitcv.pipeline.load_candidate_profile"), \
+                 patch("fitcv.pipeline.retrieve_evidence_bundle", side_effect=_retrieve_evidence), \
+                 patch("fitcv.pipeline.run_cv_workflow", side_effect=_run_workflow), \
+                 patch("fitcv.pipeline.store_cv_version", side_effect=lambda v, _c: stored_urls.append(str(v["job_url"]))):
+                pipeline_result_holder["result"] = run_pipeline(
+                    str(tmp_path / "jobs.json"),
+                    config_path=".env.yaml",
+                    run_id="run-backpressure-1",
+                    start_stage="cv_generation",
+                    checkpoint_payload=checkpoint_payload,
+                )
+        except BaseException as exc:  # pragma: no cover
+            pipeline_errors.append(exc)
+
+    worker = threading.Thread(target=_runner)
+    worker.start()
+    try:
+        assert gen_1_entered.wait(timeout=5.0)
+        assert prep_2_done.wait(timeout=5.0)
+        time.sleep(0.05)
+        with prep_lock:
+            bounded_snapshot = list(prep_started)
+        # With concurrency=1 and bounded queue capacity=1, only job-1 (generating) and job-2 (queued) prepare.
+        assert bounded_snapshot == [job_1_url, job_2_url]
+    finally:
+        release_gen_1.set()
+        worker.join(timeout=10.0)
+
+    assert not worker.is_alive()
+    assert not pipeline_errors
+    result = pipeline_result_holder["result"]
+    assert stored_urls == [job["job_url"] for job in ranked_jobs]
+    assert [row["job_url"] for row in result["checkpoint_payload"]["cv_results"]] == [
+        job["job_url"] for job in ranked_jobs
+    ]
+    assert result["cvs_generated"] == len(ranked_jobs)
+
+
+def test_run_pipeline_cv_generation_preserves_input_order_and_single_writer_sqlite(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, profile, ranked_jobs, checkpoint_payload = _build_streaming_cv_test_fixture(
+        tmp_path, monkeypatch, job_count=3, concurrency=3
+    )
+    job_1_url, job_2_url, job_3_url = (job["job_url"] for job in ranked_jobs)
+    job_3_done = threading.Event()
+    job_2_done = threading.Event()
+    main_thread_id = threading.get_ident()
+    store_thread_ids: set[int] = set()
+    stored_urls_order: list[str] = []
+
+    def _retrieve_evidence(_profile: dict[str, Any], job_ctx: dict[str, Any], *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        url = str(job_ctx.get("job_url") or "")
+        if url == job_2_url:
+            assert job_3_done.wait(timeout=5.0)
+        elif url == job_1_url:
+            assert job_2_done.wait(timeout=5.0)
+        return {"selected_evidence": [], "evidence_selection_summary": {}}
+
+    def _run_workflow(*, job: dict[str, Any], artifact_dir: Path, **_kwargs: Any) -> dict[str, Any]:
+        url = str(job["job_url"])
+        Path(artifact_dir).mkdir(parents=True, exist_ok=True)
+        return {
+            "outcome": "accepted",
+            "verdict": "PASS",
+            "cv_markdown": f"# Candidate\n## Summary\nOrdered {url}\n",
+            "check_errors": [],
+            "pdf_status": "not_started",
+            "render_acceptance": {},
+        }
+
+    def _store_cv(version: dict[str, Any], _cfg: dict[str, Any]) -> None:
+        url = str(version["job_url"])
+        store_thread_ids.add(threading.get_ident())
+        stored_urls_order.append(url)
+        if url == job_3_url:
+            job_3_done.set()
+        elif url == job_2_url:
+            job_2_done.set()
+
+    with patch("fitcv.pipeline.load_config", return_value=config), \
+         patch("fitcv.pipeline.load_profile_yaml", return_value=profile), \
+         patch("fitcv.pipeline.load_candidate_profile"), \
+         patch("fitcv.pipeline.retrieve_evidence_bundle", side_effect=_retrieve_evidence), \
+         patch("fitcv.pipeline.run_cv_workflow", side_effect=_run_workflow), \
+         patch("fitcv.pipeline.store_cv_version", side_effect=_store_cv):
+        result = run_pipeline(
+            str(tmp_path / "jobs.json"),
+            config_path=".env.yaml",
+            run_id="run-order-1",
+            start_stage="cv_generation",
+            checkpoint_payload=checkpoint_payload,
+        )
+
+    assert stored_urls_order == [job_3_url, job_2_url, job_1_url]
+    assert store_thread_ids == {main_thread_id}
+    assert [row["job_url"] for row in result["checkpoint_payload"]["cv_results"]] == [
+        job_1_url,
+        job_2_url,
+        job_3_url,
+    ]
+    assert [row["run_job_id"] for row in result["cv_generation_debug_records"]] == [
+        job["run_job_id"] for job in ranked_jobs
+    ]
+    assert [row["job_url"] for row in result["export_results"]] == [job_1_url, job_2_url, job_3_url]
+    for job in ranked_jobs:
+        assert (tmp_path / "artifacts" / "live_run_run-order-1" / "cv" / job["run_job_id"] / "prompt-first-workflow").is_dir()
+
+
+def test_run_pipeline_cv_generation_isolates_prep_handoff_and_workflow_failures(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, profile, ranked_jobs, checkpoint_payload = _build_streaming_cv_test_fixture(
+        tmp_path, monkeypatch, job_count=5, concurrency=2
+    )
+    # Job 4 fails handoff eligibility cleanly (missing description and title/requirements).
+    ranked_jobs[3]["description"] = ""
+    ranked_jobs[3]["title"] = ""
+    ranked_jobs[3]["job_title"] = ""
+    ranked_jobs[3]["required_skills"] = []
+    checkpoint_payload["ranked"] = list(ranked_jobs)
+
+    job_1_url = ranked_jobs[0]["job_url"]
+    job_2_url = ranked_jobs[1]["job_url"]
+    job_3_url = ranked_jobs[2]["job_url"]
+    job_4_url = ranked_jobs[3]["job_url"]
+    job_5_url = ranked_jobs[4]["job_url"]
+
+    from fitcv.pipeline import build_analysis_input_summary as real_build_analysis_input_summary
+
+    def _prep_summary_with_failure(job: dict[str, Any]) -> dict[str, Any]:
+        if str(job.get("job_url") or "") == job_2_url:
+            raise RuntimeError("prep summary failure")
+        return real_build_analysis_input_summary(job)
+
+    def _run_workflow(*, job: dict[str, Any], artifact_dir: Path, **_kwargs: Any) -> dict[str, Any]:
+        url = str(job["job_url"])
+        if url == job_3_url:
+            raise RuntimeError("workflow boom")
+        Path(artifact_dir).mkdir(parents=True, exist_ok=True)
+        return {
+            "outcome": "accepted",
+            "verdict": "PASS",
+            "cv_markdown": f"# Candidate\n## Summary\nSuccess {url}\n",
+            "check_errors": [],
+            "pdf_status": "not_started",
+            "render_acceptance": {},
+        }
+
+    stored_versions: list[dict[str, Any]] = []
+
+    with patch("fitcv.pipeline.load_config", return_value=config), \
+         patch("fitcv.pipeline.load_profile_yaml", return_value=profile), \
+         patch("fitcv.pipeline.load_candidate_profile"), \
+         patch("fitcv.pipeline.retrieve_evidence_bundle", return_value={"selected_evidence": [], "evidence_selection_summary": {}}), \
+         patch("fitcv.pipeline.build_analysis_input_summary", side_effect=_prep_summary_with_failure), \
+         patch("fitcv.pipeline.run_cv_workflow", side_effect=_run_workflow), \
+         patch("fitcv.pipeline.store_cv_version", side_effect=lambda v, _c: stored_versions.append(dict(v))):
+        result = run_pipeline(
+            str(tmp_path / "jobs.json"),
+            config_path=".env.yaml",
+            run_id="run-failures-1",
+            start_stage="cv_generation",
+            checkpoint_payload=checkpoint_payload,
+        )
+
+    assert [row["job_url"] for row in result["checkpoint_payload"]["cv_results"]] == [job_1_url, job_5_url]
+    assert result["cvs_generated"] == 2
+    assert [row["job_url"] for row in stored_versions] == [job_1_url, job_5_url]
+    debug_by_run_job_id = {str(rec["run_job_id"]): rec for rec in result["cv_generation_debug_records"]}
+    assert debug_by_run_job_id[ranked_jobs[0]["run_job_id"]]["status"] == "accepted"
+    assert debug_by_run_job_id[ranked_jobs[4]["run_job_id"]]["status"] == "accepted"
+    assert debug_by_run_job_id[ranked_jobs[1]["run_job_id"]]["status"] == "generation_failed"
+    assert debug_by_run_job_id[ranked_jobs[2]["run_job_id"]]["status"] == "generation_failed"
+    assert debug_by_run_job_id[ranked_jobs[3]["run_job_id"]]["status"] == "generation_failed"
+    assert debug_by_run_job_id[ranked_jobs[3]["run_job_id"]]["error"]["code"] == "job_description_unavailable"
+
+
+def test_run_pipeline_cv_generation_streaming_cancellation_stops_remaining_items(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, profile, ranked_jobs, checkpoint_payload = _build_streaming_cv_test_fixture(
+        tmp_path, monkeypatch, job_count=4, concurrency=1
+    )
+    cancelled = False
+    prep_urls: list[str] = []
+    workflow_urls: list[str] = []
+    stored_urls: list[str] = []
+
+    def _retrieve_evidence(_profile: dict[str, Any], job_ctx: dict[str, Any], *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        prep_urls.append(str(job_ctx.get("job_url") or ""))
+        return {"selected_evidence": [], "evidence_selection_summary": {}}
+
+    def _run_workflow(*, job: dict[str, Any], artifact_dir: Path, **_kwargs: Any) -> dict[str, Any]:
+        url = str(job["job_url"])
+        workflow_urls.append(url)
+        Path(artifact_dir).mkdir(parents=True, exist_ok=True)
+        return {
+            "outcome": "accepted",
+            "verdict": "PASS",
+            "cv_markdown": f"# Candidate\n## Summary\nCancelled after {url}\n",
+            "check_errors": [],
+            "pdf_status": "not_started",
+            "render_acceptance": {},
+        }
+
+    def _store_cv(version: dict[str, Any], _cfg: dict[str, Any]) -> None:
+        nonlocal cancelled
+        stored_urls.append(str(version["job_url"]))
+        cancelled = True
+
+    with patch("fitcv.pipeline.load_config", return_value=config), \
+         patch("fitcv.pipeline.load_profile_yaml", return_value=profile), \
+         patch("fitcv.pipeline.load_candidate_profile"), \
+         patch("fitcv.pipeline.retrieve_evidence_bundle", side_effect=_retrieve_evidence), \
+         patch("fitcv.pipeline.run_cv_workflow", side_effect=_run_workflow), \
+         patch("fitcv.pipeline.store_cv_version", side_effect=_store_cv):
+        with pytest.raises(PipelineCancelled):
+            run_pipeline(
+                str(tmp_path / "jobs.json"),
+                config_path=".env.yaml",
+                run_id="run-cancel-1",
+                start_stage="cv_generation",
+                checkpoint_payload=checkpoint_payload,
+                cancellation_check=lambda: cancelled,
+            )
+
+    assert stored_urls == [ranked_jobs[0]["job_url"]]
+    assert workflow_urls == [ranked_jobs[0]["job_url"]]
+    assert ranked_jobs[2]["job_url"] not in prep_urls
+    assert ranked_jobs[3]["job_url"] not in prep_urls
+
+
+def test_run_pipeline_cv_generation_enforces_bounded_backpressure_multi_slot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, profile, ranked_jobs, checkpoint_payload = _build_streaming_cv_test_fixture(
+        tmp_path, monkeypatch, job_count=6, concurrency=2
+    )
+    first_four_urls = {job["job_url"] for job in ranked_jobs[:4]}
+    gen_entered_count = 0
+    gen_two_entered = threading.Event()
+    prep_four_done = threading.Event()
+    release_generation = threading.Event()
+    prep_started: list[str] = []
+    prep_done: list[str] = []
+    state_lock = threading.Lock()
+
+    def _retrieve_evidence(_profile: dict[str, Any], job_ctx: dict[str, Any], *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        url = str(job_ctx.get("job_url") or "")
+        with state_lock:
+            prep_started.append(url)
+            prep_done.append(url)
+            if len(prep_done) == 4:
+                prep_four_done.set()
+        return {"selected_evidence": [], "evidence_selection_summary": {}}
+
+    def _run_workflow(*, job: dict[str, Any], artifact_dir: Path, **_kwargs: Any) -> dict[str, Any]:
+        nonlocal gen_entered_count
+        url = str(job["job_url"])
+        with state_lock:
+            gen_entered_count += 1
+            if gen_entered_count == 2:
+                gen_two_entered.set()
+        if url in {ranked_jobs[0]["job_url"], ranked_jobs[1]["job_url"]}:
+            assert release_generation.wait(timeout=5.0)
+        Path(artifact_dir).mkdir(parents=True, exist_ok=True)
+        return {
+            "outcome": "accepted",
+            "verdict": "PASS",
+            "cv_markdown": f"# Candidate\n## Summary\nMulti-slot {url}\n",
+            "check_errors": [],
+            "pdf_status": "not_started",
+            "render_acceptance": {},
+        }
+
+    stored_urls: list[str] = []
+    pipeline_result_holder: dict[str, Any] = {}
+    pipeline_errors: list[BaseException] = []
+
+    def _runner() -> None:
+        try:
+            with patch("fitcv.pipeline.load_config", return_value=config), \
+                 patch("fitcv.pipeline.load_profile_yaml", return_value=profile), \
+                 patch("fitcv.pipeline.load_candidate_profile"), \
+                 patch("fitcv.pipeline.retrieve_evidence_bundle", side_effect=_retrieve_evidence), \
+                 patch("fitcv.pipeline.run_cv_workflow", side_effect=_run_workflow), \
+                 patch("fitcv.pipeline.store_cv_version", side_effect=lambda v, _c: stored_urls.append(str(v["job_url"]))):
+                pipeline_result_holder["result"] = run_pipeline(
+                    str(tmp_path / "jobs.json"),
+                    config_path=".env.yaml",
+                    run_id="run-backpressure-multi-1",
+                    start_stage="cv_generation",
+                    checkpoint_payload=checkpoint_payload,
+                )
+        except BaseException as exc:  # pragma: no cover
+            pipeline_errors.append(exc)
+
+    worker = threading.Thread(target=_runner)
+    worker.start()
+    try:
+        assert gen_two_entered.wait(timeout=5.0)
+        assert prep_four_done.wait(timeout=5.0)
+        time.sleep(0.05)
+        with state_lock:
+            bounded_snapshot = list(prep_started)
+        assert len(bounded_snapshot) == 4
+        assert set(bounded_snapshot) == first_four_urls
+    finally:
+        release_generation.set()
+        worker.join(timeout=10.0)
+
+    assert not worker.is_alive()
+    assert not pipeline_errors
+    result = pipeline_result_holder["result"]
+    assert len(stored_urls) == 6
+    assert [row["job_url"] for row in result["checkpoint_payload"]["cv_results"]] == [
+        job["job_url"] for job in ranked_jobs
+    ]
+
+
+def test_indexed_cv_reuse_pdf_fast_path_rerender_and_failure_detachment(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import datetime
+    import shutil
+    import sqlite3
+    from fitcv.candidate import attach_managed_candidate_profile_provenance, converge_candidate_profile_for_runtime
+    from fitcv.cv_generator import build_markdown_render_proof_identity
+    from fitcv.evidence import build_evidence_projection
+    from fitcv.config import load_config
+    from fitcv.pipeline import (
+        _build_candidate_reuse_identity,
+        _build_ranking_cv_handoff_for_analysis,
+        _build_single_direct_cv_generation_input,
+        _build_stage_config_fingerprint,
+        _build_stage_policy_fingerprint,
+    )
+    from fitcv.reuse_law_engine import build_indexed_reuse_envelope, build_indexed_reuse_key
+    from fitcv_cp.models import PipelineRun, RunStatus
+
+    db_path = tmp_path / "cv_reuse_pdf_lifecycle.sqlite3"
+    profile_path = tmp_path / "candidate.yaml"
+    profile_path.write_text("name: Test Candidate\n", encoding="utf-8")
+    monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(db_path))
+    monkeypatch.setenv("FITCV_CANDIDATE_PROFILE_PATH", str(profile_path))
+    sqlite_store.initialize_control_plane_database(db_path, profile_path)
+
+    config = load_config()
+    config.update(
+        {
+            "paths": {"candidate_profile": "data/candidate_profile.yaml"},
+            "pipeline": {
+                "vector_search_top_n": 2,
+                "ai_score_top_n": 2,
+                "final_top_n": 2,
+                "evidence_top_k": 3,
+                "shortlist_strategy": "legacy_retrieval_v1",
+            },
+            "reuse": {
+                "enrich": {"enabled": False},
+                "ranking": {"enabled": False},
+                "cv_generation": {"enabled": True, "source_scope": "succeeded_or_checkpointed", "match_mode": "exact"},
+            },
+            "cv": {
+                "generation": {"model": "cx/gpt-5.4-mini", "prompt_version": "v1"},
+                "preset": "europass",
+                "composition": {
+                    "summary": {"enabled": True},
+                    "experience": {"enabled": True, "required": True},
+                    "skills": {"enabled": True, "required": True},
+                },
+                "content_rules": {"evidence_grounded_only": True},
+                "validation": {"max_pages": 2},
+                "workflow": {"max_rounds": 2, "regenerate": False},
+                "agentic_late_stage": {"enabled": False},
+            },
+        }
+    )
+    profile = attach_managed_candidate_profile_provenance(
+        _minimal_profile(),
+        candidate_profile_id="cand-pdf-reuse",
+        revision="1",
+        checksum="chk-pdf-reuse",
+    )
+    raw_fp = hashlib.sha256(b"Build SQL and Python pipelines.").hexdigest()
+    job = {
+        **_minimal_job(),
+        "description": "Build SQL and Python pipelines.",
+        "description_cleaned": "Build SQL and Python pipelines.",
+        "raw_job_fingerprint": raw_fp,
+        "canonical_job_identity": raw_fp,
+    }
+    created_runs = [
+        "run-seed-fp",
+        "run-src-valid", "run-target-valid",
+        "run-src-obsolete", "run-target-obsolete",
+        "run-src-corrupt", "run-target-corrupt",
+        "run-src-render-fail", "run-target-render-fail",
+        "run-src-persist-fail", "run-target-persist-fail",
+    ]
+    markdown = "# Test Candidate\n## Experience\nBuilt SQL data pipelines.\n## Skills\nSQL, Python\n"
+    markdown_sha = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
+    valid_pdf = b"%PDF-1.7\nvalid-fast-path\n%%EOF\n"
+    rerendered_pdf = b"%PDF-1.7\nrerendered-from-exact-markdown\n%%EOF\n"
+
+    def _valid_proof_for(pdf_data: bytes, *, renderer_override: dict[str, Any] | None = None) -> dict[str, Any]:
+        ident = build_markdown_render_proof_identity(markdown, config)
+        if renderer_override:
+            ident.update(renderer_override)
+        return {
+            **ident,
+            "render_status": "pass",
+            "renderer_status": "rendered",
+            "page_count": 1,
+            "page_fit_status": "pass",
+            "artifact_checksum": hashlib.sha256(pdf_data).hexdigest(),
+            "content_sha256": markdown_sha,
+            "native_page_geometry": "A4",
+            "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
+        }
+
+    def _ensure_run_and_job(run_id: str, run_job_id: str) -> None:
+        now = datetime.datetime(2026, 4, 1, 12, 0, tzinfo=datetime.timezone.utc)
+        sqlite_store.insert_run(
+            PipelineRun(
+                run_id=run_id,
+                run_name=run_id,
+                status=RunStatus.SUCCEEDED,
+                status_detail="succeeded",
+                triggered_by="test",
+                trigger_source="test",
+                created_at=now,
+                started_at=now,
+                finished_at=now,
+                jobs_path="jobs.json",
+                config_path="config.yaml",
+            )
+        )
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute(
+                """INSERT INTO run_jobs (
+                    run_job_id, run_id, source_index, source_fingerprint,
+                    source_snapshot_json, source_url, title, current_stage_id
+                ) VALUES (?, ?, 0, ?, '{}', ?, 'Data Engineer', 'cv-generation')""",
+                (run_job_id, run_id, f"src-{run_job_id}", job["job_url"]),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _run_reuse_pipeline(
+        *,
+        run_id: str,
+        run_job_id: str,
+        render_side_effect: Any = None,
+        workflow_override: Any = None,
+        store_side_effect: Any | None = None,
+    ) -> tuple[dict[str, Any], MagicMock]:
+        _ensure_run_and_job(run_id, run_job_id)
+        ai_scorer = MagicMock(
+            return_value=[
+                {
+                    "job_url": job["job_url"],
+                    "ai_score": 0.9,
+                    "fit_label": "strong",
+                    "score_reasoning": "Grounded SQL + Python match.",
+                    "matched_strengths": ["SQL"],
+                    "key_risks": [],
+                }
+            ]
+        )
+        wf_mock = (
+            MagicMock(side_effect=workflow_override)
+            if workflow_override is not None
+            else MagicMock(side_effect=AssertionError("workflow must not run on indexed reuse"))
+        )
+        mock_render = MagicMock(side_effect=render_side_effect)
+        real_store = sqlite_store.insert_cv_version_row
+
+        def _store_wrapper(record: dict[str, Any], cfg: dict[str, Any]) -> None:
+            if store_side_effect is not None:
+                store_side_effect(record, cfg, real_store)
+                return
+            real_store(record)
+
+        envelope = {
+            "production_rows": [{**job, "vector_similarity": 0.91, "vector_rank": 1}],
+            "audit_rows": [],
+            "diagnostics": {
+                "eligible_jobs_total": 1,
+                "scored_jobs_total": 1,
+                "production_shortlist_total": 1,
+                "embedding_coverage_rate": 1.0,
+            },
+            "candidate_query": {
+                "components": {},
+                "text": "Test Candidate Data Engineer SQL Python",
+                "candidate_query_reuse_status": "fresh_compute",
+                "candidate_query_signature": "sig-pdf-reuse",
+                "candidate_query_contract_fingerprint": "contract-pdf-reuse",
+            },
+        }
+        with (
+            patch("fitcv.pipeline.load_config", return_value=config),
+            patch("fitcv.pipeline.parse_jobs_file", return_value=[job]),
+            patch("fitcv.pipeline.normalize_batch", return_value=[job]),
+            patch("fitcv.pipeline.normalize_batch_with_exclusions", return_value=([job], [])),
+            patch("fitcv.pipeline.load_raw_jobs"),
+            patch("fitcv.pipeline.apply_pre_enrichment_global_filters", return_value={"passed": [job["job_url"]], "rejected": []}),
+            patch("fitcv.pipeline.lookup_reusable_structured_jobs", return_value={}),
+            patch("fitcv.pipeline.enrich_batch", return_value=[job]),
+            patch("fitcv.pipeline.load_structured_jobs"),
+            patch("fitcv.pipeline.load_run_structured_jobs"),
+            patch("fitcv.pipeline.load_profile_yaml", return_value=profile),
+            patch("fitcv.pipeline.load_candidate_profile"),
+            patch("fitcv.pipeline.apply_rule_filters", return_value={"passed": [job["job_url"]], "rejected": []}),
+            patch("fitcv.pipeline.store_filter_results"),
+            patch("fitcv.pipeline.embed_and_store_jobs"),
+            patch("fitcv.pipeline.run_vector_search", return_value=envelope),
+            patch("fitcv.pipeline.run_ai_scoring", ai_scorer),
+            patch("fitcv.pipeline.store_final_ranking"),
+            patch("fitcv.pipeline.run_cv_workflow", wf_mock),
+            patch("fitcv.pipeline.render_cv_native_acceptance", mock_render),
+            patch("fitcv.pipeline.store_cv_version", side_effect=_store_wrapper),
+        ):
+            res = run_pipeline(
+                "data/sample_jobs.json",
+                config_path=".env.yaml",
+                config=config,
+                run_id=run_id,
+                run_job_ids=[run_job_id],
+            )
+        return res, mock_render
+
+    def _seed_workflow(*, artifact_dir: Path, **_kwargs: Any) -> dict[str, Any]:
+        pdf_path = Path(artifact_dir) / "cv.pdf"
+        pdf_path.parent.mkdir(parents=True, exist_ok=True)
+        pdf_path.write_bytes(valid_pdf)
+        return {
+            "outcome": "accepted",
+            "verdict": "PASS",
+            "revision_count": 1,
+            "revision_budget": 2,
+            "termination_reason": "validator_pass",
+            "cv_markdown": markdown,
+            "check_errors": [],
+            "pdf_status": "accepted",
+            "input_fingerprint": "wf-fp",
+            "render_acceptance": {
+                **_valid_proof_for(valid_pdf),
+                "artifact_pdf_path": str(pdf_path),
+            },
+        }
+
+    def _canonical_rerender(md: str, _cfg: dict[str, Any], *, output_dir: Path, artifact_name: str = "cv", markdown_native: bool = False) -> dict[str, Any]:
+        assert md == markdown
+        assert markdown_native is True
+        Path(output_dir).mkdir(parents=True, exist_ok=True)
+        out_pdf = Path(output_dir) / f"{artifact_name}.pdf"
+        out_pdf.write_bytes(rerendered_pdf)
+        return {**_valid_proof_for(rerendered_pdf), "artifact_pdf_path": str(out_pdf)}
+
+    try:
+        # Derive exact pipeline identity tuple from an initial seed run, then clear it.
+        _run_reuse_pipeline(
+            run_id="run-seed-fp",
+            run_job_id="rj-seed-fp",
+            workflow_override=_seed_workflow,
+        )
+        seed_ver = sqlite_store.list_cv_versions("rj-seed-fp")[0]
+        fp = str(seed_ver["cv_generation_input_fingerprint"])
+        cand_id = str(seed_ver["source_profile_revision"])
+        cfg_fp = str(seed_ver["source_settings_revision"])
+        input_checksum_val = str(seed_ver["input_checksum"])
+        input_snapshot_val = json.loads(str(seed_ver["input_snapshot_json"] or "{}"))
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute("DELETE FROM cv_versions WHERE version_id=?", (seed_ver["version_id"],))
+            conn.commit()
+        finally:
+            conn.close()
+
+        def _seed_source_version(
+            run_id: str,
+            run_job_id: str,
+            version_id: str,
+            *,
+            pdf_bytes: bytes | None,
+            pdf_checksum: str | None = None,
+            pdf_length: int | None = None,
+            render_proof: dict[str, Any] | None,
+            pdf_status: str = "generated",
+        ) -> None:
+            now = datetime.datetime(2026, 4, 1, 12, 0, tzinfo=datetime.timezone.utc)
+            _ensure_run_and_job(run_id, run_job_id)
+            qw: dict[str, Any] = {
+                "artifact_version_id": version_id,
+                "content_checksum": markdown_sha,
+                "evidence_state": "passed" if render_proof and pdf_bytes else "missing",
+            }
+            if render_proof is not None:
+                qw["render_proof"] = render_proof
+            sqlite_store.insert_cv_version_row(
+                {
+                    "version_id": version_id,
+                    "run_id": run_id,
+                    "run_job_id": run_job_id,
+                    "job_url": job["job_url"],
+                    "fit_classification": "strong",
+                    "generated_at": now.isoformat(),
+                    "generation_status": "generated",
+                    "submission_clearance": "eligible",
+                    "cv_generation_model": "test-model",
+                    "cv_prompt_version": "v1",
+                    "cv_markdown": markdown,
+                    "cv_generation_input_fingerprint": fp,
+                    "cv_generation_reuse_status": "fresh_compute",
+                    "source_profile_revision": cand_id,
+                    "source_settings_revision": cfg_fp,
+                    "input_snapshot_json": input_snapshot_val,
+                    "input_checksum": input_checksum_val,
+                    "quality_warnings_json": json.dumps(qw),
+                    "pdf_status": pdf_status,
+                    "pdf_filename": f"{version_id}.pdf" if pdf_bytes is not None else None,
+                    "pdf_media_type": "application/pdf" if pdf_bytes is not None else None,
+                    "pdf_content_blob": pdf_bytes,
+                    "pdf_content_length": pdf_length if pdf_length is not None else (len(pdf_bytes) if pdf_bytes is not None else None),
+                    "pdf_content_checksum": pdf_checksum if pdf_checksum is not None else (hashlib.sha256(pdf_bytes).hexdigest() if pdf_bytes is not None else None),
+                }
+            )
+        # 1. Valid-proof fast path: no rerender call, durable PDF published & eligible.
+        _seed_source_version(
+            "run-src-valid", "rj-src-valid", "cv-src-valid",
+            pdf_bytes=valid_pdf, render_proof=_valid_proof_for(valid_pdf),
+        )
+        res_fast, mock_render_fast = _run_reuse_pipeline(
+            run_id="run-target-valid", run_job_id="rj-target-valid", render_side_effect=_canonical_rerender,
+        )
+        mock_render_fast.assert_not_called()
+        fast_ver = sqlite_store.list_cv_versions("rj-target-valid")[0]
+        assert fast_ver["generation_status"] == "generated"
+        assert fast_ver["pdf_status"] == "generated"
+        assert fast_ver["submission_clearance"] == "eligible"
+        assert sqlite_store.get_cv_pdf_download(fast_ver["version_id"])["content"] == valid_pdf
+        assert res_fast["cvs_generated"] == 1
+
+        # Invalidate valid source so subsequent cases select their own seeded source row.
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("UPDATE cv_versions SET submission_clearance='blocked' WHERE version_id IN ('cv-src-valid', ?)", (fast_ver["version_id"],))
+            conn.commit()
+
+        # 2. Obsolete renderer proof: routes exact Markdown through canonical renderer, persists new PDF & proof.
+        _seed_source_version(
+            "run-src-obsolete", "rj-src-obsolete", "cv-src-obsolete",
+            pdf_bytes=valid_pdf,
+            render_proof=_valid_proof_for(valid_pdf, renderer_override={"template_sha256": "f" * 64}),
+        )
+        res_obs, mock_render_obs = _run_reuse_pipeline(
+            run_id="run-target-obsolete", run_job_id="rj-target-obsolete", render_side_effect=_canonical_rerender,
+        )
+        mock_render_obs.assert_called_once()
+        obs_ver = sqlite_store.list_cv_versions("rj-target-obsolete")[0]
+        assert obs_ver["generation_status"] == "generated", (
+            f"pdf_error_code={obs_ver.get('pdf_error_code')!r}, "
+            f"pdf_error_message={obs_ver.get('pdf_error_message')!r}"
+        )
+        assert obs_ver["pdf_status"] == "generated"
+        assert obs_ver["submission_clearance"] == "eligible"
+        assert sqlite_store.get_cv_pdf_download(obs_ver["version_id"])["content"] == rerendered_pdf
+        assert res_obs["cvs_generated"] == 1
+
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("UPDATE cv_versions SET submission_clearance='blocked' WHERE version_id IN ('cv-src-obsolete', ?)", (obs_ver["version_id"],))
+            conn.commit()
+
+        # 3. Missing/corrupt PDF bytes even with valid-looking proof: must rerender & persist.
+        _seed_source_version(
+            "run-src-corrupt", "rj-src-corrupt", "cv-src-corrupt",
+            pdf_bytes=b"%PDF-1.7\ncorrupted-bytes",
+            pdf_checksum=hashlib.sha256(valid_pdf).hexdigest(),
+            pdf_length=len(valid_pdf),
+            render_proof=_valid_proof_for(valid_pdf),
+        )
+        res_corrupt, mock_render_corrupt = _run_reuse_pipeline(
+            run_id="run-target-corrupt", run_job_id="rj-target-corrupt", render_side_effect=_canonical_rerender,
+        )
+        mock_render_corrupt.assert_called_once()
+        corrupt_ver = sqlite_store.list_cv_versions("rj-target-corrupt")[0]
+        assert corrupt_ver["generation_status"] == "generated"
+        assert corrupt_ver["pdf_status"] == "generated"
+        assert corrupt_ver["submission_clearance"] == "eligible"
+        assert sqlite_store.get_cv_pdf_download(corrupt_ver["version_id"])["content"] == rerendered_pdf
+
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("UPDATE cv_versions SET submission_clearance='blocked' WHERE version_id IN ('cv-src-corrupt', ?)", (corrupt_ver["version_id"],))
+            conn.commit()
+
+        # 4. Render failure when source PDF proof mismatches: retains Markdown draft, blocks clearance,
+        # does not report generated/accepted, and detaches stale PDF on source row while preserving historical bytes.
+        _seed_source_version(
+            "run-src-render-fail", "rj-src-render-fail", "cv-src-render-fail",
+            pdf_bytes=valid_pdf,
+            render_proof=_valid_proof_for(valid_pdf, renderer_override={"template_sha256": "e" * 64}),
+        )
+        res_rfail, mock_render_rfail = _run_reuse_pipeline(
+            run_id="run-target-render-fail",
+            run_job_id="rj-target-render-fail",
+            render_side_effect=RuntimeError("xelatex unavailable"),
+        )
+        mock_render_rfail.assert_called_once()
+        assert res_rfail["cvs_generated"] == 0
+        assert res_rfail["cv_generation_debug_records"][0]["status"] == "pdf_failed"
+        rfail_ver = sqlite_store.list_cv_versions("rj-target-render-fail")[0]
+        assert rfail_ver["generation_status"] == "pdf_failed"
+        assert rfail_ver["pdf_status"] == "failed"
+        assert rfail_ver["submission_clearance"] == "blocked"
+        assert sqlite_store.get_cv_download(rfail_ver["version_id"])["content"].decode("utf-8") == markdown
+        assert sqlite_store.get_cv_pdf_download(rfail_ver["version_id"]) is None
+        # Source stale PDF is detached while historical bytes remain preserved.
+        src_rfail_ver = sqlite_store.list_cv_versions("rj-src-render-fail")[0]
+        assert src_rfail_ver["generation_status"] == "pdf_failed"
+        assert src_rfail_ver["pdf_status"] == "failed"
+        assert src_rfail_ver["submission_clearance"] == "blocked"
+        assert sqlite_store.get_cv_pdf_download("cv-src-render-fail") is None
+        with sqlite3.connect(db_path) as conn:
+            hist_blob = conn.execute("SELECT pdf_content_blob FROM cv_versions WHERE version_id='cv-src-render-fail'").fetchone()[0]
+        assert bytes(hist_blob) == valid_pdf
+
+        # 5. Durable PDF persistence failure after successful rerender: blocks clearance, preserves draft,
+        # does not report generated/accepted, and detaches stale PDF on source row.
+        _seed_source_version(
+            "run-src-persist-fail", "rj-src-persist-fail", "cv-src-persist-fail",
+            pdf_bytes=valid_pdf,
+            render_proof=_valid_proof_for(valid_pdf, renderer_override={"template_sha256": "1" * 64}),
+        )
+
+        def _fail_pdf_store(record: dict[str, Any], _cfg: dict[str, Any], real_store: Any) -> None:
+            if record.get("pdf_content_blob") is not None:
+                raise sqlite3.OperationalError("pdf blob write failed")
+            real_store(record)
+
+        res_pfail, mock_render_pfail = _run_reuse_pipeline(
+            run_id="run-target-persist-fail",
+            run_job_id="rj-target-persist-fail",
+            render_side_effect=_canonical_rerender,
+            store_side_effect=_fail_pdf_store,
+        )
+        mock_render_pfail.assert_called_once()
+        assert res_pfail["cvs_generated"] == 0
+        assert res_pfail["cv_generation_debug_records"][0]["status"] == "pdf_failed"
+        pfail_ver = sqlite_store.list_cv_versions("rj-target-persist-fail")[0]
+        assert pfail_ver["generation_status"] == "pdf_failed"
+        assert pfail_ver["pdf_status"] == "failed"
+        assert pfail_ver["pdf_error_code"] == "pdf_persistence_failed"
+        assert pfail_ver["submission_clearance"] == "blocked"
+        assert sqlite_store.get_cv_download(pfail_ver["version_id"])["content"].decode("utf-8") == markdown
+        assert sqlite_store.get_cv_pdf_download(pfail_ver["version_id"]) is None
+        src_pfail_ver = sqlite_store.list_cv_versions("rj-src-persist-fail")[0]
+        assert src_pfail_ver["generation_status"] == "pdf_failed"
+        assert src_pfail_ver["submission_clearance"] == "blocked"
+        assert sqlite_store.get_cv_pdf_download("cv-src-persist-fail") is None
+    finally:
+        for rid in created_runs:
+            shutil.rmtree(Path("artifacts") / f"live_run_{rid}", ignore_errors=True)

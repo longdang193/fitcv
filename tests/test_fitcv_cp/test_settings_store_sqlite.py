@@ -334,7 +334,7 @@ def test_configuration_resources_hydrate_legacy_llm_tasks(tmp_path, monkeypatch)
 def test_configuration_resource_read_is_write_free_after_bootstrap(tmp_path, monkeypatch):
     sqlite_path = tmp_path / "settings.sqlite3"
     monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(sqlite_path))
-    sqlite_store.ensure_control_plane_database(sqlite_path, tmp_path / "missing-profile.yaml")
+    sqlite_store.initialize_control_plane_database(sqlite_path, tmp_path / "missing-profile.yaml")
     statements: list[str] = []
     original_connect = ss.sqlite3.connect
 
@@ -355,7 +355,7 @@ def test_configuration_resource_read_is_write_free_after_bootstrap(tmp_path, mon
 def test_configuration_resources_have_independent_revisions(tmp_path, monkeypatch):
     sqlite_path = tmp_path / "settings.sqlite3"
     monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(sqlite_path))
-    sqlite_store.ensure_control_plane_database(sqlite_path, tmp_path / "missing-profile.yaml")
+    sqlite_store.initialize_control_plane_database(sqlite_path, tmp_path / "missing-profile.yaml")
 
     llm = ss.load_llm_configuration()
     system = ss.load_system_settings()
@@ -375,7 +375,7 @@ def test_configuration_resources_have_independent_revisions(tmp_path, monkeypatc
 def test_configuration_resource_rejects_stale_revision_without_writing(tmp_path, monkeypatch):
     sqlite_path = tmp_path / "settings.sqlite3"
     monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(sqlite_path))
-    sqlite_store.ensure_control_plane_database(sqlite_path, tmp_path / "missing-profile.yaml")
+    sqlite_store.initialize_control_plane_database(sqlite_path, tmp_path / "missing-profile.yaml")
     current = ss.load_system_settings()
     updated = ss.patch_system_settings(
         {"maximum_attempts": 4},
@@ -394,7 +394,7 @@ def test_configuration_resource_rejects_stale_revision_without_writing(tmp_path,
 def test_configuration_resource_validation_is_atomic(tmp_path, monkeypatch):
     sqlite_path = tmp_path / "settings.sqlite3"
     monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(sqlite_path))
-    sqlite_store.ensure_control_plane_database(sqlite_path, tmp_path / "missing-profile.yaml")
+    sqlite_store.initialize_control_plane_database(sqlite_path, tmp_path / "missing-profile.yaml")
     current = ss.load_llm_configuration()
 
     with pytest.raises(ValueError, match="timeout_seconds"):
@@ -414,7 +414,7 @@ def test_configuration_resource_validation_is_atomic(tmp_path, monkeypatch):
 def test_llm_configuration_rejects_unavailable_model_reference(tmp_path, monkeypatch):
     sqlite_path = tmp_path / "settings.sqlite3"
     monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(sqlite_path))
-    sqlite_store.ensure_control_plane_database(sqlite_path, tmp_path / "missing-profile.yaml")
+    sqlite_store.initialize_control_plane_database(sqlite_path, tmp_path / "missing-profile.yaml")
     current = ss.load_llm_configuration()
 
     with pytest.raises(ValueError, match="unavailable provider models"):
@@ -429,7 +429,7 @@ def test_llm_configuration_rejects_unavailable_model_reference(tmp_path, monkeyp
 def test_prompt_configuration_normalizes_newlines_and_enforces_limit(tmp_path, monkeypatch):
     sqlite_path = tmp_path / "settings.sqlite3"
     monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(sqlite_path))
-    sqlite_store.ensure_control_plane_database(sqlite_path, tmp_path / "missing-profile.yaml")
+    sqlite_store.initialize_control_plane_database(sqlite_path, tmp_path / "missing-profile.yaml")
     current = ss.load_prompt_configurations()["cv_generation_structured_write"]
     from fitcv.config import load_prompt_task_registry
     from fitcv.prompts.loader import load_prompt_template

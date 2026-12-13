@@ -21,6 +21,7 @@ from typing import Any
 from fitcv.config import (
     SUPPORTED_PROVIDER_IDS,
     get_cv_generation_model,
+    get_llm_provider_max_in_flight,
     get_llm_request_start_interval_secs,
     resolve_model_routing_part,
 )
@@ -38,6 +39,7 @@ class LlmRouting:
     temperature: float = 0.2
     model_record_id: str | None = None
     configuration_revision: int | None = None
+    max_in_flight: int | None = None
 
 
 @dataclass(frozen=True)
@@ -131,6 +133,11 @@ def resolve_llm_routing(
             timeout_seconds=float(route.get("timeout_seconds") or 120),
             request_start_interval_secs=get_llm_request_start_interval_secs(runtime_config or {}),
             auth_mode="required",
+            max_in_flight=get_llm_provider_max_in_flight(
+                runtime_config or {},
+                provider=str(route.get("provider") or "").strip(),
+                provider_default=route.get("max_in_flight"),
+            ),
             temperature=float(route.get("temperature") or 0),
             model_record_id=str(route.get("model_record_id") or "").strip() or None,
             configuration_revision=int(snapshot.get("revision") or 0) or None,
@@ -159,6 +166,11 @@ def resolve_llm_routing(
         timeout_seconds=timeout_seconds,
         request_start_interval_secs=get_llm_request_start_interval_secs(runtime_config or {}),
         auth_mode=auth_mode,
+        max_in_flight=get_llm_provider_max_in_flight(
+            runtime_config or {},
+            provider=str(route.get("provider") or "").strip().lower(),
+            provider_default=route.get("max_in_flight"),
+        ),
     )
 
 
@@ -175,6 +187,12 @@ def validate_llm_routing_ready(route: LlmRouting, *, api_key: str | None = None)
         raise RuntimeError("LLM routing requires provider in control-plane model_routing.parts.")
     if not route.model:
         raise RuntimeError("LLM routing requires model in control-plane model_routing.parts.")
+    if route.max_in_flight is not None and (
+        isinstance(route.max_in_flight, bool)
+        or not isinstance(route.max_in_flight, int)
+        or route.max_in_flight < 1
+    ):
+        raise RuntimeError("LLM routing max_in_flight must be a positive integer.")
     if route.provider == "fitcv_builtin":
         return
     if not route.base_url:
@@ -200,6 +218,7 @@ def resolve_cv_generation_routing(config: dict[str, Any]) -> CvGenerationRouting
         timeout_seconds=route.timeout_seconds,
         request_start_interval_secs=route.request_start_interval_secs,
         auth_mode=route.auth_mode,
+        max_in_flight=route.max_in_flight,
     )
 
 

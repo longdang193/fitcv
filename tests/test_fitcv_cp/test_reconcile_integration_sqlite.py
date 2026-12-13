@@ -19,9 +19,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from fitcv_cp.backend_runtime import set_backend_runtime
-from fitcv_cp.sqlite_store import append_event, ensure_control_plane_database, get_run, insert_run
+from fitcv_cp.sqlite_store import append_event, get_events, get_run, insert_run, list_run_attempts, claim_run_attempt, startup_control_plane_database
 from fitcv_cp.models import PipelineRun, RunEvent, RunStatus
-from fitcv_cp.reconciler import reconcile_abandoned_attempts
+from fitcv_cp.reconciler import QueueProbeResult, reconcile_abandoned_attempts
 from fitcv_cp.retry_settings import RetrySettings
 from fitcv_cp.run_artifact_contracts import run_attempt_payload_v1
 from fitcv_cp.store import ControlPlaneStore
@@ -41,7 +41,7 @@ def test_reconciler_sqlite_requeues_and_marks_queued() -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
         db_path = Path(tmpdir) / "fitcv_cp.sqlite3"
         with patch.dict("os.environ", {"FITCV_CP_SQLITE_PATH": str(db_path)}, clear=False):
-            ensure_control_plane_database(db_path, Path(tmpdir) / "missing-profile.yaml")
+            startup_control_plane_database(db_path, Path(tmpdir) / "missing-profile.yaml")
             run = PipelineRun(
                 run_id="r1",
                 status=RunStatus.RUNNING,
@@ -86,7 +86,7 @@ def test_reconciler_sqlite_requeues_and_marks_queued() -> None:
             ):
                 with patch("fitcv_cp.reconciler.time.sleep"), patch(
                     "fitcv_cp.reconciler.enqueue_run_with_job_id",
-                    return_value=("r1", "job-1"),
+                    return_value=("r1", "retry-r1-a1"),
                 ):
                     summary = reconcile_abandoned_attempts(store, now=now)
 
@@ -103,7 +103,7 @@ def test_reconciler_sqlite_requeues_once_for_duplicate_expired_attempts() -> Non
     with tempfile.TemporaryDirectory() as tmpdir:
         db_path = Path(tmpdir) / "fitcv_cp.sqlite3"
         with patch.dict("os.environ", {"FITCV_CP_SQLITE_PATH": str(db_path)}, clear=False):
-            ensure_control_plane_database(db_path, Path(tmpdir) / "missing-profile.yaml")
+            startup_control_plane_database(db_path, Path(tmpdir) / "missing-profile.yaml")
             run = PipelineRun(
                 run_id="r1",
                 status=RunStatus.RUNNING,
@@ -154,7 +154,7 @@ def test_reconciler_sqlite_requeues_once_for_duplicate_expired_attempts() -> Non
                 ),
             ), patch(
                 "fitcv_cp.reconciler.enqueue_run_with_job_id",
-                return_value=("r1", "job-1"),
+                return_value=("r1", "retry-r1-a2"),
             ) as enqueue_mock:
                 summary = reconcile_abandoned_attempts(store, now=now)
 
@@ -162,6 +162,89 @@ def test_reconciler_sqlite_requeues_once_for_duplicate_expired_attempts() -> Non
             assert summary.requeued_attempts == 1
             enqueue_mock.assert_called_once()
             assert get_run("r1").status == RunStatus.QUEUED
+
+
+def test_reconciler_finalizes_persisted_failure_intent_once_after_queue_exit() -> None:
+    now = datetime.datetime.now(datetime.timezone.utc)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_path = Path(tmpdir) / "fitcv_cp.sqlite3"
+        with patch.dict("os.environ", {"FITCV_CP_SQLITE_PATH": str(db_path)}, clear=False):
+            startup_control_plane_database(db_path, Path(tmpdir) / "missing-profile.yaml")
+            insert_run(
+                PipelineRun(
+                    run_id="run-failure-intent",
+                    status=RunStatus.RUNNING,
+                    triggered_by="worker",
+                    trigger_source="test",
+                    jobs_path="jobs.json",
+                    config_path="config.yaml",
+                    created_at=now,
+                )
+            )
+            claim_run_attempt(
+                run_id="run-failure-intent",
+                attempt_id="attempt-failure-intent",
+                owner_token="owner-token",
+                worker_id="worker-1",
+                worker_pid=123,
+                queue_job_id="queue-failure-intent",
+                lease_seconds=600,
+                now=now,
+                database_path=db_path,
+            )
+            append_event(
+                RunEvent(
+                    run_id="run-failure-intent",
+                    event_id="failure-intent-event",
+                    stage="run_attempt_failure_intent",
+                    level="error",
+                    message="failure intent",
+                    created_at=now,
+                    payload_json=json.dumps(
+                        {
+                            "attempt_id": "attempt-failure-intent",
+                            "owner_token": "owner-token",
+                            "queue_job_id": "queue-failure-intent",
+                            "error_classification": "transient",
+                            "error_summary": "injected failure",
+                        }
+                    ),
+                )
+            )
+            store = ControlPlaneStore()
+            with patch(
+                "fitcv_cp.reconciler.get_run_retry_settings",
+                return_value=RetrySettings(
+                    maximum_attempts=3,
+                    initial_backoff_seconds=0,
+                    lease_seconds=600,
+                    reconciler_interval_seconds=30,
+                    error_detail_limit=2048,
+                ),
+            ):
+                summaries = []
+                for _ in range(2):
+                    summaries.append(
+                        reconcile_abandoned_attempts(
+                            store,
+                            now=now,
+                            queue_probe=lambda _job_id, **_kwargs: QueueProbeResult(
+                                state="terminal", raw_status="failed"
+                            ),
+                        )
+                    )
+
+            assert get_run("run-failure-intent").status is RunStatus.FAILED
+            assert all(summary.requeued_attempts == 0 for summary in summaries)
+            terminal_events = [
+                event
+                for event in get_events("run-failure-intent")
+                if event.stage == "run_attempt"
+                and json.loads(event.payload_json or "{}").get("attempt", {}).get("status") == "failed"
+            ]
+            assert len(terminal_events) == 1
+            attempts = list_run_attempts("run-failure-intent", database_path=db_path)
+            assert attempts[0]["status"] == "failed"
 
 
 

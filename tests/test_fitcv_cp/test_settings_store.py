@@ -47,7 +47,7 @@ def _sqlite_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 def test_load_llm_configuration_hydrates_missing_declared_tasks(tmp_path, monkeypatch):
     sqlite_path = tmp_path / "settings.sqlite3"
     monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(sqlite_path))
-    sqlite_store.ensure_control_plane_database(sqlite_path, tmp_path / "missing-profile.yaml")
+    sqlite_store.initialize_control_plane_database(sqlite_path, tmp_path / "missing-profile.yaml")
     load_llm_configuration()
     with sqlite3.connect(tmp_path / "settings.sqlite3") as conn:
         value, revision = conn.execute(
@@ -77,7 +77,7 @@ def test_load_llm_configuration_hydrates_missing_declared_tasks(tmp_path, monkey
 def test_load_llm_configuration_preserves_existing_task_values(tmp_path, monkeypatch):
     sqlite_path = tmp_path / "settings.sqlite3"
     monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(sqlite_path))
-    sqlite_store.ensure_control_plane_database(sqlite_path, tmp_path / "missing-profile.yaml")
+    sqlite_store.initialize_control_plane_database(sqlite_path, tmp_path / "missing-profile.yaml")
     load_llm_configuration()
     with sqlite3.connect(tmp_path / "settings.sqlite3") as conn:
         value, revision = conn.execute(

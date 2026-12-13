@@ -22,6 +22,7 @@ import pytest
 
 from fitcv_cp import sqlite_store
 from fitcv_cp.app import create_app
+from fitcv_cp.backend_runtime import set_backend_runtime
 from fitcv_cp.models import PipelineRun, RunEvent, RunStatus
 from fitcv_cp.orchestrator import RunSubmission
 from fitcv_cp.retry_settings import RetrySettings
@@ -31,8 +32,25 @@ from fitcv_cp.run_artifact_contracts import run_attempt_payload_v1
 def _app() -> object:
     return create_app(redis_url="redis://localhost:6379/0")
 
+
+def _initialize_test_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_backend_runtime(None)
+    database_path = tmp_path / "fitcv.sqlite3"
+    monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(database_path))
+    sqlite_store.initialize_control_plane_database(
+        database_path,
+        tmp_path / "missing-candidate-profile.yaml",
+    )
+
+
 def _seed_failed_local_run(tmp_path: Path, monkeypatch) -> tuple[PipelineRun, datetime.datetime]:
-    monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(tmp_path / "fitcv.sqlite3"))
+    set_backend_runtime(None)
+    database_path = tmp_path / "fitcv.sqlite3"
+    monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(database_path))
+    sqlite_store.initialize_control_plane_database(
+        database_path,
+        tmp_path / "missing-candidate-profile.yaml",
+    )
     now = datetime.datetime.now(datetime.timezone.utc)
     run = PipelineRun(
         run_id="retry-local-run",
@@ -96,7 +114,11 @@ def _seed_failed_local_run(tmp_path: Path, monkeypatch) -> tuple[PipelineRun, da
     return run, finished_at
 
 
-def test_admin_retry_run_rejects_when_max_attempts_exhausted() -> None:
+def test_admin_retry_run_rejects_when_max_attempts_exhausted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _initialize_test_database(tmp_path, monkeypatch)
     now = datetime.datetime.now(datetime.timezone.utc)
     run = PipelineRun(
         run_id="r1",
@@ -145,7 +167,11 @@ def test_admin_retry_run_rejects_when_max_attempts_exhausted() -> None:
     assert resp.status_code == 409
 
 
-def test_admin_retry_run_enqueues_when_under_cap() -> None:
+def test_admin_retry_run_enqueues_when_under_cap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _initialize_test_database(tmp_path, monkeypatch)
     now = datetime.datetime.now(datetime.timezone.utc)
     run = PipelineRun(
         run_id="r1",

@@ -1128,4 +1128,66 @@ it("guards against invalid or object page parameter serialization in fetchRunJob
     expect(markup).toContain("Enriching job batch");
   });
 
+  it("preserves valid job_result_revision in fetchRun and fetchRunJobs and rejects malformed run revision", async () => {
+    vi.spyOn(apiClient, "get")
+      .mockResolvedValueOnce({
+        data: {
+          data: {
+            run_id: "run-rev-0",
+            run_name: "Revision Zero Run",
+            job_result_revision: 0,
+            backend_status: "running",
+            display_status: "Running",
+            created_at: "2026-12-01T10:00:00Z",
+            counts: { total: 1, passed: 0, rejected: 0, skipped: 0, cvs_generated: 0 },
+            progress: { completed: 0, total: 5 },
+            capabilities: { inspect: true, cancel: true, archive: false, unarchive: false, delete: false, export: false },
+          },
+        },
+        status: 200,
+      } as any)
+      .mockResolvedValueOnce({
+        data: {
+          data: [{ run_job_id: "rj-1", job_id: "j-1", title: "ML Engineer", company: "Acme", current_stage_id: "ranking", status: "passed", result_bucket: "passed" }],
+          page: { number: 1, size: 10, total_items: 1, total_pages: 1 },
+          meta: {
+            run_id: "run-rev-0",
+            stage: "ranking",
+            result_bucket: "all",
+            search: "",
+            total_evaluated: 1,
+            passed: 1,
+            rejected: 0,
+            skipped: 0,
+            job_result_revision: 4,
+          },
+        },
+        status: 200,
+      } as any)
+      .mockResolvedValueOnce({
+        data: {
+          data: {
+            run_id: "run-rev-bad",
+            run_name: "Bad Revision Run",
+            job_result_revision: -1,
+            backend_status: "running",
+            display_status: "Running",
+            created_at: "2026-12-01T10:00:00Z",
+            counts: { total: 1, passed: 0, rejected: 0, skipped: 0, cvs_generated: 0 },
+            progress: { completed: 0, total: 5 },
+            capabilities: { inspect: true, cancel: true, archive: false, unarchive: false, delete: false, export: false },
+          },
+        },
+        status: 200,
+      } as any);
+
+    const runRes = await fetchRun("run-rev-0");
+    expect(runRes.job_result_revision).toBe(0);
+
+    const jobsRes = await fetchRunJobs("run-rev-0");
+    expect(jobsRes.meta?.job_result_revision).toBe(4);
+
+    await expect(fetchRun("run-rev-bad")).rejects.toThrow("Invalid run details response.");
+  });
+
 });

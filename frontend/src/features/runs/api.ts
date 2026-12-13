@@ -200,6 +200,14 @@ export function validateRunDetailPayload(
   ) {
     throw new Error("Invalid run details response.");
   }
+  if (
+    candidate.job_result_revision !== undefined &&
+    (typeof candidate.job_result_revision !== "number" ||
+      !Number.isInteger(candidate.job_result_revision) ||
+      candidate.job_result_revision < 0)
+  ) {
+    throw new Error("Invalid run details response.");
+  }
   return candidate as unknown as PipelineRunResource;
 }
 

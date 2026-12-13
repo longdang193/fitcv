@@ -12252,6 +12252,7 @@ def create_app(
                 "search": search,
                 "sort": sort,
                 "total_evaluated": int(result.get("total_evaluated") or 0),
+                "job_result_revision": int(result.get("job_result_revision") or 0),
                 "cv_outcomes": dict(result.get("cv_outcomes") or {}),
                 "passed": int(result.get("passed") or 0),
                 "rejected": int(result.get("rejected") or 0),

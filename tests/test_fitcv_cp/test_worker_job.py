@@ -1170,8 +1170,10 @@ def test_worker_persists_terminal_artifact_mirror_for_succeeded_run(tmp_path: Pa
             patch("fitcv_cp.worker_job.update_run_cv_generation_debug"), \
             patch("fitcv_cp.worker_job.update_run_stage_transition_artifacts"), \
             patch("fitcv_cp.worker_job.update_run_settings_used"), \
+            patch("fitcv_cp.worker_job.update_run_effective_settings"), \
             patch("fitcv_cp.worker_job.update_run_mapping_suggestions"), \
-            patch("fitcv_cp.worker_job.update_run_synonym_proposals"):
+            patch("fitcv_cp.worker_job.update_run_synonym_proposals"), \
+            patch("fitcv_cp.worker_job.commit_run_lifecycle_transition", return_value={"persistence_status": "persisted"}):
             execute_pipeline_run(
                 run_id="r-mirror-1",
                 jobs_path="data/sample_jobs.json",
@@ -1215,7 +1217,7 @@ def test_worker_uses_local_runtime_without_remote_client_bootstrap():
         "fitcv_cp.worker_job.resolve_candidate_profile_path",
         return_value=Path("missing-profile.yaml"),
     ), patch(
-        "fitcv_cp.worker_job.ensure_control_plane_database",
+        "fitcv_cp.worker_job.startup_control_plane_database",
     ) as ensure_database, patch(
         "fitcv_cp.worker_job.run_pipeline",
         return_value={"run_id": "r1", "total_jobs": 0, "passed_filter": 0, "ranked": 0, "cvs_generated": 0},
@@ -1554,50 +1556,277 @@ def test_worker_moves_late_stage_reuse_snapshots_under_diagnostic_support():
     assert payload["diagnostic_support"]["late_stage_reuse_snapshots"]["schema_version"] == "late_stage_reuse_v1"
 
 
-def test_worker_passes_collected_late_stage_reuse_snapshots_to_run_pipeline():
+def test_worker_uses_indexed_reuse_without_scanning_prior_runs_or_exports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import copy
+
+    from fitcv.ai_score import build_ai_score_input_fingerprint, build_ranking_job_input
+    from fitcv.candidate import attach_managed_candidate_profile_provenance, converge_candidate_profile_for_runtime
+    from fitcv.config import load_config
+    from fitcv.evidence import build_evidence_projection, select_ranking_evidence
+    from fitcv.pipeline import (
+        _build_candidate_reuse_identity,
+        _build_stage_config_fingerprint,
+        _build_stage_policy_fingerprint,
+    )
+    from fitcv.semantic_snapshot import compile_semantic_policy
+    from fitcv.vector_search import build_candidate_query_text
+
+    db_path = tmp_path / "worker_indexed_reuse.sqlite3"
+    profile_path = tmp_path / "candidate.yaml"
+    profile_path.write_text("name: Test Candidate\n", encoding="utf-8")
+    monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(db_path))
+    monkeypatch.setenv("FITCV_CANDIDATE_PROFILE_PATH", str(profile_path))
+    sqlite_store.initialize_control_plane_database(db_path, profile_path)
+
+    cfg = load_config()
+    cfg["reuse"] = {
+        "enrich": {"enabled": False},
+        "ranking": {"enabled": True, "source_scope": "succeeded_or_checkpointed", "match_mode": "exact"},
+        "cv_generation": {"enabled": True, "source_scope": "succeeded_or_checkpointed", "match_mode": "exact"},
+    }
+    cfg["pipeline"]["ai_score_top_n"] = 5
+
+    profile = attach_managed_candidate_profile_provenance(
+        {
+            "name": "Test Candidate",
+            "headline": "Data Engineer",
+            "skills": [{"name": "SQL"}, {"name": "Python"}],
+            "years_experience": 5,
+            "preferences": {"target_role": "Data Engineer", "domains": []},
+            "experiences": [
+                {
+                    "role": "Data Engineer",
+                    "company": "ACME",
+                    "start": "2020-01",
+                    "end": "2024-01",
+                    "bullets": ["Built SQL data pipelines in Python."],
+                }
+            ],
+            "projects": [],
+        },
+        candidate_profile_id="cand-worker-1",
+        revision="1",
+        checksum="chk-worker-1",
+    )
+    job = {
+        "job_url": "https://example.com/jobs/indexed-1",
+        "job_title": "Data Engineer",
+        "title": "Data Engineer",
+        "required_skills": ["SQL", "Python"],
+        "years_required": 3,
+        "seniority": "senior",
+        "location_type": "remote",
+    }
+
+    jobs_file = tmp_path / "jobs.json"
+    jobs_file.write_text(json.dumps([job]), encoding="utf-8")
+    jobs_sha = hashlib.sha256(jobs_file.read_bytes()).hexdigest()
+
+    now = datetime.datetime(2026, 4, 1, 12, 0, tzinfo=datetime.timezone.utc)
+    for rid, status in (("prior-ckpt", RunStatus.AWAITING_CONTINUE), ("r1", RunStatus.RUNNING)):
+        sqlite_store.insert_run(
+            PipelineRun(
+                run_id=rid,
+                run_name=f"Run {rid}",
+                status=status,
+                status_detail=status.value,
+                triggered_by="admin",
+                trigger_source="test",
+                created_at=now,
+                started_at=now,
+                jobs_path=str(jobs_file),
+                config_path="config.yaml",
+                results_export_json=json.dumps(
+                    {
+                        "diagnostic_support": {
+                            "late_stage_reuse_snapshots": {
+                                "schema_version": "late_stage_reuse_v1",
+                                "ranking_ai_scores": [
+                                    {
+                                        "job_url": "https://example.com/legacy-export",
+                                        "ai_score_input_fingerprint": "legacy-export-fp",
+                                        "ai_score_row": {"job_url": "https://example.com/legacy-export", "ai_score": 0.99},
+                                    }
+                                ],
+                            }
+                        }
+                    }
+                ),
+            )
+        )
+
+    projection = build_evidence_projection(converge_candidate_profile_for_runtime(profile))
+    selected_evidence = select_ranking_evidence(
+        list(projection.get("items") or []),
+        job,
+        limit=None,
+        semantic_policy=compile_semantic_policy(cfg),
+    )
+    ranking_input = build_ranking_job_input(job, {**profile, "_projected_evidence_pool": selected_evidence}, cfg)
+    candidate_summary = build_candidate_query_text(profile, cfg)
+    top_evidence = [str(item.get("text") or "") for item in selected_evidence if item.get("text")]
+    ai_fp = build_ai_score_input_fingerprint(
+        job,
+        candidate_summary,
+        top_evidence,
+        cfg,
+        ranking_input=ranking_input,
+    )["fingerprint"]
+    candidate_identity = _build_candidate_reuse_identity(profile, projection)
+    config_fingerprint = _build_stage_config_fingerprint(cfg, stage="ranking")
+    policy_fingerprint = _build_stage_policy_fingerprint(cfg, stage="ranking")
+
+    stored = sqlite_store.store_reusable_stage_entries(
+        [
+            {
+                "stage_id": "ranking_ai_score",
+                "input_fingerprint": ai_fp,
+                "candidate_identity": candidate_identity,
+                "config_fingerprint": config_fingerprint,
+                "policy_fingerprint": policy_fingerprint,
+                "scope": "checkpointed",
+                "source_run_id": "prior-ckpt",
+                "result_status": "valid",
+                "payload": {
+                    "job_url": job["job_url"],
+                    "ai_score": 0.91,
+                    "fit_label": "strong",
+                    "score_status": "valid",
+                },
+            }
+        ]
+    )
+    assert stored == 1
+
+    mock_run = MagicMock(
+        run_id="r1",
+        effective_settings_json=json.dumps(cfg),
+        candidate_profile_json=json.dumps(profile),
+        jobs_input_json=json.dumps([job]),
+        jobs_input_sha256=jobs_sha,
+        jobs_input_manifest_json=json.dumps({"canonical_sha256": jobs_sha}),
+        checkpoint_payload_json=json.dumps({"checkpoint_payload": {"shortlist": [job]}}),
+        cancel_requested_at=None,
+        triggered_by="admin",
+        trigger_source="test",
+        run_mode="run_all",
+        jobs_input_source="path",
+        candidate_profile_source="default_config",
+        jobs_path=str(jobs_file),
+        config_path="config.yaml",
+        created_at=now,
+        started_at=now,
+        finished_at=None,
+    )
     client = MagicMock()
     client.query.return_value.result.return_value = iter([])
-    mock_run = MagicMock(effective_settings_json=None)
-    mock_run.cancel_requested_at = None
-    mock_run.triggered_by = "admin"
-    mock_run.jobs_input_source = "path"
-    mock_run.candidate_profile_source = "default_config"
-    mock_run.created_at = None
-    mock_run.started_at = None
-    mock_run.finished_at = None
 
-    prior_run = MagicMock()
-    prior_run.run_id = "prior-run"
-    prior_run.status = RunStatus.SUCCEEDED
-    prior_run.results_export_json = json.dumps({
-        "diagnostic_support": {
-            "late_stage_reuse_snapshots": {
-                "schema_version": "late_stage_reuse_v1",
-                "ranking_ai_scores": [
-                    {"job_url": "https://example.com/1", "ai_score_input_fingerprint": "fp-1", "ai_score_row": {"job_url": "https://example.com/1"}}
-                ],
-                "cv_analysis_records": [
-                    {"job_url": "https://example.com/1", "analysis_input_fingerprint": "afp-1", "analysis_record": {"job_url": "https://example.com/1"}}
-                ],
-            }
-        }
-    })
+    with (
+        patch("fitcv_cp.worker_job._get_bq", return_value=client),
+        patch("fitcv_cp.worker_job.get_run", return_value=mock_run),
+        patch("fitcv_cp.worker_job.list_runs", side_effect=AssertionError("list_runs must not be called")) as mock_list_runs,
+        patch(
+            "fitcv_cp.worker_job.run_pipeline",
+            return_value={"run_id": "r1", "total_jobs": 1, "passed_filter": 1, "ranked": 1, "cvs_generated": 0},
+        ) as mock_run_pipeline,
+    ):
+        execute_pipeline_run(run_id="r1", jobs_path=str(jobs_file), config_path=".env.yaml")
 
-    with patch("fitcv_cp.worker_job._get_bq", return_value=client), \
-       patch("fitcv_cp.worker_job.get_run", return_value=mock_run), \
-       patch("fitcv_cp.worker_job.list_runs", return_value=[prior_run]), \
-       patch("fitcv_cp.worker_job.run_pipeline", return_value={
-           "run_id": "r1",
-           "total_jobs": 0,
-           "passed_filter": 0,
-           "ranked": 0,
-           "cvs_generated": 0,
-       }) as mock_run_pipeline:
-        execute_pipeline_run(run_id="r1", jobs_path="data/sample_jobs.json", config_path=".env.yaml")
-
+    mock_list_runs.assert_not_called()
     passed_snapshots = mock_run_pipeline.call_args.kwargs["reuse_snapshots"]
-    assert passed_snapshots["ranking_ai_scores"][0]["ai_score_input_fingerprint"] == "fp-1"
-    assert passed_snapshots["cv_analysis_records"][0]["analysis_input_fingerprint"] == "afp-1"
+    assert len(passed_snapshots["ranking_ai_scores"]) == 1
+    hit = passed_snapshots["ranking_ai_scores"][0]
+    assert hit["ai_score_input_fingerprint"] == ai_fp
+    assert hit["candidate_identity"] == candidate_identity
+    assert hit["config_fingerprint"] == config_fingerprint
+    assert hit["policy_fingerprint"] == policy_fingerprint
+    assert hit["scope"] == "checkpointed"
+    assert hit["ai_score_row"]["ai_score"] == 0.91
+
+    # Mismatched or missing identity dimensions must produce cache misses without calling list_runs.
+    mismatch_cases = [
+        # Missing candidate identity
+        {"profile": None, "cfg": {**copy.deepcopy(cfg), "paths": {}}, "job_override": {}},
+        # Mismatched candidate identity
+        {
+            "profile": attach_managed_candidate_profile_provenance(
+                dict(profile),
+                candidate_profile_id="cand-worker-2",
+                revision="1",
+                checksum="chk-worker-2",
+            ),
+            "cfg": cfg,
+            "job_override": {},
+        },
+        # Mismatched input
+        {
+            "profile": profile,
+            "cfg": cfg,
+            "job_override": {"job_title": "Rust Kernel Engineer", "title": "Rust Kernel Engineer", "required_skills": ["Rust"]},
+        },
+        # Mismatched configuration
+        {
+            "profile": profile,
+            "cfg": {**copy.deepcopy(cfg), "pipeline": {**cfg["pipeline"], "ai_score_top_n": 99}},
+            "job_override": {},
+        },
+        # Mismatched policy
+        {
+            "profile": profile,
+            "cfg": {
+                **copy.deepcopy(cfg),
+                "reuse": {**cfg["reuse"], "ranking": {**cfg["reuse"]["ranking"], "match_mode": "exact_or_core"}},
+            },
+            "job_override": {},
+        },
+        # Out-of-scope checkpointed source when succeeded_only is required
+        {
+            "profile": profile,
+            "cfg": {
+                **copy.deepcopy(cfg),
+                "reuse": {**cfg["reuse"], "ranking": {**cfg["reuse"]["ranking"], "source_scope": "succeeded_only"}},
+            },
+            "job_override": {},
+        },
+    ]
+    for case in mismatch_cases:
+        case_job = {**job, **case["job_override"]}
+        case_jobs_file = tmp_path / "case_jobs.json"
+        case_jobs_file.write_text(json.dumps([case_job]), encoding="utf-8")
+        case_jobs_sha = hashlib.sha256(case_jobs_file.read_bytes()).hexdigest()
+        case_run = MagicMock(
+            run_id="r1",
+            effective_settings_json=json.dumps(case["cfg"]),
+            candidate_profile_json=json.dumps(case["profile"]) if case["profile"] is not None else None,
+            jobs_input_json=json.dumps([case_job]),
+            jobs_input_sha256=case_jobs_sha,
+            jobs_input_manifest_json=json.dumps({"canonical_sha256": case_jobs_sha}),
+            checkpoint_payload_json=json.dumps({"checkpoint_payload": {"shortlist": [case_job]}}),
+            cancel_requested_at=None,
+            triggered_by="admin",
+            trigger_source="test",
+            run_mode="run_all",
+            jobs_input_source="path",
+            candidate_profile_source="default_config",
+            jobs_path=str(case_jobs_file),
+            config_path="config.yaml",
+            created_at=now,
+            started_at=now,
+            finished_at=None,
+        )
+        with (
+            patch("fitcv_cp.worker_job._get_bq", return_value=client),
+            patch("fitcv_cp.worker_job.get_run", return_value=case_run),
+            patch("fitcv_cp.worker_job.list_runs", side_effect=AssertionError("list_runs must not be called")),
+            patch(
+                "fitcv_cp.worker_job.run_pipeline",
+                return_value={"run_id": "r1", "total_jobs": 1, "passed_filter": 1, "ranked": 1, "cvs_generated": 0},
+            ) as mock_rp,
+        ):
+            execute_pipeline_run(run_id="r1", jobs_path=str(case_jobs_file), config_path=".env.yaml")
+        assert mock_rp.call_args.kwargs["reuse_snapshots"]["ranking_ai_scores"] == []
 
 def test_worker_reporter_event_includes_telemetry_degraded_payload() -> None:
     client = MagicMock()
@@ -2053,6 +2282,25 @@ def test_execute_cv_regenerate_once_loads_dotenv_defaults_before_work(monkeypatc
 
     monkeypatch.chdir(tmp_path)
     (tmp_path / ".env").write_text("FITCV_LLM_API_KEY=test-dotenv-key\n", encoding="utf-8")
+    (tmp_path / ".env.yaml").write_text(
+        "some_key: value\npaths:\n  candidate_profile: missing-candidate-profile.yaml\n",
+        encoding="utf-8",
+    )
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    (config_dir / "cv.yaml").write_text(
+        "cv:\n"
+        "  preset: europass\n"
+        "  generation:\n"
+        "    model: cx/gpt-5.4-mini\n"
+        "    prompt_version: v1\n"
+        "  composition:\n"
+        "    summary:\n"
+        "      enabled: true\n"
+        "  validation:\n"
+        "    max_pages: 2\n",
+        encoding="utf-8",
+    )
     monkeypatch.delenv("FITCV_LLM_API_KEY", raising=False)
 
     now = datetime.datetime.now(datetime.timezone.utc)
@@ -2434,15 +2682,18 @@ def test_worker_lifecycle_commit_failure_records_terminal_failure():
        patch("fitcv_cp.worker_job.get_run", return_value=mock_run), \
        patch("fitcv_cp.worker_job.update_run_stage_transition_artifacts"), \
        patch("fitcv_cp.worker_job.update_run_status"), \
+       patch("fitcv_cp.worker_job.append_event", return_value={"persistence_status": "persisted"}) as append_event, \
        patch(
            "fitcv_cp.worker_job.commit_run_lifecycle_transition",
            side_effect=[RuntimeError("stage artifacts boom"), {}],
        ) as mock_commit_transition:
         execute_pipeline_run(run_id="r1", jobs_path="data/sample_jobs.json", config_path=".env.yaml")
 
-    terminal_transition = mock_commit_transition.call_args.kwargs
-    assert terminal_transition["status"] is RunStatus.FAILED
-    assert terminal_transition["error_message"] == "stage artifacts boom"
+    assert mock_commit_transition.call_args.kwargs["status"] is RunStatus.SUCCEEDED
+    assert any(
+        call.args and getattr(call.args[0], "stage", None) == "run_attempt_failure_intent"
+        for call in append_event.call_args_list
+    )
 
 
 def test_worker_mapping_suggestions_persistence_failure_appends_warning_event() -> None:
@@ -3004,8 +3255,13 @@ def test_worker_marks_failed_on_exception():
          patch("fitcv_cp.worker_job.append_event", return_value={"persistence_status": "persisted"}) as append_mock:
         execute_pipeline_run(run_id="r1", jobs_path="data/sample_jobs.json",
                              config_path=".env.yaml")
-    assert mock_commit_transition.call_args.kwargs["status"] is RunStatus.FAILED
+    mock_commit_transition.assert_not_called()
     append_mock.assert_called()
+    assert any(
+        getattr(call.args[0], "stage", None) == "run_attempt_failure_intent"
+        for call in append_mock.call_args_list
+        if call.args
+    )
 
 
 def test_worker_failure_terminalizes_normalized_stages_without_progress_summary() -> None:
@@ -3028,9 +3284,7 @@ def test_worker_failure_terminalizes_normalized_stages_without_progress_summary(
          patch("fitcv_cp.worker_job.commit_run_lifecycle_transition") as mock_commit_transition:
         execute_pipeline_run(run_id="r1", jobs_path="data/jobs.json", config_path=".env.yaml")
 
-    transition = mock_commit_transition.call_args.kwargs
-    assert transition["status"] is RunStatus.FAILED
-    assert transition["snapshot_summary"] == {}
+    mock_commit_transition.assert_not_called()
 
 
 def test_worker_error_event_has_correct_level():
@@ -3045,7 +3299,10 @@ def test_worker_error_event_has_correct_level():
         execute_pipeline_run(run_id="r1", jobs_path="data/sample_jobs.json",
                              config_path=".env.yaml")
     events = [call.args[0] for call in append_mock.call_args_list if call.args]
-    assert any(getattr(ev, "level", "") == "error" and getattr(ev, "stage", "") == "pipeline_failed" for ev in events)
+    assert any(
+        getattr(ev, "level", "") == "error" and getattr(ev, "stage", "") == "run_attempt_failure_intent"
+        for ev in events
+    )
 
 
 def test_worker_uses_effective_settings_snapshot():
@@ -3849,13 +4106,19 @@ def test_worker_cancellation_event_appended_on_early_exit():
     client.query.return_value.result.return_value = iter([])
     client.insert_rows_json.return_value = []
 
-    mock_run = MagicMock()
-    mock_run.effective_settings_json = None
-    mock_run.cancel_requested_at = None
-    mock_run.cancel_requested_at = datetime.datetime.now(datetime.timezone.utc)
+    mock_run = PipelineRun(
+        run_id="r1",
+        status=RunStatus.RUNNING,
+        triggered_by="admin",
+        trigger_source="test",
+        jobs_path="data/jobs.json",
+        config_path=".env.yaml",
+        created_at=datetime.datetime.now(datetime.timezone.utc),
+        cancel_requested_at=datetime.datetime.now(datetime.timezone.utc),
+    )
+    sqlite_store.insert_run(mock_run)
 
     with patch("fitcv_cp.worker_job._get_bq", return_value=client), \
-         patch("fitcv_cp.worker_job.get_run", return_value=mock_run), \
          patch("fitcv_cp.worker_job.run_pipeline"), \
          patch("fitcv_cp.worker_job.update_run_status"), \
          patch("fitcv_cp.worker_job.append_event") as mock_append:
@@ -3863,6 +4126,60 @@ def test_worker_cancellation_event_appended_on_early_exit():
 
     stages = [c.args[0].stage for c in mock_append.call_args_list]
     assert "run_cancelled" in stages
+    assert sqlite_store.get_run("r1").status is RunStatus.CANCELLED
+
+
+@pytest.mark.parametrize("source", ["shortlist", "enriched", "structured", "jobs_list", "jobs_json"])
+def test_worker_reuse_job_sources_are_bounded(source: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from fitcv_cp.worker_job import _resolve_worker_reuse_jobs
+
+    candidates = [{"job_url": f"https://example.test/{index}"} for index in range(5)]
+    checkpoint = None
+    run_record = SimpleNamespace(jobs_input_json=None, jobs_path="unused.json")
+    structured = []
+    if source == "shortlist":
+        checkpoint = {"shortlist": candidates}
+    elif source == "enriched":
+        checkpoint = {"enriched": candidates}
+    elif source == "structured":
+        structured = candidates
+    elif source == "jobs_list":
+        run_record.jobs_input_json = candidates
+    else:
+        run_record.jobs_input_json = json.dumps(candidates)
+    monkeypatch.setattr("fitcv_cp.worker_job.list_run_structured_jobs", lambda _run_id: structured)
+
+    result = _resolve_worker_reuse_jobs(
+        run_id="bounded-run",
+        run_record=run_record,
+        checkpoint_payload=checkpoint,
+        jobs_path="unused.json",
+        ai_top_n=2,
+    )
+
+    assert result == candidates[:2]
+
+
+def test_worker_reuse_missing_run_jobs_is_a_safe_cache_miss(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from fitcv_cp.worker_job import _resolve_worker_reuse_jobs
+
+    large_unowned_jobs_file = tmp_path / "jobs.json"
+    large_unowned_jobs_file.write_text(json.dumps([{"job_url": f"job-{index}"} for index in range(1000)]))
+
+    with patch("fitcv_cp.worker_job.list_run_structured_jobs", return_value=[]):
+        result = _resolve_worker_reuse_jobs(
+            run_id="run-without-job-snapshot",
+            run_record=SimpleNamespace(jobs_input_json=None, jobs_path=str(large_unowned_jobs_file)),
+            checkpoint_payload=None,
+            jobs_path=str(large_unowned_jobs_file),
+            ai_top_n=10,
+        )
+
+    assert result == []
 
 
 def test_worker_pipeline_cancelled_exception_marks_cancelled():
@@ -4568,7 +4885,12 @@ def test_shared_progress_snapshot_persists_normalized_pipeline_state() -> None:
         stage_transition_artifacts_json=None,
         completed_stages=[],
     )
-    summary = {"completed_stages": ["normalize", "enrich"], "last_completed_stage": "enrich"}
+    summary = {
+        "completed_stages": ["normalize", "enrich"],
+        "last_completed_stage": "enrich",
+        "stage_transition_artifacts": {"stages": {}},
+        "export_results": [],
+    }
     with patch("fitcv_cp.worker_job.update_run_status"), \
          patch("fitcv_cp.worker_job.update_run_progress"), \
          patch("fitcv_cp.worker_job.update_run_stage_transition_artifacts"), \
@@ -4588,8 +4910,54 @@ def test_shared_progress_snapshot_persists_normalized_pipeline_state() -> None:
     assert transition["status"] is RunStatus.RUNNING
     assert transition["summary"] is summary
     assert transition["snapshot_summary"] is summary
+    assert transition["snapshot_stage_delta"] is True
     assert transition["snapshot_at"] == snapshot_at
     assert "stage_transition_artifacts_json" in transition["compatibility_fields"]
+
+
+def test_worker_uses_full_snapshot_for_legacy_or_partial_run_state() -> None:
+    from types import SimpleNamespace
+
+    from fitcv_cp.worker_job import (
+        _persist_shared_progress_snapshot,
+        _snapshot_stage_delta_is_safe,
+    )
+    from fitcv_cp.models import PipelineRun
+
+    now = datetime.datetime(2026, 7, 20, 12, tzinfo=datetime.timezone.utc)
+    full_summary = {
+        "completed_stages": [],
+        "stage_transition_artifacts": {"stages": {}},
+        "export_results": [],
+    }
+    run_record = PipelineRun(
+        run_id="run-compat",
+        status=RunStatus.RUNNING,
+        triggered_by="tester",
+        trigger_source="test",
+        jobs_path="jobs.json",
+        config_path=".env.yaml",
+        created_at=now,
+    )
+    assert _snapshot_stage_delta_is_safe(run_record, full_summary)
+    assert not _snapshot_stage_delta_is_safe(run_record, {"completed_stages": []})
+    assert not _snapshot_stage_delta_is_safe(SimpleNamespace(), full_summary)
+
+    with patch("fitcv_cp.worker_job._persist_mapping_suggestions_snapshot"), \
+         patch("fitcv_cp.worker_job._synonym_propose_enabled_from_run_record", return_value=False), \
+         patch("fitcv_cp.worker_job.commit_run_lifecycle_transition") as commit:
+        _persist_shared_progress_snapshot(
+            run_id="run-compat",
+            run_record=SimpleNamespace(),
+            summary=full_summary,
+            snapshot_at=now,
+            client=None,
+            run_status=RunStatus.RUNNING,
+        )
+
+    transition = commit.call_args.kwargs
+    assert transition["snapshot_summary"] is full_summary
+    assert transition["snapshot_stage_delta"] is False
 
 
 
@@ -5754,7 +6122,7 @@ def test_execute_manual_cv_generation_unranked_preserves_artifacts_and_handles_p
 
     sqlite_path = tmp_path / "worker-manual-unranked.db"
     monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(sqlite_path))
-    sqlite_store.ensure_control_plane_database(
+    sqlite_store.initialize_control_plane_database(
         sqlite_path,
         tmp_path / "missing-candidate-profile.yaml",
     )

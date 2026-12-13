@@ -2035,3 +2035,126 @@ def test_apply_runtime_synonym_overlay_recompiles_semantic_policy() -> None:
         "gcp": "google cloud",
         "k8s": "kubernetes",
     }
+
+
+def test_llm_provider_max_in_flight_precedence_and_fallbacks() -> None:
+    accessor = config_module.get_llm_provider_max_in_flight
+    default_limit = config_module.DEFAULT_LLM_PROVIDER_MAX_IN_FLIGHT
+
+    assert default_limit == 8
+    assert accessor(None, provider="openai") == 8
+    assert accessor({}, provider="openai") == 8
+    assert accessor({"llm_runtime": {"max_in_flight": 5}}, provider="openai") == 5
+    assert (
+        accessor(
+            {
+                "llm_runtime": {"max_in_flight": 5},
+                "control_plane": {"providers": {"openai": {"max_in_flight": 3}}},
+            },
+            provider="openai",
+            provider_default="3",
+        )
+        == 3
+    )
+    assert (
+        accessor(
+            {
+                "llm_runtime": {
+                    "max_in_flight": 5,
+                    "providers": {"openai": {"max_in_flight": 4}},
+                }
+            },
+            provider="openai",
+            provider_default="3",
+        )
+        == 4
+    )
+    assert (
+        accessor(
+            {
+                "llm_runtime": {
+                    "max_in_flight": 5,
+                    "provider_max_in_flight": {"OpenAI": 2},
+                    "providers": {"openai": {"max_in_flight": 4}},
+                }
+            },
+            provider="openai",
+            provider_default="3",
+        )
+        == 2
+    )
+    for invalid in (0, -2, True, False, "bad", "1.5", 1.5, float("inf"), float("nan")):
+        assert (
+            accessor(
+                {"llm_runtime": {"provider_max_in_flight": {"openai": invalid}, "max_in_flight": invalid}},
+                provider="openai",
+            )
+            == 8
+        )
+
+
+def test_validate_local_controller_overlay_accepts_and_validates_provider_max_in_flight() -> None:
+    normalized = validate_local_controller_overlay(
+        {
+            "version": 1,
+            "providers": {
+                "openai_compatible": {"max_in_flight": 3},
+            },
+        }
+    )
+    assert normalized["providers"]["openai_compatible"]["max_in_flight"] == 3
+
+    for invalid in (0, -1, True, 1.5, "abc"):
+        with pytest.raises(ValueError, match="max_in_flight"):
+            validate_local_controller_overlay(
+                {
+                    "version": 1,
+                    "providers": {"openai_compatible": {"max_in_flight": invalid}},
+                }
+            )
+
+
+def test_load_control_plane_config_and_routing_part_carry_provider_max_in_flight(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "config" / "runtime").mkdir(parents=True)
+    cp_path = tmp_path / "config" / "runtime" / "control_plane.yaml"
+    cp_path.write_text(
+        "control_plane:\n"
+        "  data_backend:\n"
+        "    type: sqlite\n"
+        "    sqlite:\n"
+        f"      path: {tmp_path / 'cp.sqlite3'}\n"
+        "  providers:\n"
+        "    openai_compatible:\n"
+        "      base_url: https://example.test/v1\n"
+        "      auth_mode: required\n"
+        "      wire_api: responses\n"
+        "      timeout_seconds: 30\n"
+        "      max_in_flight: 3\n"
+        "  model_routing:\n"
+        "    parts:\n"
+        "      candidate_profile_base_mapping: {provider: openai_compatible, model: m}\n"
+        "      candidate_profile_derived_claims: {provider: openai_compatible, model: m}\n"
+        "      enrich_extraction: {provider: openai_compatible, model: m}\n"
+        "      ranking_ai_score: {provider: openai_compatible, model: m}\n"
+        "      cv_generation_structured_write: {provider: openai_compatible, model: m}\n"
+        "      synonym_triage_recommendation: {provider: openai_compatible, model: m}\n"
+        "  fitcv_cp:\n"
+        "    retry:\n"
+        "      maximum_attempts: 1\n"
+        "      initial_backoff_seconds: 1\n"
+        "      lease_seconds: 900\n"
+        "      reconciler_interval_seconds: 30\n"
+        "      error_detail_limit: 2048\n",
+        encoding="utf-8",
+    )
+
+    routed = resolve_model_routing_part("ranking_ai_score")
+    assert routed["max_in_flight"] == "3"
+
+    cp_path.write_text(cp_path.read_text(encoding="utf-8").replace("max_in_flight: 3", "max_in_flight: 0"), encoding="utf-8")
+    with pytest.raises(ValueError, match="max_in_flight"):
+        load_control_plane_config(cp_path)

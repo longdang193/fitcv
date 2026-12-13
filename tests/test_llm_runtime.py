@@ -1143,3 +1143,388 @@ def test_execute_llm_task_zero_interval_and_routing_failure_do_not_reserve_slots
     assert failed.failure.stage == "routing"
     assert failed.failure.code == "credentials_missing"
     assert getattr(runtime_module, "_NEXT_REQUEST_START_BY_PROVIDER", {}) == {}
+
+
+def test_execute_llm_task_bounds_per_provider_in_flight_requests() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    pool = LlmTransportPool()
+    route = replace(_route(), provider="openai_compatible", max_in_flight=2)
+    lock = threading.Lock()
+    active = 0
+    peak = 0
+    first_two_entered = threading.Barrier(2, timeout=2.0)
+    release_first_two = threading.Event()
+    call_index = 0
+
+    def adapter(request: LlmTaskRequest, resolved: LlmRouting, api_key: str) -> LlmAdapterResponse:
+        nonlocal active, peak, call_index
+        with lock:
+            active += 1
+            peak = max(peak, active)
+            my_idx = call_index
+            call_index += 1
+        try:
+            if my_idx < 2:
+                first_two_entered.wait()
+                assert release_first_two.wait(timeout=2.0)
+            return _response()
+        finally:
+            with lock:
+                active -= 1
+
+    with (
+        patch("fitcv.llm_runtime.resolve_llm_api_key", return_value="secret"),
+        ThreadPoolExecutor(max_workers=6) as executor,
+    ):
+        futures = [
+            executor.submit(
+                execute_llm_task,
+                _request(),
+                parser=lambda response: json.loads(response.raw_text),
+                validator=lambda value: LlmValidationResult(valid=True, errors=[], details={}),
+                adapter=adapter,
+                resolved_route=route,
+                transport_pool=pool,
+            )
+            for _ in range(6)
+        ]
+        # Give remaining 4 threads a brief chance to collide if unbounded before releasing first two.
+        threading.Event().wait(0.05)
+        release_first_two.set()
+        results = [future.result(timeout=5.0) for future in futures]
+
+    assert all(res.status == "succeeded" for res in results)
+    assert peak == 2
+    assert pool.in_flight_count("openai_compatible") == 0
+    pool.close()
+
+
+def test_execute_llm_task_composes_provider_limit_with_transport_pool_lease() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    class Response:
+        headers: dict[str, str] = {}
+
+        def raise_for_status(self) -> None:
+            return
+
+        def json(self) -> dict[str, str]:
+            return {"output_text": '{"value": 7}'}
+
+    lock = threading.Lock()
+    active_posts = 0
+    peak_posts = 0
+
+    class Client:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+            self.calls = 0
+            self.closed = False
+
+        def post(self, *_args: Any, **_kwargs: Any) -> Response:
+            nonlocal active_posts, peak_posts
+            with lock:
+                active_posts += 1
+                peak_posts = max(peak_posts, active_posts)
+                self.calls += 1
+            try:
+                threading.Event().wait(0.02)
+                return Response()
+            finally:
+                with lock:
+                    active_posts -= 1
+
+        def close(self) -> None:
+            self.closed = True
+
+    clients: list[Client] = []
+
+    def factory(**kwargs: Any) -> Client:
+        client = Client(**kwargs)
+        clients.append(client)
+        return client
+
+    pool = LlmTransportPool(client_factory=factory)
+    route = replace(_route(), provider="openai_compatible", max_in_flight=1)
+
+    with (
+        patch("fitcv.llm_runtime.resolve_llm_api_key", return_value="secret"),
+        ThreadPoolExecutor(max_workers=3) as executor,
+    ):
+        results = list(
+            executor.map(
+                lambda _: execute_llm_task(
+                    _request(),
+                    parser=lambda response: json.loads(response.raw_text),
+                    validator=lambda value: LlmValidationResult(valid=True, errors=[], details={}),
+                    resolved_route=route,
+                    transport_pool=pool,
+                ),
+                range(3),
+            )
+        )
+
+    assert all(res.status == "succeeded" for res in results)
+    assert peak_posts == 1
+    assert len(clients) == 1
+    assert clients[0].calls == 3
+    assert pool.in_flight_count() == 0
+    pool.close()
+    assert clients[0].closed
+
+
+def test_execute_llm_task_avoids_head_of_line_blocking_across_providers() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    pool = LlmTransportPool()
+    slow_route = replace(_route(), provider="openai", max_in_flight=1)
+    fast_route = replace(_route(), provider="anthropic", wire_api="messages", max_in_flight=2)
+    slow_entered = threading.Event()
+    release_slow = threading.Event()
+    fast_entered = threading.Barrier(2, timeout=2.0)
+
+    def adapter(request: LlmTaskRequest, resolved: LlmRouting, api_key: str) -> LlmAdapterResponse:
+        if resolved.provider == "openai":
+            slow_entered.set()
+            assert release_slow.wait(timeout=2.0)
+        else:
+            fast_entered.wait()
+        return _response()
+
+    with (
+        patch("fitcv.llm_runtime.resolve_llm_api_key", return_value="secret"),
+        ThreadPoolExecutor(max_workers=4) as executor,
+    ):
+        slow_1 = executor.submit(
+            execute_llm_task,
+            _request(),
+            parser=lambda response: json.loads(response.raw_text),
+            validator=lambda value: LlmValidationResult(valid=True, errors=[], details={}),
+            adapter=adapter,
+            resolved_route=slow_route,
+            transport_pool=pool,
+        )
+        assert slow_entered.wait(timeout=2.0)
+        slow_2 = executor.submit(
+            execute_llm_task,
+            _request(),
+            parser=lambda response: json.loads(response.raw_text),
+            validator=lambda value: LlmValidationResult(valid=True, errors=[], details={}),
+            adapter=adapter,
+            resolved_route=slow_route,
+            transport_pool=pool,
+        )
+        fast_1 = executor.submit(
+            execute_llm_task,
+            _request(),
+            parser=lambda response: json.loads(response.raw_text),
+            validator=lambda value: LlmValidationResult(valid=True, errors=[], details={}),
+            adapter=adapter,
+            resolved_route=fast_route,
+            transport_pool=pool,
+        )
+        fast_2 = executor.submit(
+            execute_llm_task,
+            _request(),
+            parser=lambda response: json.loads(response.raw_text),
+            validator=lambda value: LlmValidationResult(valid=True, errors=[], details={}),
+            adapter=adapter,
+            resolved_route=fast_route,
+            transport_pool=pool,
+        )
+        assert fast_1.result(timeout=2.0).status == "succeeded"
+        assert fast_2.result(timeout=2.0).status == "succeeded"
+        assert not slow_1.done()
+        assert not slow_2.done()
+        release_slow.set()
+        assert slow_1.result(timeout=2.0).status == "succeeded"
+        assert slow_2.result(timeout=2.0).status == "succeeded"
+
+    assert pool.in_flight_count() == 0
+    pool.close()
+
+
+def test_provider_capacity_preserves_pacing_after_waiting_for_slot(monkeypatch: pytest.MonkeyPatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from fitcv import llm_runtime as runtime_module
+
+    _reset_request_start_slots()
+    clock = _FakePacingClock()
+    monkeypatch.setattr(runtime_module, "_REQUEST_START_MONOTONIC", clock.monotonic, raising=False)
+    monkeypatch.setattr(runtime_module, "_REQUEST_START_SLEEP", clock.sleep, raising=False)
+
+    pool = LlmTransportPool()
+    route = replace(_paced_route(provider="openai_compatible", interval=1.0), max_in_flight=1)
+    starts: list[float] = []
+
+    def adapter(request: LlmTaskRequest, resolved: LlmRouting, api_key: str) -> LlmAdapterResponse:
+        starts.append(clock.current)
+        return _response()
+
+    with (
+        patch("fitcv.llm_runtime.resolve_llm_api_key", return_value="secret"),
+        ThreadPoolExecutor(max_workers=3) as executor,
+    ):
+        results = list(
+            executor.map(
+                lambda _: execute_llm_task(
+                    _request(),
+                    parser=lambda response: json.loads(response.raw_text),
+                    validator=lambda value: LlmValidationResult(valid=True, errors=[], details={}),
+                    adapter=adapter,
+                    resolved_route=route,
+                    transport_pool=pool,
+                ),
+                range(3),
+            )
+        )
+
+    assert all(res.status == "succeeded" for res in results)
+    assert sorted(starts) == [0.0, 1.0, 2.0]
+    assert pool.in_flight_count() == 0
+    pool.close()
+
+
+def test_provider_slot_releases_on_timeout_and_backoff_preserves_retry_classification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    class Response:
+        def __init__(self, status_code: int, payload: dict[str, Any]) -> None:
+            self.status_code = status_code
+            self._payload = payload
+            self.text = json.dumps(payload)
+            self.headers = {"content-type": "application/json", "x-request-id": "trace-retry"}
+
+        def json(self) -> dict[str, Any]:
+            return dict(self._payload)
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                req = httpx.Request("POST", "https://provider.example/v1/responses")
+                raise httpx.HTTPStatusError(
+                    "rate limited",
+                    request=req,
+                    response=httpx.Response(self.status_code, headers=self.headers, content=self.text, request=req),
+                )
+
+    class Client:
+        def __init__(self) -> None:
+            self.closed = False
+            self.calls = 0
+
+        def post(self, *_args: Any, **_kwargs: Any) -> Response:
+            self.calls += 1
+            if len(clients) == 1:
+                raise httpx.ReadTimeout("timed out")
+            if self.calls == 1:
+                return Response(429, {"error": {"message": "slow down"}})
+            return Response(200, {"id": "resp-ok", "output_text": '{"value": 7}'})
+
+        def close(self) -> None:
+            self.closed = True
+
+    clients: list[Client] = []
+    backoff_in_flight: list[int] = []
+
+    def factory(**_kwargs: Any) -> Client:
+        client = Client()
+        clients.append(client)
+        return client
+
+    pool = LlmTransportPool(client_factory=factory)
+    route = replace(_route(), provider="openai_compatible", max_in_flight=1)
+
+    def record_sleep(_seconds: float) -> None:
+        backoff_in_flight.append(pool.in_flight_count("openai_compatible"))
+
+    monkeypatch.setattr("fitcv.llm_runtime.time.sleep", record_sleep)
+
+    with patch("fitcv.llm_runtime.resolve_llm_api_key", return_value="secret"):
+        result = execute_llm_task(
+            _request(),
+            parser=lambda response: json.loads(response.raw_text),
+            validator=lambda value: LlmValidationResult(valid=True, errors=[], details={}),
+            resolved_route=route,
+            transport_pool=pool,
+            retry_policy={"maximum_attempts": 3, "initial_backoff_seconds": 1},
+        )
+
+    assert result.status == "succeeded"
+    assert result.provenance.attempt_count == 3
+    assert [s["code"] for s in result.attempt_summaries[:2]] == ["adapter_timeout", "adapter_http_error"]
+    assert result.attempt_summaries[0]["retryable"] is True
+    assert result.attempt_summaries[1]["retryable"] is True
+    assert result.attempt_summaries[1]["http_status"] == 429
+    assert backoff_in_flight == [0, 0]
+    assert len(clients) == 2
+    assert clients[0].closed is True
+    assert pool.in_flight_count() == 0
+    pool.close()
+    assert clients[1].closed is True
+
+
+def test_transport_pool_close_wakes_waiter_blocked_on_full_provider_slot_and_scales_limits() -> None:
+    class Client:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    clients: list[Client] = []
+
+    def factory(**kwargs: Any) -> Client:
+        client = Client(**kwargs)
+        clients.append(client)
+        return client
+
+    pool = LlmTransportPool(client_factory=factory)
+    high_route = replace(_route(), base_url="https://high.example/v1", max_in_flight=12)
+    pool.get(high_route, "secret")
+    assert clients[0].kwargs["limits"].max_connections == 12
+    assert clients[0].kwargs["limits"].max_keepalive_connections == 12
+
+    route = replace(_route(), provider="openai_compatible", max_in_flight=1)
+    entered = threading.Event()
+    release = threading.Event()
+    waiter_waiting = threading.Event()
+    waiter_errors: list[BaseException] = []
+
+    def holder() -> None:
+        with pool.lease(route, "secret"):
+            entered.set()
+            assert release.wait(timeout=2.0)
+
+    def waiter() -> None:
+        waiter_waiting.set()
+        try:
+            with pool.lease(route, "secret"):
+                pass
+        except BaseException as exc:
+            waiter_errors.append(exc)
+
+    holder_thread = threading.Thread(target=holder)
+    holder_thread.start()
+    assert entered.wait(timeout=2.0)
+
+    waiter_thread = threading.Thread(target=waiter)
+    waiter_thread.start()
+    assert waiter_waiting.wait(timeout=2.0)
+    threading.Event().wait(0.03)
+
+    pool.close()
+    waiter_thread.join(timeout=2.0)
+    assert not waiter_thread.is_alive()
+    assert len(waiter_errors) == 1
+    assert isinstance(waiter_errors[0], RuntimeError)
+    assert "scope is closed" in str(waiter_errors[0])
+
+    release.set()
+    holder_thread.join(timeout=2.0)
+    assert not holder_thread.is_alive()
+    assert all(client.closed for client in clients)
+    assert pool.in_flight_count() == 0

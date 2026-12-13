@@ -153,6 +153,7 @@ export interface IntegrityWarning {
 export interface PipelineRunResource {
   run_id: string;
   run_name: string;
+  job_result_revision?: number;
   backend_status: RunBackendStatus;
   display_status: RunDisplayStatus;
   status_detail?: string | null;
@@ -345,6 +346,7 @@ export interface RunJobsPaginationMeta {
   search: string;
   sort?: string;
   total_evaluated: number;
+  job_result_revision?: number;
   cv_outcomes?: Partial<CvOutcomeTotals> | null;
   passed: number;
   rejected: number;

@@ -13,6 +13,8 @@ lifecycle:
   - status: active
 """
 
+import contextlib
+from dataclasses import dataclass
 import datetime
 import json
 import logging
@@ -20,6 +22,7 @@ import os
 import threading
 import time
 import uuid
+from collections.abc import Iterator
 from typing import Any, Optional
 
 import httpx
@@ -117,8 +120,21 @@ def _build_langfuse_rich_io_contract(
     }
 
 
+def _langfuse_explicitly_disabled() -> bool:
+    raw = os.environ.get("FITCV_LANGFUSE_ENABLED")
+    if raw is None or not str(raw).strip():
+        return False
+    return not is_truthy_env(raw)
+
+
 def _langfuse_ingestion_enabled() -> bool:
+    if _langfuse_explicitly_disabled():
+        return False
     return is_truthy_env(os.environ.get("FITCV_LANGFUSE_RICH_IO_ENABLED"))
+
+
+def _langfuse_base_url() -> str:
+    return str(os.environ.get("FITCV_LANGFUSE_BASE_URL") or "").strip().rstrip("/")
 
 
 def _build_langfuse_ingestion_headers() -> dict[str, str] | None:
@@ -133,6 +149,26 @@ def _build_langfuse_ingestion_headers() -> dict[str, str] | None:
         "Authorization": f"Basic {token}",
         "Content-Type": "application/json",
     }
+
+
+def _langfuse_sink_configured() -> bool:
+    return (
+        _langfuse_ingestion_enabled()
+        and _build_langfuse_ingestion_headers() is not None
+        and bool(_langfuse_base_url())
+    )
+
+
+def configured_process_event_delivery_sinks() -> tuple[str, ...]:
+    """Return configured external telemetry delivery sinks for this process."""
+    if _langfuse_sink_configured():
+        return ("langfuse",)
+    return ()
+
+
+def has_configured_process_event_delivery_sink() -> bool:
+    """Return True when at least one external telemetry delivery sink is configured."""
+    return bool(configured_process_event_delivery_sinks())
 
 
 def _emit_langfuse_native_io(
@@ -317,6 +353,12 @@ def retry_pending_process_event_deliveries(
         _DELIVERY_REQUEST_TIMEOUT_SECONDS * max(1, min(int(limit), 100))
         + _DELIVERY_LEASE_BUFFER_SECONDS
     )
+    if shutdown_deadline is not None:
+        remaining_lease = max(
+            1,
+            int(shutdown_deadline - time.monotonic()) + _DELIVERY_LEASE_BUFFER_SECONDS,
+        )
+        lease_seconds = min(lease_seconds, remaining_lease)
     for item in claim_process_event_deliveries(
         limit=limit,
         lease_seconds=lease_seconds,
@@ -346,26 +388,36 @@ class ProcessEventDeliveryLoop:
         self._interval_seconds = max(0.1, float(interval_seconds))
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+
+    @property
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._thread is not None and self._thread.is_alive()
 
     def start(self) -> "ProcessEventDeliveryLoop":
-        if self._thread is not None and self._thread.is_alive():
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return self
+            if not has_configured_process_event_delivery_sink():
+                return self
+            self._stop.clear()
+
+            def drain() -> None:
+                while not self._stop.is_set():
+                    try:
+                        retry_pending_process_event_deliveries(limit=self._limit)
+                    except Exception as exc:
+                        logger.warning("Process-event delivery drain failed: %s", exc)
+                    self._stop.wait(self._interval_seconds)
+
+            self._thread = threading.Thread(
+                target=drain,
+                name="fitcv-process-event-delivery",
+                daemon=True,
+            )
+            self._thread.start()
             return self
-
-        def drain() -> None:
-            while not self._stop.is_set():
-                try:
-                    retry_pending_process_event_deliveries(limit=self._limit)
-                except Exception as exc:
-                    logger.warning("Process-event delivery drain failed: %s", exc)
-                self._stop.wait(self._interval_seconds)
-
-        self._thread = threading.Thread(
-            target=drain,
-            name="fitcv-process-event-delivery",
-            daemon=True,
-        )
-        self._thread.start()
-        return self
 
     def stop(
         self,
@@ -375,10 +427,16 @@ class ProcessEventDeliveryLoop:
     ) -> None:
         if shutdown_deadline is None:
             shutdown_deadline = time.monotonic() + 5.5
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=max(0.0, shutdown_deadline - time.monotonic()))
-        if final_drain:
+        with self._lock:
+            thread = self._thread
+            self._stop.set()
+        if thread is not None:
+            thread.join(timeout=max(0.0, shutdown_deadline - time.monotonic()))
+            if not thread.is_alive():
+                with self._lock:
+                    if self._thread is thread:
+                        self._thread = None
+        if final_drain and (thread is not None or has_configured_process_event_delivery_sink()):
             self._drain_once(shutdown_deadline=shutdown_deadline)
 
     def _drain_once(self, *, shutdown_deadline: float | None = None) -> None:
@@ -389,6 +447,121 @@ class ProcessEventDeliveryLoop:
             )
         except Exception as exc:
             logger.warning("Final process-event delivery drain failed: %s", exc)
+
+
+@dataclass
+class ProcessEventDeliveryLease:
+    """Reference-counted lease for the current process's telemetry delivery loop."""
+
+    loop: Any
+    pid: int
+    released: bool = False
+
+
+_DELIVERY_OWNER_LOCK = threading.RLock()
+_PROCESS_DELIVERY_PID: int | None = None
+_PROCESS_DELIVERY_LOOP: Any = None
+_PROCESS_DELIVERY_LEASE_COUNT: int = 0
+
+
+def _reset_process_delivery_state_after_fork() -> None:
+    global _PROCESS_DELIVERY_PID, _PROCESS_DELIVERY_LOOP, _PROCESS_DELIVERY_LEASE_COUNT
+    _PROCESS_DELIVERY_PID = None
+    _PROCESS_DELIVERY_LOOP = None
+    _PROCESS_DELIVERY_LEASE_COUNT = 0
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_process_delivery_state_after_fork)
+
+
+def get_active_process_event_delivery_loop() -> Any | None:
+    """Return the active process-owned telemetry delivery loop, if any."""
+    current_pid = os.getpid()
+    with _DELIVERY_OWNER_LOCK:
+        if _PROCESS_DELIVERY_PID != current_pid:
+            return None
+        return _PROCESS_DELIVERY_LOOP
+
+
+def acquire_process_event_delivery_loop(
+    *,
+    limit: int = 20,
+    loop: Any | None = None,
+) -> ProcessEventDeliveryLease | None:
+    """Acquire or reuse the single process-owned telemetry delivery drainer."""
+    global _PROCESS_DELIVERY_PID, _PROCESS_DELIVERY_LOOP, _PROCESS_DELIVERY_LEASE_COUNT
+    current_pid = os.getpid()
+    with _DELIVERY_OWNER_LOCK:
+        if _PROCESS_DELIVERY_PID != current_pid:
+            _PROCESS_DELIVERY_PID = None
+            _PROCESS_DELIVERY_LOOP = None
+            _PROCESS_DELIVERY_LEASE_COUNT = 0
+        if _PROCESS_DELIVERY_LOOP is not None:
+            _PROCESS_DELIVERY_LEASE_COUNT += 1
+            return ProcessEventDeliveryLease(loop=_PROCESS_DELIVERY_LOOP, pid=current_pid)
+        if loop is None and not has_configured_process_event_delivery_sink():
+            return None
+        owned_loop = loop if loop is not None else ProcessEventDeliveryLoop(limit=limit)
+        owned_loop.start()
+        _PROCESS_DELIVERY_PID = current_pid
+        _PROCESS_DELIVERY_LOOP = owned_loop
+        _PROCESS_DELIVERY_LEASE_COUNT = 1
+        return ProcessEventDeliveryLease(loop=owned_loop, pid=current_pid)
+
+
+def release_process_event_delivery_loop(
+    lease: ProcessEventDeliveryLease | None,
+    *,
+    final_drain: bool = True,
+    shutdown_deadline: float | None = None,
+) -> None:
+    """Release a telemetry delivery lease and stop the drainer on the last holder."""
+    global _PROCESS_DELIVERY_PID, _PROCESS_DELIVERY_LOOP, _PROCESS_DELIVERY_LEASE_COUNT
+    if lease is None:
+        return
+    current_pid = os.getpid()
+    loop_to_stop: Any = None
+    with _DELIVERY_OWNER_LOCK:
+        if lease.released:
+            return
+        lease.released = True
+        if _PROCESS_DELIVERY_PID != current_pid or lease.pid != current_pid:
+            return
+        if _PROCESS_DELIVERY_LOOP is not lease.loop:
+            return
+        if _PROCESS_DELIVERY_LEASE_COUNT > 1:
+            _PROCESS_DELIVERY_LEASE_COUNT -= 1
+            return
+        loop_to_stop = _PROCESS_DELIVERY_LOOP
+        _PROCESS_DELIVERY_PID = None
+        _PROCESS_DELIVERY_LOOP = None
+        _PROCESS_DELIVERY_LEASE_COUNT = 0
+    if loop_to_stop is not None:
+        loop_to_stop.stop(
+            final_drain=final_drain,
+            shutdown_deadline=shutdown_deadline,
+        )
+
+
+@contextlib.contextmanager
+def process_event_delivery_owner(
+    *,
+    limit: int = 20,
+    loop: Any | None = None,
+    final_drain: bool = True,
+    shutdown_timeout_seconds: float = 5.5,
+) -> Iterator[ProcessEventDeliveryLease | None]:
+    """Own a single process-level telemetry drainer across a worker/app scope."""
+    lease = acquire_process_event_delivery_loop(limit=limit, loop=loop)
+    try:
+        yield lease
+    finally:
+        release_process_event_delivery_loop(
+            lease,
+            final_drain=final_drain,
+            shutdown_deadline=time.monotonic() + max(0.0, float(shutdown_timeout_seconds)),
+        )
 
 
 class PipelineReporter:
@@ -425,7 +598,7 @@ class PipelineReporter:
                 payload=source_payload,
             )
             payload_value["langfuse_rich_io"] = rich_contract
-            delivery_sinks = ("langfuse",)
+            delivery_sinks = configured_process_event_delivery_sinks()
         event = build_process_event(
             process_type="pipeline",
             process_id=self._run_id,

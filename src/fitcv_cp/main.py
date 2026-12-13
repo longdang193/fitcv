@@ -26,7 +26,7 @@ from typing import Any
 from fitcv_cp.app import create_app
 from fitcv_cp.backend_runtime import resolve_backend_runtime, set_backend_runtime
 from fitcv_cp.env_defaults import load_dotenv_defaults
-from fitcv_cp.sqlite_store import ensure_control_plane_database, resolve_candidate_profile_path
+from fitcv_cp.sqlite_store import resolve_candidate_profile_path, startup_control_plane_database
 
 logger = logging.getLogger(__name__)
 
@@ -67,25 +67,33 @@ def build_app() -> Any:
     _ensure_safe_local_execution_mode()
     runtime = resolve_backend_runtime()
     set_backend_runtime(runtime)
-    ensure_control_plane_database(
-        Path(runtime.sqlite_path),
-        resolve_candidate_profile_path(),
-    )
-    if local_mode and local_paths is not None:
-        migrate_packaged_local_integration_state(local_paths)
     redis_url = None if local_mode else os.environ.get("REDIS_URL", "redis://redis:6379/0")
     logger.info("control-plane backend mode: sqlite")
-    from fitcv_cp.reporter import ProcessEventDeliveryLoop
+    from fitcv_cp.reporter import (
+        ProcessEventDeliveryLoop,
+        acquire_process_event_delivery_loop,
+        release_process_event_delivery_loop,
+    )
 
     delivery_loop = ProcessEventDeliveryLoop(limit=20)
 
     @asynccontextmanager
     async def lifespan(_application: Any) -> AsyncIterator[None]:
-        delivery_loop.start()
+        startup_control_plane_database(
+            Path(runtime.sqlite_path),
+            resolve_candidate_profile_path(),
+        )
+        if local_mode and local_paths is not None:
+            migrate_packaged_local_integration_state(local_paths)
+        delivery_lease = acquire_process_event_delivery_loop(
+            limit=20,
+            loop=delivery_loop,
+        )
         try:
             yield
         finally:
-            delivery_loop.stop(
+            release_process_event_delivery_loop(
+                delivery_lease,
                 final_drain=True,
                 shutdown_deadline=time.monotonic() + 5.5,
             )

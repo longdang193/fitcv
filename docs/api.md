@@ -346,7 +346,8 @@ Metadata includes active/archived counts, applied filters, and server time.
 ### `GET /runs/{run_id}`
 
 Returns Run overview, immutable input summary, server-owned status/detail,
-counts, capabilities, debug-bundle availability, and six stage rows.
+counts, `job_result_revision` (monotonic integer for job-visible results),
+capabilities, debug-bundle availability, and six stage rows.
 
 ### `GET /runs/{run_id}/stages`
 
@@ -362,10 +363,12 @@ Query parameters:
 - `stage=all|enrichment|screening|shortlisting|ranking|cv-analysis|cv-generation`
 - `result_bucket=all|passed|rejected`
 
-Metadata includes `total_evaluated`, `passed`, and `rejected` for the full
-filtered set. Rows include stable job identity, attributes, skills, current
-stage/outcome, capabilities, bookmark, CV summary, and
-evaluation/review state.
+Metadata includes `job_result_revision`, `total_evaluated`, `passed`, and
+`rejected` for the full filtered set. Rows include stable job identity,
+attributes, skills, current stage/outcome, capabilities, bookmark, CV summary,
+and evaluation/review state. Run Details active polling compares summary and
+jobs `job_result_revision` values to skip unchanged job-page fetches while
+preserving terminal, `awaiting_continue`, and user-triggered refreshes.
 
 ### Lifecycle actions
 

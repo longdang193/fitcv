@@ -388,6 +388,7 @@ Examples:
 - canonical-save-path: settings-save routes persist only `llm_runtime.request_start_interval_secs` and `stage_runtime.*.concurrency`; retired timing aliases are rejected or pruned
 - effective-concurrency-contract: `configured_concurrency` is the stage cap; `*_concurrency_effective` is `min(configured_concurrency, runnable_work_items)` and is `0` when reuse or gating leaves no runnable work
 - request-pacing-contract: `llm_runtime.request_start_interval_secs` spaces generative request starts per provider connection inside one packaged-local worker process; providers are independent, `0` disables pacing, and System retry backoff remains separate
+- provider-capacity-contract: per-provider in-flight request capacity defaults to `8` (matching `LlmTransportPool` connection limits and current stage concurrency bounds) and can be configured via `control_plane.providers.<provider>.max_in_flight` (or FitCV Local controller overlay `providers.<provider>.max_in_flight`) and optional `llm_runtime` overrides (`llm_runtime.provider_max_in_flight.<provider>`, `llm_runtime.providers.<provider>.max_in_flight`, `llm_runtime.max_in_flight`); precedence is `llm_runtime` per-provider override > `control_plane.providers.<provider>.max_in_flight` > `llm_runtime.max_in_flight` > `8`. Capacity composes with `LlmTransportPool` leases and per-provider pacing, isolates providers from head-of-line blocking, and releases slots before retry backoff or local parsing/validation.
 - enrich-runtime-contract: one fresh job is submitted per executor task; completed rows return in input order and persistence flushes internally after ten completed rows plus the final remainder
 - ranking-runtime-contract: one selected job is submitted per executor task; concurrency caps simultaneous jobs and returned rows preserve input order
 - cv-analysis-runtime-contract: one local analysis job is submitted per executor task; concurrency caps simultaneous jobs, output order is preserved, and no provider request pacing applies
@@ -418,6 +419,7 @@ Examples:
 - model/provider routing defaults: canonical owner is `config/runtime/control_plane.yaml`
   - `control_plane.providers.*.base_url`
   - `control_plane.providers.*.wire_api`
+  - `control_plane.providers.*.max_in_flight` (optional positive integer; defaults to `8`)
   - `control_plane.model_routing.parts.*.provider`
   - `control_plane.model_routing.parts.*.model`
 - internal runtime resolves each routing part through one provider definition; JOB operator route overrides are not accepted
@@ -434,6 +436,13 @@ Examples:
   `<data-root>/config/local_controller_overlay.yaml`
 - supported overlay sections are provider fields, task model routes, whole-run
   retry settings, and `prompts.additional_instructions`
+  - whole-run retry/recovery (`maximum_attempts`, `initial_backoff_seconds`,
+    `lease_seconds`, `reconciler_interval_seconds`): workers renew attempt
+    ownership in `run_attempts` on a bounded interval derived from
+    `lease_seconds` independently of stage events, and `reconciler` only
+    recovers a run when expired or lost ownership is corroborated by connected
+    queue state; uncertain ownership or disconnected queue backends preserve
+    active run state and record retryable diagnostics
 - precedence is packaged defaults, validated local overlay, then existing
   explicit per-run overrides
 - prompt addenda normalize line endings, trim surrounding whitespace, and are

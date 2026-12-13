@@ -41,5 +41,5 @@ if (-not $env:FITCV_LANGFUSE_BASE_URL) { $env:FITCV_LANGFUSE_BASE_URL = "http://
 Write-Host "Starting FitCV SimpleWorker"
 Write-Host "Backend: sqlite"
 
-& $pythonExe -c "import os; import redis; import fitcv_cp.queue; from rq import Queue, SimpleWorker; redis_url=os.environ['REDIS_URL']; conn=redis.from_url(redis_url); q=Queue('fitcv', connection=conn); w=SimpleWorker([q], connection=conn); w.work()"
+& $pythonExe -c "import os; import fitcv_cp.queue; from rq import SimpleWorker; fitcv_cp.queue.run_simple_worker(os.environ['REDIS_URL'], worker_cls=SimpleWorker)"
 

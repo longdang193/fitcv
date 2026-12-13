@@ -229,6 +229,7 @@ Fallback behavior:
 - if OTel dependencies are unavailable, export is marked degraded
 - if exporter endpoint is missing, export is marked degraded
 - telemetry degradation does not block stage execution or artifact persistence
+- process-event delivery runs at most one process-owned drainer per local app or queue worker process (reused across concurrent runs), remains idle with no polling thread or delivery rows when no external Langfuse sink is configured, and performs bounded shutdown final drain without delaying successful artifact availability
 - stage artifacts remain the evidence source of truth
 
 Operator signal stays event- and artifact-driven. Use persisted events,
@@ -569,3 +570,38 @@ or generation prerequisites remain incomplete.
 - [usage.md](usage.md)
 - [pipeline.md](pipeline.md)
 - [architecture.md](architecture.md)
+
+## Run Attempt Ownership and Retry Publication
+
+Workers hold a persisted attempt lease while executing. A failed worker records
+the intent in the `run_attempts` row with one conditional transaction matching
+`attempt_id`, `run_id`, `owner_token`, and `status=running`. The
+`run_attempt_failure_intent` history event is best effort; reconciliation can
+recover from the durable row even when that event is missing. It marks both the
+run and attempt failed atomically after queue state confirms owner exit. If the
+intent write fails or ownership changed, no intent event is emitted and normal
+expired-attempt recovery remains eligible.
+
+Retry publication is observable in the run event history:
+
+- `run_retry_intent` with `outcome=pending` means the intent was persisted
+  before publication.
+- `run_retry_publication` with `outcome=accepted` means enqueue returned
+  successfully or lookup found the stable retry job ID.
+- `outcome=rejected` means publication was definitely rejected by the enqueue
+  call; this confirmed rejection can be retried with the same stable job ID.
+- `outcome=uncertain` means acceptance could not be established. Reconciliation
+  checks the same stable job ID and does not republish when lookup is missing,
+  unavailable, or inconclusive. A missing lookup cannot prove that a timed-out
+  publication was rejected. Pending intents with a missing lookup also remain
+  uncertain; only a recorded confirmed rejection permits a retry.
+- `failure_intent_owner_exit_uncertain`, `queue_disconnected`, and
+  `ownership_uncertain` diagnostics mean reconciliation is preserving the run
+  while it waits for stronger evidence.
+
+An accepted publication can remain pending in run metadata if a worker changes
+the run before the reconciler's revision check. The stable job ID remains in
+the event history for follow-up reconciliation, which preserves the newer run
+state. Stable IDs help identify duplicate publication attempts, but delivery
+semantics depend on the queue backend; this workflow does not promise exactly
+once execution without a queue guarantee.

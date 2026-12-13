@@ -294,6 +294,7 @@ class PipelineRun:
     partial_completion: bool = False
     progress_completed: int = 0
     progress_total: int = 0
+    job_result_revision: int = 0
     status_detail: Optional[str] = None
     warning_json: Optional[str] = None
     partial_completion: bool = False
