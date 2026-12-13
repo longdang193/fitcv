@@ -1106,11 +1106,13 @@ def test_worker_marks_succeeded_on_success():
         "run_id": "r1", "total_jobs": 5, "passed_filter": 3, "ranked": 2, "cvs_generated": 1
     }) as mock_run_pipeline, patch("fitcv_cp.worker_job.list_run_job_ids_for_run", return_value=["rj-1", "rj-2"]), patch("fitcv_cp.worker_job._get_bq", return_value=client), \
        patch("fitcv_cp.worker_job.get_run", return_value=mock_run), \
-       patch("fitcv_cp.worker_job.update_run_status") as mock_update_status:
+       patch("fitcv_cp.worker_job.update_run_status") as mock_update_status, \
+       patch("fitcv_cp.worker_job.commit_run_lifecycle_transition") as mock_commit_transition:
         execute_pipeline_run(run_id="r1", jobs_path="data/sample_jobs.json",
                              config_path=".env.yaml")
     statuses = [call.args[1].value for call in mock_update_status.call_args_list if len(call.args) >= 2]
-    assert "running" in statuses and "succeeded" in statuses
+    assert "running" in statuses
+    assert mock_commit_transition.call_args.kwargs["status"] is RunStatus.SUCCEEDED
     assert mock_run_pipeline.call_args.kwargs["run_job_ids"] == ["rj-1", "rj-2"]
 
 def test_worker_persists_terminal_artifact_mirror_for_succeeded_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1988,11 +1990,13 @@ def test_worker_persists_stage_transition_artifacts_json_on_success():
         },
     }), patch("fitcv_cp.worker_job._get_bq", return_value=client), \
        patch("fitcv_cp.worker_job.get_run", return_value=mock_run), \
-       patch("fitcv_cp.worker_job.update_run_stage_transition_artifacts") as mock_store_stage_artifacts, \
+       patch("fitcv_cp.worker_job.commit_run_lifecycle_transition") as mock_commit_transition, \
        patch("fitcv_cp.worker_job.persist_terminal_run_artifact_mirror") as mock_persist_mirror:
         execute_pipeline_run(run_id="r1", jobs_path="data/sample_jobs.json", config_path=".env.yaml")
 
-    payload = json.loads(mock_store_stage_artifacts.call_args.args[1])
+    payload = json.loads(
+        mock_commit_transition.call_args.kwargs["compatibility_fields"]["stage_transition_artifacts_json"]
+    )
     assert payload["run_id"] == "r1"
     assert payload["status"] == "succeeded"
     assert payload["snapshot_complete"] is True
@@ -2176,17 +2180,16 @@ def test_worker_records_cv_generation_failure_after_ranking():
          patch("fitcv_cp.worker_job._get_bq", return_value=client), \
          patch("fitcv_cp.worker_job.get_run", return_value=mock_run), \
          patch("fitcv_cp.worker_job.update_run_status") as mock_update_status, \
+         patch("fitcv_cp.worker_job.commit_run_lifecycle_transition") as mock_commit_transition, \
          patch("fitcv_cp.worker_job.update_run_checkpoint") as mock_update_checkpoint, \
          patch("fitcv_cp.worker_job.update_run_progress") as mock_update_progress:
         execute_pipeline_run(run_id="r1", jobs_path="data/sample_jobs.json", config_path=".env.yaml")
 
-    failure_call = [
-        call for call in mock_update_status.call_args_list
-        if len(call.args) >= 2 and call.args[1] == RunStatus.FAILED
-    ][-1]
+    failure_call = mock_commit_transition.call_args
+    assert failure_call.kwargs["status"] == RunStatus.FAILED
     assert failure_call.kwargs["error_stage"] == "cv_generation"
     assert failure_call.kwargs["error_message"] == "incomplete_stage6_handoff"
-    checkpoint = mock_update_checkpoint.call_args.kwargs
+    checkpoint = failure_call.kwargs["checkpoint"]
     assert checkpoint["checkpoint_status"] == "failed"
     assert checkpoint["next_stage"] == "cv_generation"
     assert checkpoint["last_completed_stage"] == "ranking"
@@ -2368,11 +2371,11 @@ def test_worker_settings_used_persistence_failure_does_not_fail_run():
     }), patch("fitcv_cp.worker_job._get_bq", return_value=client), \
        patch("fitcv_cp.worker_job.get_run", return_value=mock_run), \
        patch("fitcv_cp.worker_job.update_run_settings_used", side_effect=RuntimeError("settings snapshot boom")), \
-       patch("fitcv_cp.worker_job.update_run_status") as mock_update:
+       patch("fitcv_cp.worker_job.update_run_status"), \
+       patch("fitcv_cp.worker_job.commit_run_lifecycle_transition") as mock_commit_transition:
         execute_pipeline_run(run_id="r1", jobs_path="data/sample_jobs.json", config_path=".env.yaml")
 
-    final_status = mock_update.call_args_list[-1].args[1]
-    assert final_status.value == "succeeded"
+    assert mock_commit_transition.call_args.kwargs["status"] is RunStatus.SUCCEEDED
 
 
 def test_worker_retries_missing_settings_used_artifact_once() -> None:
@@ -2408,7 +2411,7 @@ def test_worker_retries_missing_settings_used_artifact_once() -> None:
     assert mock_store_settings.call_count == 2
 
 
-def test_worker_stage_transition_artifacts_persistence_failure_does_not_fail_run():
+def test_worker_lifecycle_commit_failure_records_terminal_failure():
     client = MagicMock()
     client.query.return_value.result.return_value = iter([])
     mock_run = MagicMock(effective_settings_json=None)
@@ -2429,12 +2432,17 @@ def test_worker_stage_transition_artifacts_persistence_failure_does_not_fail_run
         "stage_transition_artifacts": {"schema_version": "stage_transition_artifacts_v2", "stages": {}},
     }), patch("fitcv_cp.worker_job._get_bq", return_value=client), \
        patch("fitcv_cp.worker_job.get_run", return_value=mock_run), \
-       patch("fitcv_cp.worker_job.update_run_stage_transition_artifacts", side_effect=RuntimeError("stage artifacts boom")), \
-       patch("fitcv_cp.worker_job.update_run_status") as mock_update:
+       patch("fitcv_cp.worker_job.update_run_stage_transition_artifacts"), \
+       patch("fitcv_cp.worker_job.update_run_status"), \
+       patch(
+           "fitcv_cp.worker_job.commit_run_lifecycle_transition",
+           side_effect=[RuntimeError("stage artifacts boom"), {}],
+       ) as mock_commit_transition:
         execute_pipeline_run(run_id="r1", jobs_path="data/sample_jobs.json", config_path=".env.yaml")
 
-    final_status = mock_update.call_args_list[-1].args[1]
-    assert final_status.value == "succeeded"
+    terminal_transition = mock_commit_transition.call_args.kwargs
+    assert terminal_transition["status"] is RunStatus.FAILED
+    assert terminal_transition["error_message"] == "stage artifacts boom"
 
 
 def test_worker_mapping_suggestions_persistence_failure_appends_warning_event() -> None:
@@ -2466,11 +2474,11 @@ def test_worker_mapping_suggestions_persistence_failure_appends_warning_event() 
        patch("fitcv_cp.worker_job.get_run", return_value=mock_run), \
        patch("fitcv_cp.worker_job.update_run_mapping_suggestions", side_effect=RuntimeError("missing column")), \
        patch("fitcv_cp.worker_job.append_event", return_value={"persistence_status": "persisted"}) as append_mock, \
-       patch("fitcv_cp.worker_job.update_run_status") as mock_update:
+       patch("fitcv_cp.worker_job.update_run_status"), \
+       patch("fitcv_cp.worker_job.commit_run_lifecycle_transition") as mock_commit_transition:
         execute_pipeline_run(run_id="r1", jobs_path="data/sample_jobs.json", config_path=".env.yaml")
 
-    final_status = mock_update.call_args_list[-1].args[1]
-    assert final_status.value == "succeeded"
+    assert mock_commit_transition.call_args.kwargs["status"] is RunStatus.SUCCEEDED
     events = [call.args[0] for call in append_mock.call_args_list if call.args]
     warning_events = [ev for ev in events if getattr(ev, "stage", "") == "snapshot_persist_failed" and getattr(ev, "level", "") == "warning"]
     assert warning_events
@@ -2513,11 +2521,11 @@ def test_worker_synonym_proposals_degradation_appends_warning_event() -> None:
        }), \
        patch("fitcv_cp.worker_job._sync_central_synonym_suggestions"), \
        patch("fitcv_cp.worker_job.append_event", return_value={"persistence_status": "persisted"}) as append_mock, \
-       patch("fitcv_cp.worker_job.update_run_status") as mock_update:
+       patch("fitcv_cp.worker_job.update_run_status"), \
+       patch("fitcv_cp.worker_job.commit_run_lifecycle_transition") as mock_commit_transition:
         execute_pipeline_run(run_id="r1", jobs_path="data/sample_jobs.json", config_path=".env.yaml")
 
-    final_status = mock_update.call_args_list[-1].args[1]
-    assert final_status.value == "succeeded"
+    assert mock_commit_transition.call_args.kwargs["status"] is RunStatus.SUCCEEDED
     events = [call.args[0] for call in append_mock.call_args_list if call.args]
     warning_events = [ev for ev in events if getattr(ev, "stage", "") == "snapshot_persist_failed" and getattr(ev, "level", "") == "warning"]
     assert warning_events
@@ -2556,11 +2564,11 @@ def test_worker_review_hold_uses_non_null_snapshot_timestamp_for_synonym_and_map
            patch("fitcv_cp.worker_job.ensure_control_plane_database"), \
            patch("fitcv_cp.worker_job.update_run_mapping_suggestions") as mock_mapping_update, \
        patch("fitcv_cp.worker_job.update_run_synonym_proposals", return_value={"persistence_status": "persisted"}) as mock_syn_update, \
-       patch("fitcv_cp.worker_job.update_run_status") as mock_update:
+       patch("fitcv_cp.worker_job.update_run_status"), \
+       patch("fitcv_cp.worker_job.commit_run_lifecycle_transition") as mock_commit_transition:
         execute_pipeline_run(run_id="r-review", jobs_path="data/sample_jobs.json", config_path=".env.yaml")
 
-    final_status = mock_update.call_args_list[-1].args[1]
-    assert final_status.value == "succeeded"
+    assert mock_commit_transition.call_args.kwargs["status"] is RunStatus.SUCCEEDED
     mapping_payload = json.loads(mock_mapping_update.call_args.args[1])
     synonym_payload = json.loads(mock_syn_update.call_args.args[1])
     assert isinstance(mapping_payload.get("created_at"), str) and mapping_payload["created_at"]
@@ -2600,14 +2608,15 @@ def test_worker_run_all_keeps_low_risk_review_required_unresolved_when_auto_acce
     }), patch("fitcv_cp.worker_job._get_bq", return_value=client), \
        patch("fitcv_cp.worker_job.get_run", return_value=mock_run), \
        patch("fitcv_cp.worker_job.update_run_status") as mock_update, \
+       patch("fitcv_cp.worker_job.commit_run_lifecycle_transition") as mock_commit_transition, \
        patch("fitcv_cp.worker_job.update_run_checkpoint") as mock_checkpoint, \
        patch("fitcv_cp.worker_job.update_run_cv_generation_debug") as mock_debug:
         execute_pipeline_run(run_id="r-auto-accept", jobs_path="data/sample_jobs.json", config_path=".env.yaml")
 
-    final_status = mock_update.call_args_list[-1].args[1]
-    assert final_status.value == "succeeded"
-    assert mock_checkpoint.call_args.kwargs["checkpoint_status"] == "awaiting_review"
-    final_summary = mock_update.call_args_list[-1].kwargs["summary"]
+    final_transition = mock_commit_transition.call_args.kwargs
+    assert final_transition["status"] is RunStatus.SUCCEEDED
+    assert final_transition["checkpoint"]["checkpoint_status"] == "awaiting_review"
+    final_summary = final_transition["summary"]
     assert final_summary["review_required_remaining"] == 1
     assert final_summary["review_required_auto_accepted"] == 0
     assert json.loads(mock_debug.call_args.args[1])["debug_records"][0]["status"] == "review_required"
@@ -2646,12 +2655,13 @@ def test_worker_run_all_keeps_awaiting_review_for_high_risk_review_required() ->
     }), patch("fitcv_cp.worker_job._get_bq", return_value=client), \
        patch("fitcv_cp.worker_job.get_run", return_value=mock_run), \
        patch("fitcv_cp.worker_job.update_run_status") as mock_update, \
+       patch("fitcv_cp.worker_job.commit_run_lifecycle_transition") as mock_commit_transition, \
        patch("fitcv_cp.worker_job.update_run_checkpoint") as mock_checkpoint:
         execute_pipeline_run(run_id="r-high-risk-review", jobs_path="data/sample_jobs.json", config_path=".env.yaml")
 
-    final_status = mock_update.call_args_list[-1].args[1]
-    assert final_status.value == "succeeded"
-    assert mock_checkpoint.call_args.kwargs["checkpoint_status"] == "awaiting_review"
+    final_transition = mock_commit_transition.call_args.kwargs
+    assert final_transition["status"] is RunStatus.SUCCEEDED
+    assert final_transition["checkpoint"]["checkpoint_status"] == "awaiting_review"
 
 
 def test_worker_run_all_awaiting_review_persists_pending_review_snapshots() -> None:
@@ -2688,21 +2698,21 @@ def test_worker_run_all_awaiting_review_persists_pending_review_snapshots() -> N
     }), patch("fitcv_cp.worker_job._get_bq", return_value=client), \
        patch("fitcv_cp.worker_job.get_run", return_value=mock_run), \
        patch("fitcv_cp.worker_job.update_run_status") as mock_update_status, \
+       patch("fitcv_cp.worker_job.commit_run_lifecycle_transition") as mock_commit_transition, \
        patch("fitcv_cp.worker_job.update_run_checkpoint") as mock_update_checkpoint, \
        patch("fitcv_cp.worker_job.update_run_results_export") as mock_store_export, \
        patch("fitcv_cp.worker_job.update_run_settings_used") as mock_store_settings, \
        patch("fitcv_cp.worker_job.update_run_stage_transition_artifacts") as mock_store_stage_artifacts:
         execute_pipeline_run(run_id="r-awaiting-review-persist", jobs_path="data/sample_jobs.json", config_path=".env.yaml")
 
-    final_status = mock_update_status.call_args_list[-1].args[1]
-    assert final_status.value == "succeeded"
-    checkpoint_calls = [call for call in mock_update_checkpoint.call_args_list]
-    assert checkpoint_calls
-    assert checkpoint_calls[-1].kwargs["checkpoint_status"] == "awaiting_review"
+    final_transition = mock_commit_transition.call_args.kwargs
+    assert final_transition["status"] is RunStatus.SUCCEEDED
+    assert final_transition["checkpoint"]["checkpoint_status"] == "awaiting_review"
     assert mock_store_export.called
     assert mock_store_settings.called
-    assert mock_store_stage_artifacts.called
-    stage_payload = json.loads(mock_store_stage_artifacts.call_args.args[1])
+    stage_payload = json.loads(
+        final_transition["compatibility_fields"]["stage_transition_artifacts_json"]
+    )
     assert stage_payload["status"] == "succeeded"
     assert stage_payload["snapshot_complete"] is True
     assert stage_payload["degradation_reason"] == ""
@@ -2757,11 +2767,11 @@ def test_worker_run_all_routes_synonym_auto_accept_to_central_queue() -> None:
        patch("fitcv_cp.worker_job._load_global_skill_synonyms_map", return_value={}), \
        patch("fitcv_cp.worker_job.update_run_effective_settings"), \
        patch("fitcv_cp.worker_job.update_run_synonym_proposals", return_value={"persistence_status": "persisted"}) as mock_syn_update, \
-       patch("fitcv_cp.worker_job.update_run_status") as mock_update:
+       patch("fitcv_cp.worker_job.update_run_status"), \
+       patch("fitcv_cp.worker_job.commit_run_lifecycle_transition") as mock_commit_transition:
         execute_pipeline_run(run_id="r-auto-synonym", jobs_path="data/sample_jobs.json", config_path=".env.yaml")
 
-    final_status = mock_update.call_args_list[-1].args[1]
-    assert final_status.value == "succeeded"
+    assert mock_commit_transition.call_args.kwargs["status"] is RunStatus.SUCCEEDED
     synonym_payload = json.loads(mock_syn_update.call_args.args[1])
     proposals = list(synonym_payload.get("proposals") or [])
     assert proposals
@@ -2823,11 +2833,11 @@ def test_worker_run_all_does_not_execute_synonym_automation_when_disabled() -> N
        patch("fitcv_cp.worker_job.update_run_effective_settings"), \
        patch("fitcv_cp.worker_job.append_event", return_value={"persistence_status": "persisted"}) as append_mock, \
        patch("fitcv_cp.worker_job.update_run_synonym_proposals", return_value={"persistence_status": "persisted"}) as mock_syn_update, \
-       patch("fitcv_cp.worker_job.update_run_status") as mock_update:
+       patch("fitcv_cp.worker_job.update_run_status"), \
+       patch("fitcv_cp.worker_job.commit_run_lifecycle_transition") as mock_commit_transition:
         execute_pipeline_run(run_id="r-auto-synonym-disabled", jobs_path="data/sample_jobs.json", config_path=".env.yaml")
 
-    final_status = mock_update.call_args_list[-1].args[1]
-    assert final_status.value == "succeeded"
+    assert mock_commit_transition.call_args.kwargs["status"] is RunStatus.SUCCEEDED
     synonym_payload = json.loads(mock_syn_update.call_args.args[1])
     proposals = list(synonym_payload.get("proposals") or [])
     assert proposals
@@ -2868,11 +2878,11 @@ def test_worker_debug_snapshot_persistence_failure_does_not_fail_run():
     }), patch("fitcv_cp.worker_job._get_bq", return_value=client), \
        patch("fitcv_cp.worker_job.get_run", return_value=mock_run), \
        patch("fitcv_cp.worker_job.update_run_cv_generation_debug", side_effect=RuntimeError("debug snapshot boom")), \
-       patch("fitcv_cp.worker_job.update_run_status") as mock_update:
+       patch("fitcv_cp.worker_job.update_run_status"), \
+       patch("fitcv_cp.worker_job.commit_run_lifecycle_transition") as mock_commit_transition:
         execute_pipeline_run(run_id="r1", jobs_path="data/sample_jobs.json", config_path=".env.yaml")
 
-    final_status = mock_update.call_args_list[-1].args[1]
-    assert final_status.value == "succeeded"
+    assert mock_commit_transition.call_args.kwargs["status"] is RunStatus.SUCCEEDED
 
 
 def test_worker_cv_generation_debug_json_truncates_large_markdown_but_keeps_core_fields():
@@ -2990,11 +3000,11 @@ def test_worker_marks_failed_on_exception():
          patch("fitcv_cp.worker_job._get_bq", return_value=client), \
          patch("fitcv_cp.worker_job.get_run", return_value=mock_run), \
          patch("fitcv_cp.worker_job.update_run_status") as mock_update_status, \
+         patch("fitcv_cp.worker_job.commit_run_lifecycle_transition") as mock_commit_transition, \
          patch("fitcv_cp.worker_job.append_event", return_value={"persistence_status": "persisted"}) as append_mock:
         execute_pipeline_run(run_id="r1", jobs_path="data/sample_jobs.json",
                              config_path=".env.yaml")
-    statuses = [call.args[1].value for call in mock_update_status.call_args_list if len(call.args) >= 2]
-    assert "failed" in statuses
+    assert mock_commit_transition.call_args.kwargs["status"] is RunStatus.FAILED
     append_mock.assert_called()
 
 
@@ -3015,11 +3025,12 @@ def test_worker_failure_terminalizes_normalized_stages_without_progress_summary(
          patch("fitcv_cp.worker_job.update_run_status"), \
          patch("fitcv_cp.worker_job.append_event", return_value={"persistence_status": "persisted"}), \
          patch("fitcv_cp.worker_job.persist_terminal_run_artifact_mirror"), \
-         patch("fitcv_cp.worker_job.persist_pipeline_snapshot") as persist_snapshot:
+         patch("fitcv_cp.worker_job.commit_run_lifecycle_transition") as mock_commit_transition:
         execute_pipeline_run(run_id="r1", jobs_path="data/jobs.json", config_path=".env.yaml")
 
-    assert persist_snapshot.call_args.args == ("r1", {})
-    assert persist_snapshot.call_args.kwargs["run_status"] == RunStatus.FAILED
+    transition = mock_commit_transition.call_args.kwargs
+    assert transition["status"] is RunStatus.FAILED
+    assert transition["snapshot_summary"] == {}
 
 
 def test_worker_error_event_has_correct_level():
@@ -3124,17 +3135,16 @@ def test_worker_manual_staged_run_pauses_and_persists_checkpoint() -> None:
              "cvs_generated": 0,
          }) as mock_pipeline, \
          patch("fitcv_cp.worker_job._get_bq", return_value=client), \
-         patch("fitcv_cp.worker_job.update_run_checkpoint") as mock_checkpoint, \
-         patch("fitcv_cp.worker_job.update_run_stage_transition_artifacts") as mock_stage_artifacts, \
-         patch("fitcv_cp.worker_job.update_run_status") as mock_status:
+         patch("fitcv_cp.worker_job.commit_run_lifecycle_transition") as mock_commit_transition:
         execute_pipeline_run(run_id="r1", jobs_path="data/jobs.json", config_path=".env.yaml")
 
     call_kwargs = mock_pipeline.call_args.kwargs
     assert call_kwargs["start_stage"] == "enrich"
     assert call_kwargs["stop_after_stage"] == "enrich"
-    assert mock_status.call_args_list[-1].args[1] == RunStatus.AWAITING_CONTINUE
-    assert mock_checkpoint.called
-    assert mock_stage_artifacts.called
+    transition = mock_commit_transition.call_args.kwargs
+    assert transition["status"] is RunStatus.AWAITING_CONTINUE
+    assert transition["checkpoint"]["checkpoint_status"] == "awaiting_continue"
+    assert transition["compatibility_fields"]["stage_transition_artifacts_json"]
 
 
 def test_worker_manual_checkpoint_publishes_awaiting_after_all_projections() -> None:
@@ -3153,8 +3163,10 @@ def test_worker_manual_checkpoint_publishes_awaiting_after_all_projections() -> 
     )
     events: list[str] = []
 
-    def record_status(_run_id: str, status: RunStatus, **_kwargs: object) -> None:
-        events.append(f"status:{status.value}")
+    def record_transition(_run_id: str, **kwargs: object) -> None:
+        status = kwargs.get("status")
+        checkpoint = kwargs.get("checkpoint")
+        events.append(f"atomic:{status.value}:{checkpoint['checkpoint_status']}")
 
     with patch("fitcv_cp.worker_job.get_run", return_value=run), \
          patch("fitcv_cp.worker_job.run_pipeline", return_value={
@@ -3170,21 +3182,14 @@ def test_worker_manual_checkpoint_publishes_awaiting_after_all_projections() -> 
              "cvs_generated": 0,
          }), \
          patch("fitcv_cp.worker_job._get_bq", return_value=client), \
-         patch("fitcv_cp.worker_job.update_run_status", side_effect=record_status), \
-         patch("fitcv_cp.worker_job.update_run_checkpoint", side_effect=lambda *_args, **_kwargs: events.append("checkpoint")), \
-         patch("fitcv_cp.worker_job.persist_pipeline_snapshot", side_effect=lambda *_args, **_kwargs: events.append("pipeline_snapshot")), \
-         patch("fitcv_cp.worker_job.update_run_stage_transition_artifacts", side_effect=lambda *_args, **_kwargs: events.append("stage_projection")), \
+         patch("fitcv_cp.worker_job.commit_run_lifecycle_transition", side_effect=record_transition), \
          patch("fitcv_cp.worker_job._persist_mapping_suggestions_snapshot", side_effect=lambda **_kwargs: events.append("mapping_snapshot")), \
          patch("fitcv_cp.worker_job.append_event", side_effect=lambda *_args, **_kwargs: events.append("event")):
         execute_pipeline_run(run_id="r-checkpoint-order", jobs_path="data/jobs.json", config_path=".env.yaml")
 
-    awaiting_index = events.index("status:awaiting_continue")
-    assert awaiting_index == len(events) - 1
-    assert awaiting_index > events.index("checkpoint")
-    assert awaiting_index > events.index("pipeline_snapshot")
-    assert awaiting_index > events.index("stage_projection")
-    assert awaiting_index > events.index("mapping_snapshot")
-    assert awaiting_index > events.index("event")
+    atomic_index = next(index for index, event in enumerate(events) if event.startswith("atomic:awaiting_continue:awaiting_continue"))
+    assert atomic_index > events.index("event")
+    assert "mapping_snapshot" in events[atomic_index + 1:]
 
 
 def test_worker_manual_staged_normalize_checkpoint_does_not_persist_mapping_suggestions() -> None:
@@ -3293,6 +3298,7 @@ def test_worker_run_all_persists_stage_progress_without_checkpoint_state() -> No
          patch("fitcv_cp.worker_job.update_run_checkpoint") as mock_checkpoint, \
          patch("fitcv_cp.worker_job.update_run_progress") as mock_progress, \
          patch("fitcv_cp.worker_job.update_run_stage_transition_artifacts") as mock_stage_artifacts, \
+         patch("fitcv_cp.worker_job.commit_run_lifecycle_transition") as mock_commit_transition, \
          patch("fitcv_cp.worker_job.update_run_mapping_suggestions") as mock_mapping, \
          patch("fitcv_cp.worker_job.update_run_synonym_proposals", return_value={
              "persistence_status": "persisted",
@@ -3309,11 +3315,13 @@ def test_worker_run_all_persists_stage_progress_without_checkpoint_state() -> No
     assert call_kwargs["stop_after_stage"] is None
     assert call_kwargs["stage_progress_callback"] is not None
     mock_checkpoint.assert_not_called()
-    assert mock_progress.call_count >= 2
-    first_progress = mock_progress.call_args_list[0]
-    assert first_progress.kwargs["last_completed_stage"] == "enrich"
-    assert first_progress.kwargs["completed_stages"] == ["normalize", "enrich"]
-    mock_stage_artifacts.assert_called()
+    mock_progress.assert_not_called()
+    mock_stage_artifacts.assert_not_called()
+    progress_transition = mock_commit_transition.call_args_list[0].kwargs
+    assert progress_transition["status"] is RunStatus.RUNNING
+    assert progress_transition["summary"]["last_completed_stage"] == "enrich"
+    assert progress_transition["summary"]["completed_stages"] == ["normalize", "enrich"]
+    assert "checkpoint" not in progress_transition
     mock_mapping.assert_called()
     mock_synonyms.assert_called()
 
@@ -3795,7 +3803,8 @@ def test_worker_marks_cancelled_when_cancel_already_requested():
     with patch("fitcv_cp.worker_job._get_bq", return_value=client), \
          patch("fitcv_cp.worker_job.get_run", return_value=mock_run), \
          patch("fitcv_cp.worker_job.run_pipeline") as mock_pipeline, \
-         patch("fitcv_cp.worker_job.update_run_status") as mock_update:
+         patch("fitcv_cp.worker_job.update_run_status") as mock_update, \
+         patch("fitcv_cp.worker_job.commit_run_lifecycle_transition") as mock_commit_transition:
         execute_pipeline_run(run_id="r1", jobs_path="data/jobs.json", config_path=".env.yaml")
         status_updates = [c.args[1] for c in mock_update.call_args_list]
 
@@ -3803,7 +3812,7 @@ def test_worker_marks_cancelled_when_cancel_already_requested():
     mock_pipeline.assert_not_called()
     from fitcv_cp.models import RunStatus
     assert RunStatus.RUNNING not in status_updates
-    assert RunStatus.CANCELLED in status_updates
+    assert RunStatus.CANCELLED in [call.kwargs["status"] for call in mock_commit_transition.call_args_list]
 
 
 def test_worker_early_cancellation_terminalizes_normalized_stages() -> None:
@@ -3821,11 +3830,12 @@ def test_worker_early_cancellation_terminalizes_normalized_stages() -> None:
     with patch("fitcv_cp.worker_job.get_run", return_value=run), \
          patch("fitcv_cp.worker_job.update_run_status"), \
          patch("fitcv_cp.worker_job.append_event"), \
-         patch("fitcv_cp.worker_job.persist_pipeline_snapshot") as persist_snapshot:
+         patch("fitcv_cp.worker_job.commit_run_lifecycle_transition") as mock_commit_transition:
         execute_pipeline_run(run_id="r1", jobs_path="data/jobs.json", config_path=".env.yaml")
 
-    assert persist_snapshot.call_args.args == ("r1", {})
-    assert persist_snapshot.call_args.kwargs["run_status"] == RunStatus.CANCELLED
+    transition = mock_commit_transition.call_args.kwargs
+    assert transition["status"] is RunStatus.CANCELLED
+    assert transition["snapshot_summary"] == {}
 
 
 def test_worker_cancellation_event_appended_on_early_exit():
@@ -3872,13 +3882,13 @@ def test_worker_pipeline_cancelled_exception_marks_cancelled():
     with patch("fitcv_cp.worker_job._get_bq", return_value=client), \
          patch("fitcv_cp.worker_job.get_run", return_value=mock_run), \
          patch("fitcv_cp.worker_job.run_pipeline", side_effect=PipelineCancelled("stopped")), \
-         patch("fitcv_cp.worker_job.update_run_status") as mock_update, \
+         patch("fitcv_cp.worker_job.update_run_status"), \
+         patch("fitcv_cp.worker_job.commit_run_lifecycle_transition") as mock_commit_transition, \
          patch("fitcv_cp.worker_job.append_event"):
         execute_pipeline_run(run_id="r1", jobs_path="data/jobs.json", config_path=".env.yaml")
 
     from fitcv_cp.models import RunStatus
-    final_status = mock_update.call_args_list[-1].args[1]
-    assert final_status == RunStatus.CANCELLED
+    assert mock_commit_transition.call_args.kwargs["status"] is RunStatus.CANCELLED
 
 def test_worker_results_export_includes_deterministic_stage_summary_fields() -> None:
     client = MagicMock()
@@ -3987,12 +3997,12 @@ def test_worker_review_required_with_terminal_resolution_status_is_not_counted_p
         "stage_transition_artifacts": {"artifacts": {"stages": {"enrich": {"status": "completed"}}}},
     }), patch("fitcv_cp.worker_job._get_bq", return_value=client), \
        patch("fitcv_cp.worker_job.get_run", return_value=mock_run), \
-       patch("fitcv_cp.worker_job.update_run_status") as mock_update, \
+       patch("fitcv_cp.worker_job.update_run_status"), \
+       patch("fitcv_cp.worker_job.commit_run_lifecycle_transition") as mock_commit_transition, \
        patch("fitcv_cp.worker_job.append_event") as mock_append:
         execute_pipeline_run(run_id="r-resolved-review", jobs_path="data/sample_jobs.json", config_path=".env.yaml")
 
-    final_status = mock_update.call_args_list[-1].args[1]
-    assert final_status.value == "succeeded"
+    assert mock_commit_transition.call_args.kwargs["status"] is RunStatus.SUCCEEDED
 
 def test_worker_review_required_reason_totals_preserved_while_remaining_counts_only_pending() -> None:
     client = MagicMock()
@@ -4034,22 +4044,21 @@ def test_worker_review_required_reason_totals_preserved_while_remaining_counts_o
         "stage_transition_artifacts": {"artifacts": {"stages": {"enrich": {"status": "completed"}}}},
     }), patch("fitcv_cp.worker_job._get_bq", return_value=client), \
        patch("fitcv_cp.worker_job.get_run", return_value=mock_run), \
-       patch("fitcv_cp.worker_job.update_run_status") as mock_update, \
+       patch("fitcv_cp.worker_job.update_run_status"), \
+       patch("fitcv_cp.worker_job.commit_run_lifecycle_transition") as mock_commit_transition, \
        patch("fitcv_cp.worker_job.update_run_checkpoint") as mock_checkpoint, \
        patch("fitcv_cp.worker_job.append_event") as mock_append:
         execute_pipeline_run(run_id="r-reason-parity", jobs_path="data/sample_jobs.json", config_path=".env.yaml")
 
-    status_updates = mock_update.call_args_list
-    assert status_updates
-    final_args = status_updates[-1].args
-    final_status = final_args[1]
-    final_summary = dict(status_updates[-1].kwargs.get("summary") or {})
+    final_transition = mock_commit_transition.call_args.kwargs
+    final_status = final_transition["status"]
+    final_summary = dict(final_transition["summary"])
 
     assert final_status.value == "succeeded"
     assert int(final_summary.get("review_required_total") or 0) == 2
     assert int(final_summary.get("review_required_remaining") or 0) == 1
     assert int(final_summary.get("review_required_remaining_missing_job_url") or 0) == 1
-    assert mock_checkpoint.call_args_list[-1].kwargs["checkpoint_status"] == "awaiting_review"
+    assert final_transition["checkpoint"]["checkpoint_status"] == "awaiting_review"
 
     review_events = [call.args[0] for call in mock_append.call_args_list if call.args and str(getattr(call.args[0], "stage", "")) == "cv_review_required"]
     assert review_events
@@ -4565,7 +4574,7 @@ def test_shared_progress_snapshot_persists_normalized_pipeline_state() -> None:
          patch("fitcv_cp.worker_job.update_run_stage_transition_artifacts"), \
          patch("fitcv_cp.worker_job._persist_mapping_suggestions_snapshot"), \
          patch("fitcv_cp.worker_job._synonym_propose_enabled_from_run_record", return_value=False), \
-         patch("fitcv_cp.worker_job.persist_pipeline_snapshot") as persist_snapshot:
+         patch("fitcv_cp.worker_job.commit_run_lifecycle_transition") as mock_commit_transition:
         _persist_shared_progress_snapshot(
             run_id="run-1",
             run_record=run_record,
@@ -4575,9 +4584,12 @@ def test_shared_progress_snapshot_persists_normalized_pipeline_state() -> None:
             run_status=RunStatus.RUNNING,
         )
 
-    persist_snapshot.assert_called_once_with(
-        "run-1", summary, run_status=RunStatus.RUNNING, snapshot_at=snapshot_at
-    )
+    transition = mock_commit_transition.call_args.kwargs
+    assert transition["status"] is RunStatus.RUNNING
+    assert transition["summary"] is summary
+    assert transition["snapshot_summary"] is summary
+    assert transition["snapshot_at"] == snapshot_at
+    assert "stage_transition_artifacts_json" in transition["compatibility_fields"]
 
 
 

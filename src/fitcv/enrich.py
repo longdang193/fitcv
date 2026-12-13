@@ -53,6 +53,8 @@ from fitcv.llm_runtime import (
     LlmRuntimeFailure,
     LlmRuntimeResult,
     LlmTaskRequest,
+    LlmTransportPool,
+    get_llm_transport_pool,
     LlmValidationResult,
     execute_llm_task,
     project_llm_runtime_evidence,
@@ -2214,6 +2216,7 @@ def _execute_enrich_runtime(
     adapter: LlmAdapter | None = None,
     enrich_request: dict[str, Any] | None = None,
     resolved_route: LlmRouting | None = None,
+    transport_pool: LlmTransportPool | None = None,
 ) -> LlmRuntimeResult:
     request_record = enrich_request or build_enrich_request(job, config, resolved_route=resolved_route)
     request = request_record["request"]
@@ -2263,6 +2266,7 @@ def _execute_enrich_runtime(
         validator=_validator,
         adapter=adapter,
         resolved_route=request_record["route"],
+        transport_pool=transport_pool,
         retry_policy={"maximum_attempts": 1, "initial_backoff_seconds": 0},
     )
 
@@ -2372,9 +2376,15 @@ def enrich_job(
     job: dict[str, Any], config: dict[str, Any], *,
     enrich_request: dict[str, Any] | None = None,
     resolved_route: LlmRouting | None = None,
+    transport_pool: LlmTransportPool | None = None,
 ) -> dict[str, Any]:
     """Extract structured fields through shared LLM runtime."""
-    return _enrich_result_to_row(job, config, _execute_enrich_runtime(job, config, enrich_request=enrich_request, resolved_route=resolved_route))
+    transport_pool = transport_pool or get_llm_transport_pool()
+    result = _execute_enrich_runtime(
+        job, config, enrich_request=enrich_request,
+        resolved_route=resolved_route, transport_pool=transport_pool,
+    )
+    return _enrich_result_to_row(job, config, result)
 
 
 def _enrich_one(
@@ -2386,6 +2396,7 @@ def _enrich_one(
     input_index: int = 0,
     cancellation_callback: Callable[[], None] | None = None,
     resolved_route: LlmRouting | None = None,
+    transport_pool: LlmTransportPool | None = None,
 ) -> dict[str, Any]:
     """Enrich one job with System-owned fixed-backoff retry semantics."""
     maximum_attempts = get_system_maximum_attempts(config)
@@ -2405,14 +2416,20 @@ def _enrich_one(
             request_record = build_enrich_request(job, config, resolved_route=resolved_route)
             if runtime_observation_callback is None:
                 try:
-                    enriched = enrich_job(job, config, enrich_request=request_record, resolved_route=resolved_route)
+                    enriched = enrich_job(
+                        job, config, enrich_request=request_record,
+                        resolved_route=resolved_route, transport_pool=transport_pool,
+                    )
                 except TypeError as exc:
                     if "unexpected keyword argument" not in str(exc):
                         raise
                     enriched = enrich_job(job, config)
             else:
                 try:
-                    result = _execute_enrich_runtime(job, config, enrich_request=request_record, resolved_route=resolved_route)
+                    result = _execute_enrich_runtime(
+                        job, config, enrich_request=request_record,
+                        resolved_route=resolved_route, transport_pool=transport_pool,
+                    )
                 except TypeError as exc:
                     if "unexpected keyword argument" not in str(exc):
                         raise
@@ -2498,6 +2515,7 @@ def enrich_batch(
     runtime_observation_callback: Callable[[dict[str, Any]], None] | None = None,
     on_item_complete: Callable[[dict[str, Any]], None] | None = None,
     cancellation_callback: Callable[[], None] | None = None,
+    transport_pool: LlmTransportPool | None = None,
 ) -> list[dict[str, Any]]:
     """Enrich one job per future while returning rows in input order."""
     from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -2509,6 +2527,7 @@ def enrich_batch(
     )
     if not normalized_jobs:
         return []
+    transport_pool = transport_pool or get_llm_transport_pool()
     try:
         resolved_route = resolve_llm_routing("enrich_extraction", runtime_config=config)
     except Exception:
@@ -2525,6 +2544,7 @@ def enrich_batch(
                 input_index=idx,
                 cancellation_callback=cancellation_callback,
                 resolved_route=resolved_route,
+                transport_pool=transport_pool,
             ): idx
             for idx, job in enumerate(normalized_jobs)
         }
@@ -2545,7 +2565,6 @@ def enrich_batch(
             for future in future_to_idx:
                 future.cancel()
             raise
-
     return [row for row in results if row is not None]
 
 
@@ -2833,6 +2852,17 @@ def load_run_structured_jobs(
                 for row in rows
             ],
         )
+        run_job_cols = {
+            str(col[1] or "")
+            for col in conn.execute("PRAGMA table_info(run_jobs)").fetchall()
+        }
+        if "query_projection_version" in run_job_cols and conn.execute(
+            "SELECT 1 FROM pipeline_runs WHERE run_id=? LIMIT 1",
+            (run_id,),
+        ).fetchone() is not None:
+            from fitcv_cp import sqlite_store as cp_sqlite_store
+
+            cp_sqlite_store._refresh_run_job_query_projections_in_conn(conn, run_id)
         conn.commit()
     return len(rows)
 

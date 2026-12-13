@@ -17,6 +17,7 @@ tags:
 from __future__ import annotations
 
 import json
+import threading
 from dataclasses import replace
 from typing import Any
 from unittest.mock import patch
@@ -141,6 +142,115 @@ def test_transport_pool_stale_discard_keeps_newer_client() -> None:
     assert not current.closed
     assert pool.get(route, "secret") is current
     pool.close()
+
+
+@pytest.mark.parametrize("retire_scope", ["discard", "eviction", "close"])
+def test_transport_pool_defers_disposal_until_active_lease_settles(retire_scope: str) -> None:
+    class Client:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    created: list[Client] = []
+
+    def factory(**_kwargs: Any) -> Client:
+        client = Client()
+        created.append(client)
+        return client
+
+    pool = LlmTransportPool(max_clients=1, client_factory=factory)
+    route = _route()
+    entered = threading.Event()
+    release = threading.Event()
+
+    def active_request() -> None:
+        with pool.lease(route, "secret") as client:
+            entered.set()
+            assert release.wait(timeout=2)
+            assert not client.closed
+
+    thread = threading.Thread(target=active_request)
+    thread.start()
+    assert entered.wait(timeout=2)
+
+    if retire_scope == "discard":
+        pool.discard(route, "secret")
+    elif retire_scope == "eviction":
+        pool.get(replace(route, base_url="https://other.example/v1"), "secret")
+    else:
+        pool.close()
+        with pytest.raises(RuntimeError, match="scope is closed"):
+            with pool.lease(route, "secret"):
+                pass
+
+    assert not created[0].closed
+    release.set()
+    thread.join(timeout=2)
+    assert not thread.is_alive()
+    assert created[0].closed
+    pool.close()
+
+
+def test_anthropic_adapter_reuses_scoped_client_and_preserves_request_contract() -> None:
+    from fitcv.llm_runtime import _anthropic_messages_adapter
+
+    class Response:
+        headers = {"request-id": "req-anthropic"}
+
+        def raise_for_status(self) -> None:
+            return
+
+        def json(self) -> dict[str, Any]:
+            return {
+                "id": "msg-1",
+                "content": [{"type": "text", "text": '{"answer":"ok"}'}],
+                "usage": {"input_tokens": 3},
+            }
+
+    class Client:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict[str, Any]]] = []
+            self.closed = False
+
+        def post(self, url: str, **kwargs: Any) -> Response:
+            self.calls.append((url, kwargs))
+            return Response()
+
+        def close(self) -> None:
+            self.closed = True
+
+    clients: list[Client] = []
+
+    def factory(**_kwargs: Any) -> Client:
+        client = Client()
+        clients.append(client)
+        return client
+
+    pool = LlmTransportPool(client_factory=factory)
+    route = replace(
+        _route(wire_api="messages"),
+        provider="anthropic",
+        base_url="https://api.anthropic.example/v1",
+    )
+    request = replace(_request(), instructions="System rules", max_output_tokens=123)
+    first = _anthropic_messages_adapter(request, route, "anthropic-secret", transport_pool=pool)
+    second = _anthropic_messages_adapter(request, route, "anthropic-secret", transport_pool=pool)
+
+    assert first.raw_text == second.raw_text == '{"answer":"ok"}'
+    assert first.response_id == "msg-1"
+    assert first.trace_id == "req-anthropic"
+    assert len(clients) == 1
+    assert len(clients[0].calls) == 2
+    url, sent = clients[0].calls[0]
+    assert url == "https://api.anthropic.example/v1/messages"
+    assert sent["headers"]["x-api-key"] == "anthropic-secret"
+    assert sent["headers"]["anthropic-version"] == "2023-06-01"
+    assert sent["json"]["system"] == "System rules"
+    assert sent["json"]["max_tokens"] == 123
+    pool.close()
+    assert clients[0].closed
 
 
 def test_openai_adapter_reuses_compatible_client_until_pool_close() -> None:

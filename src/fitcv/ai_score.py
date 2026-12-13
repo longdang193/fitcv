@@ -43,7 +43,7 @@ from fitcv.llm_runtime import (
     LlmRuntimeResult,
     LlmTaskRequest,
     LlmTransportPool,
-    get_ranking_transport_pool,
+    get_llm_transport_pool,
     LlmValidationResult,
     execute_llm_task,
     project_llm_runtime_evidence,
@@ -1639,7 +1639,7 @@ def run_ai_scoring(
         default=1,
     )
     selected_jobs = shortlist[:effective_top_n]
-    transport_pool = transport_pool or get_ranking_transport_pool()
+    transport_pool = transport_pool or get_llm_transport_pool()
 
     def _score_single(input_index: int, job: dict[str, Any]) -> dict[str, Any]:
         ranking_input_source = job.get("ranking_input") or {}

@@ -139,6 +139,7 @@ class RunStore(Protocol):
     def get_process_events(self, process_type: str, process_id: str, *, limit: int = 200, cursor: str | None = None, direction: str = "after") -> dict[str, Any]: ...
     def update_run_status(self, run_id: str, status: Any, **kwargs: Any) -> dict[str, str]: ...
     def update_run_checkpoint(self, run_id: str, **kwargs: Any) -> dict[str, str]: ...
+    def commit_run_lifecycle_transition(self, run_id: str, **kwargs: Any) -> dict[str, str]: ...
     def request_run_cancel(
         self,
         run_id: str,
@@ -324,6 +325,7 @@ class ControlPlaneStore:
     fail_idempotent_action_fn: Any | None = None
     complete_idempotent_action_fn: Any | None = None
     complete_idempotent_binary_action_fn: Any | None = None
+    commit_run_lifecycle_transition_fn: Any | None = None
 
     def __post_init__(self) -> None:
         if self.backend_runtime is not None:
@@ -1060,6 +1062,14 @@ class ControlPlaneStore:
         return self._call_dict(
             self.update_run_checkpoint_fn,
             sqlite_store.update_run_checkpoint,
+            run_id,
+            **kwargs,
+        )
+
+    def commit_run_lifecycle_transition(self, run_id: str, **kwargs: Any) -> dict[str, str]:
+        return self._call_dict(
+            self.commit_run_lifecycle_transition_fn,
+            sqlite_store.commit_run_lifecycle_transition,
             run_id,
             **kwargs,
         )

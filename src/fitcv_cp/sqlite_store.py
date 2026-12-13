@@ -39,7 +39,7 @@ from fitcv.candidate_ingest import CandidateIngestError, validate_candidate_sour
 from fitcv.persistence import get_local_sqlite_path
 from fitcv.shortlist_runtime import build_contract_fingerprint
 from fitcv.ranking_contract import normalize_score_state
-from fitcv.rule_filter import evaluate_title_filter
+from fitcv.rule_filter import evaluate_title_filter, normalize_title_keywords
 from fitcv.pipeline_stages.common import job_identity_index_keys, job_identity_keys
 from fitcv_cp.backend_runtime import get_backend_runtime
 from fitcv_cp.candidate_profile_seeds import build_candidate_profile_seeds
@@ -72,6 +72,9 @@ from fitcv_cp.run_lifecycle import (
     result_bucket_for_job_stage,
     run_display_status,
     run_stage_status_from_pipeline,
+)
+from fitcv_cp.sqlite_run_job_selection import (
+    stage_selection_cte_and_join_sql as _stage_selection_cte_and_join_sql,
 )
 from fitcv_cp.run_artifact_contracts import (
     _sanitized_render_acceptance,
@@ -132,7 +135,7 @@ _EVENT_APPEND_RETRY_DELAY_SECONDS = 0.2
 _DEGRADATION_REASON_NONE = "none"
 _SQLITE_OPEN_RETRY_ATTEMPTS = 3
 _SQLITE_OPEN_RETRY_DELAY_SECONDS = 0.2
-CONTROL_PLANE_SCHEMA_VERSION = 9
+CONTROL_PLANE_SCHEMA_VERSION = 10
 _CV_PDF_STATUSES = {"pending", "generated", "failed"}
 _CV_SUBMISSION_CLEARANCES = {"blocked", "eligible"}
 _USABLE_CV_GENERATION_STATUSES = frozenset({"generated", "review_required", "not_validated", "pdf_failed"})
@@ -754,6 +757,122 @@ def _migrate_control_plane_schema_8_to_9(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
 
 
+def _ensure_run_job_query_projection_columns(
+    conn: sqlite3.Connection,
+    *,
+    existing_version: int,
+) -> None:
+    pipeline_run_columns = {
+        str(row[1] or "")
+        for row in conn.execute("PRAGMA table_info(pipeline_runs)").fetchall()
+    }
+    if "projected_structured_count" not in pipeline_run_columns:
+        conn.execute(
+            "ALTER TABLE pipeline_runs ADD COLUMN projected_structured_count INTEGER NOT NULL DEFAULT 0"
+        )
+    if "results_export_dirty" not in pipeline_run_columns:
+        conn.execute(
+            "ALTER TABLE pipeline_runs ADD COLUMN results_export_dirty INTEGER NOT NULL DEFAULT 0"
+        )
+
+    run_job_columns = {
+        str(row[1] or "")
+        for row in conn.execute("PRAGMA table_info(run_jobs)").fetchall()
+    }
+    for column, definition in (
+        ("ai_score", "REAL"),
+        ("score_status", "TEXT"),
+        ("search_text_normalized", "TEXT NOT NULL DEFAULT ''"),
+        ("title_sort_key", "TEXT NOT NULL DEFAULT ''"),
+        ("query_projection_version", "INTEGER NOT NULL DEFAULT 0"),
+    ):
+        if column not in run_job_columns:
+            conn.execute(f"ALTER TABLE run_jobs ADD COLUMN {column} {definition}")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_run_jobs_score_sort "
+        "ON run_jobs(run_id, (ai_score IS NULL), ai_score DESC, title_sort_key, source_url, run_job_id)"
+    )
+
+    stage_result_columns = {
+        str(row[1] or "")
+        for row in conn.execute("PRAGMA table_info(run_job_stage_results)").fetchall()
+    }
+    if "skip_is_terminal_rejection" not in stage_result_columns:
+        conn.execute(
+            "ALTER TABLE run_job_stage_results ADD COLUMN skip_is_terminal_rejection INTEGER NOT NULL DEFAULT 0"
+        )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_run_job_stage_results_stage_status "
+        "ON run_job_stage_results(stage_id, run_job_id, status)"
+    )
+    skip_truthy_sql = """(
+        NEW.evidence_json IS NOT NULL
+        AND json_valid(NEW.evidence_json)
+        AND (
+            json_type(NEW.evidence_json, '$.skip_is_terminal_rejection') = 'true'
+            OR (
+                json_type(NEW.evidence_json, '$.skip_is_terminal_rejection') IN ('integer', 'real')
+                AND json_extract(NEW.evidence_json, '$.skip_is_terminal_rejection') != 0
+            )
+            OR (
+                json_type(NEW.evidence_json, '$.skip_is_terminal_rejection') = 'text'
+                AND length(json_extract(NEW.evidence_json, '$.skip_is_terminal_rejection')) > 0
+            )
+        )
+    )"""
+    conn.execute(
+        f"""
+        CREATE TRIGGER IF NOT EXISTS trg_run_job_stage_results_skip_ins
+        AFTER INSERT ON run_job_stage_results
+        WHEN NEW.status = 'skipped' AND NEW.skip_is_terminal_rejection = 0 AND {skip_truthy_sql}
+        BEGIN
+            UPDATE run_job_stage_results
+            SET skip_is_terminal_rejection = 1
+            WHERE run_job_id = NEW.run_job_id AND stage_id = NEW.stage_id;
+        END
+        """
+    )
+    conn.execute(
+        f"""
+        CREATE TRIGGER IF NOT EXISTS trg_run_job_stage_results_skip_upd
+        AFTER UPDATE OF status, evidence_json ON run_job_stage_results
+        WHEN (
+            CASE WHEN NEW.status = 'skipped' AND {skip_truthy_sql} THEN 1 ELSE 0 END
+        ) != NEW.skip_is_terminal_rejection
+        BEGIN
+            UPDATE run_job_stage_results
+            SET skip_is_terminal_rejection = CASE
+                WHEN NEW.status = 'skipped' AND {skip_truthy_sql} THEN 1 ELSE 0 END
+            WHERE run_job_id = NEW.run_job_id AND stage_id = NEW.stage_id;
+        END
+        """
+    )
+
+    if existing_version < 10:
+        skipped_rows = conn.execute(
+            "SELECT run_job_id, stage_id, evidence_json FROM run_job_stage_results WHERE status = 'skipped'"
+        ).fetchall()
+        updates = [
+            (_extract_skip_is_terminal_rejection(row[2]), row[0], row[1])
+            for row in skipped_rows
+        ]
+        if updates:
+            conn.executemany(
+                "UPDATE run_job_stage_results SET skip_is_terminal_rejection = ? WHERE run_job_id = ? AND stage_id = ?",
+                updates,
+            )
+
+    if {"run_job_id", "run_id", "source_snapshot_json", "query_projection_version"} <= run_job_columns or existing_version < 10:
+        unprojected_run_ids = [
+            str(row[0])
+            for row in conn.execute(
+                "SELECT DISTINCT run_id FROM run_jobs WHERE query_projection_version < 1"
+            ).fetchall()
+        ]
+        for run_id in unprojected_run_ids:
+            _refresh_run_job_query_projections_in_conn(conn, run_id)
+
+
 def _ensure_control_plane_schema(
     conn: sqlite3.Connection,
     *,
@@ -767,7 +886,7 @@ def _ensure_control_plane_schema(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
         )
     }
-    if version not in {0, 3, 4, 5, 6, 7, 8, CONTROL_PLANE_SCHEMA_VERSION} or (version == 0 and existing_tables):
+    if version not in {0, 3, 4, 5, 6, 7, 8, 9, CONTROL_PLANE_SCHEMA_VERSION} or (version == 0 and existing_tables):
         raise DatabaseSchemaIncompatibleError(version)
     validate_catalog(tuple(record.as_dict() for record in BUNDLED_COMPANY_CATALOG))
     if version == CONTROL_PLANE_SCHEMA_VERSION and "integration_migrations" in existing_tables:
@@ -947,6 +1066,8 @@ def _ensure_control_plane_schema(
         error_message TEXT,
         partial_completion INTEGER NOT NULL DEFAULT 0 CHECK (partial_completion IN (0, 1)),
         search_text_normalized TEXT NOT NULL DEFAULT '',
+        projected_structured_count INTEGER NOT NULL DEFAULT 0 CHECK (projected_structured_count >= 0),
+        results_export_dirty INTEGER NOT NULL DEFAULT 0 CHECK (results_export_dirty IN (0, 1)),
         row_revision INTEGER NOT NULL DEFAULT 1 CHECK (row_revision > 0),
         compatibility_json TEXT NOT NULL CHECK (json_valid(compatibility_json)),
         CHECK (finished_at IS NULL OR backend_status IN ('cancelled', 'succeeded', 'failed')),
@@ -1092,6 +1213,11 @@ def _ensure_control_plane_schema(
         role_family TEXT,
         domain TEXT,
         skills_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(skills_json)),
+        ai_score REAL,
+        score_status TEXT,
+        search_text_normalized TEXT NOT NULL DEFAULT '',
+        title_sort_key TEXT NOT NULL DEFAULT '',
+        query_projection_version INTEGER NOT NULL DEFAULT 0 CHECK (query_projection_version >= 0),
         current_stage_id TEXT,
         current_cv_version_id TEXT,
         current_cv_evaluation_id TEXT,
@@ -1100,6 +1226,7 @@ def _ensure_control_plane_schema(
     );
     CREATE INDEX IF NOT EXISTS ix_run_jobs_title ON run_jobs(run_id, title COLLATE NOCASE, run_job_id);
     CREATE INDEX IF NOT EXISTS ix_run_jobs_fingerprint ON run_jobs(source_fingerprint);
+    CREATE INDEX IF NOT EXISTS ix_run_jobs_score_sort ON run_jobs(run_id, (ai_score IS NULL), ai_score DESC, title_sort_key, source_url, run_job_id);
 
     CREATE TABLE IF NOT EXISTS run_job_stage_results (
         run_job_id TEXT NOT NULL REFERENCES run_jobs(run_job_id) ON DELETE CASCADE,
@@ -1108,11 +1235,13 @@ def _ensure_control_plane_schema(
         outcome_code TEXT,
         reason_code TEXT,
         evidence_json TEXT CHECK (evidence_json IS NULL OR json_valid(evidence_json)),
+        skip_is_terminal_rejection INTEGER NOT NULL DEFAULT 0 CHECK (skip_is_terminal_rejection IN (0, 1)),
         started_at TEXT,
         finished_at TEXT,
         row_revision INTEGER NOT NULL DEFAULT 1 CHECK (row_revision > 0),
         PRIMARY KEY (run_job_id, stage_id)
     );
+    CREATE INDEX IF NOT EXISTS ix_run_job_stage_results_stage_status ON run_job_stage_results(stage_id, run_job_id, status);
 
     CREATE TABLE IF NOT EXISTS cv_versions (
         version_id TEXT PRIMARY KEY,
@@ -1569,12 +1698,14 @@ def _ensure_control_plane_schema(
         _ensure_run_inputs_snapshot_columns(conn)
         _ensure_scan_execution_columns(conn)
         _ensure_run_history_migration_tables(conn)
+        _ensure_process_event_tables(conn, migrate_legacy=False)
         if version == 6:
             _migrate_control_plane_schema_6_to_7(conn)
         if version == 7:
             _migrate_control_plane_schema_7_to_8(conn)
         if version in {6, 7, 8}:
             _migrate_control_plane_schema_8_to_9(conn)
+        _ensure_run_job_query_projection_columns(conn, existing_version=version)
         _quarantine_legacy_example_companies(conn)
         conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS ux_tracked_companies_catalog_identity "
@@ -1834,7 +1965,7 @@ def ensure_control_plane_database(
         recover_all_process_event_journals()
         return
     with _sqlite_connection(database_path) as conn:
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         _ensure_process_event_tables(conn)
     recover_all_process_event_journals()
 
@@ -1921,7 +2052,7 @@ def get_synonym_policy(
         raise ValueError(f"unsupported synonym type: {synonym_type}")
     path = database_path or Path(_local_sqlite_path())
     with _sqlite_connection(path) as conn:
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         return _synonym_policy_resource(conn, synonym_type)
 
 def save_synonym_policy_draft(
@@ -1935,7 +2066,7 @@ def save_synonym_policy_draft(
 ) -> dict[str, Any]:
     path = database_path or Path(_local_sqlite_path())
     with _sqlite_connection(path) as conn:
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         conn.execute("BEGIN IMMEDIATE")
         current = conn.execute(
             "SELECT revision FROM synonym_policy_drafts WHERE synonym_type = ?",
@@ -1978,7 +2109,7 @@ def save_synonym_policy_draft(
 def resolve_active_synonym_bundle(*, database_path: Path | None = None) -> dict[str, Any]:
     path = database_path or Path(_local_sqlite_path())
     with _sqlite_connection(path) as conn:
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         conn.row_factory = sqlite3.Row
         row = conn.execute(
             """SELECT br.*, ps.mirror_status, ps.mirror_error_code,
@@ -2040,7 +2171,7 @@ def repair_active_synonym_policy_mirrors(
         repair_synonym_policy_mirrors(active["normalized_bundle"], paths=synonym_paths)
     except (OSError, UnicodeError, ValueError):
         with _sqlite_connection(path) as conn:
-            _ensure_control_plane_schema(conn)
+            _require_control_plane_schema(conn)
             conn.execute(
                 """UPDATE synonym_policy_state
                    SET mirror_status='repair_failed', mirror_error_code=?, updated_at=?
@@ -2053,7 +2184,7 @@ def repair_active_synonym_policy_mirrors(
             conn.commit()
         raise
     with _sqlite_connection(path) as conn:
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         conn.execute(
             """UPDATE synonym_policy_state
                SET mirror_status='in_sync', mirror_error_code=NULL, updated_at=?
@@ -2198,7 +2329,7 @@ def activate_synonym_policy_bundle(
         raise ValueError(f"unsupported synonym type: {synonym_type}")
     path = database_path or Path(_local_sqlite_path())
     with _sqlite_connection(path) as conn:
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         conn.row_factory = sqlite3.Row
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -2230,7 +2361,7 @@ def activate_synonym_policy_bundle_set(
     path = database_path or Path(_local_sqlite_path())
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
     with _sqlite_connection(path) as conn:
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         conn.row_factory = sqlite3.Row
         conn.execute("BEGIN IMMEDIATE")
         state = conn.execute("SELECT * FROM synonym_policy_state WHERE state_id = 1").fetchone()
@@ -2319,7 +2450,7 @@ def ingest_synonym_suggestions(
     actionable_suggestion_ids: list[str] = []
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
     with _sqlite_connection(path) as conn:
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         conn.execute("BEGIN IMMEDIATE")
         for item in suggestions:
             synonym_type = str(item.get("synonym_type") or "").strip()
@@ -2500,7 +2631,7 @@ def get_synonym_suggestion(
     path = database_path or Path(_local_sqlite_path())
     with _sqlite_connection(path) as conn:
         conn.row_factory = sqlite3.Row
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         row = conn.execute(
             """SELECT s.*, COUNT(src.run_id) AS source_count
                FROM synonym_suggestions s
@@ -2705,7 +2836,7 @@ def record_synonym_automation_checkpoint(
     }
     path = database_path or Path(_local_sqlite_path())
     with _sqlite_connection(path) as conn:
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         processing_run_id = _record_synonym_processing_run(
             conn,
             action="automation_checkpoint",
@@ -2726,7 +2857,7 @@ def get_synonym_automation_checkpoint(
 ) -> dict[str, Any] | None:
     path = database_path or Path(_local_sqlite_path())
     with _sqlite_connection(path) as conn:
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         row = conn.execute(
             "SELECT summary_json FROM synonym_processing_runs WHERE source_operation = ? "
             "ORDER BY processed_at DESC, processing_run_id DESC LIMIT 1",
@@ -3135,7 +3266,7 @@ def query_synonym_processing_runs(
     path = database_path or Path(_local_sqlite_path())
     with _sqlite_connection(path) as conn:
         conn.row_factory = sqlite3.Row
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         total = int(conn.execute("SELECT COUNT(*) FROM synonym_processing_runs").fetchone()[0])
         rows = conn.execute(
             "SELECT * FROM synonym_processing_runs ORDER BY processed_at DESC, processing_run_id DESC LIMIT ? OFFSET ?",
@@ -3148,7 +3279,7 @@ def delete_run_synonym_sources(
 ) -> dict[str, int]:
     path = database_path or Path(_local_sqlite_path())
     with _sqlite_connection(path) as conn:
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         conn.execute("BEGIN IMMEDIATE")
         deleted_sources = conn.execute(
             "DELETE FROM synonym_suggestion_sources WHERE run_id = ?", (run_id,)
@@ -3318,7 +3449,7 @@ def create_candidate_profile_creation_attempt(
     request_fingerprint = hashlib.sha256(json.dumps([normalized_name, original_filename, media_type, checksum], separators=(",", ":")).encode()).hexdigest()
     now = datetime.datetime.now(datetime.timezone.utc)
     with _sqlite_connection(path) as conn:
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         conn.row_factory = sqlite3.Row
         existing = conn.execute("SELECT request_fingerprint, response_json FROM idempotent_actions WHERE action_scope='candidate_profile_create' AND idempotency_key=?", (idempotency_key,)).fetchone()
         if existing is not None:
@@ -3357,7 +3488,7 @@ def get_candidate_profile_creation_attempt(attempt_id: str, *, database_path: Pa
     path = database_path or Path(_local_sqlite_path())
     reconcile_candidate_profile_attempts(database_path=path)
     with _sqlite_connection(path) as conn:
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         return _candidate_profile_attempt_resource(conn, attempt_id)
 
 
@@ -3365,7 +3496,7 @@ def query_candidate_profile_creation_attempts(*, database_path: Path | None = No
     path = database_path or Path(_local_sqlite_path())
     reconcile_candidate_profile_attempts(database_path=path)
     with _sqlite_connection(path) as conn:
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         ids = [
             str(row[0])
             for row in conn.execute(
@@ -3390,7 +3521,7 @@ def discard_candidate_profile_creation_attempt(
     path = database_path or Path(_local_sqlite_path())
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
     with _sqlite_connection(path) as conn:
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         conn.row_factory = sqlite3.Row
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -3487,7 +3618,7 @@ def create_candidate_profile_edit_attempt(
     current = datetime.datetime.now(datetime.timezone.utc)
     now = current.isoformat()
     with _sqlite_connection(path) as conn:
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         conn.row_factory = sqlite3.Row
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -3759,7 +3890,7 @@ def create_candidate_profile_edit_attempt(
 def get_candidate_profile_source(attempt_id: str, *, database_path: Path | None = None) -> dict[str, Any] | None:
     path = database_path or Path(_local_sqlite_path())
     with _sqlite_connection(path) as conn:
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         row = conn.execute("SELECT original_filename, media_type, checksum, source_bytes, source_available FROM candidate_profile_source_documents WHERE attempt_id=?", (attempt_id,)).fetchone()
         if row is None:
             return None
@@ -3814,7 +3945,7 @@ def register_candidate_profile_source_blocks(
 ) -> None:
     path = database_path or Path(_local_sqlite_path())
     with _sqlite_connection(path) as conn:
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         conn.row_factory = sqlite3.Row
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -3844,7 +3975,7 @@ def get_candidate_profile_source_block(
 ) -> dict[str, Any] | None:
     path = database_path or Path(_local_sqlite_path())
     with _sqlite_connection(path) as conn:
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         row = conn.execute(
             """
             SELECT source_block_id, text, locator_json, kind, checksum
@@ -3881,7 +4012,7 @@ def get_candidate_profile_review(
     table, fingerprint_column = _candidate_profile_snapshot_table(stage)
     path = database_path or Path(_local_sqlite_path())
     with _sqlite_connection(path) as conn:
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         conn.row_factory = sqlite3.Row
         attempt = conn.execute(
             f"SELECT revision, creation_status, {fingerprint_column} AS fingerprint FROM candidate_profile_creation_attempts WHERE attempt_id=?",
@@ -3943,7 +4074,7 @@ def publish_candidate_profile_stage_result(
     path = database_path or Path(_local_sqlite_path())
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
     with _sqlite_connection(path) as conn:
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         conn.row_factory = sqlite3.Row
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -4173,7 +4304,7 @@ def patch_candidate_profile_review(
     path = database_path or Path(_local_sqlite_path())
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
     with _sqlite_connection(path) as conn:
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         conn.row_factory = sqlite3.Row
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -4308,7 +4439,7 @@ def regenerate_candidate_profile_review(
     current = datetime.datetime.now(datetime.timezone.utc)
     now = current.isoformat()
     with _sqlite_connection(path) as conn:
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         conn.row_factory = sqlite3.Row
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -4405,7 +4536,7 @@ def undo_candidate_profile_regeneration(
     path = database_path or Path(_local_sqlite_path())
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
     with _sqlite_connection(path) as conn:
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         conn.row_factory = sqlite3.Row
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -4515,7 +4646,7 @@ def approve_candidate_profile_review(
     current = datetime.datetime.now(datetime.timezone.utc)
     now = current.isoformat()
     with _sqlite_connection(path) as conn:
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         conn.row_factory = sqlite3.Row
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -4682,7 +4813,7 @@ def get_candidate_profile_confirmation(
 ) -> dict[str, Any] | None:
     path = database_path or Path(_local_sqlite_path())
     with _sqlite_connection(path) as conn:
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         if conn.execute(
             "SELECT 1 FROM candidate_profile_creation_attempts WHERE attempt_id=?",
             (attempt_id,),
@@ -4768,7 +4899,7 @@ def _record_candidate_profile_confirmation_failure(
     if cause is not None:
         failure["details"] = f"{type(cause).__name__}: {cause}"
     with _sqlite_connection(path) as conn:
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         conn.execute("BEGIN IMMEDIATE")
         try:
             conn.execute(
@@ -4808,7 +4939,7 @@ def confirm_candidate_profile_creation_attempt(
     path = database_path or Path(_local_sqlite_path())
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
     with _sqlite_connection(path) as conn:
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         conn.row_factory = sqlite3.Row
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -4903,7 +5034,7 @@ def retry_candidate_profile_creation_attempt(
     current = datetime.datetime.now(datetime.timezone.utc)
     now = current.isoformat()
     with _sqlite_connection(path) as conn:
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         conn.row_factory = sqlite3.Row
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -4988,7 +5119,7 @@ def claim_candidate_profile_processing(
     path = database_path or Path(_local_sqlite_path())
     now = datetime.datetime.now(datetime.timezone.utc)
     with _sqlite_connection(path) as conn:
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT revision FROM candidate_profile_creation_attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
         if row is None:
@@ -5026,7 +5157,7 @@ def fail_candidate_profile_stage(
     path = database_path or Path(_local_sqlite_path())
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
     with _sqlite_connection(path) as conn:
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         conn.row_factory = sqlite3.Row
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -5079,7 +5210,7 @@ def reconcile_candidate_profile_attempts(
     abandoned = 0
     purged = 0
     with _sqlite_connection(path) as conn:
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         conn.execute("BEGIN IMMEDIATE")
         expired_claims = conn.execute(
             """SELECT attempt_id, processing_stage FROM candidate_profile_creation_attempts
@@ -5309,7 +5440,7 @@ def create_candidate_profile_attempt(
 
     path = database_path or Path(_local_sqlite_path())
     with _sqlite_connection(path) as conn:
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         conn.execute("BEGIN IMMEDIATE")
         conn.execute(
             """
@@ -5497,7 +5628,7 @@ def transition_candidate_profile_lifecycle(
         raise ValueError("profile_lifecycle_invalid")
     path = database_path or Path(_local_sqlite_path())
     with _sqlite_connection(path) as conn:
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         conn.row_factory = sqlite3.Row
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -5575,7 +5706,7 @@ def delete_candidate_profile(
     path = database_path or Path(_local_sqlite_path())
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
     with _sqlite_connection(path) as conn:
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         conn.row_factory = sqlite3.Row
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -5648,7 +5779,7 @@ def update_candidate_profile(
     path = database_path or Path(_local_sqlite_path())
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
     with _sqlite_connection(path) as conn:
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         conn.row_factory = sqlite3.Row
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -5862,7 +5993,7 @@ def _provider_store_connection(
     path = database_path or Path(_local_sqlite_path())
     with _sqlite_connection(path, read_only=not write) as conn:
         if write:
-            _ensure_control_plane_schema(conn)
+            _require_control_plane_schema(conn)
         else:
             _require_control_plane_schema(conn)
         conn.row_factory = sqlite3.Row
@@ -5875,7 +6006,7 @@ def _scan_store_connection(
     path = database_path or Path(_local_sqlite_path())
     with _sqlite_connection(path, read_only=not write) as conn:
         if write:
-            _ensure_control_plane_schema(conn)
+            _require_control_plane_schema(conn)
         else:
             _require_control_plane_schema(conn)
         conn.row_factory = sqlite3.Row
@@ -6030,7 +6161,7 @@ def track_company_from_catalog(
 ) -> dict[str, Any]:
     with _sqlite_connection(Path(_local_sqlite_path())) as conn:
         try:
-            _ensure_control_plane_schema(conn)
+            _require_control_plane_schema(conn)
         except ValueError as exc:
             raise ValueError("provider_config_invalid") from exc
         conn.row_factory = sqlite3.Row
@@ -6288,7 +6419,7 @@ def create_scan(
 ) -> dict[str, Any]:
     path = database_path or Path(_local_sqlite_path())
     with _sqlite_connection(path) as conn:
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         conn.row_factory = sqlite3.Row
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -7259,48 +7390,6 @@ def _encode_filter_json(value: Any) -> str:
     )
 
 
-def replace_filter_results(run_id: str, rows: list[dict[str, Any]]) -> None:
-    db_path = Path(_local_sqlite_path())
-    with _sqlite_connection(db_path) as conn:
-        _ensure_local_rule_filter_results_table(conn)
-        conn.execute("DELETE FROM rule_filter_results WHERE run_id = ?", (run_id,))
-        conn.executemany(
-            """
-            INSERT INTO rule_filter_results (
-                run_id,
-                job_url,
-                passed,
-                reasons,
-                marks_json,
-                filtered_at,
-                raw_job_fingerprint,
-                source_job_url,
-                fit_factor_results_json,
-                eligibility_policy_fingerprint,
-                eligibility_decision,
-                eligibility_reason_codes_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            [
-                (
-                    run_id,
-                    str(row.get("job_url") or ""),
-                    1 if bool(row.get("passed")) else 0,
-                    _encode_filter_json(list(row.get("reasons") or [])),
-                    _encode_filter_json(list(row.get("marks") or [])),
-                    str(row.get("filtered_at") or ""),
-                    row.get("raw_job_fingerprint"),
-                    row.get("source_job_url"),
-                    _encode_filter_json(dict(row.get("fit_factor_results") or {})),
-                    row.get("eligibility_policy_fingerprint"),
-                    row.get("eligibility_decision"),
-                    _encode_filter_json(list(row.get("eligibility_reason_codes") or [])),
-                )
-                for row in rows
-            ],
-        )
-        conn.commit()
-
 def _pipeline_run_to_json(run: PipelineRun) -> str:
     payload = dataclasses.asdict(run)
     payload["status"] = run.status.value
@@ -7421,42 +7510,17 @@ def _validate_pipeline_runs_json_field_name(field_name: str) -> None:
             f"Expected one of: {sorted(_PIPELINE_RUNS_JSON_FIELDS)}"
         )
 
-def _update_local_run(
-    run_id: str,
-    mutator: Callable[[PipelineRun], PipelineRun],
-) -> bool:
-    existing = _local_get_run(run_id)
-    if existing is None:
-        return False
-    _local_save_run(mutator(existing))
-    return True
-
-def _update_single_pipeline_run_json_field(
-    *,
-    run_id: str,
-    field_name: str,
-    field_value: str,
-    client: Any | None = None,
-    local_mutator: Callable[[PipelineRun], PipelineRun],
-) -> None:
-    _validate_pipeline_runs_json_field_name(field_name)
-    _mutate_normalized_run(run_id, local_mutator)
-    return
-
 def _update_pipeline_run_json_field_with_result(
     *,
     run_id: str,
     field_name: str,
     field_value: str,
     client: Any | None = None,
-    local_mutator: Callable[[PipelineRun], PipelineRun],
+    local_mutator: Callable[[PipelineRun], PipelineRun] | None = None,
     missing_column_result: PersistenceResult | None = None,
 ) -> PersistenceResult:
     _validate_pipeline_runs_json_field_name(field_name)
-    updated = _mutate_normalized_run(run_id, local_mutator)
-    if not updated:
-        return _persistence_result("degraded", "run_not_found")
-    return _persistence_result("persisted")
+    return _update_run_compatibility_field(run_id, field_name, field_value)
 
 def _pipeline_run_from_json(run_json: str) -> Optional[PipelineRun]:
     try:
@@ -7521,12 +7585,30 @@ def _pipeline_run_from_json(run_json: str) -> Optional[PipelineRun]:
         raw_status=raw_status_value,
     )
 
+def _require_process_event_tables(conn: sqlite3.Connection) -> None:
+    """Verify process-event tables exist on an initialized DB without running DDL."""
+    version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    if version == CONTROL_PLANE_SCHEMA_VERSION:
+        existing_count = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ("
+                "'process_events', 'process_event_integrity_conflicts', "
+                "'process_event_deliveries', 'process_event_migrations')"
+            ).fetchone()[0]
+        )
+        if existing_count == 4:
+            return
+    elif version != 0:
+        raise DatabaseSchemaIncompatibleError(version)
+    _ensure_process_event_tables(conn)
+
+
 def _ensure_process_event_tables(
     conn: sqlite3.Connection,
     *,
     migrate_legacy: bool = True,
 ) -> None:
-    conn.executescript(
+    for statement in (
         """
         CREATE TABLE IF NOT EXISTS process_events (
             schema_version TEXT NOT NULL,
@@ -7542,9 +7624,13 @@ def _ensure_process_event_tables(
             trace_context_json TEXT,
             recorded_at TEXT NOT NULL,
             event_fingerprint TEXT NOT NULL
-        );
+        )
+        """,
+        """
         CREATE INDEX IF NOT EXISTS process_events_process_order
-            ON process_events(process_type, process_id, recorded_at, event_id);
+            ON process_events(process_type, process_id, recorded_at, event_id)
+        """,
+        """
         CREATE TABLE IF NOT EXISTS process_event_integrity_conflicts (
             conflict_id TEXT PRIMARY KEY,
             process_type TEXT NOT NULL,
@@ -7553,9 +7639,13 @@ def _ensure_process_event_tables(
             reason TEXT NOT NULL,
             evidence_json TEXT NOT NULL,
             recorded_at TEXT NOT NULL
-        );
+        )
+        """,
+        """
         CREATE INDEX IF NOT EXISTS process_event_conflicts_process_order
-            ON process_event_integrity_conflicts(process_type, process_id, recorded_at, conflict_id);
+            ON process_event_integrity_conflicts(process_type, process_id, recorded_at, conflict_id)
+        """,
+        """
         CREATE TABLE IF NOT EXISTS process_event_deliveries (
             event_id TEXT NOT NULL,
             sink TEXT NOT NULL,
@@ -7568,23 +7658,30 @@ def _ensure_process_event_tables(
             lease_expires_at TEXT,
             PRIMARY KEY(event_id, sink),
             FOREIGN KEY(event_id) REFERENCES process_events(event_id)
-        );
+        )
+        """,
+        """
         CREATE TABLE IF NOT EXISTS process_event_migrations (
             migration_id TEXT PRIMARY KEY,
             completed_at TEXT NOT NULL,
             source_row_count INTEGER NOT NULL,
             source_fingerprint TEXT NOT NULL
-        );
+        )
+        """,
+        """
         CREATE TRIGGER IF NOT EXISTS process_events_immutable_update
         BEFORE UPDATE ON process_events BEGIN
             SELECT RAISE(ABORT, 'process_events are immutable');
-        END;
+        END
+        """,
+        """
         CREATE TRIGGER IF NOT EXISTS process_events_immutable_delete
         BEFORE DELETE ON process_events BEGIN
             SELECT RAISE(ABORT, 'process_events are immutable');
-        END;
-        """
-    )
+        END
+        """,
+    ):
+        conn.execute(statement)
     columns = {
         str(row[1]) for row in conn.execute("PRAGMA table_info(process_event_deliveries)").fetchall()
     }
@@ -7850,7 +7947,15 @@ def _read_process_event_journal(
     for path in sorted(directory.glob("*.json")):
         try:
             events.append((_process_event_from_record(json.loads(path.read_text(encoding="utf-8"))), path))
+        except FileNotFoundError:
+            # Recovery may unlink the journal entry after glob() enumerates it.
+            continue
         except Exception as exc:
+            try:
+                modified_at = datetime.datetime.fromtimestamp(path.stat().st_mtime, datetime.timezone.utc)
+            except FileNotFoundError:
+                # The malformed file was concurrently recovered/removed; it is no longer diagnostic.
+                continue
             conflicts.append(ProcessEventIntegrityConflict(
                 conflict_id=f"journal:{path.name}",
                 process_type=process_type,
@@ -7858,7 +7963,7 @@ def _read_process_event_journal(
                 event_id=None,
                 reason="journal_malformed",
                 evidence_json=json.dumps({"file": path.name, "error": str(exc)}, sort_keys=True),
-                recorded_at=datetime.datetime.fromtimestamp(path.stat().st_mtime, datetime.timezone.utc),
+                recorded_at=modified_at,
             ))
     conflict_dir = directory / "_conflicts"
     if conflict_dir.exists():
@@ -7874,7 +7979,13 @@ def _read_process_event_journal(
                     evidence_json=str(record["evidence_json"]),
                     recorded_at=datetime.datetime.fromisoformat(str(record["recorded_at"])),
                 ))
+            except FileNotFoundError:
+                continue
             except Exception as exc:
+                try:
+                    modified_at = datetime.datetime.fromtimestamp(path.stat().st_mtime, datetime.timezone.utc)
+                except FileNotFoundError:
+                    continue
                 conflicts.append(ProcessEventIntegrityConflict(
                     conflict_id=f"journal-conflict:{path.name}",
                     process_type=process_type,
@@ -7882,7 +7993,7 @@ def _read_process_event_journal(
                     event_id=None,
                     reason="journal_malformed",
                     evidence_json=json.dumps({"file": path.name, "error": str(exc)}, sort_keys=True),
-                    recorded_at=datetime.datetime.fromtimestamp(path.stat().st_mtime, datetime.timezone.utc),
+                    recorded_at=modified_at,
                 ))
     return events, conflicts
 
@@ -7901,7 +8012,7 @@ def recover_process_event_journal(process_type: str, process_id: str) -> dict[st
     replayed: list[Path] = []
     with _sqlite_connection(db_path) as conn:
         conn.row_factory = sqlite3.Row
-        _ensure_process_event_tables(conn)
+        _require_process_event_tables(conn)
         conn.commit()
         conn.execute("BEGIN IMMEDIATE")
         for event, path in journal_events:
@@ -7949,6 +8060,8 @@ def recover_all_process_event_journals() -> dict[str, int]:
     for path in root.glob("*/*.json"):
         try:
             event = _process_event_from_record(json.loads(path.read_text(encoding="utf-8")))
+        except FileNotFoundError:
+            continue
         except Exception:
             pending += 1
             continue
@@ -7969,7 +8082,7 @@ def append_process_event(
     raise_on_conflict: bool = False,
 ) -> dict[str, str]:
     if conn is not None:
-        _ensure_process_event_tables(conn)
+        _require_process_event_tables(conn)
         disposition = _insert_process_event(
             conn, event, delivery_sinks=delivery_sinks, raise_on_conflict=raise_on_conflict
         )
@@ -7982,7 +8095,7 @@ def append_process_event(
     try:
         db_path.parent.mkdir(parents=True, exist_ok=True)
         with _sqlite_connection(db_path) as local_conn:
-            _ensure_process_event_tables(local_conn)
+            _require_process_event_tables(local_conn)
             disposition = _insert_process_event(
                 local_conn,
                 event,
@@ -8044,7 +8157,7 @@ def record_process_event_delivery(
         raise ValueError("invalid process event delivery status")
     db_path = Path(_local_sqlite_path())
     with _sqlite_connection(db_path) as conn:
-        _ensure_process_event_tables(conn)
+        _require_process_event_tables(conn)
         now = datetime.datetime.now(datetime.timezone.utc)
         if claim_id:
             row = conn.execute(
@@ -8107,7 +8220,7 @@ def claim_process_event_deliveries(
     owner = str(worker_id or uuid.uuid4())
     with _sqlite_connection(db_path) as conn:
         conn.row_factory = sqlite3.Row
-        _ensure_process_event_tables(conn)
+        _require_process_event_tables(conn)
         conn.commit()
         conn.execute("BEGIN IMMEDIATE")
         sink_clause = " AND d.sink = ?" if sink else ""
@@ -8168,7 +8281,7 @@ def list_pending_process_event_deliveries(
         return []
     with _sqlite_connection(db_path) as conn:
         conn.row_factory = sqlite3.Row
-        _ensure_process_event_tables(conn)
+        _require_process_event_tables(conn)
         rows = conn.execute(
             """
             SELECT e.*, d.sink, d.status AS delivery_status, d.reason AS delivery_reason,
@@ -8204,14 +8317,16 @@ def get_process_events(
     limit: int = 200,
     cursor: str | None = None,
     direction: str = "after",
+    include_deliveries: bool = True,
+    include_conflicts: bool = True,
 ) -> dict[str, Any]:
     normalized_limit = max(1, min(int(limit), 500))
     if direction not in {"after", "before"}:
         raise ValueError("invalid_direction")
     db_path = Path(_local_sqlite_path())
     if not db_path.exists():
-        return {"events": [], "integrity_conflicts": [], "deliveries": [], "total_count": 0,
-                "next_cursor": None, "before_cursor": None, "after_cursor": None,
+        return {"events": [], "integrity_conflicts": [], "integrity_conflict_count": 0, "deliveries": [],
+                "total_count": 0, "next_cursor": None, "before_cursor": None, "after_cursor": None,
                 "pending_recovery_count": 0}
     cursor_key: tuple[datetime.datetime, str] | None = None
     if cursor:
@@ -8238,6 +8353,7 @@ def get_process_events(
                              sort_keys=True, separators=(",", ":")).encode("utf-8")
         return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
 
+    journal_dir = _process_event_journal_dir(process_type, process_id)
     with _sqlite_connection(db_path, read_only=True) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute("BEGIN")
@@ -8245,19 +8361,30 @@ def get_process_events(
             "SELECT COUNT(*) FROM process_events WHERE process_type=? AND process_id=?",
             (process_type, process_id),
         ).fetchone()[0])
-        conflicts = [ProcessEventIntegrityConflict(
-            conflict_id=str(row["conflict_id"]), process_type=process_type, process_id=process_id,
-            event_id=row["event_id"], reason=str(row["reason"]), evidence_json=str(row["evidence_json"]),
-            recorded_at=datetime.datetime.fromisoformat(str(row["recorded_at"])),
-        ) for row in conn.execute(
-            "SELECT * FROM process_event_integrity_conflicts WHERE process_type=? AND process_id=? ORDER BY recorded_at, conflict_id",
-            (process_type, process_id),
-        ).fetchall()]
-        deliveries = [dict(row) for row in conn.execute(
-            "SELECT d.* FROM process_event_deliveries d JOIN process_events e ON e.event_id=d.event_id "
-            "WHERE e.process_type=? AND e.process_id=? ORDER BY d.event_id, d.sink",
-            (process_type, process_id),
-        ).fetchall()]
+        if include_conflicts:
+            conflicts = [ProcessEventIntegrityConflict(
+                conflict_id=str(row["conflict_id"]), process_type=process_type, process_id=process_id,
+                event_id=row["event_id"], reason=str(row["reason"]), evidence_json=str(row["evidence_json"]),
+                recorded_at=datetime.datetime.fromisoformat(str(row["recorded_at"])),
+            ) for row in conn.execute(
+                "SELECT * FROM process_event_integrity_conflicts WHERE process_type=? AND process_id=? ORDER BY recorded_at, conflict_id",
+                (process_type, process_id),
+            ).fetchall()]
+            db_conflict_count = len(conflicts)
+        else:
+            conflicts = []
+            db_conflict_count = int(conn.execute(
+                "SELECT COUNT(*) FROM process_event_integrity_conflicts WHERE process_type=? AND process_id=?",
+                (process_type, process_id),
+            ).fetchone()[0])
+        if include_deliveries:
+            deliveries = [dict(row) for row in conn.execute(
+                "SELECT d.* FROM process_event_deliveries d JOIN process_events e ON e.event_id=d.event_id "
+                "WHERE e.process_type=? AND e.process_id=? ORDER BY d.event_id, d.sink",
+                (process_type, process_id),
+            ).fetchall()]
+        else:
+            deliveries = []
         clause = ""
         params: list[Any] = [process_type, process_id]
         if cursor_key is not None:
@@ -8270,29 +8397,46 @@ def get_process_events(
             f"ORDER BY recorded_at {order}, event_id {order} LIMIT ?",
             (*params, normalized_limit + 1),
         ).fetchall()
-    journal_events, journal_conflicts = _read_process_event_journal(process_type, process_id)
-    journal_ids = list(dict.fromkeys(event.event_id for event, _path in journal_events))
-    persisted_journal_ids: set[str] = set()
-    for offset in range(0, len(journal_ids), 500):
-        batch = journal_ids[offset:offset + 500]
-        placeholders = ",".join("?" for _ in batch)
-        with _sqlite_connection(db_path, read_only=True) as conn:
-            persisted_journal_ids.update(
-                str(row[0]) for row in conn.execute(
-                    f"SELECT event_id FROM process_events WHERE event_id IN ({placeholders})", batch
-                ).fetchall()
-            )
-    total_count += sum(event_id not in persisted_journal_ids for event_id in journal_ids)
-    with _sqlite_connection(db_path, read_only=True) as conn:
-        persisted_conflict_ids = {
-            str(row[0]) for row in conn.execute(
-                "SELECT conflict_id FROM process_event_integrity_conflicts WHERE process_type=? AND process_id=?",
-                (process_type, process_id),
-            ).fetchall()
-        }
-    conflicts.extend(
-        conflict for conflict in journal_conflicts if conflict.conflict_id not in persisted_conflict_ids
-    )
+
+        if journal_dir.exists():
+            journal_events, journal_conflicts = _read_process_event_journal(process_type, process_id)
+            journal_ids = list(dict.fromkeys(event.event_id for event, _path in journal_events))
+            persisted_journal_ids: set[str] = set()
+            for offset in range(0, len(journal_ids), 500):
+                batch = journal_ids[offset:offset + 500]
+                placeholders = ",".join("?" for _ in batch)
+                persisted_journal_ids.update(
+                    str(row[0]) for row in conn.execute(
+                        f"SELECT event_id FROM process_events WHERE event_id IN ({placeholders})", batch
+                    ).fetchall()
+                )
+            total_count += sum(event_id not in persisted_journal_ids for event_id in journal_ids)
+            if journal_conflicts:
+                journal_conflict_ids = list(dict.fromkeys(c.conflict_id for c in journal_conflicts))
+                persisted_conflict_ids: set[str] = set()
+                for offset in range(0, len(journal_conflict_ids), 500):
+                    batch = journal_conflict_ids[offset:offset + 500]
+                    placeholders = ",".join("?" for _ in batch)
+                    persisted_conflict_ids.update(
+                        str(row[0]) for row in conn.execute(
+                            "SELECT conflict_id FROM process_event_integrity_conflicts "
+                            f"WHERE process_type=? AND process_id=? AND conflict_id IN ({placeholders})",
+                            (process_type, process_id, *batch),
+                        ).fetchall()
+                    )
+                unpersisted_conflicts = [
+                    conflict for conflict in journal_conflicts if conflict.conflict_id not in persisted_conflict_ids
+                ]
+                if include_conflicts:
+                    conflicts.extend(unpersisted_conflicts)
+                integrity_conflict_count = db_conflict_count + len(unpersisted_conflicts)
+            else:
+                integrity_conflict_count = db_conflict_count
+            pending_count = sum(1 for _ in journal_dir.glob("*.json")) if journal_dir.exists() else 0
+        else:
+            integrity_conflict_count = db_conflict_count
+            pending_count = 0
+
     has_more = len(page_rows) > normalized_limit
     bounded_rows = page_rows[:normalized_limit]
     if direction == "before":
@@ -8301,11 +8445,10 @@ def get_process_events(
     after_cursor = encode_cursor(bounded_rows[-1]) if bounded_rows else None
     next_cursor = encode_cursor(bounded_rows[-1]) if direction == "after" and has_more and bounded_rows else None
     before_cursor = encode_cursor(bounded_rows[0]) if direction == "before" and has_more and bounded_rows else None
-    journal_dir = _process_event_journal_dir(process_type, process_id)
-    pending_count = sum(1 for _ in journal_dir.glob("*.json")) if journal_dir.exists() else 0
     return {
         "events": page_events,
-        "integrity_conflicts": sorted(conflicts, key=lambda item: (item.recorded_at, item.conflict_id)),
+        "integrity_conflicts": sorted(conflicts, key=lambda item: (item.recorded_at, item.conflict_id)) if include_conflicts else [],
+        "integrity_conflict_count": integrity_conflict_count,
         "deliveries": deliveries,
         "total_count": total_count,
         "next_cursor": next_cursor,
@@ -8329,119 +8472,6 @@ def _local_event_history_file(run_id: str) -> Path:
     safe_run_id = "".join(ch for ch in str(run_id) if ch.isalnum() or ch in {"-", "_"})
     return _local_event_history_dir() / f"{safe_run_id}.jsonl"
 
-def insert_run(run: PipelineRun, *_compat_args: Any, **_compat_kwargs: Any) -> None:
-    _local_save_run(dataclasses.replace(run))
-    return
-
-
-
-def update_run_status(
-    run_id: str,
-    status: RunStatus,
-    *_compat_args: Any,
-    started_at: Optional[datetime.datetime] = None,
-    finished_at: Optional[datetime.datetime] = None,
-    summary: Optional[dict[str, Any]] = None,
-    error_message: Optional[str] = None,
-    error_stage: Optional[str] = None,
-    clear_finished_at: bool = False,
-    clear_started_at: bool = False,
-    clear_error: bool = False,
-    partial_completion: bool | None = None,
-    progress_completed: int | None = None,
-    progress_total: int | None = None,
-    **_compat_kwargs: Any,
-) -> PersistenceResult:
-    def _mutate(existing: PipelineRun) -> PipelineRun:
-        updated = dataclasses.replace(existing, status=status)
-        if started_at:
-            updated.started_at = started_at
-        if finished_at:
-            updated.finished_at = finished_at
-        if clear_started_at:
-            updated.started_at = None
-        if clear_finished_at:
-            updated.finished_at = None
-        if clear_error:
-            updated.error_message = None
-            updated.error_stage = None
-        if error_message:
-            updated.error_message = error_message
-        if error_stage:
-            updated.error_stage = error_stage
-        if partial_completion is not None:
-            updated.partial_completion = bool(partial_completion)
-        if progress_completed is not None:
-            updated.progress_completed = max(0, int(progress_completed))
-        if progress_total is not None:
-            updated.progress_total = max(0, int(progress_total))
-        if summary:
-            for key in ("total_jobs", "passed_filter", "ranked", "cvs_generated"):
-                raw_value = summary.get(key)
-                if raw_value is None:
-                    continue
-                try:
-                    setattr(updated, key, int(raw_value))
-                except (TypeError, ValueError):
-                    logger.warning(
-                        "Ignoring non-integer run summary value for %s on run_id=%s: %r",
-                        key,
-                        run_id,
-                        raw_value,
-                    )
-        return updated
-    updated = _update_local_run(run_id, _mutate)
-    if not updated:
-        return _persistence_result("degraded", "run_not_found")
-    return _persistence_result("persisted")
-
-
-def update_run_checkpoint(
-    run_id: str,
-    *_compat_args: Any,
-    checkpoint_status: Optional[str] = None,
-    next_stage: Optional[str] = None,
-    last_completed_stage: Optional[str] = None,
-    completed_stages: Optional[list[str]] = None,
-    checkpoint_payload_json: Optional[str] = None,
-    **_compat_kwargs: Any,
-) -> PersistenceResult:
-    existing = _local_get_run(run_id)
-    if existing is None:
-        return _persistence_result("degraded", "run_not_found")
-    _local_save_run(dataclasses.replace(
-        existing,
-        checkpoint_status=checkpoint_status,
-        next_stage=next_stage,
-        last_completed_stage=last_completed_stage,
-        completed_stages=completed_stages,
-        checkpoint_payload_json=checkpoint_payload_json,
-    ))
-    return _persistence_result("persisted")
-
-
-def update_run_progress(
-    run_id: str,
-    *_compat_args: Any,
-    last_completed_stage: Optional[str] = None,
-    completed_stages: Optional[list[str]] = None,
-    **_compat_kwargs: Any,
-) -> PersistenceResult:
-    """Persist shared stage progress without implying resumability."""
-    existing = _local_get_run(run_id)
-    if existing is None:
-        return _persistence_result("degraded", "run_not_found")
-    _local_save_run(dataclasses.replace(
-        existing,
-        checkpoint_status=None,
-        next_stage=None,
-        last_completed_stage=last_completed_stage,
-        completed_stages=completed_stages,
-        checkpoint_payload_json=None,
-    ))
-    return _persistence_result("persisted")
-
-
 
 def append_event(event: RunEvent, *_compat_args: Any, **_compat_kwargs: Any) -> dict[str, str]:
     payload = _decode_json_or_none(event.payload_json)
@@ -8460,10 +8490,6 @@ def append_event(event: RunEvent, *_compat_args: Any, **_compat_kwargs: Any) -> 
     return append_process_event(process_event)
 
 
-def get_run(run_id: str, *_compat_args: Any, **_compat_kwargs: Any) -> Optional[PipelineRun]:
-    return _local_get_run(run_id)
-
-
 def get_pipeline_run_row_revision(run_id: str) -> int | None:
     with _sqlite_connection(Path(_local_sqlite_path()), read_only=True) as conn:
         row = conn.execute(
@@ -8471,125 +8497,6 @@ def get_pipeline_run_row_revision(run_id: str) -> int | None:
             (run_id,),
         ).fetchone()
     return int(row[0]) if row is not None else None
-
-
-def list_runs(
-    *_compat_args: Any,
-    limit: int = 50,
-    include_archived: bool = False,
-    archived_only: bool = False,
-    **_compat_kwargs: Any,
-) -> list[PipelineRun]:
-    """List pipeline runs with archive visibility control.
-
-    - include_archived=False (default): active runs only (archived_at IS NULL)
-    - archived_only=True: archived runs only (archived_at IS NOT NULL)
-    - include_archived=True: all runs, no archive filter
-
-    DEPLOY NOTE: migration must be applied before this code is deployed.
-    """
-    runs = _list_local_pipeline_runs()
-    if archived_only:
-        runs = [r for r in runs if r.archived_at is not None]
-    elif not include_archived:
-        runs = [r for r in runs if r.archived_at is None]
-    runs.sort(key=lambda r: r.created_at, reverse=True)
-    return [dataclasses.replace(r) for r in runs[: int(limit)]]
-
-def get_pipeline_runs_schema_status(
-    *_compat_args: Any,
-    **_compat_kwargs: Any,
-) -> dict[str, Any]:
-    """Report whether orchestration-binding columns exist on pipeline_runs."""
-    return {
-        "status": "unknown",
-        "missing_columns": [],
-        "warning": "sqlite_mode_no_remote_schema_check",
-    }
-
-
-def update_run_queue_job_id(
-    run_id: str,
-    queue_job_id: str,
-    *_compat_args: Any,
-    **_compat_kwargs: Any,
-) -> PersistenceResult:
-    """Persist the RQ job id onto the run row immediately after enqueue."""
-    existing = _local_get_run(run_id)
-    if existing is None:
-        return _persistence_result("degraded", "run_not_found")
-    _local_save_run(dataclasses.replace(existing, queue_job_id=queue_job_id))
-    return _persistence_result("persisted")
-
-def update_run_orchestration_binding(
-    run_id: str,
-    *,
-    queue_job_id: str | None,
-    orchestration_backend: str | None,
-    orchestration_run_id: str | None,
-    **_compat_kwargs: Any,
-) -> PersistenceResult:
-    existing = _local_get_run(run_id)
-    if existing is None:
-        return _persistence_result("degraded", "run_not_found")
-    _local_save_run(dataclasses.replace(
-        existing,
-        queue_job_id=queue_job_id,
-        orchestration_backend=orchestration_backend,
-        orchestration_run_id=orchestration_run_id,
-    ))
-    return _persistence_result("persisted")
-
-
-def update_run_results_export(
-    run_id: str,
-    results_export_json: str,
-    *_compat_args: Any,
-    **_compat_kwargs: Any,
-) -> PersistenceResult:
-    """Persist the immutable run-results export snapshot for a completed run."""
-    return _update_pipeline_run_json_field_with_result(
-        run_id=run_id,
-        field_name="results_export_json",
-        field_value=results_export_json,
-        local_mutator=lambda existing: dataclasses.replace(
-            existing, results_export_json=results_export_json
-        ),
-    )
-
-
-def update_run_cv_generation_debug(
-    run_id: str,
-    cv_generation_debug_json: str,
-    *_compat_args: Any,
-    **_compat_kwargs: Any,
-) -> PersistenceResult:
-    """Persist the immutable run-scoped CV-generation debug snapshot."""
-    return _update_pipeline_run_json_field_with_result(
-        run_id=run_id,
-        field_name="cv_generation_debug_json",
-        field_value=cv_generation_debug_json,
-        local_mutator=lambda existing: dataclasses.replace(
-            existing, cv_generation_debug_json=cv_generation_debug_json
-        ),
-    )
-
-
-def update_run_stage_transition_artifacts(
-    run_id: str,
-    stage_transition_artifacts_json: str,
-    *_compat_args: Any,
-    **_compat_kwargs: Any,
-) -> PersistenceResult:
-    """Persist the immutable run-scoped stage transition artifacts snapshot."""
-    return _update_pipeline_run_json_field_with_result(
-        run_id=run_id,
-        field_name="stage_transition_artifacts_json",
-        field_value=stage_transition_artifacts_json,
-        local_mutator=lambda existing: dataclasses.replace(
-            existing, stage_transition_artifacts_json=stage_transition_artifacts_json
-        ),
-    )
 
 
 def update_run_settings_used(
@@ -8626,131 +8533,14 @@ def update_run_mapping_suggestions(
     )
 
 
-def update_run_synonym_proposals(
-    run_id: str,
-    synonym_proposals_json: str,
-    *_compat_args: Any,
-    **_compat_kwargs: Any,
-) -> dict[str, str]:
-    """Persist the mutable run-scoped synonym proposal review snapshot."""
-    return _update_pipeline_run_json_field_with_result(
-        run_id=run_id,
-        field_name="synonym_proposals_json",
-        field_value=synonym_proposals_json,
-        local_mutator=lambda existing: dataclasses.replace(
-            existing, synonym_proposals_json=synonym_proposals_json
-        ),
-    )
-
-
-def update_run_effective_settings(
-    run_id: str,
-    effective_settings_json: str,
-    *_compat_args: Any,
-    **_compat_kwargs: Any,
-) -> PersistenceResult:
-    """Persist the mutable run-scoped effective settings snapshot."""
-    return _update_pipeline_run_json_field_with_result(
-        run_id=run_id,
-        field_name="effective_settings_json",
-        field_value=effective_settings_json,
-        local_mutator=lambda existing: dataclasses.replace(
-            existing, effective_settings_json=effective_settings_json
-        ),
-    )
-
-
-def request_run_cancel(
-    run_id: str,
-    requested_by: str,
-    new_status: str,
-    *_compat_args: Any,
-    **_compat_kwargs: Any,
-) -> bool:
-    """Set cancel_requested_at/by and update status (running→cancelling, queued→cancelled)."""
-    now = datetime.datetime.now(datetime.timezone.utc)
-    existing = _local_get_run(run_id)
-    if existing is None:
-        return False
-    updated = dataclasses.replace(
-        existing,
-        cancel_requested_at=now,
-        cancel_requested_by=requested_by,
-        status=RunStatus(new_status),
-    )
-    _local_save_run(updated)
-    return True
-
-
-def archive_run(
-    run_id: str,
-    archived_by: str,
-    *_compat_args: Any,
-    **_compat_kwargs: Any,
-) -> None:
-    """Persist archive state on the run record (non-destructive)."""
-    now = datetime.datetime.now(datetime.timezone.utc)
-    existing = _local_get_run(run_id)
-    if existing is None:
-        return
-    updated = dataclasses.replace(
-        existing,
-        archived_at=now,
-        archived_by=archived_by,
-    )
-    _local_save_run(updated)
-    return
-
-
-def unarchive_run(
-    run_id: str,
-    *_compat_args: Any,
-    **_compat_kwargs: Any,
-) -> None:
-    """Clear archive state, returning run to the active list."""
-    existing = _local_get_run(run_id)
-    if existing is None:
-        return
-    updated = dataclasses.replace(
-        existing,
-        archived_at=None,
-        archived_by=None,
-    )
-    _local_save_run(updated)
-    return
-
-
-
-def _delete_run_artifact_mirror(run_id: str) -> None:
-    mirror_dir = Path("artifacts") / f"live_run_{run_id}"
-    if mirror_dir.exists():
-        shutil.rmtree(mirror_dir, ignore_errors=True)
-
-
-def delete_archived_runs(
-    older_than_days: int | str,
-    *_compat_args: Any,
-    run_ids: list[str] | None = None,
-    **_compat_kwargs: Any,
-) -> dict[str, Any]:
-    now = datetime.datetime.now(datetime.timezone.utc)
-    delete_all = isinstance(older_than_days, str) and older_than_days == "all"
-    cutoff = None if delete_all else now - datetime.timedelta(days=int(older_than_days))
-    selected_run_ids = {str(run_id).strip() for run_id in (run_ids or []) if str(run_id).strip()}
-    deleted_run_ids: list[str] = []
-    for run in _list_local_pipeline_runs():
-        if run.archived_at is None:
-            continue
-        if selected_run_ids and run.run_id not in selected_run_ids:
-            continue
-        if cutoff is not None and run.archived_at > cutoff:
-            continue
-        deleted_run_ids.append(run.run_id)
-        _delete_local_pipeline_run(run.run_id)
-        _delete_run_artifact_mirror(run.run_id)
-    return {"deleted_count": len(deleted_run_ids), "deleted_run_ids": deleted_run_ids}
 def get_events(run_id: str, *_compat_args: Any, **_compat_kwargs: Any) -> list[RunEvent]:
-    page = get_process_events("pipeline", run_id, limit=500)
+    page = get_process_events(
+        "pipeline",
+        run_id,
+        limit=500,
+        include_deliveries=False,
+        include_conflicts=False,
+    )
     return [
         RunEvent(
             run_id=event.process_id,
@@ -8765,121 +8555,6 @@ def get_events(run_id: str, *_compat_args: Any, **_compat_kwargs: Any) -> list[R
     ]
 
 
-def _row_to_run(row: Any) -> PipelineRun:
-    r = dict(row)
-    raw_status = str(r.get("status") or "").strip().lower()
-    try:
-        status = RunStatus(raw_status)
-        raw_status_value: str | None = None
-    except ValueError:
-        logger.warning(
-            "Unknown pipeline run status %r for run_id=%s; preserving raw_status for diagnostics",
-            raw_status,
-            r.get("run_id"),
-        )
-        status = RunStatus.FAILED
-        raw_status_value = raw_status or None
-    completed_stages_raw = r.get("completed_stages_json")
-    completed_stages: list[str] | None = None
-    if isinstance(completed_stages_raw, str) and completed_stages_raw.strip():
-        parsed_completed_stages = _decode_json_or_none(completed_stages_raw)
-        if isinstance(parsed_completed_stages, list):
-            completed_stages = [str(item) for item in parsed_completed_stages]
-    elif isinstance(completed_stages_raw, list):
-        completed_stages = [str(item) for item in completed_stages_raw]
-    return PipelineRun(
-        run_id=r["run_id"],
-        status=status,
-        triggered_by=r.get("triggered_by") or "",
-        trigger_source=r.get("trigger_source") or "",
-        jobs_path=r.get("jobs_path") or "",
-        config_path=r.get("config_path") or "",
-        created_at=r["created_at"],
-        started_at=r.get("started_at"),
-        finished_at=r.get("finished_at"),
-        total_jobs=r.get("total_jobs"),
-        passed_filter=r.get("passed_filter"),
-        ranked=r.get("ranked"),
-        cvs_generated=r.get("cvs_generated"),
-        error_message=r.get("error_message"),
-        error_stage=r.get("error_stage"),
-        effective_settings_json=r.get("effective_settings_json"),
-        results_export_json=r.get("results_export_json"),
-        cv_generation_debug_json=r.get("cv_generation_debug_json"),
-        stage_transition_artifacts_json=r.get("stage_transition_artifacts_json"),
-        settings_used_json=r.get("settings_used_json"),
-        mapping_suggestions_json=r.get("mapping_suggestions_json"),
-        synonym_proposals_json=r.get("synonym_proposals_json"),
-        run_mode=r.get("run_mode") or "run_all",
-        checkpoint_status=r.get("checkpoint_status"),
-        next_stage=r.get("next_stage"),
-        last_completed_stage=r.get("last_completed_stage"),
-        completed_stages=completed_stages,
-        checkpoint_payload_json=r.get("checkpoint_payload_json"),
-        jobs_input_source=r.get("jobs_input_source"),
-        jobs_input_json=r.get("jobs_input_json"),
-        jobs_input_manifest_json=r.get("jobs_input_manifest_json"),
-        candidate_profile_source=r.get("candidate_profile_source"),
-        candidate_profile_json=r.get("candidate_profile_json"),
-        queue_job_id=r.get("queue_job_id"),
-        orchestration_backend=r.get("orchestration_backend"),
-        orchestration_run_id=r.get("orchestration_run_id"),
-        cancel_requested_at=r.get("cancel_requested_at"),
-        cancel_requested_by=r.get("cancel_requested_by"),
-        archived_at=r.get("archived_at"),
-        archived_by=r.get("archived_by"),
-        raw_status=raw_status_value,
-    )
-
-
-def _row_to_event(row: Any) -> RunEvent:
-    r = dict(row)
-    return RunEvent(
-        run_id=r["run_id"],
-        event_id=r["event_id"],
-        stage=r["stage"],
-        level=r["level"],
-        message=r["message"],
-        created_at=r["created_at"],
-        payload_json=r.get("payload_json"),
-    )
-
-
-def list_cvs_for_run(run_id: str, *_compat_args: Any, **_compat_kwargs: Any) -> list[dict[str, Any]]:
-    db_path = Path(_local_sqlite_path())
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    with _sqlite_connection(db_path) as conn:
-        _ensure_local_cv_versions_table(conn)
-        conn.row_factory = sqlite3.Row
-        rows = conn.execute(
-            """
-            SELECT
-                version_id,
-                job_url,
-                fit_classification,
-                generated_at,
-                cv_generation_model,
-                cv_prompt_version,
-                cv_schema_version,
-                cv_structured_json,
-                cv_generation_input_fingerprint,
-                cv_generation_reuse_status,
-                quality_warnings_json
-            FROM cv_versions
-            WHERE run_id = ?
-            ORDER BY generated_at DESC
-            """,
-            (run_id,),
-        ).fetchall()
-    results: list[dict[str, Any]] = []
-    for row in rows:
-        row_dict = dict(row)
-        structured_raw = row_dict.get("cv_structured_json")
-        row_dict["cv_structured"] = _decode_json_or_none(structured_raw)
-        row_dict["quality_warnings"] = _decode_json_or_none(row_dict.get("quality_warnings_json"))
-        results.append(row_dict)
-    return results
-
 def lookup_reusable_cv_versions(
     fingerprints: list[str],
     *_compat_args: Any,
@@ -8890,9 +8565,17 @@ def lookup_reusable_cv_versions(
     if not normalized:
         return {}
     db_path = Path(_local_sqlite_path())
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    with _sqlite_connection(db_path) as conn:
-        _ensure_local_cv_versions_table(conn)
+    if not db_path.exists():
+        return {}
+    with _sqlite_connection(db_path, read_only=True) as conn:
+        has_cv_versions = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cv_versions' LIMIT 1"
+            ).fetchone()
+            is not None
+        )
+        if not has_cv_versions:
+            return {}
         conn.row_factory = sqlite3.Row
         placeholders = ",".join("?" for _ in normalized)
         rows = conn.execute(
@@ -8927,155 +8610,6 @@ def lookup_reusable_cv_versions(
         row_dict["quality_warnings"] = _decode_json_or_none(row_dict.get("quality_warnings_json"))
         indexed[fingerprint] = row_dict
     return indexed
-
-
-def get_cv_markdown(version_id: str, *_compat_args: Any, **_compat_kwargs: Any) -> Optional[str]:
-    db_path = Path(_local_sqlite_path())
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    with _sqlite_connection(db_path) as conn:
-        _ensure_local_cv_versions_table(conn)
-        row = conn.execute(
-            "SELECT cv_markdown FROM cv_versions WHERE version_id = ? LIMIT 1",
-            (version_id,),
-        ).fetchone()
-    if row is None:
-        return None
-    return str(row[0] or "")
-
-
-def list_run_structured_jobs(
-    run_id: str,
-    *_compat_args: Any,
-    **_compat_kwargs: Any,
-) -> list[dict[str, Any]]:
-    """Return run-scoped enriched job rows for the given run_id.
-
-    Rows are returned as plain dicts and ordered by title, job_url for
-    deterministic display. Uses parameterized SQL to avoid injection.
-    """
-    import json
-    import sqlite3
-    db_path = _local_sqlite_path()
-    try:
-        with _sqlite_connection(Path(db_path)) as conn:
-            rows = conn.execute(
-                """
-                SELECT payload_json
-                FROM run_structured_jobs
-                WHERE run_id = ?
-                """,
-                (run_id,),
-            ).fetchall()
-    except sqlite3.OperationalError:
-        return []
-    parsed: list[dict[str, Any]] = []
-    for (payload_json,) in rows:
-        try:
-            parsed.append(json.loads(payload_json or "{}"))
-        except (TypeError, ValueError):
-            continue
-    parsed.sort(key=lambda row: (str(row.get("title") or ""), str(row.get("job_url") or "")))
-    return parsed
-
-
-def list_filter_results_for_run(
-    run_id: str,
-    *_compat_args: Any,
-    **_compat_kwargs: Any,
-) -> list[dict[str, Any]]:
-    """Return run-scoped filter results for a given run_id.
-
-    Rows include job_url, passed (bool), reasons, marks, and run_id.
-    Ordered by job_url for deterministic display. Uses parameterized SQL.
-    """
-    db_path = _local_sqlite_path()
-    try:
-        with _sqlite_connection(Path(db_path)) as conn:
-            _ensure_local_rule_filter_results_table(conn)
-            cursor = conn.execute(
-                """
-                SELECT *
-                FROM rule_filter_results
-                WHERE run_id = ?
-                ORDER BY job_url
-                """,
-                (run_id,),
-            )
-            columns = [str(item[0] or "") for item in (cursor.description or [])]
-            rows = cursor.fetchall()
-    except sqlite3.OperationalError:
-        return []
-    results: list[dict[str, Any]] = []
-    for row in rows:
-        row_dict = dict(zip(columns, row))
-        row_dict["passed"] = bool(row_dict.get("passed"))
-        row_dict["reasons"] = _decode_reason_list(row_dict.get("reasons"))
-        row_dict["marks"] = _decode_json_list(row_dict.get("marks_json"))
-        factor_results = _decode_json_or_none(row_dict.get("fit_factor_results_json"))
-        row_dict["fit_factor_results"] = (
-            factor_results if isinstance(factor_results, dict) else {}
-        )
-        row_dict["eligibility_reason_codes"] = _decode_reason_list(
-            row_dict.get("eligibility_reason_codes_json")
-        )
-        results.append(row_dict)
-    return results
-
-
-def insert_cv_version_row(row: dict[str, Any], *_compat_args: Any, **_compat_kwargs: Any) -> list[Any]:
-    db_path = Path(_local_sqlite_path())
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    last_error: Exception | None = None
-    for attempt in range(_PIPELINE_RUNS_UPDATE_RETRY_ATTEMPTS):
-        try:
-            with _sqlite_connection(db_path) as conn:
-                _ensure_local_cv_versions_table(conn)
-                conn.execute(
-                    """
-                    INSERT OR REPLACE INTO cv_versions (
-                        version_id,
-                        run_id,
-                        job_url,
-                        fit_classification,
-                        generated_at,
-                        cv_generation_model,
-                        cv_prompt_version,
-                        cv_schema_version,
-                        cv_structured_json,
-                        cv_markdown,
-                        cv_generation_input_fingerprint,
-                        cv_generation_reuse_status,
-                        quality_warnings_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        str(row.get("version_id") or ""),
-                        str(row.get("run_id") or ""),
-                        str(row.get("job_url") or ""),
-                        str(row.get("fit_classification") or ""),
-                        str(row.get("generated_at") or ""),
-                        str(row.get("cv_generation_model") or ""),
-                        str(row.get("cv_prompt_version") or ""),
-                        str(row.get("cv_schema_version") or ""),
-                        str(row.get("cv_structured_json") or ""),
-                        str(row.get("cv_markdown") or ""),
-                        str(row.get("cv_generation_input_fingerprint") or ""),
-                        str(row.get("cv_generation_reuse_status") or ""),
-                        str(row.get("quality_warnings_json") or "") or None,
-                    ),
-                )
-                conn.commit()
-            return []
-        except sqlite3.OperationalError as exc:
-            last_error = exc
-            if "disk I/O error" not in str(exc):
-                raise
-            if attempt >= _PIPELINE_RUNS_UPDATE_RETRY_ATTEMPTS - 1:
-                raise
-            time.sleep(_PIPELINE_RUNS_UPDATE_RETRY_DELAY_SECONDS * (attempt + 1))
-    if last_error is not None:
-        raise last_error
-    return []
 
 
 
@@ -9228,6 +8762,91 @@ def _write_normalized_run(conn: sqlite3.Connection, run: PipelineRun, *, insert:
     _refresh_run_search_projection(conn, run.run_id)
 
 
+_RUN_SUMMARY_COLUMNS = (
+    "run_id, run_name, backend_status, status_detail, triggered_by, trigger_source, "
+    "trigger_mode, created_at, started_at, finished_at, archived_at, archived_by, "
+    "queue_job_id, orchestration_backend, orchestration_run_id, total_jobs, passed_jobs, "
+    "rejected_jobs, cvs_generated, progress_completed, progress_total, warning_json, "
+    "error_code, error_message, partial_completion, row_revision"
+)
+
+_ACTIVE_RUN_STATUS_SQL = "('queued', 'running', 'awaiting_continue', 'cancelling')"
+
+
+def _normalized_run_summary_from_row(row: sqlite3.Row) -> PipelineRun:
+    run = PipelineRun(
+        run_id=str(row["run_id"]),
+        run_name=str(row["run_name"]),
+        status=RunStatus(str(row["backend_status"])),
+        status_detail=row["status_detail"],
+        triggered_by=str(row["triggered_by"] or ""),
+        trigger_source=str(row["trigger_source"] or ""),
+        run_mode=str(row["trigger_mode"] or "run_all"),
+        jobs_path="",
+        config_path="",
+        created_at=_parse_dt(row["created_at"]) or datetime.datetime.now(datetime.timezone.utc),
+        started_at=_parse_dt(row["started_at"]),
+        finished_at=_parse_dt(row["finished_at"]),
+        archived_at=_parse_dt(row["archived_at"]),
+        archived_by=row["archived_by"],
+        queue_job_id=row["queue_job_id"],
+        orchestration_backend=row["orchestration_backend"],
+        orchestration_run_id=row["orchestration_run_id"],
+        total_jobs=int(row["total_jobs"] or 0),
+        passed_filter=int(row["passed_jobs"] or 0),
+        rejected_jobs=int(row["rejected_jobs"] or 0),
+        cvs_generated=int(row["cvs_generated"] or 0),
+        progress_completed=int(row["progress_completed"] or 0),
+        progress_total=int(row["progress_total"] or 0),
+        warning_json=row["warning_json"],
+        error_stage=row["error_code"],
+        error_message=row["error_message"],
+        partial_completion=bool(row["partial_completion"]),
+    )
+    setattr(run, "row_revision", int(row["row_revision"]))
+    return run
+
+
+def _run_summary_dict_from_row(row: sqlite3.Row) -> dict[str, Any]:
+    status = RunStatus(str(row["backend_status"]))
+    total_jobs = int(row["total_jobs"] or 0)
+    passed_jobs = int(row["passed_jobs"] or 0)
+    rejected_jobs = int(row["rejected_jobs"] or 0)
+    return {
+        "run_id": str(row["run_id"]),
+        "run_name": str(row["run_name"]),
+        "backend_status": status.value,
+        "display_status": run_display_status(status),
+        "status_detail": row["status_detail"],
+        "triggered_by": str(row["triggered_by"] or ""),
+        "trigger_source": str(row["trigger_source"] or ""),
+        "run_mode": str(row["trigger_mode"] or "run_all"),
+        "created_at": str(row["created_at"]),
+        "started_at": row["started_at"],
+        "finished_at": row["finished_at"],
+        "archived_at": row["archived_at"],
+        "archived_by": row["archived_by"],
+        "queue_job_id": row["queue_job_id"],
+        "orchestration_backend": row["orchestration_backend"],
+        "orchestration_run_id": row["orchestration_run_id"],
+        "counts": {
+            "total": total_jobs,
+            "passed": passed_jobs,
+            "rejected": rejected_jobs,
+            "skipped": max(0, total_jobs - passed_jobs - rejected_jobs),
+            "cvs_generated": int(row["cvs_generated"] or 0),
+        },
+        "progress": {
+            "completed": int(row["progress_completed"] or 0),
+            "total": int(row["progress_total"] or 0),
+        },
+        "warnings": _json_dict(row["warning_json"]),
+        "errors": {"code": row["error_code"], "message": row["error_message"]},
+        "partial_completion": bool(row["partial_completion"]),
+        "row_revision": int(row["row_revision"]),
+    }
+
+
 def _normalized_run_from_row(row: sqlite3.Row) -> PipelineRun | None:
     run = _pipeline_run_from_json(str(row["compatibility_json"]))
     if run is None:
@@ -9294,8 +8913,8 @@ def insert_run(run: PipelineRun, *_compat_args: Any, **_compat_kwargs: Any) -> N
         )
         return
     with _sqlite_connection(Path(_local_sqlite_path())) as conn:
-        _ensure_control_plane_schema(conn)
-        _ensure_process_event_tables(conn)
+        _require_control_plane_schema(conn)
+        _require_process_event_tables(conn)
         _write_normalized_run(conn, dataclasses.replace(run), insert=True)
         conn.commit()
 
@@ -9322,31 +8941,100 @@ def run_exists(run_id: str, *_compat_args: Any, **_compat_kwargs: Any) -> bool:
         ).fetchone() is not None
 
 
+def get_run_summary(run_id: str) -> dict[str, Any] | None:
+    """Read operational summary columns for a single run without decoding compatibility payloads."""
+    path = Path(_local_sqlite_path())
+    if not path.exists():
+        return None
+    with _sqlite_connection(path, read_only=True) as conn:
+        conn.row_factory = sqlite3.Row
+        _require_control_plane_schema(conn)
+        row = conn.execute(
+            f"SELECT {_RUN_SUMMARY_COLUMNS} FROM pipeline_runs WHERE run_id = ?",
+            (run_id,),
+        ).fetchone()
+    return _run_summary_dict_from_row(row) if row is not None else None
+
+
+def list_run_summaries(
+    *,
+    limit: int = 50,
+    include_archived: bool = False,
+    archived_only: bool = False,
+) -> list[dict[str, Any]]:
+    """List operational run summaries without decoding compatibility or artifact payloads."""
+    path = Path(_local_sqlite_path())
+    if not path.exists():
+        return []
+    where = "WHERE archived_at IS NOT NULL" if archived_only else "" if include_archived else "WHERE archived_at IS NULL"
+    with _sqlite_connection(path, read_only=True) as conn:
+        conn.row_factory = sqlite3.Row
+        _require_control_plane_schema(conn)
+        rows = conn.execute(
+            f"SELECT {_RUN_SUMMARY_COLUMNS} FROM pipeline_runs {where} ORDER BY created_at DESC, run_id DESC LIMIT ?",
+            (max(1, int(limit)),),
+        ).fetchall()
+    return [_run_summary_dict_from_row(row) for row in rows]
+
+
+def has_active_runs(*, include_archived: bool = False) -> bool:
+    """Return True if any non-terminal active run exists without hydrating run objects."""
+    path = Path(_local_sqlite_path())
+    if not path.exists():
+        return False
+    archive_clause = "" if include_archived else " AND archived_at IS NULL"
+    with _sqlite_connection(path, read_only=True) as conn:
+        _require_control_plane_schema(conn)
+        return conn.execute(
+            f"SELECT 1 FROM pipeline_runs WHERE backend_status IN {_ACTIVE_RUN_STATUS_SQL}{archive_clause} LIMIT 1"
+        ).fetchone() is not None
+
+
+def list_active_run_ids(*, include_archived: bool = False, limit: int = 500) -> list[str]:
+    """Return run_ids of active non-terminal runs without hydrating full run objects."""
+    path = Path(_local_sqlite_path())
+    if not path.exists():
+        return []
+    archive_clause = "" if include_archived else " AND archived_at IS NULL"
+    with _sqlite_connection(path, read_only=True) as conn:
+        _require_control_plane_schema(conn)
+        rows = conn.execute(
+            f"SELECT run_id FROM pipeline_runs WHERE backend_status IN {_ACTIVE_RUN_STATUS_SQL}{archive_clause} "
+            "ORDER BY created_at DESC, run_id DESC LIMIT ?",
+            (max(1, int(limit)),),
+        ).fetchall()
+    return [str(row[0]) for row in rows]
+
+
 def list_runs(
     *_compat_args: Any,
     limit: int = 50,
     include_archived: bool = False,
     archived_only: bool = False,
+    include_compatibility: bool = True,
     **_compat_kwargs: Any,
 ) -> list[PipelineRun]:
     path = Path(_local_sqlite_path())
     if not path.exists():
         return []
     where = "WHERE archived_at IS NOT NULL" if archived_only else "" if include_archived else "WHERE archived_at IS NULL"
-    with _sqlite_connection(path) as conn:
+    columns = "*" if include_compatibility else _RUN_SUMMARY_COLUMNS
+    with _sqlite_connection(path, read_only=True) as conn:
         conn.row_factory = sqlite3.Row
         _require_control_plane_schema(conn)
         rows = conn.execute(
-            f"SELECT * FROM pipeline_runs {where} ORDER BY created_at DESC, run_id DESC LIMIT ?",
+            f"SELECT {columns} FROM pipeline_runs {where} ORDER BY created_at DESC, run_id DESC LIMIT ?",
             (max(1, int(limit)),),
         ).fetchall()
+    if not include_compatibility:
+        return [_normalized_run_summary_from_row(row) for row in rows]
     return [run for row in rows if (run := _normalized_run_from_row(row)) is not None]
 
 
 def _mutate_normalized_run(run_id: str, mutate: Callable[[PipelineRun], PipelineRun]) -> bool:
     with _sqlite_connection(Path(_local_sqlite_path())) as conn:
         conn.row_factory = sqlite3.Row
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         row = conn.execute("SELECT * FROM pipeline_runs WHERE run_id = ?", (run_id,)).fetchone()
         if row is None:
             return False
@@ -9356,6 +9044,220 @@ def _mutate_normalized_run(run_id: str, mutate: Callable[[PipelineRun], Pipeline
         _write_normalized_run(conn, mutate(run), insert=False)
         conn.commit()
         return True
+
+
+def _apply_run_status_in_conn(
+    conn: sqlite3.Connection,
+    run_id: str,
+    status: RunStatus,
+    *,
+    started_at: Optional[datetime.datetime] = None,
+    finished_at: Optional[datetime.datetime] = None,
+    summary: Optional[dict[str, Any]] = None,
+    error_message: Optional[str] = None,
+    error_stage: Optional[str] = None,
+    clear_finished_at: bool = False,
+    clear_started_at: bool = False,
+    clear_error: bool = False,
+    partial_completion: bool | None = None,
+    progress_completed: int | None = None,
+    progress_total: int | None = None,
+    expected_row_revision: int | None = None,
+    reset_stage_progress: bool = False,
+) -> PersistenceResult:
+    row = conn.execute(
+        """SELECT run_id, backend_status, status_detail, started_at, finished_at,
+                  error_code, error_message, partial_completion,
+                  progress_completed, progress_total, total_jobs, passed_jobs,
+                  rejected_jobs, cvs_generated, row_revision
+           FROM pipeline_runs WHERE run_id = ?""",
+        (run_id,),
+    ).fetchone()
+    if row is None:
+        return _persistence_result("degraded", "run_not_found")
+    if expected_row_revision is not None and int(row["row_revision"]) != int(expected_row_revision):
+        return _persistence_result("degraded", "run_revision_conflict")
+
+    next_started_at = row["started_at"]
+    if started_at is not None:
+        next_started_at = started_at.isoformat()
+    if clear_started_at:
+        next_started_at = None
+
+    next_finished_at = row["finished_at"]
+    if status is RunStatus.RUNNING:
+        next_finished_at = None
+    if finished_at is not None:
+        next_finished_at = finished_at.isoformat()
+    if clear_finished_at:
+        next_finished_at = None
+
+    next_error_message = None if clear_error else row["error_message"]
+    next_error_stage = None if clear_error else row["error_code"]
+    if error_message is not None:
+        next_error_message = error_message
+    if error_stage is not None:
+        next_error_stage = error_stage
+
+    next_partial = bool(partial_completion) if partial_completion is not None else bool(row["partial_completion"])
+    next_progress_completed = (
+        max(0, int(progress_completed)) if progress_completed is not None else int(row["progress_completed"] or 0)
+    )
+    next_progress_total = (
+        max(0, int(progress_total))
+        if progress_total is not None
+        else int(row["progress_total"] or len(PROTOTYPE_STAGES))
+    )
+    stored_total_jobs = int(row["total_jobs"] or 0)
+    stored_passed_jobs = int(row["passed_jobs"] or 0)
+    stored_rejected_jobs = int(row["rejected_jobs"] or 0)
+    next_total_jobs = stored_total_jobs
+    next_passed_jobs = stored_passed_jobs
+    next_rejected_jobs = stored_rejected_jobs
+    next_cvs_generated = int(row["cvs_generated"] or 0)
+    ranked_value: int | None = None
+    if summary:
+        if summary.get("total_jobs") is not None:
+            next_total_jobs = int(summary["total_jobs"])
+        if summary.get("passed_filter") is not None and status not in {
+            RunStatus.SUCCEEDED, RunStatus.FAILED, RunStatus.CANCELLED
+        }:
+            next_passed_jobs = int(summary["passed_filter"])
+        if summary.get("cvs_generated") is not None:
+            next_cvs_generated = int(summary["cvs_generated"])
+        if summary.get("ranked") is not None:
+            ranked_value = int(summary["ranked"])
+
+    if status is RunStatus.AWAITING_CONTINUE:
+        terminal_counts = _terminal_counts_for_run(
+            conn,
+            run_id,
+            None,
+            stored_total=stored_total_jobs,
+            stored_passed=stored_passed_jobs,
+            stored_rejected=stored_rejected_jobs,
+        )
+        normalized_job_count = int(
+            conn.execute("SELECT COUNT(*) FROM run_jobs WHERE run_id=?", (run_id,)).fetchone()[0]
+        )
+        next_total_jobs = normalized_job_count or stored_total_jobs or next_total_jobs
+        next_passed_jobs = terminal_counts["passed"]
+        next_rejected_jobs = terminal_counts["rejected"]
+        next_progress_total = len(PROTOTYPE_STAGES)
+
+    if status in {RunStatus.FAILED, RunStatus.CANCELLED}:
+        effective_finished = finished_at or datetime.datetime.now(datetime.timezone.utc)
+        terminal_job_status = (
+            JobStageStatus.SKIPPED if status is RunStatus.CANCELLED else JobStageStatus.FAILED
+        )
+        _materialize_terminal_job_results(
+            conn,
+            run_id,
+            effective_finished,
+            job_status=terminal_job_status,
+            outcome_code="run_cancelled" if status is RunStatus.CANCELLED else "run_failed",
+        )
+        terminal_counts = _recomputed_terminal_counts(conn, run_id, None)
+        total_jobs = int(
+            conn.execute("SELECT COUNT(*) FROM run_jobs WHERE run_id=?", (run_id,)).fetchone()[0]
+        )
+        if total_jobs:
+            next_total_jobs = total_jobs
+            next_passed_jobs = terminal_counts["passed"]
+            next_rejected_jobs = terminal_counts["rejected"]
+            next_partial = bool(next_partial or terminal_counts["passed"] or terminal_counts["rejected"])
+            next_progress_completed = len(PROTOTYPE_STAGES)
+            next_progress_total = len(PROTOTYPE_STAGES)
+        conn.execute(
+            """UPDATE run_stage_executions
+               SET status=?, finished_at=COALESCE(finished_at, ?), row_revision=row_revision+1
+               WHERE run_id=? AND status IN ('pending','running')""",
+            (
+                "cancelled" if status is RunStatus.CANCELLED else "failed",
+                effective_finished.isoformat(),
+                run_id,
+            ),
+        )
+
+    if reset_stage_progress:
+        conn.execute(
+            """UPDATE run_stage_executions
+               SET status='pending', progress_completed=0, progress_total=0,
+                   passed_count=0, rejected_count=0, started_at=NULL, finished_at=NULL,
+                   warning_json=NULL, error_code=NULL, error_message=NULL,
+                   evidence_reference=NULL, row_revision=row_revision+1
+               WHERE run_id=?""",
+            (run_id,),
+        )
+
+    compat_assignments: list[str] = []
+    compat_params: list[Any] = []
+    if status in {RunStatus.FAILED, RunStatus.CANCELLED}:
+        raw_stage_artifacts = conn.execute(
+            "SELECT json_extract(compatibility_json, '$.stage_transition_artifacts_json') FROM pipeline_runs WHERE run_id=?",
+            (run_id,),
+        ).fetchone()[0]
+        terminal_stage_artifacts = _terminalize_stage_transition_artifacts(raw_stage_artifacts, status)
+        compat_assignments.extend(["'$.checkpoint_status'", "?"])
+        compat_params.append(status.value)
+        if error_stage is not None:
+            compat_assignments.extend(["'$.next_stage'", "?"])
+            compat_params.append(error_stage)
+        compat_assignments.extend(
+            [
+                "'$.stage_transition_artifacts_json'",
+                "?",
+                "'$.stage_artifacts_json'",
+                "?",
+            ]
+        )
+        compat_params.extend([terminal_stage_artifacts, terminal_stage_artifacts])
+    if ranked_value is not None:
+        compat_assignments.extend(["'$.ranked'", "?"])
+        compat_params.append(ranked_value)
+
+    compat_sql = (
+        f", compatibility_json = json_set(compatibility_json, {', '.join(compat_assignments)})"
+        if compat_assignments
+        else ""
+    )
+    conn.execute(
+        f"""
+        UPDATE pipeline_runs SET
+            backend_status = ?,
+            started_at = ?,
+            finished_at = ?,
+            error_code = ?,
+            error_message = ?,
+            partial_completion = ?,
+            progress_completed = ?,
+            progress_total = ?,
+            total_jobs = ?,
+            passed_jobs = ?,
+            rejected_jobs = ?,
+            cvs_generated = ?,
+            row_revision = row_revision + 1
+            {compat_sql}
+        WHERE run_id = ?
+        """,
+        (
+            status.value,
+            next_started_at,
+            next_finished_at,
+            next_error_stage,
+            next_error_message,
+            int(next_partial),
+            next_progress_completed,
+            next_progress_total,
+            next_total_jobs,
+            next_passed_jobs,
+            next_rejected_jobs,
+            next_cvs_generated,
+            *compat_params,
+            run_id,
+        ),
+    )
+    return _persistence_result("persisted")
 
 
 def update_run_status(
@@ -9376,146 +9278,99 @@ def update_run_status(
     expected_row_revision: int | None = None,
     **_compat_kwargs: Any,
 ) -> PersistenceResult:
-    def mutate(run: PipelineRun) -> PipelineRun:
-        updated = dataclasses.replace(run, status=status)
-        if status is RunStatus.RUNNING:
-            updated.finished_at = None
-        if started_at is not None:
-            updated.started_at = started_at
-        if finished_at is not None:
-            updated.finished_at = finished_at
-        if clear_started_at:
-            updated.started_at = None
-        if clear_finished_at:
-            updated.finished_at = None
-        if clear_error:
-            updated.error_message = None
-            updated.error_stage = None
-        if error_message is not None:
-            updated.error_message = error_message
-        if error_stage is not None:
-            updated.error_stage = error_stage
-        if partial_completion is not None:
-            updated.partial_completion = bool(partial_completion)
-        if progress_completed is not None:
-            updated.progress_completed = max(0, int(progress_completed))
-        if progress_total is not None:
-            updated.progress_total = max(0, int(progress_total))
-        if status in {RunStatus.FAILED, RunStatus.CANCELLED}:
-            updated.checkpoint_status = status.value
-            if error_stage is not None:
-                updated.next_stage = error_stage
-            updated.stage_transition_artifacts_json = _terminalize_stage_transition_artifacts(
-                updated.stage_transition_artifacts_json, status
-            )
-        for key in ("total_jobs", "passed_filter", "ranked", "cvs_generated"):
-            if summary and summary.get(key) is not None:
-                if status in {RunStatus.SUCCEEDED, RunStatus.FAILED, RunStatus.CANCELLED} and key == "passed_filter":
-                    continue
-                setattr(updated, key, int(summary[key]))
-        return updated
-
     with _sqlite_connection(Path(_local_sqlite_path())) as conn:
         conn.row_factory = sqlite3.Row
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute("SELECT * FROM pipeline_runs WHERE run_id = ?", (run_id,)).fetchone()
-        if row is None:
+        result = _apply_run_status_in_conn(
+            conn,
+            run_id,
+            status,
+            started_at=started_at,
+            finished_at=finished_at,
+            summary=summary,
+            error_message=error_message,
+            error_stage=error_stage,
+            clear_finished_at=clear_finished_at,
+            clear_started_at=clear_started_at,
+            clear_error=clear_error,
+            partial_completion=partial_completion,
+            progress_completed=progress_completed,
+            progress_total=progress_total,
+            expected_row_revision=expected_row_revision,
+            reset_stage_progress=bool(_compat_kwargs.get("reset_stage_progress")),
+        )
+        if result["persistence_status"] != "persisted":
             conn.rollback()
-            return _persistence_result("degraded", "run_not_found")
-        if expected_row_revision is not None and int(row["row_revision"]) != int(expected_row_revision):
-            conn.rollback()
-            return _persistence_result("degraded", "run_revision_conflict")
-        run = _normalized_run_from_row(row)
-        if run is None:
-            conn.rollback()
-            return _persistence_result("degraded", "run_not_found")
-        updated = mutate(run)
-        if status is RunStatus.AWAITING_CONTINUE:
-            terminal_counts = _terminal_counts_for_run(
-                conn,
-                run_id,
-                _usable_cv_job_ids(conn, run_id),
-                stored_total=run.total_jobs,
-                stored_passed=run.passed_filter,
-                stored_rejected=run.rejected_jobs,
-            )
-            normalized_job_count = int(
-                conn.execute("SELECT COUNT(*) FROM run_jobs WHERE run_id=?", (run_id,)).fetchone()[0]
-            )
-            total_jobs = normalized_job_count or int(run.total_jobs or 0)
-            updated = dataclasses.replace(
-                updated,
-                total_jobs=total_jobs,
-                passed_filter=terminal_counts["passed"],
-                rejected_jobs=terminal_counts["rejected"],
-                progress_total=len(PROTOTYPE_STAGES),
-            )
-        if status in {RunStatus.FAILED, RunStatus.CANCELLED}:
-            terminal_job_status = (
-                JobStageStatus.SKIPPED if status is RunStatus.CANCELLED else JobStageStatus.FAILED
-            )
-            _materialize_terminal_job_results(
-                conn,
-                run_id,
-                finished_at or datetime.datetime.now(datetime.timezone.utc),
-                job_status=terminal_job_status,
-                outcome_code="run_cancelled" if status is RunStatus.CANCELLED else "run_failed",
-            )
-            terminal_counts = _recomputed_terminal_counts(
-                conn, run_id, _usable_cv_job_ids(conn, run_id)
-            )
-            total_jobs = int(
-                conn.execute("SELECT COUNT(*) FROM run_jobs WHERE run_id=?", (run_id,)).fetchone()[0]
-            )
-            if total_jobs:
-                updated = dataclasses.replace(
-                    updated,
-                    total_jobs=total_jobs,
-                    passed_filter=terminal_counts["passed"],
-                    rejected_jobs=terminal_counts["rejected"],
-                    partial_completion=bool(updated.partial_completion or terminal_counts["passed"] or terminal_counts["rejected"]),
-                    progress_completed=len(PROTOTYPE_STAGES),
-                    progress_total=len(PROTOTYPE_STAGES),
-                )
-            conn.execute(
-                """UPDATE run_stage_executions
-                   SET status=?, finished_at=COALESCE(finished_at, ?), row_revision=row_revision+1
-                   WHERE run_id=? AND status IN ('pending','running')""",
-                (
-                    "cancelled" if status is RunStatus.CANCELLED else "failed",
-                    (finished_at or datetime.datetime.now(datetime.timezone.utc)).isoformat(),
-                    run_id,
-                ),
-            )
-        if bool(_compat_kwargs.get("reset_stage_progress")):
-            conn.execute(
-                """UPDATE run_stage_executions
-                   SET status='pending', progress_completed=0, progress_total=0,
-                       passed_count=0, rejected_count=0, started_at=NULL, finished_at=NULL,
-                       warning_json=NULL, error_code=NULL, error_message=NULL,
-                       evidence_reference=NULL, row_revision=row_revision+1
-                   WHERE run_id=?""",
-                (run_id,),
-            )
-        _write_normalized_run(conn, updated, insert=False)
+            return result
         conn.commit()
     if status in {RunStatus.SUCCEEDED, RunStatus.FAILED, RunStatus.CANCELLED}:
         recover_process_event_journal("pipeline", run_id)
+    return result
+
+
+def _apply_run_checkpoint_in_conn(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    checkpoint_status: Optional[str] = None,
+    next_stage: Optional[str] = None,
+    last_completed_stage: Optional[str] = None,
+    completed_stages: Optional[list[str]] = None,
+    checkpoint_payload_json: Optional[str] = None,
+) -> PersistenceResult:
+    completed_json = (
+        json.dumps(list(completed_stages), ensure_ascii=False)
+        if completed_stages is not None
+        else None
+    )
+    updated = conn.execute(
+        """
+        UPDATE pipeline_runs SET
+            compatibility_json = json_set(
+                compatibility_json,
+                '$.checkpoint_status', ?,
+                '$.next_stage', ?,
+                '$.last_completed_stage', ?,
+                '$.completed_stages', CASE WHEN ? IS NULL THEN NULL ELSE json(?) END,
+                '$.checkpoint_payload_json', ?
+            ),
+            row_revision = row_revision + 1
+        WHERE run_id = ?
+        """,
+        (
+            checkpoint_status,
+            next_stage,
+            last_completed_stage,
+            completed_json,
+            completed_json,
+            checkpoint_payload_json,
+            run_id,
+        ),
+    ).rowcount
+    if not updated:
+        return _persistence_result("degraded", "run_not_found")
     return _persistence_result("persisted")
 
 
 def update_run_checkpoint(run_id: str, *_compat_args: Any, **kwargs: Any) -> PersistenceResult:
-    fields = {
-        key: kwargs.get(key)
-        for key in (
-            "checkpoint_status", "next_stage", "last_completed_stage",
-            "completed_stages", "checkpoint_payload_json",
+    with _sqlite_connection(Path(_local_sqlite_path())) as conn:
+        _require_control_plane_schema(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        result = _apply_run_checkpoint_in_conn(
+            conn,
+            run_id,
+            checkpoint_status=kwargs.get("checkpoint_status"),
+            next_stage=kwargs.get("next_stage"),
+            last_completed_stage=kwargs.get("last_completed_stage"),
+            completed_stages=kwargs.get("completed_stages"),
+            checkpoint_payload_json=kwargs.get("checkpoint_payload_json"),
         )
-    }
-    if _mutate_normalized_run(run_id, lambda run: dataclasses.replace(run, **fields)):
-        return _persistence_result("persisted")
-    return _persistence_result("degraded", "run_not_found")
+        if result["persistence_status"] != "persisted":
+            conn.rollback()
+            return result
+        conn.commit()
+    return result
 
 
 def update_run_progress(run_id: str, *_compat_args: Any, **kwargs: Any) -> PersistenceResult:
@@ -9527,6 +9382,127 @@ def update_run_progress(run_id: str, *_compat_args: Any, **kwargs: Any) -> Persi
         next_stage=None,
         checkpoint_payload_json=None,
     )
+
+
+def commit_run_lifecycle_transition(
+    run_id: str,
+    *,
+    status: RunStatus | None = None,
+    started_at: Optional[datetime.datetime] = None,
+    finished_at: Optional[datetime.datetime] = None,
+    summary: Optional[dict[str, Any]] = None,
+    error_message: Optional[str] = None,
+    error_stage: Optional[str] = None,
+    clear_finished_at: bool = False,
+    clear_started_at: bool = False,
+    clear_error: bool = False,
+    partial_completion: bool | None = None,
+    progress_completed: int | None = None,
+    progress_total: int | None = None,
+    expected_row_revision: int | None = None,
+    reset_stage_progress: bool = False,
+    checkpoint: dict[str, Any] | None = None,
+    snapshot_summary: dict[str, Any] | None = None,
+    snapshot_status: RunStatus | None = None,
+    snapshot_at: datetime.datetime | None = None,
+    compatibility_fields: dict[str, Any] | None = None,
+    event: ProcessEvent | None = None,
+) -> PersistenceResult:
+    """Commit one logical run lifecycle/checkpoint/snapshot transition in one transaction."""
+    db_path = Path(_local_sqlite_path())
+    with _sqlite_connection(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        _require_control_plane_schema(conn)
+        if event is not None:
+            _require_process_event_tables(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if expected_row_revision is not None and status is None:
+                row = conn.execute(
+                    "SELECT row_revision FROM pipeline_runs WHERE run_id = ?", (run_id,)
+                ).fetchone()
+                if row is None:
+                    conn.rollback()
+                    return _persistence_result("degraded", "run_not_found")
+                if int(row["row_revision"]) != int(expected_row_revision):
+                    conn.rollback()
+                    return _persistence_result("degraded", "run_revision_conflict")
+
+            if snapshot_summary is not None:
+                effective_snapshot_status = snapshot_status or status
+                if effective_snapshot_status is None:
+                    row = conn.execute(
+                        "SELECT backend_status FROM pipeline_runs WHERE run_id = ?", (run_id,)
+                    ).fetchone()
+                    if row is None:
+                        conn.rollback()
+                        return _persistence_result("degraded", "run_not_found")
+                    effective_snapshot_status = RunStatus(str(row["backend_status"]))
+                persist_pipeline_snapshot(
+                    run_id,
+                    snapshot_summary,
+                    run_status=effective_snapshot_status,
+                    snapshot_at=snapshot_at or datetime.datetime.now(datetime.timezone.utc),
+                    _conn=conn,
+                )
+
+            if status is not None:
+                status_result = _apply_run_status_in_conn(
+                    conn,
+                    run_id,
+                    status,
+                    started_at=started_at,
+                    finished_at=finished_at,
+                    summary=summary,
+                    error_message=error_message,
+                    error_stage=error_stage,
+                    clear_finished_at=clear_finished_at,
+                    clear_started_at=clear_started_at,
+                    clear_error=clear_error,
+                    partial_completion=partial_completion,
+                    progress_completed=progress_completed,
+                    progress_total=progress_total,
+                    expected_row_revision=expected_row_revision,
+                    reset_stage_progress=reset_stage_progress,
+                )
+                if status_result["persistence_status"] != "persisted":
+                    conn.rollback()
+                    return status_result
+
+            if checkpoint is not None:
+                cp_result = _apply_run_checkpoint_in_conn(
+                    conn,
+                    run_id,
+                    checkpoint_status=checkpoint.get("checkpoint_status"),
+                    next_stage=checkpoint.get("next_stage"),
+                    last_completed_stage=checkpoint.get("last_completed_stage"),
+                    completed_stages=checkpoint.get("completed_stages"),
+                    checkpoint_payload_json=checkpoint.get("checkpoint_payload_json"),
+                )
+                if cp_result["persistence_status"] != "persisted":
+                    conn.rollback()
+                    return cp_result
+
+            if compatibility_fields:
+                for field_name, field_value in compatibility_fields.items():
+                    field_result = _apply_run_compatibility_field_in_conn(
+                        conn, run_id, field_name, field_value
+                    )
+                    if field_result["persistence_status"] != "persisted":
+                        conn.rollback()
+                        return field_result
+
+            if event is not None:
+                _insert_process_event(conn, event)
+
+            conn.commit()
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+    if status in {RunStatus.SUCCEEDED, RunStatus.FAILED, RunStatus.CANCELLED}:
+        recover_process_event_journal("pipeline", run_id)
+    return _persistence_result("persisted")
 
 
 def create_run_bundle(
@@ -9546,8 +9522,8 @@ def create_run_bundle(
     owns_transaction = _conn is None
     with connection_context as conn:
         if owns_transaction:
-            _ensure_control_plane_schema(conn)
-            _ensure_process_event_tables(conn)
+            _require_control_plane_schema(conn)
+            _require_process_event_tables(conn)
             conn.commit()
         try:
             if owns_transaction:
@@ -9714,36 +9690,82 @@ def create_run_bundle(
                 "INSERT INTO run_stage_executions (run_id, stage_id, ordinal, status) VALUES (?, ?, ?, 'pending')",
                 [(run.run_id, stage.stage_id, stage.ordinal) for stage in PROTOTYPE_STAGES],
             )
+            export_payload = _decode_json_or_none(run.results_export_json)
+            export_by_identity = _identity_payload_index(
+                export_payload.get("results", []) if isinstance(export_payload, dict) else []
+            )
             run_job_ids: list[str] = []
             for index, job in enumerate(jobs):
                 source_json = json.dumps(job, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
                 run_job_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{run.run_id}:{index}:{source_json}"))
                 run_job_ids.append(run_job_id)
+                raw_skills = (
+                    job.get("skills")
+                    or job.get("required_skills")
+                    or job.get("required_skills_canonical")
+                    or job.get("required_skills_display")
+                    or job.get("must_have_skills")
+                    or []
+                )
+                job_fields_for_projection = {
+                    "run_job_id": run_job_id,
+                    "source_url": job.get("job_url") or job.get("jobUrl") or job.get("url"),
+                    "title": str(job.get("title") or "Untitled"),
+                    "company": job.get("company"),
+                    "location": job.get("location"),
+                    "work_mode": job.get("work_mode"),
+                    "language": job.get("language"),
+                    "seniority": job.get("seniority"),
+                    "role_family": job.get("role_family"),
+                    "domain": job.get("domain"),
+                }
+                job_identity = {
+                    "run_job_id": run_job_id,
+                    "job_url": str(job_fields_for_projection["source_url"] or "").strip(),
+                    "raw_job_fingerprint": job.get("raw_job_fingerprint") if isinstance(job, dict) else None,
+                }
+                export_row = _identity_payload_for_job(export_by_identity, job_identity) if export_by_identity else {}
+                proj = _compute_run_job_projection_fields(
+                    job_fields=job_fields_for_projection,
+                    raw_skills=raw_skills,
+                    source_snapshot=job,
+                    canonical={},
+                    export_row=export_row,
+                )
                 conn.execute(
                     """INSERT INTO run_jobs (
                         run_job_id, run_id, source_index, source_fingerprint, source_snapshot_json,
                         source_url, title, company, location, work_mode, language, seniority,
-                        role_family, domain, skills_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        role_family, domain, skills_json,
+                        ai_score, score_status, search_text_normalized, title_sort_key, query_projection_version
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)""",
                     (
                         run_job_id,
                         run.run_id,
                         index,
                         hashlib.sha256(source_json.encode("utf-8")).hexdigest(),
                         source_json,
-                        job.get("job_url") or job.get("jobUrl") or job.get("url"),
-                        str(job.get("title") or "Untitled"),
-                        job.get("company"),
-                        job.get("location"),
-                        job.get("work_mode"),
-                        job.get("language"),
-                        job.get("seniority"),
-                        job.get("role_family"),
-                        job.get("domain"),
-                        json.dumps(job.get("skills") or job.get("required_skills") or job.get("required_skills_canonical") or job.get("required_skills_display") or job.get("must_have_skills") or []),
+                        job_fields_for_projection["source_url"],
+                        job_fields_for_projection["title"],
+                        job_fields_for_projection["company"],
+                        job_fields_for_projection["location"],
+                        job_fields_for_projection["work_mode"],
+                        job_fields_for_projection["language"],
+                        job_fields_for_projection["seniority"],
+                        job_fields_for_projection["role_family"],
+                        job_fields_for_projection["domain"],
+                        json.dumps(raw_skills),
+                        proj["ai_score"],
+                        proj["score_status"],
+                        proj["search_text_normalized"],
+                        proj["title_sort_key"],
                     ),
                 )
             _refresh_run_search_projection(conn, run.run_id)
+            conn.execute(
+                "UPDATE pipeline_runs SET projected_structured_count=0, results_export_dirty=0 WHERE run_id=?",
+                (run.run_id,),
+            )
             if owns_transaction:
                 conn.commit()
         except Exception:
@@ -10535,7 +10557,7 @@ def backfill_legacy_run_history(
             if not _run_history_table_exists(conn, "pipeline_runs"):
                 raise DatabaseSchemaIncompatibleError(int(conn.execute("PRAGMA user_version").fetchone()[0]))
         else:
-            _ensure_control_plane_schema(conn)
+            _require_control_plane_schema(conn)
             _ensure_process_event_tables(conn, migrate_legacy=False)
             conn.commit()
         runs = _run_history_process_sources(
@@ -10599,36 +10621,6 @@ def list_run_stages(run_id: str) -> list[dict[str, Any]]:
             (run_id,),
         ).fetchall()
     return [dict(row) for row in rows]
-
-
-def query_run_jobs(
-    run_id: str,
-    *,
-    page: int = 1,
-    page_size: int = 10,
-    search: str = "",
-    result_bucket: str | None = None,
-) -> dict[str, Any]:
-    if page_size not in {10, 20, 50}:
-        raise ValueError("page_size must be 10, 20, or 50")
-    clauses = ["j.run_id = ?"]
-    params: list[Any] = [run_id]
-    if search.strip():
-        clauses.append("(j.title LIKE ? COLLATE NOCASE OR COALESCE(j.company,'') LIKE ? COLLATE NOCASE)")
-        params.extend([f"%{search.strip()}%", f"%{search.strip()}%"])
-    predicate = " AND ".join(clauses)
-    with _sqlite_connection(Path(_local_sqlite_path())) as conn:
-        conn.row_factory = sqlite3.Row
-        total = conn.execute(f"SELECT COUNT(*) FROM run_jobs j WHERE {predicate}", params).fetchone()[0]
-        rows = conn.execute(
-            f"SELECT j.* FROM run_jobs j WHERE {predicate} ORDER BY j.title COLLATE NOCASE, j.run_job_id LIMIT ? OFFSET ?",
-            (*params, page_size, (max(1, page) - 1) * page_size),
-        ).fetchall()
-    items = [dict(row) for row in rows]
-    for item in items:
-        item["source_snapshot"] = json.loads(item.pop("source_snapshot_json"))
-        item["skills"] = json.loads(item.pop("skills_json"))
-    return {"items": items, "total": int(total), "page": max(1, page), "page_size": page_size}
 
 
 def query_runs(
@@ -10709,8 +10701,10 @@ def query_runs(
             WHERE e.process_type = 'pipeline' AND e.process_id = p.run_id
         ) AS reconciliation_has_events
     """
-    with _sqlite_connection(Path(_local_sqlite_path())) as conn:
+    db_path = Path(_local_sqlite_path())
+    with _sqlite_connection(db_path, read_only=db_path.exists()) as conn:
         conn.row_factory = sqlite3.Row
+        _require_control_plane_schema(conn)
         counts = conn.execute(
             f"""
             SELECT COUNT(*) AS total,
@@ -10737,51 +10731,97 @@ def query_runs(
             """,
             (*params, page_size, offset),
         ).fetchall()
-        terminal_counts_by_run_id = {
-            str(row["run_id"]): _terminal_counts_for_run(
-                conn,
-                str(row["run_id"]),
-                _usable_cv_job_ids(conn, str(row["run_id"])),
-                stored_total=row["total_jobs"],
-                stored_passed=row["passed_jobs"],
-                stored_rejected=row["rejected_jobs"],
-            )
-            for row in rows
-        }
-        stage_row_count_by_run_id = {
-            str(row["run_id"]): int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM run_stage_executions WHERE run_id=?",
-                    (str(row["run_id"]),),
-                ).fetchone()[0]
-                or 0
-            )
-            for row in rows
-        }
-        progress_completed_by_run_id = {
-            str(row["run_id"]): (
-                int(
-                    conn.execute(
-                        """SELECT COUNT(*) FROM run_stage_executions
-                           WHERE run_id=? AND status IN
-                           ('succeeded','warning','partial','failed','cancelled','skipped')""",
-                        (str(row["run_id"]),),
-                    ).fetchone()[0]
-                    or 0
+        page_run_ids = [str(row["run_id"]) for row in rows]
+        stage_row_count_by_run_id: dict[str, int] = {}
+        stage_completed_count_by_run_id: dict[str, int] = {}
+        job_counts_by_run_id: dict[str, tuple[int, int, int, int]] = {}
+        if page_run_ids:
+            run_placeholders = ",".join("?" for _ in page_run_ids)
+            for stage_row in conn.execute(
+                f"""SELECT run_id,
+                           COUNT(*) AS total_stages,
+                           SUM(CASE WHEN status IN ('succeeded','warning','partial','failed','cancelled','skipped')
+                                    THEN 1 ELSE 0 END) AS completed_stages
+                    FROM run_stage_executions
+                    WHERE run_id IN ({run_placeholders})
+                    GROUP BY run_id""",
+                page_run_ids,
+            ).fetchall():
+                rid = str(stage_row["run_id"])
+                stage_row_count_by_run_id[rid] = int(stage_row["total_stages"] or 0)
+                stage_completed_count_by_run_id[rid] = int(stage_row["completed_stages"] or 0)
+            for job_agg in conn.execute(
+                f"""SELECT
+                        j.run_id,
+                        COUNT(*) AS job_count,
+                        COUNT(r.run_job_id) AS evidence_count,
+                        SUM(CASE
+                            WHEN r.status IN ('passed','generated') THEN 1
+                            WHEN r.status = 'review_required' AND EXISTS (
+                                SELECT 1 FROM cv_versions v
+                                WHERE v.run_job_id = j.run_job_id
+                                  AND v.generation_status IN ('generated','review_required','not_validated','pdf_failed')
+                                  AND v.content_length > 0 AND v.content_checksum IS NOT NULL
+                            ) THEN 1
+                            ELSE 0
+                        END) AS passed_count,
+                        SUM(CASE
+                            WHEN r.status IN ('rejected','blocked','failed') THEN 1
+                            WHEN r.status = 'skipped' AND r.skip_is_terminal_rejection = 1 THEN 1
+                            WHEN r.status = 'review_required' AND NOT EXISTS (
+                                SELECT 1 FROM cv_versions v
+                                WHERE v.run_job_id = j.run_job_id
+                                  AND v.generation_status IN ('generated','review_required','not_validated','pdf_failed')
+                                  AND v.content_length > 0 AND v.content_checksum IS NOT NULL
+                            ) THEN 1
+                            ELSE 0
+                        END) AS rejected_count
+                    FROM run_jobs j
+                    LEFT JOIN run_job_stage_results r
+                      ON r.run_job_id = j.run_job_id AND r.stage_id = j.current_stage_id
+                    WHERE j.run_id IN ({run_placeholders})
+                    GROUP BY j.run_id""",
+                page_run_ids,
+            ).fetchall():
+                job_counts_by_run_id[str(job_agg["run_id"])] = (
+                    int(job_agg["job_count"] or 0),
+                    int(job_agg["evidence_count"] or 0),
+                    int(job_agg["passed_count"] or 0),
+                    int(job_agg["rejected_count"] or 0),
                 )
-                if stage_row_count_by_run_id[str(row["run_id"])]
+        terminal_counts_by_run_id: dict[str, dict[str, int]] = {}
+        progress_completed_by_run_id: dict[str, int] = {}
+        progress_total_by_run_id: dict[str, int] = {}
+        for row in rows:
+            rid = str(row["run_id"])
+            job_count, evidence_count, passed_count, rejected_count = job_counts_by_run_id.get(
+                rid, (0, 0, 0, 0)
+            )
+            if job_count > 0 and (
+                evidence_count == job_count
+                or str(row["backend_status"]) == RunStatus.AWAITING_CONTINUE.value
+            ):
+                terminal_counts_by_run_id[rid] = {
+                    "passed": passed_count,
+                    "rejected": rejected_count,
+                    "skipped": max(0, job_count - passed_count - rejected_count),
+                }
+            else:
+                stored_total = max(0, int(row["total_jobs"] or 0))
+                stored_passed = max(0, int(row["passed_jobs"] or 0))
+                stored_rejected = max(0, int(row["rejected_jobs"] or 0))
+                terminal_counts_by_run_id[rid] = {
+                    "passed": stored_passed,
+                    "rejected": stored_rejected,
+                    "skipped": max(0, stored_total - stored_passed - stored_rejected),
+                }
+            stage_total = stage_row_count_by_run_id.get(rid, 0)
+            progress_completed_by_run_id[rid] = (
+                stage_completed_count_by_run_id.get(rid, 0)
+                if stage_total
                 else int(row["progress_completed"])
             )
-            for row in rows
-        }
-        progress_total_by_run_id = {
-            str(row["run_id"]): (
-                stage_row_count_by_run_id[str(row["run_id"])]
-                if stage_row_count_by_run_id[str(row["run_id"])]
-                else int(row["progress_total"])
-            )
-            for row in rows
-        }
+            progress_total_by_run_id[rid] = stage_total if stage_total else int(row["progress_total"])
 
     def list_projection(row: sqlite3.Row) -> dict[str, Any] | None:
         status = RunStatus(str(row["backend_status"]))
@@ -10917,7 +10957,7 @@ def query_shortlist_admission_decisions(
 
 def reserve_idempotent_action(scope: str, key: str, fingerprint: str) -> dict[str, Any]:
     with _sqlite_connection(Path(_local_sqlite_path())) as conn:
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         conn.row_factory = sqlite3.Row
         row = conn.execute(
             "SELECT * FROM idempotent_actions WHERE action_scope=? AND idempotency_key=?",
@@ -11161,6 +11201,8 @@ def query_bookmarks(
             continue
         item["source_snapshot"] = json.loads(item.pop("source_snapshot_json"))
         item.pop("skills_json")
+        for internal_col in ("search_text_normalized", "title_sort_key", "query_projection_version"):
+            item.pop(internal_col, None)
         for key in (
             "location",
             "work_mode",
@@ -11278,21 +11320,26 @@ def list_selected_jobs(
 
 
 def archive_run(run_id: str, archived_by: str, *_compat_args: Any, **_compat_kwargs: Any) -> None:
-    _mutate_normalized_run(
-        run_id,
-        lambda run: dataclasses.replace(
-            run,
-            archived_at=datetime.datetime.now(datetime.timezone.utc),
-            archived_by=archived_by,
-        ),
-    )
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    with _sqlite_connection(Path(_local_sqlite_path())) as conn:
+        _require_control_plane_schema(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "UPDATE pipeline_runs SET archived_at=?, archived_by=?, row_revision=row_revision+1 WHERE run_id=?",
+            (now_iso, archived_by, run_id),
+        )
+        conn.commit()
 
 
 def unarchive_run(run_id: str, *_compat_args: Any, **_compat_kwargs: Any) -> None:
-    _mutate_normalized_run(
-        run_id,
-        lambda run: dataclasses.replace(run, archived_at=None, archived_by=None),
-    )
+    with _sqlite_connection(Path(_local_sqlite_path())) as conn:
+        _require_control_plane_schema(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "UPDATE pipeline_runs SET archived_at=NULL, archived_by=NULL, row_revision=row_revision+1 WHERE run_id=?",
+            (run_id,),
+        )
+        conn.commit()
 
 
 def request_run_cancel(
@@ -11321,7 +11368,7 @@ def request_run_cancel(
 
     with _sqlite_connection(Path(_local_sqlite_path())) as conn:
         conn.row_factory = sqlite3.Row
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT * FROM pipeline_runs WHERE run_id = ?", (run_id,)).fetchone()
         if row is None:
@@ -11335,7 +11382,7 @@ def request_run_cancel(
         if updated.status is RunStatus.CANCELLED:
             _materialize_cancelled_job_results(conn, run_id, now)
             terminal_counts = _recomputed_terminal_counts(
-                conn, run_id, _usable_cv_job_ids(conn, run_id)
+                conn, run_id, _usable_cv_job_ids(conn, run_id, metadata_only=True)
             )
             total_jobs = int(
                 conn.execute(
@@ -11383,7 +11430,7 @@ def preview_delete_archived_runs(run_ids: list[str]) -> dict[str, Any]:
         raise ValueError("selection_too_large")
     with _sqlite_connection(Path(_local_sqlite_path())) as conn:
         conn.row_factory = sqlite3.Row
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         return _delete_archived_run_state(conn, requested)
 
 def _delete_archived_run_state(
@@ -11449,7 +11496,7 @@ def delete_archived_runs(
     requested = list(dict.fromkeys(str(value).strip() for value in (run_ids or []) if str(value).strip()))
     with _sqlite_connection(Path(_local_sqlite_path())) as conn:
         conn.row_factory = sqlite3.Row
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         conn.execute("BEGIN IMMEDIATE")
         state = _delete_archived_run_state(conn, requested) if requested else None
         if state is not None and expected_state_tokens is not None:
@@ -11551,17 +11598,21 @@ def update_run_queue_job_id(
     orchestration_run_id: str | None = None,
     **_kwargs: Any,
 ) -> PersistenceResult:
-    if _mutate_normalized_run(
-        run_id,
-        lambda run: dataclasses.replace(
-            run,
-            queue_job_id=queue_job_id,
-            orchestration_backend=orchestration_backend,
-            orchestration_run_id=orchestration_run_id,
-        ),
-    ):
-        return _persistence_result("persisted")
-    return _persistence_result("degraded", "run_not_found")
+    with _sqlite_connection(Path(_local_sqlite_path())) as conn:
+        _require_control_plane_schema(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        updated = conn.execute(
+            """UPDATE pipeline_runs
+               SET queue_job_id=?, orchestration_backend=?, orchestration_run_id=?,
+                   row_revision=row_revision+1
+               WHERE run_id=?""",
+            (queue_job_id, orchestration_backend, orchestration_run_id, run_id),
+        ).rowcount
+        if not updated:
+            conn.rollback()
+            return _persistence_result("degraded", "run_not_found")
+        conn.commit()
+    return _persistence_result("persisted")
 
 
 def update_run_orchestration_binding(
@@ -11572,30 +11623,103 @@ def update_run_orchestration_binding(
     orchestration_run_id: str | None,
     **_kwargs: Any,
 ) -> PersistenceResult:
-    if _mutate_normalized_run(
-        run_id,
-        lambda run: dataclasses.replace(
-            run,
-            queue_job_id=queue_job_id,
-            orchestration_backend=orchestration_backend,
-            orchestration_run_id=orchestration_run_id,
-        ),
-    ):
-        return _persistence_result("persisted")
-    return _persistence_result("degraded", "run_not_found")
+    with _sqlite_connection(Path(_local_sqlite_path())) as conn:
+        _require_control_plane_schema(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        updated = conn.execute(
+            """UPDATE pipeline_runs
+               SET queue_job_id=?, orchestration_backend=?, orchestration_run_id=?,
+                   row_revision=row_revision+1
+               WHERE run_id=?""",
+            (queue_job_id, orchestration_backend, orchestration_run_id, run_id),
+        ).rowcount
+        if not updated:
+            conn.rollback()
+            return _persistence_result("degraded", "run_not_found")
+        conn.commit()
+    return _persistence_result("persisted")
+
+
+def _apply_run_compatibility_field_in_conn(
+    conn: sqlite3.Connection,
+    run_id: str,
+    field_name: str,
+    value: Any,
+    *,
+    expected_row_revision: int | None = None,
+) -> PersistenceResult:
+    _validate_pipeline_runs_json_field_name(field_name)
+    assignments = [
+        f"compatibility_json = json_set(compatibility_json, '$.{field_name}', ?"
+        + (", '$.stage_artifacts_json', ?" if field_name == "stage_transition_artifacts_json" else "")
+        + ")"
+    ]
+    params: list[Any] = [value]
+    if field_name == "stage_transition_artifacts_json":
+        params.append(value)
+    if field_name == "settings_used_json":
+        assignments.append("settings_used_json = ?")
+        params.append(value)
+        assignments.append(
+            "settings_revision = CASE WHEN length(trim(COALESCE(json_extract(compatibility_json, '$.effective_settings_json'), ''))) > 0 "
+            "THEN settings_revision ELSE ? END"
+        )
+        params.append(hashlib.sha256(str(value or "{}").encode("utf-8")).hexdigest())
+    elif field_name == "effective_settings_json":
+        assignments.append("settings_revision = ?")
+        params.append(hashlib.sha256(str(value or "{}").encode("utf-8")).hexdigest())
+    assignments.append("row_revision = row_revision + 1")
+
+    where_clause = "run_id = ?"
+    params.append(run_id)
+    if expected_row_revision is not None:
+        where_clause = "run_id = ? AND row_revision = ?"
+        params.append(int(expected_row_revision))
+
+    updated = conn.execute(
+        f"UPDATE pipeline_runs SET {', '.join(assignments)} WHERE {where_clause}",
+        params,
+    ).rowcount
+    if not updated:
+        if expected_row_revision is not None and conn.execute(
+            "SELECT 1 FROM pipeline_runs WHERE run_id = ? LIMIT 1", (run_id,)
+        ).fetchone() is not None:
+            return _persistence_result("degraded", "run_revision_conflict")
+        return _persistence_result("degraded", "run_not_found")
+    return _persistence_result("persisted")
 
 
 def _update_run_compatibility_field(run_id: str, field_name: str, value: Any) -> PersistenceResult:
-    if _mutate_normalized_run(
-        run_id,
-        lambda run: dataclasses.replace(run, **{field_name: value}),
-    ):
-        return _persistence_result("persisted")
-    return _persistence_result("degraded", "run_not_found")
+    with _sqlite_connection(Path(_local_sqlite_path())) as conn:
+        _require_control_plane_schema(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        result = _apply_run_compatibility_field_in_conn(conn, run_id, field_name, value)
+        if result["persistence_status"] != "persisted":
+            conn.rollback()
+            return result
+        conn.commit()
+    return result
 
 
 def update_run_results_export(run_id: str, results_export_json: str, *_args: Any, **_kwargs: Any) -> PersistenceResult:
-    return _update_run_compatibility_field(run_id, "results_export_json", results_export_json)
+    with _sqlite_connection(Path(_local_sqlite_path())) as conn:
+        conn.row_factory = sqlite3.Row
+        _require_control_plane_schema(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            result = _apply_run_compatibility_field_in_conn(
+                conn, run_id, "results_export_json", results_export_json
+            )
+            if result["persistence_status"] != "persisted":
+                conn.rollback()
+                return result
+            _refresh_run_job_query_projections_in_conn(conn, run_id)
+            conn.commit()
+            return result
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
 
 
 def update_run_stage_transition_artifacts(
@@ -11628,24 +11752,20 @@ def update_run_cv_generation_debug(
     if expected_row_revision is None:
         return _update_run_compatibility_field(run_id, "cv_generation_debug_json", cv_generation_debug_json)
     with _sqlite_connection(Path(_local_sqlite_path())) as conn:
-        conn.row_factory = sqlite3.Row
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute("SELECT * FROM pipeline_runs WHERE run_id=?", (run_id,)).fetchone()
-        if row is None:
+        result = _apply_run_compatibility_field_in_conn(
+            conn,
+            run_id,
+            "cv_generation_debug_json",
+            cv_generation_debug_json,
+            expected_row_revision=expected_row_revision,
+        )
+        if result["persistence_status"] != "persisted":
             conn.rollback()
-            return _persistence_result("degraded", "run_not_found")
-        if int(row["row_revision"]) != int(expected_row_revision):
-            conn.rollback()
-            return _persistence_result("degraded", "run_revision_conflict")
-        run = _normalized_run_from_row(row)
-        if run is None:
-            conn.rollback()
-            return _persistence_result("degraded", "run_not_found")
-        updated = dataclasses.replace(run, cv_generation_debug_json=cv_generation_debug_json)
-        _write_normalized_run(conn, updated, insert=False)
+            return result
         conn.commit()
-    return _persistence_result("persisted")
+    return result
 
 
 def get_pipeline_runs_schema_status(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
@@ -11661,14 +11781,6 @@ def get_pipeline_runs_schema_status(*_args: Any, **_kwargs: Any) -> dict[str, An
         "compatible": version == CONTROL_PLANE_SCHEMA_VERSION,
         "warning": "sqlite_mode_no_remote_schema_check",
     }
-
-
-def list_run_structured_jobs(
-    run_id: str, *_args: Any, **_kwargs: Any
-) -> list[dict[str, Any]]:
-    return [item["source_snapshot"] | {"run_job_id": item["run_job_id"]} for item in query_run_jobs(
-        run_id, page=1, page_size=50
-    )["items"]]
 
 
 def list_filter_results_for_run(
@@ -11850,11 +11962,50 @@ def _job_result_bucket(
 def _recomputed_terminal_counts(
     conn: sqlite3.Connection,
     run_id: str,
-    usable_cv_job_ids: set[str],
+    usable_cv_job_ids: set[str] | None = None,
 ) -> dict[str, int]:
+    if usable_cv_job_ids is None:
+        row = conn.execute(
+            """SELECT
+                   SUM(CASE
+                       WHEN r.status IN ('passed', 'generated') THEN 1
+                       WHEN r.status = 'review_required' AND EXISTS (
+                           SELECT 1 FROM cv_versions v
+                           WHERE v.run_job_id = j.run_job_id
+                             AND v.generation_status IN ('generated','review_required','not_validated','pdf_failed')
+                             AND v.content_length > 0 AND v.content_checksum IS NOT NULL
+                       ) THEN 1
+                       ELSE 0
+                   END) AS passed_count,
+                   SUM(CASE
+                       WHEN r.status IN ('rejected', 'blocked', 'failed') THEN 1
+                       WHEN r.status = 'skipped' AND r.skip_is_terminal_rejection = 1 THEN 1
+                       WHEN r.status = 'review_required' AND NOT EXISTS (
+                           SELECT 1 FROM cv_versions v
+                           WHERE v.run_job_id = j.run_job_id
+                             AND v.generation_status IN ('generated','review_required','not_validated','pdf_failed')
+                             AND v.content_length > 0 AND v.content_checksum IS NOT NULL
+                       ) THEN 1
+                       ELSE 0
+                   END) AS rejected_count,
+                   SUM(CASE
+                       WHEN r.status = 'skipped' AND r.skip_is_terminal_rejection = 0 THEN 1
+                       ELSE 0
+                   END) AS skipped_count
+               FROM run_jobs j
+               JOIN run_job_stage_results r
+                 ON r.run_job_id = j.run_job_id AND j.current_stage_id = r.stage_id
+               WHERE j.run_id = ?""",
+            (run_id,),
+        ).fetchone()
+        return {
+            "passed": int(row[0] or 0) if row is not None else 0,
+            "rejected": int(row[1] or 0) if row is not None else 0,
+            "skipped": int(row[2] or 0) if row is not None else 0,
+        }
     counts = {"passed": 0, "rejected": 0, "skipped": 0}
     rows = conn.execute(
-        """SELECT r.run_job_id, r.status, r.evidence_json
+        """SELECT r.run_job_id, r.status, r.skip_is_terminal_rejection
            FROM run_jobs j
            JOIN run_job_stage_results r
              ON r.run_job_id=j.run_job_id AND j.current_stage_id=r.stage_id
@@ -11863,11 +12014,10 @@ def _recomputed_terminal_counts(
     ).fetchall()
     for row in rows:
         status = str(row["status"])
-        bucket = _job_result_bucket(
-            status,
-            run_job_id=str(row["run_job_id"]),
-            evidence=_json_dict(row["evidence_json"]),
-            usable_cv_job_ids=usable_cv_job_ids,
+        bucket = result_bucket_for_job_stage(
+            JobStageStatus(status),
+            has_usable_output=str(row["run_job_id"]) in usable_cv_job_ids,
+            skip_is_terminal_rejection=bool(row["skip_is_terminal_rejection"]),
         )
         if bucket is not None:
             counts[bucket.value] += 1
@@ -11879,27 +12029,23 @@ def _recomputed_terminal_counts(
 def _terminal_counts_for_run(
     conn: sqlite3.Connection,
     run_id: str,
-    usable_cv_job_ids: set[str],
+    usable_cv_job_ids: set[str] | None,
     *,
     stored_total: int,
     stored_passed: int,
     stored_rejected: int,
 ) -> dict[str, int]:
-    job_count = int(
-        conn.execute("SELECT COUNT(*) FROM run_jobs WHERE run_id=?", (run_id,)).fetchone()[0]
-        or 0
-    )
-    evidence_count = int(
-        conn.execute(
-            """SELECT COUNT(DISTINCT j.run_job_id)
-               FROM run_jobs j
-               JOIN run_job_stage_results r
-                 ON r.run_job_id=j.run_job_id AND j.current_stage_id=r.stage_id
-               WHERE j.run_id=?""",
-            (run_id,),
-        ).fetchone()[0]
-        or 0
-    )
+    agg = conn.execute(
+        """SELECT COUNT(*) AS job_count,
+                  COUNT(r.run_job_id) AS evidence_count
+           FROM run_jobs j
+           LEFT JOIN run_job_stage_results r
+             ON r.run_job_id=j.run_job_id AND j.current_stage_id=r.stage_id
+           WHERE j.run_id=?""",
+        (run_id,),
+    ).fetchone()
+    job_count = int(agg[0] or 0) if agg is not None else 0
+    evidence_count = int(agg[1] or 0) if agg is not None else 0
     backend_status = conn.execute(
         "SELECT backend_status FROM pipeline_runs WHERE run_id=?", (run_id,)
     ).fetchone()
@@ -11934,14 +12080,21 @@ def _materialize_terminal_job_results(
         (run_id,),
     ).fetchall()
     result_rows = conn.execute(
-        """SELECT run_job_id, stage_id, status
-           FROM run_job_stage_results
-           WHERE run_job_id IN (SELECT run_job_id FROM run_jobs WHERE run_id=?)""",
+        """SELECT r.run_job_id, r.stage_id, r.status
+           FROM run_job_stage_results r
+           JOIN run_jobs j ON j.run_job_id = r.run_job_id
+           WHERE j.run_id = ?""",
         (run_id,),
     ).fetchall()
     results_by_job: dict[str, dict[str, str]] = {}
     for row in result_rows:
         results_by_job.setdefault(str(row["run_job_id"]), {})[str(row["stage_id"])] = str(row["status"])
+
+    finished_iso = finished_at.isoformat()
+    evidence_json = json.dumps({outcome_code: True}, sort_keys=True)
+    stage_id_updates: list[tuple[str, str]] = []
+    inserts: list[tuple[str, str, str, str, str, str, str]] = []
+    updates: list[tuple[str, str, str, str, str, str, str]] = []
 
     for job in jobs:
         run_job_id = str(job["run_job_id"])
@@ -11949,42 +12102,39 @@ def _materialize_terminal_job_results(
         existing = results_by_job.get(run_job_id, {})
         if not stage_id:
             stage_id = max(existing, key=lambda value: stage_order.get(value, 0), default=PROTOTYPE_STAGES[0].stage_id)
-            conn.execute(
-                "UPDATE run_jobs SET current_stage_id=?, row_revision=row_revision+1 WHERE run_job_id=?",
-                (stage_id, run_job_id),
-            )
+            stage_id_updates.append((stage_id, run_job_id))
         current_status = existing.get(stage_id)
         if current_status is None:
-            conn.execute(
-                """INSERT INTO run_job_stage_results
-                   (run_job_id, stage_id, status, outcome_code, reason_code, evidence_json, finished_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    run_job_id,
-                    stage_id,
-                    job_status.value,
-                    outcome_code,
-                    outcome_code,
-                    json.dumps({outcome_code: True}, sort_keys=True),
-                    finished_at.isoformat(),
-                ),
-            )
+            inserts.append((
+                run_job_id, stage_id, job_status.value, outcome_code, outcome_code,
+                evidence_json, finished_iso,
+            ))
         elif current_status in {JobStageStatus.PENDING.value, "running"}:
-            conn.execute(
-                """UPDATE run_job_stage_results
-                   SET status=?, outcome_code=?, reason_code=?,
-                       evidence_json=?, finished_at=COALESCE(finished_at, ?), row_revision=row_revision+1
-                       WHERE run_job_id=? AND stage_id=?""",
-                (
-                    job_status.value,
-                    outcome_code,
-                    outcome_code,
-                    json.dumps({outcome_code: True}, sort_keys=True),
-                    finished_at.isoformat(),
-                    run_job_id,
-                    stage_id,
-                ),
-            )
+            updates.append((
+                job_status.value, outcome_code, outcome_code, evidence_json,
+                finished_iso, run_job_id, stage_id,
+            ))
+
+    if stage_id_updates:
+        conn.executemany(
+            "UPDATE run_jobs SET current_stage_id=?, row_revision=row_revision+1 WHERE run_job_id=?",
+            stage_id_updates,
+        )
+    if inserts:
+        conn.executemany(
+            """INSERT INTO run_job_stage_results
+               (run_job_id, stage_id, status, outcome_code, reason_code, evidence_json, finished_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            inserts,
+        )
+    if updates:
+        conn.executemany(
+            """UPDATE run_job_stage_results
+               SET status=?, outcome_code=?, reason_code=?,
+                   evidence_json=?, finished_at=COALESCE(finished_at, ?), row_revision=row_revision+1
+               WHERE run_job_id=? AND stage_id=?""",
+            updates,
+        )
 
 
 def _materialize_cancelled_job_results(
@@ -12027,51 +12177,75 @@ def get_run_detail(run_id: str, *_args: Any, **_kwargs: Any) -> dict[str, Any] |
         stage_rows = conn.execute(
             "SELECT * FROM run_stage_executions WHERE run_id=? ORDER BY ordinal", (run_id,)
         ).fetchall()
-        result_rows = conn.execute(
-            """SELECT r.* FROM run_job_stage_results r
-               JOIN run_jobs j ON j.run_job_id=r.run_job_id
-               WHERE j.run_id=?""",
+        stage_agg_rows = conn.execute(
+            """SELECT
+                   r.stage_id,
+                   SUM(
+                       CASE
+                           WHEN r.status IN ('passed', 'generated') THEN 1
+                           WHEN r.status = 'review_required' AND EXISTS (
+                               SELECT 1 FROM cv_versions v
+                               WHERE v.run_job_id = r.run_job_id
+                                 AND v.generation_status IN ('generated','review_required','not_validated','pdf_failed')
+                                 AND v.content_length > 0 AND v.content_checksum IS NOT NULL
+                           ) THEN 1
+                           ELSE 0
+                       END
+                   ) AS passed_count,
+                   SUM(
+                       CASE
+                           WHEN r.status IN ('rejected', 'blocked', 'failed') THEN 1
+                           WHEN r.status = 'skipped' AND r.skip_is_terminal_rejection = 1 THEN 1
+                           WHEN r.status = 'review_required' AND NOT EXISTS (
+                               SELECT 1 FROM cv_versions v
+                               WHERE v.run_job_id = r.run_job_id
+                                 AND v.generation_status IN ('generated','review_required','not_validated','pdf_failed')
+                                 AND v.content_length > 0 AND v.content_checksum IS NOT NULL
+                           ) THEN 1
+                           ELSE 0
+                       END
+                   ) AS rejected_count,
+                   COUNT(*) AS result_count
+               FROM run_job_stage_results r
+               JOIN run_jobs j ON j.run_job_id = r.run_job_id
+               WHERE j.run_id = ?
+               GROUP BY r.stage_id""",
             (run_id,),
         ).fetchall()
-        usable_cv_job_ids = _usable_cv_job_ids(conn, run_id)
+        has_stage_results = bool(stage_agg_rows)
         terminal_counts = _terminal_counts_for_run(
             conn,
             run_id,
-            usable_cv_job_ids,
+            None,
             stored_total=run_row["total_jobs"],
             stored_passed=run_row["passed_jobs"],
             stored_rejected=run_row["rejected_jobs"],
         )
         warning_counts = (
-            _recomputed_terminal_counts(conn, run_id, usable_cv_job_ids)
-            if result_rows
+            _recomputed_terminal_counts(conn, run_id, None)
+            if has_stage_results
             else terminal_counts
         )
 
     run = _normalized_run_from_row(run_row)
     if run is None:
         return None
-    results_by_stage: dict[str, list[sqlite3.Row]] = {}
-    for result_row in result_rows:
-        results_by_stage.setdefault(str(result_row["stage_id"]), []).append(result_row)
+    agg_by_stage = {
+        str(agg["stage_id"]): {
+            "passed": int(agg["passed_count"] or 0),
+            "rejected": int(agg["rejected_count"] or 0),
+            "result_count": int(agg["result_count"] or 0),
+        }
+        for agg in stage_agg_rows
+    }
     projected_stages: list[dict[str, Any]] = []
     recomputed_by_stage: dict[str, dict[str, int]] = {}
     stage_spec_by_id = {stage.stage_id: stage for stage in PROTOTYPE_STAGES}
     for stage_row in stage_rows:
         stage_id = str(stage_row["stage_id"])
-        stage_results = results_by_stage.get(stage_id, [])
-        passed = 0
-        rejected = 0
-        for result_row in stage_results:
-            evidence = _json_dict(result_row["evidence_json"])
-            bucket = _job_result_bucket(
-                str(result_row["status"]),
-                run_job_id=str(result_row["run_job_id"]),
-                evidence=evidence,
-                usable_cv_job_ids=usable_cv_job_ids,
-            )
-            passed += int(bucket == ResultBucket.PASSED)
-            rejected += int(bucket == ResultBucket.REJECTED)
+        stage_agg = agg_by_stage.get(stage_id, {"passed": 0, "rejected": 0, "result_count": 0})
+        passed = stage_agg["passed"]
+        rejected = stage_agg["rejected"]
         recomputed_by_stage[stage_id] = {"passed": passed, "rejected": rejected}
         stage = dict(stage_row)
         spec = stage_spec_by_id.get(stage_id)
@@ -12079,7 +12253,7 @@ def get_run_detail(run_id: str, *_args: Any, **_kwargs: Any) -> dict[str, Any] |
             {
                 "label": spec.label if spec is not None else HISTORICAL_STAGE_LABELS[stage_id],
                 "warnings": _json_dict(stage.pop("warning_json", None)),
-                "results_available": bool(stage_results),
+                "results_available": stage_agg["result_count"] > 0,
                 "recomputed_counts": {"passed": passed, "rejected": rejected},
             }
         )
@@ -12180,26 +12354,202 @@ def _normalise_job_skill_values(value: Any) -> list[str]:
     return normalized
 
 
-def _run_structured_payloads(conn: sqlite3.Connection, run_id: str) -> dict[str, dict[str, Any]]:
+_RUN_JOB_NON_EXPORT_FIELDS = frozenset({
+    "source_snapshot_json",
+    "skills_json",
+    "search_text_normalized",
+    "title_sort_key",
+    "query_projection_version",
+})
+
+
+def _extract_skip_is_terminal_rejection(evidence_value: Any) -> int:
+    if isinstance(evidence_value, Mapping):
+        return 1 if bool(evidence_value.get("skip_is_terminal_rejection")) else 0
+    return 1 if bool(_json_dict(evidence_value).get("skip_is_terminal_rejection")) else 0
+
+
+def _build_run_job_search_text(
+    *,
+    title: Any,
+    company: Any,
+    location: Any,
+    work_mode: Any,
+    language: Any,
+    seniority: Any,
+    role_family: Any,
+    domain: Any,
+    skills: list[str],
+) -> str:
+    return " ".join(
+        str(value or "")
+        for value in (
+            title,
+            company,
+            location,
+            work_mode,
+            language,
+            seniority,
+            role_family,
+            domain,
+            " ".join(str(item) for item in skills),
+        )
+    ).casefold()
+
+
+def _compute_run_job_projection_fields(
+    *,
+    job_fields: Mapping[str, Any],
+    raw_skills: Any,
+    source_snapshot: Any,
+    canonical: Mapping[str, Any],
+    export_row: Mapping[str, Any],
+) -> dict[str, Any]:
+    skills = _normalise_job_skill_values(raw_skills)
+    if not skills:
+        skills = _normalise_job_skill_values(canonical.get("required_skills_canonical"))
+    if not skills:
+        skills = _normalise_job_skill_values(canonical.get("required_skills"))
+    if not skills and isinstance(source_snapshot, dict):
+        for field_name in (
+            "skills",
+            "required_skills",
+            "required_skills_display",
+            "required_skills_canonical",
+            "must_have_skills",
+        ):
+            skills = _normalise_job_skill_values(source_snapshot.get(field_name))
+            if skills:
+                break
+    effective = dict(job_fields)
+    actual_location = canonical.get("actual_location")
+    canonical_location = canonical.get("location")
+    if not canonical_location and isinstance(actual_location, dict):
+        canonical_location = actual_location.get("raw_text") or ", ".join(
+            str(actual_location.get(field_name)).strip()
+            for field_name in ("city", "region", "country")
+            if str(actual_location.get(field_name) or "").strip()
+        ) or None
+    for field_name, value in {
+        "location": canonical_location,
+        "work_mode": canonical.get("location_type"),
+        "language": _language_display(canonical.get("language_requirements")),
+        "seniority": canonical.get("seniority"),
+        "role_family": canonical.get("job_family"),
+        "domain": canonical.get("domain"),
+    }.items():
+        if not effective.get(field_name) and value not in (None, "", [], {}):
+            effective[field_name] = value
+    score_state = _score_state_for_job(source_snapshot, canonical, export_row)
+    return {
+        "ai_score": score_state["ai_score"],
+        "score_status": score_state["score_status"],
+        "search_text_normalized": _build_run_job_search_text(
+            title=effective.get("title"),
+            company=effective.get("company"),
+            location=effective.get("location"),
+            work_mode=effective.get("work_mode"),
+            language=effective.get("language"),
+            seniority=effective.get("seniority"),
+            role_family=effective.get("role_family"),
+            domain=effective.get("domain"),
+            skills=skills,
+        ),
+        "title_sort_key": str(effective.get("title") or "").casefold(),
+    }
+
+
+def _refresh_run_job_query_projections_in_conn(conn: sqlite3.Connection, run_id: str) -> None:
+    jobs = conn.execute(
+        """SELECT run_job_id, source_url, title, company, location, work_mode,
+                  language, seniority, role_family, domain, skills_json, source_snapshot_json
+           FROM run_jobs WHERE run_id=?""",
+        (run_id,),
+    ).fetchall()
     try:
-        rows = conn.execute(
-            "SELECT job_url, payload_json FROM run_structured_jobs WHERE run_id=?",
-            (run_id,),
-        ).fetchall()
+        structured_count = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM run_structured_jobs WHERE run_id=?",
+                (run_id,),
+            ).fetchone()[0]
+        )
     except sqlite3.OperationalError:
-        return {}
-    run_url_counts: dict[str, int] = {}
-    try:
-        run_job_rows = conn.execute(
-            "SELECT source_url FROM run_jobs WHERE run_id=?",
-            (run_id,),
-        ).fetchall()
-    except sqlite3.OperationalError:
-        run_job_rows = []
-    for run_job_row in run_job_rows:
-        for key in job_identity_keys({"job_url": run_job_row[0]}):
-            if key.startswith("url:"):
-                run_url_counts[key] = run_url_counts.get(key, 0) + 1
+        structured_count = 0
+    structured_by_identity = _run_structured_payloads(conn, run_id) if structured_count > 0 else {}
+    run_row = conn.execute(
+        "SELECT compatibility_json FROM pipeline_runs WHERE run_id=?",
+        (run_id,),
+    ).fetchone()
+    compatibility = _decode_json_or_none(run_row[0]) if run_row is not None else None
+    export_payload = _decode_json_or_none(
+        compatibility.get("results_export_json") if isinstance(compatibility, dict) else None
+    )
+    export_by_identity = _identity_payload_index(
+        export_payload.get("results", []) if isinstance(export_payload, dict) else []
+    )
+    updates: list[tuple[Any, ...]] = []
+    for row in jobs:
+        run_job_id = str(row[0])
+        source_url = row[1]
+        skills_raw = json.loads(str(row[10] or "[]"))
+        source_snapshot = json.loads(str(row[11]))
+        job_identity = {
+            "run_job_id": run_job_id,
+            "job_url": str(source_url or "").strip(),
+            "raw_job_fingerprint": source_snapshot.get("raw_job_fingerprint")
+            if isinstance(source_snapshot, dict)
+            else None,
+        }
+        canonical = _identity_payload_for_job(
+            structured_by_identity,
+            job_identity,
+            allow_legacy_url_fallback=True,
+        )
+        export_row = _identity_payload_for_job(export_by_identity, job_identity)
+        proj = _compute_run_job_projection_fields(
+            job_fields={
+                "title": row[2],
+                "company": row[3],
+                "location": row[4],
+                "work_mode": row[5],
+                "language": row[6],
+                "seniority": row[7],
+                "role_family": row[8],
+                "domain": row[9],
+            },
+            raw_skills=skills_raw,
+            source_snapshot=source_snapshot,
+            canonical=canonical,
+            export_row=export_row,
+        )
+        updates.append(
+            (
+                proj["ai_score"],
+                proj["score_status"],
+                proj["search_text_normalized"],
+                proj["title_sort_key"],
+                run_job_id,
+            )
+        )
+    if updates:
+        conn.executemany(
+            """UPDATE run_jobs
+               SET ai_score=?, score_status=?, search_text_normalized=?, title_sort_key=?,
+                   query_projection_version=1
+               WHERE run_job_id=?""",
+            updates,
+        )
+    conn.execute(
+        "UPDATE pipeline_runs SET projected_structured_count=?, results_export_dirty=0 WHERE run_id=?",
+        (structured_count, run_id),
+    )
+
+
+def _index_structured_payload_rows(
+    conn: sqlite3.Connection,
+    run_id: str,
+    rows: list[Any],
+) -> dict[str, dict[str, Any]]:
     payloads: dict[str, dict[str, Any]] = {}
     stable_payloads: dict[str, list[dict[str, Any]]] = {}
     legacy_url_payloads: dict[str, list[dict[str, Any]]] = {}
@@ -12224,10 +12574,91 @@ def _run_structured_payloads(conn: sqlite3.Connection, run_id: str) -> dict[str,
     for key, candidates in stable_payloads.items():
         if len(candidates) == 1:
             payloads[key] = candidates[0]
-    for key, candidates in legacy_url_payloads.items():
-        if len(candidates) == 1 and run_url_counts.get(key) == 1:
-            payloads[key] = candidates[0]
+    if legacy_url_payloads:
+        run_url_counts: dict[str, int] = {}
+        try:
+            run_job_rows = conn.execute(
+                "SELECT source_url FROM run_jobs WHERE run_id=?",
+                (run_id,),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            run_job_rows = []
+        for run_job_row in run_job_rows:
+            for key in job_identity_keys({"job_url": run_job_row[0]}):
+                if key.startswith("url:"):
+                    run_url_counts[key] = run_url_counts.get(key, 0) + 1
+        for key, candidates in legacy_url_payloads.items():
+            if len(candidates) == 1 and run_url_counts.get(key) == 1:
+                payloads[key] = candidates[0]
     return payloads
+
+
+def _run_structured_payloads(conn: sqlite3.Connection, run_id: str) -> dict[str, dict[str, Any]]:
+    try:
+        rows = conn.execute(
+            "SELECT job_url, payload_json FROM run_structured_jobs WHERE run_id=?",
+            (run_id,),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return {}
+    return _index_structured_payload_rows(conn, run_id, rows)
+
+
+def _run_structured_payloads_for_jobs(
+    conn: sqlite3.Connection,
+    run_id: str,
+    jobs: list[sqlite3.Row],
+    source_snapshots_by_id: Mapping[str, Any],
+) -> dict[str, dict[str, Any]]:
+    if not jobs:
+        return {}
+    try:
+        key_rows = conn.execute(
+            "SELECT job_url FROM run_structured_jobs WHERE run_id=?",
+            (run_id,),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return {}
+    if not key_rows:
+        return {}
+    page_run_keys: set[str] = set()
+    page_fp_keys: set[str] = set()
+    page_url_keys: set[str] = set()
+    for job_row in jobs:
+        job_id = str(job_row["run_job_id"] or "").strip()
+        if job_id:
+            page_run_keys.add(f"run:{job_id}")
+        snapshot = source_snapshots_by_id.get(job_id)
+        if isinstance(snapshot, dict):
+            fp = str(snapshot.get("raw_job_fingerprint") or "").strip()
+            if fp:
+                page_fp_keys.add(f"fp:{fp}")
+        for key in job_identity_keys({
+            "job_url": job_row["source_url"],
+            **(snapshot if isinstance(snapshot, dict) else {}),
+        }):
+            if key.startswith("url:"):
+                page_url_keys.add(key)
+    matched_storage_keys: list[str] = []
+    for (raw_key,) in key_rows:
+        storage_key = str(raw_key or "")
+        if storage_key in page_run_keys or storage_key in page_fp_keys:
+            matched_storage_keys.append(storage_key)
+            continue
+        if any(
+            key in page_url_keys
+            for key in job_identity_keys({"job_url": storage_key})
+            if key.startswith("url:")
+        ):
+            matched_storage_keys.append(storage_key)
+    if not matched_storage_keys:
+        return {}
+    placeholders = ",".join("?" for _ in matched_storage_keys)
+    rows = conn.execute(
+        f"SELECT job_url, payload_json FROM run_structured_jobs WHERE run_id=? AND job_url IN ({placeholders})",
+        (run_id, *matched_storage_keys),
+    ).fetchall()
+    return _index_structured_payload_rows(conn, run_id, rows)
 
 
 def _identity_payload_index(payloads: Any) -> dict[str, dict[str, Any]]:
@@ -12630,7 +13061,7 @@ def _filtered_run_job_rows(
         job_fields = {
             key: job_row[key]
             for key in job_row.keys()
-            if key not in {"source_snapshot_json", "skills_json"}
+            if key not in _RUN_JOB_NON_EXPORT_FIELDS
         }
         actual_location = canonical.get("actual_location")
         canonical_location = canonical.get("location")
@@ -12741,6 +13172,309 @@ def _filtered_run_job_rows(
     return filtered, totals
 
 
+def _run_jobs_projections_ready(conn: sqlite3.Connection, run_id: str) -> bool:
+    run_row = conn.execute(
+        "SELECT projected_structured_count, results_export_dirty FROM pipeline_runs WHERE run_id=?",
+        (run_id,),
+    ).fetchone()
+    if run_row is None:
+        return True
+    if int(run_row["results_export_dirty"] or 0) != 0:
+        return False
+    if (
+        conn.execute(
+            "SELECT 1 FROM run_jobs WHERE run_id=? AND query_projection_version < 1 LIMIT 1",
+            (run_id,),
+        ).fetchone()
+        is not None
+    ):
+        return False
+    try:
+        structured_count = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM run_structured_jobs WHERE run_id=?",
+                (run_id,),
+            ).fetchone()[0]
+        )
+    except sqlite3.OperationalError:
+        structured_count = 0
+    return structured_count == int(run_row["projected_structured_count"] or 0)
+
+
+_SQL_SELECTED_CATEGORY_EXPR = """CASE
+  WHEN sr.status IN ('passed', 'generated') THEN 'passed'
+  WHEN sr.status = 'review_required' THEN
+    CASE WHEN EXISTS (
+      SELECT 1 FROM cv_versions v
+      WHERE v.run_job_id = j.run_job_id
+        AND v.generation_status IN ('generated', 'review_required', 'not_validated', 'pdf_failed')
+        AND v.content_length > 0
+        AND v.content_checksum IS NOT NULL
+    ) THEN 'passed' ELSE 'rejected' END
+  WHEN sr.status IN ('rejected', 'blocked', 'failed') THEN 'rejected'
+  WHEN sr.status = 'skipped' AND sr.skip_is_terminal_rejection = 1 THEN 'rejected'
+  WHEN sr.status = 'skipped' THEN 'skipped'
+  ELSE NULL
+END"""
+
+
+def _cv_outcome_totals_sql(conn: sqlite3.Connection, run_id: str) -> dict[str, int]:
+    outcomes = {
+        key: 0
+        for key in (
+            "total", "passed", "rejected", "skipped", "accepted", "review_required",
+            "not_validated", "pdf_failed", "failed", "analysis_only", "running",
+        )
+    }
+    rows = conn.execute(
+        """WITH cv_base AS (
+             SELECT
+               j.run_job_id,
+               CASE
+                 WHEN r_gen.run_job_id IS NOT NULL AND (r_gen.status != 'pending' OR r_ana.run_job_id IS NULL)
+                   THEN r_gen.stage_id
+                 WHEN r_ana.run_job_id IS NOT NULL
+                   THEN r_ana.stage_id
+                 ELSE r_gen.stage_id
+               END AS selected_stage_id,
+               CASE
+                 WHEN r_gen.run_job_id IS NOT NULL AND (r_gen.status != 'pending' OR r_ana.run_job_id IS NULL)
+                   THEN r_gen.status
+                 WHEN r_ana.run_job_id IS NOT NULL
+                   THEN r_ana.status
+                 ELSE COALESCE(r_gen.status, 'pending')
+               END AS result_status,
+               CASE
+                 WHEN r_gen.run_job_id IS NOT NULL AND (r_gen.status != 'pending' OR r_ana.run_job_id IS NULL)
+                   THEN r_gen.skip_is_terminal_rejection
+                 WHEN r_ana.run_job_id IS NOT NULL
+                   THEN r_ana.skip_is_terminal_rejection
+                 ELSE COALESCE(r_gen.skip_is_terminal_rejection, 0)
+               END AS skip_is_terminal_rejection,
+               EXISTS (
+                 SELECT 1 FROM cv_versions v
+                 WHERE v.run_job_id = j.run_job_id
+                   AND v.generation_status IN ('generated', 'review_required', 'not_validated', 'pdf_failed')
+                   AND v.content_length > 0
+                   AND v.content_checksum IS NOT NULL
+               ) AS has_usable_cv,
+               (
+                 r_gen.run_job_id IS NULL
+                 AND r_ana.run_job_id IS NULL
+                 AND EXISTS (
+                   SELECT 1 FROM run_job_stage_results r_nr
+                   WHERE r_nr.run_job_id = j.run_job_id
+                     AND r_nr.stage_id IN ('shortlisting', 'ranking')
+                     AND r_nr.status = 'skipped'
+                 )
+               ) AS cv_not_reached,
+               COALESCE((
+                 SELECT latest.generation_status FROM cv_versions latest
+                 WHERE latest.run_job_id = j.run_job_id
+                 ORDER BY latest.ordinal DESC, latest.created_at DESC, latest.version_id DESC
+                 LIMIT 1
+               ), '') AS generation_status,
+               COALESCE((
+                 SELECT latest.pdf_status FROM cv_versions latest
+                 WHERE latest.run_job_id = j.run_job_id
+                 ORDER BY latest.ordinal DESC, latest.created_at DESC, latest.version_id DESC
+                 LIMIT 1
+               ), '') AS pdf_status
+             FROM run_jobs j
+             LEFT JOIN run_job_stage_results r_gen
+               ON r_gen.run_job_id = j.run_job_id AND r_gen.stage_id = 'cv-generation'
+             LEFT JOIN run_job_stage_results r_ana
+               ON r_ana.run_job_id = j.run_job_id AND r_ana.stage_id = 'cv-analysis'
+             WHERE j.run_id = ?
+           ),
+           cv_classified AS (
+             SELECT
+               *,
+               CASE
+                 WHEN result_status IN ('passed', 'generated') THEN 'passed'
+                 WHEN result_status = 'review_required' THEN CASE WHEN has_usable_cv THEN 'passed' ELSE 'rejected' END
+                 WHEN result_status IN ('rejected', 'blocked', 'failed') THEN 'rejected'
+                 WHEN result_status = 'skipped' AND skip_is_terminal_rejection = 1 THEN 'rejected'
+                 ELSE NULL
+               END AS result_bucket
+             FROM cv_base
+           )
+           SELECT category, bucket, COUNT(*) AS cnt
+           FROM (
+             SELECT
+               CASE
+                 WHEN result_status IN ('running', 'queued', 'cancelling')
+                   OR generation_status IN ('running', 'queued', 'cancelling') THEN 'running'
+                 WHEN result_status = 'skipped' THEN 'skipped'
+                 WHEN cv_not_reached THEN 'skipped'
+                 WHEN result_status = 'pdf_failed' OR generation_status = 'pdf_failed' THEN 'pdf_failed'
+                 WHEN generation_status = 'not_validated' OR result_status = 'not_validated' THEN 'not_validated'
+                 WHEN result_status = 'review_required' OR generation_status = 'review_required' THEN 'review_required'
+                 WHEN result_status IN ('failed', 'rejected', 'blocked')
+                   OR generation_status IN ('generation_failed', 'validation_failed', 'persistence_failed') THEN 'failed'
+                 WHEN pdf_status = 'failed' THEN 'pdf_failed'
+                 WHEN result_status IN ('generated', 'accepted')
+                   OR generation_status = 'generated' OR has_usable_cv THEN 'accepted'
+                 WHEN result_status = 'pending' THEN 'running'
+                 WHEN selected_stage_id = 'cv-analysis' THEN 'analysis_only'
+                 WHEN result_bucket = 'passed' OR result_status = 'passed' THEN 'accepted'
+                 WHEN result_bucket = 'rejected' THEN 'failed'
+                 ELSE 'running'
+               END AS category,
+               CASE
+                 WHEN result_status IN ('running', 'queued', 'cancelling')
+                   OR generation_status IN ('running', 'queued', 'cancelling') THEN NULL
+                 WHEN result_status = 'skipped' THEN NULL
+                 WHEN cv_not_reached THEN NULL
+                 WHEN result_status = 'pdf_failed' OR generation_status = 'pdf_failed' THEN 'passed'
+                 WHEN generation_status = 'not_validated' OR result_status = 'not_validated' THEN
+                   CASE WHEN has_usable_cv OR result_bucket = 'passed' THEN 'passed' ELSE 'rejected' END
+                 WHEN result_status = 'review_required' OR generation_status = 'review_required' THEN
+                   CASE WHEN has_usable_cv OR result_bucket = 'passed' THEN 'passed' ELSE 'rejected' END
+                 WHEN result_status IN ('failed', 'rejected', 'blocked')
+                   OR generation_status IN ('generation_failed', 'validation_failed', 'persistence_failed') THEN 'rejected'
+                 WHEN pdf_status = 'failed' THEN 'passed'
+                 WHEN result_status IN ('generated', 'accepted')
+                   OR generation_status = 'generated' OR has_usable_cv THEN 'passed'
+                 WHEN result_status = 'pending' THEN NULL
+                 WHEN selected_stage_id = 'cv-analysis' THEN
+                   CASE WHEN result_bucket = 'rejected' THEN 'rejected' ELSE 'passed' END
+                 WHEN result_bucket = 'passed' OR result_status = 'passed' THEN 'passed'
+                 WHEN result_bucket = 'rejected' THEN 'rejected'
+                 ELSE NULL
+               END AS bucket
+             FROM cv_classified
+           )
+           GROUP BY category, bucket""",
+        (run_id,),
+    ).fetchall()
+    for row in rows:
+        category = str(row[0])
+        bucket = row[1]
+        count = int(row[2] or 0)
+        outcomes["total"] += count
+        if category in outcomes:
+            outcomes[category] += count
+        if bucket in {"passed", "rejected"}:
+            outcomes[str(bucket)] += count
+    return outcomes
+
+
+def _select_run_job_ids_sql(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    stage: str | None,
+    result_bucket: str | None,
+    search: str,
+    sort: str,
+    job_title_include: list[str] | None = None,
+    job_title_exclude: list[str] | None = None,
+    limit: int | None = None,
+    offset: int = 0,
+) -> tuple[list[str], int, dict[str, Any]]:
+    stage_cte_sql, stage_join_sql, stage_params = _stage_selection_cte_and_join_sql(stage, run_id)
+    totals = {"passed": 0, "rejected": 0, "skipped": 0}
+    total_rows = conn.execute(
+        f"""{stage_cte_sql}
+            SELECT selected_category, COUNT(*) AS cnt
+            FROM (
+              SELECT {_SQL_SELECTED_CATEGORY_EXPR} AS selected_category
+              FROM run_jobs j
+              {stage_join_sql}
+              WHERE j.run_id = ?
+            )
+            WHERE selected_category IS NOT NULL
+            GROUP BY selected_category""",
+        (*stage_params, run_id),
+    ).fetchall()
+    for row in total_rows:
+        category = str(row[0])
+        if category in totals:
+            totals[category] = int(row[1] or 0)
+    totals["cv_outcomes"] = _cv_outcome_totals_sql(conn, run_id)
+
+    where_clauses = ["j.run_id = ?"]
+    where_params: list[Any] = [run_id]
+    normalized_search = search.strip().casefold()
+    if normalized_search:
+        escaped_search = (
+            normalized_search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        )
+        where_clauses.append(
+            "(j.search_text_normalized || ' ' || COALESCE(LOWER(sr.outcome_code), '') "
+            "|| ' ' || COALESCE(LOWER(sr.reason_code), '')) LIKE ? ESCAPE '\\'"
+        )
+        where_params.append(f"%{escaped_search}%")
+
+    includes = normalize_title_keywords(job_title_include)
+    excludes = normalize_title_keywords(job_title_exclude)
+    use_title_udf = bool(includes or excludes)
+    if use_title_udf:
+        where_clauses.append("_fitcv_title_matches(j.title) = 1")
+        conn.create_function(
+            "_fitcv_title_matches",
+            1,
+            lambda title_val: 1
+            if evaluate_title_filter(
+                title_val,
+                include_keywords=includes,
+                exclude_keywords=excludes,
+            )["passed"]
+            else 0,
+            deterministic=True,
+        )
+    if result_bucket not in {None, "all"}:
+        where_clauses.append(f"({_SQL_SELECTED_CATEGORY_EXPR}) = ?")
+        where_params.append(result_bucket)
+
+    where_sql = " AND ".join(where_clauses)
+    order_sql = (
+        "j.title COLLATE NOCASE ASC, j.run_job_id ASC"
+        if sort == "title_asc"
+        else "(j.ai_score IS NULL) ASC, j.ai_score DESC, j.title_sort_key ASC, COALESCE(j.source_url, '') ASC, j.run_job_id ASC"
+    )
+    try:
+        if limit is None:
+            rows = conn.execute(
+                f"""{stage_cte_sql}
+                    SELECT j.run_job_id
+                    FROM run_jobs j
+                    {stage_join_sql}
+                    WHERE {where_sql}
+                    ORDER BY {order_sql}""",
+                (*stage_params, *where_params),
+            ).fetchall()
+            selected_ids = [str(row[0]) for row in rows]
+            return selected_ids, len(selected_ids), totals
+        total_matching = int(
+            conn.execute(
+                f"""{stage_cte_sql}
+                    SELECT COUNT(*)
+                    FROM run_jobs j
+                    {stage_join_sql}
+                    WHERE {where_sql}""",
+                (*stage_params, *where_params),
+            ).fetchone()[0]
+        )
+        if total_matching == 0 or offset >= total_matching:
+            return [], total_matching, totals
+        rows = conn.execute(
+            f"""{stage_cte_sql}
+                SELECT j.run_job_id
+                FROM run_jobs j
+                {stage_join_sql}
+                WHERE {where_sql}
+                ORDER BY {order_sql}
+                LIMIT ? OFFSET ?""",
+            (*stage_params, *where_params, limit, offset),
+        ).fetchall()
+        return [str(row[0]) for row in rows], total_matching, totals
+    finally:
+        if use_title_udf:
+            conn.create_function("_fitcv_title_matches", 1, None)
+
+
 def _select_run_job_ids(
     conn: sqlite3.Connection,
     run_id: str,
@@ -12752,13 +13486,57 @@ def _select_run_job_ids(
     job_title_include: list[str] | None = None,
     job_title_exclude: list[str] | None = None,
     selection_context: dict[str, Any] | None = None,
-) -> tuple[list[str], dict[str, Any]]:
+    limit: int | None = None,
+    offset: int = 0,
+) -> tuple[list[str], int, dict[str, Any]]:
     if stage not in {None, "all", *(item.stage_id for item in PROTOTYPE_STAGES), *HISTORICAL_STAGE_LABELS}:
         raise ValueError("stage must be all or a canonical stage id")
     if result_bucket not in {None, "all", "passed", "rejected", "skipped"}:
         raise ValueError("result_bucket must be all, passed, rejected, or skipped")
     if sort not in {"score_desc", "title_asc"}:
         raise ValueError("sort must be score_desc or title_asc")
+    if _run_jobs_projections_ready(conn, run_id):
+        return _select_run_job_ids_sql(
+            conn,
+            run_id,
+            stage=stage,
+            result_bucket=result_bucket,
+            search=search,
+            sort=sort,
+            job_title_include=job_title_include,
+            job_title_exclude=job_title_exclude,
+            limit=limit,
+            offset=offset,
+        )
+    return _select_run_job_ids_legacy(
+        conn,
+        run_id,
+        stage=stage,
+        result_bucket=result_bucket,
+        search=search,
+        sort=sort,
+        job_title_include=job_title_include,
+        job_title_exclude=job_title_exclude,
+        selection_context=selection_context,
+        limit=limit,
+        offset=offset,
+    )
+
+
+def _select_run_job_ids_legacy(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    stage: str | None,
+    result_bucket: str | None,
+    search: str,
+    sort: str,
+    job_title_include: list[str] | None = None,
+    job_title_exclude: list[str] | None = None,
+    selection_context: dict[str, Any] | None = None,
+    limit: int | None = None,
+    offset: int = 0,
+) -> tuple[list[str], int, dict[str, Any]]:
     jobs = conn.execute(
         "SELECT * FROM run_jobs WHERE run_id=? ORDER BY title COLLATE NOCASE, run_job_id",
         (run_id,),
@@ -12875,7 +13653,7 @@ def _select_run_job_ids(
         job_fields = {
             key: job_row[key]
             for key in job_row.keys()
-            if key not in {"source_snapshot_json", "skills_json"}
+            if key not in _RUN_JOB_NON_EXPORT_FIELDS
         }
         actual_location = canonical.get("actual_location")
         canonical_location = canonical.get("location")
@@ -12933,7 +13711,10 @@ def _select_run_job_ids(
             )
         )
     totals["cv_outcomes"] = cv_outcomes
-    return selected_ids, totals
+    total_matching = len(selected_ids)
+    if limit is not None:
+        return selected_ids[offset:offset + limit], total_matching, totals
+    return selected_ids, total_matching, totals
 
 
 def _cv_outcome_totals(
@@ -13050,7 +13831,7 @@ def _hydrate_run_job_ids(
     placeholders = ",".join("?" for _ in run_job_ids)
     selected_context = (
         selection_context
-        if selection_context is not None and selection_context.get("run_id") == run_id
+        if selection_context is not None and selection_context.get("run_id") == run_id and "jobs_by_id" in selection_context
         else None
     )
     jobs = (
@@ -13065,16 +13846,38 @@ def _hydrate_run_job_ids(
         f"SELECT * FROM bookmarks WHERE run_id=? AND run_job_id IN ({placeholders})",
         (run_id, *run_job_ids),
     ).fetchall()
+    cv_rows = conn.execute(
+        f"SELECT version_id, run_job_id, ordinal, generation_status, created_at, content_length, "
+        f"content_checksum, quality_warnings_json, input_snapshot_json, pdf_status, pdf_error_code, pdf_error_message, "
+        f"pdf_content_length, pdf_content_checksum, error_code FROM cv_versions "
+        f"WHERE run_job_id IN ({placeholders}) ORDER BY run_job_id ASC, ordinal DESC, created_at DESC, version_id DESC",
+        run_job_ids,
+    ).fetchall()
+    cv_rows_by_job: dict[str, list[sqlite3.Row]] = {}
+    for cv_row in cv_rows:
+        cv_rows_by_job.setdefault(str(cv_row["run_job_id"]), []).append(cv_row)
     run_row = None if selected_context is not None else conn.execute(
         "SELECT compatibility_json FROM pipeline_runs WHERE run_id=?", (run_id,)
     ).fetchone()
+    source_snapshots_by_id = {
+        str(row["run_job_id"]): json.loads(str(row["source_snapshot_json"]))
+        for row in jobs
+    }
     structured_by_identity = (
         selected_context["structured_by_identity"]
-        if selected_context is not None else _run_structured_payloads(conn, run_id)
+        if selected_context is not None
+        else _run_structured_payloads_for_jobs(conn, run_id, jobs, source_snapshots_by_id)
     )
     usable_cv_job_ids = (
         selected_context["usable_cv_job_ids"]
-        if selected_context is not None else _usable_cv_job_ids(conn, run_id, metadata_only=True)
+        if selected_context is not None
+        else {
+            str(row["run_job_id"])
+            for row in cv_rows
+            if str(row["generation_status"] or "") in _USABLE_CV_GENERATION_STATUSES
+            and int(row["content_length"] or 0) > 0
+            and bool(row["content_checksum"])
+        }
     )
     if selected_context is not None:
         results_by_job = {
@@ -13134,16 +13937,17 @@ def _hydrate_run_job_ids(
             selected_result, selected_evidence = result_row, evidence
             selected_category = "skipped" if str(result_row["status"]) == JobStageStatus.SKIPPED.value and bucket is None else bucket.value if bucket is not None else None
             break
-        cv_state = _cv_publication_state(
+        cv_state = _cv_publication_state_from_rows(
             conn,
             run_job_id,
+            cv_rows_by_job.get(run_job_id, []),
             legacy_draft_fallback=(legacy_draft_fallback or (
                 str(selected_result["status"] if selected_result is not None else "")
                 == JobStageStatus.REVIEW_REQUIRED.value
             )),
         )
         skills = _normalise_job_skill_values(json.loads(str(job_row["skills_json"] or "[]")))
-        source_snapshot = json.loads(str(job_row["source_snapshot_json"]))
+        source_snapshot = source_snapshots_by_id[run_job_id]
         job_identity = _run_job_identity(job_row, source_snapshot)
         canonical = _identity_payload_for_job(
             structured_by_identity,
@@ -13163,7 +13967,7 @@ def _hydrate_run_job_ids(
                 skills = _normalise_job_skill_values(source_snapshot.get(field_name))
                 if skills:
                     break
-        job_fields = {key: job_row[key] for key in job_row.keys() if key not in {"source_snapshot_json", "skills_json"}}
+        job_fields = {key: job_row[key] for key in job_row.keys() if key not in _RUN_JOB_NON_EXPORT_FIELDS}
         actual_location = canonical.get("actual_location")
         canonical_location = canonical.get("location")
         if not canonical_location and isinstance(actual_location, dict):
@@ -13258,8 +14062,9 @@ def query_run_jobs(
         conn.row_factory = sqlite3.Row
         _require_control_plane_schema(conn)
         conn.execute("BEGIN")
+        offset = (page_number - 1) * page_size
         selection_context: dict[str, Any] = {}
-        matching_ids, totals = _select_run_job_ids(
+        page_ids, total_matching, totals = _select_run_job_ids(
             conn,
             run_id,
             stage=stage,
@@ -13269,9 +14074,9 @@ def query_run_jobs(
             job_title_include=job_title_include,
             job_title_exclude=job_title_exclude,
             selection_context=selection_context,
+            limit=page_size,
+            offset=offset,
         )
-        offset = (page_number - 1) * page_size
-        page_ids = matching_ids[offset:offset + page_size]
         rows = _hydrate_run_job_ids(
             conn,
             run_id,
@@ -13281,7 +14086,7 @@ def query_run_jobs(
         )
     return {
         "items": rows,
-        "total": len(matching_ids),
+        "total": total_matching,
         "cv_outcomes": totals["cv_outcomes"],
         "total_evaluated": totals["passed"] + totals["rejected"] + totals["skipped"],
         "passed": totals["passed"],
@@ -13335,7 +14140,7 @@ class _RunJobExportIterator(Iterator[dict[str, Any]]):
             self._connection.row_factory = sqlite3.Row
             _require_control_plane_schema(self._connection)
             self._connection.execute("BEGIN")
-            self._selected_ids, _totals = _select_run_job_ids(
+            self._selected_ids, _total_matching, _totals = _select_run_job_ids(
                 self._connection,
                 run_id,
                 stage=stage,
@@ -13613,19 +14418,59 @@ def _cv_projection(
     return item
 
 
-def _cv_publication_state(
+def _cv_pdf_metadata_available(
+    row: sqlite3.Row,
+    *,
+    raw_quality_warnings: Any,
+) -> bool:
+    pdf_length = int(row["pdf_content_length"] or 0)
+    pdf_checksum = str(row["pdf_content_checksum"] or "").strip().lower()
+    if pdf_length <= 0 or not pdf_checksum:
+        return False
+    envelope = build_final_cv_evidence_envelope(
+        artifact_version_id=row["version_id"],
+        content_checksum=row["content_checksum"],
+        stored_artifact_version_id=raw_quality_warnings.get("artifact_version_id")
+        if isinstance(raw_quality_warnings, dict)
+        else None,
+        stored_content_checksum=raw_quality_warnings.get("content_checksum")
+        if isinstance(raw_quality_warnings, dict)
+        else None,
+        run_job_id=row["run_job_id"] if "run_job_id" in row.keys() else None,
+        trace_id=raw_quality_warnings.get("trace_id") if isinstance(raw_quality_warnings, dict) else None,
+        render_acceptance=raw_quality_warnings.get("render_proof")
+        if isinstance(raw_quality_warnings, dict) and isinstance(raw_quality_warnings.get("render_proof"), dict)
+        else raw_quality_warnings.get("render_acceptance")
+        if isinstance(raw_quality_warnings, dict)
+        else None,
+        artifact_bytes=None,
+        expected_renderer_identity=raw_quality_warnings.get("renderer_identity")
+        if isinstance(raw_quality_warnings, dict)
+        and isinstance(raw_quality_warnings.get("renderer_identity"), dict)
+        else None,
+        trim_count=raw_quality_warnings.get("trim_count", 0)
+        if isinstance(raw_quality_warnings, dict)
+        else 0,
+        outcome=raw_quality_warnings.get("outcome") if isinstance(raw_quality_warnings, dict) else None,
+        warnings=raw_quality_warnings.get("warnings") if isinstance(raw_quality_warnings, dict) else None,
+    )
+    render_proof = envelope.get("render_proof")
+    proof_byte_length = render_proof.get("artifact_byte_length") if isinstance(render_proof, dict) else None
+    return (
+        envelope.get("evidence_state") != "missing"
+        and envelope.get("render_proof_rejection_reason") == "missing_pdf_bytes"
+        and pdf_checksum == str(envelope.get("artifact_checksum") or "").strip().lower()
+        and proof_byte_length in (None, pdf_length)
+    )
+
+
+def _cv_publication_state_from_rows(
     conn: sqlite3.Connection,
     run_job_id: str,
+    rows: list[sqlite3.Row],
     *,
     legacy_draft_fallback: bool = False,
 ) -> dict[str, Any]:
-    rows = conn.execute(
-        "SELECT version_id, ordinal, generation_status, created_at, content_length, "
-        "content_checksum, quality_warnings_json, input_snapshot_json, pdf_status, pdf_error_code, pdf_error_message, "
-        "pdf_content_length, pdf_content_checksum, pdf_content_blob, error_code FROM cv_versions "
-        "WHERE run_job_id=? ORDER BY ordinal DESC, created_at DESC, version_id DESC",
-        (run_job_id,),
-    ).fetchall()
     latest_status = str(rows[0]["generation_status"] or "") if rows else None
     has_archive_artifact = any(
         (int(row["content_length"] or 0) > 0 and bool(row["content_checksum"]))
@@ -13646,19 +14491,11 @@ def _cv_publication_state(
             and int(row["content_length"] or 0) > 0
             and bool(row["content_checksum"])
         )
-        quality = _decode_json_or_none(row["quality_warnings_json"])
-        pdf_bytes = bytes(row["pdf_content_blob"] or b"")
-        projected = _cv_projection(conn, row)
-        pdf_available = (
-            bool(pdf_bytes)
-            and int(row["pdf_content_length"] or -1) == len(pdf_bytes)
-            and str(row["pdf_content_checksum"] or "") == hashlib.sha256(pdf_bytes).hexdigest()
-            and projected.get("evidence_state") == "passed"
-        )
         if md_available:
+            quality = _decode_json_or_none(row["quality_warnings_json"])
             selected_version_id = str(row["version_id"])
             selected_status = status
-            selected_pdf_valid = pdf_available
+            selected_pdf_valid = _cv_pdf_metadata_available(row, raw_quality_warnings=quality)
             selected_pdf_status = str(row["pdf_status"] or "pending")
             selected_pdf_error_code = row["pdf_error_code"]
             selected_pdf_error_message = row["pdf_error_message"]
@@ -13727,6 +14564,27 @@ def _cv_publication_state(
             "download_zip": has_archive_artifact,
         },
     }
+
+
+def _cv_publication_state(
+    conn: sqlite3.Connection,
+    run_job_id: str,
+    *,
+    legacy_draft_fallback: bool = False,
+) -> dict[str, Any]:
+    rows = conn.execute(
+        "SELECT version_id, run_job_id, ordinal, generation_status, created_at, content_length, "
+        "content_checksum, quality_warnings_json, input_snapshot_json, pdf_status, pdf_error_code, pdf_error_message, "
+        "pdf_content_length, pdf_content_checksum, error_code FROM cv_versions "
+        "WHERE run_job_id=? ORDER BY ordinal DESC, created_at DESC, version_id DESC",
+        (run_job_id,),
+    ).fetchall()
+    return _cv_publication_state_from_rows(
+        conn,
+        run_job_id,
+        rows,
+        legacy_draft_fallback=legacy_draft_fallback,
+    )
 
 
 def _batch_cv_projections(
@@ -13865,7 +14723,7 @@ def insert_cv_generation_artifact(row: dict[str, Any], *_args: Any, **_kwargs: A
     db_path = Path(_kwargs.get("database_path") or _local_sqlite_path())
     with _sqlite_connection(db_path) as conn:
         conn.row_factory = sqlite3.Row
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         existing = conn.execute("SELECT * FROM cv_generation_artifacts WHERE idempotency_key = ?", (idempotency_key,)).fetchone()
         if existing is not None:
             existing_payload = _decode_cv_generation_artifact_row(existing)
@@ -13906,7 +14764,7 @@ def get_cv_generation_artifact(artifact_id: str, *_args: Any, **_kwargs: Any) ->
     db_path = Path(_kwargs.get("database_path") or _local_sqlite_path())
     with _sqlite_connection(db_path) as conn:
         conn.row_factory = sqlite3.Row
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         row = conn.execute("SELECT * FROM cv_generation_artifacts WHERE artifact_id = ?", (str(artifact_id),)).fetchone()
     return _decode_cv_generation_artifact_row(row) if row is not None else None
 
@@ -13914,7 +14772,7 @@ def list_cv_generation_artifacts(run_id: str | None = None, run_job_id: str | No
     db_path = Path(_kwargs.get("database_path") or _local_sqlite_path())
     with _sqlite_connection(db_path) as conn:
         conn.row_factory = sqlite3.Row
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         clauses, params = [], []
         if run_id: clauses.append("run_id = ?"); params.append(str(run_id))
         if run_job_id: clauses.append("run_job_id = ?"); params.append(str(run_job_id))
@@ -13945,7 +14803,7 @@ def insert_cv_generation_provider_output(row: dict[str, Any], *_args: Any, **_kw
     db_path = Path(_kwargs.get("database_path") or _local_sqlite_path())
     with _sqlite_connection(db_path) as conn:
         conn.row_factory = sqlite3.Row
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         conn.execute(
             """INSERT OR IGNORE INTO cv_generation_provider_outputs
             (attempt_id, run_id, run_job_id, output_schema, content_plan_fingerprint,
@@ -13988,7 +14846,7 @@ def get_cv_generation_provider_output(attempt_id: str, *_args: Any, **_kwargs: A
     db_path = Path(_kwargs.get("database_path") or _local_sqlite_path())
     with _sqlite_connection(db_path) as conn:
         conn.row_factory = sqlite3.Row
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         row = conn.execute("SELECT * FROM cv_generation_provider_outputs WHERE attempt_id = ?", (str(attempt_id),)).fetchone()
     return _decode_cv_generation_provider_output(row) if row is not None else None
 
@@ -13999,7 +14857,7 @@ def find_cv_generation_provider_output(semantic_fingerprint: str, *_args: Any, *
     db_path = Path(_kwargs.get("database_path") or _local_sqlite_path())
     with _sqlite_connection(db_path) as conn:
         conn.row_factory = sqlite3.Row
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         rows = conn.execute(
             "SELECT * FROM cv_generation_provider_outputs WHERE semantic_fingerprint = ? ORDER BY created_at DESC",
             (fingerprint,),
@@ -14039,7 +14897,7 @@ def insert_cv_validation_quarantine(row: dict[str, Any], *_args: Any, **_kwargs:
         "checksums": row.get("checksums") or {}, "idempotency_key": idempotency_key, "created_at": created_at,
     }
     with _sqlite_connection(Path(_local_sqlite_path())) as conn:
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         conn.row_factory = sqlite3.Row
         conn.execute(
             """
@@ -14075,7 +14933,7 @@ def _decode_cv_validation_quarantine_row(row: sqlite3.Row | dict[str, Any]) -> d
 def get_cv_validation_quarantine(quarantine_id: str, *_args: Any, **_kwargs: Any) -> dict[str, Any] | None:
     with _sqlite_connection(Path(_local_sqlite_path())) as conn:
         conn.row_factory = sqlite3.Row
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         row = conn.execute("SELECT * FROM cv_validation_quarantine WHERE quarantine_id=?", (str(quarantine_id),)).fetchone()
     return _decode_cv_validation_quarantine_row(row) if row is not None else None
 
@@ -14083,7 +14941,7 @@ def get_cv_validation_quarantine(quarantine_id: str, *_args: Any, **_kwargs: Any
 def list_cv_validation_quarantines(run_id: str | None = None, job_url: str | None = None, *_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
     with _sqlite_connection(Path(_local_sqlite_path())) as conn:
         conn.row_factory = sqlite3.Row
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         clauses, params = [], []
         if run_id:
             clauses.append("run_id=?"); params.append(str(run_id))
@@ -14150,7 +15008,7 @@ def insert_cv_version_row(row: dict[str, Any], *_args: Any, **_kwargs: Any) -> l
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
     with _sqlite_connection(Path(_local_sqlite_path())) as conn:
         conn.row_factory = sqlite3.Row
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         run_id = str(row.get("run_id") or "").strip() or None
         job_url = str(row.get("job_url") or "").strip() or None
         ordinal = row.get("ordinal")
@@ -14310,7 +15168,7 @@ def reserve_cv_regeneration(
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
     with _sqlite_connection(Path(_local_sqlite_path())) as conn:
         conn.row_factory = sqlite3.Row
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         try:
             conn.execute("BEGIN IMMEDIATE")
             job = conn.execute(
@@ -14416,7 +15274,7 @@ def update_cv_version(
     now_iso = now.isoformat()
     with _sqlite_connection(Path(_local_sqlite_path())) as conn:
         conn.row_factory = sqlite3.Row
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         try:
             conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
@@ -14560,7 +15418,7 @@ def update_cv_evaluation(
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
     with _sqlite_connection(Path(_local_sqlite_path())) as conn:
         conn.row_factory = sqlite3.Row
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         cursor = conn.execute(
             """UPDATE cv_evaluations SET status=?, fit_classification=?, score=?, reason=?,
                    evidence_json=?, finished_at=?, error_code=?, error_message=?, retry_count=?,
@@ -15036,7 +15894,7 @@ def attach_cv_pdf_retry(
     expected_checksum = str(content_checksum or "").strip().lower()
     with _sqlite_connection(Path(_local_sqlite_path())) as conn:
         conn.row_factory = sqlite3.Row
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         try:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
@@ -15242,7 +16100,7 @@ def record_manual_cv_stage_result(
         evidence["experience_evidence_summary"] = dict(experience_evidence_summary)
     with _sqlite_connection(Path(_local_sqlite_path())) as conn:
         conn.row_factory = sqlite3.Row
-        _ensure_control_plane_schema(conn)
+        _require_control_plane_schema(conn)
         try:
             conn.execute("BEGIN IMMEDIATE")
             run_row = conn.execute(
@@ -15309,7 +16167,7 @@ def record_manual_cv_stage_result(
                     run_id,
                 ),
             )
-            usable_cv_job_ids = _usable_cv_job_ids(conn, run_id)
+            usable_cv_job_ids = _usable_cv_job_ids(conn, run_id, metadata_only=True)
             terminal_counts = _terminal_counts_for_run(
                 conn,
                 run_id,
@@ -15348,6 +16206,7 @@ def persist_pipeline_snapshot(
     *,
     run_status: RunStatus,
     snapshot_at: datetime.datetime,
+    _conn: sqlite3.Connection | None = None,
 ) -> dict[str, Any]:
     snapshot_iso = snapshot_at.isoformat()
     active_stage_ids = {stage.stage_id for stage in PROTOTYPE_STAGES}
@@ -15363,9 +16222,106 @@ def persist_pipeline_snapshot(
     export_results = [
         dict(row) for row in list(summary.get("export_results") or []) if isinstance(row, dict)
     ]
-    with _sqlite_connection(Path(_local_sqlite_path())) as conn:
-        conn.row_factory = sqlite3.Row
-        _ensure_control_plane_schema(conn)
+    stage_ordinal = {stage.stage_id: stage.ordinal for stage in PROTOTYPE_STAGES}
+    summary_total_jobs = int(summary.get("total_jobs") or 0)
+
+    # Precompute serialized stage and job-stage payloads before opening the write lock.
+    stage_block_updates: list[tuple[Any, ...]] = []
+    for raw_stage_id, block_value in stage_blocks.items():
+        stage_id = canonical_stage_id(str(raw_stage_id))
+        if stage_id not in active_stage_ids or not isinstance(block_value, dict):
+            continue
+        block = dict(block_value)
+        stage_status = run_stage_status_from_pipeline(str(block.get("status") or ""))
+        if stage_status.value == "pending" and stage_id in completed_stage_ids:
+            stage_status = run_stage_status_from_pipeline("completed")
+        output_counts = dict(block.get("output_counts") or {})
+        progress_completed = (
+            summary_total_jobs
+            if stage_status.value in {"succeeded", "warning"}
+            else max([0, *[int(value) for value in output_counts.values() if isinstance(value, int)]])
+        )
+        stage_block_updates.append(
+            (
+                stage_status.value,
+                progress_completed,
+                summary_total_jobs,
+                snapshot_iso,
+                stage_status.value,
+                snapshot_iso,
+                json.dumps(block.get("warnings"), sort_keys=True)
+                if block.get("warnings") is not None else None,
+                block.get("error_code"),
+                block.get("error_message"),
+                json.dumps(block.get("evidence_ref"), sort_keys=True)
+                if block.get("evidence_ref") is not None else None,
+                run_id,
+                stage_id,
+            )
+        )
+    completed_stage_updates = [
+        (summary_total_jobs, summary_total_jobs, snapshot_iso, snapshot_iso, run_id, stage_id)
+        for stage_id in completed_stage_ids
+    ]
+
+    prepared_export_entries: list[tuple[int, str, str, Any, Any, str]] = []
+    for result_row in export_results:
+        outcome = dict(result_row.get("job_outcome") or {})
+        job_key = str(outcome.get("job_key") or "")
+        if not job_key.startswith("input:"):
+            continue
+        try:
+            source_index = int(job_key.split(":", 1)[1])
+        except ValueError:
+            continue
+        stage_id = canonical_stage_id(str(outcome.get("stage") or ""))
+        if stage_id not in stage_ordinal:
+            continue
+        cv_analysis = (
+            result_row.get("cv_analysis")
+            if isinstance(result_row.get("cv_analysis"), dict)
+            else {}
+        )
+        job_status = job_stage_status_from_outcome(
+            str(outcome.get("outcome") or ""), stage_id
+        )
+        evidence = {
+            "evidence_ref": outcome.get("evidence_ref"),
+            "skip_is_terminal_rejection": False,
+            "pipeline_status": result_row.get("pipeline_status"),
+            "recommendation": (
+                result_row.get("fit_classification")
+                or result_row.get("recommendation")
+                or cv_analysis.get("fit_classification")
+            ),
+            "ranking_fit_label": result_row.get("ranking_fit_label")
+            or cv_analysis.get("ranking_fit_label"),
+            "experience_evidence_summary": result_row.get("experience_evidence_summary")
+            or cv_analysis.get("experience_evidence_summary")
+            or {},
+            "failure_diagnostic": result_row.get("failure_diagnostic"),
+        }
+        prepared_export_entries.append(
+            (
+                source_index,
+                stage_id,
+                job_status.value,
+                outcome.get("outcome"),
+                outcome.get("reason_code"),
+                json.dumps(evidence, sort_keys=True),
+            )
+        )
+
+    owns_transaction = _conn is None
+    connection_context = (
+        nullcontext(_conn)
+        if _conn is not None
+        else _sqlite_connection(Path(_local_sqlite_path()))
+    )
+    with connection_context as conn:
+        if owns_transaction:
+            conn.row_factory = sqlite3.Row
+            _require_control_plane_schema(conn)
         run_row = conn.execute(
             """SELECT run_id, total_jobs, passed_jobs, rejected_jobs
                FROM pipeline_runs WHERE run_id=?""",
@@ -15374,23 +16330,10 @@ def persist_pipeline_snapshot(
         if run_row is None:
             raise ValueError("run_not_found")
         try:
-            conn.execute("BEGIN IMMEDIATE")
-            for raw_stage_id, block_value in stage_blocks.items():
-                stage_id = canonical_stage_id(str(raw_stage_id))
-                if stage_id not in active_stage_ids or not isinstance(block_value, dict):
-                    continue
-                block = dict(block_value)
-                stage_status = run_stage_status_from_pipeline(str(block.get("status") or ""))
-                if stage_status.value == "pending" and stage_id in completed_stage_ids:
-                    stage_status = run_stage_status_from_pipeline("completed")
-                output_counts = dict(block.get("output_counts") or {})
-                progress_total = int(summary.get("total_jobs") or 0)
-                progress_completed = (
-                    progress_total
-                    if stage_status.value in {"succeeded", "warning"}
-                    else max([0, *[int(value) for value in output_counts.values() if isinstance(value, int)]])
-                )
-                conn.execute(
+            if owns_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            if stage_block_updates:
+                conn.executemany(
                     """UPDATE run_stage_executions SET status=?, progress_completed=?,
                        progress_total=?, started_at=COALESCE(started_at, ?),
                        finished_at=CASE WHEN ? IN ('succeeded','warning','partial','failed','cancelled','skipped')
@@ -15398,65 +16341,34 @@ def persist_pipeline_snapshot(
                        warning_json=?, error_code=?, error_message=?, evidence_reference=?,
                        row_revision=row_revision+1
                        WHERE run_id=? AND stage_id=?""",
-                    (
-                        stage_status.value,
-                        progress_completed,
-                        progress_total,
-                        snapshot_iso,
-                        stage_status.value,
-                        snapshot_iso,
-                        json.dumps(block.get("warnings"), sort_keys=True)
-                        if block.get("warnings") is not None else None,
-                        block.get("error_code"),
-                        block.get("error_message"),
-                        json.dumps(block.get("evidence_ref"), sort_keys=True)
-                        if block.get("evidence_ref") is not None else None,
-                        run_id,
-                        stage_id,
-                    ),
+                    stage_block_updates,
                 )
-            for stage_id in completed_stage_ids:
-                conn.execute(
+            if completed_stage_updates:
+                conn.executemany(
                     """UPDATE run_stage_executions SET status='succeeded',
                        progress_completed=CASE WHEN progress_total > 0 THEN progress_total ELSE ? END,
                        progress_total=CASE WHEN progress_total > 0 THEN progress_total ELSE ? END,
                        started_at=COALESCE(started_at, ?), finished_at=COALESCE(finished_at, ?),
                        row_revision=row_revision+1
                        WHERE run_id=? AND stage_id=? AND status IN ('pending','running')""",
-                    (
-                        int(summary.get("total_jobs") or 0),
-                        int(summary.get("total_jobs") or 0),
-                        snapshot_iso,
-                        snapshot_iso,
-                        run_id,
-                        stage_id,
-                    ),
+                    completed_stage_updates,
                 )
 
-            stage_ordinal = {stage.stage_id: stage.ordinal for stage in PROTOTYPE_STAGES}
-            jobs_by_index = {
-                int(row["source_index"]): str(row["run_job_id"])
-                for row in conn.execute(
-                    "SELECT run_job_id, source_index FROM run_jobs WHERE run_id=?", (run_id,)
-                ).fetchall()
+            job_rows = conn.execute(
+                "SELECT run_job_id, source_index, current_stage_id FROM run_jobs WHERE run_id=?",
+                (run_id,),
+            ).fetchall()
+            jobs_by_index = {int(row["source_index"]): str(row["run_job_id"]) for row in job_rows}
+            current_stage_by_job_id = {
+                str(row["run_job_id"]): str(row["current_stage_id"] or "") for row in job_rows
             }
-            for result_row in export_results:
-                outcome = dict(result_row.get("job_outcome") or {})
-                cv_analysis = (
-                    result_row.get("cv_analysis")
-                    if isinstance(result_row.get("cv_analysis"), dict)
-                    else {}
-                )
-                job_key = str(outcome.get("job_key") or "")
-                if not job_key.startswith("input:"):
-                    continue
-                try:
-                    source_index = int(job_key.split(":", 1)[1])
-                except ValueError:
-                    continue
+
+            prior_stage_rows: list[tuple[str, str, str, str]] = []
+            terminal_stage_rows: list[tuple[str, str, str, Any, Any, str, str, str]] = []
+            current_stage_updates: list[tuple[str, str]] = []
+            for source_index, stage_id, job_status_val, outcome_val, reason_val, evidence_json in prepared_export_entries:
                 run_job_id = jobs_by_index.get(source_index)
-                stage_id = canonical_stage_id(str(outcome.get("stage") or ""))
-                if run_job_id is None or stage_id not in stage_ordinal:
+                if run_job_id is None:
                     continue
                 final_ordinal = stage_ordinal[stage_id]
                 for prior_stage in PROTOTYPE_STAGES:
@@ -15464,35 +16376,34 @@ def persist_pipeline_snapshot(
                         break
                     if "cv_analysis" not in stage_blocks and prior_stage.stage_id == "cv-analysis":
                         continue
-                    conn.execute(
-                        """INSERT OR IGNORE INTO run_job_stage_results
-                           (run_job_id, stage_id, status, outcome_code, reason_code,
-                            evidence_json, started_at, finished_at)
-                           VALUES (?, ?, 'passed', 'advanced', NULL, '{}', ?, ?)""",
-                        (run_job_id, prior_stage.stage_id, snapshot_iso, snapshot_iso),
+                    prior_stage_rows.append(
+                        (run_job_id, prior_stage.stage_id, snapshot_iso, snapshot_iso)
                     )
-                job_status = job_stage_status_from_outcome(
-                    str(outcome.get("outcome") or ""), stage_id
+                terminal_stage_rows.append(
+                    (
+                        run_job_id,
+                        stage_id,
+                        job_status_val,
+                        outcome_val,
+                        reason_val,
+                        evidence_json,
+                        snapshot_iso,
+                        snapshot_iso,
+                    )
                 )
-                evidence = {
-                    "evidence_ref": outcome.get("evidence_ref"),
-                    "skip_is_terminal_rejection": False,
-                    "pipeline_status": result_row.get("pipeline_status"),
-                    "recommendation": (
-                        result_row.get("fit_classification")
-                        or result_row.get("recommendation")
-                        or cv_analysis.get("fit_classification")
-                    ),
-                    "ranking_fit_label": result_row.get("ranking_fit_label")
-                    or cv_analysis.get("ranking_fit_label"),
-                    "experience_evidence_summary": result_row.get(
-                        "experience_evidence_summary"
-                    )
-                    or cv_analysis.get("experience_evidence_summary")
-                    or {},
-                    "failure_diagnostic": result_row.get("failure_diagnostic"),
-                }
-                conn.execute(
+                if current_stage_by_job_id.get(run_job_id) != stage_id:
+                    current_stage_updates.append((stage_id, run_job_id))
+
+            if prior_stage_rows:
+                conn.executemany(
+                    """INSERT OR IGNORE INTO run_job_stage_results
+                       (run_job_id, stage_id, status, outcome_code, reason_code,
+                        evidence_json, started_at, finished_at)
+                       VALUES (?, ?, 'passed', 'advanced', NULL, '{}', ?, ?)""",
+                    prior_stage_rows,
+                )
+            if terminal_stage_rows:
+                conn.executemany(
                     """INSERT INTO run_job_stage_results (
                         run_job_id, stage_id, status, outcome_code, reason_code,
                         evidence_json, started_at, finished_at
@@ -15501,59 +16412,55 @@ def persist_pipeline_snapshot(
                         status=excluded.status, outcome_code=excluded.outcome_code,
                         reason_code=excluded.reason_code, evidence_json=excluded.evidence_json,
                         finished_at=excluded.finished_at, row_revision=run_job_stage_results.row_revision+1""",
-                    (
-                        run_job_id,
-                        stage_id,
-                        job_status.value,
-                        outcome.get("outcome"),
-                        outcome.get("reason_code"),
-                        json.dumps(evidence, sort_keys=True),
-                        snapshot_iso,
-                        snapshot_iso,
-                    ),
+                    terminal_stage_rows,
                 )
-                conn.execute(
+            if current_stage_updates:
+                conn.executemany(
                     "UPDATE run_jobs SET current_stage_id=?, row_revision=row_revision+1 WHERE run_job_id=?",
-                    (stage_id, run_job_id),
+                    current_stage_updates,
                 )
 
             if run_status is RunStatus.CANCELLED:
                 _materialize_cancelled_job_results(conn, run_id, snapshot_at)
 
-            for stage in PROTOTYPE_STAGES:
-                counts = conn.execute(
+            grouped_stage_counts = {
+                str(row[0]): (
+                    int(row[1] or 0),
+                    int(row[2] or 0),
+                    int(row[3] or 0),
+                    int(row[4] or 0),
+                    int(row[5] or 0),
+                )
+                for row in conn.execute(
                     """SELECT
-                         SUM(r.status IN ('passed','generated')),
-                         SUM(r.status IN ('rejected','blocked','failed')),
-                         SUM(r.status = 'review_required'),
-                         SUM(r.status = 'skipped'),
-                         COUNT(*)
+                           r.stage_id,
+                           SUM(r.status IN ('passed','generated')),
+                           SUM(r.status IN ('rejected','blocked','failed')),
+                           SUM(r.status = 'review_required'),
+                           SUM(r.status = 'skipped'),
+                           COUNT(*)
                        FROM run_job_stage_results r
                        JOIN run_jobs j ON j.run_job_id=r.run_job_id
-                       WHERE j.run_id=? AND r.stage_id=?""",
-                    (run_id, stage.stage_id),
-                ).fetchone()
-                conn.execute(
-                    """UPDATE run_stage_executions SET passed_count=?, rejected_count=?,
-                       review_required_count=?, skipped_count=?,
-                       progress_completed=MAX(progress_completed, ?), row_revision=row_revision+1
-                       WHERE run_id=? AND stage_id=?""",
-                    (
-                        int(counts[0] or 0),
-                        int(counts[1] or 0),
-                        int(counts[2] or 0),
-                        int(counts[3] or 0),
-                        int(counts[4] or 0),
-                        run_id,
-                        stage.stage_id,
-                    ),
-                )
+                       WHERE j.run_id=?
+                       GROUP BY r.stage_id""",
+                    (run_id,),
+                ).fetchall()
+            }
+            conn.executemany(
+                """UPDATE run_stage_executions SET passed_count=?, rejected_count=?,
+                   review_required_count=?, skipped_count=?,
+                   progress_completed=MAX(progress_completed, ?), row_revision=row_revision+1
+                   WHERE run_id=? AND stage_id=?""",
+                [
+                    (*grouped_stage_counts.get(stage.stage_id, (0, 0, 0, 0, 0)), run_id, stage.stage_id)
+                    for stage in PROTOTYPE_STAGES
+                ],
+            )
 
-            usable_cv_job_ids = _usable_cv_job_ids(conn, run_id)
             terminal_counts = _terminal_counts_for_run(
                 conn,
                 run_id,
-                usable_cv_job_ids,
+                None,
                 stored_total=run_row["total_jobs"],
                 stored_passed=run_row["passed_jobs"],
                 stored_rejected=run_row["rejected_jobs"],
@@ -15579,26 +16486,17 @@ def persist_pipeline_snapshot(
                     (run_id,),
                 ).fetchone()[0]
             )
-            partial_stage_count = int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM run_stage_executions WHERE run_id=? AND status='partial'",
-                    (run_id,),
-                ).fetchone()[0]
-            )
-            completed_stage_count = int(
-                conn.execute(
-                    """SELECT COUNT(*) FROM run_stage_executions
-                       WHERE run_id=? AND status IN
-                       ('succeeded','warning','partial','failed','cancelled','skipped')""",
-                    (run_id,),
-                ).fetchone()[0]
-            )
-            stage_count = int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM run_stage_executions WHERE run_id=?",
-                    (run_id,),
-                ).fetchone()[0]
-            )
+            stage_summary_row = conn.execute(
+                """SELECT
+                       COUNT(*) AS stage_count,
+                       SUM(status = 'partial') AS partial_stage_count,
+                       SUM(status IN ('succeeded','warning','partial','failed','cancelled','skipped')) AS completed_stage_count
+                   FROM run_stage_executions WHERE run_id=?""",
+                (run_id,),
+            ).fetchone()
+            stage_count = int(stage_summary_row[0] or 0) if stage_summary_row else 0
+            partial_stage_count = int(stage_summary_row[1] or 0) if stage_summary_row else 0
+            completed_stage_count = int(stage_summary_row[2] or 0) if stage_summary_row else 0
             _decision_status, partial_completion, status_detail = decide_terminal_run(
                 orchestration_completed=run_status == RunStatus.SUCCEEDED,
                 cancelled=run_status == RunStatus.CANCELLED,
@@ -15607,7 +16505,7 @@ def persist_pipeline_snapshot(
                 partial_stages=partial_stage_count,
                 usable_results=usable_results,
             )
-            total_jobs = int(summary.get("total_jobs") or len(jobs_by_index))
+            total_jobs = summary_total_jobs or len(jobs_by_index)
             passed_jobs = terminal_counts["passed"]
             conn.execute(
                 """UPDATE pipeline_runs SET backend_status=?, finished_at=CASE
@@ -15631,8 +16529,10 @@ def persist_pipeline_snapshot(
                     run_id,
                 ),
             )
-            conn.commit()
+            if owns_transaction:
+                conn.commit()
         except Exception:
-            conn.rollback()
+            if owns_transaction:
+                conn.rollback()
             raise
     return {"run_id": run_id, "status": run_status.value}

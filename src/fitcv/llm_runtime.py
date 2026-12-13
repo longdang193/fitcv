@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from collections import OrderedDict
-from contextlib import nullcontext
+from contextlib import contextmanager
 import json
 import hashlib
 import os
@@ -75,8 +75,8 @@ _PROVIDER_SENSITIVE_VALUE_MARKERS = (
     "token:",
 )
 _FAILURE_MESSAGE_MAX_LENGTH = 500
-_RANKING_TRANSPORT_POOL: LlmTransportPool | None = None
-_RANKING_TRANSPORT_POOL_LOCK = threading.Lock()
+_LLM_TRANSPORT_POOL: LlmTransportPool | None = None
+_LLM_TRANSPORT_POOL_LOCK = threading.Lock()
 
 
 class LlmTransportPool:
@@ -86,13 +86,18 @@ class LlmTransportPool:
         self.max_clients = max_clients
         self._client_factory = client_factory
         self._clients: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
-        self._lock = threading.Lock()
+        self._active: dict[int, int] = {}
+        self._retired: dict[int, Any] = {}
+        self._closed = False
+        self._lock = threading.RLock()
 
     def get(self, route: LlmRouting, api_key: str) -> Any:
         import httpx
 
         key = (route.base_url.rstrip("/"), api_key, route.timeout_seconds)
         with self._lock:
+            if self._closed:
+                raise RuntimeError("LLM transport scope is closed")
             client = self._clients.pop(key, None)
             if client is not None:
                 self._clients[key] = client
@@ -111,15 +116,43 @@ class LlmTransportPool:
             self._clients[key] = client
             while len(self._clients) > self.max_clients:
                 _, evicted = self._clients.popitem(last=False)
-                evicted.close()
+                self._retire(evicted)
             return client
+
+    def _retire(self, client: Any) -> None:
+        identity = id(client)
+        if self._active.get(identity, 0):
+            self._retired[identity] = client
+        else:
+            client.close()
+
+    @contextmanager
+    def lease(self, route: LlmRouting, api_key: str):
+        with self._lock:
+            client = self.get(route, api_key)
+            identity = id(client)
+            self._active[identity] = self._active.get(identity, 0) + 1
+        try:
+            yield client
+        finally:
+            dispose = None
+            with self._lock:
+                remaining = self._active.get(identity, 1) - 1
+                if remaining:
+                    self._active[identity] = remaining
+                else:
+                    self._active.pop(identity, None)
+                    dispose = self._retired.pop(identity, None)
+            if dispose is not None:
+                dispose.close()
 
     def close(self) -> None:
         with self._lock:
+            self._closed = True
             clients = list(self._clients.values())
             self._clients.clear()
-        for client in clients:
-            client.close()
+            for client in clients:
+                self._retire(client)
 
     def discard(self, route: LlmRouting, api_key: str, client: Any | None = None) -> None:
         key = (route.base_url.rstrip("/"), api_key, route.timeout_seconds)
@@ -128,26 +161,31 @@ class LlmTransportPool:
             if current is None or (client is not None and current is not client):
                 return
             self._clients.pop(key)
-        current.close()
+            self._retire(current)
 
     reset = close
 
 
-def get_ranking_transport_pool() -> LlmTransportPool:
-    global _RANKING_TRANSPORT_POOL
-    with _RANKING_TRANSPORT_POOL_LOCK:
-        if _RANKING_TRANSPORT_POOL is None:
-            _RANKING_TRANSPORT_POOL = LlmTransportPool()
-        return _RANKING_TRANSPORT_POOL
+def get_llm_transport_pool() -> LlmTransportPool:
+    global _LLM_TRANSPORT_POOL
+    with _LLM_TRANSPORT_POOL_LOCK:
+        if _LLM_TRANSPORT_POOL is None:
+            _LLM_TRANSPORT_POOL = LlmTransportPool()
+        return _LLM_TRANSPORT_POOL
 
 
-def close_ranking_transport_pool() -> None:
-    global _RANKING_TRANSPORT_POOL
-    with _RANKING_TRANSPORT_POOL_LOCK:
-        pool = _RANKING_TRANSPORT_POOL
-        _RANKING_TRANSPORT_POOL = None
+def close_llm_transport_pool() -> None:
+    global _LLM_TRANSPORT_POOL
+    with _LLM_TRANSPORT_POOL_LOCK:
+        pool = _LLM_TRANSPORT_POOL
+        _LLM_TRANSPORT_POOL = None
     if pool is not None:
         pool.close()
+
+
+# Compatibility names retained for the worker shutdown and existing callers.
+get_ranking_transport_pool = get_llm_transport_pool
+close_ranking_transport_pool = close_llm_transport_pool
 
 
 @dataclass(frozen=True)
@@ -600,7 +638,7 @@ def execute_llm_task(
     for attempt_number in range(1, maximum_attempts + 1):
         try:
             _wait_for_provider_request_start(route)
-            if default_adapter and route.wire_api != "messages":
+            if default_adapter:
                 response = selected_adapter(logical_request, route, api_key, transport_pool=transport_pool)
             else:
                 response = selected_adapter(logical_request, route, api_key)
@@ -823,8 +861,11 @@ def _openai_compatible_adapter(
     request_endpoint = ""
     request_payload: dict[str, Any] | None = None
     try:
-        client = transport_pool.get(route, api_key) if transport_pool is not None else httpx.Client(timeout=route.timeout_seconds)
-        with nullcontext(client) if transport_pool is not None else client:
+        with (
+            transport_pool.lease(route, api_key)
+            if transport_pool is not None
+            else httpx.Client(timeout=route.timeout_seconds)
+        ) as client:
             if route.wire_api == "responses" and request.compatibility_endpoint != "chat_completions":
                 attempts += 1
                 payload: dict[str, Any] = {"model": route.model, "input": request.prompt}
@@ -958,6 +999,8 @@ def _anthropic_messages_adapter(
     request: LlmTaskRequest,
     route: LlmRouting,
     api_key: str,
+    *,
+    transport_pool: LlmTransportPool | None = None,
 ) -> LlmAdapterResponse:
     import httpx
 
@@ -974,8 +1017,13 @@ def _anthropic_messages_adapter(
     }
     if request.instructions:
         payload["system"] = request.instructions
+    client: Any | None = None
     try:
-        with httpx.Client(timeout=route.timeout_seconds) as client:
+        with (
+            transport_pool.lease(route, api_key)
+            if transport_pool is not None
+            else httpx.Client(timeout=route.timeout_seconds)
+        ) as client:
             response = client.post(
                 f"{route.base_url.rstrip('/')}/v1/messages"
                 if not route.base_url.rstrip("/").endswith("/v1")
@@ -991,11 +1039,15 @@ def _anthropic_messages_adapter(
             if isinstance(item, dict) and item.get("type") == "text"
         )
     except httpx.TimeoutException as exc:
+        if transport_pool is not None and client is not None:
+            transport_pool.discard(route, api_key, client)
         raise LlmAdapterError("adapter_timeout", str(exc), True, adapter="anthropic_messages", runtime_path="fitcv_llm_anthropic_messages") from exc
     except httpx.HTTPStatusError as exc:
         status = exc.response.status_code
         raise LlmAdapterError("adapter_http_error", str(exc), status in {408, 409, 425, 429, 500, 502, 503, 504, 529}, status, adapter="anthropic_messages", runtime_path="fitcv_llm_anthropic_messages") from exc
     except httpx.TransportError as exc:
+        if transport_pool is not None and client is not None:
+            transport_pool.discard(route, api_key, client)
         raise LlmAdapterError("adapter_transport_error", str(exc), True, adapter="anthropic_messages", runtime_path="fitcv_llm_anthropic_messages") from exc
     return LlmAdapterResponse(
         adapter="anthropic_messages",

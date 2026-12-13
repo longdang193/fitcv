@@ -1,0 +1,19 @@
+{
+  "source_commit": "a51e05c4f4e33a08116421988e01acb863c3d3f2",
+  "source_label": "reviewed-head",
+  "benchmark_command": "scripts\\benchmark_llm_transport.py --warmup 1 --iterations 3 --requests-per-iteration 5 --output C:\\Users\\HOANG PHI LONG DANG\\repos\\JOB-PROJECT\\review-output\\fitcv-refactor-optimization-20261213\\baseline\\llm-reuse-before.json --source-commit a51e05c4f4e33a08116421988e01acb863c3d3f2 --source-label reviewed-head",
+  "benchmark_script_sha256": "eaf2ca64152595f6a331dc85e5f7fdcec045ce8f09da0621a0d982aeea1f656e",
+  "mode": "reuse",
+  "warmup": 1,
+  "iterations": 3,
+  "requests_per_iteration": 5,
+  "latency_ms": {
+    "p50": 14.9437999998554,
+    "p95": 16.364400000384194
+  },
+  "accepted_tcp_connections": 1,
+  "worker_occupancy_max": 1,
+  "retries": 1,
+  "retained_client_identities": 1,
+  "correctness_checksum": "37152cae9aae6e0e9be90196e5049ed2b23c30054c0f0beb876d88866e94033f"
+}

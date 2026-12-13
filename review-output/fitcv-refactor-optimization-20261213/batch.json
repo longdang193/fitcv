@@ -1,0 +1,30 @@
+{
+  "reviews": [
+    {
+      "model": "GPT-5.6",
+      "repository": "longdang193/fitcv",
+      "review_urls": [
+        "https://github.com/longdang193/fitcv/blob/a51e05c4f4e33a08116421988e01acb863c3d3f2/README.md",
+        "https://github.com/longdang193/fitcv/blob/a51e05c4f4e33a08116421988e01acb863c3d3f2/pyproject.toml",
+        "https://github.com/longdang193/fitcv/blob/a51e05c4f4e33a08116421988e01acb863c3d3f2/src/fitcv_cp/orchestrator.py",
+        "https://github.com/longdang193/fitcv/blob/a51e05c4f4e33a08116421988e01acb863c3d3f2/src/fitcv_cp/sqlite_store.py"
+      ],
+      "prompt_file": "C:\\Users\\HOANG PHI LONG DANG\\repos\\JOB-PROJECT\\review-output\\fitcv-refactor-optimization-20261213\\prompt-gpt56.md",
+      "commit_sha": "a51e05c4f4e33a08116421988e01acb863c3d3f2",
+      "effort": "High"
+    },
+    {
+      "model": "GPT-6.2",
+      "repository": "longdang193/fitcv",
+      "review_urls": [
+        "https://github.com/longdang193/fitcv/blob/a51e05c4f4e33a08116421988e01acb863c3d3f2/README.md",
+        "https://github.com/longdang193/fitcv/blob/a51e05c4f4e33a08116421988e01acb863c3d3f2/pyproject.toml",
+        "https://github.com/longdang193/fitcv/blob/a51e05c4f4e33a08116421988e01acb863c3d3f2/src/fitcv_cp/orchestrator.py",
+        "https://github.com/longdang193/fitcv/blob/a51e05c4f4e33a08116421988e01acb863c3d3f2/src/fitcv_cp/sqlite_store.py"
+      ],
+      "prompt_file": "C:\\Users\\HOANG PHI LONG DANG\\repos\\JOB-PROJECT\\review-output\\fitcv-refactor-optimization-20261213\\prompt-gpt62.md",
+      "commit_sha": "a51e05c4f4e33a08116421988e01acb863c3d3f2",
+      "effort": "High"
+    }
+  ]
+}

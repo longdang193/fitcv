@@ -167,7 +167,13 @@ async function handleResponse<T>(
     try {
       const data = (await response.json()) as T;
       return { data, status: response.status, etag };
-    } catch {
+    } catch (error) {
+      // Only a JSON syntax failure means the server sent malformed JSON.
+      // AbortError and stream/network failures must retain their identity so
+      // callers can ignore superseded requests or report a transport error.
+      if (!(error instanceof SyntaxError)) {
+        throw error;
+      }
       throw new ApiClientError(
         response.status,
         "invalid_json_response",

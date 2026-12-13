@@ -12,7 +12,9 @@ from fitcv_cp import sqlite_store
 @pytest.fixture(autouse=True)
 def _local_registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     set_backend_runtime(None)
-    monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(tmp_path / "fitcv.sqlite3"))
+    db_path = tmp_path / "fitcv.sqlite3"
+    monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(db_path))
+    sqlite_store.ensure_control_plane_database(db_path, tmp_path / "missing-profile.yaml")
     yield
     set_backend_runtime(None)
 

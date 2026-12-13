@@ -131,6 +131,31 @@ def test_control_plane_store_uses_injected_update_status_fn() -> None:
     assert captured["status"] == RunStatus.RUNNING
 
 
+def test_control_plane_store_uses_injected_lifecycle_transition_fn() -> None:
+    captured: dict[str, object] = {}
+
+    def _transition(run_id, **kwargs):
+        captured["run_id"] = run_id
+        captured["kwargs"] = kwargs
+        return {"persistence_status": "persisted", "degradation_reason": "none"}
+
+    store = ControlPlaneStore(commit_run_lifecycle_transition_fn=_transition)
+    result = store.commit_run_lifecycle_transition(
+        "rid-1",
+        status=RunStatus.SUCCEEDED,
+        checkpoint={"checkpoint_status": "completed"},
+    )
+
+    assert captured == {
+        "run_id": "rid-1",
+        "kwargs": {
+            "status": RunStatus.SUCCEEDED,
+            "checkpoint": {"checkpoint_status": "completed"},
+        },
+    }
+    assert result["persistence_status"] == "persisted"
+
+
 def test_control_plane_store_uses_injected_archive_fn() -> None:
     captured: dict[str, object] = {}
 

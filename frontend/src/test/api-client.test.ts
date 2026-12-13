@@ -207,4 +207,26 @@ describe("api-client", () => {
       code: "invalid_json_response",
     });
   });
+
+  it("preserves body-read aborts and transport failures", async () => {
+    const abort = new DOMException("The operation was aborted.", "AbortError");
+    globalThis.fetch = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: new Headers({ "content-type": "application/json" }),
+      json: async () => { throw abort; },
+    });
+
+    await expect(apiClient.get("/runs/run-1")).rejects.toBe(abort);
+
+    const transportFailure = new TypeError("Failed to fetch");
+    globalThis.fetch = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: new Headers({ "content-type": "application/json" }),
+      json: async () => { throw transportFailure; },
+    });
+
+    await expect(apiClient.get("/runs/run-1")).rejects.toBe(transportFailure);
+  });
 });

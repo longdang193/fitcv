@@ -7603,6 +7603,7 @@ def create_app(
         get_events_fn=sqlite_store_module.get_events,
         update_run_status_fn=sqlite_store_module.update_run_status,
         update_run_checkpoint_fn=sqlite_store_module.update_run_checkpoint,
+        commit_run_lifecycle_transition_fn=sqlite_store_module.commit_run_lifecycle_transition,
         request_run_cancel_fn=sqlite_store_module.request_run_cancel,
         archive_run_fn=sqlite_store_module.archive_run,
         unarchive_run_fn=sqlite_store_module.unarchive_run,
@@ -12453,7 +12454,10 @@ def create_app(
         job_title_include = normalize_title_keywords(request.query_params.getlist("job_title_include"))
         job_title_exclude = normalize_title_keywords(request.query_params.getlist("job_title_exclude"))
         store = _resolve_run_store()
-        if store.get_run_detail(run_id) is None:
+        if store.get_run_detail_fn is not None:
+            if store.get_run_detail(run_id) is None:
+                raise ApiError(404, "run_not_found", "Run not found.", action="Refresh Runs.")
+        elif not sqlite_store_module.run_exists(run_id):
             raise ApiError(404, "run_not_found", "Run not found.", action="Refresh Runs.")
         try:
             rows = store.iter_run_jobs_for_export(
@@ -14064,9 +14068,20 @@ def create_app(
                 action="Fix highlighted fields and retry.",
             )
         try:
-            result = store.get_process_events(
-                "pipeline", run_id, limit=limit, cursor=cursor, direction=direction
-            )
+            if store.get_process_events_fn is not None:
+                result = store.get_process_events(
+                    "pipeline", run_id, limit=limit, cursor=cursor, direction=direction
+                )
+            else:
+                result = sqlite_store_module.get_process_events(
+                    "pipeline",
+                    run_id,
+                    limit=limit,
+                    cursor=cursor,
+                    direction=direction,
+                    include_deliveries=False,
+                    include_conflicts=False,
+                )
         except ValueError as exc:
             raise ApiError(
                 422,
@@ -14089,6 +14104,11 @@ def create_app(
             }
             for event in result.get("events", [])
         ]
+        conflict_count = (
+            int(result["integrity_conflict_count"])
+            if result.get("integrity_conflict_count") is not None
+            else len(result.get("integrity_conflicts") or [])
+        )
         return {
             "data": events,
             "meta": {
@@ -14102,7 +14122,7 @@ def create_app(
                 "has_more_after": bool(result.get("has_more_after")),
                 "pending_recovery_count": int(result.get("pending_recovery_count") or 0),
                 "total_count": int(result.get("total_count") or 0),
-                "integrity_conflicts": len(result.get("integrity_conflicts") or []),
+                "integrity_conflicts": conflict_count,
             },
         }
 

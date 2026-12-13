@@ -75,6 +75,14 @@ source-mode UI and inline execution, install frontend dependencies
 missing. The browser URLs are `http://127.0.0.1:8000` for backend checks and
 `http://127.0.0.1:5173` for Vite.
 
+At startup, FitCV initializes a missing control-plane database and checks the
+schema version of an existing database before serving requests or running a
+worker. Initialization owns schema creation, supported migrations, seeds, and
+backfills; routine API and worker operations perform only the compatibility
+check. If startup reports an incompatible schema, stop using that database
+with this build and follow the reported recovery or migration path before
+retrying.
+
 For intentional Redis/RQ mode:
 
 ```powershell

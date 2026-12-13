@@ -110,12 +110,12 @@ from HTML, JSON blobs, exports, or artifacts.
 
 ### Normalized SQLite Ownership
 
-Control-plane schema version `2` owns query-critical state in constrained
+Control-plane schema version `10` owns query-critical state in constrained
 tables:
 
 - `candidate_profiles`: selectable profile catalog and seed provenance
 - `pipeline_runs`: lifecycle, display detail, archive state, partial-completion
-  marker, and capabilities source
+  marker, capabilities source, and versioned query projections
 - `run_inputs`: immutable uploaded job/profile/settings snapshots
 - `run_stage_executions`: exactly six prototype stage rows per Run
 - `run_jobs`: stable per-input job identity and current stage/CV/evaluation refs
@@ -134,6 +134,17 @@ six IDs/order/labels, alias normalization, result-bucket projection, Run display
 projection, capabilities, and terminal decision rules used by list, detail,
 stage, job, CSV, action, and worker paths.
 
+`initialize_control_plane_database` owns schema creation, migrations, seeds,
+and backfills. Startup and worker entry points call
+`ensure_control_plane_database`, which initializes a missing database and
+checks compatibility for an existing one; routine repository operations do
+not run schema DDL. Run lists and admission checks use lightweight summaries
+and active-run queries. Explicit detail and export routes retain full
+compatibility materialization. Run-job queries apply filters, ordering, and
+page boundaries in SQLite before hydrating the selected rows, without reading
+PDF content blobs during ordinary listing. Console event routes read only the
+requested cursor page and scalar delivery/conflict metadata.
+
 ### Runtime Transition Flow
 
 1. Prototype upload trigger validates one JSON/JSONL file and one active
@@ -143,7 +154,9 @@ stage, job, CSV, action, and worker paths.
 3. Queue failure changes the persisted Run to inspectable failure state; it does
    not erase the Run or report false success.
 4. Worker and reporter transitions update Run, stage, job-stage, CV, evaluation,
-   and process-event owners at their actual execution boundaries.
+   and process-event owners at their actual execution boundaries. Worker
+   lifecycle status, checkpoint, snapshot, and compatibility stage evidence
+   commit through `commit_run_lifecycle_transition` in one SQLite transaction.
 5. Terminal projection uses persisted required failures, unresolved jobs,
    partial stages, cancellation, and usable-result count. Partial outputs remain
    queryable after failed/cancelled completion.
@@ -177,6 +190,8 @@ legacy routes may delegate to shared owners but may not create divergent truth.
 - provider portability: model routing is owned by `config/runtime/control_plane.yaml` and resolved by the internal LLM runtime
 - local provider portability: narrow user overlay changes provider/model routes without copying full config
 - secrets: FitCV Local uses Windows Credential Manager; developer/server mode uses environment variables
+- ranking, enrichment, and CV workflow adapters share bounded worker-scoped LLM
+  transports; request leases defer client disposal until active calls settle.
 
 ## Orchestration and Observability
 

@@ -78,6 +78,7 @@ from fitcv_cp.sqlite_store import (
     append_event,
     get_cv_pdf_download,
     apply_synonym_suggestion_action,
+    commit_run_lifecycle_transition,
     get_events,
     get_run,
     get_run_job,
@@ -3167,39 +3168,45 @@ def _persist_shared_progress_snapshot(
     snapshot_at: datetime.datetime,
     client: Any,
     run_status: RunStatus,
+    error_message: str | None = None,
+    error_stage: str | None = None,
 ) -> None:
-    update_run_status(
-        run_id,
-        run_status,
-        client=client,
-        summary=summary,
-    )
-    update_run_progress(
-        run_id,
-        client=client,
-        last_completed_stage=str(summary.get("last_completed_stage") or "").strip() or None,
-        completed_stages=list(summary.get("completed_stages") or []),
-    )
+    transition: dict[str, Any] = {
+        "status": run_status,
+        "summary": summary,
+    }
+    if run_status in {RunStatus.FAILED, RunStatus.CANCELLED}:
+        transition["checkpoint"] = {
+            "checkpoint_status": None,
+            "next_stage": None,
+            "last_completed_stage": str(summary.get("last_completed_stage") or "").strip() or None,
+            "completed_stages": list(summary.get("completed_stages") or []),
+            "checkpoint_payload_json": None,
+        }
+        transition["finished_at"] = snapshot_at
+    if error_message is not None:
+        transition["error_message"] = error_message
+    if error_stage is not None:
+        transition["error_stage"] = error_stage
     if isinstance(run_record, PipelineRun):
-        persist_pipeline_snapshot(
-            run_id,
-            summary,
-            run_status=run_status,
+        transition.update(
+            snapshot_summary=summary,
+            snapshot_status=run_status,
             snapshot_at=snapshot_at,
         )
-    update_run_stage_transition_artifacts(
-        run_id,
-        _build_stage_transition_artifacts_payload(
-            run_id=run_id,
-            summary=summary,
-            finished_at=snapshot_at,
-            run_status=run_status,
-            degradation_reason="partial_snapshot",
-            prior_stage_transition_artifacts=getattr(run_record, "stage_transition_artifacts_json", None),
-            stages_completed_before_segment=list(getattr(run_record, "completed_stages", None) or []),
-        ),
-        client=client,
+    transition_artifacts_json = _build_stage_transition_artifacts_payload(
+        run_id=run_id,
+        summary=summary,
+        finished_at=snapshot_at,
+        run_status=run_status,
+        degradation_reason="partial_snapshot",
+        prior_stage_transition_artifacts=getattr(run_record, "stage_transition_artifacts_json", None),
+        stages_completed_before_segment=list(getattr(run_record, "completed_stages", None) or []),
     )
+    transition["compatibility_fields"] = {
+        "stage_transition_artifacts_json": transition_artifacts_json,
+    }
+    commit_run_lifecycle_transition(run_id, **transition)
     if _summary_has_reached_stage(summary, "enrich"):
         _persist_mapping_suggestions_snapshot(
             run_id=run_id,
@@ -3225,14 +3232,23 @@ def _persist_terminal_pipeline_snapshot(
     summary: dict[str, Any],
     run_status: RunStatus,
     snapshot_at: datetime.datetime,
+    error_message: str | None = None,
+    error_stage: str | None = None,
 ) -> None:
+    transition: dict[str, Any] = {"status": run_status, "summary": summary}
+    if run_status in {RunStatus.FAILED, RunStatus.CANCELLED}:
+        transition["finished_at"] = snapshot_at
+    if error_message is not None:
+        transition["error_message"] = error_message
+    if error_stage is not None:
+        transition["error_stage"] = error_stage
     if isinstance(run_record, PipelineRun):
-        persist_pipeline_snapshot(
-            run_id,
-            summary,
-            run_status=run_status,
+        transition.update(
+            snapshot_summary=summary,
+            snapshot_status=run_status,
             snapshot_at=snapshot_at,
         )
+    commit_run_lifecycle_transition(run_id, **transition)
 
 
 def _persist_mapping_suggestions_snapshot(
@@ -3417,10 +3433,6 @@ def execute_pipeline_run(
             if current_run_record and current_run_record.cancel_requested_at is not None:
                 logger.info("[run_id=%s] Cancellation already requested — exiting early", run_id)
                 cancelled_at = datetime.datetime.now(datetime.timezone.utc)
-                update_run_status(
-                    run_id, RunStatus.CANCELLED, client=client,
-                    finished_at=cancelled_at,
-                )
                 _persist_terminal_pipeline_snapshot(
                     run_id=run_id,
                     run_record=current_run_record,
@@ -3598,10 +3610,6 @@ def execute_pipeline_run(
             if run_record and run_record.cancel_requested_at is not None:
                 logger.info("[run_id=%s] Cancellation already requested — exiting early", run_id)
                 cancelled_at = datetime.datetime.now(datetime.timezone.utc)
-                update_run_status(
-                    run_id, RunStatus.CANCELLED, client=client,
-                    finished_at=cancelled_at,
-                )
                 _persist_terminal_pipeline_snapshot(
                     run_id=run_id,
                     run_record=run_record,
@@ -3731,26 +3739,25 @@ def execute_pipeline_run(
                     replay_context=replay_context,
                 )
                 try:
-                    update_run_checkpoint(
-                        run_id,
-                        client=client,
-                        checkpoint_status="awaiting_continue",
-                        next_stage=summary.get("next_stage"),
-                        last_completed_stage=paused_after_stage,
-                        completed_stages=list(summary.get("completed_stages") or []),
-                        checkpoint_payload_json=checkpoint_payload_json,
-                    )
+                    transition: dict[str, Any] = {
+                        "status": RunStatus.AWAITING_CONTINUE,
+                        "summary": summary,
+                        "checkpoint": {
+                            "checkpoint_status": "awaiting_continue",
+                            "next_stage": summary.get("next_stage"),
+                            "last_completed_stage": paused_after_stage,
+                            "completed_stages": list(summary.get("completed_stages") or []),
+                            "checkpoint_payload_json": checkpoint_payload_json,
+                        },
+                    }
                     if isinstance(run_record, PipelineRun):
-                        # Keep the public status non-continuable until every checkpoint projection is durable.
-                        persist_pipeline_snapshot(
-                            run_id,
-                            summary,
-                            run_status=RunStatus.RUNNING,
+                        transition.update(
+                            snapshot_summary=summary,
+                            snapshot_status=RunStatus.AWAITING_CONTINUE,
                             snapshot_at=checkpoint_time,
                         )
-                    update_run_stage_transition_artifacts(
-                        run_id,
-                        _build_stage_transition_artifacts_payload(
+                    transition["compatibility_fields"] = {
+                        "stage_transition_artifacts_json": _build_stage_transition_artifacts_payload(
                             run_id=run_id,
                             summary=summary,
                             finished_at=checkpoint_time,
@@ -3765,8 +3772,8 @@ def execute_pipeline_run(
                                 getattr(run_record, "completed_stages", None) or []
                             ),
                         ),
-                        client=client,
-                    )
+                    }
+                    commit_run_lifecycle_transition(run_id, **transition)
                 except Exception as exc:
                     failure_code = "checkpoint_persistence_failed"
                     logger.exception(
@@ -3776,30 +3783,34 @@ def execute_pipeline_run(
                         exc,
                     )
                     try:
-                        update_run_checkpoint(
-                            run_id,
-                            client=client,
-                            checkpoint_status="failed",
-                            next_stage=summary.get("next_stage"),
-                            last_completed_stage=paused_after_stage,
-                            completed_stages=list(summary.get("completed_stages") or []),
-                            checkpoint_payload_json=checkpoint_payload_json,
-                        )
+                        failed_checkpoint = {
+                            "checkpoint_status": "failed",
+                            "next_stage": summary.get("next_stage"),
+                            "last_completed_stage": paused_after_stage,
+                            "completed_stages": list(summary.get("completed_stages") or []),
+                            "checkpoint_payload_json": checkpoint_payload_json,
+                        }
+                        failed_transition: dict[str, Any] = {
+                            "status": RunStatus.FAILED,
+                            "finished_at": checkpoint_time,
+                            "summary": summary,
+                            "error_stage": paused_after_stage,
+                            "error_message": failure_code,
+                            "checkpoint": failed_checkpoint,
+                        }
+                        if isinstance(run_record, PipelineRun):
+                            failed_transition.update(
+                                snapshot_summary=summary,
+                                snapshot_status=RunStatus.FAILED,
+                                snapshot_at=checkpoint_time,
+                            )
+                        commit_run_lifecycle_transition(run_id, **failed_transition)
                     except Exception as checkpoint_exc:
                         logger.warning(
                             "[run_id=%s] Failed to persist terminal checkpoint after continuation persistence failure: %s",
                             run_id,
                             checkpoint_exc,
                         )
-                    update_run_status(
-                        run_id,
-                        RunStatus.FAILED,
-                        client=client,
-                        finished_at=checkpoint_time,
-                        summary=summary,
-                        error_stage=paused_after_stage,
-                        error_message=failure_code,
-                    )
                     return
                 if _summary_has_reached_stage(summary, "enrich"):
                     try:
@@ -3868,12 +3879,6 @@ def execute_pipeline_run(
                     "run_terminal_status": str(RunStatus.AWAITING_CONTINUE),
                     "paused_after_stage": paused_after_stage,
                 })
-                update_run_status(
-                    run_id,
-                    RunStatus.AWAITING_CONTINUE,
-                    client=client,
-                    summary=summary,
-                )
                 return
 
             # ── Step 5: Terminalize or park for review ───────────────────────────
@@ -3997,6 +4002,7 @@ def execute_pipeline_run(
                 technical_failure = _stage_technical_failure(summary)
                 terminal_status = RunStatus.FAILED if technical_failure is not None else RunStatus.SUCCEEDED
                 finished_at = datetime.datetime.now(datetime.timezone.utc)
+                artifact_snapshot_at = finished_at
                 set_span_attributes(
                     {
                         "review_required_total": int(sum(review_reason_counts.values())),
@@ -4033,45 +4039,8 @@ def execute_pipeline_run(
                     logger.warning("[run_id=%s] Failed to append run attempt terminal event: %s", run_id, inner)
 
                 if terminal_status == RunStatus.SUCCEEDED and not attempt_terminal_persisted:
-                    update_run_status(
-                        run_id,
-                        RunStatus.FAILED,
-                        client=client,
-                        finished_at=datetime.datetime.now(datetime.timezone.utc),
-                        summary=summary,
-                        error_message="attempt_terminal_event_persist_failed",
-                        error_stage="run_attempt_terminalization",
-                    )
                     raise RuntimeError("attempt_terminal_event_persist_failed")
 
-                if isinstance(run_record, PipelineRun):
-                    try:
-                        persist_pipeline_snapshot(
-                            run_id,
-                            summary,
-                            run_status=terminal_status,
-                            snapshot_at=finished_at or datetime.datetime.now(datetime.timezone.utc),
-                        )
-                    except Exception:
-                        if technical_failure is None:
-                            raise
-                        logger.exception(
-                            "[run_id=%s] Failed to persist terminal snapshot after primary technical failure",
-                            run_id,
-                        )
-                status_kwargs = {
-                    "client": client,
-                    "finished_at": finished_at,
-                    "summary": summary,
-                }
-                if technical_failure is not None:
-                    status_kwargs.update(
-                        {
-                            "error_stage": technical_failure["stage"],
-                            "error_message": technical_failure["failure_code"],
-                        }
-                    )
-                update_run_status(run_id, terminal_status, **status_kwargs)
                 stage_sequence = PIPELINE_STAGE_SEQUENCE
                 if technical_failure is not None:
                     failure_stage = technical_failure["stage"]
@@ -4119,56 +4088,72 @@ def execute_pipeline_run(
                         sort_keys=True,
                     )
                 if technical_failure is not None:
-                    update_run_checkpoint(
-                        run_id,
-                        client=client,
-                        checkpoint_status="failed",
-                        next_stage=next_stage,
-                        last_completed_stage=last_completed_stage,
-                        completed_stages=completed_stages,
-                        checkpoint_payload_json=checkpoint_payload_json,
-                    )
+                    terminal_checkpoint = {
+                        "checkpoint_status": "failed",
+                        "next_stage": next_stage,
+                        "last_completed_stage": last_completed_stage,
+                        "completed_stages": completed_stages,
+                        "checkpoint_payload_json": checkpoint_payload_json,
+                    }
                 elif pending_review_required > 0:
-                    update_run_checkpoint(
-                        run_id,
-                        client=client,
-                        checkpoint_status="awaiting_review",
-                        next_stage=None,
-                        last_completed_stage="cv_generation",
-                        completed_stages=completed_stages,
-                        checkpoint_payload_json=checkpoint_payload_json,
-                    )
-                elif run_mode == "manual_staged":
-                    update_run_checkpoint(
-                        run_id,
-                        client=client,
-                        checkpoint_status="completed",
-                        next_stage=None,
-                        last_completed_stage="cv_generation",
-                        completed_stages=completed_stages,
-                        checkpoint_payload_json=checkpoint_payload_json,
-                    )
+                    terminal_checkpoint = {
+                        "checkpoint_status": "awaiting_review",
+                        "next_stage": None,
+                        "last_completed_stage": "cv_generation",
+                        "completed_stages": completed_stages,
+                        "checkpoint_payload_json": checkpoint_payload_json,
+                    }
+                elif run_mode == "manual_staged" or checkpoint_payload_json is not None:
+                    terminal_checkpoint = {
+                        "checkpoint_status": "completed",
+                        "next_stage": None,
+                        "last_completed_stage": "cv_generation",
+                        "completed_stages": completed_stages,
+                        "checkpoint_payload_json": checkpoint_payload_json,
+                    }
                 else:
-                    if checkpoint_payload_json is None:
-                        # Keep legacy/mock summaries non-resumable; real runs carry durable payloads.
-                        update_run_progress(
-                            run_id,
-                            client=client,
-                            last_completed_stage="cv_generation",
-                            completed_stages=completed_stages,
-                        )
-                    else:
-                        update_run_checkpoint(
-                            run_id,
-                            client=client,
-                            checkpoint_status="completed",
-                            next_stage=None,
-                            last_completed_stage="cv_generation",
-                            completed_stages=completed_stages,
-                            checkpoint_payload_json=checkpoint_payload_json,
-                        )
+                    # Preserve legacy/mock summaries as non-resumable progress.
+                    terminal_checkpoint = {
+                        "checkpoint_status": None,
+                        "next_stage": None,
+                        "last_completed_stage": "cv_generation",
+                        "completed_stages": completed_stages,
+                        "checkpoint_payload_json": None,
+                    }
+                terminal_stage_artifacts_json = _build_stage_transition_artifacts_payload(
+                    run_id=run_id,
+                    summary=summary,
+                    finished_at=artifact_snapshot_at,
+                    run_status=terminal_status,
+                    prior_stage_transition_artifacts=getattr(
+                        run_record, "stage_transition_artifacts_json", None
+                    ),
+                    stages_completed_before_segment=list(
+                        getattr(run_record, "completed_stages", None) or []
+                    ),
+                )
+                terminal_transition: dict[str, Any] = {
+                    "status": terminal_status,
+                    "finished_at": finished_at,
+                    "summary": summary,
+                    "checkpoint": terminal_checkpoint,
+                    "compatibility_fields": {
+                        "stage_transition_artifacts_json": terminal_stage_artifacts_json,
+                    },
+                }
+                if technical_failure is not None:
+                    terminal_transition.update(
+                        error_stage=technical_failure["stage"],
+                        error_message=technical_failure["failure_code"],
+                    )
+                if isinstance(run_record, PipelineRun):
+                    terminal_transition.update(
+                        snapshot_summary=summary,
+                        snapshot_status=terminal_status,
+                        snapshot_at=artifact_snapshot_at,
+                    )
+                commit_run_lifecycle_transition(run_id, **terminal_transition)
                 export_results = list(summary.get("export_results") or [])
-                artifact_snapshot_at = finished_at or datetime.datetime.now(datetime.timezone.utc)
                 try:
                     update_run_results_export(
                         run_id,
@@ -4201,27 +4186,6 @@ def execute_pipeline_run(
                     )
                 except Exception as exc:
                     logger.warning("[run_id=%s] Failed to persist CV generation debug snapshot: %s", run_id, exc)
-                try:
-                    update_run_stage_transition_artifacts(
-                        run_id,
-                        _build_stage_transition_artifacts_payload(
-                            run_id=run_id,
-                            summary=summary,
-                            finished_at=artifact_snapshot_at,
-                            run_status=terminal_status,
-                            prior_stage_transition_artifacts=getattr(
-                                run_record,
-                                "stage_transition_artifacts_json",
-                                None,
-                            ),
-                            stages_completed_before_segment=list(
-                                getattr(run_record, "completed_stages", None) or []
-                            ),
-                        ),
-                        client=client,
-                    )
-                except Exception as exc:
-                    logger.warning("[run_id=%s] Failed to persist stage transition artifacts snapshot: %s", run_id, exc)
                 try:
                     update_run_settings_used(
                         run_id,
@@ -4330,25 +4294,6 @@ def execute_pipeline_run(
                             ),
                             client=client,
                         )
-                    if missing_stage_artifacts:
-                        update_run_stage_transition_artifacts(
-                            run_id,
-                            _build_stage_transition_artifacts_payload(
-                                run_id=run_id,
-                                summary=summary,
-                                finished_at=artifact_snapshot_at,
-                                run_status=terminal_status,
-                                prior_stage_transition_artifacts=getattr(
-                                    run_record,
-                                    "stage_transition_artifacts_json",
-                                    None,
-                                ),
-                                stages_completed_before_segment=list(
-                                    getattr(run_record, "completed_stages", None) or []
-                                ),
-                            ),
-                            client=client,
-                        )
                 if _summary_has_reached_stage(summary, "enrich"):
                     snapshot_created_at = finished_at or datetime.datetime.now(datetime.timezone.utc)
                     try:
@@ -4404,11 +4349,6 @@ def execute_pipeline_run(
             logger.info("[run_id=%s] Pipeline cancelled at checkpoint: %s", run_id, exc)
             cancelled_at = datetime.datetime.now(datetime.timezone.utc)
             set_span_attributes({"run_terminal_status": str(RunStatus.CANCELLED)})
-            update_run_status(
-                run_id, RunStatus.CANCELLED, client=client,
-                finished_at=cancelled_at,
-                summary=summary if isinstance(summary, dict) else None,
-            )
             try:
                 append_event(
                     RunEvent(
@@ -4487,17 +4427,6 @@ def execute_pipeline_run(
                 "run_terminal_status": str(RunStatus.FAILED),
                 "error.message": str(exc),
             })
-            update_run_status(
-                run_id, RunStatus.FAILED, client=client,
-                finished_at=failed_at,
-                summary=summary if isinstance(summary, dict) else None,
-                error_message=str(exc),
-                error_stage=(
-                    "jobs_input_integrity"
-                    if isinstance(exc, JobsInputIntegrityError)
-                    else None
-                ),
-            )
             try:
                 classification = classify_exception_for_retry(exc)
                 append_event(
@@ -4537,6 +4466,12 @@ def execute_pipeline_run(
                         snapshot_at=failed_at,
                         client=client,
                         run_status=RunStatus.FAILED,
+                        error_message=str(exc),
+                        error_stage=(
+                            "jobs_input_integrity"
+                            if isinstance(exc, JobsInputIntegrityError)
+                            else None
+                        ),
                     )
                 except Exception as persist_exc:
                     logger.warning(
@@ -4552,6 +4487,12 @@ def execute_pipeline_run(
                         summary={},
                         run_status=RunStatus.FAILED,
                         snapshot_at=failed_at,
+                        error_message=str(exc),
+                        error_stage=(
+                            "jobs_input_integrity"
+                            if isinstance(exc, JobsInputIntegrityError)
+                            else None
+                        ),
                     )
                 except Exception as persist_exc:
                     logger.warning(

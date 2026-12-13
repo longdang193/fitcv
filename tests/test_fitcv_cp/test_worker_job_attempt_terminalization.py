@@ -44,19 +44,24 @@ def test_worker_appends_success_attempt_event_before_marking_run_succeeded() -> 
         timeline.append(("append", getattr(event, "stage", None), getattr(event, "message", None)))
         return {"persistence_status": "persisted", "degradation_reason": "none"}
 
+    def _commit_transition(run_id, **kwargs):
+        timeline.append(("commit", run_id, kwargs.get("status")))
+        return {"persistence_status": "persisted", "degradation_reason": "none"}
+
     with patch("fitcv_cp.worker_job._get_bq", return_value=MagicMock()):
-        with patch("fitcv_cp.worker_job.get_run", return_value=run):
-            with patch("fitcv_cp.worker_job.run_pipeline", return_value={"summary": {}}):
-                with patch("fitcv_cp.worker_job.append_event", side_effect=_append_event):
-                    with patch("fitcv_cp.worker_job.update_run_status", side_effect=_update_run_status):
-                        with patch("fitcv_cp.worker_job.persist_pipeline_snapshot"):
-                            execute_pipeline_run(
-                                run_id="r1",
-                                jobs_path="data/jobs.json",
-                                config_path=".env.yaml",
-                                attempt_id="a1",
-                                queue_job_id="job-1",
-                            )
+        with patch("fitcv_cp.worker_job.ensure_control_plane_database"):
+            with patch("fitcv_cp.worker_job.get_run", return_value=run):
+                with patch("fitcv_cp.worker_job.run_pipeline", return_value={"summary": {}}):
+                    with patch("fitcv_cp.worker_job.append_event", side_effect=_append_event):
+                        with patch("fitcv_cp.worker_job.update_run_status", side_effect=_update_run_status):
+                            with patch("fitcv_cp.worker_job.commit_run_lifecycle_transition", side_effect=_commit_transition):
+                                execute_pipeline_run(
+                                    run_id="r1",
+                                    jobs_path="data/jobs.json",
+                                    config_path=".env.yaml",
+                                    attempt_id="a1",
+                                    queue_job_id="job-1",
+                                )
 
     attempt_finished_idx = next(
         (
@@ -70,7 +75,7 @@ def test_worker_appends_success_attempt_event_before_marking_run_succeeded() -> 
         (
             idx
             for idx, item in enumerate(timeline)
-            if item == ("update", RunStatus.SUCCEEDED)
+            if item == ("commit", "r1", RunStatus.SUCCEEDED)
         ),
         None,
     )

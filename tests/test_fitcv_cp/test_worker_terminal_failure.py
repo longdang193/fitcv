@@ -3,8 +3,21 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from fitcv.ranking_contract import build_ranking_cv_handoff
+from fitcv_cp import sqlite_store
+from fitcv_cp.backend_runtime import set_backend_runtime
 from fitcv_cp.models import RunStatus
 from fitcv_cp.worker_job import _stage_technical_failure, execute_pipeline_run
+
+
+@pytest.fixture(autouse=True)
+def _isolate_worker_database(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    set_backend_runtime(None)
+    database_path = tmp_path / "fitcv-cp.sqlite3"
+    monkeypatch.setenv("FITCV_CP_DATA_BACKEND", "sqlite")
+    monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(database_path))
+    sqlite_store.initialize_control_plane_database(database_path, tmp_path / "candidate-profile.yaml")
+    yield
+    set_backend_runtime(None)
 
 
 def _valid_handoff_items():
@@ -215,6 +228,7 @@ def test_worker_persists_item_failure_without_failing_run():
         patch("fitcv_cp.worker_job._get_bq", return_value=client), \
         patch("fitcv_cp.worker_job.get_run", return_value=mock_run), \
         patch("fitcv_cp.worker_job.update_run_status") as update_status, \
+        patch("fitcv_cp.worker_job.commit_run_lifecycle_transition") as commit_transition, \
         patch("fitcv_cp.worker_job.update_run_checkpoint") as update_checkpoint, \
         patch("fitcv_cp.worker_job.update_run_progress") as update_progress, \
         patch("fitcv_cp.worker_job.update_run_cv_generation_debug") as update_debug:
@@ -224,15 +238,10 @@ def test_worker_persists_item_failure_without_failing_run():
             config_path=".env.yaml",
         )
 
-    assert any(
-        len(call.args) >= 2 and call.args[1] == RunStatus.SUCCEEDED
-        for call in update_status.call_args_list
-    )
-    assert not any(
-        len(call.args) >= 2 and call.args[1] == RunStatus.FAILED
-        for call in update_status.call_args_list
-    )
-    assert update_checkpoint.call_args.kwargs["checkpoint_status"] == "completed"
+    assert commit_transition.call_args.kwargs["status"] == RunStatus.SUCCEEDED
+    assert commit_transition.call_args.kwargs["checkpoint"]["checkpoint_status"] == "completed"
+    update_status.assert_called_once()
+    assert update_status.call_args.args[1] == RunStatus.RUNNING
     debug_payload = json.loads(update_debug.call_args.args[1])
     persisted_records = debug_payload.get("debug_records") or debug_payload.get("cv_generation_debug_records") or []
     assert any(record.get("status") == "generation_failed" for record in persisted_records)
@@ -270,6 +279,7 @@ def test_mixed_terminal_cv_outcomes_settle_run_and_keep_review_unresolved():
         patch("fitcv_cp.worker_job._get_bq", return_value=client), \
         patch("fitcv_cp.worker_job.get_run", return_value=mock_run), \
         patch("fitcv_cp.worker_job.update_run_status") as update_status, \
+        patch("fitcv_cp.worker_job.commit_run_lifecycle_transition") as commit_transition, \
         patch("fitcv_cp.worker_job.update_run_checkpoint") as update_checkpoint, \
         patch("fitcv_cp.worker_job.update_run_cv_generation_debug") as update_debug:
         execute_pipeline_run(
@@ -278,14 +288,10 @@ def test_mixed_terminal_cv_outcomes_settle_run_and_keep_review_unresolved():
             config_path=".env.yaml",
         )
 
-    final_status_call = update_status.call_args_list[-1]
-    assert final_status_call.args[1] == RunStatus.SUCCEEDED
-    assert all(
-        call.args[1] != RunStatus.AWAITING_CONTINUE
-        for call in update_status.call_args_list
-    )
-    assert final_status_call.kwargs["finished_at"] is not None
-    assert update_checkpoint.call_args.kwargs["checkpoint_status"] == "awaiting_review"
+    final_transition = commit_transition.call_args
+    assert final_transition.kwargs["status"] == RunStatus.SUCCEEDED
+    assert final_transition.kwargs["finished_at"] is not None
+    assert final_transition.kwargs["checkpoint"]["checkpoint_status"] == "awaiting_review"
     debug_payload = json.loads(update_debug.call_args.args[1])
     persisted_records = debug_payload.get("debug_records") or []
     review_record = next(
@@ -294,13 +300,13 @@ def test_mixed_terminal_cv_outcomes_settle_run_and_keep_review_unresolved():
         if record.get("job_url") == "https://example.com/review-required"
     )
     assert review_record["status"] == "review_required"
-    assert int(final_status_call.kwargs["summary"]["review_required_remaining"]) == 1
-    outcome_counts = final_status_call.kwargs["summary"]["stage_transition_artifacts"]["stages"]["cv_generation"]["output_counts"]
+    assert int(final_transition.kwargs["summary"]["review_required_remaining"]) == 1
+    outcome_counts = final_transition.kwargs["summary"]["stage_transition_artifacts"]["stages"]["cv_generation"]["output_counts"]
     assert outcome_counts["accepted"] == 1
     assert outcome_counts["pdf_failed"] == 1
     assert outcome_counts["review_required"] == 1
     assert outcome_counts["generation_failed"] == 1
-    assert final_status_call.kwargs["summary"]["cv_generation_debug_records"] == records
+    assert final_transition.kwargs["summary"]["cv_generation_debug_records"] == records
 
 def test_manual_checkpoint_continues_after_partial_ranking_with_usable_rows():
     client = MagicMock()
@@ -332,6 +338,7 @@ def test_manual_checkpoint_continues_after_partial_ranking_with_usable_rows():
         patch("fitcv_cp.worker_job._get_bq", return_value=client), \
         patch("fitcv_cp.worker_job.get_run", return_value=mock_run), \
         patch("fitcv_cp.worker_job.update_run_status") as update_status, \
+        patch("fitcv_cp.worker_job.commit_run_lifecycle_transition") as commit_transition, \
         patch("fitcv_cp.worker_job.update_run_checkpoint") as update_checkpoint:
         execute_pipeline_run(
             run_id="run-manual-partial-ranking",
@@ -339,12 +346,9 @@ def test_manual_checkpoint_continues_after_partial_ranking_with_usable_rows():
             config_path=".env.yaml",
         )
 
-    awaiting_calls = [
-        call for call in update_status.call_args_list
-        if len(call.args) >= 2 and call.args[1] == RunStatus.AWAITING_CONTINUE
-    ]
-    assert awaiting_calls
-    checkpoint = update_checkpoint.call_args.kwargs
+    transition = commit_transition.call_args.kwargs
+    assert transition["status"] == RunStatus.AWAITING_CONTINUE
+    checkpoint = transition["checkpoint"]
     assert checkpoint["checkpoint_status"] == "awaiting_continue"
     assert checkpoint["next_stage"] == "cv_generation"
     assert checkpoint["last_completed_stage"] == "ranking"
@@ -380,29 +384,23 @@ def test_manual_checkpoint_required_persistence_failure_is_terminal():
         patch("fitcv_cp.worker_job._get_bq", return_value=client), \
         patch("fitcv_cp.worker_job.get_run", return_value=mock_run), \
         patch("fitcv_cp.worker_job.update_run_status") as update_status, \
-        patch("fitcv_cp.worker_job.update_run_checkpoint") as update_checkpoint, \
         patch(
-            "fitcv_cp.worker_job.update_run_stage_transition_artifacts",
-            side_effect=RuntimeError("stage artifact store unavailable"),
-        ):
+            "fitcv_cp.worker_job.commit_run_lifecycle_transition",
+            side_effect=[RuntimeError("stage artifact store unavailable"), {}],
+        ) as commit_transition, \
+        patch("fitcv_cp.worker_job.update_run_checkpoint") as update_checkpoint, \
+        patch("fitcv_cp.worker_job.update_run_stage_transition_artifacts"):
         execute_pipeline_run(
             run_id="run-checkpoint-persistence-failure",
             jobs_path="data/sample_jobs.json",
             config_path=".env.yaml",
         )
 
-    failed_calls = [
-        call for call in update_status.call_args_list
-        if len(call.args) >= 2 and call.args[1] == RunStatus.FAILED
-    ]
-    assert failed_calls
-    assert failed_calls[-1].kwargs["error_stage"] == "ranking"
-    assert failed_calls[-1].kwargs["error_message"] == "checkpoint_persistence_failed"
-    assert not any(
-        len(call.args) >= 2 and call.args[1] == RunStatus.AWAITING_CONTINUE
-        for call in update_status.call_args_list
-    )
-    assert update_checkpoint.call_args.kwargs["checkpoint_status"] == "failed"
+    failed_transition = commit_transition.call_args.kwargs
+    assert failed_transition["status"] == RunStatus.FAILED
+    assert failed_transition["error_stage"] == "ranking"
+    assert failed_transition["error_message"] == "checkpoint_persistence_failed"
+    assert failed_transition["checkpoint"]["checkpoint_status"] == "failed"
 
 
 def test_worker_preserves_success_for_complete_valid_zero_work():
@@ -426,14 +424,12 @@ def test_worker_preserves_success_for_complete_valid_zero_work():
     with patch("fitcv_cp.worker_job.run_pipeline", return_value=summary), \
         patch("fitcv_cp.worker_job._get_bq", return_value=client), \
         patch("fitcv_cp.worker_job.get_run", return_value=mock_run), \
-        patch("fitcv_cp.worker_job.update_run_status") as update_status:
+        patch("fitcv_cp.worker_job.update_run_status"), \
+        patch("fitcv_cp.worker_job.commit_run_lifecycle_transition") as commit_transition:
         execute_pipeline_run(
             run_id="run-zero-work",
             jobs_path="data/sample_jobs.json",
             config_path=".env.yaml",
         )
 
-    assert any(
-        len(call.args) >= 2 and call.args[1] == RunStatus.SUCCEEDED
-        for call in update_status.call_args_list
-    )
+    assert commit_transition.call_args.kwargs["status"] == RunStatus.SUCCEEDED

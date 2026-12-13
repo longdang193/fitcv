@@ -9533,7 +9533,9 @@ def test_review_finalize_replaces_same_artifact_identity_in_sqlite(tmp_path, mon
 
     from fitcv_cp.app import _finalize_review_draft_as_cv_artifact
 
-    monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(tmp_path / "fitcv.sqlite3"))
+    db_path = tmp_path / "fitcv.sqlite3"
+    monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(db_path))
+    sqlite_store.ensure_control_plane_database(db_path, tmp_path / "missing-profile.yaml")
     monkeypatch.setattr("fitcv_cp.app.render_cv_native_acceptance", lambda *_args, **_kwargs: _native_one_page_render_acceptance())
     run = PipelineRun(
         run_id="run-review-approve-sqlite",
@@ -19305,7 +19307,7 @@ def test_company_catalog_track_duplicate_and_persistence_failure() -> None:
                     def commit(self) -> None:
                         nonlocal commit_calls
                         commit_calls += 1
-                        if commit_calls == 2:
+                        if commit_calls == 1:
                             raise sqlite3.OperationalError("injected commit failure")
                         self.connection.commit()
 

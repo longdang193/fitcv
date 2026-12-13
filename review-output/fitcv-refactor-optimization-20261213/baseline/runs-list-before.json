@@ -1,0 +1,34 @@
+{
+  "schema_version": "runs_list_benchmark_v2",
+  "query": "fitcv_cp.sqlite_store.query_runs(view='active', page=2, page_size=20)",
+  "sizes": [
+    {
+      "size": 100,
+      "sql_statements": 103,
+      "rows_read": null,
+      "rows_returned": 20,
+      "progress_callbacks": 7,
+      "latency_ms": {
+        "p50": 7.416499999635562,
+        "p95": 7.73380000009638
+      },
+      "response_equal": true,
+      "rows_read_note": "stdlib sqlite3 exposes no exact row-visit counter; query path is production query_runs"
+    },
+    {
+      "size": 1000,
+      "sql_statements": 103,
+      "rows_read": null,
+      "rows_returned": 20,
+      "progress_callbacks": 19,
+      "latency_ms": {
+        "p50": 6.902299999637762,
+        "p95": 7.148499999857449
+      },
+      "response_equal": true,
+      "rows_read_note": "stdlib sqlite3 exposes no exact row-visit counter; query path is production query_runs"
+    }
+  ],
+  "warmup_iterations": 1,
+  "measured_iterations": 3
+}

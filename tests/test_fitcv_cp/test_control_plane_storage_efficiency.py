@@ -1,0 +1,462 @@
+from __future__ import annotations
+
+import ast
+import datetime
+import json
+import sqlite3
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+import pytest
+
+from fitcv_cp import sqlite_store
+from fitcv_cp.app import create_app
+from fitcv_cp.models import PipelineRun, RunStatus, build_process_event
+
+
+DDL_PREFIXES = ("CREATE ", "ALTER ", "DROP ", "PRAGMA USER_VERSION =")
+
+
+def _configure_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    db_path = tmp_path / "control-plane.db"
+    profile_path = tmp_path / "candidate-profile.yaml"
+    profile_path.write_text("name: Test Candidate\n", encoding="utf-8")
+    monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(db_path))
+    monkeypatch.setenv("FITCV_CANDIDATE_PROFILE_PATH", str(profile_path))
+    sqlite_store.ensure_control_plane_database(db_path, profile_path)
+    return db_path
+
+
+def _make_run(
+    run_id: str,
+    *,
+    status: RunStatus = RunStatus.QUEUED,
+    archived_at: datetime.datetime | None = None,
+    large_compat_pad: str = "",
+) -> PipelineRun:
+    now = datetime.datetime(2026, 4, 1, 12, 0, tzinfo=datetime.timezone.utc)
+    return PipelineRun(
+        run_id=run_id,
+        run_name=f"Run {run_id}",
+        status=status,
+        created_at=now,
+        triggered_by="tester",
+        trigger_source="test",
+        jobs_path="jobs.json",
+        config_path="config.yaml",
+        archived_at=archived_at,
+        jobs_input_json=json.dumps([{"title": "Backend Engineer", "job_url": f"https://example.com/{run_id}"}]),
+        settings_used_json=json.dumps({"pad": large_compat_pad}) if large_compat_pad else json.dumps({"mode": "strict"}),
+        cv_generation_debug_json=json.dumps({"debug_pad": large_compat_pad}) if large_compat_pad else None,
+        synonym_proposals_json=json.dumps({"proposals": [{"term": "py", "canonical": "python"}]}),
+        effective_settings_json=json.dumps({"limit": 10}),
+        stage_transition_artifacts_json=json.dumps({"stages": {"enrichment": {"status": "completed"}}}),
+        total_jobs=2,
+        passed_filter=1,
+        rejected_jobs=1,
+        cvs_generated=0,
+    )
+
+
+def _trace_statements(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    statements: list[str] = []
+    original_connect = sqlite_store.sqlite3.connect
+
+    def traced_connect(*args: object, **kwargs: object) -> sqlite3.Connection:
+        conn = original_connect(*args, **kwargs)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(sqlite_store.sqlite3, "connect", traced_connect)
+    return statements
+
+
+def test_sqlite_store_has_no_shadowed_top_level_definitions() -> None:
+    source = Path(sqlite_store.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    seen: dict[str, list[int]] = {}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            seen.setdefault(node.name, []).append(node.lineno)
+    duplicates = {name: lines for name, lines in seen.items() if len(lines) > 1}
+    assert duplicates == {}
+
+
+def test_routine_process_events_and_cv_reuse_lookup_execute_zero_ddl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = _configure_db(tmp_path, monkeypatch)
+    run = _make_run("run-zero-ddl", status=RunStatus.RUNNING)
+    sqlite_store.insert_run(run)
+
+    statements = _trace_statements(monkeypatch)
+
+    event = build_process_event(
+        process_type="pipeline",
+        process_id=run.run_id,
+        operation="stage_start",
+        state="started",
+        level="info",
+        message="Started stage",
+    )
+    sqlite_store.append_process_event(event)
+    sqlite_store.record_process_event_delivery(
+        event.event_id,
+        "ui",
+        "pending",
+    )
+    sqlite_store.claim_process_event_deliveries(sink="ui", worker_id="worker-1", limit=10)
+    reusable = sqlite_store.lookup_reusable_cv_versions(["missing-fingerprint"])
+    assert reusable == {}
+    sqlite_store.update_run_checkpoint(
+        run.run_id,
+        checkpoint_status="running",
+        next_stage="scoring",
+        last_completed_stage="filtering",
+        completed_stages=["enrichment", "filtering"],
+        checkpoint_payload_json=json.dumps({"stage": "filtering"}),
+    )
+    sqlite_store.update_run_status(run.run_id, RunStatus.RUNNING, progress_completed=2, progress_total=5)
+    sqlite_store.persist_pipeline_snapshot(
+        run.run_id,
+        {"total_jobs": 2, "passed_filter": 1, "rejected_jobs": 1, "completed_stages": ["filtering"]},
+        run_status=RunStatus.RUNNING,
+        snapshot_at=datetime.datetime(2026, 4, 1, 12, 5, tzinfo=datetime.timezone.utc),
+    )
+
+    upper = [stmt.lstrip().upper() for stmt in statements]
+    assert not any(stmt.startswith(DDL_PREFIXES) for stmt in upper)
+    assert db_path.exists()
+
+
+def test_lookup_reusable_cv_versions_tolerates_unbootstrapped_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "missing.db"
+    monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(db_path))
+    assert sqlite_store.lookup_reusable_cv_versions(["abc"]) == {}
+    assert not db_path.exists()
+
+    empty_db = tmp_path / "empty.db"
+    sqlite3.connect(empty_db).close()
+    monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(empty_db))
+    assert sqlite_store.lookup_reusable_cv_versions(["abc"]) == {}
+
+
+def test_lightweight_run_summaries_and_active_checks_avoid_compatibility_payloads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure_db(tmp_path, monkeypatch)
+    pad = "X" * 2048
+    active_run = _make_run("run-summary-active", status=RunStatus.AWAITING_CONTINUE, large_compat_pad=pad)
+    done_run = _make_run("run-summary-done", status=RunStatus.SUCCEEDED, large_compat_pad=pad)
+    archived_run = _make_run(
+        "run-summary-archived",
+        status=RunStatus.FAILED,
+        archived_at=datetime.datetime(2026, 4, 2, 12, 0, tzinfo=datetime.timezone.utc),
+        large_compat_pad=pad,
+    )
+    for item in (active_run, done_run, archived_run):
+        sqlite_store.insert_run(item)
+
+    statements = _trace_statements(monkeypatch)
+    assert sqlite_store.has_active_runs() is True
+    assert sqlite_store.list_active_run_ids() == ["run-summary-active"]
+    assert sqlite_store.list_active_run_ids(include_archived=True) == ["run-summary-active"]
+
+    summary = sqlite_store.get_run_summary("run-summary-active")
+    assert summary is not None
+    assert summary["run_id"] == "run-summary-active"
+    assert summary["backend_status"] == RunStatus.AWAITING_CONTINUE.value
+    assert summary["counts"]["total"] == 1
+
+    summaries = sqlite_store.list_run_summaries(limit=10)
+    assert {item["run_id"] for item in summaries} == {"run-summary-active", "run-summary-done"}
+
+    compat_omitted = sqlite_store.list_runs(limit=10, include_compatibility=False)
+    assert all(item.cv_generation_debug_json is None for item in compat_omitted)
+    assert all(item.stage_transition_artifacts_json is None for item in compat_omitted)
+
+    select_queries = [stmt for stmt in statements if "FROM pipeline_runs" in stmt]
+    assert select_queries
+    assert all("compatibility_json" not in stmt for stmt in select_queries)
+
+    full_runs = sqlite_store.list_runs(limit=10, include_compatibility=True)
+    by_id = {item.run_id: item for item in full_runs}
+    assert json.loads(by_id["run-summary-active"].cv_generation_debug_json or "{}")["debug_pad"] == pad
+    assert sqlite_store.get_run("run-summary-active").synonym_proposals_json is not None
+
+
+def test_events_endpoint_skips_delivery_and_conflict_row_hydration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure_db(tmp_path, monkeypatch)
+    run = _make_run("run-bounded-events", status=RunStatus.RUNNING)
+    sqlite_store.insert_run(run)
+
+    events = [
+        build_process_event(
+            process_type="pipeline",
+            process_id=run.run_id,
+            operation=f"op_{idx}",
+            state="succeeded",
+            level="info",
+            message=f"Event {idx}",
+            recorded_at=datetime.datetime(2026, 4, 1, 12, 0, idx, tzinfo=datetime.timezone.utc),
+        )
+        for idx in range(3)
+    ]
+    for ev in events:
+        sqlite_store.append_process_event(ev)
+        sqlite_store.record_process_event_delivery(ev.event_id, "ui", "pending")
+
+    journal_dir = sqlite_store._process_event_journal_dir("pipeline", run.run_id)
+    conflict_dir = journal_dir / "_conflicts"
+    journal_dir.mkdir(parents=True, exist_ok=True)
+    conflict_dir.mkdir(parents=True, exist_ok=True)
+    unrecovered = build_process_event(
+        process_type="pipeline",
+        process_id=run.run_id,
+        operation="op_pending",
+        state="started",
+        level="info",
+        message="Unrecovered journal event",
+        recorded_at=datetime.datetime(2026, 4, 1, 12, 1, tzinfo=datetime.timezone.utc),
+    )
+    sqlite_store._write_process_event_journal(unrecovered)
+    (conflict_dir / "conflict.json").write_text(
+        json.dumps(
+            {
+                "conflict_id": "conf-1",
+                "process_type": "pipeline",
+                "process_id": run.run_id,
+                "event_id": unrecovered.event_id,
+                "reason": "fingerprint_mismatch",
+                "evidence_json": "{}",
+                "recorded_at": "2026-04-01T12:01:00+00:00",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Direct store call still preserves default full compatibility shape.
+    full = sqlite_store.get_process_events("pipeline", run.run_id, limit=2)
+    assert full["deliveries"]
+    assert len(full["integrity_conflicts"]) == 1
+    assert full["integrity_conflict_count"] == 1
+    assert full["pending_recovery_count"] == 1
+    assert full["total_count"] == 4
+
+    statements = _trace_statements(monkeypatch)
+    app = create_app(redis_url="redis://localhost:6379/0")
+    client = TestClient(app)
+    resp = client.get(f"/runs/{run.run_id}/events", params={"limit": 2, "direction": "before"})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert len(body["data"]) == 2
+    assert body["meta"]["total_count"] == 4
+    assert body["meta"]["pending_recovery_count"] == 1
+    assert body["meta"]["integrity_conflicts"] == 1
+    assert body["meta"]["has_more_before"] is True
+    assert body["meta"]["before_cursor"] is not None
+
+    assert not any("process_event_deliveries" in stmt for stmt in statements)
+    assert any("COUNT(*) FROM process_event_integrity_conflicts" in stmt for stmt in statements)
+    assert not any(
+        "SELECT * FROM process_event_integrity_conflicts" in stmt for stmt in statements
+    )
+
+
+def test_recover_all_process_event_journals_ignores_disappearing_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure_db(tmp_path, monkeypatch)
+    valid = build_process_event(
+        process_type="pipeline",
+        process_id="run-recover-vanish",
+        operation="stage_done",
+        state="succeeded",
+        level="info",
+        message="Recovered",
+    )
+    sqlite_store._write_process_event_journal(valid)
+
+    racing = build_process_event(
+        process_type="pipeline",
+        process_id="run-vanishing-midscan",
+        operation="stage_done",
+        state="succeeded",
+        level="info",
+        message="Disappears mid-scan",
+    )
+    sqlite_store._write_process_event_journal(racing)
+    racing_path = sqlite_store._process_event_journal_file(racing)
+
+    original_read_text = Path.read_text
+
+    def racing_read_text(self: Path, *args: object, **kwargs: object) -> str:
+        if self == racing_path:
+            raise FileNotFoundError(self)
+        return original_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", racing_read_text)
+
+    summary = sqlite_store.recover_all_process_event_journals()
+    assert summary["recovered"] >= 1
+    recovered = sqlite_store.get_process_events("pipeline", "run-recover-vanish")
+    assert [item.event_id for item in recovered["events"]] == [valid.event_id]
+
+
+def test_narrow_lifecycle_writes_preserve_compatibility_json_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = _configure_db(tmp_path, monkeypatch)
+    run = _make_run("run-narrow-writes", status=RunStatus.QUEUED)
+    run.results_export_json = json.dumps({"csv": "preserved"})
+    sqlite_store.insert_run(run)
+
+    statements = _trace_statements(monkeypatch)
+    assert sqlite_store.update_run_queue_job_id(
+        run.run_id, "rq-1", orchestration_backend="rq", orchestration_run_id="rq-1"
+    )["persistence_status"] == "persisted"
+    assert sqlite_store.update_run_orchestration_binding(
+        run.run_id, queue_job_id="rq-2", orchestration_backend="prefect", orchestration_run_id="pf-2"
+    )["persistence_status"] == "persisted"
+    assert sqlite_store.update_run_status(
+        run.run_id, RunStatus.RUNNING, progress_completed=1, progress_total=5
+    )["persistence_status"] == "persisted"
+    assert sqlite_store.update_run_cv_generation_debug(
+        run.run_id, json.dumps({"generated_count": 2})
+    )["persistence_status"] == "persisted"
+    assert sqlite_store.update_run_checkpoint(
+        run.run_id,
+        checkpoint_status="running",
+        next_stage="cv-generation",
+        last_completed_stage="scoring",
+        completed_stages=["enrichment", "filtering", "scoring"],
+        checkpoint_payload_json=json.dumps({"phase": "cv"}),
+    )["persistence_status"] == "persisted"
+    assert sqlite_store.update_run_status(
+        run.run_id, RunStatus.SUCCEEDED, progress_completed=5, progress_total=5
+    )["persistence_status"] == "persisted"
+    sqlite_store.archive_run(run.run_id, "admin")
+    assert sqlite_store.get_run_summary(run.run_id)["archived_at"] is not None
+    sqlite_store.unarchive_run(run.run_id)
+    assert sqlite_store.get_run_summary(run.run_id)["archived_at"] is None
+
+    pipeline_updates = [
+        stmt for stmt in statements if stmt.lstrip().upper().startswith("UPDATE PIPELINE_RUNS")
+    ]
+    assert pipeline_updates
+    # Verify status, queue binding, archive, and unarchive SQL statements never rewrote compatibility_json.
+    non_compat_updates = [
+        stmt for stmt in pipeline_updates if "SET compatibility_json" not in stmt
+    ]
+    assert len(non_compat_updates) >= 5
+
+    loaded = sqlite_store.get_run(run.run_id)
+    assert loaded.queue_job_id == "rq-2"
+    assert loaded.orchestration_backend == "prefect"
+    assert json.loads(loaded.results_export_json or "{}") == {"csv": "preserved"}
+    assert json.loads(loaded.cv_generation_debug_json or "{}") == {"generated_count": 2}
+    assert json.loads(loaded.synonym_proposals_json or "{}")["proposals"][0]["canonical"] == "python"
+    assert json.loads(loaded.checkpoint_payload_json or "{}") == {"phase": "cv"}
+    assert db_path.exists()
+
+
+def test_commit_run_lifecycle_transition_is_atomic_and_batches_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure_db(tmp_path, monkeypatch)
+    run = _make_run("run-atomic-transition", status=RunStatus.RUNNING)
+    sqlite_store.create_run_bundle(
+        run,
+        input_resource={
+            "original_filename": "jobs.json",
+            "media_type": "application/json",
+            "byte_length": len(run.jobs_input_json or ""),
+            "sha256": "abc",
+            "jobs_snapshot_json": run.jobs_input_json or "[]",
+            "jobs_manifest_json": "{}",
+            "candidate_profile_name": "Test Candidate",
+            "candidate_profile_json": "{}",
+            "settings_revision": "rev-1",
+            "settings_snapshot_json": run.settings_used_json or "{}",
+        },
+        jobs=[
+            {"title": "Backend Engineer", "company": "Acme", "job_url": "https://example.com/1"},
+            {"title": "Platform Engineer", "company": "Beta", "job_url": "https://example.com/2"},
+        ],
+    )
+
+    ev = build_process_event(
+        process_type="pipeline",
+        process_id=run.run_id,
+        operation="run_awaiting_continue",
+        state="succeeded",
+        level="info",
+        message="Awaiting operator decision",
+    )
+    res = sqlite_store.commit_run_lifecycle_transition(
+        run.run_id,
+        status=RunStatus.AWAITING_CONTINUE,
+        progress_completed=3,
+        progress_total=5,
+        snapshot_summary={
+            "total_jobs": 2,
+            "passed_filter": 1,
+            "rejected_jobs": 1,
+            "completed_stages": ["enrichment", "screening", "shortlisting", "ranking"],
+            "export_results": [
+                {
+                    "job_outcome": {"job_key": "input:0", "stage": "ranking", "outcome": "accepted"},
+                    "pipeline_status": "passed",
+                },
+                {
+                    "job_outcome": {"job_key": "input:1", "stage": "ranking", "outcome": "rejected"},
+                    "pipeline_status": "rejected",
+                },
+            ],
+        },
+        checkpoint={
+            "checkpoint_status": "awaiting_continue",
+            "next_stage": "cv-generation",
+            "last_completed_stage": "ranking",
+            "checkpoint_payload_json": json.dumps({"phase": "paused"}),
+        },
+        event=ev,
+    )
+    assert res["persistence_status"] == "persisted"
+
+    detail = sqlite_store.get_run_detail(run.run_id)
+    assert detail is not None
+    assert detail["backend_status"] == RunStatus.AWAITING_CONTINUE.value
+    assert detail["counts"]["total"] == 2
+    assert detail["counts"]["passed"] == 1
+    assert detail["counts"]["rejected"] == 1
+    assert any(item.event_id == ev.event_id for item in sqlite_store.get_events(run.run_id))
+
+    # Failure during the same transaction must roll back prior writes (event / snapshot / status).
+    monkeypatch.setattr(
+        sqlite_store,
+        "_apply_run_checkpoint_in_conn",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("injected checkpoint failure")),
+    )
+    bad_ev = build_process_event(
+        process_type="pipeline",
+        process_id=run.run_id,
+        operation="should_rollback",
+        state="failed",
+        level="error",
+        message="Must not commit",
+    )
+    with pytest.raises(RuntimeError, match="injected checkpoint failure"):
+        sqlite_store.commit_run_lifecycle_transition(
+            run.run_id,
+            status=RunStatus.SUCCEEDED,
+            checkpoint={"next_stage": "cv-generation"},
+            event=bad_ev,
+        )
+
+    assert sqlite_store.get_run_summary(run.run_id)["backend_status"] == RunStatus.AWAITING_CONTINUE.value
+    assert not any(item.event_id == bad_ev.event_id for item in sqlite_store.get_events(run.run_id))

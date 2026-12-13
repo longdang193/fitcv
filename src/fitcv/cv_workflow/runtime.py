@@ -129,6 +129,7 @@ def _invoke_agent(
     prompt_resources: dict[str, str] | None = None,
     adapter: Any = None,
     checkpointer: Any = None,
+    transport_pool: Any = None,
 ) -> dict[str, Any]:
     from fitcv.llm_runtime import (
         LlmAdapterResponse,
@@ -184,6 +185,7 @@ def _invoke_agent(
             runtime_config=config,
         ),
         retry_policy=dict((config.get("runtime_inputs") or {}).get("system_settings_snapshot") or {}),
+        transport_pool=transport_pool,
     )
     if result.status != "succeeded":
         failure = result.failure
@@ -333,14 +335,20 @@ def _append_validator_feedback(markdown: str, result: dict[str, Any]) -> str:
 def build_runtime_workflow(
     config: dict[str, Any], *, adapter: Any = None, artifact_dir: Path | None = None,
     input_fingerprint: str = "", attempt_id: str = "", checkpointer: Any = None,
+    transport_pool: Any = None,
 ):
+    from fitcv.llm_runtime import get_llm_transport_pool
+
+    transport_pool = transport_pool or get_llm_transport_pool()
     prompt_resources = _shared_cv_prompt_resources()
 
     def researcher(state: dict[str, Any]) -> dict[str, Any]:
         try:
             value = _invoke_agent(
                 "cv_workflow.research.v1", state, config, structured=False,
-                prompt_resources=prompt_resources, adapter=adapter
+                prompt_resources=prompt_resources,
+                adapter=adapter,
+                transport_pool=transport_pool,
             )
             review = str(value.get("text") or "").strip()
             if not review:
@@ -362,7 +370,9 @@ def build_runtime_workflow(
     def composer(state: dict[str, Any]) -> str:
         value = _invoke_agent(
             "cv_workflow.compose.v1", state, config, structured=False,
-            prompt_resources=prompt_resources, adapter=adapter
+            prompt_resources=prompt_resources,
+            adapter=adapter,
+            transport_pool=transport_pool,
         )
         markdown = str(value.get("text") or "").strip()
         if artifact_dir is not None and markdown:
@@ -380,7 +390,9 @@ def build_runtime_workflow(
     def validator(state: dict[str, Any]) -> dict[str, Any]:
         result = _invoke_agent(
             "cv_workflow.validate.v1", state, config, structured=True,
-            prompt_resources=prompt_resources, adapter=adapter
+            prompt_resources=prompt_resources,
+            adapter=adapter,
+            transport_pool=transport_pool,
         )
         if str(result.get("verdict") or "").strip().upper() == "PASS":
             result = {**result, "corrections": []}
@@ -452,6 +464,7 @@ def run_cv_workflow(
     adapter: Any = None,
     checkpointer: Any = None,
     force_regenerate: bool = False,
+    transport_pool: Any = None,
 ) -> dict[str, Any]:
     """Run isolated workflow, persisting Markdown and PDF outcome beside its manifest."""
     from fitcv.cv_generator import render_cv_native_acceptance
@@ -589,10 +602,14 @@ def run_cv_workflow(
         _persist_round_draft(
             destination, fingerprint, attempt_id, state["revision_count"], state["cv_markdown"]
         )
+    from fitcv.llm_runtime import get_llm_transport_pool
+
+    transport_pool = transport_pool or get_llm_transport_pool()
     try:
         graph = build_runtime_workflow(
             config, adapter=adapter, artifact_dir=destination,
             input_fingerprint=fingerprint, attempt_id=attempt_id, checkpointer=checkpointer,
+            transport_pool=transport_pool,
         )
         result = graph.invoke(state, config={"configurable": {"thread_id": fingerprint}})
     except (CvWorkflowTechnicalError, ValueError, TypeError) as exc:
