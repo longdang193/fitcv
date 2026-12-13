@@ -39,12 +39,20 @@ The system SHALL provide enough request metadata to correlate a failed page load
 - **WHEN** a page read fails
 - **THEN** diagnostic evidence identifies the route, outcome class, timestamp, and correlation identifier while omitting private request and response content
 
+#### Scenario: The browser rejects a request before response headers arrive
+- **WHEN** the browser or Vite proxy rejects a navigation request before the backend response can provide headers
+- **THEN** the browser, Vite proxy, and backend use the same validated request ID where each layer observes the request, while logs omit query values and raw error messages
+
 ### Requirement: Packaged application readiness precedes URL publication
 The system SHALL NOT publish or open the packaged application URL until the backend is accepting HTTP requests on its bound socket.
 
 #### Scenario: The socket is bound before the backend is ready
 - **WHEN** packaged startup has bound a listener but application startup has not completed
 - **THEN** runtime URL metadata remains unpublished and the browser is not opened until an HTTP readiness check succeeds
+
+#### Scenario: Packaged startup never becomes ready
+- **WHEN** application startup fails or the readiness timeout expires
+- **THEN** the launcher leaves the runtime URL unpublished, does not open the browser, and exits with a failure status
 
 ### Requirement: Development shutdown targets only the application-owned listener
 The system SHALL verify listener ownership before terminating a development server and SHALL use graceful shutdown before any forced termination.
@@ -56,3 +64,7 @@ The system SHALL verify listener ownership before terminating a development serv
 #### Scenario: The FitCV server is shutting down
 - **WHEN** a stop is requested for a listener verified as owned by this FitCV instance
 - **THEN** the server receives graceful shutdown and forced termination is considered only after a bounded wait and renewed ownership verification
+
+#### Scenario: A similarly named checkout owns the listener
+- **WHEN** the listener command line names a sibling checkout whose path shares this checkout's prefix
+- **THEN** ownership verification rejects it unless the exact Vite entry point or exact tracked backend launcher chain matches this checkout

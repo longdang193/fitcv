@@ -11,7 +11,6 @@ $webScript = Join-Path $root "start_web.ps1"
 $bootstrapPath = Join-Path $env:APPDATA "FitCV\bootstrap.json"
 $backend = $null
 $frontend = $null
-$repoRoot = [regex]::Escape($root)
 $apiOrigin = $null
 
 function Test-PortAvailable([int]$Port) {
@@ -21,17 +20,20 @@ function Test-PortAvailable([int]$Port) {
 function Test-FitCVProcessOwnership([int]$ProcessId) {
     $process = Get-CimInstance Win32_Process -Filter "ProcessId = $ProcessId" -ErrorAction SilentlyContinue
     if ($null -eq $process -or [string]::IsNullOrWhiteSpace($process.CommandLine)) { return $false }
-    $isBackendCommand = $process.CommandLine -match '-m\s+uvicorn\s+fitcv_cp\.main:app'
-    $expectedPython = [IO.Path]::GetFullPath((Join-Path $root ".venv\Scripts\python.exe"))
-    $isRepoPython = -not [string]::IsNullOrWhiteSpace([string]$process.ExecutablePath) -and
-        [string]::Equals(
-            [IO.Path]::GetFullPath([string]$process.ExecutablePath),
-            $expectedPython,
-            [StringComparison]::OrdinalIgnoreCase
-        )
-    if ($isBackendCommand -and $isRepoPython) { return $true }
-    return ($process.CommandLine -match $repoRoot) -and
-        ($process.CommandLine -match 'vite\.js|start_web\.ps1|start_fitcv_dev\.ps1')
+    $parent = Get-CimInstance Win32_Process -Filter "ProcessId = $($process.ParentProcessId)" -ErrorAction SilentlyContinue
+    $parentCommand = if ($parent) { [string]$parent.CommandLine } else { "" }
+    $backendLauncher = Join-Path $root "start_web.ps1"
+    $expectedViteEntrypoint = Join-Path $frontendRoot "node_modules\vite\bin\vite.js"
+    $backendCommand = $process.CommandLine -match '-m\s+fitcv_cp\.dev_server(?:\s|$)'
+    $startedByBackendLauncher = Test-CommandLineHasExactPath $parentCommand $backendLauncher
+    $isViteCommand = Test-CommandLineHasExactPath $process.CommandLine $expectedViteEntrypoint
+    return ($backendCommand -and $startedByBackendLauncher) -or $isViteCommand
+}
+
+function Test-CommandLineHasExactPath([string]$CommandLine, [string]$Path) {
+    if ([string]::IsNullOrWhiteSpace($CommandLine) -or [string]::IsNullOrWhiteSpace($Path)) { return $false }
+    $quotedPath = '"{0}"' -f [IO.Path]::GetFullPath($Path)
+    return $CommandLine.IndexOf($quotedPath, [StringComparison]::OrdinalIgnoreCase) -ge 0
 }
 
 function Test-FitCVListenerOwnership([int]$Port) {
@@ -46,7 +48,7 @@ function Test-FitCVListenerOwnership([int]$Port) {
 function Test-FitCVBackendProcess([int]$ProcessId) {
     $process = Get-CimInstance Win32_Process -Filter "ProcessId = $ProcessId" -ErrorAction SilentlyContinue
     return $null -ne $process -and
-        $process.CommandLine -match '-m\s+uvicorn\s+fitcv_cp\.main:app' -and
+        $process.CommandLine -match '-m\s+fitcv_cp\.dev_server(?:\s|$)' -and
         (Test-FitCVProcessOwnership $ProcessId)
 }
 
@@ -130,7 +132,7 @@ try {
         "-ExecutionPolicy",
         "Bypass",
         "-File",
-        $webScript,
+        ('"{0}"' -f $webScript),
         "-Port",
         $backendPort
     ) -WorkingDirectory $root -WindowStyle Hidden -PassThru
@@ -159,7 +161,7 @@ try {
     }
 
     $frontend = Start-Process -FilePath "node.exe" -ArgumentList @(
-        (Join-Path $frontendRoot "node_modules\vite\bin\vite.js"),
+        ('"{0}"' -f $expectedViteEntrypoint),
         "--host",
         $hostName,
         "--port",

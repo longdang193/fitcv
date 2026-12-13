@@ -7,7 +7,7 @@ if ($ShutdownTimeoutSeconds -lt 1 -or $ShutdownTimeoutSeconds -gt 30) {
     throw "ShutdownTimeoutSeconds must be between 1 and 30."
 }
 $root = (Resolve-Path $PSScriptRoot).Path
-$repoRoot = [regex]::Escape($root)
+$frontendRoot = Join-Path $root "frontend"
 $configPath = Join-Path $root "config\dev-server.json"
 $config = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
 $ports = @([int]$config.backendPort, [int]$config.frontendPort) | Select-Object -Unique
@@ -20,23 +20,31 @@ function Get-FitCVProcess([int]$ProcessId) {
 function Test-FitCVProcessOwnership([int]$ProcessId) {
     $process = Get-FitCVProcess $ProcessId
     if ($null -eq $process -or [string]::IsNullOrWhiteSpace($process.CommandLine)) { return $false }
-    $isBackendCommand = $process.CommandLine -match '-m\s+uvicorn\s+fitcv_cp\.main:app'
-    $expectedPython = [IO.Path]::GetFullPath((Join-Path $root ".venv\Scripts\python.exe"))
-    $isRepoPython = -not [string]::IsNullOrWhiteSpace([string]$process.ExecutablePath) -and
-        [string]::Equals(
-            [IO.Path]::GetFullPath([string]$process.ExecutablePath),
-            $expectedPython,
-            [StringComparison]::OrdinalIgnoreCase
-        )
-    if ($isBackendCommand -and $isRepoPython) { return $true }
-    return ($process.CommandLine -match $repoRoot) -and
-        ($process.CommandLine -match 'vite\.js|start_web\.ps1|start_fitcv_dev\.ps1|SimpleWorker|fitcv_cp\.queue|rq worker')
+    $parent = Get-FitCVProcess ([int]$process.ParentProcessId)
+    $parentCommand = if ($parent) { [string]$parent.CommandLine } else { "" }
+    $backendLauncher = Join-Path $root "start_web.ps1"
+    $workerLauncher = Join-Path $root "start_worker.ps1"
+    $expectedViteEntrypoint = Join-Path $frontendRoot "node_modules\vite\bin\vite.js"
+    $backendCommand = $process.CommandLine -match '-m\s+fitcv_cp\.dev_server(?:\s|$)'
+    $workerCommand = $process.CommandLine -match 'SimpleWorker|fitcv_cp\.queue|rq worker'
+    $startedByBackendLauncher = Test-CommandLineHasExactPath $parentCommand $backendLauncher
+    $startedByWorkerLauncher = Test-CommandLineHasExactPath $parentCommand $workerLauncher
+    $isViteCommand = Test-CommandLineHasExactPath $process.CommandLine $expectedViteEntrypoint
+    return ($backendCommand -and $startedByBackendLauncher) -or
+        ($workerCommand -and ($startedByWorkerLauncher -or (Test-CommandLineHasExactPath $process.CommandLine $workerLauncher))) -or
+        $isViteCommand
+}
+
+function Test-CommandLineHasExactPath([string]$CommandLine, [string]$Path) {
+    if ([string]::IsNullOrWhiteSpace($CommandLine) -or [string]::IsNullOrWhiteSpace($Path)) { return $false }
+    $quotedPath = '"{0}"' -f [IO.Path]::GetFullPath($Path)
+    return $CommandLine.IndexOf($quotedPath, [StringComparison]::OrdinalIgnoreCase) -ge 0
 }
 
 function Test-FitCVBackendProcess([int]$ProcessId) {
     $process = Get-FitCVProcess $ProcessId
     return $null -ne $process -and
-        $process.CommandLine -match '-m\s+uvicorn\s+fitcv_cp\.main:app' -and
+        $process.CommandLine -match '-m\s+fitcv_cp\.dev_server(?:\s|$)' -and
         (Test-FitCVProcessOwnership $ProcessId)
 }
 
@@ -90,8 +98,7 @@ foreach ($port in $ports) {
 
 $repoProcesses = Get-CimInstance Win32_Process |
     Where-Object {
-        $_.CommandLine -match $repoRoot -and
-        $_.CommandLine -match 'fitcv_cp\.main:app|SimpleWorker|fitcv_cp\.queue|rq worker'
+        $_.CommandLine -match '-m\s+fitcv_cp\.dev_server(?:\s|$)|SimpleWorker|fitcv_cp\.queue|rq worker'
     }
 foreach ($process in $repoProcesses) {
     Stop-OwnedProcess ([int]$process.ProcessId)

@@ -71,9 +71,9 @@ def test_stop_script_uses_configured_ports_and_never_kills_unowned_listeners() -
     assert "frontendPort" in stop_script
     assert "Win32_Process" in stop_script
     assert "CommandLine" in stop_script
-    assert "$repoRoot" in stop_script
-    assert "ExecutablePath" in stop_script
-    assert r"-m\s+uvicorn\s+fitcv_cp\.main:app" in stop_script
+    assert "ParentProcessId" in stop_script
+    assert "Test-CommandLineHasExactPath" in stop_script
+    assert r"-m\s+fitcv_cp\.dev_server" in stop_script
     assert "fitcv_cp\\.queue|rq worker" in stop_script
     assert "CloseMainWindow" in stop_script
     assert "WaitForExit" in stop_script
@@ -113,15 +113,28 @@ def test_dev_launcher_tracks_vite_process_directly() -> None:
     assert 'Start-Process -FilePath "npm.cmd"' not in dev_script
 
 
-def test_backend_ownership_accepts_repo_venv_python_with_module_only_command_line() -> None:
+def test_backend_ownership_accepts_repo_launcher_with_venv_or_path_python() -> None:
     dev_script = (REPO_ROOT / "start_fitcv_dev.ps1").read_text(encoding="utf-8")
     stop_script = (REPO_ROOT / "stop_fitcv.ps1").read_text(encoding="utf-8")
 
     for script in (dev_script, stop_script):
-        assert "ExecutablePath" in script
-        assert "StringComparison]::OrdinalIgnoreCase" in script
-        assert r".venv\Scripts\python.exe" in script
-        assert r"-m\s+uvicorn\s+fitcv_cp\.main:app" in script
+        assert "ParentProcessId" in script
+        assert "Test-CommandLineHasExactPath" in script
+        assert r"-m\s+fitcv_cp\.dev_server" in script
+        assert "start_web.ps1" in script
+
+
+def test_dev_launcher_quotes_paths_and_matches_exact_vite_entrypoint() -> None:
+    dev_script = (REPO_ROOT / "start_fitcv_dev.ps1").read_text(encoding="utf-8")
+    stop_script = (REPO_ROOT / "stop_fitcv.ps1").read_text(encoding="utf-8")
+
+    assert '"-File",' in dev_script
+    assert '''('"{0}"' -f $webScript)''' in dev_script
+    assert '''('"{0}"' -f $expectedViteEntrypoint)''' in dev_script
+    for script in (dev_script, stop_script):
+        assert "expectedViteEntrypoint" in script
+        assert "IndexOf($quotedPath, [StringComparison]::OrdinalIgnoreCase)" in script
+        assert "$repoRoot" not in script
 
 
 def test_backend_shutdown_uses_healthz_csrf_cookie_and_leaves_active_work_running() -> None:

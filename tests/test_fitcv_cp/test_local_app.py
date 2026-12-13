@@ -1093,7 +1093,7 @@ def test_first_launch_does_not_publish_metadata_or_open_browser_when_lifespan_fa
     ) as browser_open:
         result = local_app.main([])
 
-    assert result == 0
+    assert result == 1
     write_metadata.assert_not_called()
     browser_open.assert_not_called()
     tray.start.assert_not_called()

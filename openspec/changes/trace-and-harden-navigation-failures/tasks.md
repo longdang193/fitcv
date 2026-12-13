@@ -36,3 +36,13 @@
 - [x] 6.1 Run focused backend, frontend, and launcher-script tests plus project-native verification commands for changed areas; record exact commands and results in the change artifacts.
 - [x] 6.2 Repeat live navigation in development and packaged modes and correlate each request to browser, proxy, backend, and listener-owner evidence; verify each original symptom is either resolved with evidence or remains explicitly unresolved at the last observed failure boundary.
 - [x] 6.3 Run `openspec validate trace-and-harden-navigation-failures --strict --json` and verify all scenarios and implemented behavior agree; record remaining blockers or evidence limitations.
+
+## 7. Resolve independent review findings
+
+- [x] 7.1 Quote the backend launcher and Vite entry point passed through `Start-Process`; verify paths containing spaces remain single arguments.
+- [x] 7.2 Require the exact Vite entry point or exact backend launcher parent chain for listener ownership; verify PATH-resolved Python is accepted and similarly named sibling checkouts are rejected.
+- [x] 7.3 Run the source server through a Uvicorn owner that binds `/local/system/shutdown` to `should_exit`; verify the server exits through the graceful path.
+- [x] 7.4 Stop request-time settings writes from rotating SQLite database, WAL, or SHM files; return a structured retryable storage response for recognized storage errors and verify a live connection remains usable.
+- [x] 7.5 Return a failure status when packaged startup never reaches HTTP readiness; verify metadata and browser launch remain suppressed.
+- [x] 7.6 Generate a safe request ID in the browser, forward it through Vite, retain it on transport errors, and accept it in backend logs/responses; verify logs omit query values and raw error messages.
+- [x] 7.7 Rerun focused backend/frontend tests, PowerShell parsing, and strict OpenSpec validation after the review fixes; record results.

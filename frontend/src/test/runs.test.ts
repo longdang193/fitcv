@@ -83,10 +83,13 @@ describe("runs feature route and api slice", () => {
   });
 
   it("labels rejected fetches as transport failures without assuming a proxy", () => {
-    const diagnostics = buildRunsErrorDiagnostics(new TypeError("Failed to fetch"));
+    const failure = new TypeError("Failed to fetch");
+    Object.defineProperty(failure, "requestId", { value: "a".repeat(32) });
+    const diagnostics = buildRunsErrorDiagnostics(failure);
 
     expect(formatRunsErrorDiagnostics(diagnostics)).toContain("Network / transport failure");
     expect(formatRunsErrorDiagnostics(diagnostics)).not.toContain("proxy");
+    expect(formatRunsErrorDiagnostics(diagnostics)).toContain(`Request ID: ${"a".repeat(32)}`);
   });
 
   it("classifies malformed Runs list payloads as unusable success responses", async () => {

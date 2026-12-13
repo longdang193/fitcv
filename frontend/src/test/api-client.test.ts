@@ -238,4 +238,18 @@ describe("api-client", () => {
     await expect(apiClient.get("/runs/run-1")).rejects.toBe(transportFailure);
     expect(requestFailureFetch).toHaveBeenCalledTimes(1);
   });
+
+  it("sends and retains a safe request ID when fetch is rejected", async () => {
+    const failure = new TypeError("Failed to fetch");
+    const requestFetch = vi.fn().mockRejectedValueOnce(failure);
+    globalThis.fetch = requestFetch;
+
+    await expect(apiClient.get("/runs")).rejects.toBe(failure);
+
+    const requestOptions = requestFetch.mock.calls[0][1] as RequestInit;
+    const headers = requestOptions.headers as Record<string, string>;
+    const requestId = headers["X-Request-ID"];
+    expect(requestId).toMatch(/^[a-f0-9]{32}$/);
+    expect(failure).toHaveProperty("requestId", requestId);
+  });
 });

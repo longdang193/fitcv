@@ -56,6 +56,7 @@ export function formatRunsErrorDiagnostics(diagnostics: RunsErrorDiagnostics): s
   const parts = [kindLabel];
   if (diagnostics.status !== undefined) parts.push(`HTTP ${diagnostics.status}`);
   if (diagnostics.code) parts.push(`Code: ${diagnostics.code}`);
+  if (diagnostics.requestId) parts.push(`Request ID: ${diagnostics.requestId}`);
   parts.push(`Path: ${diagnostics.path}`, `Time: ${diagnostics.occurredAt}`);
   return parts.join(" · ");
 }

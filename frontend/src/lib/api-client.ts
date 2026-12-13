@@ -87,6 +87,14 @@ export function generateIdempotencyKey(): string {
   return `idem_${Math.random().toString(36).slice(2)}_${Date.now().toString(36)}`;
 }
 
+function generateRequestId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  }
+  return Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join("");
+}
+
 export interface ApiResponse<T> {
   data: T;
   status: number;
@@ -203,9 +211,11 @@ export async function apiRequest<T = unknown>(
   const { body, idempotencyKey, ifMatch, ifNoneMatch, filenameTransform: _filenameTransform, headers = {}, ...rest } = options;
 
   const csrf = getCsrfToken();
+  const requestId = generateRequestId();
   const reqHeaders: Record<string, string> = {
     Accept: "application/json",
     ...headers,
+    "X-Request-ID": requestId,
   };
   const acceptHeader = (reqHeaders.Accept || reqHeaders.accept || "").toLowerCase();
   const expectsJson =
@@ -243,8 +253,22 @@ export async function apiRequest<T = unknown>(
     body: finalBody,
   };
 
-  const response = await fetch(path, fetchOptions);
-  return handleResponse<T>(response, expectsJson);
+  try {
+    const response = await fetch(path, fetchOptions);
+    return await handleResponse<T>(response, expectsJson);
+  } catch (error) {
+    if (error instanceof Error && error.name !== "AbortError") {
+      try {
+        Object.defineProperty(error, "requestId", {
+          value: requestId,
+          configurable: true,
+        });
+      } catch {
+        // Preserve the original transport or response error if it is immutable.
+      }
+    }
+    throw error;
+  }
 }
 
 export const apiClient = {

@@ -7689,7 +7689,12 @@ def create_app(
 
     @app.middleware("http")
     async def request_correlation_middleware(request: Request, call_next):
-        request_id = secrets.token_hex(16)
+        candidate = str(request.headers.get("x-request-id") or "").lower()
+        request_id = (
+            candidate
+            if len(candidate) == 32 and all(character in "0123456789abcdef" for character in candidate)
+            else secrets.token_hex(16)
+        )
         request.state.request_id = request_id
         response = await call_next(request)
         response.headers["X-Request-ID"] = request_id
@@ -14303,7 +14308,9 @@ def create_app(
             ) from exc
 
     @app.patch("/settings/pipeline")
-    def patch_pipeline_settings(body: PipelineSettingsPatch, response: Response) -> dict:
+    def patch_pipeline_settings(
+        request: Request, body: PipelineSettingsPatch, response: Response
+    ) -> dict:
         changes = _pipeline_changes(body.changes)
         try:
             mutation_args: dict[str, Any] = {
@@ -14316,6 +14323,10 @@ def create_app(
             resource = _pipeline_settings_resource(active)
             response.headers["ETag"] = f'"{resource["revision"]}"'
             return _data_response(resource)
+        except sqlite3.Error as exc:
+            if _is_recognized_transient_sqlite_error(exc):
+                raise _navigation_storage_unavailable(request, "settings", exc) from exc
+            raise
         except SettingsRevisionConflict as exc:
             raise ApiError(
                 409,
@@ -14341,7 +14352,9 @@ def create_app(
             ) from exc
 
     @app.post("/settings/pipeline/actions/reset")
-    def reset_pipeline_settings(body: PipelineSettingsReset, response: Response) -> dict:
+    def reset_pipeline_settings(
+        request: Request, body: PipelineSettingsReset, response: Response
+    ) -> dict:
         reset_keys = [canonical_settings_key(key) for key in body.keys]
         invalid = sorted(set(reset_keys) - pipeline_owned_keys)
         if invalid:
@@ -14387,6 +14400,10 @@ def create_app(
             resource = _pipeline_settings_resource(active)
             response.headers["ETag"] = f'"{resource["revision"]}"'
             return _data_response(resource)
+        except sqlite3.Error as exc:
+            if _is_recognized_transient_sqlite_error(exc):
+                raise _navigation_storage_unavailable(request, "settings", exc) from exc
+            raise
         except SettingsRevisionConflict as exc:
             raise ApiError(
                 409,

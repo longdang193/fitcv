@@ -112,8 +112,10 @@ with a direct backend request and inspect the Vite proxy log. Packaged mode uses
 the loopback backend directly and does not use Vite.
 
 Runs diagnostics include the path without query values, the observation time,
-and an HTTP status or validated API error code when available. They omit request
-bodies, credentials, and search values. Retry remains an explicit user action;
+an HTTP status or validated API error code when available, and a request ID.
+Vite proxy errors and backend storage-failure logs use that same ID and log only a
+route prefix, method, and safe error class/code. They omit request bodies,
+credentials, and search values. Retry remains an explicit user action;
 the client does not automatically repeat failed or uncertain requests.
 
 ### Run detail

@@ -239,12 +239,14 @@ def _run_server_with_readiness(
     on_ready: Callable[[], None],
     host: str = "127.0.0.1",
     readiness_timeout: float = 30.0,
-) -> None:
+) -> bool:
     """Serve on a prebound listener and publish/open only after HTTP readiness passes."""
     stop_event = threading.Event()
     ready_errors: list[BaseException] = []
+    ready_result = False
 
     def publish_when_ready() -> None:
+        nonlocal ready_result
         try:
             ready = _wait_for_http_ready(
                 host,
@@ -256,6 +258,7 @@ def _run_server_with_readiness(
             if ready:
                 if not stop_event.is_set() and not getattr(server, "should_exit", False):
                     on_ready()
+                    ready_result = True
             elif not stop_event.is_set():
                 logger.error(
                     "FitCV Local server did not become ready on %s:%s%s within %.1fs",
@@ -282,6 +285,7 @@ def _run_server_with_readiness(
         readiness_thread.join(timeout=2.0)
     if ready_errors:
         raise ready_errors[0]
+    return ready_result
 
 
 def _run_recovery(error: Exception) -> int:
@@ -436,7 +440,7 @@ def main(argv: list[str] | None = None) -> int:
         _open_browser(url.rstrip("/") + launch_path)
 
     try:
-        _run_server_with_readiness(
+        ready = _run_server_with_readiness(
             server,
             listener,
             port=port,
@@ -449,7 +453,7 @@ def main(argv: list[str] | None = None) -> int:
         metadata_path.unlink(missing_ok=True)
         get_local_job_executor().shutdown()
         mutex.close()
-    return 0
+    return 0 if ready else 1
 
 
 if __name__ == "__main__":

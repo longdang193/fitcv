@@ -344,9 +344,6 @@ def mutate_settings_atomically(
         except sqlite3.Error as exc:
             if attempt == 1 and _is_locked_sqlite_error(exc):
                 continue
-            if attempt == 1 and _is_recoverable_sqlite_error(exc):
-                _rotate_local_sqlite_family(db_path, reason=str(exc))
-                continue
             raise
     raise RuntimeError("Settings mutation failed")
 
