@@ -487,15 +487,13 @@ def _persist_initial_profile_state(
     startup_warning: dict[str, str] | None,
 ) -> None:
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    conn.execute("DELETE FROM candidate_profile_revisions")
-    conn.execute("DELETE FROM candidate_profiles")
     conn.execute("DELETE FROM startup_warnings WHERE code = 'candidate_profile_setup_required'")
     for row in candidate_profiles:
         profile_json = str(row["profile_json"])
         profile_revision_id = f"{row['candidate_profile_id']}:1"
         conn.execute(
             """
-            INSERT INTO candidate_profiles (
+            INSERT OR IGNORE INTO candidate_profiles (
                 candidate_profile_id, profile_name, original_filename, media_type, byte_length,
                 input_checksum, creation_status, lifecycle, failure_code, failure_message,
                 is_default, sort_order, seed_manifest_revision, created_at, updated_at,
@@ -518,7 +516,7 @@ def _persist_initial_profile_state(
         )
         conn.execute(
             """
-            INSERT INTO candidate_profile_revisions (
+            INSERT OR IGNORE INTO candidate_profile_revisions (
                 profile_revision_id, candidate_profile_id, revision, profile_json,
                 checksum, schema_revision, created_at
             ) VALUES (?, ?, 1, ?, ?, ?, ?)

@@ -8259,3 +8259,52 @@ def test_schema_v9_migrates_to_v10_and_backfills_run_job_query_projections(tmp_p
             os.environ.pop("FITCV_CP_SQLITE_PATH", None)
         else:
             os.environ["FITCV_CP_SQLITE_PATH"] = old_env
+
+
+def test_control_plane_startup_preserves_candidate_profile_referenced_by_run_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile_path = tmp_path / "candidate_profile.yaml"
+    profile_path.write_text(
+        "experiences: []\nskills: []\nprojects: []\nachievements: []\npreferences: {}\n",
+        encoding="utf-8",
+    )
+    database_path = tmp_path / "fitcv.sqlite3"
+    monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(database_path))
+    sqlite_store.initialize_control_plane_database(database_path, profile_path)
+    run = _make_run("run-with-profile-input")
+    sqlite_store.insert_run(run, database_path=database_path)
+
+    with sqlite3.connect(database_path) as connection:
+        profile_id, profile_name, revision_id, revision, checksum, schema_version, profile_json = connection.execute(
+            """SELECT p.candidate_profile_id, p.profile_name, r.profile_revision_id,
+                      r.revision, r.checksum, r.schema_revision, r.profile_json
+               FROM candidate_profiles p
+               JOIN candidate_profile_revisions r USING (candidate_profile_id)
+               WHERE p.is_default = 1"""
+        ).fetchone()
+        connection.execute(
+            """INSERT INTO run_inputs (
+                   run_id, original_filename, media_type, byte_length, sha256,
+                   record_count, jobs_snapshot_json, jobs_manifest_json,
+                   candidate_profile_id, candidate_profile_revision_id,
+                   candidate_profile_revision, candidate_profile_schema_version,
+                   candidate_profile_checksum, candidate_profile_name,
+                   candidate_profile_json, settings_revision, settings_snapshot_json,
+                   created_at
+               ) VALUES (?, 'jobs.json', 'application/json', 2, 'sha256', 0, '[]', '{}',
+                         ?, ?, ?, ?, ?, ?, ?, 'settings', '{}', 'now')""",
+            (
+                run.run_id, profile_id, revision_id, revision, schema_version,
+                checksum, profile_name, profile_json,
+            ),
+        )
+        connection.commit()
+
+    sqlite_store.startup_control_plane_database(database_path, profile_path)
+
+    with sqlite3.connect(database_path) as connection:
+        assert connection.execute(
+            "SELECT candidate_profile_revision_id FROM run_inputs WHERE run_id = ?",
+            (run.run_id,),
+        ).fetchone() == (revision_id,)
