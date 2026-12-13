@@ -49,7 +49,7 @@ export function formatRunsErrorDiagnostics(diagnostics: RunsErrorDiagnostics): s
     diagnostics.kind === "http_error"
       ? "HTTP error response"
       : diagnostics.kind === "network_error"
-      ? "Network / proxy failure"
+      ? "Network / transport failure"
       : diagnostics.kind === "response_error"
       ? "Unexpected server response"
       : "Client error";

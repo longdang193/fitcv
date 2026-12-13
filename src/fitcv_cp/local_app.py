@@ -21,12 +21,14 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 from contextvars import ContextVar
+import http.client
 import json
 import logging
 import os
 import socket
 import sys
 import threading
+import time
 import webbrowser
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
@@ -194,17 +196,111 @@ def build_recovery_app(error: Exception) -> FastAPI:
     application.add_api_route("/local/recovery", recovery, methods=["GET"])
     return application
 
+def _probe_http_ready(host: str, port: int, path: str, *, timeout: float = 0.5) -> bool:
+    connection = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        connection.request("GET", path, headers={"Connection": "close"})
+        response = connection.getresponse()
+        response.read()
+        return 200 <= response.status < 300
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        connection.close()
+
+
+def _wait_for_http_ready(
+    host: str,
+    port: int,
+    path: str,
+    *,
+    stop_event: threading.Event,
+    timeout: float = 30.0,
+    attempt_timeout: float = 0.5,
+    poll_interval: float = 0.05,
+) -> bool:
+    deadline = time.monotonic() + timeout
+    while not stop_event.is_set():
+        if _probe_http_ready(host, port, path, timeout=attempt_timeout):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        stop_event.wait(min(poll_interval, remaining))
+    return False
+
+
+def _run_server_with_readiness(
+    server: object,
+    listener: socket.socket,
+    *,
+    port: int,
+    ready_path: str,
+    on_ready: Callable[[], None],
+    host: str = "127.0.0.1",
+    readiness_timeout: float = 30.0,
+) -> None:
+    """Serve on a prebound listener and publish/open only after HTTP readiness passes."""
+    stop_event = threading.Event()
+    ready_errors: list[BaseException] = []
+
+    def publish_when_ready() -> None:
+        try:
+            ready = _wait_for_http_ready(
+                host,
+                port,
+                ready_path,
+                stop_event=stop_event,
+                timeout=readiness_timeout,
+            )
+            if ready:
+                if not stop_event.is_set() and not getattr(server, "should_exit", False):
+                    on_ready()
+            elif not stop_event.is_set():
+                logger.error(
+                    "FitCV Local server did not become ready on %s:%s%s within %.1fs",
+                    host,
+                    port,
+                    ready_path,
+                    readiness_timeout,
+                )
+                setattr(server, "should_exit", True)
+        except BaseException as exc:  # pragma: no cover - defensive handoff
+            ready_errors.append(exc)
+            setattr(server, "should_exit", True)
+
+    readiness_thread = threading.Thread(
+        target=publish_when_ready,
+        name="fitcv-local-readiness",
+        daemon=True,
+    )
+    readiness_thread.start()
+    try:
+        server.run(sockets=[listener])  # type: ignore[attr-defined]
+    finally:
+        stop_event.set()
+        readiness_thread.join(timeout=2.0)
+    if ready_errors:
+        raise ready_errors[0]
+
+
 def _run_recovery(error: Exception) -> int:
     import uvicorn
 
     listener = _prebound_socket()
     port = int(listener.getsockname()[1])
+    recovery_url = f"http://127.0.0.1:{port}/local/recovery"
     server = uvicorn.Server(
         uvicorn.Config(build_recovery_app(error), host="127.0.0.1", port=port)
     )
-    _open_browser(f"http://127.0.0.1:{port}/local/recovery")
     try:
-        server.run(sockets=[listener])
+        _run_server_with_readiness(
+            server,
+            listener,
+            port=port,
+            ready_path="/local/recovery",
+            on_ready=lambda: _open_browser(recovery_url),
+        )
     finally:
         listener.close()
     return 1
@@ -257,10 +353,6 @@ def main(argv: list[str] | None = None) -> int:
     try:
         previous_root = process_pending_storage_operation(app_version=LOCAL_APP_VERSION)
         paths = activate_local_storage(app_version=LOCAL_APP_VERSION, bundle_root=bundle_root)
-        ensure_control_plane_database(
-            paths.sqlite_path, resolve_candidate_profile_path(paths.candidate_profile_path)
-        )
-        migrate_packaged_local_integration_state(paths)
     except Exception as exc:
         if previous_root is not None:
             write_bootstrap(
@@ -282,13 +374,27 @@ def main(argv: list[str] | None = None) -> int:
         mutex.close()
         return 0
 
+    try:
+        ensure_control_plane_database(
+            paths.sqlite_path, resolve_candidate_profile_path(paths.candidate_profile_path)
+        )
+        migrate_packaged_local_integration_state(paths)
+    except Exception as exc:
+        mutex.close()
+        if previous_root is not None:
+            write_bootstrap(
+                Path(os.environ["APPDATA"]) / "FitCV" / "bootstrap.json",
+                previous_root,
+                LOCAL_APP_VERSION,
+            )
+        return _run_recovery(exc)
+
     import uvicorn
     from fitcv_cp.main import build_app
 
     listener = _prebound_socket()
     port = int(listener.getsockname()[1])
     url = f"http://127.0.0.1:{port}/"
-    _write_runtime_metadata(metadata_path, url=url)
     try:
         application = build_app()
     except Exception as exc:
@@ -320,13 +426,23 @@ def main(argv: list[str] | None = None) -> int:
         on_open=lambda: _open_browser(url.rstrip("/") + launch_path),
         on_shutdown=request_shutdown,
     )
+
+    def publish_and_open() -> None:
+        _write_runtime_metadata(metadata_path, url=url)
+        try:
+            tray.start()
+        except Exception:
+            logger.warning("FitCV tray startup failed; continuing without tray", exc_info=True)
+        _open_browser(url.rstrip("/") + launch_path)
+
     try:
-        tray.start()
-    except Exception:
-        logger.warning("FitCV tray startup failed; continuing without tray", exc_info=True)
-    _open_browser(url.rstrip("/") + launch_path)
-    try:
-        server.run(sockets=[listener])
+        _run_server_with_readiness(
+            server,
+            listener,
+            port=port,
+            ready_path="/healthz",
+            on_ready=publish_and_open,
+        )
     finally:
         tray.stop()
         listener.close()

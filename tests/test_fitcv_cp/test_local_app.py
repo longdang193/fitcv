@@ -15,16 +15,19 @@ tags:
 
 from __future__ import annotations
 
-import os
+import http.client
 import json
+import os
 import sqlite3
 import threading
 import types
+from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+from urllib.parse import urlsplit
 
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 from fitcv_cp import provider_registry
@@ -157,12 +160,12 @@ def test_prepare_local_environment_forces_inline_without_redis(
 def _provider_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[object, TestClient]:
     from fitcv_cp import local_routes
     from fitcv_cp.backend_runtime import set_backend_runtime
-    from fitcv_cp.sqlite_store import ensure_control_plane_database
+    from fitcv_cp.sqlite_store import initialize_control_plane_database
 
     set_backend_runtime(None)
     monkeypatch.setenv("FITCV_LOCAL_MODE", "1")
     monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(tmp_path / "fitcv.sqlite3"))
-    ensure_control_plane_database(
+    initialize_control_plane_database(
         tmp_path / "fitcv.sqlite3", tmp_path / "missing-profile.yaml"
     )
     monkeypatch.setattr(local_routes, "onboarding_is_complete", lambda: True)
@@ -606,17 +609,21 @@ def test_second_launch_opens_existing_url_and_exits(tmp_path: Path) -> None:
     )
     mutex = MagicMock(already_exists=True)
     ensure_database = MagicMock()
-    with patch.object(local_app, "activate_local_storage", return_value=paths), patch.object(
+    with patch.object(local_app, "process_pending_storage_operation", return_value=None), patch.object(
+        local_app, "activate_local_storage", return_value=paths
+    ), patch.object(
         local_app, "_WindowsMutex", return_value=mutex
     ), patch.object(local_app, "_bundle_root", return_value=tmp_path), patch.object(
         local_app.os, "chdir"
     ), patch.object(
         local_app, "ensure_control_plane_database", ensure_database
+    ), patch.object(
+        local_app, "migrate_packaged_local_integration_state"
     ), patch.object(local_app.webbrowser, "open") as browser_open:
         result = local_app.main()
 
     assert result == 0
-    ensure_database.assert_called_once_with(paths.sqlite_path, paths.candidate_profile_path)
+    ensure_database.assert_not_called()
     browser_open.assert_called_once_with("http://127.0.0.1:12345/")
     mutex.close.assert_called_once()
 
@@ -648,8 +655,12 @@ def test_first_launch_runs_uvicorn_on_prebound_socket(tmp_path: Path) -> None:
     application = MagicMock()
     application.state = types.SimpleNamespace(run_store=run_store)
     server = MagicMock(should_exit=False)
+    browser_opened = threading.Event()
+    server.run.side_effect = lambda **_kwargs: browser_opened.wait(timeout=2.0)
     executor = MagicMock()
     tray = MagicMock()
+    startup_database = MagicMock()
+    migrate_state = MagicMock()
     uvicorn_module = types.ModuleType("uvicorn")
     uvicorn_module.Config = MagicMock(return_value="config")
     uvicorn_module.Server = MagicMock(return_value=server)
@@ -665,20 +676,30 @@ def test_first_launch_runs_uvicorn_on_prebound_socket(tmp_path: Path) -> None:
             "fitcv_cp.main": main_module,
             "fitcv_cp.reconciler": reconciler_module,
         },
+    ), patch.object(
+        local_app, "process_pending_storage_operation", return_value=None
     ), patch.object(local_app, "activate_local_storage", return_value=paths), patch.object(
         local_app, "_WindowsMutex", return_value=mutex
     ), patch.object(local_app, "_bundle_root", return_value=tmp_path), patch.object(
         local_app.os, "chdir"
     ), patch.object(local_app, "_prebound_socket", return_value=listener), patch.object(
+        local_app, "_probe_http_ready", return_value=True
+    ) as probe_ready, patch.object(
         local_app, "_write_runtime_metadata"
     ), patch.object(local_app, "get_local_job_executor", return_value=executor), patch.object(
         local_app, "WindowsTray", return_value=tray
     ), patch.object(
-        local_app.webbrowser, "open"
+        local_app, "ensure_control_plane_database", startup_database
+    ), patch.object(local_app, "migrate_packaged_local_integration_state", migrate_state
+    ), patch.object(
+        local_app.webbrowser, "open", side_effect=lambda _url: browser_opened.set()
     ) as browser_open:
         result = local_app.main()
 
     assert result == 0
+    startup_database.assert_called_once_with(paths.sqlite_path, paths.candidate_profile_path)
+    migrate_state.assert_called_once_with(paths)
+    probe_ready.assert_called_once_with("127.0.0.1", 23456, "/healthz", timeout=0.5)
     server.run.assert_called_once_with(sockets=[listener])
     browser_open.assert_called_once_with("http://127.0.0.1:23456/")
     reconciler_module.reconcile_abandoned_attempts.assert_called_once_with(run_store)
@@ -803,3 +824,277 @@ def test_open_browser_can_be_disabled_for_smoke(
         _open_browser("http://127.0.0.1:1234/")
 
     browser_open.assert_not_called()
+
+
+def _http_get_status_and_body(url: str, *, timeout: float = 1.0) -> tuple[int, str]:
+    parsed = urlsplit(url)
+    conn = http.client.HTTPConnection(
+        parsed.hostname or "127.0.0.1",
+        parsed.port,
+        timeout=timeout,
+    )
+    try:
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        conn.request("GET", path, headers={"Connection": "close"})
+        response = conn.getresponse()
+        body = response.read().decode("utf-8", errors="replace")
+        return response.status, body
+    finally:
+        conn.close()
+
+
+def _local_paths(tmp_path: Path) -> LocalStoragePaths:
+    return LocalStoragePaths(
+        bootstrap_path=tmp_path / "bootstrap.json",
+        data_root=tmp_path,
+        sqlite_path=tmp_path / "fitcv.sqlite3",
+        candidate_profile_path=tmp_path / "candidate_profile.yaml",
+        controller_overlay_path=tmp_path / "local_controller_overlay.yaml",
+        legacy_routing_overlay_path=tmp_path / "local_routing_overlay.yaml",
+        migrated_routing_overlay_path=tmp_path / "local_routing_overlay.yaml.migrated.bak",
+        onboarding_state_path=tmp_path / "onboarding.json",
+        integration_migration_error_path=tmp_path / "integration-migration-error.json",
+        artifacts_path=tmp_path / "artifacts",
+        exports_path=tmp_path / "exports",
+        logs_path=tmp_path / "logs",
+        backups_path=tmp_path / "backups",
+        uploads_path=tmp_path / "uploads",
+        temporary_path=tmp_path / "tmp",
+    )
+
+
+def test_first_launch_waits_for_http_readiness_before_publishing_url_and_opening_browser(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fitcv_cp import local_app
+    from fitcv_cp import main as main_module
+    from fitcv_cp import reconciler as reconciler_module
+
+    paths = _local_paths(tmp_path)
+    metadata_path = tmp_path / ".fitcv-local-runtime.json"
+    mutex = MagicMock(already_exists=False)
+    tray = MagicMock()
+    executor = MagicMock()
+    lifespan_entered = threading.Event()
+    lifespan_release = threading.Event()
+    browser_opened = threading.Event()
+    events: list[str] = []
+    browser_urls: list[str] = []
+    health_checks: list[tuple[str, int, str]] = []
+
+    @asynccontextmanager
+    async def gated_lifespan(_app: FastAPI):
+        events.append("lifespan_start")
+        lifespan_entered.set()
+        assert lifespan_release.wait(timeout=5.0), "timed out waiting to release lifespan"
+        events.append("lifespan_ready")
+        yield
+
+    test_app = FastAPI(lifespan=gated_lifespan)
+    test_app.state.run_store = MagicMock()
+
+    @test_app.get("/healthz")
+    def healthz() -> dict[str, str]:
+        return {"status": "ok"}
+
+    original_write_metadata = local_app._write_runtime_metadata
+
+    def record_write_metadata(path: Path, *, url: str) -> None:
+        status, body = _http_get_status_and_body(url.rstrip("/") + "/healthz", timeout=0.5)
+        health_checks.append(("write_metadata", status, body))
+        events.append("write_metadata")
+        original_write_metadata(path, url=url)
+
+    def record_browser_open(url: str) -> bool:
+        assert metadata_path.exists(), "runtime metadata must exist before opening browser"
+        status, body = _http_get_status_and_body(url.rstrip("/") + "/healthz", timeout=0.5)
+        health_checks.append(("open_browser", status, body))
+        events.append("open_browser")
+        browser_urls.append(url)
+        browser_opened.set()
+        return True
+
+    monkeypatch.setenv("APPDATA", str(tmp_path / "roaming"))
+    monkeypatch.delenv("FITCV_NO_BROWSER", raising=False)
+    monkeypatch.setattr(local_app, "process_pending_storage_operation", lambda **_kwargs: None)
+    monkeypatch.setattr(local_app, "activate_local_storage", lambda **_kwargs: paths)
+    monkeypatch.setattr(local_app, "_WindowsMutex", lambda _name: mutex)
+    monkeypatch.setattr(local_app, "_bundle_root", lambda: tmp_path)
+    monkeypatch.setattr(local_app.os, "chdir", lambda _path: None)
+    monkeypatch.setattr(local_app, "ensure_control_plane_database", lambda *_args: None)
+    monkeypatch.setattr(local_app, "migrate_packaged_local_integration_state", lambda _paths: None)
+    monkeypatch.setattr(local_app, "get_local_job_executor", lambda: executor)
+    monkeypatch.setattr(local_app, "WindowsTray", lambda **_kwargs: tray)
+    monkeypatch.setattr(local_app, "_write_runtime_metadata", record_write_metadata)
+    monkeypatch.setattr(local_app.webbrowser, "open", record_browser_open)
+    monkeypatch.setattr(main_module, "build_app", lambda: test_app)
+    monkeypatch.setattr(reconciler_module, "reconcile_abandoned_attempts", lambda _store: None)
+
+    result_holder: list[object] = []
+
+    def run_main() -> None:
+        try:
+            result_holder.append(local_app.main([]))
+        except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+            result_holder.append(exc)
+
+    thread = threading.Thread(target=run_main, daemon=True)
+    thread.start()
+
+    try:
+        assert lifespan_entered.wait(timeout=5.0), "server never entered lifespan startup"
+        assert not metadata_path.exists(), "runtime metadata published before HTTP readiness"
+        assert browser_urls == [], "browser opened before HTTP readiness"
+
+        lifespan_release.set()
+        assert browser_opened.wait(timeout=5.0), "browser was not opened after HTTP readiness"
+    finally:
+        lifespan_release.set()
+        shutdown = getattr(test_app.state, "local_shutdown_callback", None)
+        if callable(shutdown):
+            shutdown()
+        thread.join(timeout=5.0)
+
+    assert not thread.is_alive()
+    assert result_holder == [0]
+    assert events.index("lifespan_ready") < events.index("write_metadata") < events.index("open_browser")
+    assert health_checks == [
+        ("write_metadata", 200, '{"status":"ok"}'),
+        ("open_browser", 200, '{"status":"ok"}'),
+    ]
+    assert not metadata_path.exists()
+
+
+def test_recovery_waits_for_http_readiness_before_opening_browser(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import uvicorn
+    from fitcv_cp import local_app
+
+    lifespan_entered = threading.Event()
+    lifespan_release = threading.Event()
+    browser_opened = threading.Event()
+    events: list[str] = []
+    browser_urls: list[str] = []
+    readiness_checks: list[tuple[str, bool]] = []
+    servers: list[uvicorn.Server] = []
+
+    real_recovery_app = local_app.build_recovery_app(RuntimeError("secret detail"))
+
+    @asynccontextmanager
+    async def gated_lifespan(_app: FastAPI):
+        events.append("lifespan_start")
+        lifespan_entered.set()
+        assert lifespan_release.wait(timeout=5.0), "timed out waiting to release recovery lifespan"
+        events.append("lifespan_ready")
+        yield
+
+    gated_app = FastAPI(lifespan=gated_lifespan)
+    gated_app.mount("/", real_recovery_app)
+
+    real_server_cls = uvicorn.Server
+    real_probe = local_app._probe_http_ready
+
+    def record_readiness_probe(
+        host: str, port: int, path: str, *, timeout: float = 0.5
+    ) -> bool:
+        ready = real_probe(host, port, path, timeout=timeout)
+        readiness_checks.append((path, ready))
+        return ready
+
+    def make_server(config: uvicorn.Config) -> uvicorn.Server:
+        server = real_server_cls(config)
+        servers.append(server)
+        return server
+
+    def record_browser_open(url: str) -> bool:
+        events.append("open_browser")
+        browser_urls.append(url)
+        browser_opened.set()
+        return True
+
+    monkeypatch.delenv("FITCV_NO_BROWSER", raising=False)
+    monkeypatch.setattr(local_app, "build_recovery_app", lambda _err: gated_app)
+    monkeypatch.setattr(local_app, "_probe_http_ready", record_readiness_probe)
+    monkeypatch.setattr(local_app.webbrowser, "open", record_browser_open)
+    monkeypatch.setattr(uvicorn, "Server", make_server)
+
+    result_holder: list[object] = []
+
+    def run_recovery() -> None:
+        try:
+            result_holder.append(local_app._run_recovery(RuntimeError("secret detail")))
+        except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+            result_holder.append(exc)
+
+    thread = threading.Thread(target=run_recovery, daemon=True)
+    thread.start()
+
+    try:
+        assert lifespan_entered.wait(timeout=5.0), "recovery server never entered lifespan startup"
+        assert browser_urls == [], "recovery browser opened before HTTP readiness"
+
+        lifespan_release.set()
+        assert browser_opened.wait(timeout=5.0), "recovery browser was not opened after readiness"
+    finally:
+        lifespan_release.set()
+        for server in servers:
+            server.should_exit = True
+        thread.join(timeout=5.0)
+
+    assert not thread.is_alive()
+    assert result_holder == [1]
+    assert events.index("lifespan_ready") < events.index("open_browser")
+    assert readiness_checks[-1] == ("/local/recovery", True)
+    assert browser_urls[0].endswith("/local/recovery")
+
+
+def test_first_launch_does_not_publish_metadata_or_open_browser_when_lifespan_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fitcv_cp import local_app
+    from fitcv_cp import main as main_module
+    from fitcv_cp import reconciler as reconciler_module
+
+    paths = _local_paths(tmp_path)
+    metadata_path = tmp_path / ".fitcv-local-runtime.json"
+    mutex = MagicMock(already_exists=False)
+    tray = MagicMock()
+    executor = MagicMock()
+
+    @asynccontextmanager
+    async def failing_lifespan(_app: FastAPI):
+        raise RuntimeError("startup failed")
+        yield  # pragma: no cover
+
+    failing_app = FastAPI(lifespan=failing_lifespan)
+    failing_app.state.run_store = MagicMock()
+
+    monkeypatch.setenv("APPDATA", str(tmp_path / "roaming"))
+    monkeypatch.delenv("FITCV_NO_BROWSER", raising=False)
+    monkeypatch.setattr(local_app, "process_pending_storage_operation", lambda **_kwargs: None)
+    monkeypatch.setattr(local_app, "activate_local_storage", lambda **_kwargs: paths)
+    monkeypatch.setattr(local_app, "_WindowsMutex", lambda _name: mutex)
+    monkeypatch.setattr(local_app, "_bundle_root", lambda: tmp_path)
+    monkeypatch.setattr(local_app.os, "chdir", lambda _path: None)
+    monkeypatch.setattr(local_app, "ensure_control_plane_database", lambda *_args: None)
+    monkeypatch.setattr(local_app, "migrate_packaged_local_integration_state", lambda _paths: None)
+    monkeypatch.setattr(local_app, "get_local_job_executor", lambda: executor)
+    monkeypatch.setattr(local_app, "WindowsTray", lambda **_kwargs: tray)
+    monkeypatch.setattr(main_module, "build_app", lambda: failing_app)
+    monkeypatch.setattr(reconciler_module, "reconcile_abandoned_attempts", lambda _store: None)
+
+    with patch.object(local_app, "_write_runtime_metadata") as write_metadata, patch.object(
+        local_app.webbrowser, "open"
+    ) as browser_open:
+        result = local_app.main([])
+
+    assert result == 0
+    write_metadata.assert_not_called()
+    browser_open.assert_not_called()
+    tray.start.assert_not_called()
+    assert not metadata_path.exists()

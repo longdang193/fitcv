@@ -32,9 +32,20 @@ from fastapi.testclient import TestClient
 
 from fitcv_cp import local_routes
 from fitcv_cp.app import create_app
-from fitcv_cp.backend_runtime import BackendRuntime
+from fitcv_cp.backend_runtime import (
+    BackendRuntime,
+    get_backend_runtime,
+    set_backend_runtime,
+)
 from fitcv_cp.local_storage import _paths, migrate_packaged_local_integration_state
 from fitcv_cp.sqlite_store import initialize_control_plane_database
+
+
+@pytest.fixture(autouse=True)
+def restore_backend_runtime():
+    previous_runtime = get_backend_runtime()
+    yield
+    set_backend_runtime(previous_runtime)
 
 
 def test_local_paths_derive_from_data_root_not_path_environment(
@@ -76,6 +87,8 @@ def local_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     database_path = data_root / "fitcv.sqlite3"
     profile_path = data_root / "candidate_profile.yaml"
     initialize_control_plane_database(database_path, profile_path)
+    set_backend_runtime(BackendRuntime(backend_type="sqlite", sqlite_path=str(database_path)))
+    monkeypatch.setattr("fitcv.config.load_control_plane_config", lambda: {})
     migrate_packaged_local_integration_state(
         _paths(tmp_path / "roaming" / "FitCV" / "bootstrap.json", data_root)
     )

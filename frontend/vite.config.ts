@@ -1,8 +1,10 @@
+import { Agent } from "node:http";
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import devServerConfig from "../config/dev-server.json";
 
 const apiOrigin = `http://${devServerConfig.host}:${devServerConfig.backendPort}`;
+const apiProxyAgent = new Agent({ keepAlive: false });
 const apiPaths = [
   "/api-providers",
   "/llm-configuration",
@@ -42,7 +44,9 @@ export default defineConfig({
     host: devServerConfig.host,
     port: devServerConfig.frontendPort,
     proxy: {
-      ...Object.fromEntries(apiPaths.map((path) => [path, apiOrigin])),
+      ...Object.fromEntries(
+        apiPaths.map((path) => [path, { target: apiOrigin, agent: apiProxyAgent }]),
+      ),
     },
   },
 });

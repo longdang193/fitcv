@@ -163,8 +163,7 @@ def _load_local_settings_rows() -> list[sqlite3.Row]:
             if attempt == 1 and _is_locked_sqlite_error(exc):
                 continue
             if attempt == 1 and _is_recoverable_sqlite_error(exc):
-                _rotate_local_sqlite_family(db_path, reason=str(exc))
-                return []
+                raise
             if _is_locked_sqlite_error(exc):
                 raise
             raise

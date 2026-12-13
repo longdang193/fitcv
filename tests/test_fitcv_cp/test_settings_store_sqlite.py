@@ -141,22 +141,24 @@ def test_local_settings_prunes_retired_cv_workflow_selectors(tmp_path, monkeypat
     assert rows == []
 
 
-def test_local_settings_load_recovers_from_disk_io_error(tmp_path, monkeypatch):
+def test_local_settings_read_surfaces_disk_io_error_without_rotating_database_family(
+    tmp_path, monkeypatch
+):
     sqlite_path = tmp_path / "settings.sqlite3"
     monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(sqlite_path))
     sqlite_path.write_bytes(b"not-a-sqlite-db")
-    (tmp_path / "settings.sqlite3-wal").write_bytes(b"wal")
-    (tmp_path / "settings.sqlite3-shm").write_bytes(b"shm")
+    wal_path = tmp_path / "settings.sqlite3-wal"
+    shm_path = tmp_path / "settings.sqlite3-shm"
+    wal_path.write_bytes(b"wal-sentinel")
+    shm_path.write_bytes(b"shm-sentinel")
 
-    active = ss.load_active_settings()
+    with pytest.raises(sqlite3.DatabaseError, match="file is not a database"):
+        ss.load_active_settings()
 
-    assert active == {}
-    backup_dirs = list(tmp_path.glob("settings.corrupt.*"))
-    assert backup_dirs
-    moved_names = {p.name for p in backup_dirs[0].iterdir()}
-    assert "settings.sqlite3" in moved_names
-    assert "settings.sqlite3-wal" in moved_names
-    assert "settings.sqlite3-shm" in moved_names
+    assert sqlite_path.read_bytes() == b"not-a-sqlite-db"
+    assert wal_path.read_bytes() == b"wal-sentinel"
+    assert shm_path.is_file()
+    assert not list(tmp_path.glob("settings.corrupt.*"))
 
 
 def test_local_settings_load_surfaces_locked_database_without_rotation(tmp_path, monkeypatch):

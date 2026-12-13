@@ -75,6 +75,23 @@ source-mode UI and inline execution, install frontend dependencies
 missing. The browser URLs are `http://127.0.0.1:8000` for backend checks and
 `http://127.0.0.1:5173` for Vite.
 
+The launcher reads backend and frontend ports from `config/dev-server.json` and
+waits for the backend `/healthz` response before starting Vite or printing the
+app URL. It refuses to start when either configured port is occupied; an
+unrelated or unverifiable listener is never terminated. `stop_fitcv.ps1`
+checks those same configured ports and stops only listeners whose command line
+or executable path identifies this checkout and a FitCV server or Vite entry
+point. It also stops matching local worker processes. Shutdown requests
+graceful backend stop through the local API, waits up to five seconds, then
+rechecks process ownership before using force-stop as a fallback. Processes
+that cannot be positively identified are left running; inspect the reported PID
+and resolve the port conflict manually before relaunching. Backend ownership recognizes the
+repository's `.venv\Scripts\python.exe` running the `fitcv_cp.main:app` Uvicorn
+module, whose command line does not include the checkout path. Shutdown gets
+the CSRF cookie from `/healthz` and posts to `/local/system/shutdown`; if that
+request is rejected because active work remains, the backend is left running
+and the stopping script reports the rejection.
+
 At startup, FitCV initializes a missing control-plane database and checks the
 schema version of an existing database before serving requests or running a
 worker. Initialization owns schema creation, supported migrations, seeds, and

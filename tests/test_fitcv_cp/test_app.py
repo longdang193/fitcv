@@ -21191,6 +21191,76 @@ def test_run_list_reconciliation_sqlite_failure_is_a_structured_retryable_error(
     assert response.json()["error"]["retryable"] is True
 
 
+@pytest.mark.parametrize(
+    ("path", "route", "resource", "error_code"),
+    [
+        ("/scans?search=private-query-value", "/scans", "scans", "scan_storage_unavailable"),
+        (
+            "/settings/pipeline?credential=private-query-value",
+            "/settings/pipeline",
+            "settings",
+            "settings_storage_unavailable",
+        ),
+        (
+            "/candidate-profiles?search=private-query-value",
+            "/candidate-profiles",
+            "candidate profiles",
+            "candidate_profile_storage_unavailable",
+        ),
+    ],
+)
+def test_navigation_storage_read_failures_are_safe_retryable_and_correlated(
+    path: str,
+    route: str,
+    resource: str,
+    error_code: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    app = _app()
+    failure = sqlite3.OperationalError("database is locked; private-storage-detail")
+
+    def fail_read(*_args: object, **_kwargs: object) -> None:
+        raise failure
+
+    if resource == "scans":
+        app.state.run_store.query_scans = fail_read
+    elif resource == "settings":
+        monkeypatch.setattr("fitcv_cp.app.load_active_settings", fail_read)
+    else:
+        app.state.run_store.query_candidate_profiles = fail_read
+
+    response = TestClient(app, raise_server_exceptions=False).get(path)
+
+    assert response.status_code == 503
+    payload = response.json()
+    assert payload["error"]["code"] == error_code
+    assert payload["error"]["retryable"] is True
+    request_id = response.headers["x-request-id"]
+    assert request_id
+    assert "private-storage-detail" not in response.text
+    assert "private-query-value" not in response.text
+    assert "private-storage-detail" not in caplog.text
+    assert "private-query-value" not in caplog.text
+    assert request_id in caplog.text
+    assert f"route={route}" in caplog.text
+    assert "exception_class=OperationalError" in caplog.text
+
+
+def test_navigation_read_validation_and_not_found_statuses_are_preserved() -> None:
+    app = _app()
+    app.state.run_store.get_candidate_profile_detail = lambda _profile_id: None
+    client = TestClient(app)
+
+    invalid_scan = client.get("/scans?lifecycle=unknown")
+    missing_profile = client.get("/candidate-profiles/missing-profile")
+
+    assert invalid_scan.status_code == 422
+    assert invalid_scan.json()["error"]["code"] == "validation_failed"
+    assert missing_profile.status_code == 404
+    assert missing_profile.json()["error"]["code"] == "candidate_profile_not_found"
+
+
 def test_local_accepted_upload_is_visible_in_runs_and_run_detail(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

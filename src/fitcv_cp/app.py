@@ -7217,6 +7217,40 @@ class ApiError(Exception):
         super().__init__(message)
 
 
+def _is_recognized_transient_sqlite_error(exc: sqlite3.Error) -> bool:
+    message = str(exc).lower()
+    return any(
+        marker in message
+        for marker in (
+            "database is locked",
+            "database is busy",
+            "disk i/o error",
+            "file is not a database",
+        )
+    )
+
+
+def _navigation_storage_unavailable(
+    request: Request, resource: str, exc: sqlite3.Error
+) -> ApiError:
+    request_id = str(getattr(request.state, "request_id", "unknown"))
+    route = str(getattr(request.scope.get("route"), "path", "unknown"))
+    logger.warning(
+        "SQLite read failed while loading %s route=%s request_id=%s exception_class=%s",
+        resource,
+        route,
+        request_id,
+        type(exc).__name__,
+    )
+    return ApiError(
+        503,
+        f"{resource.replace(' ', '_')}_storage_unavailable",
+        f"{resource.capitalize()} data could not be loaded from local storage.",
+        retryable=True,
+        action=f"Check local storage and retry loading {resource}.",
+    )
+
+
 def _run_storage_unavailable() -> ApiError:
     return ApiError(
         503,
@@ -7652,6 +7686,14 @@ def create_app(
             action="Fix highlighted fields and retry.",
         )
         return JSONResponse(status_code=error.status_code, content=error.payload)
+
+    @app.middleware("http")
+    async def request_correlation_middleware(request: Request, call_next):
+        request_id = secrets.token_hex(16)
+        request.state.request_id = request_id
+        response = await call_next(request)
+        response.headers["X-Request-ID"] = request_id
+        return response
 
     templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
     from fitcv_cp.local_storage import is_local_mode
@@ -9664,10 +9706,16 @@ def create_app(
         )
         return {"run_id": run_id, "warnings": []}
 
-    def _scan_store_call(callback: Callable[[], Any]) -> Any:
+    def _scan_store_call(
+        callback: Callable[[], Any], *, request: Request | None = None
+    ) -> Any:
         try:
             return callback()
         except ApiError:
+            raise
+        except sqlite3.Error as exc:
+            if request is not None and _is_recognized_transient_sqlite_error(exc):
+                raise _navigation_storage_unavailable(request, "scan", exc) from exc
             raise
         except RuntimeError as exc:
             if str(exc) == "managed Scan backend is unavailable":
@@ -9871,7 +9919,8 @@ def create_app(
                 page_size=page_size,
                 date_range=date_range,
                 timezone=timezone,
-            )
+            ),
+            request=request,
         )
         return _collection_response(
             list(result.get("items") or result.get("data") or []),
@@ -9908,7 +9957,9 @@ def create_app(
 
     @app.get("/scans/{scan_id}")
     def get_scan(request: Request, scan_id: str) -> dict[str, Any]:
-        resource = _scan_store_call(lambda: request.app.state.run_store.get_scan_detail(scan_id))
+        resource = _scan_store_call(
+            lambda: request.app.state.run_store.get_scan_detail(scan_id), request=request
+        )
         if resource is None:
             raise ApiError(404, "scan_not_found", "Scan was not found.")
         return _data_response(resource)
@@ -9920,12 +9971,15 @@ def create_app(
         cursor: str | None = None,
         limit: int = 200,
     ) -> dict[str, Any]:
-        if _scan_store_call(lambda: request.app.state.run_store.get_scan_detail(scan_id)) is None:
+        if _scan_store_call(
+            lambda: request.app.state.run_store.get_scan_detail(scan_id), request=request
+        ) is None:
             raise ApiError(404, "scan_not_found", "Scan was not found.")
         page = _scan_store_call(
             lambda: request.app.state.run_store.get_process_events(
                 "scan", scan_id, limit=limit, cursor=cursor
-            )
+            ),
+            request=request,
         )
         return _data_response(page)
 
@@ -9940,7 +9994,8 @@ def create_app(
         result = _scan_store_call(
             lambda: request.app.state.run_store.query_scan_jobs(
                 scan_id, page=page, page_size=page_size
-            )
+            ),
+            request=request,
         )
         return _collection_response(
             list(result.get("items") or result.get("data") or []),
@@ -9952,7 +10007,9 @@ def create_app(
 
     @app.get("/scans/{scan_id}/output")
     def get_scan_output(request: Request, scan_id: str, download: bool = False) -> Response:
-        output = _scan_store_call(lambda: request.app.state.run_store.get_scan_output(scan_id))
+        output = _scan_store_call(
+            lambda: request.app.state.run_store.get_scan_output(scan_id), request=request
+        )
         if output is None:
             raise ApiError(404, "scan_not_found", "Scan was not found.")
         content = str(output["output_json"]).encode("utf-8")
@@ -11332,6 +11389,7 @@ def create_app(
 
     @app.get("/candidate-profiles", response_model=CandidateProfileCollectionEnvelope)
     def get_candidate_profiles(
+        request: Request,
         view: str = "active",
         status: str | None = None,
         search: str = "",
@@ -11347,6 +11405,10 @@ def create_app(
             )
         except ValueError as exc:
             raise ApiError(422, "validation_failed", "Request validation failed.") from exc
+        except sqlite3.Error as exc:
+            if _is_recognized_transient_sqlite_error(exc):
+                raise _navigation_storage_unavailable(request, "candidate profile", exc) from exc
+            raise
         return _collection_response(
             list(result.get("items") or []),
             page=int(result.get("page") or page),
@@ -11361,8 +11423,13 @@ def create_app(
         )
 
     @app.get("/candidate-profiles/{profile_id}", response_model=CandidateProfileEnvelope)
-    def get_candidate_profile_detail(profile_id: str) -> dict[str, Any]:
-        resource = _resolve_run_store().get_candidate_profile_detail(profile_id)
+    def get_candidate_profile_detail(request: Request, profile_id: str) -> dict[str, Any]:
+        try:
+            resource = _resolve_run_store().get_candidate_profile_detail(profile_id)
+        except sqlite3.Error as exc:
+            if _is_recognized_transient_sqlite_error(exc):
+                raise _navigation_storage_unavailable(request, "candidate profile", exc) from exc
+            raise
         if resource is None:
             raise ApiError(404, "candidate_profile_not_found", "Candidate Profile not found.")
         return _data_response(resource)
@@ -14208,15 +14275,24 @@ def create_app(
         }
 
     @app.get("/settings")
-    def get_settings_view() -> dict:
-        return load_active_settings()
+    def get_settings_view(request: Request) -> dict:
+        try:
+            return load_active_settings()
+        except sqlite3.Error as exc:
+            if _is_recognized_transient_sqlite_error(exc):
+                raise _navigation_storage_unavailable(request, "settings", exc) from exc
+            raise
 
     @app.get("/settings/pipeline")
-    def get_pipeline_settings(response: Response) -> dict:
+    def get_pipeline_settings(request: Request, response: Response) -> dict:
         try:
             resource = _pipeline_settings_resource(load_active_settings())
             response.headers["ETag"] = f'"{resource["revision"]}"'
             return _data_response(resource)
+        except sqlite3.Error as exc:
+            if _is_recognized_transient_sqlite_error(exc):
+                raise _navigation_storage_unavailable(request, "settings", exc) from exc
+            raise
         except ValidationError as exc:
             raise ApiError(
                 422,

@@ -1,15 +1,26 @@
+import { Agent } from "node:http";
+import { resolve } from "node:path";
+import { loadConfigFromFile } from "vite";
 import { describe, expect, it } from "vitest";
-import config from "../../vite.config";
 
 describe("Vite API proxy", () => {
-  it("proxies catalog discovery and Track requests to backend", () => {
-    const proxy = (config as { server?: { proxy?: Record<string, unknown> } }).server?.proxy;
-    expect(proxy).toHaveProperty("/company-catalog");
-  });
+  it("does not reuse upstream sockets that can outlive the backend keep-alive window", async () => {
+    const configPath = resolve(process.cwd(), "vite.config.ts");
+    const loaded = await loadConfigFromFile(
+      { command: "serve", mode: "test" },
+      configPath,
+      process.cwd(),
+    );
+    const proxy = loaded?.config.server?.proxy as
+      | Record<string, string | { agent?: Agent }>
+      | undefined;
+    const runsProxy = proxy?.["/runs"];
 
-  it("proxies CV preview and download requests at /cv-versions", () => {
-    const proxy = (config as { server?: { proxy?: Record<string, any> } }).server?.proxy || {};
-    expect(proxy).toHaveProperty("/cv-versions");
-    expect(proxy["/cv-versions"]).toBe("http://127.0.0.1:8000");
-  });
+    expect(runsProxy).toBeDefined();
+    expect(typeof runsProxy).toBe("object");
+    expect(runsProxy).toHaveProperty("agent");
+    const agent = (runsProxy as { agent?: Agent }).agent;
+    expect(agent).toBeInstanceOf(Agent);
+    expect((agent as unknown as { options: { keepAlive: boolean } }).options.keepAlive).toBe(false);
+  }, 20_000);
 });

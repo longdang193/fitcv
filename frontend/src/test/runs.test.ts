@@ -30,7 +30,11 @@ import { discoverFeatureRoutes, matchRoute } from "../app/route-registry";
 import { parseRunSourceIds, parseRunsRoute } from "../features/runs/route";
 import { EventConsole } from "../features/run-detail/components/EventConsole";
 import { PROVIDER_SETTINGS_HREF, RunErrorAction } from "../features/runs/new-run-dialog";
-import { isDistinctStatusDetail, isRunTerminal } from "../features/runs/runs-list";
+import {
+  formatRunsErrorDiagnostics,
+  isDistinctStatusDetail,
+  isRunTerminal,
+} from "../features/runs/runs-list";
 import { isRunPollingActive } from "../features/runs/types";
 import { DataTable } from "../components/table";
 
@@ -76,6 +80,13 @@ describe("runs feature route and api slice", () => {
       path: "/runs",
       occurredAt: "2026-12-12T12:00:00.000Z",
     });
+  });
+
+  it("labels rejected fetches as transport failures without assuming a proxy", () => {
+    const diagnostics = buildRunsErrorDiagnostics(new TypeError("Failed to fetch"));
+
+    expect(formatRunsErrorDiagnostics(diagnostics)).toContain("Network / transport failure");
+    expect(formatRunsErrorDiagnostics(diagnostics)).not.toContain("proxy");
   });
 
   it("classifies malformed Runs list payloads as unusable success responses", async () => {
