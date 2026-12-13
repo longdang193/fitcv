@@ -21191,6 +21191,111 @@ def test_run_list_reconciliation_sqlite_failure_is_a_structured_retryable_error(
     assert response.json()["error"]["retryable"] is True
 
 
+@pytest.mark.parametrize(
+    ("path", "route", "resource", "error_code"),
+    [
+        ("/scans?search=private-query-value", "/scans", "scans", "scan_storage_unavailable"),
+        (
+            "/settings/pipeline?credential=private-query-value",
+            "/settings/pipeline",
+            "settings",
+            "settings_storage_unavailable",
+        ),
+        (
+            "/candidate-profiles?search=private-query-value",
+            "/candidate-profiles",
+            "candidate profiles",
+            "candidate_profile_storage_unavailable",
+        ),
+    ],
+)
+def test_navigation_storage_read_failures_are_safe_retryable_and_correlated(
+    path: str,
+    route: str,
+    resource: str,
+    error_code: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    app = _app()
+    failure = sqlite3.OperationalError("database is locked; private-storage-detail")
+
+    def fail_read(*_args: object, **_kwargs: object) -> None:
+        raise failure
+
+    if resource == "scans":
+        app.state.run_store.query_scans = fail_read
+    elif resource == "settings":
+        monkeypatch.setattr("fitcv_cp.app.load_active_settings", fail_read)
+    else:
+        app.state.run_store.query_candidate_profiles = fail_read
+
+    request_id = "c" * 32
+    response = TestClient(app, raise_server_exceptions=False).get(
+        path, headers={"X-Request-ID": request_id}
+    )
+
+    assert response.status_code == 503
+    payload = response.json()
+    assert payload["error"]["code"] == error_code
+    assert payload["error"]["retryable"] is True
+    assert response.headers["x-request-id"] == request_id
+    assert "private-storage-detail" not in response.text
+    assert "private-query-value" not in response.text
+    assert "private-storage-detail" not in caplog.text
+    assert "private-query-value" not in caplog.text
+    assert request_id in caplog.text
+    assert f"route={route}" in caplog.text
+    assert "exception_class=OperationalError" in caplog.text
+
+
+def test_navigation_read_validation_and_not_found_statuses_are_preserved() -> None:
+    app = _app()
+    app.state.run_store.get_candidate_profile_detail = lambda _profile_id: None
+    client = TestClient(app)
+
+    invalid_scan = client.get("/scans?lifecycle=unknown")
+    missing_profile = client.get("/candidate-profiles/missing-profile")
+
+    assert invalid_scan.status_code == 422
+    assert invalid_scan.json()["error"]["code"] == "validation_failed"
+    assert missing_profile.status_code == 404
+    assert missing_profile.json()["error"]["code"] == "candidate_profile_not_found"
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "payload"),
+    [
+        ("patch", "/settings/pipeline", {"changes": {"pipeline.final_top_n": 7}}),
+        ("post", "/settings/pipeline/actions/reset", {"keys": ["pipeline.final_top_n"]}),
+    ],
+)
+def test_pipeline_settings_write_storage_errors_are_safe_and_retryable(
+    method: str,
+    path: str,
+    payload: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = _app()
+
+    def fail_mutation(**_kwargs: object) -> None:
+        raise sqlite3.OperationalError("disk I/O error; private-storage-detail")
+
+    monkeypatch.setattr("fitcv_cp.app.mutate_settings_atomically", fail_mutation)
+    request_id = "d" * 32
+    response = getattr(TestClient(app, raise_server_exceptions=False), method)(
+        path,
+        json={**payload, "updated_by": "test"},
+        headers={"X-Request-ID": request_id},
+    )
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "settings_storage_unavailable"
+    assert response.json()["error"]["retryable"] is True
+    assert response.headers["x-request-id"] == request_id
+    assert "private-storage-detail" not in response.text
+
+
 def test_local_accepted_upload_is_visible_in_runs_and_run_detail(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

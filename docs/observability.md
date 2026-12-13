@@ -102,6 +102,22 @@ Strict OpenSpec validation checks artifact consistency only. Backend evidence st
 Use this page to find the run, its current status, trigger mode, and whether it
 is worth drilling into immediately.
 
+### Local navigation request failures
+
+The Runs page distinguishes an HTTP error response from a rejected network
+request and from an unusable response. A rejected request means the browser did
+not receive a usable HTTP response; it does not identify Vite, the backend, or
+the browser as the cause. In development, compare the same route through Vite
+with a direct backend request and inspect the Vite proxy log. Packaged mode uses
+the loopback backend directly and does not use Vite.
+
+Runs diagnostics include the path without query values, the observation time,
+an HTTP status or validated API error code when available, and a request ID.
+Vite proxy errors and backend storage-failure logs use that same ID and log only a
+route prefix, method, and safe error class/code. They omit request bodies,
+credentials, and search values. Retry remains an explicit user action;
+the client does not automatically repeat failed or uncertain requests.
+
 ### Run detail
 
 `/admin/runs/{run_id}`

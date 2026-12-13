@@ -1405,8 +1405,8 @@ describe("Candidate Profile API & Full Lifecycle Operations", () => {
   it("configures dev proxy for /candidate-profile-field-schema to avoid 404 in baseline review", async () => {
     const viteConfig = await import("../../vite.config");
     const proxy = (viteConfig.default as any)?.server?.proxy || {};
-    expect(proxy["/candidate-profile-field-schema"]).toBe("http://127.0.0.1:8000");
-    expect(proxy["/settings"]).toBe("http://127.0.0.1:8000");
+    expect(proxy["/candidate-profile-field-schema"].target).toBe("http://127.0.0.1:8000");
+    expect(proxy["/settings"].target).toBe("http://127.0.0.1:8000");
   });
 
 

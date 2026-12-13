@@ -141,22 +141,24 @@ def test_local_settings_prunes_retired_cv_workflow_selectors(tmp_path, monkeypat
     assert rows == []
 
 
-def test_local_settings_load_recovers_from_disk_io_error(tmp_path, monkeypatch):
+def test_local_settings_read_surfaces_disk_io_error_without_rotating_database_family(
+    tmp_path, monkeypatch
+):
     sqlite_path = tmp_path / "settings.sqlite3"
     monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(sqlite_path))
     sqlite_path.write_bytes(b"not-a-sqlite-db")
-    (tmp_path / "settings.sqlite3-wal").write_bytes(b"wal")
-    (tmp_path / "settings.sqlite3-shm").write_bytes(b"shm")
+    wal_path = tmp_path / "settings.sqlite3-wal"
+    shm_path = tmp_path / "settings.sqlite3-shm"
+    wal_path.write_bytes(b"wal-sentinel")
+    shm_path.write_bytes(b"shm-sentinel")
 
-    active = ss.load_active_settings()
+    with pytest.raises(sqlite3.DatabaseError, match="file is not a database"):
+        ss.load_active_settings()
 
-    assert active == {}
-    backup_dirs = list(tmp_path.glob("settings.corrupt.*"))
-    assert backup_dirs
-    moved_names = {p.name for p in backup_dirs[0].iterdir()}
-    assert "settings.sqlite3" in moved_names
-    assert "settings.sqlite3-wal" in moved_names
-    assert "settings.sqlite3-shm" in moved_names
+    assert sqlite_path.read_bytes() == b"not-a-sqlite-db"
+    assert wal_path.read_bytes() == b"wal-sentinel"
+    assert shm_path.is_file()
+    assert not list(tmp_path.glob("settings.corrupt.*"))
 
 
 def test_local_settings_load_surfaces_locked_database_without_rotation(tmp_path, monkeypatch):
@@ -218,10 +220,9 @@ def test_local_settings_path_ignores_retired_settings_env_and_uses_config_fallba
     assert ss._local_sqlite_path() == tmp_path / "from-config.sqlite3"
 
 
-def test_local_settings_save_recovers_after_first_disk_io_error(tmp_path, monkeypatch):
+def test_local_settings_save_retries_a_transient_lock(tmp_path, monkeypatch):
     sqlite_path = tmp_path / "settings.sqlite3"
     monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(sqlite_path))
-    sqlite_path.write_text("broken", encoding="utf-8")
 
     real_connect = ss.sqlite3.connect
     state = {"calls": 0}
@@ -229,7 +230,7 @@ def test_local_settings_save_recovers_after_first_disk_io_error(tmp_path, monkey
     def flaky_connect(*args, **kwargs):
         state["calls"] += 1
         if state["calls"] == 1:
-            raise sqlite3.OperationalError("disk I/O error")
+            raise sqlite3.OperationalError("database is locked")
         return real_connect(*args, **kwargs)
 
     monkeypatch.setattr(ss.sqlite3, "connect", flaky_connect)
@@ -244,10 +245,52 @@ def test_local_settings_save_recovers_after_first_disk_io_error(tmp_path, monkey
     assert active["pipeline.final_top_n"] == 15
 
 
+def test_local_settings_save_surfaces_disk_io_error_without_rotating_database_family(
+    tmp_path, monkeypatch
+):
+    sqlite_path = tmp_path / "settings.sqlite3"
+    wal_path = tmp_path / "settings.sqlite3-wal"
+    shm_path = tmp_path / "settings.sqlite3-shm"
+    monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(sqlite_path))
+    active_connection = sqlite3.connect(sqlite_path)
+    active_connection.execute("PRAGMA journal_mode = WAL")
+    active_connection.execute(
+        "CREATE TABLE pipeline_settings (setting_key TEXT NOT NULL, setting_value_json TEXT NOT NULL, updated_by TEXT, updated_at TEXT NOT NULL)"
+    )
+    active_connection.execute(
+        "INSERT INTO pipeline_settings VALUES ('pipeline.final_top_n', '15', 'test', '2026-01-01T00:00:00Z')"
+    )
+    active_connection.commit()
+    active_connection.execute("BEGIN")
+    active_connection.execute("SELECT setting_value_json FROM pipeline_settings").fetchone()
+    assert wal_path.exists() and shm_path.exists()
+
+    def fail_active_read(_connection):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    def reject_rotation(*_args, **_kwargs):
+        pytest.fail("request-time settings writes must not rotate the SQLite family")
+
+    monkeypatch.setattr(ss, "_load_active_settings_from_connection", fail_active_read)
+    monkeypatch.setattr(ss, "_rotate_local_sqlite_family", reject_rotation)
+
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+            ss.save_setting("pipeline.final_top_n", 7, updated_by="local")
+
+        assert sqlite_path.exists() and wal_path.exists() and shm_path.exists()
+        assert active_connection.execute(
+            "SELECT setting_value_json FROM pipeline_settings WHERE setting_key = 'pipeline.final_top_n'"
+        ).fetchone() == ("15",)
+        assert not list(tmp_path.glob("settings.corrupt.*"))
+    finally:
+        active_connection.close()
+
+
 def test_configuration_resources_hydrate_legacy_llm_tasks(tmp_path, monkeypatch):
     sqlite_path = tmp_path / "settings.sqlite3"
     monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(sqlite_path))
-    sqlite_store.ensure_control_plane_database(sqlite_path, tmp_path / "missing-profile.yaml")
+    sqlite_store.initialize_control_plane_database(sqlite_path, tmp_path / "missing-profile.yaml")
     ss.load_llm_configuration()
     with sqlite3.connect(tmp_path / "settings.sqlite3") as conn:
         value, revision = conn.execute(

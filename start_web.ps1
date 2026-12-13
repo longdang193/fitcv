@@ -48,5 +48,5 @@ if (-not $env:FITCV_LANGFUSE_BASE_URL) { $env:FITCV_LANGFUSE_BASE_URL = "http://
 Write-Host "Starting FitCV web server on port $Port"
 Write-Host "Backend: sqlite"
 
-& $pythonExe -m uvicorn fitcv_cp.main:app --host 0.0.0.0 --port $Port
+& $pythonExe -m fitcv_cp.dev_server --host 0.0.0.0 --port $Port
 

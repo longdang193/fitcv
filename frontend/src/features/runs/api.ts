@@ -31,6 +31,7 @@ export interface RunsErrorDiagnostics {
   occurredAt: string;
   status?: number;
   code?: string;
+  requestId?: string;
 }
 
 const NON_HTTP_RESPONSE_CODES = new Set([
@@ -39,6 +40,7 @@ const NON_HTTP_RESPONSE_CODES = new Set([
   "invalid_response_format",
 ]);
 const SAFE_DIAGNOSTIC_CODE = /^[a-z][a-z0-9_]{0,63}$/;
+const SAFE_REQUEST_ID = /^[a-zA-Z0-9_-]{1,64}$/;
 
 function readSafeDiagnosticCode(value: unknown): string | undefined {
   return typeof value === "string" && SAFE_DIAGNOSTIC_CODE.test(value) ? value : undefined;
@@ -50,6 +52,13 @@ export function buildRunsErrorDiagnostics(
   occurredAt = new Date().toISOString()
 ): RunsErrorDiagnostics {
   const path = fallbackPath.split(/[?#]/, 1)[0] || "/";
+  const rawRequestId = error instanceof Error
+    ? (error as Error & { requestId?: unknown }).requestId
+    : undefined;
+  const requestId = typeof rawRequestId === "string" && SAFE_REQUEST_ID.test(rawRequestId)
+    ? rawRequestId
+    : undefined;
+  const correlation = requestId ? { requestId } : {};
   if (error instanceof ApiClientError) {
     const code = readSafeDiagnosticCode(error.code);
     if (Number.isInteger(error.status) && error.status >= 400 && error.status <= 599) {
@@ -58,18 +67,19 @@ export function buildRunsErrorDiagnostics(
         path,
         occurredAt,
         status: error.status,
+        ...correlation,
         ...(code ? { code } : {}),
       };
     }
     if (code && NON_HTTP_RESPONSE_CODES.has(code)) {
-      return { kind: "response_error", path, occurredAt, code };
+      return { kind: "response_error", path, occurredAt, code, ...correlation };
     }
-    return { kind: "client_error", path, occurredAt, ...(code ? { code } : {}) };
+    return { kind: "client_error", path, occurredAt, ...(code ? { code } : {}), ...correlation };
   }
   if (error instanceof TypeError || (error instanceof Error && /failed to fetch|network|connection|proxy/i.test(error.message))) {
-    return { kind: "network_error", path, occurredAt };
+    return { kind: "network_error", path, occurredAt, ...correlation };
   }
-  return { kind: "client_error", path, occurredAt };
+  return { kind: "client_error", path, occurredAt, ...correlation };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

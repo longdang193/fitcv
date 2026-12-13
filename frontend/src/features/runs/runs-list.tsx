@@ -49,13 +49,14 @@ export function formatRunsErrorDiagnostics(diagnostics: RunsErrorDiagnostics): s
     diagnostics.kind === "http_error"
       ? "HTTP error response"
       : diagnostics.kind === "network_error"
-      ? "Network / proxy failure"
+      ? "Network / transport failure"
       : diagnostics.kind === "response_error"
       ? "Unexpected server response"
       : "Client error";
   const parts = [kindLabel];
   if (diagnostics.status !== undefined) parts.push(`HTTP ${diagnostics.status}`);
   if (diagnostics.code) parts.push(`Code: ${diagnostics.code}`);
+  if (diagnostics.requestId) parts.push(`Request ID: ${diagnostics.requestId}`);
   parts.push(`Path: ${diagnostics.path}`, `Time: ${diagnostics.occurredAt}`);
   return parts.join(" · ");
 }

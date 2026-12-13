@@ -75,6 +75,31 @@ source-mode UI and inline execution, install frontend dependencies
 missing. The browser URLs are `http://127.0.0.1:8000` for backend checks and
 `http://127.0.0.1:5173` for Vite.
 
+The launcher reads backend and frontend ports from `config/dev-server.json` and
+waits for the backend `/healthz` response before starting Vite or printing the
+app URL. It refuses to start when either configured port is occupied; an
+unrelated or unverifiable listener is never terminated. `stop_fitcv.ps1`
+checks those same configured ports and stops only listeners whose exact Vite
+entry point or backend launcher parent identifies this checkout. The backend
+check follows the tracked `start_web.ps1` parent, so both repository virtualenv
+Python and PATH-resolved Python are recognized without accepting a sibling
+checkout with a similar name. It also stops matching local worker processes. Shutdown requests
+graceful backend stop through the local API, waits up to five seconds, then
+rechecks process ownership before using force-stop as a fallback after a bounded
+wait of up to five seconds. Processes
+that cannot be positively identified are left running; inspect the reported PID
+and resolve the port conflict manually before relaunching. The source server
+runs through `python -m fitcv_cp.dev_server`, which connects the shutdown endpoint to
+Uvicorn's graceful exit flag. Shutdown gets
+the CSRF cookie from `/healthz` and posts to `/local/system/shutdown`; if that
+request is rejected because active work remains, the backend is left running
+and the stopping script reports the rejection.
+
+If packaged startup fails before `/healthz` is ready, no runtime URL is
+published, the browser is not opened, and the launcher exits with a failure
+status. Settings writes that hit a recognized SQLite disk error return a
+retryable storage error and leave database-family recovery to the local runtime.
+
 At startup, FitCV initializes a missing control-plane database and checks the
 schema version of an existing database before serving requests or running a
 worker. Initialization owns schema creation, supported migrations, seeds, and
