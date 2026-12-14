@@ -21,6 +21,7 @@ import datetime
 import inspect
 import json
 import os
+import socket
 import threading
 import time
 import uuid
@@ -168,15 +169,15 @@ def probe_queue_job_state(
     job_id = str(queue_job_id or "").strip()
     if not job_id:
         return QueueProbeResult(state="missing", raw_status="missing")
+    inline_status = _INLINE_JOB_STATUS.get(job_id)
+    if inline_status is not None:
+        normalized = normalize_orchestration_status(inline_status)
+        if normalized in {"queued", "started", "deferred"}:
+            return QueueProbeResult(state="active", raw_status=normalized)
+        if normalized in {"finished", "failed", "cancelled"}:
+            return QueueProbeResult(state="terminal", raw_status=normalized)
+        return QueueProbeResult(state="uncertain", raw_status=normalized)
     if job_id.startswith("inline-"):
-        inline_status = _INLINE_JOB_STATUS.get(job_id)
-        if inline_status is not None:
-            normalized = normalize_orchestration_status(inline_status)
-            if normalized in {"queued", "started", "deferred"}:
-                return QueueProbeResult(state="active", raw_status=normalized)
-            if normalized in {"finished", "failed", "cancelled"}:
-                return QueueProbeResult(state="terminal", raw_status=normalized)
-            return QueueProbeResult(state="uncertain", raw_status=normalized)
         if worker_pid is not None and worker_pid == os.getpid():
             return QueueProbeResult(
                 state="missing",
@@ -256,6 +257,28 @@ def _invoke_queue_probe(
     if raw == "disconnected":
         return QueueProbeResult(state="disconnected", raw_status=raw)
     return QueueProbeResult(state="uncertain", raw_status=raw)
+
+
+def _local_sqlite_attempt_owner_exited(attempt: dict[str, Any]) -> bool:
+    """Prove a local SQLite worker process has exited when its queue is unavailable."""
+    if attempt.get("source") != "sqlite":
+        return False
+    worker_pid = attempt.get("worker_pid")
+    if not isinstance(worker_pid, int) or worker_pid <= 0:
+        return False
+    worker_host, separator, worker_pid_text = str(attempt.get("worker_id") or "").rpartition(":")
+    if not separator or worker_pid_text != str(worker_pid):
+        return False
+    local_host = str(os.environ.get("HOSTNAME") or socket.gethostname() or "local").strip()
+    if not local_host or worker_host.casefold() != local_host.casefold():
+        return False
+    try:
+        os.kill(worker_pid, 0)
+    except PermissionError:
+        return False
+    except OSError:
+        return True
+    return False
 
 
 def _sqlite_path_for_store(store: RunStore) -> Path | None:
@@ -807,7 +830,7 @@ def reconcile_abandoned_attempts(
             and failure_intent.get("owner_token") != latest_attempt.get("owner_token")
         ):
             failure_intent = None
-        if failure_intent is not None:
+        if failure_intent is not None and not cancel_requested:
             queue_job_id = str(
                 failure_intent.get("queue_job_id") or latest_attempt.get("queue_job_id") or ""
             ).strip() or None
@@ -980,21 +1003,28 @@ def reconcile_abandoned_attempts(
                     worker_pid=newest_expired.get("worker_pid"),
                 )
                 if probe.state == "disconnected":
-                    disconnected_queue_attempts += 1
-                    _record_retryable_diagnostic(
-                        store,
-                        run_id=run.run_id,
-                        attempt=newest_expired,
-                        diagnostic_code="queue_disconnected",
-                        message=(
-                            f"Queue backend unreachable while checking job {effective_queue_job_id}; "
-                            "preserving run state."
-                        ),
-                        now=now,
-                        queue_job_id=effective_queue_job_id,
-                        probe=probe,
-                    )
-                    continue
+                    if cancel_requested and _local_sqlite_attempt_owner_exited(newest_expired):
+                        probe = QueueProbeResult(
+                            state="terminal",
+                            raw_status="local_owner_exited",
+                            detail="The cancelled run's local SQLite owner process no longer exists.",
+                        )
+                    else:
+                        disconnected_queue_attempts += 1
+                        _record_retryable_diagnostic(
+                            store,
+                            run_id=run.run_id,
+                            attempt=newest_expired,
+                            diagnostic_code="queue_disconnected",
+                            message=(
+                                f"Queue backend unreachable while checking job {effective_queue_job_id}; "
+                                "preserving run state."
+                            ),
+                            now=now,
+                            queue_job_id=effective_queue_job_id,
+                            probe=probe,
+                        )
+                        continue
                 if probe.state in {"active", "uncertain"}:
                     uncertain_attempts += 1
                     diag_code = (

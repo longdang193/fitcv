@@ -11769,13 +11769,18 @@ def query_runs(
         if page_run_ids:
             run_placeholders = ",".join("?" for _ in page_run_ids)
             for stage_row in conn.execute(
-                f"""SELECT run_id,
-                           COUNT(*) AS total_stages,
-                           SUM(CASE WHEN status IN ('succeeded','warning','partial','failed','cancelled','skipped')
-                                    THEN 1 ELSE 0 END) AS completed_stages
-                    FROM run_stage_executions
-                    WHERE run_id IN ({run_placeholders})
-                    GROUP BY run_id""",
+                f"""SELECT s.run_id,
+                           COUNT(s.stage_id) AS total_stages,
+                           SUM(CASE
+                                   WHEN p.backend_status IN ('queued','running','cancelling')
+                                       AND s.status='skipped' THEN 0
+                                   WHEN s.status IN ('succeeded','warning','partial','failed','cancelled','skipped')
+                                       THEN 1 ELSE 0
+                               END) AS completed_stages
+                    FROM run_stage_executions s
+                    JOIN pipeline_runs p ON p.run_id=s.run_id
+                    WHERE s.run_id IN ({run_placeholders})
+                    GROUP BY s.run_id""",
                 page_run_ids,
             ).fetchall():
                 rid = str(stage_row["run_id"])
@@ -11836,6 +11841,16 @@ def query_runs(
                     "passed": passed_count,
                     "rejected": rejected_count,
                     "skipped": max(0, job_count - passed_count - rejected_count),
+                }
+            elif (
+                job_count > 0
+                and str(row["backend_status"])
+                in {RunStatus.QUEUED.value, RunStatus.RUNNING.value, RunStatus.CANCELLING.value}
+            ):
+                terminal_counts_by_run_id[rid] = {
+                    "passed": passed_count,
+                    "rejected": rejected_count,
+                    "skipped": 0,
                 }
             else:
                 stored_total = max(0, int(row["total_jobs"] or 0))
@@ -13142,6 +13157,20 @@ def _terminal_counts_for_run(
     backend_status = conn.execute(
         "SELECT backend_status FROM pipeline_runs WHERE run_id=?", (run_id,)
     ).fetchone()
+    if (
+        job_count > 0
+        and evidence_count < job_count
+        and backend_status is not None
+        and backend_status[0] in {
+            RunStatus.QUEUED.value,
+            RunStatus.RUNNING.value,
+            RunStatus.CANCELLING.value,
+        }
+    ):
+        # Summary counters may be initialized as total-minus-passed before the
+        # pipeline has produced per-job evidence. Do not expose that placeholder
+        # as a final rejection count while the owner is still processing jobs.
+        return _recomputed_terminal_counts(conn, run_id, usable_cv_job_ids)
     if job_count > 0 and (
         evidence_count == job_count
         or (backend_status is not None and backend_status[0] == RunStatus.AWAITING_CONTINUE.value)
@@ -13369,8 +13398,13 @@ def get_run_detail(run_id: str, *_args: Any, **_kwargs: Any) -> dict[str, Any] |
     terminal_stage_statuses = {
         "succeeded", "warning", "partial", "failed", "cancelled", "skipped"
     }
+    active_run = run.status in {
+        RunStatus.QUEUED, RunStatus.RUNNING, RunStatus.CANCELLING
+    }
     recomputed_progress_completed = sum(
-        str(stage_row["status"]) in terminal_stage_statuses for stage_row in stage_rows
+        str(stage_row["status"]) in terminal_stage_statuses
+        and not (active_run and str(stage_row["status"]) == "skipped")
+        for stage_row in stage_rows
     )
     screening_counts = recomputed_by_stage.get("screening", {"passed": 0, "rejected": 0})
     integrity_warnings: list[dict[str, Any]] = []

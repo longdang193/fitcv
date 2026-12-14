@@ -14,6 +14,7 @@ import {
   loadMergedCvJobsPage,
   mergeRunEvents,
   readJobResultRevision,
+  resolveActivePipelineStageLabel,
   resolveDefaultResultsStage,
   retainEventCursor,
   shouldLoadRunJobs,
@@ -299,6 +300,12 @@ async function flushMountedPromises(rounds = 4) {
 }
 
 describe("Run Detail Request Ownership and Polling Coordination", () => {
+  it("uses the latest lifecycle event to label the active pipeline stage", () => {
+    expect(resolveActivePipelineStageLabel([
+      { event_id: "start", time: "1", stage_id: "pipeline_start", level: "info", operation: "start", state: "started", message: "Started" },
+      { event_id: "enrich", time: "2", stage_id: "enrich_heartbeat", level: "info", operation: "heartbeat", state: "running", message: "Enrich in progress" },
+    ])).toBe("Enrichment");
+  });
   beforeEach(() => {
     vi.restoreAllMocks();
   });
@@ -1750,6 +1757,7 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
       await flushMountedPromises();
 
       expect(container.querySelector(".cv-stage-summary-counts")?.textContent).toContain("2 total · 1 active · 1 accepted");
+      expect(container.querySelector(".cv-stage-summary")?.textContent).not.toContain("CV Generation running");
 
       // Switch to Ranking tab
       const rankingTab = container.querySelector('[data-pipeline-stage="ranking"]');
@@ -2546,6 +2554,12 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
       expect(
         isRunOrphanReconcileEligible(
           { ...createMockRun("r-old", "running"), started_at: "2026-12-01T10:04:50Z" },
+          now
+        )
+      ).toBe(true);
+      expect(
+        isRunOrphanReconcileEligible(
+          { ...createMockRun("c-old", "cancelling"), started_at: "2026-12-01T10:04:50Z" },
           now
         )
       ).toBe(true);

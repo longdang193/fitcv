@@ -112,18 +112,22 @@ export function isRunOrphanReconcileEligible(
   nowMs = Date.now()
 ): boolean {
   if (!run) return false;
-  if (run.backend_status !== "queued" && run.backend_status !== "running") {
+  if (
+    run.backend_status !== "queued" &&
+    run.backend_status !== "running" &&
+    run.backend_status !== "cancelling"
+  ) {
     return false;
   }
   const anchorRaw =
-    run.backend_status === "running"
+    run.backend_status === "running" || run.backend_status === "cancelling"
       ? run.started_at || run.created_at
       : run.created_at;
   if (!anchorRaw) return false;
   const anchorMs = Date.parse(anchorRaw);
   if (!Number.isFinite(anchorMs)) return false;
   const eligibleAfterMs =
-    run.backend_status === "running"
+    run.backend_status === "running" || run.backend_status === "cancelling"
       ? RUNNING_ORPHAN_ELIGIBLE_MS
       : QUEUED_ORPHAN_ELIGIBLE_MS;
   return nowMs - anchorMs >= eligibleAfterMs;
@@ -304,6 +308,21 @@ export function resolveDefaultResultsStage(
   run?: Pick<PipelineRunResource, "default_results_stage"> | null
 ): RunStageId {
   return resolveVisibleDefaultResultsStage(run);
+}
+
+export function resolveActivePipelineStageLabel(events: RunEventRecord[]): string | null {
+  for (const event of [...events].reverse()) {
+    const stage = String(event.stage_id || "").toLowerCase().replace(/[_\s]+/g, "-");
+    const stageId = stage.includes("enrich") ? "enrichment"
+      : stage.includes("screen") ? "screening"
+      : stage.includes("shortlist") ? "shortlisting"
+      : stage.includes("rank") ? "ranking"
+      : stage.includes("cv-generation") ? "cv-generation"
+      : null;
+    const stageDefinition = VISIBLE_PIPELINE_STAGES.find((item) => item.stage_id === stageId);
+    if (stageDefinition) return stageDefinition.label;
+  }
+  return null;
 }
 
 export function shouldLoadRunJobs(run: PipelineRunResource | null): boolean {
@@ -656,6 +675,10 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
   const isPollingActive = useMemo(() => {
     return Boolean(activeRun && isRunPollingActive(activeRun.backend_status));
   }, [activeRun]);
+  const activeStageLabel = useMemo(
+    () => isPollingActive ? resolveActivePipelineStageLabel(events) : null,
+    [events, isPollingActive]
+  );
 
   useEffect(() => {
     mountedRef.current = true;
@@ -2431,9 +2454,9 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
                       ? "warn"
                       : "neutral"
                   }
-                  label={cvStageProjection.display_label || cvStageProjection.label}
+                  label={activeStageLabel ? `${activeStageLabel} in progress` : cvStageProjection.display_label || cvStageProjection.label}
                 />
-                {cvStageProjection.detail && (
+                {!activeStageLabel && cvStageProjection.status !== "running" && cvStageProjection.detail && (
                   <span className="cv-stage-summary-detail">{cvStageProjection.detail}</span>
                 )}
                 {cvStageProjection.breakdown ? (

@@ -12155,11 +12155,15 @@ def create_app(
         if run is None:
             raise ApiError(404, "run_not_found", "Run not found.", action="Return to Runs.")
         now = datetime.datetime.now(datetime.timezone.utc)
-        anchor = (run.started_at or run.created_at) if run.status == RunStatus.RUNNING else run.created_at
+        anchor = (
+            (run.started_at or run.created_at)
+            if run.status in {RunStatus.RUNNING, RunStatus.CANCELLING}
+            else run.created_at
+        )
         age = max(0.0, (now - (anchor.replace(tzinfo=datetime.timezone.utc) if anchor.tzinfo is None else anchor.astimezone(datetime.timezone.utc))).total_seconds())
-        eligible_after = 300 if run.status == RunStatus.RUNNING else 10
+        eligible_after = 300 if run.status in {RunStatus.RUNNING, RunStatus.CANCELLING} else 10
         reconciliation = "not_eligible"
-        if run.status in {RunStatus.QUEUED, RunStatus.RUNNING} and age >= eligible_after:
+        if run.status in {RunStatus.QUEUED, RunStatus.RUNNING, RunStatus.CANCELLING} and age >= eligible_after:
             checked_at = time.monotonic()
             previous = _RUN_RECONCILIATION_LAST_CHECK.get(run_id)
             if previous is not None and checked_at - previous < _RUN_RECONCILIATION_THROTTLE_SECS:
@@ -12169,6 +12173,10 @@ def create_app(
                 _RUN_RECONCILIATION_LAST_CHECK.move_to_end(run_id)
                 while len(_RUN_RECONCILIATION_LAST_CHECK) > 256:
                     _RUN_RECONCILIATION_LAST_CHECK.popitem(last=False)
+                from fitcv_cp.reconciler import reconcile_abandoned_attempts
+
+                reconcile_abandoned_attempts(store, now=now)
+                run = store.get_run(run_id) or run
                 _reconcile_orphaned_run(run)
                 reconciliation = "checked"
         detail = store.get_run_detail(run_id)

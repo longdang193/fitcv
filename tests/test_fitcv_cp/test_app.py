@@ -12,7 +12,7 @@ tags:
   - ci-safe
 """
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 from typing import Any
 import csv
 import io
@@ -3509,6 +3509,81 @@ def test_targeted_reconciliation_uses_created_at_when_running_started_at_is_miss
     assert response.status_code == 200
     assert response.json()["meta"]["reconciliation"] == "checked"
     assert response.json()["data"]["backend_status"] == "running"
+
+
+def test_targeted_reconciliation_runs_failure_intent_reconciler() -> None:
+    from dataclasses import replace
+    from datetime import datetime, timedelta, timezone
+    from fitcv_cp.models import PipelineRun
+
+    run_id = "run-targeted-failure-intent"
+    started_at = datetime.now(timezone.utc) - timedelta(minutes=6)
+    run_state = {"value": PipelineRun(
+        run_id=run_id,
+        status=RunStatus.RUNNING,
+        triggered_by="admin",
+        trigger_source="web",
+        jobs_path="jobs.json",
+        config_path="config",
+        created_at=started_at,
+        started_at=started_at,
+        queue_job_id="run:inline-failure-intent",
+    )}
+    app = _app()
+    store = app.state.run_store
+    store.get_run_fn = lambda _run_id: run_state["value"]
+    store.get_run_detail_fn = lambda _run_id: {
+        "run_id": run_id,
+        "backend_status": run_state["value"].status.value,
+    }
+
+    def finalize_failure(_store, *, now):
+        run_state["value"] = replace(run_state["value"], status=RunStatus.FAILED)
+
+    with patch("fitcv_cp.reconciler.reconcile_abandoned_attempts", side_effect=finalize_failure) as reconcile:
+        response = TestClient(app).post(f"/runs/{run_id}/reconcile")
+
+    assert response.status_code == 200
+    assert response.json()["data"]["backend_status"] == "failed"
+    reconcile.assert_called_once_with(store, now=ANY)
+
+
+def test_targeted_reconciliation_runs_for_stale_cancelling_run() -> None:
+    from dataclasses import replace
+    from datetime import datetime, timedelta, timezone
+    from fitcv_cp.models import PipelineRun
+
+    run_id = "run-targeted-cancelling"
+    started_at = datetime.now(timezone.utc) - timedelta(minutes=6)
+    run_state = {"value": PipelineRun(
+        run_id=run_id,
+        status=RunStatus.CANCELLING,
+        triggered_by="admin",
+        trigger_source="web",
+        jobs_path="jobs.json",
+        config_path="config",
+        created_at=started_at,
+        started_at=started_at,
+        cancel_requested_at=started_at,
+        queue_job_id="run:inline-cancelling",
+    )}
+    app = _app()
+    store = app.state.run_store
+    store.get_run_fn = lambda _run_id: run_state["value"]
+    store.get_run_detail_fn = lambda _run_id: {
+        "run_id": run_id,
+        "backend_status": run_state["value"].status.value,
+    }
+
+    def finalize_cancel(_store, *, now):
+        run_state["value"] = replace(run_state["value"], status=RunStatus.CANCELLED)
+
+    with patch("fitcv_cp.reconciler.reconcile_abandoned_attempts", side_effect=finalize_cancel) as reconcile:
+        response = TestClient(app).post(f"/runs/{run_id}/reconcile")
+
+    assert response.status_code == 200
+    assert response.json()["data"]["backend_status"] == "cancelled"
+    reconcile.assert_called_once_with(store, now=ANY)
 
 def test_get_runs_list_reconciles_orphaned_running_run_when_queue_job_missing() -> None:
     from fitcv_cp.models import PipelineRun

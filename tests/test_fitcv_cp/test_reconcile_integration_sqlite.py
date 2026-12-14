@@ -14,10 +14,13 @@ tags:
 
 import datetime
 import json
+import socket
 import tempfile
 import threading
 from pathlib import Path
 from unittest.mock import patch
+
+import pytest
 
 from fitcv_cp import sqlite_store
 from fitcv_cp.backend_runtime import set_backend_runtime
@@ -462,6 +465,82 @@ def test_reconciler_finalizes_persisted_failure_intent_once_after_queue_exit() -
             assert len(terminal_events) == 1
             attempts = list_run_attempts("run-failure-intent", database_path=db_path)
             assert attempts[0]["status"] == "failed"
+
+
+@pytest.mark.parametrize(
+    ("worker_host", "expect_cancelled"),
+    [("local-test-host", True), ("remote-test-host", False)],
+)
+def test_reconciler_honors_cancel_after_local_owner_exit_is_proven(
+    worker_host: str, expect_cancelled: bool
+) -> None:
+    now = datetime.datetime.now(datetime.timezone.utc)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_path = Path(tmpdir) / "fitcv_cp.sqlite3"
+        with patch.dict("os.environ", {"FITCV_CP_SQLITE_PATH": str(db_path)}, clear=False):
+            startup_control_plane_database(db_path, Path(tmpdir) / "missing-profile.yaml")
+            started_at = now - datetime.timedelta(minutes=6)
+            insert_run(
+                PipelineRun(
+                    run_id="run-cancelled-failure-intent",
+                    status=RunStatus.RUNNING,
+                    triggered_by="worker",
+                    trigger_source="test",
+                    jobs_path="jobs.json",
+                    config_path="config.yaml",
+                    created_at=started_at,
+                    started_at=started_at,
+                )
+            )
+            claim_run_attempt(
+                run_id="run-cancelled-failure-intent",
+                attempt_id="attempt-cancelled-failure-intent",
+                owner_token="owner-token",
+                worker_id=f"{worker_host}:123",
+                worker_pid=123,
+                queue_job_id="queue-cancelled-failure-intent",
+                lease_seconds=1,
+                now=started_at,
+                database_path=db_path,
+            )
+            record_run_attempt_failure_intent(
+                run_id="run-cancelled-failure-intent",
+                attempt_id="attempt-cancelled-failure-intent",
+                owner_token="owner-token",
+                diagnostic_message=json.dumps(
+                    {
+                        "attempt_id": "attempt-cancelled-failure-intent",
+                        "owner_token": "owner-token",
+                        "queue_job_id": "queue-cancelled-failure-intent",
+                        "error_classification": "transient",
+                        "error_summary": "injected failure",
+                    }
+                ),
+                now=started_at,
+                database_path=db_path,
+            )
+            sqlite_store.request_run_cancel(
+                "run-cancelled-failure-intent", "admin", RunStatus.CANCELLING.value
+            )
+
+            with patch.dict("os.environ", {"HOSTNAME": "local-test-host"}), patch(
+                "socket.gethostname", return_value="local-test-host"
+            ), patch("fitcv_cp.reconciler.os.kill", side_effect=ProcessLookupError):
+                summary = reconcile_abandoned_attempts(
+                    ControlPlaneStore(),
+                    now=now,
+                    queue_probe=lambda _job_id, **_kwargs: QueueProbeResult(
+                        state="disconnected", raw_status="disconnected"
+                    ),
+                )
+
+            expected_status = RunStatus.CANCELLED if expect_cancelled else RunStatus.CANCELLING
+            assert get_run("run-cancelled-failure-intent").status is expected_status
+            assert summary.terminal_failed_runs == 0
+            attempts = list_run_attempts("run-cancelled-failure-intent", database_path=db_path)
+            assert attempts[0]["status"] == (
+                "cancelled" if expect_cancelled else "running"
+            )
 
 
 def test_reconciler_sqlite_backoff_preserves_eligibility_and_auto_publishes() -> None:

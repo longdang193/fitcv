@@ -85,6 +85,12 @@ def build_app() -> Any:
         )
         if local_mode and local_paths is not None:
             migrate_packaged_local_integration_state(local_paths)
+        from fitcv_cp.reconciler import reconcile_abandoned_attempts
+
+        try:
+            reconcile_abandoned_attempts(_application.state.run_store)
+        except Exception as exc:
+            logger.warning("Startup run reconciliation failed: %s", exc)
         delivery_lease = acquire_process_event_delivery_loop(
             limit=20,
             loop=delivery_loop,

@@ -53,7 +53,7 @@ _RUN_DISPLAY_STATUS = {
     RunStatus.QUEUED: "Running",
     RunStatus.RUNNING: "Running",
     RunStatus.AWAITING_CONTINUE: "Awaiting Continue",
-    RunStatus.CANCELLING: "Running",
+    RunStatus.CANCELLING: "Cancelling",
     RunStatus.SUCCEEDED: "Succeeded",
     RunStatus.CANCELLED: "Cancelled",
     RunStatus.FAILED: "Failed",
@@ -169,7 +169,7 @@ def can_cancel_run(run: PipelineRun) -> bool:
 
 
 def can_reconcile_abandoned_attempts(run: PipelineRun) -> bool:
-    return run.status in {RunStatus.QUEUED, RunStatus.RUNNING}
+    return run.status in {RunStatus.QUEUED, RunStatus.RUNNING, RunStatus.CANCELLING}
 
 
 def can_retry_run(run: PipelineRun) -> bool:

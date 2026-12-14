@@ -590,6 +590,20 @@ def test_probe_queue_job_state_distinguishes_disconnected_missing_and_inline() -
     assert missing.state == "missing"
 
 
+def test_probe_queue_job_state_reads_process_local_status_for_bound_run_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fitcv_cp import queue as queue_module
+
+    queue_job_id = "run:b76b16ea-348a-4903-8617-d398041d92f9"
+    monkeypatch.setitem(queue_module._INLINE_JOB_STATUS, queue_job_id, "finished")
+
+    result = probe_queue_job_state(queue_job_id, worker_pid=__import__("os").getpid())
+
+    assert result.state == "terminal"
+    assert result.raw_status == "finished"
+
+
 def test_reconciler_preserves_state_on_disconnected_queue_then_recovers_on_reconnect(
     _isolated_sqlite_db: Path,
 ) -> None:

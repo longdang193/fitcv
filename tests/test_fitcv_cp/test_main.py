@@ -178,20 +178,26 @@ def test_build_app_lifespan_owns_delivery_loop_shutdown(monkeypatch: pytest.Monk
         "startup_control_plane_database",
         lambda database, profile: calls.append(("startup", database, profile)),
     )
+    monkeypatch.setattr(
+        "fitcv_cp.reconciler.reconcile_abandoned_attempts",
+        lambda store: calls.append(("reconcile", store)),
+    )
     monkeypatch.setattr(module, "create_app", fake_create_app)
 
     assert module.build_app() is application
     assert calls == [("init", 20)]
 
     async def exercise_lifespan() -> None:
+        application.state.run_store = object()
         async with captured["lifespan"](application):
             assert calls[0] == ("init", 20)
             assert calls[1][0] == "startup"
-            assert calls[2] == "start"
+            assert calls[2] == ("reconcile", application.state.run_store)
+            assert calls[3] == "start"
 
     asyncio.run(exercise_lifespan())
-    assert calls[3][0:2] == ("stop", True)
-    assert calls[4] == "close"
+    assert calls[4][0:2] == ("stop", True)
+    assert calls[5] == "close"
 
 
 def test_build_app_does_not_retry_pending_process_event_deliveries_synchronously(monkeypatch: pytest.MonkeyPatch) -> None:

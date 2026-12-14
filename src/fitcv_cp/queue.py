@@ -620,8 +620,8 @@ def cancel_queued_run(queue_job_id: str, redis_url: str = "redis://redis:6379/0"
 
 def get_queue_job_status(queue_job_id: str, redis_url: str = "redis://redis:6379/0") -> str:
     """Return canonical queue job status for orchestration adapter usage."""
-    if queue_job_id.startswith("inline-"):
-        return normalize_orchestration_status(_INLINE_JOB_STATUS.get(queue_job_id, "missing"))
+    if queue_job_id in _INLINE_JOB_STATUS:
+        return normalize_orchestration_status(_INLINE_JOB_STATUS[queue_job_id])
     from rq.exceptions import NoSuchJobError
 
     conn = redis.from_url(redis_url)

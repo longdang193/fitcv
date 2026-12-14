@@ -360,6 +360,15 @@ def test_get_queue_job_status_normalizes_inline_missing_run() -> None:
 
 
 
+def test_get_queue_job_status_reads_bound_inline_run_job_id() -> None:
+    from fitcv_cp.queue import get_queue_job_status
+
+    queue_job_id = "run:local-run-1"
+    queue_module._INLINE_JOB_STATUS[queue_job_id] = "finished"
+
+    assert get_queue_job_status(queue_job_id) == "finished"
+
+
 def test_enqueue_run_with_job_id_does_not_wire_rq_retry_for_one_attempt() -> None:
     from fitcv_cp.queue import enqueue_run_with_job_id
 

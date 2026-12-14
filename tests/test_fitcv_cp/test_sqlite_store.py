@@ -5609,6 +5609,49 @@ def test_fresh_cancel_reconciles_counts_display_and_replay() -> None:
     assert replayed["integrity_warnings"] == []
 
 
+def test_active_run_without_stage_results_does_not_count_unprocessed_jobs_as_rejected() -> None:
+    run_id = "run-active-before-stage-results"
+    _create_normalized_run_with_jobs(
+        run_id, [{"title": "Analyst", "job_url": "https://example.com/active"}]
+    )
+    sqlite_store.update_run_status(run_id, RunStatus.RUNNING)
+
+    detail = sqlite_store.get_run_detail(run_id)
+
+    assert detail is not None
+    assert detail["counts"] == {
+        "total": 1,
+        "passed": 0,
+        "rejected": 0,
+        "skipped": 0,
+        "cvs_generated": 0,
+    }
+    listing = sqlite_store.query_runs(page=1, page_size=20)
+    listed = next(item for item in listing["items"] if item["run_id"] == run_id)
+    assert listed["counts"] == detail["counts"]
+
+
+def test_active_run_does_not_count_skipped_placeholders_as_completed_stages() -> None:
+    run_id = "run-active-skipped-stage-placeholders"
+    _create_normalized_run_with_jobs(
+        run_id, [{"title": "Analyst", "job_url": "https://example.com/active-stage"}]
+    )
+    sqlite_store.update_run_status(run_id, RunStatus.RUNNING)
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+        conn.execute(
+            "UPDATE run_stage_executions SET status='skipped' WHERE run_id=?", (run_id,)
+        )
+        conn.commit()
+
+    detail = sqlite_store.get_run_detail(run_id)
+
+    assert detail is not None
+    assert detail["progress"] == {"completed": 0, "total": 5}
+    listing = sqlite_store.query_runs(page=1, page_size=20)
+    listed = next(item for item in listing["items"] if item["run_id"] == run_id)
+    assert listed["progress"] == detail["progress"]
+
+
 def test_cancel_before_snapshot_uses_stage_count_progress_units() -> None:
     run_id = "run-cancel-progress-units"
     _create_normalized_run_with_jobs(
