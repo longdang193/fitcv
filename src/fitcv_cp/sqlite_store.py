@@ -9827,11 +9827,16 @@ def list_actionable_runs(*, database_path: Path | None = None) -> list[PipelineR
         conn.row_factory = sqlite3.Row
         _require_control_plane_schema(conn)
         rows = conn.execute(
-            f"SELECT {_RUN_SUMMARY_COLUMNS} FROM pipeline_runs "
+            "SELECT compatibility_json, backend_status, run_name, started_at, finished_at, "
+            "archived_at, archived_by, queue_job_id, orchestration_backend, "
+            "orchestration_run_id, total_jobs, passed_jobs, rejected_jobs, settings_used_json, "
+            "cvs_generated, error_code, error_message, status_detail, warning_json, "
+            "partial_completion, progress_completed, progress_total, job_result_revision, "
+            "row_revision FROM pipeline_runs "
             f"WHERE archived_at IS NULL AND backend_status IN {_ACTIVE_RUN_STATUS_SQL} "
             "ORDER BY created_at, run_id"
         ).fetchall()
-    return [run for row in rows if (run := _normalized_run_summary_from_row(row)) is not None]
+    return [run for row in rows if (run := _normalized_run_from_row(row)) is not None]
 
 
 def list_runs(

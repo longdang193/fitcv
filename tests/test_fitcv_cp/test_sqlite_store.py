@@ -92,6 +92,22 @@ def _insert_run(run: PipelineRun) -> None:
     insert(run)
 
 
+def test_list_actionable_runs_preserves_frozen_inputs_and_retry_settings() -> None:
+    run = _make_run("run-actionable-frozen-settings")
+    run.effective_settings_json = json.dumps(
+        {"system_settings_snapshot": {"maximum_attempts": 4, "initial_backoff_seconds": 37}}
+    )
+    _insert_run(run)
+
+    [actionable] = sqlite_store.list_actionable_runs()
+
+    assert actionable.jobs_path == run.jobs_path
+    assert actionable.config_path == run.config_path
+    assert json.loads(actionable.effective_settings_json or "{}")["system_settings_snapshot"][
+        "initial_backoff_seconds"
+    ] == 37
+
+
 def _canonical_job(name: str) -> dict[str, str]:
     return {
         "jobUrl": f"https://jobs.example.test/{name}",
