@@ -123,11 +123,60 @@ def test_actionable_run_lookup_ignores_more_than_200_newer_terminal_runs() -> No
     assert [run.run_id for run in actionable] == ["old-active"]
 
 
+def test_reconciler_processes_old_stale_attempt_behind_terminal_history() -> None:
+    now = datetime.datetime.now(datetime.timezone.utc)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_path = Path(tmpdir) / "fitcv_cp.sqlite3"
+        with patch.dict("os.environ", {
+            "FITCV_CP_SQLITE_PATH": str(db_path),
+            "FITCV_CP_LOCAL_EVENT_HISTORY_DIR": str(Path(tmpdir) / "event-history"),
+        }, clear=False):
+            startup_control_plane_database(db_path, Path(tmpdir) / "missing-profile.yaml")
+            insert_run(PipelineRun(
+                "old-active", RunStatus.RUNNING, "admin", "test", "jobs", "config",
+                now - datetime.timedelta(days=2),
+            ))
+            claim_run_attempt(
+                run_id="old-active", attempt_id="old-attempt", owner_token="old-owner",
+                worker_id="worker-old", lease_seconds=1,
+                now=now - datetime.timedelta(minutes=5), database_path=db_path,
+            )
+            for index in range(205):
+                insert_run(PipelineRun(
+                    f"terminal-{index:03}", RunStatus.SUCCEEDED, "admin", "test",
+                    "jobs", "config", now - datetime.timedelta(seconds=index),
+                ))
+
+            with patch(
+                "fitcv_cp.reconciler.get_run_retry_settings",
+                return_value=RetrySettings(
+                    maximum_attempts=3, initial_backoff_seconds=0, lease_seconds=900,
+                    reconciler_interval_seconds=30, error_detail_limit=2048,
+                ),
+            ), patch(
+                "fitcv_cp.reconciler.enqueue_run_with_job_id",
+                return_value=("old-active", "retry-old-active-old-attempt"),
+            ) as enqueue:
+                summary = reconcile_abandoned_attempts(
+                    ControlPlaneStore(), now=now,
+                    queue_probe=lambda *_args, **_kwargs: QueueProbeResult("missing"),
+                )
+
+    assert summary.scanned_runs == 1
+    assert summary.abandoned_attempts == 1
+    assert summary.requeued_attempts == 1
+    enqueue.assert_called_once()
+    assert enqueue.call_args.kwargs["queue_job_id"] == "retry-old-active-old-attempt"
+
+
 def test_retry_state_lookup_finds_current_intent_beyond_legacy_event_page() -> None:
     now = datetime.datetime.now(datetime.timezone.utc)
     with tempfile.TemporaryDirectory() as tmpdir:
         db_path = Path(tmpdir) / "fitcv_cp.sqlite3"
-        with patch.dict("os.environ", {"FITCV_CP_SQLITE_PATH": str(db_path)}, clear=False):
+        with patch.dict("os.environ", {
+            "FITCV_CP_SQLITE_PATH": str(db_path),
+            "FITCV_CP_LOCAL_EVENT_HISTORY_DIR": str(Path(tmpdir) / "event-history"),
+        }, clear=False):
             startup_control_plane_database(db_path, Path(tmpdir) / "missing-profile.yaml")
             insert_run(PipelineRun("history-run", RunStatus.RUNNING, "admin", "test", "jobs", "config", now))
             for index in range(505):
@@ -148,6 +197,53 @@ def test_retry_state_lookup_finds_current_intent_beyond_legacy_event_page() -> N
 
     assert len(events) == 1
     assert events[0].event_id == "deferred-latest"
+
+
+def test_reconciler_resolves_retry_intent_beyond_legacy_event_page() -> None:
+    now = datetime.datetime.now(datetime.timezone.utc)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_path = Path(tmpdir) / "fitcv_cp.sqlite3"
+        with patch.dict("os.environ", {"FITCV_CP_SQLITE_PATH": str(db_path)}, clear=False):
+            startup_control_plane_database(db_path, Path(tmpdir) / "missing-profile.yaml")
+            insert_run(PipelineRun("history-run", RunStatus.RUNNING, "admin", "test", "jobs", "config", now))
+            claim_run_attempt(
+                run_id="history-run", attempt_id="attempt-latest", owner_token="history-owner",
+                worker_id="worker-history", lease_seconds=1,
+                now=now - datetime.timedelta(minutes=5), database_path=db_path,
+            )
+            append_event(RunEvent(
+                run_id="history-run", event_id="retry-intent-latest",
+                stage="run_retry_intent", level="warning", message="publication pending",
+                created_at=now - datetime.timedelta(seconds=1),
+                payload_json=json.dumps({
+                    "attempt_id": "attempt-latest",
+                    "queue_job_id": "retry-history-run-attempt-latest",
+                    "outcome": "pending",
+                }),
+            ))
+            for index in range(505):
+                append_event(RunEvent(
+                    run_id="history-run", event_id=f"audit-{index:04}",
+                    stage="audit", level="info", message="newer audit event",
+                    created_at=now + datetime.timedelta(seconds=index),
+                    payload_json=json.dumps({"index": index}),
+                ))
+
+            with patch(
+                "fitcv_cp.reconciler.get_run_retry_settings",
+                return_value=RetrySettings(
+                    maximum_attempts=3, initial_backoff_seconds=0, lease_seconds=900,
+                    reconciler_interval_seconds=30, error_detail_limit=2048,
+                ),
+            ), patch("fitcv_cp.reconciler.enqueue_run_with_job_id") as enqueue:
+                summary = reconcile_abandoned_attempts(
+                    ControlPlaneStore(), now=now,
+                    queue_probe=lambda *_args, **_kwargs: QueueProbeResult("missing"),
+                )
+
+    assert summary.abandoned_attempts == 1
+    assert summary.uncertain_attempts == 1
+    enqueue.assert_not_called()
 
 
 def test_retry_not_before_survives_new_sqlite_store_connections() -> None:

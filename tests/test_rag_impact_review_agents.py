@@ -9,7 +9,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUTS = ROOT / "tests" / "fixtures" / "rag_impact_review_agent_outputs.example.json"
-AGENTS = ROOT / "docs" / "rag-impact-review-agents.md"
+PROTOCOL = ROOT / "docs" / "rag-impact-review-protocol.md"
 
 
 def _load() -> dict[str, Any]:
@@ -73,16 +73,14 @@ def test_agent_examples_have_bounded_contracts_and_receipts() -> None:
     assert "disagreements" in adjudication
 
 
-def test_agent_docs_define_dispatch_and_failure_boundaries() -> None:
-    text = AGENTS.read_text(encoding="utf-8")
+def test_review_protocol_defines_blinding_and_receipt_boundaries() -> None:
+    text = PROTOCOL.read_text(encoding="utf-8").casefold()
     for marker in (
-        "grounding-reviewer",
-        "recruiter-quality-reviewer",
         "review-adjudicator",
         "read-only",
         "delivery_status",
         "unresolved",
-        "raw CV text",
+        "raw cv text",
         "profile facts",
         "structural fields",
     ):

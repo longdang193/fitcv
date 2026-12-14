@@ -237,9 +237,14 @@ def test_store_cv_version_uses_control_plane_store(tmp_path, monkeypatch) -> Non
     )
     sqlite_path = tmp_path / "fitcv_cp.sqlite3"
     monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(sqlite_path))
-    store_cv_version(record, {})
-
     from fitcv_cp import sqlite_store
+
+    monkeypatch.setattr(sqlite_store, "get_backend_runtime", lambda: None)
+    sqlite_store.initialize_control_plane_database(
+        sqlite_path,
+        tmp_path / "candidate-profile.yaml",
+    )
+    store_cv_version(record, {})
 
     rows = sqlite_store.list_cvs_for_run("rid-sqlite", None, project="", dataset="")
     matched = [row for row in rows if row.get("version_id") == record["version_id"]]
