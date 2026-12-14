@@ -20,6 +20,7 @@ import json
 import os
 from copy import deepcopy
 from pathlib import Path
+from typing import Any
 from fitcv.cv_generator import build_render_proof_identity
 from fitcv_cp.backend_runtime import BackendRuntime, set_backend_runtime
 from fitcv_cp import sqlite_store
@@ -1587,6 +1588,7 @@ def test_worker_uses_indexed_reuse_without_scanning_prior_runs_or_exports(
         "cv_generation": {"enabled": True, "source_scope": "succeeded_or_checkpointed", "match_mode": "exact"},
     }
     cfg["pipeline"]["ai_score_top_n"] = 5
+    cfg["pipeline"]["final_top_n"] = 5
 
     profile = attach_managed_candidate_profile_provenance(
         {
@@ -1610,14 +1612,22 @@ def test_worker_uses_indexed_reuse_without_scanning_prior_runs_or_exports(
         revision="1",
         checksum="chk-worker-1",
     )
+    fp_hash = hashlib.sha256(b"Build SQL and Python pipelines.").hexdigest()
     job = {
         "job_url": "https://example.com/jobs/indexed-1",
+        "raw_job_fingerprint": fp_hash,
+        "canonical_job_identity": fp_hash,
         "job_title": "Data Engineer",
         "title": "Data Engineer",
+        "description": "Build SQL and Python pipelines.",
+        "description_cleaned": "Build SQL and Python pipelines.",
         "required_skills": ["SQL", "Python"],
         "years_required": 3,
+        "vector_rank": 1,
+        "retrieval_strategy": "vector_cosine_v1",
         "seniority": "senior",
         "location_type": "remote",
+        "preferences": {},
     }
 
     jobs_file = tmp_path / "jobs.json"
@@ -1693,6 +1703,9 @@ def test_worker_uses_indexed_reuse_without_scanning_prior_runs_or_exports(
                     "job_url": job["job_url"],
                     "ai_score": 0.91,
                     "fit_label": "strong",
+                    "score_reasoning": "Indexed reuse hit.",
+                    "matched_strengths": ["SQL", "Python"],
+                    "key_risks": [],
                     "score_status": "valid",
                 },
             }
@@ -1700,6 +1713,7 @@ def test_worker_uses_indexed_reuse_without_scanning_prior_runs_or_exports(
     )
     assert stored == 1
 
+    # 1. Worker ordinary path does NOT perform speculative ranking reuse preparation or DB lookups.
     mock_run = MagicMock(
         run_id="r1",
         effective_settings_json=json.dumps(cfg),
@@ -1707,7 +1721,12 @@ def test_worker_uses_indexed_reuse_without_scanning_prior_runs_or_exports(
         jobs_input_json=json.dumps([job]),
         jobs_input_sha256=jobs_sha,
         jobs_input_manifest_json=json.dumps({"canonical_sha256": jobs_sha}),
-        checkpoint_payload_json=json.dumps({"checkpoint_payload": {"shortlist": [job]}}),
+        checkpoint_payload_json=json.dumps({
+            "checkpoint_payload": {
+                "shortlist": [job],
+                "shortlist_diagnostics": {"retrieval_strategy": "vector_cosine_v1"},
+            }
+        }),
         cancel_requested_at=None,
         triggered_by="admin",
         trigger_source="test",
@@ -1728,6 +1747,10 @@ def test_worker_uses_indexed_reuse_without_scanning_prior_runs_or_exports(
         patch("fitcv_cp.worker_job.get_run", return_value=mock_run),
         patch("fitcv_cp.worker_job.list_runs", side_effect=AssertionError("list_runs must not be called")) as mock_list_runs,
         patch(
+            "fitcv_cp.sqlite_store.lookup_reusable_stage_results",
+            side_effect=AssertionError("worker must not query stage_reuse_entries speculatively"),
+        ),
+        patch(
             "fitcv_cp.worker_job.run_pipeline",
             return_value={"run_id": "r1", "total_jobs": 1, "passed_filter": 1, "ranked": 1, "cvs_generated": 0},
         ) as mock_run_pipeline,
@@ -1735,20 +1758,61 @@ def test_worker_uses_indexed_reuse_without_scanning_prior_runs_or_exports(
         execute_pipeline_run(run_id="r1", jobs_path=str(jobs_file), config_path=".env.yaml")
 
     mock_list_runs.assert_not_called()
-    passed_snapshots = mock_run_pipeline.call_args.kwargs["reuse_snapshots"]
-    assert len(passed_snapshots["ranking_ai_scores"]) == 1
-    hit = passed_snapshots["ranking_ai_scores"][0]
-    assert hit["ai_score_input_fingerprint"] == ai_fp
-    assert hit["candidate_identity"] == candidate_identity
-    assert hit["config_fingerprint"] == config_fingerprint
-    assert hit["policy_fingerprint"] == policy_fingerprint
-    assert hit["scope"] == "checkpointed"
-    assert hit["ai_score_row"]["ai_score"] == 0.91
+    assert mock_run_pipeline.call_args.kwargs["reuse_snapshots"] is None
 
-    # Mismatched or missing identity dimensions must produce cache misses without calling list_runs.
+    # 2. Pipeline owns indexed reuse end-to-end without scanning prior runs/exports, and rejects mismatches.
+    ranking_cfg = copy.deepcopy(cfg)
+    ranking_cfg["paths"]["candidate_profile"] = str(profile_path)
+    ranking_cfg["runtime_inputs"] = {
+        "replay_context": {"start_stage": "ranking", "stop_after_stage": "ranking"},
+    }
+    hit_run = MagicMock(
+        run_id="r1",
+        effective_settings_json=json.dumps(ranking_cfg),
+        candidate_profile_json=json.dumps(profile),
+        jobs_input_json=json.dumps([job]),
+        jobs_input_sha256=jobs_sha,
+        jobs_input_manifest_json=json.dumps({"canonical_sha256": jobs_sha}),
+        checkpoint_payload_json=json.dumps({
+            "checkpoint_payload": {
+                "shortlist": [job],
+                "shortlist_diagnostics": {"retrieval_strategy": "vector_cosine_v1"},
+            }
+        }),
+        cancel_requested_at=None,
+        triggered_by="admin",
+        trigger_source="test",
+        run_mode="stage_replay",
+        jobs_input_source="path",
+        candidate_profile_source="default_config",
+        jobs_path=str(jobs_file),
+        config_path="config.yaml",
+        created_at=now,
+        started_at=now,
+        finished_at=None,
+    )
+    hit_scorer = MagicMock(side_effect=AssertionError("run_ai_scoring must not run on indexed hit"))
+    with (
+        patch("fitcv_cp.worker_job._get_bq", return_value=client),
+        patch("fitcv_cp.worker_job.get_run", return_value=hit_run),
+        patch("fitcv_cp.worker_job.list_runs", side_effect=AssertionError("list_runs must not be called")),
+        patch("fitcv.pipeline.load_profile_yaml", return_value=profile),
+        patch("fitcv.pipeline.run_ai_scoring", hit_scorer),
+        patch("fitcv.pipeline.store_final_ranking"),
+        patch("fitcv_cp.worker_job.commit_run_lifecycle_transition") as mock_commit,
+    ):
+        execute_pipeline_run(run_id="r1", jobs_path=str(jobs_file), config_path=".env.yaml")
+
+    hit_summary = mock_commit.call_args.kwargs["summary"]
+    assert hit_summary["stage_transition_artifacts"]["stages"]["ranking"]["decision_summary"]["reuse_metrics"] == {
+        "reused_ai_scores": 1,
+        "fresh_ai_scores": 0,
+        "total_ai_scores": 1,
+    }
+
     mismatch_cases = [
-        # Missing candidate identity
-        {"profile": None, "cfg": {**copy.deepcopy(cfg), "paths": {}}, "job_override": {}},
+        # Empty / missing candidate identity
+        {"profile": {}, "cfg": copy.deepcopy(cfg), "job_override": {}},
         # Mismatched candidate identity
         {
             "profile": attach_managed_candidate_profile_provenance(
@@ -1796,18 +1860,28 @@ def test_worker_uses_indexed_reuse_without_scanning_prior_runs_or_exports(
         case_jobs_file = tmp_path / "case_jobs.json"
         case_jobs_file.write_text(json.dumps([case_job]), encoding="utf-8")
         case_jobs_sha = hashlib.sha256(case_jobs_file.read_bytes()).hexdigest()
+        case_cfg = copy.deepcopy(case["cfg"])
+        case_cfg.setdefault("paths", {})["candidate_profile"] = str(profile_path)
+        case_cfg["runtime_inputs"] = {
+            "replay_context": {"start_stage": "ranking", "stop_after_stage": "ranking"},
+        }
         case_run = MagicMock(
             run_id="r1",
-            effective_settings_json=json.dumps(case["cfg"]),
-            candidate_profile_json=json.dumps(case["profile"]) if case["profile"] is not None else None,
+            effective_settings_json=json.dumps(case_cfg),
+            candidate_profile_json=json.dumps(case["profile"]),
             jobs_input_json=json.dumps([case_job]),
             jobs_input_sha256=case_jobs_sha,
             jobs_input_manifest_json=json.dumps({"canonical_sha256": case_jobs_sha}),
-            checkpoint_payload_json=json.dumps({"checkpoint_payload": {"shortlist": [case_job]}}),
+            checkpoint_payload_json=json.dumps({
+                "checkpoint_payload": {
+                    "shortlist": [case_job],
+                    "shortlist_diagnostics": {"retrieval_strategy": "vector_cosine_v1"},
+                }
+            }),
             cancel_requested_at=None,
             triggered_by="admin",
             trigger_source="test",
-            run_mode="run_all",
+            run_mode="stage_replay",
             jobs_input_source="path",
             candidate_profile_source="default_config",
             jobs_path=str(case_jobs_file),
@@ -1816,17 +1890,379 @@ def test_worker_uses_indexed_reuse_without_scanning_prior_runs_or_exports(
             started_at=now,
             finished_at=None,
         )
+        miss_scorer = MagicMock(
+            return_value=[{
+                "job_url": case_job["job_url"],
+                "ai_score": 0.42,
+                "fit_label": "stretch",
+                "score_reasoning": "Fresh compute on mismatch.",
+                "matched_strengths": [],
+                "key_risks": [],
+            }]
+        )
         with (
             patch("fitcv_cp.worker_job._get_bq", return_value=client),
             patch("fitcv_cp.worker_job.get_run", return_value=case_run),
             patch("fitcv_cp.worker_job.list_runs", side_effect=AssertionError("list_runs must not be called")),
-            patch(
-                "fitcv_cp.worker_job.run_pipeline",
-                return_value={"run_id": "r1", "total_jobs": 1, "passed_filter": 1, "ranked": 1, "cvs_generated": 0},
-            ) as mock_rp,
+            patch("fitcv.pipeline.load_profile_yaml", return_value=case["profile"]),
+            patch("fitcv.pipeline.run_ai_scoring", miss_scorer),
+            patch("fitcv.pipeline.store_final_ranking"),
+            patch("fitcv_cp.worker_job.commit_run_lifecycle_transition") as mock_case_commit,
         ):
             execute_pipeline_run(run_id="r1", jobs_path=str(case_jobs_file), config_path=".env.yaml")
-        assert mock_rp.call_args.kwargs["reuse_snapshots"]["ranking_ai_scores"] == []
+        assert miss_scorer.call_count == 1
+        case_summary = mock_case_commit.call_args.kwargs["summary"]
+        assert case_summary["stage_transition_artifacts"]["stages"]["ranking"]["decision_summary"]["reuse_metrics"]["reused_ai_scores"] == 0
+
+
+def test_worker_preserves_checkpoint_and_replay_compatibility_reuse_snapshots(
+    tmp_path: Path,
+) -> None:
+    jobs_file = tmp_path / "jobs.json"
+    jobs_file.write_text(json.dumps([{"job_url": "https://example.com/1"}]), encoding="utf-8")
+    compat_snapshot = {
+        "schema_version": "late_stage_reuse_v1",
+        "ranking_ai_scores": [
+            {
+                "job_url": "https://example.com/1",
+                "ai_score_input_fingerprint": "fp-compat-1",
+                "ai_score_row": {
+                    "job_url": "https://example.com/1",
+                    "ai_score": 0.88,
+                    "score_status": "valid",
+                },
+            }
+        ],
+    }
+    now = datetime.datetime(2026, 4, 1, 12, 0, tzinfo=datetime.timezone.utc)
+    sqlite_store.insert_run(
+        PipelineRun(
+            run_id="r-compat",
+            run_name="Compat",
+            status=RunStatus.QUEUED,
+            triggered_by="admin",
+            trigger_source="test",
+            created_at=now,
+            jobs_path=str(jobs_file),
+            config_path="config.yaml",
+        )
+    )
+    client = MagicMock()
+    client.query.return_value.result.return_value = iter([])
+
+    for source in ("checkpoint", "replay"):
+        cfg: dict[str, Any] = {}
+        ckpt_json = None
+        if source == "checkpoint":
+            ckpt_json = json.dumps(
+                {
+                    "checkpoint_payload": {
+                        "shortlist": [{"job_url": "https://example.com/1"}],
+                        "late_stage_reuse_snapshots": compat_snapshot,
+                    }
+                }
+            )
+        else:
+            cfg = {"runtime_inputs": {"replay_context": {"late_stage_reuse_snapshots": compat_snapshot}}}
+        run_rec = MagicMock(
+            run_id="r-compat",
+            effective_settings_json=json.dumps(cfg) if cfg else None,
+            candidate_profile_json=None,
+            jobs_input_json=None,
+            jobs_input_sha256=None,
+            jobs_input_manifest_json=None,
+            checkpoint_payload_json=ckpt_json,
+            cancel_requested_at=None,
+            triggered_by="admin",
+            trigger_source="test",
+            run_mode="manual_staged" if source == "checkpoint" else "stage_replay",
+            next_stage="ranking",
+            jobs_input_source="path",
+            candidate_profile_source="default_config",
+            jobs_path=str(jobs_file),
+            config_path="config.yaml",
+            created_at=now,
+            started_at=now,
+            finished_at=None,
+        )
+        with (
+            patch("fitcv_cp.worker_job._get_bq", return_value=client),
+            patch("fitcv_cp.worker_job.get_run", return_value=run_rec),
+            patch(
+                "fitcv_cp.sqlite_store.lookup_reusable_stage_results",
+                side_effect=AssertionError("worker must not query stage_reuse_entries"),
+            ),
+            patch(
+                "fitcv_cp.worker_job.run_pipeline",
+                return_value={"run_id": "r-compat", "total_jobs": 1, "passed_filter": 1, "ranked": 1, "cvs_generated": 0},
+            ) as mock_rp,
+        ):
+            execute_pipeline_run(run_id="r-compat", jobs_path=str(jobs_file), config_path=".env.yaml")
+
+        assert mock_rp.call_args.kwargs["reuse_snapshots"] == compat_snapshot
+
+
+def test_worker_pipeline_ordinary_path_avoids_duplicate_ranking_preparation_across_modes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import copy
+
+    import fitcv.pipeline as pipeline_mod
+    from fitcv.candidate import attach_managed_candidate_profile_provenance
+    from fitcv.config import load_config
+
+    db_path = tmp_path / "worker_pipeline_equiv.sqlite3"
+    profile_path = tmp_path / "candidate.yaml"
+    profile_path.write_text("name: Test Candidate\n", encoding="utf-8")
+    monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(db_path))
+    monkeypatch.setenv("FITCV_CANDIDATE_PROFILE_PATH", str(profile_path))
+    sqlite_store.initialize_control_plane_database(db_path, profile_path)
+
+    cfg = load_config()
+    cfg["pipeline"].update({
+        "vector_search_top_n": 3,
+        "ai_score_top_n": 3,
+        "final_top_n": 3,
+        "shortlist_strategy": "legacy_retrieval_v1",
+    })
+    cfg["reuse"] = {
+        "enrich": {"enabled": False},
+        "ranking": {"enabled": True, "source_scope": "succeeded_or_checkpointed", "match_mode": "exact", "batch_size": 2},
+        "cv_generation": {"enabled": False},
+    }
+    profile = attach_managed_candidate_profile_provenance(
+        {
+            "name": "Test Candidate",
+            "headline": "Data Engineer",
+            "skills": [{"name": "SQL"}, {"name": "Python"}],
+            "years_experience": 5,
+            "preferences": {"target_role": "Data Engineer", "domains": []},
+            "experiences": [
+                {
+                    "role": "Data Engineer",
+                    "company": "ACME",
+                    "start": "2020-01",
+                    "end": "2024-01",
+                    "bullets": ["Built SQL data pipelines in Python."],
+                }
+            ],
+            "projects": [],
+        },
+        candidate_profile_id="cand-equiv-1",
+        revision="1",
+        checksum="chk-equiv-1",
+    )
+    jobs = [
+        {
+            "job_url": f"https://example.com/jobs/equiv-{idx}",
+            "raw_job_fingerprint": hashlib.sha256(f"equiv-job-{idx}".encode("utf-8")).hexdigest(),
+            "canonical_job_identity": hashlib.sha256(f"equiv-job-{idx}".encode("utf-8")).hexdigest(),
+            "job_title": f"Data Engineer {idx}",
+            "title": f"Data Engineer {idx}",
+            "description": f"Build SQL and Python pipelines #{idx}.",
+            "description_cleaned": f"Build SQL and Python pipelines #{idx}.",
+            "required_skills": ["SQL", "Python", f"Tool{idx}"],
+            "years_required": 3,
+            "vector_rank": idx + 1,
+            "seniority": "senior",
+            "location_type": "remote",
+            "preferences": {},
+        }
+        for idx in range(3)
+    ]
+    jobs_file = tmp_path / "equiv_jobs.json"
+    jobs_text = json.dumps(jobs)
+    jobs_file.write_text(jobs_text, encoding="utf-8")
+    jobs_sha = hashlib.sha256(jobs_file.read_bytes()).hexdigest()
+
+    now = datetime.datetime(2026, 4, 1, 12, 0, tzinfo=datetime.timezone.utc)
+    for rid in ("run-fresh", "run-resumed", "run-ranking-only"):
+        sqlite_store.insert_run(
+            PipelineRun(
+                run_id=rid,
+                run_name=f"Run {rid}",
+                status=RunStatus.RUNNING,
+                triggered_by="admin",
+                trigger_source="test",
+                created_at=now,
+                started_at=now,
+                jobs_path=str(jobs_file),
+                config_path="config.yaml",
+            )
+        )
+
+    vector_env = {
+        "production_rows": [
+            {**j, "vector_similarity": 0.9 - idx * 0.05, "vector_rank": idx + 1, "retrieval_strategy": "vector_cosine_v1"}
+            for idx, j in enumerate(jobs)
+        ],
+        "audit_rows": [],
+        "diagnostics": {
+            "retrieval_strategy": "vector_cosine_v1",
+            "eligible_jobs_total": 3,
+            "scored_jobs_total": 3,
+            "production_shortlist_total": 3,
+            "embedding_coverage_rate": 1.0,
+        },
+        "candidate_query": {
+            "components": {},
+            "text": "Test Candidate Data Engineer SQL Python",
+            "candidate_query_reuse_status": "fresh_compute",
+            "candidate_query_signature": "sig-equiv",
+            "candidate_query_contract_fingerprint": "contract-equiv",
+        },
+    }
+
+    counters = {"evidence_projection": 0, "fingerprint": 0, "lookup": 0}
+    orig_proj = pipeline_mod.build_evidence_projection
+    orig_fp = pipeline_mod.build_ai_score_input_fingerprint
+    orig_lookup = sqlite_store.lookup_reusable_stage_results
+
+    def counted_proj(*args: Any, **kwargs: Any) -> Any:
+        counters["evidence_projection"] += 1
+        return orig_proj(*args, **kwargs)
+
+    def counted_fp(*args: Any, **kwargs: Any) -> Any:
+        counters["fingerprint"] += 1
+        return orig_fp(*args, **kwargs)
+
+    def counted_lookup(*args: Any, **kwargs: Any) -> Any:
+        counters["lookup"] += 1
+        return orig_lookup(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline_mod, "build_evidence_projection", counted_proj)
+    monkeypatch.setattr(pipeline_mod, "build_ai_score_input_fingerprint", counted_fp)
+    monkeypatch.setattr(sqlite_store, "lookup_reusable_stage_results", counted_lookup)
+
+    client = MagicMock()
+    client.query.return_value.result.return_value = iter([])
+
+    def _run_mode(*, run_id: str, run_mode: str, next_stage: str | None, ckpt: dict[str, Any] | None, replay_ctx: dict[str, Any] | None) -> dict[str, Any]:
+        run_cfg = copy.deepcopy(cfg)
+        run_cfg.setdefault("paths", {})["candidate_profile"] = str(profile_path)
+        if replay_ctx is not None:
+            run_cfg["runtime_inputs"] = {"replay_context": replay_ctx}
+        run_jobs = copy.deepcopy(jobs)
+        run_rec = MagicMock(
+            run_id=run_id,
+            effective_settings_json=json.dumps(run_cfg),
+            candidate_profile_json=json.dumps(profile),
+            jobs_input_json=jobs_text,
+            jobs_input_sha256=jobs_sha,
+            jobs_input_manifest_json=json.dumps({"canonical_sha256": jobs_sha}),
+            checkpoint_payload_json=json.dumps({"checkpoint_payload": ckpt}) if ckpt else None,
+            cancel_requested_at=None,
+            triggered_by="admin",
+            trigger_source="test",
+            run_mode=run_mode,
+            next_stage=next_stage,
+            jobs_input_source="path",
+            candidate_profile_source="default_config",
+            jobs_path=str(jobs_file),
+            config_path="config.yaml",
+            created_at=now,
+            started_at=now,
+            finished_at=None,
+        )
+        scorer = MagicMock(
+            side_effect=lambda batch, *_a, **_kw: [
+                {
+                    "job_url": r["job_url"],
+                    "ai_score": 0.85,
+                    "fit_label": "strong",
+                    "score_reasoning": "Match.",
+                    "matched_strengths": ["SQL"],
+                    "key_risks": [],
+                }
+                for r in batch
+            ]
+        )
+        with (
+            patch("fitcv_cp.worker_job._get_bq", return_value=client),
+            patch("fitcv_cp.worker_job.get_run", return_value=run_rec),
+            patch("fitcv.pipeline.load_config", return_value=run_cfg),
+            patch("fitcv.pipeline.parse_jobs_file", return_value=run_jobs),
+            patch("fitcv.pipeline.normalize_batch", return_value=run_jobs),
+            patch("fitcv.pipeline.normalize_batch_with_exclusions", return_value=(run_jobs, [])),
+            patch("fitcv.pipeline.load_raw_jobs"),
+            patch("fitcv.pipeline.apply_pre_enrichment_global_filters", return_value={"passed": [j["job_url"] for j in run_jobs], "rejected": []}),
+            patch("fitcv.pipeline.lookup_reusable_structured_jobs", return_value={}),
+            patch("fitcv.pipeline.enrich_batch", return_value=run_jobs),
+            patch("fitcv.pipeline.load_structured_jobs"),
+            patch("fitcv.pipeline.load_run_structured_jobs"),
+            patch("fitcv.pipeline.load_profile_yaml", return_value=copy.deepcopy(profile)),
+            patch("fitcv.pipeline.load_candidate_profile"),
+            patch("fitcv.pipeline.apply_rule_filters", return_value={"passed": [j["job_url"] for j in run_jobs], "rejected": []}),
+            patch("fitcv.pipeline.store_filter_results"),
+            patch("fitcv.pipeline.embed_and_store_jobs"),
+            patch("fitcv.pipeline.run_vector_search", return_value=vector_env),
+            patch("fitcv.pipeline.run_ai_scoring", scorer),
+            patch("fitcv.pipeline.store_final_ranking"),
+            patch("fitcv_cp.worker_job.commit_run_lifecycle_transition") as mock_commit,
+        ):
+            execute_pipeline_run(run_id=run_id, jobs_path=str(jobs_file), config_path=".env.yaml")
+        return mock_commit.call_args.kwargs["summary"]
+
+    # Fresh run (from normalize -> ranking): misses DB and seeds 3 entries.
+    counters.update({"evidence_projection": 0, "fingerprint": 0, "lookup": 0})
+    fresh_summary = _run_mode(
+        run_id="run-fresh",
+        run_mode="stage_replay",
+        next_stage=None,
+        ckpt=None,
+        replay_ctx={"start_stage": "normalize", "stop_after_stage": "ranking"},
+    )
+    assert counters == {"evidence_projection": 1, "fingerprint": len(jobs), "lookup": 1}
+    assert fresh_summary["stage_transition_artifacts"]["stages"]["ranking"]["decision_summary"]["reuse_metrics"] == {
+        "reused_ai_scores": 0,
+        "fresh_ai_scores": len(jobs),
+        "total_ai_scores": len(jobs),
+    }
+
+    # Mark run-fresh as checkpointed/awaiting_continue in SQLite so indexed reuse scope admits its entries.
+    sqlite_store.update_run_status("run-fresh", RunStatus.AWAITING_CONTINUE)
+
+    # Resumed run (from checkpointed shortlist -> ranking): hits all 3 entries with single prep/lookup pass.
+    shortlist_ckpt = {
+        "shortlist": list(fresh_summary["checkpoint_payload"]["shortlist"]),
+        "shortlist_diagnostics": dict(fresh_summary["checkpoint_payload"].get("shortlist_diagnostics") or {}),
+    }
+    counters.update({"evidence_projection": 0, "fingerprint": 0, "lookup": 0})
+    resumed_summary = _run_mode(
+        run_id="run-resumed",
+        run_mode="manual_staged",
+        next_stage="ranking",
+        ckpt=shortlist_ckpt,
+        replay_ctx=None,
+    )
+    assert counters == {"evidence_projection": 1, "fingerprint": len(jobs), "lookup": 1}
+    assert resumed_summary["stage_transition_artifacts"]["stages"]["ranking"]["decision_summary"]["reuse_metrics"] == {
+        "reused_ai_scores": len(jobs),
+        "fresh_ai_scores": 0,
+        "total_ai_scores": len(jobs),
+    }
+
+    # Ranking-only replay run: produces identical reused scores/ranks with single prep/lookup pass.
+    counters.update({"evidence_projection": 0, "fingerprint": 0, "lookup": 0})
+    ranking_only_summary = _run_mode(
+        run_id="run-ranking-only",
+        run_mode="stage_replay",
+        next_stage=None,
+        ckpt=shortlist_ckpt,
+        replay_ctx={"start_stage": "ranking", "stop_after_stage": "ranking"},
+    )
+    assert counters == {"evidence_projection": 1, "fingerprint": len(jobs), "lookup": 1}
+    assert ranking_only_summary["stage_transition_artifacts"]["stages"]["ranking"]["decision_summary"]["reuse_metrics"] == {
+        "reused_ai_scores": len(jobs),
+        "fresh_ai_scores": 0,
+        "total_ai_scores": len(jobs),
+    }
+    assert [row["job_url"] for row in resumed_summary["checkpoint_payload"]["ranked"]] == [
+        row["job_url"] for row in ranking_only_summary["checkpoint_payload"]["ranked"]
+    ]
+    assert [row["job_url"] for row in fresh_summary["checkpoint_payload"]["ranked"]] == [
+        row["job_url"] for row in ranking_only_summary["checkpoint_payload"]["ranked"]
+    ]
 
 def test_worker_reporter_event_includes_telemetry_degraded_payload() -> None:
     client = MagicMock()

@@ -8716,6 +8716,37 @@ def get_events(run_id: str, *_compat_args: Any, **_compat_kwargs: Any) -> list[R
     ]
 
 
+def get_run_retry_state_events(
+    run_id: str, attempt_id: str, *, database_path: Path | None = None
+) -> list[RunEvent]:
+    """Fetch current retry decisions for one attempt without paging audit history."""
+    path = database_path or Path(_local_sqlite_path())
+    if not path.exists():
+        return []
+    with _sqlite_connection(path, read_only=True) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            """SELECT process_id, event_id, operation, level, message, recorded_at, payload_json
+               FROM process_events
+               WHERE process_type='pipeline' AND process_id=?
+                 AND operation IN ('run_retry_intent','run_retry_publication','run_retry_deferred')
+                 AND CASE WHEN json_valid(payload_json)
+                          THEN json_extract(payload_json, '$.attempt_id') END=?
+               ORDER BY recorded_at, event_id""",
+            (run_id, attempt_id),
+        ).fetchall()
+    return [
+        RunEvent(
+            run_id=str(row["process_id"]), event_id=str(row["event_id"]),
+            stage=str(row["operation"]), level=str(row["level"]),
+            message=str(row["message"]),
+            created_at=datetime.datetime.fromisoformat(str(row["recorded_at"])),
+            payload_json=row["payload_json"],
+        )
+        for row in rows
+    ]
+
+
 def _resolve_effective_reuse_scope(
     source_run_status: Any,
     stored_scope: Any,
@@ -9787,6 +9818,22 @@ def list_active_run_ids(*, include_archived: bool = False, limit: int = 500) -> 
     return [str(row[0]) for row in rows]
 
 
+def list_actionable_runs(*, database_path: Path | None = None) -> list[PipelineRun]:
+    """Hydrate active runs directly, independent of terminal history volume."""
+    path = database_path or Path(_local_sqlite_path())
+    if not path.exists():
+        return []
+    with _sqlite_connection(path, read_only=True) as conn:
+        conn.row_factory = sqlite3.Row
+        _require_control_plane_schema(conn)
+        rows = conn.execute(
+            f"SELECT {_RUN_SUMMARY_COLUMNS} FROM pipeline_runs "
+            f"WHERE archived_at IS NULL AND backend_status IN {_ACTIVE_RUN_STATUS_SQL} "
+            "ORDER BY created_at, run_id"
+        ).fetchall()
+    return [run for row in rows if (run := _normalized_run_summary_from_row(row)) is not None]
+
+
 def list_runs(
     *_compat_args: Any,
     limit: int = 50,
@@ -10273,6 +10320,10 @@ def commit_run_lifecycle_transition(
     event: ProcessEvent | None = None,
 ) -> PersistenceResult:
     """Commit one logical run lifecycle/checkpoint/snapshot transition in one transaction."""
+    prepared_snapshot = (
+        _prepare_pipeline_snapshot(run_id, snapshot_summary, snapshot_at or datetime.datetime.now(datetime.timezone.utc))
+        if snapshot_summary is not None else None
+    )
     db_path = Path(_local_sqlite_path())
     with _sqlite_connection(db_path) as conn:
         conn.row_factory = sqlite3.Row
@@ -10312,6 +10363,7 @@ def commit_run_lifecycle_transition(
                     _conn=conn,
                     stage_delta=snapshot_stage_delta,
                     defer_run_update=True,
+                    _prepared_snapshot=prepared_snapshot,
                 )
                 result_revision_delta = int(snapshot_fields.pop("_job_result_revision_delta", 0))
 
@@ -17854,16 +17906,7 @@ def _stage_snapshot_projection_is_consistent(
     return True
 
 
-def persist_pipeline_snapshot(
-    run_id: str,
-    summary: dict[str, Any],
-    *,
-    run_status: RunStatus,
-    snapshot_at: datetime.datetime,
-    _conn: sqlite3.Connection | None = None,
-    stage_delta: bool = False,
-    defer_run_update: bool = False,
-) -> dict[str, Any]:
+def _prepare_pipeline_snapshot(run_id: str, summary: dict[str, Any], snapshot_at: datetime.datetime) -> dict[str, Any]:
     snapshot_iso = snapshot_at.isoformat()
     active_stage_ids = {stage.stage_id for stage in PROTOTYPE_STAGES}
     completed_stage_ids = {
@@ -17969,6 +18012,46 @@ def persist_pipeline_snapshot(
             )
         )
 
+    return {
+        'snapshot_iso': snapshot_iso,
+        'active_stage_ids': active_stage_ids,
+        'completed_stage_ids': completed_stage_ids,
+        'stage_artifacts': stage_artifacts,
+        'stage_blocks': stage_blocks,
+        'export_results': export_results,
+        'stage_ordinal': stage_ordinal,
+        'cv_outcome_stage_ids': cv_outcome_stage_ids,
+        'summary_total_jobs': summary_total_jobs,
+        'stage_block_updates': stage_block_updates,
+        'completed_stage_updates': completed_stage_updates,
+        'prepared_export_entries': prepared_export_entries,
+    }
+
+
+def persist_pipeline_snapshot(
+    run_id: str,
+    summary: dict[str, Any],
+    *,
+    run_status: RunStatus,
+    snapshot_at: datetime.datetime,
+    _conn: sqlite3.Connection | None = None,
+    stage_delta: bool = False,
+    defer_run_update: bool = False,
+    _prepared_snapshot: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    prepared_snapshot = _prepared_snapshot or _prepare_pipeline_snapshot(run_id, summary, snapshot_at)
+    snapshot_iso = prepared_snapshot['snapshot_iso']
+    active_stage_ids = prepared_snapshot['active_stage_ids']
+    completed_stage_ids = prepared_snapshot['completed_stage_ids']
+    stage_artifacts = prepared_snapshot['stage_artifacts']
+    stage_blocks = prepared_snapshot['stage_blocks']
+    export_results = prepared_snapshot['export_results']
+    stage_ordinal = prepared_snapshot['stage_ordinal']
+    cv_outcome_stage_ids = prepared_snapshot['cv_outcome_stage_ids']
+    summary_total_jobs = prepared_snapshot['summary_total_jobs']
+    stage_block_updates = prepared_snapshot['stage_block_updates']
+    completed_stage_updates = prepared_snapshot['completed_stage_updates']
+    prepared_export_entries = prepared_snapshot['prepared_export_entries']
     owns_transaction = _conn is None
     connection_context = (
         nullcontext(_conn)

@@ -4967,9 +4967,8 @@ def run_pipeline(
                 profile = load_profile_yaml(profile_path)
             candidate_skill_names = flatten_skills(profile)
 
-        evidence_projection = build_evidence_projection(
-            converge_candidate_profile_for_runtime(profile or {})
-        )
+        converged_profile = converge_candidate_profile_for_runtime(profile or {})
+        evidence_projection = build_evidence_projection(converged_profile)
         passed_jobs = list(state["passed_jobs"])
         candidate_filter_rejected_jobs = list(state["candidate_filter_rejected_jobs"])
         passed_job_urls = [extract_job_url(job) for job in passed_jobs if extract_job_url(job)]
@@ -5314,7 +5313,7 @@ def run_pipeline(
                 run_ai_scoring=run_ai_scoring,
                 build_ranking_features=build_ranking_features,
                 rank_jobs=rank_jobs,
-                profile_for_projection=converge_candidate_profile_for_runtime(profile or {}),
+                profile_for_projection=converged_profile,
                 evidence_projection=evidence_projection,
                 runtime_observation_callback=ranking_llm_runtime_observations.append,
                 build_reuse_decision_callback=build_reuse_decision,
@@ -5502,7 +5501,6 @@ def run_pipeline(
         cv_generation_fingerprint_by_index: dict[int, str] = {}
         top_k = int((config.get("pipeline") or {}).get("evidence_top_k") or 8)
         configured_final_top_n = int((config.get("pipeline") or {}).get("final_top_n", 15))
-        converged_profile = converge_candidate_profile_for_runtime(profile or {})
         resolved_evidence_projection = evidence_projection or build_evidence_projection(converged_profile)
         cv_generation_candidate_identity = _build_candidate_reuse_identity(
             converged_profile or profile,

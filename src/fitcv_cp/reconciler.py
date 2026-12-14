@@ -373,12 +373,29 @@ def _requeue_run(
     now: datetime.datetime,
     queue_probe: Callable[..., QueueProbeResult],
 ) -> str:
-    if initial_backoff_seconds > 0:
-        time.sleep(initial_backoff_seconds)
     stable_job_id = f"retry-{run.run_id}-{attempt_id}"
     prior = None
     pending_intent = False
-    for event in store.get_events(run.run_id):
+    deferred_until = None
+    retry_state_reader = getattr(store, "get_run_retry_state_events", None)
+    retry_db_path = _sqlite_path_for_store(store)
+    if callable(retry_state_reader):
+        retry_events = retry_state_reader(run.run_id, attempt_id)
+    elif retry_db_path is not None:
+        retry_events = sqlite_store.get_run_retry_state_events(
+            run.run_id, attempt_id, database_path=retry_db_path
+        )
+    else:
+        retry_events = store.get_events(run.run_id)
+    for event in retry_events:
+        if event.stage == "run_retry_deferred" and event.payload_json:
+            try:
+                value = json.loads(event.payload_json)
+            except (TypeError, ValueError):
+                value = None
+            if isinstance(value, dict) and value.get("attempt_id") == attempt_id:
+                deferred_until = _parse_iso_or_none(value.get("not_before"))
+            continue
         if event.stage == "run_retry_intent" and event.payload_json:
             try:
                 value = json.loads(event.payload_json)
@@ -395,6 +412,28 @@ def _requeue_run(
             continue
         if isinstance(value, dict) and value.get("attempt_id") == attempt_id:
             prior = value
+
+    if deferred_until is not None and deferred_until > now:
+        return "deferred"
+    if deferred_until is None and not pending_intent and prior is None and initial_backoff_seconds > 0:
+        not_before = now + datetime.timedelta(seconds=initial_backoff_seconds)
+        result = store.append_event(
+            RunEvent(
+                run_id=run.run_id,
+                event_id=str(uuid.uuid4()),
+                stage="run_retry_deferred",
+                level="info",
+                message="Retry deferred until backoff expires",
+                created_at=now,
+                payload_json=json.dumps(
+                    {"attempt_id": attempt_id, "not_before": not_before.isoformat()},
+                    ensure_ascii=False,
+                ),
+            )
+        )
+        if not isinstance(result, dict) or result.get("persistence_status") != "persisted":
+            raise RuntimeError("retry_backoff_persistence_failed")
+        return "deferred"
 
     def record(outcome: str, detail: str | None = None) -> None:
         result = store.append_event(
@@ -600,7 +639,15 @@ def reconcile_abandoned_attempts(
     disconnected_queue_attempts = 0
     lost_ownership_attempts = 0
 
-    for run in store.list_runs(limit=200, include_archived=False, archived_only=False):
+    actionable_runs = getattr(store, "list_actionable_runs", None)
+    if callable(actionable_runs):
+        runs = actionable_runs()
+    else:
+        db_path = _sqlite_path_for_store(store)
+        runs = sqlite_store.list_actionable_runs(database_path=db_path) if db_path is not None else store.list_runs(
+            limit=200, include_archived=False, archived_only=False
+        )
+    for run in runs:
         scanned_runs += 1
         if not can_reconcile_abandoned_attempts(run):
             continue
@@ -965,7 +1012,7 @@ def reconcile_abandoned_attempts(
                 )
                 if publication == "accepted":
                     requeued_attempts += 1
-                else:
+                elif publication != "deferred":
                     uncertain_attempts += 1
 
             if cancel_requested and transitioned_any:
@@ -983,7 +1030,17 @@ def reconcile_abandoned_attempts(
         if newest["status"] in {RunStatus.SUCCEEDED.value, RunStatus.CANCELLED.value}:
             continue
         retry_queue_job_id = None
-        for event in store.get_events(run.run_id):
+        retry_state_reader = getattr(store, "get_run_retry_state_events", None)
+        retry_db_path = _sqlite_path_for_store(store)
+        if callable(retry_state_reader):
+            retry_events = retry_state_reader(run.run_id, str(newest["attempt_id"]))
+        elif retry_db_path is not None:
+            retry_events = sqlite_store.get_run_retry_state_events(
+                run.run_id, str(newest["attempt_id"]), database_path=retry_db_path
+            )
+        else:
+            retry_events = store.get_events(run.run_id)
+        for event in retry_events:
             if event.stage != "run_retry_publication" or not event.payload_json:
                 continue
             try:
@@ -1096,7 +1153,7 @@ def reconcile_abandoned_attempts(
             )
             if publication == "accepted":
                 requeued_attempts += 1
-            else:
+            elif publication != "deferred":
                 uncertain_attempts += 1
 
     candidate_summary = store.reconcile_candidate_profile_attempts(now=now)

@@ -15,8 +15,18 @@ tags:
 import datetime
 from unittest.mock import MagicMock, patch
 
+import pytest
+
+from fitcv_cp.backend_runtime import set_backend_runtime
 from fitcv_cp.models import PipelineRun, RunEvent, RunStatus
 from fitcv_cp.worker_job import execute_pipeline_run
+
+
+@pytest.fixture(autouse=True)
+def _reset_backend_runtime() -> None:
+    set_backend_runtime(None)
+    yield
+    set_backend_runtime(None)
 
 
 def test_worker_appends_success_attempt_event_before_marking_run_succeeded() -> None:
@@ -138,7 +148,6 @@ def test_current_owner_can_persist_success_terminal_transition() -> None:
         patch("fitcv_cp.worker_job.resolve_backend_runtime", return_value=MagicMock(backend_type="bigquery", project="p", dataset="d", sqlite_path=None)),
         patch("fitcv_cp.worker_job.set_backend_runtime"),
         patch("fitcv_cp.worker_job.resolve_candidate_profile_path", return_value="profile.yaml"),
-        patch("fitcv_cp.worker_job.load_config", return_value={}),
         patch("fitcv_cp.worker_job.update_run_status", return_value={"persistence_status": "persisted"}),
         patch("fitcv_cp.worker_job.get_run", return_value=run),
         patch("fitcv_cp.worker_job._AttemptLeaseController", return_value=_Owner()),

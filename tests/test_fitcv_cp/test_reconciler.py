@@ -164,9 +164,100 @@ def test_reconcile_abandoned_attempts_requeues_when_retry_enabled() -> None:
             summary = reconcile_abandoned_attempts(store, now=now)
 
     assert summary.abandoned_attempts == 1
-    assert summary.requeued_attempts == 1
-    sleep_mock.assert_called_once_with(10)
-    enqueue_mock.assert_called_once()
+    assert summary.requeued_attempts == 0
+    assert any(event.stage == "run_retry_deferred" for event in store.appended)
+    sleep_mock.assert_not_called()
+    enqueue_mock.assert_not_called()
+
+
+def test_retry_backoff_is_durable_nonblocking_and_rechecked_on_later_passes() -> None:
+    now = datetime.datetime.now(datetime.timezone.utc)
+    run = PipelineRun("r-backoff", RunStatus.RUNNING, "admin", "test", "jobs", "config", now)
+    store = _FakeStore(runs=[run], events_by_run_id={}, appended=[], status_updates=[])
+    enqueue = patch(
+        "fitcv_cp.reconciler.enqueue_run_with_job_id",
+        return_value=(run.run_id, "retry-r-backoff-a1"),
+    )
+    with enqueue as enqueue_mock:
+        assert _requeue_run(
+            store, run, attempt_id="a1", initial_backoff_seconds=10,
+            now=now, queue_probe=lambda *_args, **_kwargs: QueueProbeResult("missing"),
+        ) == "deferred"
+        assert _requeue_run(
+            store, run, attempt_id="a1", initial_backoff_seconds=10,
+            now=now + datetime.timedelta(seconds=5),
+            queue_probe=lambda *_args, **_kwargs: QueueProbeResult("missing"),
+        ) == "deferred"
+        assert enqueue_mock.call_count == 0
+        assert _requeue_run(
+            store, run, attempt_id="a1", initial_backoff_seconds=10,
+            now=now + datetime.timedelta(seconds=10),
+            queue_probe=lambda *_args, **_kwargs: QueueProbeResult("missing"),
+        ) == "accepted"
+    assert enqueue_mock.call_count == 1
+    assert enqueue_mock.call_args.kwargs["queue_job_id"] == "retry-r-backoff-a1"
+
+
+def test_deferred_retry_does_not_block_unrelated_retryable_run() -> None:
+    now = datetime.datetime.now(datetime.timezone.utc)
+    runs = [
+        PipelineRun(run_id, RunStatus.RUNNING, "admin", "test", "jobs", "config", now)
+        for run_id in ("r-deferred", "r-next")
+    ]
+    events_by_run_id: dict[str, list[RunEvent]] = {}
+    for run in runs:
+        events_by_run_id[run.run_id] = [
+            RunEvent(
+                run_id=run.run_id,
+                event_id=f"start-{run.run_id}",
+                stage="run_attempt",
+                level="info",
+                message="attempt started",
+                created_at=now - datetime.timedelta(minutes=1),
+                payload_json=json.dumps(run_attempt_payload_v1(
+                    attempt_id=f"attempt-{run.run_id}",
+                    status=RunStatus.RUNNING.value,
+                    lease_expires_at=now - datetime.timedelta(seconds=1),
+                )),
+            )
+        ]
+    future = now + datetime.timedelta(seconds=30)
+    events_by_run_id["r-deferred"].append(RunEvent(
+        run_id="r-deferred",
+        event_id="already-deferred",
+        stage="run_retry_deferred",
+        level="info",
+        message="backoff pending",
+        created_at=now - datetime.timedelta(seconds=1),
+        payload_json=json.dumps({
+            "attempt_id": "attempt-r-deferred",
+            "not_before": future.isoformat(),
+        }),
+    ))
+    store = _FakeStore(runs=runs, events_by_run_id=events_by_run_id, appended=[], status_updates=[])
+
+    with patch(
+        "fitcv_cp.reconciler.get_run_retry_settings",
+        return_value=RetrySettings(
+            maximum_attempts=3,
+            initial_backoff_seconds=10,
+            lease_seconds=900,
+            reconciler_interval_seconds=30,
+            error_detail_limit=2048,
+        ),
+    ), patch("fitcv_cp.reconciler.time.sleep") as sleep_mock:
+        summary = reconcile_abandoned_attempts(
+            store, now=now,
+            queue_probe=lambda *_args, **_kwargs: QueueProbeResult("missing"),
+        )
+
+    assert summary.scanned_runs == 2
+    assert summary.abandoned_attempts == 2
+    assert any(
+        event.run_id == "r-next" and event.stage == "run_retry_deferred"
+        for event in store.appended
+    )
+    sleep_mock.assert_not_called()
 
 
 

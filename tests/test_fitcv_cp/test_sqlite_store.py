@@ -7153,6 +7153,62 @@ def test_full_snapshot_transition_retries_atomically_and_resumes() -> None:
     assert resumed.checkpoint_status is None
 
 
+def test_lifecycle_snapshot_preparation_finishes_before_opening_writer_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run_id = "run-snapshot-prepared-before-connection"
+    _create_normalized_run_with_jobs(run_id, [{"title": "Analyst", "job_url": "https://example.com/prep"}])
+    summary = {
+        "total_jobs": 1,
+        "completed_stages": [],
+        "export_results": [{
+            "job_outcome": {"job_key": "input:0", "stage": "ranking", "outcome": "passed"},
+        }],
+    }
+    expected_revision = sqlite_store.get_run(run_id).row_revision
+    preparation_finished = False
+    original_prepare = sqlite_store._prepare_pipeline_snapshot
+    original_connection = sqlite_store._sqlite_connection
+    connection_entry_states: list[bool] = []
+
+    def prepare(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal preparation_finished
+        result = original_prepare(*args, **kwargs)
+        preparation_finished = True
+        return result
+
+    @contextlib.contextmanager
+    def track_connection(path: Path, *, read_only: bool = False) -> Any:
+        connection_entry_states.append(preparation_finished)
+        with original_connection(path, read_only=read_only) as conn:
+            yield conn
+
+    monkeypatch.setattr(sqlite_store, "_prepare_pipeline_snapshot", prepare)
+    monkeypatch.setattr(sqlite_store, "_sqlite_connection", track_connection)
+    result = sqlite_store.commit_run_lifecycle_transition(
+        run_id,
+        status=RunStatus.RUNNING,
+        expected_row_revision=expected_revision,
+        snapshot_summary=summary,
+        snapshot_status=RunStatus.RUNNING,
+        snapshot_at=datetime.datetime(2026, 12, 14, tzinfo=datetime.timezone.utc),
+    )
+
+    assert result["persistence_status"] == "persisted"
+    assert connection_entry_states == [True]
+    committed_revision = sqlite_store.get_run(run_id).row_revision
+    stale_result = sqlite_store.commit_run_lifecycle_transition(
+        run_id,
+        status=RunStatus.RUNNING,
+        expected_row_revision=expected_revision,
+        snapshot_summary=summary,
+        snapshot_status=RunStatus.RUNNING,
+        snapshot_at=datetime.datetime(2026, 12, 14, tzinfo=datetime.timezone.utc),
+    )
+    assert stale_result["degradation_reason"] == "run_revision_conflict"
+    assert sqlite_store.get_run(run_id).row_revision == committed_revision
+
+
 def test_persist_direct_generation_snapshot_reconciles_disjoint_job_outcomes() -> None:
     run_id = "run-direct-generation-outcomes"
     run_job_ids = _create_normalized_run_with_jobs(
