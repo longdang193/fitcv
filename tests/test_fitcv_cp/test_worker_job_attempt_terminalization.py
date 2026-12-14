@@ -66,13 +66,14 @@ def test_worker_appends_success_attempt_event_before_marking_run_succeeded() -> 
                         with patch("fitcv_cp.worker_job.append_event", side_effect=_append_event):
                             with patch("fitcv_cp.worker_job.update_run_status", side_effect=_update_run_status):
                                 with patch("fitcv_cp.worker_job.commit_run_lifecycle_transition", side_effect=_commit_transition):
-                                    execute_pipeline_run(
-                                        run_id="r1",
-                                        jobs_path="data/jobs.json",
-                                        config_path=".env.yaml",
-                                        attempt_id="a1",
-                                        queue_job_id="job-1",
-                                    )
+                                    with patch("fitcv_cp.worker_job.list_run_job_ids_for_run", return_value=[]):
+                                        execute_pipeline_run(
+                                            run_id="r1",
+                                            jobs_path="data/jobs.json",
+                                            config_path=".env.yaml",
+                                            attempt_id="a1",
+                                            queue_job_id="job-1",
+                                        )
 
     attempt_finished_idx = next(
         (
@@ -148,6 +149,7 @@ def test_current_owner_can_persist_success_terminal_transition() -> None:
         patch("fitcv_cp.worker_job.resolve_backend_runtime", return_value=MagicMock(backend_type="bigquery", project="p", dataset="d", sqlite_path=None)),
         patch("fitcv_cp.worker_job.set_backend_runtime"),
         patch("fitcv_cp.worker_job.resolve_candidate_profile_path", return_value="profile.yaml"),
+        patch("fitcv_cp.worker_job.list_run_job_ids_for_run", return_value=[]),
         patch("fitcv_cp.worker_job.update_run_status", return_value={"persistence_status": "persisted"}),
         patch("fitcv_cp.worker_job.get_run", return_value=run),
         patch("fitcv_cp.worker_job._AttemptLeaseController", return_value=_Owner()),
