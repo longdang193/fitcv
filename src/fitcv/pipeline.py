@@ -7917,18 +7917,15 @@ def run_pipeline(
             profile=profile,
             config=config,
         )
-        if deferred_ranking_reusable_entries:
-            if defer_reuse_publication:
-                summary["_deferred_reusable_stage_entries"] = deferred_ranking_reusable_entries
-            else:
-                try:
-                    store_reusable_stage_results(deferred_ranking_reusable_entries)
-                except Exception:
-                    logger.warning(
-                        "[run_id=%s] Failed to persist deferred indexed ranking reuse entries",
-                        run_id,
-                        exc_info=True,
-                    )
+        if deferred_ranking_reusable_entries and not defer_reuse_publication:
+            try:
+                store_reusable_stage_results(deferred_ranking_reusable_entries)
+            except Exception:
+                logger.warning(
+                    "[run_id=%s] Failed to persist deferred indexed ranking reuse entries",
+                    run_id,
+                    exc_info=True,
+                )
         late_stage_reuse_snapshots = _build_late_stage_reuse_snapshots(
             ai_scores=ai_scores,
             candidate_identity=(
@@ -7990,6 +7987,8 @@ def run_pipeline(
                 config=config,
             ),
         }
+        if defer_reuse_publication and deferred_ranking_reusable_entries:
+            summary["_deferred_reusable_stage_entries"] = deferred_ranking_reusable_entries
         logger.info("Pipeline run complete [run_id=%s] summary=%s", run_id, summary)
         if reporter is not None:
             generation_quality = _build_cv_generation_quality_metrics(cv_generation_debug_records)

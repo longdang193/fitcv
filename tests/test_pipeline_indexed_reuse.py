@@ -363,9 +363,11 @@ def _run_cv_generation_stage(
     config: dict[str, Any],
     stop_after_stage: str | None = None,
     mock_workflow: MagicMock,
+    defer_reuse_publication: bool = False,
 ) -> dict[str, Any]:
     cv_config = copy.deepcopy(config)
-    cv_config["reuse"]["ranking"]["enabled"] = False
+    if not defer_reuse_publication:
+        cv_config["reuse"]["ranking"]["enabled"] = False
     ai_scorer = MagicMock(
         return_value=[
             {
@@ -406,7 +408,63 @@ def _run_cv_generation_stage(
             run_id=run_id,
             run_job_ids=[run_job_id],
             stop_after_stage=stop_after_stage,
+            defer_reuse_publication=defer_reuse_publication,
         )
+
+
+def test_run_pipeline_defers_fresh_ranking_entries_until_summary_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = _setup_control_plane_db(tmp_path, monkeypatch)
+    job = _base_job()
+    profile = _base_profile()
+    config = _base_config()
+    _insert_run_and_job(db_path, "run-deferred-ranking", "rj-deferred-ranking", status=RunStatus.SUCCEEDED)
+    markdown = "# Test Candidate\n## Experience\nBuilt SQL and Python pipelines.\n## Skills\nSQL, Python\n"
+    pdf_bytes = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n"
+
+    def fake_workflow(*, artifact_dir: Path, **_kwargs: Any) -> dict[str, Any]:
+        pdf_path = Path(artifact_dir) / "cv.pdf"
+        pdf_path.parent.mkdir(parents=True, exist_ok=True)
+        pdf_path.write_bytes(pdf_bytes)
+        return {
+            "outcome": "accepted",
+            "verdict": "PASS",
+            "revision_count": 1,
+            "revision_budget": 2,
+            "termination_reason": "validator_pass",
+            "cv_markdown": markdown,
+            "check_errors": [],
+            "pdf_status": "accepted",
+            "input_fingerprint": "workflow-internal-fp",
+            "render_acceptance": {
+                "render_status": "pass",
+                "renderer_status": "rendered",
+                "page_count": 1,
+                "page_fit_status": "pass",
+                "artifact_pdf_path": str(pdf_path),
+                "artifact_checksum": hashlib.sha256(pdf_bytes).hexdigest(),
+                "content_sha256": hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
+                "template_sha256": "c" * 64,
+                "render_config_fingerprint": "d" * 64,
+                **build_markdown_render_proof_identity(markdown, config),
+                "native_page_geometry": "A4",
+                "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
+            },
+        }
+
+    result = _run_cv_generation_stage(
+        run_id="run-deferred-ranking",
+        run_job_id="rj-deferred-ranking",
+        job=copy.deepcopy(job),
+        profile=copy.deepcopy(profile),
+        config=copy.deepcopy(config),
+        mock_workflow=MagicMock(side_effect=fake_workflow),
+        defer_reuse_publication=True,
+    )
+
+    assert result["cvs_generated"] == 1
+    assert len(result["_deferred_reusable_stage_entries"]) == 1
 
 
 def test_run_pipeline_cv_generation_consumes_indexed_cv_version_and_misses_on_identity_mismatch(
