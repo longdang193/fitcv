@@ -14339,8 +14339,8 @@ def _cv_outcome_totals_sql(
                    AND EXISTS (
                      SELECT 1 FROM run_job_stage_results r_nr
                      WHERE r_nr.run_job_id = j.run_job_id
-                       AND r_nr.stage_id IN ('shortlisting', 'ranking')
-                       AND r_nr.status = 'skipped'
+                     AND r_nr.stage_id IN ('enrichment', 'screening', 'shortlisting', 'ranking')
+                     AND r_nr.status IN ('rejected', 'blocked', 'failed', 'skipped')
                    )
                  )
                  OR (
@@ -14350,7 +14350,7 @@ def _cv_outcome_totals_sql(
                    AND EXISTS (
                      SELECT 1 FROM run_job_stage_results r_prev
                      WHERE r_prev.run_job_id = j.run_job_id
-                       AND r_prev.stage_id IN ('screening', 'shortlisting', 'ranking')
+                       AND r_prev.stage_id IN ('enrichment', 'screening', 'shortlisting', 'ranking')
                        AND r_prev.status IN ('rejected', 'blocked', 'failed', 'skipped')
                    )
                  )
@@ -15312,7 +15312,7 @@ def _cv_outcome_totals(
         generation_status = str(cv_row["generation_status"] or "") if cv_row is not None else ""
         pdf_status = str(cv_row["pdf_status"] or "") if cv_row is not None else ""
         prior_stage_did_not_pass = any(
-            stage_id in {"screening", "shortlisting", "ranking"}
+            stage_id in {"enrichment", "screening", "shortlisting", "ranking"}
             and str(stage_row["status"]) in {"rejected", "blocked", "failed", "skipped"}
             for stage_id, stage_row in stages.items()
         )
@@ -15320,8 +15320,8 @@ def _cv_outcome_totals(
             generation is None
             and analysis is None
             and any(
-                stage_id in {"shortlisting", "ranking"}
-                and str(stage_row["status"]) == JobStageStatus.SKIPPED.value
+                stage_id in {"enrichment", "screening", "shortlisting", "ranking"}
+                and str(stage_row["status"]) in {"rejected", "blocked", "failed", "skipped"}
                 for stage_id, stage_row in stages.items()
             )
         ) or (
@@ -17955,7 +17955,9 @@ def _prepare_pipeline_snapshot(run_id: str, summary: dict[str, Any], snapshot_at
         dict(row) for row in list(summary.get("export_results") or []) if isinstance(row, dict)
     ]
     stage_ordinal = {stage.stage_id: stage.ordinal for stage in PROTOTYPE_STAGES}
-    cv_outcome_stage_ids = {"cv-analysis", "cv-generation", "shortlisting", "ranking"}
+    cv_outcome_stage_ids = {
+        "enrichment", "screening", "shortlisting", "ranking", "cv-analysis", "cv-generation"
+    }
     summary_total_jobs = int(summary.get("total_jobs") or 0)
 
     # Precompute serialized stage and job-stage payloads before opening the write lock.

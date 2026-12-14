@@ -34,6 +34,7 @@ from fitcv_cp.settings_schema import (
     RETIRED_SETTINGS_KEYS,
     NON_OVERRIDABLE_SETTINGS_KEYS,
     apply_settings_to_config,
+    coerce_value,
     editable_agentic_settings_keys,
     editable_settings_keys,
     excluded_agentic_settings_keys,
@@ -690,6 +691,8 @@ def test_ranking_request_budget_setting_is_projected_and_applied_to_runtime_conf
         validate_settings({"pipeline.ranking_request_max_chars": 999})
     with pytest.raises(ValidationError, match="ranking_request_max_chars"):
         validate_settings({"pipeline.ranking_request_max_chars": 500_001})
+    with pytest.raises(ValueError, match="positive integer"):
+        coerce_value("pipeline.ranking_request_max_chars", 25_000.5)
 
 
 def test_experience_evidence_mode_is_an_enum_with_explicit_runtime_metadata() -> None:

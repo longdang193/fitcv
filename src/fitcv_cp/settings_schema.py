@@ -1729,14 +1729,12 @@ def coerce_value(key: str, raw: Any) -> int | float | str | bool | list[str]:
     """Cast raw value (string or numeric) to the type declared in the schema."""
     entry = _ALL_SCHEMA_BY_KEY[key]  # raises KeyError for unknown keys
     if entry["type"] == "int":
-        if key == "cv.workflow.max_rounds":
-            if isinstance(raw, bool) or isinstance(raw, float) and not raw.is_integer():
-                raise ValueError(f"{key} must be a positive integer")
-            try:
-                return int(raw)
-            except (TypeError, ValueError) as exc:
-                raise ValueError(f"{key} must be a positive integer") from exc
-        return int(raw)
+        if isinstance(raw, bool) or isinstance(raw, float) and not raw.is_integer():
+            raise ValueError(f"{key} must be a positive integer")
+        try:
+            return int(raw)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"{key} must be a positive integer") from exc
     elif entry["type"] == "float":
         return float(raw)
     elif entry["type"] == "str":
