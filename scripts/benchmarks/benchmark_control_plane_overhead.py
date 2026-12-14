@@ -115,7 +115,38 @@ class _TrackedConnection(sqlite3.Connection):
         return super().cursor(factory or _TrackedCursor)
 
     def execute(self, sql: str, parameters: Any = (), /) -> sqlite3.Cursor:
-        return self.cursor().execute(sql, parameters)
+        normalized = sql.lstrip().upper()
+        if normalized.startswith("BEGIN IMMEDIATE"):
+            started = time.perf_counter()
+            cursor = self.cursor().execute(sql, parameters)
+            acquired = time.perf_counter()
+            self._metrics["writer_wait_ms_total"] += (acquired - started) * 1000.0
+            self._metrics["writer_wait_ms_max"] = max(
+                self._metrics["writer_wait_ms_max"], (acquired - started) * 1000.0
+            )
+            self._lock_started_at = acquired
+            return cursor
+        cursor = self.cursor().execute(sql, parameters)
+        if normalized.startswith(("COMMIT", "ROLLBACK")):
+            self._finish_write_lock()
+        return cursor
+
+    def commit(self) -> None:
+        super().commit()
+        self._finish_write_lock()
+
+    def rollback(self) -> None:
+        super().rollback()
+        self._finish_write_lock()
+
+    def _finish_write_lock(self) -> None:
+        if self._lock_started_at is None:
+            return
+        elapsed_ms = (time.perf_counter() - self._lock_started_at) * 1000.0
+        self._metrics["begin_immediate_locks"] += 1
+        self._metrics["write_lock_ms_total"] += elapsed_ms
+        self._metrics["write_lock_ms_max"] = max(self._metrics["write_lock_ms_max"], elapsed_ms)
+        self._lock_started_at = None
 
     def executemany(self, sql: str, seq_of_parameters: Any, /) -> sqlite3.Cursor:
         return self.cursor().executemany(sql, seq_of_parameters)
@@ -144,14 +175,6 @@ class _TrackedConnection(sqlite3.Connection):
         elif normalized.startswith(("INSERT", "UPDATE", "DELETE", "REPLACE")):
             self._metrics["sql_dml_statements"] += 1
 
-        if normalized.startswith("BEGIN IMMEDIATE"):
-            self._lock_started_at = time.perf_counter()
-        elif normalized.startswith(("COMMIT", "ROLLBACK")) and self._lock_started_at is not None:
-            elapsed_ms = (time.perf_counter() - self._lock_started_at) * 1000.0
-            self._metrics["begin_immediate_locks"] += 1
-            self._metrics["write_lock_ms_total"] += elapsed_ms
-            self._metrics["write_lock_ms_max"] = max(self._metrics["write_lock_ms_max"], elapsed_ms)
-            self._lock_started_at = None
 
 
 @contextmanager
@@ -168,6 +191,8 @@ def _measure_sqlite(sqlite_store: Any) -> Iterator[dict[str, Any]]:
         "payload_bytes_returned": 0,
         "pdf_blob_bytes_returned": 0,
         "begin_immediate_locks": 0,
+        "writer_wait_ms_total": 0.0,
+        "writer_wait_ms_max": 0.0,
         "write_lock_ms_total": 0.0,
         "write_lock_ms_max": 0.0,
     }
@@ -547,6 +572,11 @@ def _summarize_runs(samples: list[dict[str, Any]]) -> dict[str, Any]:
             "p95": round(_percentile(locks, 0.95), 3),
             "max": round(max(locks), 3),
         },
+        "writer_wait_ms": {
+            "p50": round(_percentile([float(s["writer_wait_ms_total"]) for s in samples], 0.50), 3),
+            "p95": round(_percentile([float(s["writer_wait_ms_total"]) for s in samples], 0.95), 3),
+            "max": round(max(float(s["writer_wait_ms_max"]) for s in samples), 3),
+        },
     }
 
 
@@ -642,6 +672,192 @@ def _benchmark_ranking_reuse_batches(
     return results
 
 
+def _benchmark_ranking_reuse_preparation(
+    sqlite_store: Any,
+    *,
+    unique_count: int,
+    warmups: int,
+    iterations: int,
+) -> dict[str, Any]:
+    """Measure production ranking fingerprint collection and indexed lookup."""
+    from fitcv.evidence import build_evidence_projection
+    from fitcv.pipeline import _IndexedRankingReuseMapping, _collect_ranking_reuse_fingerprints
+
+    candidate_identity = "bench-cand-1"
+    config_fingerprint = "bench-cfg-1"
+    policy_fingerprint = "bench-pol-1"
+    evidence_items = [
+        {
+            "schema_version": "candidate-evidence.v1",
+            "evidence_id": f"bench-evidence-{idx}",
+            "kind": "work_achievement",
+            "title": f"Data pipeline project {idx}",
+            "text": f"Built Python and SQL data pipelines for production analytics project {idx}.",
+            "source_section": "experiences",
+            "parent_id": f"bench-experience-{idx}",
+            "source_refs": [{"document_id": "synthetic-benchmark-cv"}],
+            "evidence_type": "candidate_evidence",
+            "name": f"Data pipeline project {idx}",
+            "skills": ["Python", "SQL", "data pipelines"],
+            "scoring_context": f"Data Engineer production analytics Python SQL pipelines project {idx}",
+            "business_value": "Automated reliable analytics delivery",
+            "role": "Data Engineer",
+            "company": "Example Analytics",
+        }
+        for idx in range(4)
+    ]
+    profile = {
+        "schema_version": "candidate-profile.v2",
+        "name": "Benchmark Candidate",
+        "headline": "Data Engineer",
+        "skills": [{"name": "Python"}, {"name": "SQL"}, {"name": "Data pipelines"}],
+        "years_experience": 8,
+        "experiences": [],
+        "projects": [],
+        "_projected_evidence_pool": evidence_items,
+    }
+    config = {"pipeline": {"ai_score_top_n": unique_count}, "ranking": {"version": "benchmark-v1"}}
+    evidence_projection = build_evidence_projection(profile)
+    shortlist = [
+        {
+            "job_url": f"https://jobs.example.test/benchmark/{idx}",
+            "job_title": "Senior Data Engineer",
+            "required_skills": ["Python", "SQL", f"data system {idx}"],
+            "description": f"Build and operate production data pipelines, benchmark role {idx}.",
+            "coverage": {"matched_skills": ["Python", "SQL"]},
+        }
+        for idx in range(unique_count)
+    ]
+    fingerprint_samples: list[float] = []
+    fingerprints: list[str] = []
+    for sample_index in range(warmups + iterations):
+        started = time.perf_counter()
+        collected = _collect_ranking_reuse_fingerprints(
+            shortlist=shortlist,
+            candidate_summary="Benchmark candidate: senior data engineer with Python, SQL, and production pipeline experience.",
+            profile=profile,
+            config=config,
+            evidence_projection=evidence_projection,
+            resolved_route=None,
+        )
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        if sample_index >= warmups:
+            fingerprint_samples.append(elapsed_ms)
+        fingerprints = collected
+    fingerprints = list(dict.fromkeys(fingerprints))
+    sqlite_store.store_reusable_stage_entries(
+        [
+            {
+                "stage_id": "ranking_ai_score",
+                "input_fingerprint": fingerprint,
+                "candidate_identity": candidate_identity,
+                "config_fingerprint": config_fingerprint,
+                "policy_fingerprint": policy_fingerprint,
+                "scope": "succeeded",
+                "source_run_id": "bench-run-100",
+                "result_status": "valid",
+                "payload": {
+                    "ai_score_input_fingerprint": fingerprint,
+                    "ai_score": 0.85,
+                    "fit_label": "strong",
+                    "score_status": "valid",
+                },
+            }
+            for fingerprint in fingerprints
+        ]
+    )
+    resumed_count = unique_count // 2
+    resumed_rows = [
+        {
+            "ai_score_input_fingerprint": fingerprint,
+            "candidate_identity": candidate_identity,
+            "config_fingerprint": config_fingerprint,
+            "policy_fingerprint": policy_fingerprint,
+            "scope": "succeeded",
+            "ai_score_row": {
+                "ai_score_input_fingerprint": fingerprint,
+                "ai_score": 0.85,
+                "fit_label": "strong",
+                "score_status": "valid",
+            },
+        }
+        for fingerprint in fingerprints[:resumed_count]
+    ]
+    results: dict[str, Any] = {}
+    for scenario, start_stage, snapshot_rows in (
+        ("fresh", "normalize", []),
+        ("resumed", "ranking", resumed_rows),
+        ("ranking_only", "ranking", []),
+    ):
+        samples: list[dict[str, Any]] = []
+        matched_count = 0
+        for sample_index in range(warmups + iterations):
+            calls = {"count": 0}
+
+            def lookup(*args: Any, **kwargs: Any) -> Any:
+                calls["count"] += 1
+                return sqlite_store.lookup_reusable_stage_results(*args, **kwargs)
+
+            def prepare() -> tuple[int, int]:
+                mapping = _IndexedRankingReuseMapping(
+                    snapshot_rows=snapshot_rows,
+                    candidate_identity=candidate_identity,
+                    config_fingerprint=config_fingerprint,
+                    policy_fingerprint=policy_fingerprint,
+                    source_scope="succeeded",
+                    lookup_fn=lookup,
+                    batch_size=100,
+                )
+                indexed = mapping.prefetch(fingerprints)
+                return len(mapping._snapshot_by_fp), len(indexed)
+
+            if sample_index < warmups:
+                prepare()
+                continue
+            fingerprint_elapsed_ms = fingerprint_samples[sample_index - warmups]
+            pipeline_started = time.perf_counter()
+            with _measure_sqlite(sqlite_store) as metrics:
+                snapshot_count, matched_count = prepare()
+            pipeline_elapsed_ms = (time.perf_counter() - pipeline_started) * 1000.0
+            metrics["preparation_calls"] = calls["count"]
+            metrics["input_fingerprints"] = unique_count
+            metrics["snapshot_fingerprints"] = snapshot_count
+            metrics["ranking_fingerprint_evidence_ms"] = fingerprint_elapsed_ms
+            metrics["pipeline_lookup_mapping_ms"] = pipeline_elapsed_ms
+            metrics["ranking_preparation_plus_lookup_total_ms"] = fingerprint_elapsed_ms + pipeline_elapsed_ms
+            samples.append(metrics)
+        metric_summary = _summarize_runs(samples)
+        results[scenario] = {
+            **metric_summary,
+            "ranking_fingerprint_evidence_ms": {
+                "p50": round(_percentile([float(sample["ranking_fingerprint_evidence_ms"]) for sample in samples], 0.50), 3),
+                "p95": round(_percentile([float(sample["ranking_fingerprint_evidence_ms"]) for sample in samples], 0.95), 3),
+                "max": round(max(float(sample["ranking_fingerprint_evidence_ms"]) for sample in samples), 3),
+            },
+            "pipeline_lookup_mapping_ms": {
+                "p50": round(_percentile([float(sample["pipeline_lookup_mapping_ms"]) for sample in samples], 0.50), 3),
+                "p95": round(_percentile([float(sample["pipeline_lookup_mapping_ms"]) for sample in samples], 0.95), 3),
+                "max": round(max(float(sample["pipeline_lookup_mapping_ms"]) for sample in samples), 3),
+            },
+            "ranking_preparation_plus_lookup_total_ms": {
+                "p50": round(_percentile([float(sample["ranking_preparation_plus_lookup_total_ms"]) for sample in samples], 0.50), 3),
+                "p95": round(_percentile([float(sample["ranking_preparation_plus_lookup_total_ms"]) for sample in samples], 0.95), 3),
+                "max": round(max(float(sample["ranking_preparation_plus_lookup_total_ms"]) for sample in samples), 3),
+            },
+            "production_boundary": "fitcv.pipeline._collect_ranking_reuse_fingerprints then fitcv.pipeline._IndexedRankingReuseMapping.prefetch",
+            "pipeline_start_stage": start_stage,
+            "unique_input_fingerprints": unique_count,
+            "ranking_shortlist_jobs": len(shortlist),
+            "candidate_profile_evidence_items": len(evidence_projection.get("items") or []),
+            "collected_fingerprints": len(fingerprints),
+            "snapshot_fingerprints": resumed_count if scenario == "resumed" else 0,
+            "matched_entries": matched_count,
+            "preparation_calls": int(statistics.median(sample["preparation_calls"] for sample in samples)),
+            "fingerprints_prepared": int(statistics.median(sample["input_fingerprints"] for sample in samples)),
+        }
+    return results
+
+
 def _benchmark_snapshot_paths(
     sqlite_store: Any,
     *,
@@ -727,6 +943,7 @@ def _benchmark_snapshot_paths(
     measurements: dict[str, Any] = {}
     semantic_rows: dict[str, list[tuple[str, str, str]]] = {}
     for path_name, persist in paths.items():
+        mutation_revision = 0
         for _ in range(warmups):
             persist_changed_revision(persist)
         samples: list[dict[str, Any]] = []
@@ -798,6 +1015,145 @@ def _benchmark_snapshot_paths(
         raise AssertionError(f"snapshot path result semantics differ: {measurements['result_semantics']}")
     measurements["unchanged_replay"] = unchanged_replay
     return measurements
+
+
+def _measure_snapshot_call(sqlite_store: Any, persist: Any) -> dict[str, Any]:
+    """Measure snapshot preparation before the measured lifecycle writer opens its DB connection."""
+    original_connection = sqlite_store._sqlite_connection
+    call_started = time.perf_counter()
+    metrics: dict[str, Any] = {}
+    owner_thread = threading.get_ident()
+
+    @contextmanager
+    def timed_connection(*args: Any, **kwargs: Any) -> Iterator[Any]:
+        if threading.get_ident() == owner_thread and "snapshot_preparation_ms" not in metrics:
+            metrics["snapshot_preparation_ms"] = (time.perf_counter() - call_started) * 1000.0
+        with original_connection(*args, **kwargs) as conn:
+            yield conn
+
+    sqlite_store._sqlite_connection = timed_connection
+    try:
+        with _measure_sqlite(sqlite_store) as sql_metrics:
+            persist()
+        metrics.update(sql_metrics)
+        return metrics
+    finally:
+        sqlite_store._sqlite_connection = original_connection
+
+
+def _benchmark_snapshot_change_workloads(
+    sqlite_store: Any,
+    *,
+    run_ids: dict[int, str],
+    warmups: int,
+    iterations: int,
+    concurrent_activity: bool,
+    heartbeat_run_id: str,
+) -> dict[str, Any]:
+    """Measure sparse, mixed, and full atomic lifecycle snapshot changes."""
+    from fitcv_cp.models import RunStatus
+
+    results: dict[str, Any] = {}
+    for size, run_id in run_ids.items():
+        for density, fraction in (("sparse", 0.01), ("mixed", 0.50), ("full", 1.0)):
+            changed_count = max(1, int(size * fraction))
+            baseline = [
+                {
+                    "job_url": f"https://jobs.benchmark.test/job/{idx:05d}",
+                    "pipeline_status": "passed" if idx % 2 == 0 else "rejected",
+                    "job_outcome": {
+                        "job_key": f"input:{idx}",
+                        "stage": "screening",
+                        "outcome": "passed" if idx % 2 == 0 else "rejected",
+                        "reason_code": "bench_snapshot",
+                    },
+                }
+                for idx in range(size)
+            ]
+            summary = {
+                "total_jobs": size,
+                "passed_filter": size // 2,
+                "rejected_jobs": size - size // 2,
+                "completed_stages": ["enrichment", "screening"],
+                "stage_transition_artifacts": {
+                    "stages": {"screening": {"status": "completed", "output_counts": {"passed": size // 2}}}
+                },
+                "export_results": baseline,
+            }
+            run_row = sqlite_store.get_run(run_id)
+            if run_row is None:
+                raise RuntimeError(f"benchmark run missing: {run_id}")
+            expected_revision = int(run_row.row_revision)
+            snapshot_index = 0
+
+            def persist_changed_snapshot() -> None:
+                nonlocal expected_revision, snapshot_index
+                for idx in range(changed_count):
+                    row = baseline[idx]
+                    outcome = "rejected" if (idx + snapshot_index) % 2 == 0 else "passed"
+                    row["pipeline_status"] = outcome
+                    row["job_outcome"]["outcome"] = outcome
+                result = sqlite_store.commit_run_lifecycle_transition(
+                    run_id,
+                    status=RunStatus.RUNNING,
+                    expected_row_revision=expected_revision,
+                    snapshot_summary=summary,
+                    snapshot_status=RunStatus.RUNNING,
+                    snapshot_at=datetime.datetime.now(datetime.timezone.utc),
+                    snapshot_stage_delta=False,
+                )
+                if result.get("persistence_status") != "persisted":
+                    raise RuntimeError(f"benchmark lifecycle snapshot failed: {result}")
+                expected_revision += 1
+                snapshot_index += 1
+
+            for _ in range(warmups):
+                persist_changed_snapshot()
+
+            stop_activity = threading.Event()
+            activity_counts = {"reader_queries": 0, "heartbeat_updates": 0, "errors": 0}
+
+            def activity_loop() -> None:
+                while not stop_activity.is_set():
+                    try:
+                        sqlite_store.get_run_detail(run_id)
+                        activity_counts["reader_queries"] += 1
+                        sqlite_store.update_run_status(heartbeat_run_id, RunStatus.RUNNING)
+                        activity_counts["heartbeat_updates"] += 1
+                    except Exception:
+                        activity_counts["errors"] += 1
+                    stop_activity.wait(0.002)
+
+            activity_thread = None
+            if concurrent_activity:
+                activity_thread = threading.Thread(target=activity_loop, daemon=True)
+                activity_thread.start()
+            try:
+                samples = [_measure_snapshot_call(sqlite_store, persist_changed_snapshot) for _ in range(iterations)]
+            finally:
+                stop_activity.set()
+                if activity_thread is not None:
+                    activity_thread.join(timeout=5)
+            summary_metrics = _summarize_runs(samples)
+            summary_metrics["snapshot_preparation_ms"] = {
+                "p50": round(_percentile([float(sample["snapshot_preparation_ms"]) for sample in samples], 0.50), 3),
+                "p95": round(_percentile([float(sample["snapshot_preparation_ms"]) for sample in samples], 0.95), 3),
+                "max": round(max(float(sample["snapshot_preparation_ms"]) for sample in samples), 3),
+                "boundary": "call entry through completion of pure preparation before first SQLite connection",
+            }
+            summary_metrics["workload"] = {
+                "run_jobs": size,
+                "change_density": density,
+                "changed_rows_per_write": changed_count,
+                "materialized_result_rows": size,
+                "transaction_path": "commit_run_lifecycle_transition",
+            }
+            summary_metrics["concurrent_activity"] = {
+                "enabled": concurrent_activity,
+                **activity_counts,
+            }
+            results[f"size_{size}_{density}"] = summary_metrics
+    return results
 
 
 class _MockLlmServer(ThreadingHTTPServer):
@@ -1069,6 +1425,7 @@ def main() -> None:
     parser.add_argument("--console-conflicts", type=int, default=25)
     parser.add_argument("--console-journals", type=int, default=10)
     parser.add_argument("--llm-calls-per-stage", type=int, default=10)
+    parser.add_argument("--skip-llm-transport", action="store_true", help="Skip the local mock-server transport benchmark entirely.")
     parser.add_argument("--output", default="", help="Optional JSON report output path.")
     args = parser.parse_args()
 
@@ -1106,6 +1463,7 @@ def main() -> None:
             "console_conflicts": args.console_conflicts,
             "console_journals": args.console_journals,
             "llm_calls_per_stage": args.llm_calls_per_stage,
+            "skip_llm_transport": args.skip_llm_transport,
         },
         "storage_reads": {},
         "storage_writes": {},
@@ -1114,6 +1472,8 @@ def main() -> None:
             "stdlib sqlite3 does not expose C-level B-tree rows/pages scanned prior to WHERE filtering; sqlite_rows_returned and sqlite_payload_bytes_returned measure rows and column payloads materialized across cursor fetch calls.",
             "LLM transport benchmark uses a local loopback ThreadingHTTPServer with instant mock JSON responses; measured latency reflects client/transport/runtime overhead and excludes remote provider inference time.",
             "Polling cadence, end-to-end CV generation, retry behavior, and cold-cache behavior are unavailable in this local seeded benchmark and are not measured.",
+            "Ranking reuse invokes the production pipeline fingerprint/evidence collector and indexed mapping on synthetic fixtures; it does not invoke the worker-side precollector, run_pipeline end-to-end, or provider inference.",
+            "Snapshot preparation latency is measured through the pure preparation boundary before the first SQLite connection; lock wait and hold are instrumented separately. Concurrent heartbeat activity is a repeated RUNNING status refresh paired with run-detail reads.",
         ],
     }
 
@@ -1215,6 +1575,12 @@ def main() -> None:
                 warmups=args.warmups,
                 iterations=args.iterations,
             )
+            report["storage_reads"]["ranking_reuse_preparation"] = _benchmark_ranking_reuse_preparation(
+                sqlite_store,
+                unique_count=max(120, min(max(run_sizes), 250)),
+                warmups=args.warmups,
+                iterations=args.iterations,
+            )
 
             # 4. Storage writes: update_run_status and persist_pipeline_snapshot
             medium_size = run_sizes[min(1, len(run_sizes) - 1)]
@@ -1273,13 +1639,24 @@ def main() -> None:
                 warmups=args.warmups,
                 iterations=args.iterations,
             )
+            report["storage_writes"]["snapshot_change_density"] = _benchmark_snapshot_change_workloads(
+                sqlite_store,
+                run_ids=seed_info["run_ids"],
+                warmups=args.warmups,
+                iterations=args.iterations,
+                concurrent_activity=True,
+                heartbeat_run_id=seed_info["snapshot_run_id"],
+            )
 
         # 5. LLM transport benchmark
-        report["llm_transport"] = _benchmark_llm_transport(
-            calls_per_stage=args.llm_calls_per_stage,
-            warmups=args.warmups,
-            iterations=args.iterations,
-        )
+        if not args.skip_llm_transport:
+            report["llm_transport"] = _benchmark_llm_transport(
+                calls_per_stage=args.llm_calls_per_stage,
+                warmups=args.warmups,
+                iterations=args.iterations,
+            )
+        else:
+            report["llm_transport"] = {"measured": False, "reason": "skipped_by_flag", "provider_calls": 0}
     finally:
         if prev_sqlite_path is None:
             os.environ.pop("FITCV_CP_SQLITE_PATH", None)

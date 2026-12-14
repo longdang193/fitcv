@@ -164,9 +164,100 @@ def test_reconcile_abandoned_attempts_requeues_when_retry_enabled() -> None:
             summary = reconcile_abandoned_attempts(store, now=now)
 
     assert summary.abandoned_attempts == 1
-    assert summary.requeued_attempts == 1
-    sleep_mock.assert_called_once_with(10)
-    enqueue_mock.assert_called_once()
+    assert summary.requeued_attempts == 0
+    assert any(event.stage == "run_retry_deferred" for event in store.appended)
+    sleep_mock.assert_not_called()
+    enqueue_mock.assert_not_called()
+
+
+def test_retry_backoff_is_durable_nonblocking_and_rechecked_on_later_passes() -> None:
+    now = datetime.datetime.now(datetime.timezone.utc)
+    run = PipelineRun("r-backoff", RunStatus.RUNNING, "admin", "test", "jobs", "config", now)
+    store = _FakeStore(runs=[run], events_by_run_id={}, appended=[], status_updates=[])
+    enqueue = patch(
+        "fitcv_cp.reconciler.enqueue_run_with_job_id",
+        return_value=(run.run_id, "retry-r-backoff-a1"),
+    )
+    with enqueue as enqueue_mock:
+        assert _requeue_run(
+            store, run, attempt_id="a1", initial_backoff_seconds=10,
+            now=now, queue_probe=lambda *_args, **_kwargs: QueueProbeResult("missing"),
+        ) == "deferred"
+        assert _requeue_run(
+            store, run, attempt_id="a1", initial_backoff_seconds=10,
+            now=now + datetime.timedelta(seconds=5),
+            queue_probe=lambda *_args, **_kwargs: QueueProbeResult("missing"),
+        ) == "deferred"
+        assert enqueue_mock.call_count == 0
+        assert _requeue_run(
+            store, run, attempt_id="a1", initial_backoff_seconds=10,
+            now=now + datetime.timedelta(seconds=10),
+            queue_probe=lambda *_args, **_kwargs: QueueProbeResult("missing"),
+        ) == "accepted"
+    assert enqueue_mock.call_count == 1
+    assert enqueue_mock.call_args.kwargs["queue_job_id"] == "retry-r-backoff-a1"
+
+
+def test_deferred_retry_does_not_block_unrelated_retryable_run() -> None:
+    now = datetime.datetime.now(datetime.timezone.utc)
+    runs = [
+        PipelineRun(run_id, RunStatus.RUNNING, "admin", "test", "jobs", "config", now)
+        for run_id in ("r-deferred", "r-next")
+    ]
+    events_by_run_id: dict[str, list[RunEvent]] = {}
+    for run in runs:
+        events_by_run_id[run.run_id] = [
+            RunEvent(
+                run_id=run.run_id,
+                event_id=f"start-{run.run_id}",
+                stage="run_attempt",
+                level="info",
+                message="attempt started",
+                created_at=now - datetime.timedelta(minutes=1),
+                payload_json=json.dumps(run_attempt_payload_v1(
+                    attempt_id=f"attempt-{run.run_id}",
+                    status=RunStatus.RUNNING.value,
+                    lease_expires_at=now - datetime.timedelta(seconds=1),
+                )),
+            )
+        ]
+    future = now + datetime.timedelta(seconds=30)
+    events_by_run_id["r-deferred"].append(RunEvent(
+        run_id="r-deferred",
+        event_id="already-deferred",
+        stage="run_retry_deferred",
+        level="info",
+        message="backoff pending",
+        created_at=now - datetime.timedelta(seconds=1),
+        payload_json=json.dumps({
+            "attempt_id": "attempt-r-deferred",
+            "not_before": future.isoformat(),
+        }),
+    ))
+    store = _FakeStore(runs=runs, events_by_run_id=events_by_run_id, appended=[], status_updates=[])
+
+    with patch(
+        "fitcv_cp.reconciler.get_run_retry_settings",
+        return_value=RetrySettings(
+            maximum_attempts=3,
+            initial_backoff_seconds=10,
+            lease_seconds=900,
+            reconciler_interval_seconds=30,
+            error_detail_limit=2048,
+        ),
+    ), patch("fitcv_cp.reconciler.time.sleep") as sleep_mock:
+        summary = reconcile_abandoned_attempts(
+            store, now=now,
+            queue_probe=lambda *_args, **_kwargs: QueueProbeResult("missing"),
+        )
+
+    assert summary.scanned_runs == 2
+    assert summary.abandoned_attempts == 2
+    assert any(
+        event.run_id == "r-next" and event.stage == "run_retry_deferred"
+        for event in store.appended
+    )
+    sleep_mock.assert_not_called()
 
 
 
@@ -681,3 +772,239 @@ def test_retry_metadata_cas_preserves_replacement_worker_completion() -> None:
     assert outcome == "accepted_pending"
     assert run.status is RunStatus.SUCCEEDED
     assert store.status_updates == []
+
+
+def test_deferred_retry_clears_stale_queue_binding_and_sets_queued() -> None:
+    now = datetime.datetime.now(datetime.timezone.utc)
+    run = PipelineRun(
+        run_id="r-stale-binding",
+        status=RunStatus.RUNNING,
+        triggered_by="admin",
+        trigger_source="ui",
+        jobs_path="data/jobs.json",
+        config_path=".env.yaml",
+        created_at=now - datetime.timedelta(minutes=5),
+        queue_job_id="stale-rq-job-1",
+    )
+    payload = run_attempt_payload_v1(
+        attempt_id="a-stale-1",
+        status=RunStatus.RUNNING.value,
+        lease_expires_at=now - datetime.timedelta(seconds=5),
+        rq_job_id="stale-rq-job-1",
+    )
+    store = _FakeStore(
+        runs=[run],
+        events_by_run_id={
+            "r-stale-binding": [
+                RunEvent(
+                    run_id="r-stale-binding",
+                    event_id="ev-start",
+                    stage="run_attempt",
+                    level="info",
+                    message="start",
+                    created_at=now - datetime.timedelta(minutes=1),
+                    payload_json=json.dumps(payload, ensure_ascii=False),
+                )
+            ]
+        },
+        appended=[],
+        status_updates=[],
+    )
+
+    with (
+        patch(
+            "fitcv_cp.reconciler.get_run_retry_settings",
+            return_value=RetrySettings(
+                maximum_attempts=3,
+                initial_backoff_seconds=10,
+                lease_seconds=900,
+                reconciler_interval_seconds=30,
+                error_detail_limit=2048,
+            ),
+        ),
+        patch("fitcv_cp.reconciler.enqueue_run_with_job_id") as enqueue_mock,
+    ):
+        summary = reconcile_abandoned_attempts(
+            store,
+            now=now,
+            queue_probe=lambda *_args, **_kwargs: QueueProbeResult("missing"),
+        )
+
+    assert summary.abandoned_attempts == 1
+    assert summary.requeued_attempts == 0
+    assert run.status is RunStatus.QUEUED
+    assert run.queue_job_id == ""
+    enqueue_mock.assert_not_called()
+
+
+def test_deferred_retry_schedules_wakeup_and_publishes_without_page_access() -> None:
+    now = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=15)
+    run = PipelineRun(
+        run_id="r-wakeup",
+        status=RunStatus.RUNNING,
+        triggered_by="admin",
+        trigger_source="ui",
+        jobs_path="data/jobs.json",
+        config_path=".env.yaml",
+        created_at=now - datetime.timedelta(minutes=5),
+        queue_job_id="stale-wakeup-job",
+    )
+    payload = run_attempt_payload_v1(
+        attempt_id="a-wakeup-1",
+        status=RunStatus.RUNNING.value,
+        lease_expires_at=now - datetime.timedelta(seconds=1),
+        rq_job_id="stale-wakeup-job",
+    )
+    store = _FakeStore(
+        runs=[run],
+        events_by_run_id={
+            "r-wakeup": [
+                RunEvent(
+                    run_id="r-wakeup",
+                    event_id="ev-start",
+                    stage="run_attempt",
+                    level="info",
+                    message="start",
+                    created_at=now - datetime.timedelta(minutes=1),
+                    payload_json=json.dumps(payload, ensure_ascii=False),
+                )
+            ]
+        },
+        appended=[],
+        status_updates=[],
+    )
+
+    scheduled: list[tuple[float, object]] = []
+
+    class _FakeTimer:
+        def __init__(self, interval, function):
+            self.interval = interval
+            self.function = function
+            self.daemon = False
+            self.started = False
+            self.cancelled = False
+
+        def start(self):
+            self.started = True
+            scheduled.append((self.interval, self.function))
+
+        def cancel(self):
+            self.cancelled = True
+
+    with (
+        patch(
+            "fitcv_cp.reconciler.get_run_retry_settings",
+            return_value=RetrySettings(
+                maximum_attempts=3,
+                initial_backoff_seconds=10,
+                lease_seconds=900,
+                reconciler_interval_seconds=30,
+                error_detail_limit=2048,
+            ),
+        ),
+        patch("fitcv_cp.reconciler.threading.Timer", _FakeTimer),
+        patch(
+            "fitcv_cp.reconciler.enqueue_run_with_job_id",
+            return_value=("r-wakeup", "retry-r-wakeup-a-wakeup-1"),
+        ) as enqueue_mock,
+    ):
+        probe = lambda *_args, **_kwargs: QueueProbeResult("missing")
+        summary = reconcile_abandoned_attempts(store, now=now, queue_probe=probe)
+        assert summary.abandoned_attempts == 1
+        assert summary.requeued_attempts == 0
+        assert len(scheduled) == 1
+        assert scheduled[0][0] == 10.0
+        enqueue_mock.assert_not_called()
+
+        # Simulate the scheduled timer firing at eligible time without any manual pass.
+        scheduled[0][1]()
+
+    enqueue_mock.assert_called_once()
+    assert enqueue_mock.call_args.kwargs["queue_job_id"] == "retry-r-wakeup-a-wakeup-1"
+    assert run.status is RunStatus.QUEUED
+    assert run.queue_job_id == "retry-r-wakeup-a-wakeup-1"
+
+
+def test_deferred_queued_attempt_without_queue_binding_publishes_after_deadline() -> None:
+    now = datetime.datetime.now(datetime.timezone.utc)
+    run = PipelineRun(
+        run_id="r-unbound-deferred",
+        status=RunStatus.QUEUED,
+        triggered_by="admin",
+        trigger_source="ui",
+        jobs_path="data/jobs.json",
+        config_path=".env.yaml",
+        created_at=now - datetime.timedelta(minutes=5),
+        queue_job_id="",
+    )
+    abandoned_payload = run_attempt_payload_v1(
+        attempt_id="a-unbound-1",
+        status="abandoned",
+        lease_expires_at=now - datetime.timedelta(seconds=30),
+    )
+    not_before = now + datetime.timedelta(seconds=10)
+    store = _FakeStore(
+        runs=[run],
+        events_by_run_id={
+            "r-unbound-deferred": [
+                RunEvent(
+                    run_id="r-unbound-deferred",
+                    event_id="ev-abandoned",
+                    stage="run_attempt",
+                    level="warning",
+                    message="abandoned",
+                    created_at=now - datetime.timedelta(seconds=10),
+                    payload_json=json.dumps(abandoned_payload, ensure_ascii=False),
+                ),
+                RunEvent(
+                    run_id="r-unbound-deferred",
+                    event_id="ev-deferred",
+                    stage="run_retry_deferred",
+                    level="info",
+                    message="deferred",
+                    created_at=now,
+                    payload_json=json.dumps(
+                        {"attempt_id": "a-unbound-1", "not_before": not_before.isoformat()},
+                        ensure_ascii=False,
+                    ),
+                ),
+            ]
+        },
+        appended=[],
+        status_updates=[],
+    )
+
+    with (
+        patch(
+            "fitcv_cp.reconciler.get_run_retry_settings",
+            return_value=RetrySettings(
+                maximum_attempts=3,
+                initial_backoff_seconds=10,
+                lease_seconds=900,
+                reconciler_interval_seconds=30,
+                error_detail_limit=2048,
+            ),
+        ),
+        patch(
+            "fitcv_cp.reconciler.enqueue_run_with_job_id",
+            return_value=("r-unbound-deferred", "retry-r-unbound-deferred-a-unbound-1"),
+        ) as enqueue_mock,
+    ):
+        before_deadline = reconcile_abandoned_attempts(
+            store,
+            now=now + datetime.timedelta(seconds=5),
+            queue_probe=lambda *_args, **_kwargs: QueueProbeResult("missing"),
+        )
+        assert before_deadline.requeued_attempts == 0
+        enqueue_mock.assert_not_called()
+
+        after_deadline = reconcile_abandoned_attempts(
+            store,
+            now=now + datetime.timedelta(seconds=10),
+            queue_probe=lambda *_args, **_kwargs: QueueProbeResult("missing"),
+        )
+
+    assert after_deadline.requeued_attempts == 1
+    enqueue_mock.assert_called_once()
+    assert enqueue_mock.call_args.kwargs["queue_job_id"] == "retry-r-unbound-deferred-a-unbound-1"
+    assert run.queue_job_id == "retry-r-unbound-deferred-a-unbound-1"

@@ -21,6 +21,7 @@ import datetime
 import inspect
 import json
 import os
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -56,6 +57,87 @@ class ReconcileSummary:
     uncertain_attempts: int = 0
     disconnected_queue_attempts: int = 0
     lost_ownership_attempts: int = 0
+
+
+_DEFERRED_RETRY_TIMERS_LOCK = threading.Lock()
+_DEFERRED_RETRY_TIMERS: dict[tuple[str, str], threading.Timer] = {}
+
+
+def _cancel_deferred_retry_wakeup(run_id: str, attempt_id: str) -> None:
+    key = (str(run_id), str(attempt_id))
+    with _DEFERRED_RETRY_TIMERS_LOCK:
+        existing = _DEFERRED_RETRY_TIMERS.pop(key, None)
+    if existing is not None:
+        existing.cancel()
+
+
+def _schedule_deferred_retry_wakeup(
+    store: RunStore,
+    *,
+    run_id: str,
+    attempt_id: str,
+    delay_seconds: float,
+    queue_probe: Callable[..., QueueProbeResult] | None,
+) -> None:
+    key = (str(run_id), str(attempt_id))
+    delay = max(0.0, float(delay_seconds))
+    timer_holder: list[threading.Timer] = []
+
+    def _on_backoff_elapsed() -> None:
+        with _DEFERRED_RETRY_TIMERS_LOCK:
+            current = _DEFERRED_RETRY_TIMERS.get(key)
+            if timer_holder and current is timer_holder[0]:
+                _DEFERRED_RETRY_TIMERS.pop(key, None)
+        try:
+            reconcile_abandoned_attempts(store, queue_probe=queue_probe)
+        except Exception:
+            pass
+
+    timer = threading.Timer(delay, _on_backoff_elapsed)
+    timer.daemon = True
+    timer_holder.append(timer)
+    with _DEFERRED_RETRY_TIMERS_LOCK:
+        previous = _DEFERRED_RETRY_TIMERS.pop(key, None)
+        _DEFERRED_RETRY_TIMERS[key] = timer
+    if previous is not None:
+        previous.cancel()
+    timer.start()
+
+
+def _commit_run_queued_state(
+    store: RunStore,
+    run: Any,
+    *,
+    queue_job_id: str,
+    error_message: str,
+) -> bool:
+    expected_revision = getattr(run, "row_revision", None)
+    lifecycle_commit = getattr(store, "commit_run_lifecycle_transition", None)
+    if callable(lifecycle_commit) and expected_revision is not None:
+        result = lifecycle_commit(
+            run.run_id,
+            status=RunStatus.QUEUED,
+            queue_job_id=queue_job_id,
+            error_message=error_message,
+            expected_row_revision=expected_revision,
+        )
+        if isinstance(result, dict) and result.get("persistence_status") not in {None, "persisted"}:
+            return False
+    else:
+        store.update_run_status(
+            run.run_id,
+            RunStatus.QUEUED,
+            queue_job_id=queue_job_id,
+            error_message=error_message,
+        )
+    try:
+        run.status = RunStatus.QUEUED
+        run.queue_job_id = queue_job_id
+        if expected_revision is not None:
+            run.row_revision = int(expected_revision) + 1
+    except AttributeError:
+        pass
+    return True
 
 
 def _utc_datetime(value: datetime.datetime | None = None) -> datetime.datetime:
@@ -372,13 +454,31 @@ def _requeue_run(
     initial_backoff_seconds: int,
     now: datetime.datetime,
     queue_probe: Callable[..., QueueProbeResult],
+    on_deferred: Callable[[datetime.datetime], None] | None = None,
 ) -> str:
-    if initial_backoff_seconds > 0:
-        time.sleep(initial_backoff_seconds)
     stable_job_id = f"retry-{run.run_id}-{attempt_id}"
     prior = None
     pending_intent = False
-    for event in store.get_events(run.run_id):
+    deferred_until = None
+    retry_state_reader = getattr(store, "get_run_retry_state_events", None)
+    retry_db_path = _sqlite_path_for_store(store)
+    if callable(retry_state_reader):
+        retry_events = retry_state_reader(run.run_id, attempt_id)
+    elif retry_db_path is not None:
+        retry_events = sqlite_store.get_run_retry_state_events(
+            run.run_id, attempt_id, database_path=retry_db_path
+        )
+    else:
+        retry_events = store.get_events(run.run_id)
+    for event in retry_events:
+        if event.stage == "run_retry_deferred" and event.payload_json:
+            try:
+                value = json.loads(event.payload_json)
+            except (TypeError, ValueError):
+                value = None
+            if isinstance(value, dict) and value.get("attempt_id") == attempt_id:
+                deferred_until = _parse_iso_or_none(value.get("not_before"))
+            continue
         if event.stage == "run_retry_intent" and event.payload_json:
             try:
                 value = json.loads(event.payload_json)
@@ -395,6 +495,48 @@ def _requeue_run(
             continue
         if isinstance(value, dict) and value.get("attempt_id") == attempt_id:
             prior = value
+
+    if deferred_until is not None and deferred_until > now:
+        if (
+            getattr(run, "status", None) != RunStatus.QUEUED
+            or str(getattr(run, "queue_job_id", None) or "").strip()
+        ):
+            _commit_run_queued_state(
+                store,
+                run,
+                queue_job_id="",
+                error_message="retry_backoff_deferred",
+            )
+        if on_deferred is not None:
+            on_deferred(deferred_until)
+        return "deferred"
+    if deferred_until is None and not pending_intent and prior is None and initial_backoff_seconds > 0:
+        not_before = now + datetime.timedelta(seconds=initial_backoff_seconds)
+        result = store.append_event(
+            RunEvent(
+                run_id=run.run_id,
+                event_id=str(uuid.uuid4()),
+                stage="run_retry_deferred",
+                level="info",
+                message="Retry deferred until backoff expires",
+                created_at=now,
+                payload_json=json.dumps(
+                    {"attempt_id": attempt_id, "not_before": not_before.isoformat()},
+                    ensure_ascii=False,
+                ),
+            )
+        )
+        if not isinstance(result, dict) or result.get("persistence_status") != "persisted":
+            raise RuntimeError("retry_backoff_persistence_failed")
+        _commit_run_queued_state(
+            store,
+            run,
+            queue_job_id="",
+            error_message="retry_backoff_deferred",
+        )
+        if on_deferred is not None:
+            on_deferred(not_before)
+        return "deferred"
 
     def record(outcome: str, detail: str | None = None) -> None:
         result = store.append_event(
@@ -522,24 +664,13 @@ def _requeue_run(
         except Exception:
             return "accepted_pending"
 
-    expected_revision = getattr(run, "row_revision", None)
-    lifecycle_commit = getattr(store, "commit_run_lifecycle_transition", None)
-    if callable(lifecycle_commit) and expected_revision is not None:
-        result = lifecycle_commit(
-            run.run_id,
-            status=RunStatus.QUEUED,
-            queue_job_id=stable_job_id,
-            error_message="requeued_after_abandoned_attempt",
-            expected_row_revision=expected_revision,
-        )
-        if isinstance(result, dict) and result.get("persistence_status") not in {None, "persisted"}:
-            return "accepted_pending"
-    else:
-        store.update_run_status(
-            run.run_id,
-            RunStatus.QUEUED,
-            error_message="requeued_after_abandoned_attempt",
-        )
+    if not _commit_run_queued_state(
+        store,
+        run,
+        queue_job_id=stable_job_id,
+        error_message="requeued_after_abandoned_attempt",
+    ):
+        return "accepted_pending"
     return "accepted"
 
 
@@ -600,7 +731,15 @@ def reconcile_abandoned_attempts(
     disconnected_queue_attempts = 0
     lost_ownership_attempts = 0
 
-    for run in store.list_runs(limit=200, include_archived=False, archived_only=False):
+    actionable_runs = getattr(store, "list_actionable_runs", None)
+    if callable(actionable_runs):
+        runs = actionable_runs()
+    else:
+        db_path = _sqlite_path_for_store(store)
+        runs = sqlite_store.list_actionable_runs(database_path=db_path) if db_path is not None else store.list_runs(
+            limit=200, include_archived=False, archived_only=False
+        )
+    for run in runs:
         scanned_runs += 1
         if not can_reconcile_abandoned_attempts(run):
             continue
@@ -962,10 +1101,19 @@ def reconcile_abandoned_attempts(
                     initial_backoff_seconds=settings.initial_backoff_seconds,
                     now=now,
                     queue_probe=probe_fn,
+                    on_deferred=lambda not_before, _run_id=run.run_id, _attempt_id=str(newest_expired["attempt_id"]): _schedule_deferred_retry_wakeup(
+                        store,
+                        run_id=_run_id,
+                        attempt_id=_attempt_id,
+                        delay_seconds=(not_before - now).total_seconds(),
+                        queue_probe=queue_probe,
+                    ),
                 )
                 if publication == "accepted":
+                    _cancel_deferred_retry_wakeup(run.run_id, str(newest_expired["attempt_id"]))
                     requeued_attempts += 1
-                else:
+                elif publication != "deferred":
+                    _cancel_deferred_retry_wakeup(run.run_id, str(newest_expired["attempt_id"]))
                     uncertain_attempts += 1
 
             if cancel_requested and transitioned_any:
@@ -983,7 +1131,36 @@ def reconcile_abandoned_attempts(
         if newest["status"] in {RunStatus.SUCCEEDED.value, RunStatus.CANCELLED.value}:
             continue
         retry_queue_job_id = None
-        for event in store.get_events(run.run_id):
+        deferred_until: datetime.datetime | None = None
+        has_retry_state = False
+        retry_state_reader = getattr(store, "get_run_retry_state_events", None)
+        retry_db_path = _sqlite_path_for_store(store)
+        if callable(retry_state_reader):
+            retry_events = retry_state_reader(run.run_id, str(newest["attempt_id"]))
+        elif retry_db_path is not None:
+            retry_events = sqlite_store.get_run_retry_state_events(
+                run.run_id, str(newest["attempt_id"]), database_path=retry_db_path
+            )
+        else:
+            retry_events = store.get_events(run.run_id)
+        for event in retry_events:
+            if event.stage == "run_retry_deferred" and event.payload_json:
+                try:
+                    deferred_payload = json.loads(event.payload_json)
+                except (TypeError, ValueError):
+                    deferred_payload = None
+                if isinstance(deferred_payload, dict) and deferred_payload.get("attempt_id") == newest["attempt_id"]:
+                    deferred_until = _parse_iso_or_none(deferred_payload.get("not_before"))
+                    has_retry_state = True
+                continue
+            if event.stage == "run_retry_intent" and event.payload_json:
+                try:
+                    intent_payload = json.loads(event.payload_json)
+                except (TypeError, ValueError):
+                    intent_payload = None
+                if isinstance(intent_payload, dict) and intent_payload.get("attempt_id") == newest["attempt_id"]:
+                    has_retry_state = True
+                continue
             if event.stage != "run_retry_publication" or not event.payload_json:
                 continue
             try:
@@ -993,38 +1170,60 @@ def reconcile_abandoned_attempts(
             if (
                 isinstance(retry_publication, dict)
                 and retry_publication.get("attempt_id") == newest["attempt_id"]
-                and retry_publication.get("outcome") == "accepted"
             ):
-                retry_queue_job_id = str(retry_publication.get("queue_job_id") or "").strip() or None
+                has_retry_state = True
+                if retry_publication.get("outcome") == "accepted":
+                    retry_queue_job_id = str(retry_publication.get("queue_job_id") or "").strip() or None
+        if deferred_until is not None and deferred_until > now:
+            if not cancel_requested:
+                if (
+                    getattr(run, "status", None) != RunStatus.QUEUED
+                    or str(getattr(run, "queue_job_id", None) or "").strip()
+                ):
+                    _commit_run_queued_state(
+                        store,
+                        run,
+                        queue_job_id="",
+                        error_message="retry_backoff_deferred",
+                    )
+                _schedule_deferred_retry_wakeup(
+                    store,
+                    run_id=run.run_id,
+                    attempt_id=str(newest["attempt_id"]),
+                    delay_seconds=(deferred_until - now).total_seconds(),
+                    queue_probe=queue_probe,
+                )
+                continue
         run_queue_job_id = str(
             retry_queue_job_id or getattr(run, "queue_job_id", None) or newest.get("queue_job_id") or ""
         ).strip() or None
         if run.status == RunStatus.QUEUED:
-            if not run_queue_job_id:
+            if not run_queue_job_id and not has_retry_state:
                 continue
-            probe = _invoke_queue_probe(
-                probe_fn,
-                run_queue_job_id,
-                worker_pid=newest.get("worker_pid"),
-            )
-            if probe.state == "disconnected":
-                disconnected_queue_attempts += 1
-                _record_retryable_diagnostic(
-                    store,
-                    run_id=run.run_id,
-                    attempt=newest,
-                    diagnostic_code="queue_disconnected",
-                    message=(
-                        f"Queue backend unreachable while checking queued job {run_queue_job_id}; "
-                        "preserving queued state."
-                    ),
-                    now=now,
-                    queue_job_id=run_queue_job_id,
-                    probe=probe,
+            if run_queue_job_id:
+                probe = _invoke_queue_probe(
+                    probe_fn,
+                    run_queue_job_id,
+                    worker_pid=newest.get("worker_pid"),
                 )
-                continue
-            if probe.state in {"active", "uncertain"}:
-                continue
+                if probe.state == "disconnected":
+                    disconnected_queue_attempts += 1
+                    _record_retryable_diagnostic(
+                        store,
+                        run_id=run.run_id,
+                        attempt=newest,
+                        diagnostic_code="queue_disconnected",
+                        message=(
+                            f"Queue backend unreachable while checking queued job {run_queue_job_id}; "
+                            "preserving queued state."
+                        ),
+                        now=now,
+                        queue_job_id=run_queue_job_id,
+                        probe=probe,
+                    )
+                    continue
+                if probe.state in {"active", "uncertain"}:
+                    continue
         elif run_queue_job_id:
             probe = _invoke_queue_probe(
                 probe_fn,
@@ -1093,10 +1292,19 @@ def reconcile_abandoned_attempts(
                 initial_backoff_seconds=settings.initial_backoff_seconds,
                 now=now,
                 queue_probe=probe_fn,
+                on_deferred=lambda not_before, _run_id=run.run_id, _attempt_id=str(newest["attempt_id"]): _schedule_deferred_retry_wakeup(
+                    store,
+                    run_id=_run_id,
+                    attempt_id=_attempt_id,
+                    delay_seconds=(not_before - now).total_seconds(),
+                    queue_probe=queue_probe,
+                ),
             )
             if publication == "accepted":
+                _cancel_deferred_retry_wakeup(run.run_id, str(newest["attempt_id"]))
                 requeued_attempts += 1
-            else:
+            elif publication != "deferred":
+                _cancel_deferred_retry_wakeup(run.run_id, str(newest["attempt_id"]))
                 uncertain_attempts += 1
 
     candidate_summary = store.reconcile_candidate_profile_attempts(now=now)

@@ -191,7 +191,68 @@ before issuing one final `pipeline_runs` update. That update advances
 `row_revision` once; conflicts and failures roll back the snapshot and related
 event writes within the same transaction.
 
+### Runtime Hot-Path Baseline Benchmark
+
+Run the fixed-data control-plane benchmark from the repository root before a
+runtime optimization, preserving the same sizes and iteration counts. Keep
+baseline and post-change output files distinct; the example names below identify
+the lifecycle-transaction comparison for this optimization:
+
+```powershell
+python scripts/benchmarks/benchmark_control_plane_overhead.py --sizes 100,500,2000 --warmups 2 --iterations 10 --skip-llm-transport --output review-output/control-plane-hot-path-before-lifecycle-20261214.json
+```
+
+The paired runs use generated SQLite fixtures and make no provider calls. The
+ranking section exercises production `fitcv.pipeline._collect_ranking_reuse_fingerprints`
+and `fitcv.pipeline._IndexedRankingReuseMapping.prefetch` for fresh, resumed,
+and ranking-only workloads with representative synthetic profile, evidence, and
+job fixtures; it reports ranking fingerprint/evidence collection separately
+from pipeline lookup calls and time, plus their combined component total,
+fingerprints, SQL statements, connections, rows, and matches. It does not invoke
+the worker-side precollector, `run_pipeline` end-to-end, or provider inference;
+tests verify that ordinary worker execution no longer duplicates that collection.
+Snapshot cases exercise `commit_run_lifecycle_transition` and cover 1%,
+50%, and 100% changed result rows at every configured run size. Preparation
+latency ends when the pure snapshot preparation reaches its first SQLite
+connection. Writer wait measures `BEGIN IMMEDIATE` acquisition; lock hold runs
+from successful acquisition through commit or rollback. The snapshot cases run
+concurrent run-detail reads against the snapshot run while refreshing
+`RUNNING` status on a separate seeded run to represent reader and heartbeat
+pressure.
+
+After the change, write to `review-output/control-plane-hot-path-after-lifecycle-20261214.json`.
+Compare only reports from the same benchmark revision and workload boundary. The
+earlier standalone-snapshot baseline does not provide a pre-change measurement
+for `commit_run_lifecycle_transition`; do not use it to claim a numeric lock-time
+improvement. The post-change report records the lifecycle-path measurements;
+tests establish that preparation occurs before the transaction and atomicity is
+preserved.
+Compare p50, p95, and maximum latency, preparation time, writer wait and hold,
+SQL counts, connections, and materialized rows between paired reports. Reduced
+inferred work or query budgets alone do not prove an end-to-end speedup. These
+local synthetic fixtures do not establish production workload distributions,
+provider latency, cold-cache behavior, real queue contention, or C-level SQLite
+pages scanned; validate correctness and production-like behavior separately.
+
+Lifecycle snapshot rows, stage aliases, evidence payloads, and deterministic
+JSON serialization are prepared before the lifecycle writer opens its SQLite
+connection. The transaction still checks the expected run revision, resolves
+current run and stage state, validates incremental projections, and applies
+snapshot rows, lifecycle status, checkpoint, and event writes atomically. A
+revision conflict therefore rejects the prepared value before any snapshot
+write; preparation never carries authorization decisions across revisions.
+
 #### Run-Attempt Ownership and Reconciliation Semantics
+
+Reconciliation enumerates active, unarchived runs from the normalized run
+table, so terminal history volume cannot push an older active run outside a
+recent page. Retry publication and deferred eligibility events are read by
+attempt identity from the event store; the bounded audit-history page is not
+used to decide whether that attempt has a pending publication. A retry with a
+future `not_before` timestamp is persisted as deferred and returns immediately.
+Later passes recheck queue state and publication idempotency before using the
+stable retry job ID. Attempt owner fencing remains authoritative for lifecycle
+changes.
 
 `src/fitcv_cp/run_attempt_store.py` owns durable lease, claim, renewal,
 verification, release, reconciliation-transition, diagnostic, and listing SQL

@@ -908,3 +908,259 @@ def test_run_pipeline_cv_generation_reports_incomplete_when_scan_cap_reached_wit
     finally:
         shutil.rmtree(Path("artifacts") / "live_run_run-cap-prime", ignore_errors=True)
         shutil.rmtree(Path("artifacts") / "live_run_run-cap-hit", ignore_errors=True)
+
+
+def test_run_pipeline_ranking_reuse_single_fingerprint_pass_and_compatibility_snapshot_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import math
+
+    import fitcv.pipeline as pipeline_mod
+    from fitcv.pipeline import _build_late_stage_reuse_snapshots
+
+    db_path = _setup_control_plane_db(tmp_path, monkeypatch)
+    profile = _base_profile()
+    config = _base_config()
+    n_jobs = 5
+    batch_size = 2
+    config["pipeline"]["vector_search_top_n"] = n_jobs
+    config["pipeline"]["ai_score_top_n"] = n_jobs
+    config["pipeline"]["final_top_n"] = n_jobs
+    config["reuse"]["ranking"]["batch_size"] = batch_size
+
+    jobs = [
+        {
+            **_base_job(
+                url=f"https://example.com/job/single-pass-{idx}",
+                description=f"Build SQL and Python pipeline #{idx} for analytics.",
+            ),
+            "job_title": f"Data Engineer #{idx}",
+            "title": f"Data Engineer #{idx}",
+            "required_skills": ["SQL", "Python", f"Tool{idx}"],
+        }
+        for idx in range(n_jobs)
+    ]
+    for rid in ("run-sp-seed", "run-sp-hit", "run-sp-mixed", "run-sp-miss"):
+        _insert_run_and_job(db_path, rid, f"rj-{rid}", status=RunStatus.SUCCEEDED)
+
+    counters = {"evidence_projection": 0, "fingerprint": 0, "lookup_calls": 0}
+    orig_proj = pipeline_mod.build_evidence_projection
+    orig_fp = pipeline_mod.build_ai_score_input_fingerprint
+    orig_lookup = sqlite_store.lookup_reusable_stage_results
+    orig_connect = sqlite_store.sqlite3.connect
+    lookup_connections = 0
+    lookup_statements: list[str] = []
+    in_lookup = False
+
+    def counted_proj(*args: Any, **kwargs: Any) -> Any:
+        counters["evidence_projection"] += 1
+        return orig_proj(*args, **kwargs)
+
+    def counted_fp(*args: Any, **kwargs: Any) -> Any:
+        counters["fingerprint"] += 1
+        return orig_fp(*args, **kwargs)
+
+    def traced_connect(*args: object, **kwargs: object) -> sqlite3.Connection:
+        nonlocal lookup_connections
+        conn = orig_connect(*args, **kwargs)
+        if in_lookup:
+            lookup_connections += 1
+            conn.set_trace_callback(lookup_statements.append)
+        return conn
+
+    def counted_lookup(*args: Any, **kwargs: Any) -> dict[str, dict[str, Any]]:
+        nonlocal in_lookup
+        counters["lookup_calls"] += 1
+        in_lookup = True
+        try:
+            return orig_lookup(*args, **kwargs)
+        finally:
+            in_lookup = False
+
+    monkeypatch.setattr(pipeline_mod, "build_evidence_projection", counted_proj)
+    monkeypatch.setattr(pipeline_mod, "build_ai_score_input_fingerprint", counted_fp)
+    monkeypatch.setattr(sqlite_store.sqlite3, "connect", traced_connect)
+    monkeypatch.setattr(sqlite_store, "lookup_reusable_stage_results", counted_lookup)
+
+    def _run_once(
+        *,
+        run_id: str,
+        mock_ai_scoring: MagicMock,
+        reuse_snapshots: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        envelope = {
+            "production_rows": [
+                {**j, "vector_similarity": 0.9 - (idx * 0.01), "vector_rank": idx + 1}
+                for idx, j in enumerate(jobs)
+            ],
+            "audit_rows": [],
+            "diagnostics": {
+                "eligible_jobs_total": n_jobs,
+                "scored_jobs_total": n_jobs,
+                "production_shortlist_total": n_jobs,
+                "embedding_coverage_rate": 1.0,
+            },
+            "candidate_query": {
+                "components": {},
+                "text": "Test Candidate Data Engineer SQL Python",
+                "candidate_query_reuse_status": "fresh_compute",
+                "candidate_query_signature": "sig-single-pass",
+                "candidate_query_contract_fingerprint": "contract-single-pass",
+            },
+        }
+        with (
+            patch("fitcv.pipeline.load_config", return_value=config),
+            patch("fitcv.pipeline.parse_jobs_file", return_value=jobs),
+            patch("fitcv.pipeline.normalize_batch", return_value=jobs),
+            patch("fitcv.pipeline.normalize_batch_with_exclusions", return_value=(jobs, [])),
+            patch("fitcv.pipeline.load_raw_jobs"),
+            patch(
+                "fitcv.pipeline.apply_pre_enrichment_global_filters",
+                return_value={"passed": [j["job_url"] for j in jobs], "rejected": []},
+            ),
+            patch("fitcv.pipeline.lookup_reusable_structured_jobs", return_value={}),
+            patch("fitcv.pipeline.enrich_batch", return_value=jobs),
+            patch("fitcv.pipeline.load_structured_jobs"),
+            patch("fitcv.pipeline.load_run_structured_jobs"),
+            patch("fitcv.pipeline.load_profile_yaml", return_value=profile),
+            patch("fitcv.pipeline.load_candidate_profile"),
+            patch(
+                "fitcv.pipeline.apply_rule_filters",
+                return_value={"passed": [j["job_url"] for j in jobs], "rejected": []},
+            ),
+            patch("fitcv.pipeline.store_filter_results"),
+            patch("fitcv.pipeline.embed_and_store_jobs"),
+            patch("fitcv.pipeline.run_vector_search", return_value=envelope),
+            patch("fitcv.pipeline.run_ai_scoring", mock_ai_scoring),
+            patch("fitcv.pipeline.store_final_ranking"),
+        ):
+            return run_pipeline(
+                "data/sample_jobs.json",
+                config_path=".env.yaml",
+                config=config,
+                run_id=run_id,
+                reuse_snapshots=reuse_snapshots,
+                stop_after_stage="ranking",
+            )
+
+    # Seed all N jobs
+    seed_scorer = MagicMock(
+        side_effect=lambda batch, *_args, **_kwargs: [
+            {
+                "job_url": row["job_url"],
+                "ai_score": 0.85,
+                "fit_label": "strong",
+                "score_reasoning": "Grounded match.",
+                "matched_strengths": ["SQL", "Python"],
+                "key_risks": [],
+            }
+            for row in batch
+        ]
+    )
+    seeded = _run_once(run_id="run-sp-seed", mock_ai_scoring=seed_scorer)
+    seeded_snapshots = _build_late_stage_reuse_snapshots(
+        ai_scores=seeded["checkpoint_payload"]["ai_scores"],
+    )["ranking_ai_scores"]
+    assert len(seeded_snapshots) == n_jobs
+
+    # 1. All-hit: 1 evidence projection, N fingerprints (cached for execute_ranking_stage), 1 lookup pass.
+    counters.update({"evidence_projection": 0, "fingerprint": 0, "lookup_calls": 0})
+    lookup_connections = 0
+    lookup_statements.clear()
+    hit_res = _run_once(
+        run_id="run-sp-hit",
+        mock_ai_scoring=MagicMock(side_effect=AssertionError("must not score on all-hit")),
+    )
+    assert hit_res["stage_transition_artifacts"]["stages"]["ranking"]["decision_summary"]["reuse_metrics"] == {
+        "reused_ai_scores": n_jobs,
+        "fresh_ai_scores": 0,
+        "total_ai_scores": n_jobs,
+    }
+    assert counters == {"evidence_projection": 1, "fingerprint": n_jobs, "lookup_calls": 1}
+    assert lookup_connections == 1
+    assert len([s for s in lookup_statements if "FROM stage_reuse_entries" in s]) <= math.ceil(n_jobs / batch_size)
+
+    # 2. Mixed: delete 2 entries -> 3 reused, 2 freshly scored, single fingerprint/lookup pass.
+    fps_all = [row["ai_score_input_fingerprint"] for row in seeded_snapshots]
+    with sqlite3.connect(db_path) as conn:
+        for fp in fps_all[:2]:
+            conn.execute("DELETE FROM stage_reuse_entries WHERE input_fingerprint=?", (fp,))
+        conn.commit()
+    counters.update({"evidence_projection": 0, "fingerprint": 0, "lookup_calls": 0})
+    lookup_connections = 0
+    lookup_statements.clear()
+    mixed_scorer = MagicMock(
+        side_effect=lambda batch, *_args, **_kwargs: [
+            {
+                "job_url": row["job_url"],
+                "ai_score": 0.7,
+                "fit_label": "stretch",
+                "score_reasoning": "Fresh fallback.",
+                "matched_strengths": ["SQL"],
+                "key_risks": [],
+            }
+            for row in batch
+        ]
+    )
+    mixed_res = _run_once(run_id="run-sp-mixed", mock_ai_scoring=mixed_scorer)
+    assert mixed_res["stage_transition_artifacts"]["stages"]["ranking"]["decision_summary"]["reuse_metrics"] == {
+        "reused_ai_scores": n_jobs - 2,
+        "fresh_ai_scores": 2,
+        "total_ai_scores": n_jobs,
+    }
+    assert mixed_scorer.call_count == 1
+    assert len(mixed_scorer.call_args.args[0]) == 2
+    assert counters == {"evidence_projection": 1, "fingerprint": n_jobs, "lookup_calls": 1}
+    assert lookup_connections == 1
+    assert len([s for s in lookup_statements if "FROM stage_reuse_entries" in s]) <= math.ceil(n_jobs / batch_size)
+
+    # 3. All-miss in DB with compatibility snapshot: 1 valid, 4 rejected (cross-candidate, stale, wrong config, wrong policy).
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("DELETE FROM stage_reuse_entries")
+        conn.commit()
+    compat_payload = {
+        "schema_version": "late_stage_reuse_v1",
+        "ranking_ai_scores": [
+            copy.deepcopy(seeded_snapshots[0]),
+            {**copy.deepcopy(seeded_snapshots[1]), "candidate_identity": "other-candidate"},
+            {
+                **copy.deepcopy(seeded_snapshots[2]),
+                "ai_score_row": {
+                    **seeded_snapshots[2]["ai_score_row"],
+                    "score_status": "unscored",
+                    "ai_score": None,
+                },
+            },
+            {**copy.deepcopy(seeded_snapshots[3]), "config_fingerprint": "other-config"},
+            {**copy.deepcopy(seeded_snapshots[4]), "policy_fingerprint": "other-policy"},
+        ],
+    }
+    counters.update({"evidence_projection": 0, "fingerprint": 0, "lookup_calls": 0})
+    lookup_connections = 0
+    lookup_statements.clear()
+    miss_scorer = MagicMock(
+        side_effect=lambda batch, *_args, **_kwargs: [
+            {
+                "job_url": row["job_url"],
+                "ai_score": 0.65,
+                "fit_label": "stretch",
+                "score_reasoning": "Fresh compute.",
+                "matched_strengths": ["SQL"],
+                "key_risks": [],
+            }
+            for row in batch
+        ]
+    )
+    miss_res = _run_once(
+        run_id="run-sp-miss",
+        mock_ai_scoring=miss_scorer,
+        reuse_snapshots=compat_payload,
+    )
+    assert miss_res["stage_transition_artifacts"]["stages"]["ranking"]["decision_summary"]["reuse_metrics"] == {
+        "reused_ai_scores": 1,
+        "fresh_ai_scores": n_jobs - 1,
+        "total_ai_scores": n_jobs,
+    }
+    assert counters == {"evidence_projection": 1, "fingerprint": n_jobs, "lookup_calls": 1}
+    assert lookup_connections == 1
+    assert len([s for s in lookup_statements if "FROM stage_reuse_entries" in s]) <= math.ceil(n_jobs / batch_size)

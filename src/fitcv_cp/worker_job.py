@@ -30,12 +30,8 @@ from typing import Any, Mapping
 
 import yaml
 
-from fitcv.ai_score import build_ai_score_input_fingerprint, build_ranking_job_input
 from fitcv.candidate import (
     canonical_candidate_checksum,
-    converge_candidate_profile_for_runtime,
-    load_profile_json_text,
-    load_profile_yaml,
     runtime_profile_value,
 )
 from fitcv.cv_generator import (
@@ -48,25 +44,18 @@ from fitcv.evidence import (
     EXPERIENCE_EVIDENCE_POLICY_VERSION,
     build_evidence_projection,
     resolve_experience_evidence_mode,
-    select_ranking_evidence,
 )
 from fitcv.config import (
     apply_runtime_skill_synonym_overlay,
     get_stage_runtime_concurrency,
-    load_config,
     parse_skill_synonym_overlay_yaml,
 )
 from fitcv.late_stage_contract import (
     CV_DEBUG_ANALYSIS_OMISSION_STATUSES,
     CV_GENERATION_ATTEMPTED_STATUSES,
 )
-from fitcv.runtime_routing import build_runtime_routing_snapshot, resolve_llm_routing
-from fitcv.reuse import build_reuse_decision, resolve_reuse_stage_policy
-from fitcv.reuse_law_engine import (
-    build_indexed_reuse_key,
-    eligible_source_scopes,
-    verify_indexed_reuse_candidate,
-)
+from fitcv.runtime_routing import build_runtime_routing_snapshot
+from fitcv.reuse import build_reuse_decision
 from fitcv.contracts import (
     MAPPING_SUGGESTIONS_SCHEMA_VERSION,
     STAGE_TRANSITION_ARTIFACTS_RUN_SCHEMA_VERSION,
@@ -74,17 +63,9 @@ from fitcv.contracts import (
 )
 from fitcv.pipeline import (
     PipelineCancelled,
-    _build_candidate_reuse_identity,
-    _build_stage_config_fingerprint,
-    _build_stage_policy_fingerprint,
     is_confirmed_screening_excluded,
-    lookup_reusable_stage_results,
     run_pipeline,
 )
-from fitcv.pipeline_stage_runner import _annotate_ranking_evidence_from_shortlist_coverage
-from fitcv.pipeline_stages.common import extract_job_url
-from fitcv.semantic_snapshot import compile_semantic_policy
-from fitcv.vector_search import build_candidate_query_text
 from fitcv.ranking_contract import (
     SCORE_STATUS_VALID,
     build_ranking_cv_handoff,
@@ -2434,37 +2415,6 @@ def _build_results_export_payload(
     return encode_json_object(payload)
 
 
-def _resolve_worker_reuse_profile(
-    *,
-    run_record: Any,
-    effective_config: dict[str, Any],
-) -> dict[str, Any]:
-    raw_profile = getattr(run_record, "candidate_profile_json", None) if run_record is not None else None
-    if isinstance(raw_profile, dict) and raw_profile:
-        return dict(raw_profile)
-    if isinstance(raw_profile, str) and raw_profile.strip():
-        decoded = decode_json_object_or_none(raw_profile)
-        if isinstance(decoded, dict) and decoded:
-            return decoded
-    runtime_profile_json = (effective_config.get("runtime_inputs") or {}).get("candidate_profile_json")
-    if isinstance(runtime_profile_json, str) and runtime_profile_json.strip():
-        try:
-            loaded = load_profile_json_text(runtime_profile_json)
-            if isinstance(loaded, dict) and loaded:
-                return loaded
-        except Exception:
-            pass
-    profile_path_str = str((effective_config.get("paths") or {}).get("candidate_profile") or "").strip()
-    if profile_path_str and Path(profile_path_str).is_file():
-        try:
-            loaded = load_profile_yaml(profile_path_str)
-            if isinstance(loaded, dict) and loaded:
-                return loaded
-        except Exception:
-            pass
-    return {}
-
-
 def _resolve_worker_reuse_jobs(
     *,
     run_id: str,
@@ -2502,181 +2452,31 @@ def _resolve_worker_reuse_jobs(
     return []
 
 
-def _collect_indexed_stage_reuse_snapshots(
+def _resolve_compatibility_reuse_snapshots(
     *,
-    current_run_id: str,
-    run_record: Any,
-    effective_config: dict[str, Any] | None,
-    config_path: str | None,
-    jobs_path: str | None,
-    checkpoint_payload: dict[str, Any] | None,
-) -> dict[str, Any]:
-    """Collect exact eligible indexed reuse matches for the current run's jobs without scanning prior runs."""
-    snapshots: dict[str, Any] = {
-        "schema_version": "late_stage_reuse_v1",
-        "ranking_ai_scores": [],
-        "cv_analysis_records": [],
-    }
-    cfg = dict(effective_config or {})
-    if not cfg and config_path and Path(config_path).is_file():
-        try:
-            cfg = dict(load_config(config_path) or {})
-        except Exception:
-            cfg = {}
-    if not cfg:
-        return snapshots
-
-    ranking_policy = resolve_reuse_stage_policy(cfg, "ranking")
-    if not ranking_policy.enabled:
-        return snapshots
-
-    allowed_scopes = eligible_source_scopes(ranking_policy.source_scope)
-    if not allowed_scopes:
-        return snapshots
-
-    profile = _resolve_worker_reuse_profile(run_record=run_record, effective_config=cfg)
-    if not profile:
-        return snapshots
-
-    try:
-        converged_profile = converge_candidate_profile_for_runtime(profile)
-        evidence_projection = build_evidence_projection(converged_profile)
-    except Exception:
-        return snapshots
-
-    candidate_identity = _build_candidate_reuse_identity(profile, evidence_projection)
-    config_fingerprint = _build_stage_config_fingerprint(cfg, stage="ranking")
-    policy_fingerprint = _build_stage_policy_fingerprint(cfg, stage="ranking")
-    if not candidate_identity or not config_fingerprint or not policy_fingerprint:
-        return snapshots
-
-    ai_top_n = max(1, int(((cfg.get("pipeline") or {}).get("ai_score_top_n")) or 50))
-    current_jobs = _resolve_worker_reuse_jobs(
-        run_id=current_run_id,
-        run_record=run_record,
-        checkpoint_payload=checkpoint_payload,
-        jobs_path=jobs_path,
-        ai_top_n=ai_top_n,
+    checkpoint_container: Mapping[str, Any] | None = None,
+    checkpoint_payload: Mapping[str, Any] | None = None,
+    effective_config: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Return compatibility reuse snapshots supplied by checkpoint or replay inputs without speculative lookups."""
+    runtime_inputs = (
+        effective_config.get("runtime_inputs")
+        if isinstance(effective_config, Mapping)
+        else None
     )
-    if not current_jobs:
-        return snapshots
-
-    try:
-        resolved_route = resolve_llm_routing("ranking_ai_score", runtime_config=cfg)
-    except Exception:
-        resolved_route = None
-
-    try:
-        candidate_summary = build_candidate_query_text(profile, cfg)
-    except Exception:
-        return snapshots
-
-    profile_evidence_pool = list(evidence_projection.get("items") or [])
-    semantic_policy = cfg.get("semantic_policy")
-    if not isinstance(semantic_policy, dict):
-        try:
-            semantic_policy = compile_semantic_policy(cfg)
-        except Exception:
-            semantic_policy = {}
-
-    fp_to_job_url: dict[str, str] = {}
-    for job in current_jobs:
-        job_url = extract_job_url(job)
-        if not job_url:
+    replay_inputs = (
+        runtime_inputs.get("replay_context")
+        if isinstance(runtime_inputs, Mapping)
+        else None
+    )
+    for container in (checkpoint_payload, checkpoint_container, replay_inputs, runtime_inputs):
+        if not isinstance(container, Mapping):
             continue
-        try:
-            selected_evidence = select_ranking_evidence(
-                profile_evidence_pool,
-                job,
-                limit=None,
-                semantic_policy=semantic_policy,
-            )
-            coverage = job.get("coverage") or job.get("coverage_summary")
-            selected_evidence = _annotate_ranking_evidence_from_shortlist_coverage(
-                selected_evidence,
-                coverage if isinstance(coverage, Mapping) else None,
-            )
-            ranking_profile = {**profile, "_projected_evidence_pool": selected_evidence}
-            ranking_input = build_ranking_job_input(job, ranking_profile, cfg)
-            top_evidence = [str(item.get("text") or "") for item in selected_evidence if item.get("text")]
-            fp_record = build_ai_score_input_fingerprint(
-                job,
-                candidate_summary,
-                top_evidence,
-                cfg,
-                ranking_input=ranking_input,
-                resolved_route=resolved_route,
-            )
-            fp = str(fp_record.get("fingerprint") or "").strip()
-        except Exception:
-            fp = ""
-        if fp and fp not in fp_to_job_url:
-            fp_to_job_url[fp] = job_url
-
-    if not fp_to_job_url:
-        return snapshots
-
-    fingerprints = list(fp_to_job_url.keys())
-    batch_size = 500
-    for start in range(0, len(fingerprints), batch_size):
-        batch = fingerprints[start : start + batch_size]
-        try:
-            matches = lookup_reusable_stage_results(
-                "ranking_ai_score",
-                batch,
-                candidate_identity=candidate_identity,
-                config_fingerprint=config_fingerprint,
-                policy_fingerprint=policy_fingerprint,
-                source_scope=ranking_policy.source_scope,
-                allowed_statuses=("valid",),
-                limit=len(batch),
-            )
-        except Exception as exc:
-            logger.warning(
-                "[run_id=%s] Indexed ranking reuse lookup failed: %s",
-                current_run_id,
-                exc,
-            )
-            return snapshots
-
-        for fp in batch:
-            entry = matches.get(fp)
-            if not isinstance(entry, Mapping):
-                continue
-            expected_key = build_indexed_reuse_key(
-                stage="ranking_ai_score",
-                input_fingerprint=fp,
-                candidate_identity=candidate_identity,
-                config_fingerprint=config_fingerprint,
-                policy_fingerprint=policy_fingerprint,
-                scope=ranking_policy.source_scope,
-            )
-            matched, _reason = verify_indexed_reuse_candidate(
-                expected_key,
-                entry,
-                allowed_scopes=allowed_scopes,
-                allowed_statuses=("valid",),
-            )
-            payload = entry.get("payload")
-            if (
-                not matched
-                or not isinstance(payload, dict)
-                or normalize_score_state(payload)["score_status"] != SCORE_STATUS_VALID
-            ):
-                continue
-            snapshots["ranking_ai_scores"].append(
-                {
-                    "job_url": fp_to_job_url[fp],
-                    "ai_score_input_fingerprint": fp,
-                    "candidate_identity": candidate_identity,
-                    "config_fingerprint": config_fingerprint,
-                    "policy_fingerprint": policy_fingerprint,
-                    "scope": str(entry.get("scope") or ""),
-                    "source_run_id": entry.get("source_run_id"),
-                    "ai_score_row": dict(payload),
-                }
-            )
-    return snapshots
+        for key in ("late_stage_reuse_snapshots", "reuse_snapshots"):
+            candidate = container.get(key)
+            if isinstance(candidate, Mapping):
+                return dict(candidate)
+    return None
 
 
 def _build_cv_generation_debug_payload(
@@ -4067,13 +3867,16 @@ def execute_pipeline_run(
                 run_mode = str(getattr(run_record, "run_mode", "run_all") or "run_all")
                 next_stage = getattr(run_record, "next_stage", None) or "normalize"
                 checkpoint_payload: dict[str, Any] | None = None
+                checkpoint_container: dict[str, Any] | None = None
                 checkpoint_payload_json = getattr(run_record, "checkpoint_payload_json", None)
                 if checkpoint_payload_json:
                     try:
-                        checkpoint_container = json.loads(checkpoint_payload_json)
-                        checkpoint_payload_candidate = checkpoint_container.get("checkpoint_payload")
-                        if isinstance(checkpoint_payload_candidate, dict):
-                            checkpoint_payload = checkpoint_payload_candidate
+                        decoded_checkpoint = json.loads(checkpoint_payload_json)
+                        if isinstance(decoded_checkpoint, dict):
+                            checkpoint_container = decoded_checkpoint
+                            checkpoint_payload_candidate = decoded_checkpoint.get("checkpoint_payload")
+                            if isinstance(checkpoint_payload_candidate, dict):
+                                checkpoint_payload = checkpoint_payload_candidate
                     except Exception as exc:
                         logger.warning("[run_id=%s] Failed to parse checkpoint payload: %s", run_id, exc)
 
@@ -4162,13 +3965,10 @@ def execute_pipeline_run(
             _last_cancel_check_at = 0.0
             _last_cancel_check_result = False
 
-            late_stage_reuse_snapshots = _collect_indexed_stage_reuse_snapshots(
-                current_run_id=run_id,
-                run_record=run_record,
-                effective_config=effective_config,
-                config_path=config_path,
-                jobs_path=jobs_path,
+            compatibility_reuse_snapshots = _resolve_compatibility_reuse_snapshots(
+                checkpoint_container=checkpoint_container,
                 checkpoint_payload=checkpoint_payload,
+                effective_config=effective_config,
             )
 
             def _stage_progress_callback(progress_summary: dict[str, Any]) -> None:
@@ -4238,7 +4038,7 @@ def execute_pipeline_run(
                     start_stage=pipeline_start_stage,
                     stop_after_stage=pipeline_stop_after_stage,
                     checkpoint_payload=checkpoint_payload,
-                    reuse_snapshots=late_stage_reuse_snapshots,
+                    reuse_snapshots=compatibility_reuse_snapshots,
                     stage_progress_callback=_stage_progress_callback if run_mode == "run_all" else None,
                 )
 
