@@ -9,11 +9,15 @@ from typing import Any
 import pytest
 
 from fitcv.reuse_law_engine import build_indexed_reuse_envelope, build_indexed_reuse_key
+from fitcv_cp.backend_runtime import BackendRuntime, set_backend_runtime
 from fitcv_cp import sqlite_store
 from fitcv_cp.models import PipelineRun, RunStatus
 
 
 def _configure_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    # A prior test may leave the process-wide runtime pointing at another DB;
+    # this module intentionally configures storage through the environment.
+    set_backend_runtime(None)
     db_path = tmp_path / "fitcv_cp_reuse.sqlite3"
     profile_path = tmp_path / "candidate-profile.yaml"
     profile_path.write_text("name: Test Candidate\n", encoding="utf-8")
@@ -21,6 +25,18 @@ def _configure_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("FITCV_CANDIDATE_PROFILE_PATH", str(profile_path))
     sqlite_store.initialize_control_plane_database(db_path, profile_path)
     return db_path
+
+
+def test_configure_db_clears_a_stale_backend_runtime_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stale_path = tmp_path / "stale-runtime.sqlite3"
+    set_backend_runtime(BackendRuntime(backend_type="sqlite", sqlite_path=str(stale_path)))
+
+    db_path = _configure_db(tmp_path, monkeypatch)
+
+    assert Path(sqlite_store._local_sqlite_path()) == db_path
+    assert not stale_path.exists()
 
 
 def _make_run(run_id: str, status: RunStatus) -> PipelineRun:
