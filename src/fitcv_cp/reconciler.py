@@ -289,10 +289,27 @@ def _load_merged_attempts(
     store: RunStore,
     run_id: str,
 ) -> list[dict[str, Any]]:
-    events = store.get_events(run_id)
+    state_reader = getattr(store, "get_run_reconciliation_events", None)
+    db_path = _sqlite_path_for_store(store)
+    if callable(state_reader):
+        events = list(state_reader(run_id))
+    elif db_path is not None:
+        events = sqlite_store.get_run_reconciliation_events(run_id, database_path=db_path)
+    else:
+        # Compatibility path for non-SQLite RunStore implementations.
+        events = store.get_events(run_id)
     latest_event_by_attempt: dict[str, tuple[datetime.datetime, dict[str, Any]]] = {}
     recorded_diag_codes: dict[str, set[str]] = {}
+    failure_intents: dict[str, dict[str, Any]] = {}
     for event in events:
+        if event.stage == "run_attempt_failure_intent" and event.payload_json:
+            try:
+                intent_payload = json.loads(event.payload_json)
+            except (TypeError, ValueError):
+                intent_payload = None
+            if isinstance(intent_payload, dict) and intent_payload.get("attempt_id"):
+                failure_intents[str(intent_payload["attempt_id"])] = intent_payload
+            continue
         if event.stage == "run_reconcile_diagnostic" and event.payload_json:
             try:
                 diag_payload = json.loads(event.payload_json)
@@ -348,6 +365,7 @@ def _load_merged_attempts(
                     "last_diagnostic_code": row.get("last_diagnostic_code"),
                     "last_diagnostic_message": row.get("last_diagnostic_message"),
                     "recorded_diag_codes": recorded_diag_codes.get(attempt_id, set()),
+                    "failure_intent": failure_intents.get(attempt_id),
                 }
             )
         else:
@@ -372,6 +390,7 @@ def _load_merged_attempts(
                     "last_diagnostic_code": None,
                     "last_diagnostic_message": None,
                     "recorded_diag_codes": recorded_diag_codes.get(attempt_id, set()),
+                    "failure_intent": failure_intents.get(attempt_id),
                 }
             )
 
@@ -751,16 +770,11 @@ def reconcile_abandoned_attempts(
         # A worker writes this intent while it still owns the attempt, then exits.
         # Finalize only after the queue confirms that the owning job is terminal
         # (or, for an unbound job, after the lease expires).
-        failure_intents: dict[str, dict[str, Any]] = {}
-        for event in store.get_events(run.run_id):
-            if event.stage != "run_attempt_failure_intent" or not event.payload_json:
-                continue
-            try:
-                intent = json.loads(event.payload_json)
-            except (TypeError, ValueError):
-                continue
-            if isinstance(intent, dict) and intent.get("attempt_id"):
-                failure_intents[str(intent["attempt_id"])] = intent
+        failure_intents: dict[str, dict[str, Any]] = {
+            str(attempt["attempt_id"]): attempt["failure_intent"]
+            for attempt in attempts
+            if isinstance(attempt.get("failure_intent"), dict)
+        }
 
         # SQLite attempt state is authoritative. History events remain a
         # compatibility source for intents recorded by older workers.

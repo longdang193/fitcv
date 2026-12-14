@@ -25,7 +25,7 @@ See `proposal.md` for the motivation and observable contracts. The current lifec
 
 ### Measure representative runtime boundaries before optimizing
 
-Extend the existing benchmark harness rather than adding a second framework. Measure the production ranking fingerprint/evidence collector and indexed lookup as separately named component boundaries; the fixture does not measure worker-to-pipeline handoff or invoke the worker precollector. Measure sparse, mixed, and full snapshot preparation separately from transaction wait/hold time through `commit_run_lifecycle_transition`, at representative run sizes with concurrent heartbeat and read activity. The harness does not measure reconciliation latency, jobs/events inspected, retry-pass blocking time, or unchanged-snapshot replay; the integration tests verify behavior under large unrelated history. Record p50/p95 and maxima for the metrics the harness actually collects, including query and connection counts and rows materialized. Retain the benchmark output schema and fixtures where possible. Use call-path tests to verify removed duplicate ranking work; make no quantified ranking-speedup claim from this component fixture. If a target path violates a correctness invariant, do not ship its optimization.
+Extend the existing benchmark harness rather than adding a second framework. Measure the production ranking fingerprint/evidence collector and indexed lookup as separately named component boundaries; the fixture does not measure worker-to-pipeline handoff or invoke the worker precollector. Measure snapshot preparation separately from transaction wait/hold time through `commit_run_lifecycle_transition`, and reconciliation work under large unrelated history. Record p50/p95 and maxima for latency, query and connection counts, rows materialized, jobs/events inspected, and retry-pass blocking time. Include unchanged, sparse-change, and full-change snapshots; representative run sizes; and concurrent heartbeat or read activity. Retain the benchmark output schema and fixtures where possible. Use call-path tests to verify removed duplicate ranking work; make no quantified ranking-speedup claim from this component fixture. If a target path violates a correctness invariant, do not ship its optimization.
 
 ### Make pipeline inputs authoritative for ordinary ranking reuse
 
@@ -33,11 +33,11 @@ Remove speculative worker-side preparation from the ordinary path only after fre
 
 ### Prepare snapshots before entering the atomic lifecycle transaction
 
-Split snapshot processing into a pure preparation step and an apply step. Preparation may normalize rows, compute deterministic aggregates, and serialize payloads without an open writer transaction. The lifecycle commit then begins its transaction, validates the expected revision and current run/stage state, and applies the prepared snapshot with the lifecycle transition and checkpoint atomically. Attempt ownership is fenced at the worker's attempt-specific transition boundary; the lifecycle writer does not independently validate the worker owner token. Data that depends on transaction-time reads must still be resolved inside the transaction. Do not separately commit the prepared snapshot or cache authorization-sensitive decisions across revisions.
+Split snapshot processing into a pure preparation step and an apply step. Preparation may normalize rows, compute deterministic aggregates, and serialize payloads without an open writer transaction. The lifecycle commit then begins its transaction, validates the expected revision and current ownership/state, and applies the prepared snapshot with the lifecycle transition and checkpoint atomically. Data that depends on transaction-time reads must still be resolved inside the transaction. Do not separately commit the prepared snapshot or cache authorization-sensitive decisions across revisions.
 
 ### Use operational state for reconciliation, events for audit and compatibility
 
-Query actionable runs and normalized attempt leases directly instead of loading a capped recent-run list and filtering every row in Python. Read retry intent, publication outcomes, and deferred eligibility through attempt-scoped event queries; these event records remain durable current retry state even though they are also part of audit history. Retain full-history reads for diagnostics and compatibility recovery where needed. Add the smallest additive persisted field/table only if a concrete state cannot otherwise survive process restart. Any storage change must preserve stable queue-job identity, compare-and-set/ownership checks, uncertain-publication behavior, and diagnostic history. Ensure a page cap cannot silently exclude an actionable older run.
+Query actionable runs and current attempt/publication state directly instead of loading a capped recent-run list and filtering every row in Python. Use existing normalized attempt data when it fully represents current state; add the smallest additive persisted field/table only if a concrete state (such as retry not-before) cannot otherwise survive process restart. Treat events as audit history and use bounded, targeted legacy-event recovery only for records lacking normalized state. Any storage change must preserve stable queue-job identity, compare-and-set/ownership checks, uncertain-publication behavior, and diagnostic history. Ensure a page cap cannot silently exclude an actionable older run.
 
 ### Schedule retry backoff without blocking the pass
 
@@ -45,9 +45,9 @@ Persist or derive a per-run eligibility time and return control to the reconcili
 
 ## Risks / Trade-offs
 
-- [Prepared data may become stale before commit] → Validate row revision and current run/stage state inside the transaction; keep worker attempt ownership checks at the attempt-specific fencing boundary and reject/recompute stale prepared values on conflict.
+- [Prepared data may become stale before commit] → Validate row revision and ownership inside the transaction and reject/recompute on conflict.
 - [Removing worker-side lookup could change checkpoint/replay behavior] → Keep compatibility snapshots and compare fresh, resumed, and ranking-only durable outputs before removing the duplicate path.
-- [Operational state may not cover older records] → Preserve attempt-scoped retry event reads plus targeted compatibility recovery for legacy run/attempt state.
+- [Operational state may not cover older records] → Preserve targeted legacy recovery and test records whose only state is in event history.
 - [Nonblocking retries may require a schema migration] → Prefer existing fields if semantically correct; otherwise use an additive migration and verify startup/rollback compatibility with supported databases.
 - [Benchmark wins may be workload-specific] → Report workload shape, p50/p95/max, query/row counts, and concurrency; avoid claiming an unmeasured universal speedup.
 

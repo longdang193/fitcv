@@ -185,21 +185,30 @@ unchanged job-stage rows do not advance their row revisions or the run's
 job-result revision. Cancellation, checkpoint resume, and interrupted commits
 use the same atomic boundary.
 
+For a worker stage delta, `export_results` contains only the changed input
+indexes. Preparation serializes those rows before the writer opens; persistence
+resolves matching `run_jobs` and prior stage results by those indexes and updates
+only affected job-result contributions. A full aggregate replacement is reserved
+for full snapshots or a delta that covers every job in the run. The lifecycle
+transaction still verifies the run revision and preserves snapshot, aggregate,
+checkpoint, and status atomicity. Direct callers that provide a full snapshot
+continue to use the repair-compatible full path.
+
 Each logical lifecycle transition calculates its run-level status, timestamps,
 progress, errors, checkpoint, result revision, and compatibility projection
 before issuing one final `pipeline_runs` update. That update advances
 `row_revision` once; conflicts and failures roll back the snapshot and related
 event writes within the same transaction.
 
-### Runtime Hot-Path Baseline Benchmark
+### Runtime Hot-Path Benchmark
 
 Run the fixed-data control-plane benchmark from the repository root before a
 runtime optimization, preserving the same sizes and iteration counts. Keep
-baseline and post-change output files distinct; the example names below identify
-the lifecycle-transaction comparison for this optimization:
+baseline and post-change output files distinct; the focused pair below measures
+reuse, sparse snapshots, reconciliation, and schema statements:
 
 ```powershell
-python scripts/benchmarks/benchmark_control_plane_overhead.py --sizes 100,500,2000 --warmups 2 --iterations 10 --skip-llm-transport --output review-output/control-plane-hot-path-before-lifecycle-20261214.json
+python scripts/benchmarks/benchmark_control_plane_overhead.py --sizes 100,500 --warmups 1 --iterations 5 --skip-llm-transport --output review-output/control-plane-runtime-reuse-before-20261214.json
 ```
 
 The paired runs use generated SQLite fixtures and make no provider calls. The
@@ -212,7 +221,7 @@ fingerprints, SQL statements, connections, rows, and matches. It does not invoke
 the worker-side precollector, `run_pipeline` end-to-end, or provider inference;
 tests verify that ordinary worker execution no longer duplicates that collection.
 Snapshot cases exercise `commit_run_lifecycle_transition` and cover 1%,
-50%, and 100% changed result rows at every configured run size. Preparation
+10%, 50%, and 100% changed result rows at every configured run size. Preparation
 latency ends when the pure snapshot preparation reaches its first SQLite
 connection. Writer wait measures `BEGIN IMMEDIATE` acquisition; lock hold runs
 from successful acquisition through commit or rollback. The snapshot cases run
@@ -220,19 +229,38 @@ concurrent run-detail reads against the snapshot run while refreshing
 `RUNNING` status on a separate seeded run to represent reader and heartbeat
 pressure.
 
-After the change, write to `review-output/control-plane-hot-path-after-lifecycle-20261214.json`.
-Compare only reports from the same benchmark revision and workload boundary. The
-earlier standalone-snapshot baseline does not provide a pre-change measurement
-for `commit_run_lifecycle_transition`; do not use it to claim a numeric lock-time
-improvement. The post-change report records the lifecycle-path measurements;
-tests establish that preparation occurs before the transaction and atomicity is
-preserved.
+For the focused reuse/snapshot/reconciliation comparison, the paired commands
+used sizes `100,500`, one warmup, and five iterations:
+
+```powershell
+python scripts/benchmarks/benchmark_control_plane_overhead.py --sizes 100,500 --warmups 1 --iterations 5 --skip-llm-transport --output review-output/control-plane-runtime-reuse-before-20261214.json
+python scripts/benchmarks/benchmark_control_plane_overhead.py --sizes 100,500 --warmups 1 --iterations 5 --skip-llm-transport --output review-output/control-plane-runtime-reuse-after-20261214.json
+```
+
+Compare only reports from the same benchmark revision and workload boundary.
+The paired artifacts record the lifecycle-path measurements; tests establish
+that preparation occurs before the transaction and atomicity is preserved.
 Compare p50, p95, and maximum latency, preparation time, writer wait and hold,
 SQL counts, connections, and materialized rows between paired reports. Reduced
 inferred work or query budgets alone do not prove an end-to-end speedup. These
 local synthetic fixtures do not establish production workload distributions,
 provider latency, cold-cache behavior, real queue contention, or C-level SQLite
 pages scanned; validate correctness and production-like behavior separately.
+
+The focused reuse/reconciliation baseline was also captured with sizes `100,500`,
+one warmup, five iterations, and provider transport disabled. Its post-change
+artifact is `review-output/control-plane-runtime-reuse-after-20261214.json`.
+On the synthetic 500-job, 1%-delta case, p50 fell from 25.997 ms to 22.355 ms,
+materialized rows from 610 to 115, and writer-lock p50 from 17.025 ms to 12.268
+ms. At 100% verified ranking-checkpoint coverage, indexed requests fell from
+250 to zero; the fixture returned all 2,000 ranking hits when the requested
+limit was 2,000. Reconciliation of a legacy failure intent behind 600 newer
+events made zero broad `get_events` calls and observed the intent. Initialized
+reuse writes issued zero DDL statements, down from three in the baseline.
+These are deterministic local fixture measurements, not provider or production
+latency guarantees. The compatibility API still returns a plain mapping without
+per-fingerprint `unresolved` status; callers must request a sufficient result
+limit.
 
 Lifecycle snapshot rows, stage aliases, evidence payloads, and deterministic
 JSON serialization are prepared before the lifecycle writer opens its SQLite
@@ -253,6 +281,11 @@ future `not_before` timestamp is persisted as deferred and returns immediately.
 Later passes recheck queue state and publication idempotency before using the
 stable retry job ID. Attempt owner fencing remains authoritative for lifecycle
 changes.
+
+Legacy attempt, failure-intent, and reconciliation-diagnostic events are fetched
+through a targeted run-scoped query when normalized state needs compatibility
+recovery; unrelated audit operations and the recent-event pagination cap do not
+participate. The public audit-event listing keeps its cursor and page contract.
 
 `src/fitcv_cp/run_attempt_store.py` owns durable lease, claim, renewal,
 verification, release, reconciliation-transition, diagnostic, and listing SQL

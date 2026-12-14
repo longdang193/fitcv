@@ -2424,27 +2424,40 @@ def _resolve_worker_reuse_jobs(
     ai_top_n: int,
 ) -> list[dict[str, Any]]:
     candidate_limit = max(1, int(ai_top_n))
+
+    def bounded_mappings(value: Any) -> list[dict[str, Any]]:
+        copied: list[dict[str, Any]] = []
+        if not isinstance(value, list):
+            return copied
+        for item in value:
+            if not isinstance(item, Mapping):
+                continue
+            copied.append(dict(item))
+            if len(copied) >= candidate_limit:
+                break
+        return copied
+
     if isinstance(checkpoint_payload, Mapping):
         shortlist = checkpoint_payload.get("shortlist")
         if isinstance(shortlist, list) and shortlist:
-            return [dict(item) for item in shortlist if isinstance(item, Mapping)][:candidate_limit]
+            return bounded_mappings(shortlist)
         enriched = checkpoint_payload.get("enriched")
         if isinstance(enriched, list) and enriched:
-            return [dict(item) for item in enriched if isinstance(item, Mapping)][:candidate_limit]
+            return bounded_mappings(enriched)
     try:
         structured = list_run_structured_jobs(run_id)
         if isinstance(structured, list) and structured:
-            return [dict(item) for item in structured if isinstance(item, Mapping)][:candidate_limit]
+            return bounded_mappings(structured)
     except Exception:
         pass
     raw_jobs_json = getattr(run_record, "jobs_input_json", None) if run_record is not None else None
     if isinstance(raw_jobs_json, list) and raw_jobs_json:
-        return [dict(item) for item in raw_jobs_json if isinstance(item, Mapping)][:candidate_limit]
+        return bounded_mappings(raw_jobs_json)
     if isinstance(raw_jobs_json, str) and raw_jobs_json.strip():
         try:
             decoded = json.loads(raw_jobs_json)
             if isinstance(decoded, list) and decoded:
-                return [dict(item) for item in decoded if isinstance(item, Mapping)][:candidate_limit]
+                return bounded_mappings(decoded)
         except Exception:
             pass
     # A path is only a locator, not evidence that these bytes belong to this run.
