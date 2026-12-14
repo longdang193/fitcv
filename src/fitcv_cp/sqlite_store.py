@@ -14336,6 +14336,7 @@ def _cv_outcome_totals_sql(
                  (
                    r_gen.run_job_id IS NULL
                    AND r_ana.run_job_id IS NULL
+                 AND latest_cv.run_job_id IS NULL
                    AND EXISTS (
                      SELECT 1 FROM run_job_stage_results r_nr
                      WHERE r_nr.run_job_id = j.run_job_id
@@ -15319,6 +15320,7 @@ def _cv_outcome_totals(
         cv_not_reached = (
             generation is None
             and analysis is None
+            and cv_row is None
             and any(
                 stage_id in {"enrichment", "screening", "shortlisting", "ranking"}
                 and str(stage_row["status"]) in {"rejected", "blocked", "failed", "skipped"}
