@@ -7,6 +7,7 @@ $ErrorActionPreference = "Stop"
 $root = (Resolve-Path $PSScriptRoot).Path
 $configPath = Join-Path $root "config\dev-server.json"
 $frontendRoot = Join-Path $root "frontend"
+$expectedViteEntrypoint = Join-Path $frontendRoot "node_modules\vite\bin\vite.js"
 $webScript = Join-Path $root "start_web.ps1"
 $bootstrapPath = Join-Path $env:APPDATA "FitCV\bootstrap.json"
 $backend = $null
@@ -23,7 +24,6 @@ function Test-FitCVProcessOwnership([int]$ProcessId) {
     $parent = Get-CimInstance Win32_Process -Filter "ProcessId = $($process.ParentProcessId)" -ErrorAction SilentlyContinue
     $parentCommand = if ($parent) { [string]$parent.CommandLine } else { "" }
     $backendLauncher = Join-Path $root "start_web.ps1"
-    $expectedViteEntrypoint = Join-Path $frontendRoot "node_modules\vite\bin\vite.js"
     $backendCommand = $process.CommandLine -match '-m\s+fitcv_cp\.dev_server(?:\s|$)'
     $startedByBackendLauncher = Test-CommandLineHasExactPath $parentCommand $backendLauncher
     $isViteCommand = Test-CommandLineHasExactPath $process.CommandLine $expectedViteEntrypoint
