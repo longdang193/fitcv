@@ -127,7 +127,10 @@ def test_reconciler_processes_old_stale_attempt_behind_terminal_history() -> Non
     now = datetime.datetime.now(datetime.timezone.utc)
     with tempfile.TemporaryDirectory() as tmpdir:
         db_path = Path(tmpdir) / "fitcv_cp.sqlite3"
-        with patch.dict("os.environ", {"FITCV_CP_SQLITE_PATH": str(db_path)}, clear=False):
+        with patch.dict("os.environ", {
+            "FITCV_CP_SQLITE_PATH": str(db_path),
+            "FITCV_CP_LOCAL_EVENT_HISTORY_DIR": str(Path(tmpdir) / "event-history"),
+        }, clear=False):
             startup_control_plane_database(db_path, Path(tmpdir) / "missing-profile.yaml")
             insert_run(PipelineRun(
                 "old-active", RunStatus.RUNNING, "admin", "test", "jobs", "config",
@@ -170,7 +173,10 @@ def test_retry_state_lookup_finds_current_intent_beyond_legacy_event_page() -> N
     now = datetime.datetime.now(datetime.timezone.utc)
     with tempfile.TemporaryDirectory() as tmpdir:
         db_path = Path(tmpdir) / "fitcv_cp.sqlite3"
-        with patch.dict("os.environ", {"FITCV_CP_SQLITE_PATH": str(db_path)}, clear=False):
+        with patch.dict("os.environ", {
+            "FITCV_CP_SQLITE_PATH": str(db_path),
+            "FITCV_CP_LOCAL_EVENT_HISTORY_DIR": str(Path(tmpdir) / "event-history"),
+        }, clear=False):
             startup_control_plane_database(db_path, Path(tmpdir) / "missing-profile.yaml")
             insert_run(PipelineRun("history-run", RunStatus.RUNNING, "admin", "test", "jobs", "config", now))
             for index in range(505):
