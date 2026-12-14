@@ -1182,7 +1182,13 @@ def _benchmark_true_sparse_snapshot_densities(
     warmups: int,
     iterations: int,
 ) -> dict[str, Any]:
-    """Measure 1/10/50/100% snapshot change densities on normalized runs across delta and full modes."""
+    """Measure storage handling of synthetic sparse/full exports on normalized runs.
+
+    The changed export rows are constructed by this benchmark. The live
+    pipeline stage-progress summary does not provide export_results, so this
+    measures commit_run_lifecycle_transition's storage path, not worker callback
+    scheduling or end-to-end worker progress persistence.
+    """
     from fitcv_cp.models import PipelineRun, RunStatus
 
     base_time = datetime.datetime(2026, 1, 2, 12, 0, 0, tzinfo=datetime.timezone.utc)
@@ -2985,7 +2991,7 @@ def main() -> None:
             "Polling cadence, end-to-end CV generation, retry behavior, and cold-cache behavior are unavailable in this local seeded benchmark and are not measured.",
             "Ranking reuse invokes the production pipeline fingerprint/evidence collector and indexed mapping on synthetic fixtures; it does not invoke the worker-side precollector, run_pipeline end-to-end, or provider inference.",
             "Snapshot preparation latency is measured through the pure preparation boundary before the first SQLite connection; lock wait and hold are instrumented separately. Concurrent heartbeat activity is a repeated RUNNING status refresh paired with run-detail reads.",
-            "commit_run_lifecycle_transition still has no explicit changed_stage_records contract independent of snapshot_summary.export_results. Sparse persistence resolves run_jobs by exported source indexes, and the sparse benchmark supplies only changed rows in export_results; these local fixture results do not measure end-to-end worker scheduling.",
+            "The sparse snapshot density benchmark directly calls commit_run_lifecycle_transition and constructs changed export_results rows itself. The live pipeline stage-progress summary omits export_results, so worker progress callbacks currently use the full-snapshot path; the sparse figures measure storage handling only, not the production worker boundary or end-to-end worker scheduling.",
             "lookup_reusable_stage_results returns a plain mapping without per-fingerprint hit/miss/unresolved status. Callers must pass a sufficient limit; the post-change fixture completed 1,001- and 2,000-hit requests when the limit matched the requested set, but cap exhaustion is not represented by the API.",
             "fitcv.pipeline now batches CV reuse resolution through _lookup_reusable_cv_versions_batch before bounded generation scheduling. The benchmark's sequential-versus-batched CV figures exercise the storage lookup harness, not run_pipeline scheduling end-to-end.",
         ],

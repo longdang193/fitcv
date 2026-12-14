@@ -24,6 +24,10 @@ The system SHALL keep the latest fully eligible published ranking result availab
 - **WHEN** a newer run has no fully eligible ranking result but an older published result matches the current full reuse identity
 - **THEN** lookup can return the older eligible result rather than treating the incomplete run as a replacement
 
+#### Scenario: A ranking-only checkpoint is not terminally eligible
+- **WHEN** a run stops after ranking or publishes a staged checkpoint without a succeeded-scope result
+- **THEN** it does not overwrite the previous succeeded-scope ranking entry
+
 #### Scenario: A newer eligible result is published
 - **WHEN** a newer run publishes a valid result matching the requested identity
 - **THEN** the normal deterministic freshness rule selects the eligible published result
@@ -49,3 +53,11 @@ The system SHALL filter CV reuse candidates by canonical candidate, configuratio
 #### Scenario: A legacy row lacks normalized identity metadata
 - **WHEN** lookup encounters a legacy row whose identity is not fully projected into queryable fields
 - **THEN** bounded compatibility verification continues until enough eligible candidates are found or the eligible source is exhausted, and any explicit scan-cap exhaustion remains unresolved
+
+#### Scenario: A batch includes multiple fingerprints with independent scan limits
+- **WHEN** legacy history for one fingerprint reaches its scan cap before another fingerprint is resolved
+- **THEN** each fingerprint retains its own scan budget and the first fingerprint cannot consume another fingerprint's budget
+
+#### Scenario: Scheduler resolves many hydrated reuse records
+- **WHEN** the scheduler admits more CV jobs than the configured in-memory reuse lookup retention bound
+- **THEN** hydrated records are evicted as lookup processing advances so PDF bytes and record payloads do not accumulate for the entire run

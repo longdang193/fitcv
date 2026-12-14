@@ -1843,8 +1843,18 @@ def _lookup_reusable_cv_versions_batch(
     matches = {}
     meta_by_fp = {}
     max_lookup_chunk = 1000
-    for chunk_start in range(0, len(unique_fps), max_lookup_chunk):
-        chunk_fps = unique_fps[chunk_start : chunk_start + max_lookup_chunk]
+    # The legacy scanner's row cap describes work for one requested
+    # fingerprint. A batched scan can spend the cap on unrelated rows before
+    # reaching later fingerprints, and resetting it per storage chunk makes
+    # the total scan unbounded as the request grows. Scan capped requests one
+    # fingerprint at a time.
+    lookup_chunks = (
+        [[fp] for fp in unique_fps]
+        if max_scan_rows is not None
+        else [unique_fps[start : start + max_lookup_chunk]
+              for start in range(0, len(unique_fps), max_lookup_chunk)]
+    )
+    for chunk_fps in lookup_chunks:
         lookup_result = cp_sqlite_store.lookup_reusable_cv_versions_with_status(
             chunk_fps,
             limit=len(chunk_fps),
@@ -1869,7 +1879,7 @@ def _lookup_reusable_cv_versions_batch(
                 meta_by_fp[fp] = {
                     "lookup_status": "complete",
                     "source_exhausted": chunk_exhausted,
-                    "scan_cap_reached": False,
+                    "scan_cap_reached": chunk_cap_reached,
                     "rows_scanned": rows_scanned,
                     "pages_scanned": pages_scanned,
                 }
@@ -1885,6 +1895,20 @@ def _lookup_reusable_cv_versions_batch(
 
 
 DEFAULT_RANKING_REUSE_BATCH_SIZE = 100
+DEFAULT_CV_REUSE_LOOKUP_CACHE_SIZE = 100
+
+
+def _retain_cv_reuse_lookup(
+    cache: dict[str, tuple[dict[str, Any] | None, dict[str, Any]]],
+    fingerprint: str,
+    value: tuple[dict[str, Any] | None, dict[str, Any]],
+    *,
+    limit: int = DEFAULT_CV_REUSE_LOOKUP_CACHE_SIZE,
+) -> None:
+    """Retain recent hydrated CV lookups without growing with run size."""
+    cache[fingerprint] = value
+    while len(cache) > max(1, limit):
+        cache.pop(next(iter(cache)))
 
 
 def _resolve_ranking_reuse_batch_size(config: Mapping[str, Any] | None) -> int:
@@ -4963,6 +4987,7 @@ def run_pipeline(
     checkpoint_payload: dict[str, Any] | None = None,
     reuse_snapshots: dict[str, Any] | None = None,
     stage_progress_callback: Callable[[dict[str, Any]], None] | None = None,
+    defer_reuse_publication: bool = False,
 ) -> dict[str, Any]:
     """Run the full FitCV candidate pipeline end-to-end.
 
@@ -5675,19 +5700,7 @@ def run_pipeline(
                         }
                     )
                 if reusable_entries:
-                    if stop_after_stage is not None:
-                        try:
-                            store_reusable_stage_results(reusable_entries)
-                        except Exception:
-                            logger.warning(
-                                "[run_id=%s] Failed to persist indexed ranking reuse entries",
-                                run_id,
-                                exc_info=True,
-                            )
-                    else:
-                        # Defer succeeded-scope publication until cv_generation completes so an
-                        # incomplete or cancelled full run never shadows an eligible prior entry.
-                        deferred_ranking_reusable_entries = reusable_entries
+                    deferred_ranking_reusable_entries = reusable_entries
             reused_ai_count = sum(
                 1
                 for row in ai_scores
@@ -5770,6 +5783,10 @@ def run_pipeline(
                 stage_progress_callback=stage_progress_callback,
             )
             if stage_boundary_result is not None:
+                if defer_reuse_publication and deferred_ranking_reusable_entries:
+                    stage_boundary_result["_deferred_reusable_stage_entries"] = (
+                        deferred_ranking_reusable_entries
+                    )
                 return stage_boundary_result
 
         ai_scores = list(state["ai_scores"])
@@ -7715,9 +7732,13 @@ def run_pipeline(
                                         batch_fps_to_lookup
                                     )
                                     for fp in batch_fps_to_lookup:
-                                        cv_reuse_lookup_cache[fp] = (
-                                            batch_matches.get(fp),
-                                            dict(batch_meta.get(fp) or {"lookup_status": "complete"}),
+                                        _retain_cv_reuse_lookup(
+                                            cv_reuse_lookup_cache,
+                                            fp,
+                                            (
+                                                batch_matches.get(fp),
+                                                dict(batch_meta.get(fp) or {"lookup_status": "complete"}),
+                                            ),
                                         )
 
                             for input_index, analysis_record, work_item, reuse_fingerprint in admitted_batch:
@@ -7897,14 +7918,17 @@ def run_pipeline(
             config=config,
         )
         if deferred_ranking_reusable_entries:
-            try:
-                store_reusable_stage_results(deferred_ranking_reusable_entries)
-            except Exception:
-                logger.warning(
-                    "[run_id=%s] Failed to persist deferred indexed ranking reuse entries",
-                    run_id,
-                    exc_info=True,
-                )
+            if defer_reuse_publication:
+                summary["_deferred_reusable_stage_entries"] = deferred_ranking_reusable_entries
+            else:
+                try:
+                    store_reusable_stage_results(deferred_ranking_reusable_entries)
+                except Exception:
+                    logger.warning(
+                        "[run_id=%s] Failed to persist deferred indexed ranking reuse entries",
+                        run_id,
+                        exc_info=True,
+                    )
         late_stage_reuse_snapshots = _build_late_stage_reuse_snapshots(
             ai_scores=ai_scores,
             candidate_identity=(

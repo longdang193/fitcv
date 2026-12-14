@@ -11,7 +11,7 @@ The system SHALL make ordinary reconciliation decisions from authoritative attem
 
 #### Scenario: A legacy attempt is missing normalized state
 - **WHEN** reconciliation encounters a legacy attempt with no authoritative normalized record
-- **THEN** it uses a bounded targeted history lookup and preserves the existing ownership and uncertainty rules
+- **THEN** it reads only the latest relevant history events for attempts missing normalized state and preserves the existing ownership and uncertainty rules
 
 #### Scenario: Current intent lies beyond the audit page
 - **WHEN** a run has more historical events than the console-history page limit and current retry or failure intent is stored in operational state

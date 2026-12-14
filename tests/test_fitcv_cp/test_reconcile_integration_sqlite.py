@@ -19,10 +19,12 @@ import threading
 from pathlib import Path
 from unittest.mock import patch
 
+from fitcv_cp import sqlite_store
 from fitcv_cp.backend_runtime import set_backend_runtime
 from fitcv_cp.sqlite_store import append_event, get_events, get_run, get_run_reconciliation_events, get_run_retry_state_events, insert_run, list_run_attempts, claim_run_attempt, list_actionable_runs, startup_control_plane_database
 from fitcv_cp.models import PipelineRun, RunEvent, RunStatus
-from fitcv_cp.reconciler import QueueProbeResult, _requeue_run, reconcile_abandoned_attempts
+from fitcv_cp.reconciler import QueueProbeResult, _load_merged_attempts, _load_sqlite_attempts, _requeue_run, reconcile_abandoned_attempts
+from fitcv_cp.run_attempt_store import record_run_attempt_failure_intent
 from fitcv_cp.retry_settings import RetrySettings
 from fitcv_cp.run_artifact_contracts import run_attempt_payload_v1
 from fitcv_cp.store import ControlPlaneStore
@@ -148,6 +150,116 @@ def test_retry_state_lookup_finds_current_intent_beyond_legacy_event_page() -> N
 
     assert len(events) == 1
     assert events[0].event_id == "deferred-latest"
+
+
+def test_normalized_attempts_do_not_materialize_legacy_reconciliation_history() -> None:
+    now = datetime.datetime.now(datetime.timezone.utc)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_path = Path(tmpdir) / "fitcv_cp.sqlite3"
+        with patch.dict("os.environ", {"FITCV_CP_SQLITE_PATH": str(db_path)}, clear=False):
+            startup_control_plane_database(db_path, Path(tmpdir) / "missing-profile.yaml")
+            insert_run(PipelineRun("normalized-first", RunStatus.RUNNING, "admin", "test", "jobs", "config", now))
+            claim_run_attempt(
+                run_id="normalized-first",
+                attempt_id="normalized-attempt",
+                owner_token="owner",
+                worker_id="worker",
+                worker_pid=123,
+                queue_job_id="job-1",
+                lease_seconds=60,
+                now=now,
+                database_path=db_path,
+            )
+            for index in range(505):
+                append_event(RunEvent(
+                    run_id="normalized-first",
+                    event_id=f"unrelated-audit-{index:04}",
+                    stage="audit",
+                    level="info",
+                    message="unrelated audit history",
+                    created_at=now + datetime.timedelta(seconds=index),
+                    payload_json=json.dumps({"index": index}),
+                ))
+
+            calls = []
+            original_attempt_loader = _load_sqlite_attempts
+            with (
+                patch(
+                    "fitcv_cp.reconciler._load_sqlite_attempts",
+                    side_effect=lambda *args: (
+                        calls.append("attempts"), original_attempt_loader(*args)
+                    )[1],
+                ),
+                patch(
+                    "fitcv_cp.reconciler.sqlite_store.get_run_reconciliation_events",
+                    side_effect=lambda *_args, **_kwargs: (calls.append("events"), [])[1],
+                ),
+            ):
+                attempts = _load_merged_attempts(ControlPlaneStore(), "normalized-first")
+
+    assert calls == ["attempts", "events"]
+    assert [attempt["attempt_id"] for attempt in attempts] == ["normalized-attempt"]
+    assert attempts[0]["source"] == "sqlite"
+
+
+def test_legacy_reconciliation_events_are_latest_per_missing_attempt_and_bounded() -> None:
+    now = datetime.datetime.now(datetime.timezone.utc)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_path = Path(tmpdir) / "fitcv_cp.sqlite3"
+        with patch.dict("os.environ", {"FITCV_CP_SQLITE_PATH": str(db_path)}, clear=False):
+            startup_control_plane_database(db_path, Path(tmpdir) / "missing-profile.yaml")
+            insert_run(PipelineRun("legacy-events", RunStatus.RUNNING, "admin", "test", "jobs", "config", now))
+            claim_run_attempt(
+                run_id="legacy-events",
+                attempt_id="normalized-attempt",
+                owner_token="owner",
+                worker_id="worker",
+                worker_pid=123,
+                queue_job_id="job-1",
+                lease_seconds=60,
+                now=now,
+                database_path=db_path,
+            )
+            append_event(RunEvent(
+                run_id="legacy-events",
+                event_id="normalized-attempt-event",
+                stage="run_attempt",
+                level="info",
+                message="covered by normalized state",
+                created_at=now,
+                payload_json=json.dumps(run_attempt_payload_v1(
+                    attempt_id="normalized-attempt",
+                    status="running",
+                    lease_expires_at=(now + datetime.timedelta(seconds=60)).isoformat(),
+                )),
+            ))
+            for index in range(25):
+                append_event(RunEvent(
+                    run_id="legacy-events",
+                    event_id=f"legacy-attempt-{index:03}",
+                    stage="run_attempt",
+                    level="info",
+                    message="legacy attempt state",
+                    created_at=now + datetime.timedelta(seconds=index),
+                    payload_json=json.dumps(run_attempt_payload_v1(
+                        attempt_id="legacy-attempt",
+                        status="running" if index < 24 else "abandoned",
+                        lease_expires_at=(now - datetime.timedelta(seconds=1)).isoformat(),
+                    )),
+                ))
+            events = get_run_reconciliation_events("legacy-events", database_path=db_path)
+            attempts = _load_merged_attempts(ControlPlaneStore(), "legacy-events")
+
+    assert len(events) == 1
+    assert events[0].event_id == "legacy-attempt-024"
+    payload = json.loads(events[0].payload_json or "{}")
+    assert payload["attempt"]["status"] == "abandoned"
+    assert {attempt["attempt_id"] for attempt in attempts} == {
+        "normalized-attempt", "legacy-attempt"
+    }
+    assert next(item for item in attempts if item["attempt_id"] == "legacy-attempt")["status"] == "abandoned"
+
+
 
 
 def test_retry_not_before_survives_new_sqlite_store_connections() -> None:
@@ -285,24 +397,21 @@ def test_reconciler_finalizes_persisted_failure_intent_once_after_queue_exit() -
                 now=now,
                 database_path=db_path,
             )
-            append_event(
-                RunEvent(
-                    run_id="run-failure-intent",
-                    event_id="failure-intent-event",
-                    stage="run_attempt_failure_intent",
-                    level="error",
-                    message="failure intent",
-                    created_at=now,
-                    payload_json=json.dumps(
-                        {
-                            "attempt_id": "attempt-failure-intent",
-                            "owner_token": "owner-token",
-                            "queue_job_id": "queue-failure-intent",
-                            "error_classification": "transient",
-                            "error_summary": "injected failure",
-                        }
-                    ),
-                )
+            record_run_attempt_failure_intent(
+                run_id="run-failure-intent",
+                attempt_id="attempt-failure-intent",
+                owner_token="owner-token",
+                diagnostic_message=json.dumps(
+                    {
+                        "attempt_id": "attempt-failure-intent",
+                        "owner_token": "owner-token",
+                        "queue_job_id": "queue-failure-intent",
+                        "error_classification": "transient",
+                        "error_summary": "injected failure",
+                    }
+                ),
+                now=now,
+                database_path=db_path,
             )
             for index in range(505):
                 append_event(
@@ -341,14 +450,15 @@ def test_reconciler_finalizes_persisted_failure_intent_once_after_queue_exit() -
 
             assert get_run("run-failure-intent").status is RunStatus.FAILED
             assert all(summary.requeued_attempts == 0 for summary in summaries)
-            terminal_events = [
-                event
-                for event in get_run_reconciliation_events(
-                    "run-failure-intent", database_path=db_path
-                )
-                if event.stage == "run_attempt"
-                and json.loads(event.payload_json or "{}").get("attempt", {}).get("status") == "failed"
-            ]
+            with sqlite_store._sqlite_connection(db_path, read_only=True) as conn:
+                terminal_events = conn.execute(
+                    """SELECT event_id FROM process_events
+                       WHERE process_type='pipeline' AND process_id=? AND operation='run_attempt'
+                         AND json_valid(payload_json)
+                         AND json_extract(payload_json, '$.attempt.attempt_id')=?
+                         AND json_extract(payload_json, '$.attempt.status')='failed'""",
+                    ("run-failure-intent", "attempt-failure-intent"),
+                ).fetchall()
             assert len(terminal_events) == 1
             attempts = list_run_attempts("run-failure-intent", database_path=db_path)
             assert attempts[0]["status"] == "failed"

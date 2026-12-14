@@ -289,15 +289,19 @@ def _load_merged_attempts(
     store: RunStore,
     run_id: str,
 ) -> list[dict[str, Any]]:
+    sqlite_rows = _load_sqlite_attempts(store, run_id)
     state_reader = getattr(store, "get_run_reconciliation_events", None)
     db_path = _sqlite_path_for_store(store)
     if callable(state_reader):
         events = list(state_reader(run_id))
     elif db_path is not None:
         events = sqlite_store.get_run_reconciliation_events(run_id, database_path=db_path)
-    else:
-        # Compatibility path for non-SQLite RunStore implementations.
+    elif not sqlite_rows:
+        # Compatibility path for non-SQLite RunStore implementations when
+        # normalized attempt state is unavailable.
         events = store.get_events(run_id)
+    else:
+        events = []
     latest_event_by_attempt: dict[str, tuple[datetime.datetime, dict[str, Any]]] = {}
     recorded_diag_codes: dict[str, set[str]] = {}
     failure_intents: dict[str, dict[str, Any]] = {}
@@ -335,7 +339,6 @@ def _load_merged_attempts(
         if prior is None or created_at >= prior[0]:
             latest_event_by_attempt[attempt_id] = (created_at, attempt)
 
-    sqlite_rows = _load_sqlite_attempts(store, run_id)
     sqlite_by_attempt = {str(row["attempt_id"]): row for row in sqlite_rows}
 
     merged: list[dict[str, Any]] = []

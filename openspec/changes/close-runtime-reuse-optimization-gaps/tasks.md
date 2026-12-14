@@ -7,8 +7,8 @@
 
 ## 2. Make Sparse Snapshot Work Delta-Sized
 
-- [x] 2.1 Carry explicit changed job-stage records from the authoritative stage-result boundary into snapshot preparation; verify preparation does not walk unchanged exported rows in a sparse-delta test.
-- [x] 2.2 Fetch and compare only affected persisted rows and update affected aggregates; verify 1%, 10%, 50%, and 100% change workloads scale with changed rows and preserve full-snapshot equivalence.
+- [x] 2.1 Support explicit changed job-stage records at the storage boundary; verify preparation does not walk unchanged exported rows in a sparse-delta test. Ordinary worker progress summaries do not currently provide these records and remain on the full-snapshot path.
+- [x] 2.2 Fetch and compare only affected persisted rows and update affected aggregates for storage callers that supply a delta; verify 1%, 10%, 50%, and 100% change workloads preserve full-snapshot equivalence. Benchmarks characterize storage, not worker-path scaling.
 - [x] 2.3 Preserve revision/ownership checks and atomic snapshot, aggregate, lifecycle, and checkpoint commits; verify replay, injected failure, and stale-revision tests, then update the snapshot persistence documentation.
 
 ## 3. Complete and De-Duplicate Ranking Reuse
@@ -41,3 +41,13 @@
 - [x] 7.1 Run focused ranking reuse, CV reuse/scheduler, snapshot/lifecycle, and reconciler suites; verify all identity, result completeness, atomicity, replay, ownership, and compatibility invariants.
 - [x] 7.2 Repeat equivalent benchmark workloads and compare only matching boundaries; record unresolved bottlenecks and make no quantified claim where a paired baseline is unavailable.
 - [x] 7.3 Run strict OpenSpec validation and change verification, then inspect the final diff to ensure implementation, tests, documentation, and spec changes match this plan.
+
+## 8. Resolve Independent Review Findings
+
+- [x] 8.1 Retain the prior eligible ranking reuse value until a newer run is terminally eligible, including stop-after-stage and staged checkpoint publication paths; add regression tests.
+- [x] 8.2 Enforce the historical CV scan limit independently for each fingerprint in batched lookup; verify peer fingerprints cannot consume one another's scan budget.
+- [x] 8.3 Preserve the stored run total when a sparse snapshot omits `summary.total_jobs`; verify a one-row delta does not reduce a five-job run total.
+- [x] 8.4 Align benchmark, architecture, and stage-persistence claims with the actual worker callback and storage boundary; assert that a production-shaped worker summary without changed export rows selects full reconciliation.
+- [x] 8.5 Bound retention of hydrated CV reuse records/PDF bytes during scheduler admission and settlement; add a bounded-memory regression test.
+- [x] 8.6 Read normalized attempts before audit events and fetch history only for missing legacy attempt state; verify normalized attempts avoid broad event reads and legacy recovery remains targeted.
+- [x] 8.7 Re-run affected focused suites, strict OpenSpec validation, change verification, and final diff checks after all review fixes.

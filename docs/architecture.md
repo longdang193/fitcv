@@ -172,11 +172,14 @@ requested cursor page and scalar delivery/conflict metadata.
    partial stages, cancellation, and usable-result count. Partial outputs remain
    queryable after failed/cancelled completion.
 
-Worker snapshots use stage-delta persistence only when the run is normalized and
-the snapshot includes export results, completed-stage metadata, and stage
-transition artifacts. Legacy run records and partial snapshot shapes use the
-full-snapshot reconciliation path. The storage layer also selects full
-reconciliation when any of the six normalized stage rows is missing, stored
+The worker progress callback currently receives the pipeline's ordinary
+stage-progress summary, which contains completed-stage metadata and stage
+transition artifacts but no `export_results`. It therefore takes the
+full-snapshot reconciliation path. Worker snapshots can use stage-delta
+persistence only when the run is normalized and the snapshot includes export
+results, completed-stage metadata, and stage transition artifacts. Legacy run
+records and partial snapshot shapes use the full-snapshot reconciliation path.
+The storage layer also selects full reconciliation when any of the six normalized stage rows is missing, stored
 stage totals disagree with job-stage results, or the per-job aggregate
 contributions are incomplete. Reconciliation restores missing stage rows,
 rebuilds aggregate contributions from normalized jobs, and applies the supplied
@@ -185,10 +188,13 @@ unchanged job-stage rows do not advance their row revisions or the run's
 job-result revision. Cancellation, checkpoint resume, and interrupted commits
 use the same atomic boundary.
 
-For a worker stage delta, `export_results` contains only the changed input
+For a stage delta, `export_results` contains only the changed input
 indexes. Preparation serializes those rows before the writer opens; persistence
 resolves matching `run_jobs` and prior stage results by those indexes and updates
-only affected job-result contributions. A full aggregate replacement is reserved
+only affected job-result contributions. The sparse snapshot density benchmark
+constructs these changed rows and calls `commit_run_lifecycle_transition`
+directly; it measures the storage component and does not exercise the live
+worker progress callback. A full aggregate replacement is reserved
 for full snapshots or a delta that covers every job in the run. The lifecycle
 transaction still verifies the run revision and preserves snapshot, aggregate,
 checkpoint, and status atomicity. Direct callers that provide a full snapshot

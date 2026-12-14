@@ -204,6 +204,29 @@ def _run_ranking_only(
         )
 
 
+def _publish_succeeded_ranking_scores_for_test(
+    *, run_id: str, scores: list[dict[str, Any]], profile: dict[str, Any], config: dict[str, Any]
+) -> None:
+    """Seed eligible indexed reuse rows for tests that focus on lookup behavior."""
+    from fitcv.pipeline import _prepare_stage_reuse_context, store_reusable_stage_results
+
+    context = _prepare_stage_reuse_context(config, stage="ranking", profile=profile)
+    store_reusable_stage_results([
+        {
+            "stage_id": context.reuse_stage_id,
+            "input_fingerprint": row["ai_score_input_fingerprint"],
+            "candidate_identity": context.candidate_identity,
+            "config_fingerprint": context.config_fingerprint,
+            "policy_fingerprint": context.policy_fingerprint,
+            "scope": "succeeded",
+            "source_run_id": run_id,
+            "result_status": "valid",
+            "payload": row,
+        }
+        for row in scores
+    ])
+
+
 def test_run_pipeline_ranking_reuses_indexed_entries_without_export_scans_and_misses_on_identity_changes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -241,8 +264,8 @@ def test_run_pipeline_ranking_reuses_indexed_entries_without_export_scans_and_mi
         "total_ai_scores": 1,
     }
 
-    # Exact match with NO reuse_snapshots passed -> hits indexed SQLite stage_reuse_entries.
-    hit_scorer = MagicMock(side_effect=AssertionError("run_ai_scoring should not run on indexed hit"))
+    # Ranking checkpoints are not terminally eligible cache publications.
+    hit_scorer = MagicMock(return_value=[{"job_url": job["job_url"], "ai_score": 0.77}])
     second = _run_ranking_only(
         run_id="run-rank-2",
         job=copy.deepcopy(job),
@@ -250,9 +273,10 @@ def test_run_pipeline_ranking_reuses_indexed_entries_without_export_scans_and_mi
         config=copy.deepcopy(config),
         mock_ai_scoring=hit_scorer,
     )
+    assert hit_scorer.call_count == 1
     assert second["stage_transition_artifacts"]["stages"]["ranking"]["decision_summary"]["reuse_metrics"] == {
-        "reused_ai_scores": 1,
-        "fresh_ai_scores": 0,
+        "reused_ai_scores": 0,
+        "fresh_ai_scores": 1,
         "total_ai_scores": 1,
     }
 
@@ -661,6 +685,9 @@ def test_run_pipeline_ranking_reuse_batches_and_bounds_fallback_without_per_cand
     from fitcv.pipeline import _build_late_stage_reuse_snapshots
 
     seeded = _run_many(run_id="run-batch-seed", mock_ai_scoring=seed_scorer)
+    _publish_succeeded_ranking_scores_for_test(
+        run_id="run-batch-seed", scores=seeded["checkpoint_payload"]["ai_scores"], profile=profile, config=config
+    )
     seeded_snapshots = _build_late_stage_reuse_snapshots(
         ai_scores=seeded["checkpoint_payload"]["ai_scores"],
     )["ranking_ai_scores"]
@@ -1058,6 +1085,9 @@ def test_run_pipeline_ranking_reuse_single_fingerprint_pass_and_compatibility_sn
         ]
     )
     seeded = _run_once(run_id="run-sp-seed", mock_ai_scoring=seed_scorer)
+    _publish_succeeded_ranking_scores_for_test(
+        run_id="run-sp-seed", scores=seeded["checkpoint_payload"]["ai_scores"], profile=profile, config=config
+    )
     seeded_snapshots = _build_late_stage_reuse_snapshots(
         ai_scores=seeded["checkpoint_payload"]["ai_scores"],
     )["ranking_ai_scores"]
@@ -1411,6 +1441,29 @@ def test_incomplete_full_run_does_not_overwrite_prior_succeeded_ranking_reuse_en
                 mock_ai_scoring=ok_scorer,
             )
 
+        # A checkpoint run must leave the prior succeeded-scope entry intact.
+        checkpoint_cfg = copy.deepcopy(config)
+        checkpoint_scorer = MagicMock(return_value=[{
+            "job_url": job["job_url"],
+            "ai_score": 0.12,
+            "fit_label": "skip",
+            "score_reasoning": "Checkpoint only.",
+            "matched_strengths": [],
+            "key_risks": [],
+        }])
+        with patch("fitcv.pipeline.lookup_reusable_stage_results", return_value={}):
+            _run_ranking_only(
+                run_id="run-checkpoint-only",
+                job=copy.deepcopy(job),
+                profile=copy.deepcopy(profile),
+                config=checkpoint_cfg,
+                stop_after_stage="ranking",
+                mock_ai_scoring=checkpoint_scorer,
+            )
+        with sqlite3.connect(db_path) as conn:
+            rows = conn.execute("SELECT source_run_id FROM stage_reuse_entries").fetchall()
+            assert rows == [("run-full-ok",)]
+
         # Incomplete run with reuse disabled fails inside CV generation before completion;
         # it must NOT overwrite run-full-ok's succeeded entry in stage_reuse_entries.
         fail_cfg = copy.deepcopy(config)
@@ -1488,7 +1541,7 @@ def test_incomplete_full_run_does_not_overwrite_prior_succeeded_ranking_reuse_en
         }
         assert next_res["checkpoint_payload"]["ai_scores"][0]["ai_score"] == 0.91
     finally:
-        for rid in ("run-full-ok", "run-full-fail", "run-full-next"):
+        for rid in ("run-full-ok", "run-checkpoint-only", "run-full-fail", "run-full-next"):
             shutil.rmtree(Path("artifacts") / f"live_run_{rid}", ignore_errors=True)
 
 
@@ -1689,6 +1742,50 @@ def test_run_pipeline_batches_cv_reuse_resolution_and_isolates_candidate_failure
     finally:
         for rid in ("run-cv-batch-seed", "run-cv-batch-hit"):
             shutil.rmtree(Path("artifacts") / f"live_run_{rid}", ignore_errors=True)
+
+
+def test_cv_legacy_scan_cap_is_applied_per_fingerprint(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fitcv.pipeline import _lookup_reusable_cv_versions_batch, _prepare_stage_reuse_context
+    from fitcv_cp import sqlite_store
+
+    context = _prepare_stage_reuse_context(_base_config(), stage="cv_generation", profile=_base_profile())
+    calls: list[tuple[list[str], int | None]] = []
+
+    def lookup(fingerprints: list[str], **kwargs: Any) -> dict[str, Any]:
+        calls.append((list(fingerprints), kwargs.get("max_scan_rows")))
+        return {
+            "matches": {},
+            "lookup_status": "incomplete",
+            "source_exhausted": False,
+            "scan_cap_reached": True,
+            "rows_scanned": 2,
+            "pages_scanned": 1,
+        }
+
+    monkeypatch.setattr(sqlite_store, "lookup_reusable_cv_versions_with_status", lookup)
+    _lookup_reusable_cv_versions_batch(
+        ["fp-a", "fp-b"],
+        config=_base_config(),
+        reuse_context=context,
+        max_scan_rows=2,
+    )
+
+    assert calls == [(["fp-a"], 2), (["fp-b"], 2)]
+
+
+def test_hydrated_cv_reuse_lookup_cache_evicts_old_payloads() -> None:
+    from fitcv.pipeline import _retain_cv_reuse_lookup
+
+    cache: dict[str, tuple[dict[str, Any] | None, dict[str, Any]]] = {}
+    for index in range(3):
+        _retain_cv_reuse_lookup(
+            cache,
+            f"fp-{index}",
+            ({"cv_markdown": "x" * 1000}, {"lookup_status": "complete"}),
+            limit=2,
+        )
+
+    assert list(cache) == ["fp-1", "fp-2"]
 
 
 def test_prepared_stage_reuse_context_parity_and_rejection() -> None:

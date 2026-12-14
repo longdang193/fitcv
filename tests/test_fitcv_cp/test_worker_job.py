@@ -2145,6 +2145,8 @@ def test_worker_pipeline_ordinary_path_avoids_duplicate_ranking_preparation_acro
         run_jobs = copy.deepcopy(jobs)
         run_rec = MagicMock(
             run_id=run_id,
+            status=RunStatus.AWAITING_CONTINUE,
+            checkpoint_status="awaiting_continue",
             effective_settings_json=json.dumps(run_cfg),
             candidate_profile_json=json.dumps(profile),
             jobs_input_json=jobs_text,
@@ -2200,6 +2202,7 @@ def test_worker_pipeline_ordinary_path_avoids_duplicate_ranking_preparation_acro
             patch("fitcv.pipeline.store_final_ranking"),
             patch("fitcv_cp.worker_job.commit_run_lifecycle_transition") as mock_commit,
         ):
+            mock_commit.return_value = {"persistence_status": "persisted"}
             execute_pipeline_run(run_id=run_id, jobs_path=str(jobs_file), config_path=".env.yaml")
         return mock_commit.call_args.kwargs["summary"]
 
@@ -5377,6 +5380,12 @@ def test_worker_uses_full_snapshot_for_legacy_or_partial_run_state() -> None:
     )
     assert _snapshot_stage_delta_is_safe(run_record, full_summary)
     assert not _snapshot_stage_delta_is_safe(run_record, {"completed_stages": []})
+    # This is the shape emitted by the live pipeline stage-progress callback:
+    # artifact metadata is present, but no authoritative changed export rows.
+    assert not _snapshot_stage_delta_is_safe(
+        run_record,
+        {"completed_stages": ["screening"], "stage_transition_artifacts": {"stages": {}}},
+    )
     assert not _snapshot_stage_delta_is_safe(SimpleNamespace(), full_summary)
 
     with patch("fitcv_cp.worker_job._persist_mapping_suggestions_snapshot"), \

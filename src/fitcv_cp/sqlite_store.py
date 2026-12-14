@@ -8750,20 +8750,41 @@ def get_run_retry_state_events(
 def get_run_reconciliation_events(
     run_id: str, *, database_path: Path | None = None
 ) -> list[RunEvent]:
-    """Fetch attempt state without paging through unrelated audit history."""
+    """Fetch latest event state only for attempts missing normalized rows."""
     path = database_path or Path(_local_sqlite_path())
     if not path.exists():
         return []
     with _sqlite_connection(path, read_only=True) as conn:
         rows = conn.execute(
-            """SELECT process_id, event_id, operation, level, message, recorded_at, payload_json
-               FROM process_events
-               WHERE process_type='pipeline' AND process_id=?
-                 AND operation IN (
-                     'run_attempt', 'run_attempt_failure_intent', 'run_reconcile_diagnostic'
+            """WITH ranked_events AS (
+                   SELECT process_id, event_id, operation, level, message, recorded_at, payload_json,
+                          CASE WHEN operation='run_attempt'
+                               THEN json_extract(payload_json, '$.attempt.attempt_id')
+                               ELSE json_extract(payload_json, '$.attempt_id') END AS attempt_id,
+                          ROW_NUMBER() OVER (
+                              PARTITION BY operation,
+                                  CASE WHEN operation='run_attempt'
+                                       THEN json_extract(payload_json, '$.attempt.attempt_id')
+                                       ELSE json_extract(payload_json, '$.attempt_id') END
+                              ORDER BY recorded_at DESC, event_id DESC
+                          ) AS event_rank
+                   FROM process_events
+                   WHERE process_type='pipeline' AND process_id=?
+                     AND operation IN (
+                         'run_attempt', 'run_attempt_failure_intent', 'run_reconcile_diagnostic'
+                     )
+                     AND json_valid(payload_json)
+               )
+               SELECT e.process_id, e.event_id, e.operation, e.level, e.message,
+                      e.recorded_at, e.payload_json
+               FROM ranked_events AS e
+               WHERE e.event_rank=1 AND e.attempt_id IS NOT NULL
+                 AND NOT EXISTS (
+                     SELECT 1 FROM run_attempts AS a
+                     WHERE a.run_id=? AND a.attempt_id=e.attempt_id
                  )
-               ORDER BY recorded_at, event_id""",
-            (run_id,),
+               ORDER BY e.recorded_at DESC, e.event_id DESC""",
+            (run_id, run_id),
         ).fetchall()
     return [
         RunEvent(
@@ -18412,7 +18433,7 @@ def persist_pipeline_snapshot(
                 partial_stages=partial_stage_count,
                 usable_results=usable_results,
             )
-            total_jobs = summary_total_jobs or len(jobs_by_index)
+            total_jobs = summary_total_jobs or int(run_row[1] or 0) or len(jobs_by_index)
             passed_jobs = terminal_counts["passed"]
             if not defer_run_update:
                 conn.execute(

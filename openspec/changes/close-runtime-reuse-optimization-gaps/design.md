@@ -35,7 +35,7 @@ These are local fixture comparisons only. The exact-primary-key lookup alternati
 
 **Goals:**
 
-- Make explicit sparse updates carry stable changed-record identities from the worker into preparation and persistence, so the system does not diff complete summaries to discover a small delta.
+- Make storage persistence proportional to supplied changed-record identities without claiming the ordinary worker callback supplies a sparse delta; keep full reconciliation for ordinary summaries and repair.
 - Keep ranking and CV reuse complete, bounded, and exact-identity safe, with previous eligible results retained until a replacement is eligible.
 - Keep current reconciliation and schema lifecycle independent of audit-history pagination and routine write calls.
 - Measure actual targeted workload boundaries and maintain replay, ownership, and durable-state equivalence.
@@ -53,9 +53,9 @@ These are local fixture comparisons only. The exact-primary-key lookup alternati
 
 Start with the call paths named in the review artifacts and the current source, not the review's severity labels. For each point, record whether the behavior remains, is already fixed, or is not supported by the code. Keep only confirmed requirements in implementation scope. Capture a comparable baseline before changing a confirmed hot path; if no prior result measures the same boundary, report characterization without claiming a before/after improvement.
 
-### Carry explicit sparse snapshot records
+### Persist explicit sparse snapshot records at the storage boundary
 
-Add a delta contract keyed by stable run-job identity (or the existing stable source index where no run-job ID is available). Prepare only the changed stage records and affected aggregates. Do not derive the delta by scanning and comparing the complete exported summary, because that preserves the O(total jobs) cost. Retain the current full-summary path for old callers and explicit repair. The lifecycle transaction continues to validate revision and ownership and commit results, aggregates, checkpoint, and lifecycle state atomically.
+The storage API accepts a delta keyed by stable run-job identity (or the existing stable source index where no run-job ID is available). When a caller supplies authoritative changed records, preparation touches only those stage records and affected aggregates. The ordinary worker stage-progress callback currently supplies no `export_results`, so it follows full-snapshot reconciliation; the sparse benchmark measures the storage boundary only. Retain full-summary reconciliation for ordinary worker summaries, old callers, and explicit repair. The lifecycle transaction continues to validate revision and ownership and commit results, aggregates, checkpoint, and lifecycle state atomically.
 
 Alternative considered: retain full summaries and optimize serialization or SQL batching. This lowers constants but cannot make sparse progress proportional to the changed set, so it is only a fallback for compatibility.
 
@@ -64,6 +64,8 @@ Alternative considered: retain full summaries and optimize serialization or SQL 
 Validate checkpoint candidates once under the authoritative five-dimension identity, then exclude verified hits from indexed lookup. For remaining fingerprints, compute exact reuse keys and query in bounded chunks using the existing primary key where practical. Retain source-run eligibility checks, status validation, and the canonical verifier. Results are published only when a run has produced an eligible result; an incomplete or failed newer attempt must not replace an older eligible entry. Classify any request stopped by a storage or scan bound as unresolved, not a miss.
 
 Alternative considered: add a wide composite index matching the lookup predicates. Prefer the existing exact key when it preserves the same semantics and query plan; add another index only if cardinality benchmarks show a material win that justifies storage and write costs.
+
+Ranking entries replace prior values only after the run reaches the eligible publication boundary. A ranking-only stop or staged checkpoint cannot publish into succeeded scope. CV legacy scan caps apply independently per fingerprint, and hydrated lookup records are retained in a bounded FIFO cache so the scheduler does not keep every matched payload resident for the full run.
 
 ### Batch CV reuse and filter before limits
 

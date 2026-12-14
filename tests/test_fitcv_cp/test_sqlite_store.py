@@ -7126,6 +7126,42 @@ def test_sparse_stage_delta_resolves_only_exported_job_indexes(
     assert len(aggregate_refresh_job_ids[0]) == 1  # type: ignore[arg-type]
 
 
+def test_sparse_stage_delta_without_summary_total_preserves_full_run_total() -> None:
+    run_id = "run-sparse-stage-delta-total"
+    _create_normalized_run_with_jobs(
+        run_id,
+        [{"title": f"Analyst {index}", "job_url": f"https://example.com/total-{index}"}
+         for index in range(5)],
+    )
+    summary = {
+        "completed_stages": [],
+        "stage_transition_artifacts": {"stages": {}},
+        "export_results": [{
+            "job_url": "https://example.com/total-3",
+            "job_outcome": {
+                "job_key": "input:3",
+                "stage": "ranking",
+                "outcome": "accepted",
+                "reason_code": "eligible",
+            },
+        }],
+    }
+
+    sqlite_store.persist_pipeline_snapshot(
+        run_id,
+        summary,
+        run_status=RunStatus.RUNNING,
+        snapshot_at=datetime.datetime(2026, 7, 20, 12, tzinfo=datetime.timezone.utc),
+        stage_delta=True,
+    )
+
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+        persisted_total = conn.execute(
+            "SELECT total_jobs FROM pipeline_runs WHERE run_id=?", (run_id,)
+        ).fetchone()[0]
+    assert persisted_total == 5
+
+
 def test_full_snapshot_cancellation_replay_preserves_result_revision() -> None:
     run_id = "run-full-snapshot-cancel-replay"
     _create_normalized_run_with_jobs(
