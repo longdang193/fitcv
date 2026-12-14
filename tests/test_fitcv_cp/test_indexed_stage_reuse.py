@@ -9,21 +9,34 @@ from typing import Any
 import pytest
 
 from fitcv.reuse_law_engine import build_indexed_reuse_envelope, build_indexed_reuse_key
+from fitcv_cp.backend_runtime import BackendRuntime, set_backend_runtime
 from fitcv_cp import sqlite_store
 from fitcv_cp.models import PipelineRun, RunStatus
 
 
 def _configure_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    # A prior test may leave the process-wide runtime pointing at another DB;
+    # this module intentionally configures storage through the environment.
+    set_backend_runtime(None)
     db_path = tmp_path / "fitcv_cp_reuse.sqlite3"
     profile_path = tmp_path / "candidate-profile.yaml"
     profile_path.write_text("name: Test Candidate\n", encoding="utf-8")
     monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(db_path))
     monkeypatch.setenv("FITCV_CANDIDATE_PROFILE_PATH", str(profile_path))
-    # A previous test may have configured a process-wide runtime whose SQLite
-    # path takes precedence over FITCV_CP_SQLITE_PATH.
-    monkeypatch.setattr(sqlite_store, "get_backend_runtime", lambda: None)
     sqlite_store.initialize_control_plane_database(db_path, profile_path)
     return db_path
+
+
+def test_configure_db_clears_a_stale_backend_runtime_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stale_path = tmp_path / "stale-runtime.sqlite3"
+    set_backend_runtime(BackendRuntime(backend_type="sqlite", sqlite_path=str(stale_path)))
+
+    db_path = _configure_db(tmp_path, monkeypatch)
+
+    assert Path(sqlite_store._local_sqlite_path()) == db_path
+    assert not stale_path.exists()
 
 
 def _make_run(run_id: str, status: RunStatus) -> PipelineRun:
@@ -609,3 +622,73 @@ def test_lookup_reusable_stage_results_batches_and_obeys_query_connection_budget
     fixed_queries = [s for s in statements if "FROM sqlite_master" in s]
     assert len(indexed_queries) == math.ceil(n_total / batch_size)
     assert len(fixed_queries) <= sqlite_store.RANKING_REUSE_FIXED_QUERY_OVERHEAD
+
+
+def test_ranking_lookup_returns_all_requested_fingerprints_above_legacy_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure_db(tmp_path, monkeypatch)
+    sqlite_store.insert_run(_make_run("run-large-ranking", RunStatus.SUCCEEDED))
+    fingerprints = [f"fp-large-{index}" for index in range(1001)]
+    assert sqlite_store.store_reusable_stage_entries(
+        [
+            {
+                "stage_id": "ranking_ai_score",
+                "input_fingerprint": fingerprint,
+                "candidate_identity": "cand-large",
+                "config_fingerprint": "cfg-large",
+                "policy_fingerprint": "pol-large",
+                "scope": "succeeded",
+                "source_run_id": "run-large-ranking",
+                "result_status": "valid",
+                "payload": {"ai_score": index / 1001},
+            }
+            for index, fingerprint in enumerate(fingerprints)
+        ]
+    ) == len(fingerprints)
+
+    matches = sqlite_store.lookup_reusable_stage_results(
+        "ranking_ai_score",
+        fingerprints,
+        candidate_identity="cand-large",
+        config_fingerprint="cfg-large",
+        policy_fingerprint="pol-large",
+        source_scope="succeeded_only",
+        limit=2000,
+    )
+    assert set(matches) == set(fingerprints)
+
+
+def test_reuse_write_does_not_run_runtime_ddl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure_db(tmp_path, monkeypatch)
+    sqlite_store.insert_run(_make_run("run-no-reuse-ddl", RunStatus.SUCCEEDED))
+    statements: list[str] = []
+    original_connect = sqlite_store.sqlite3.connect
+
+    def traced_connect(*args: object, **kwargs: object) -> sqlite3.Connection:
+        conn = original_connect(*args, **kwargs)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(sqlite_store.sqlite3, "connect", traced_connect)
+    stored = sqlite_store.store_reusable_stage_entries(
+        [
+            {
+                "stage_id": "ranking_ai_score",
+                "input_fingerprint": "fp-no-ddl",
+                "candidate_identity": "cand-1",
+                "config_fingerprint": "cfg-1",
+                "policy_fingerprint": "pol-1",
+                "scope": "succeeded",
+                "source_run_id": "run-no-reuse-ddl",
+                "payload": {"ai_score": 0.9},
+            }
+        ]
+    )
+    assert stored == 1
+    assert not any(
+        statement.lstrip().upper().startswith(("CREATE", "ALTER", "DROP"))
+        for statement in statements
+    )

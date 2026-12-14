@@ -1,0 +1,4177 @@
+{
+  "schema_version": "control_plane_overhead_baseline_v1",
+  "environment": {
+    "python_version": "3.13.5",
+    "sqlite_version": "3.49.1",
+    "platform": "Windows-10-10.0.19045-SP0",
+    "cpu_count": 12,
+    "timestamp_utc": "2026-12-14T11:03:27.059418+00:00"
+  },
+  "workload": {
+    "run_sizes": [
+      100,
+      500
+    ],
+    "warmups": 1,
+    "iterations": 5,
+    "pdf_blob_bytes_configured": 8192,
+    "cv_jobs_per_run": 10,
+    "console_events": 500,
+    "console_deliveries": 200,
+    "console_conflicts": 25,
+    "console_journals": 10,
+    "llm_calls_per_stage": 10,
+    "skip_llm_transport": true,
+    "pdf_blob_bytes_actual": 8185
+  },
+  "storage_reads": {
+    "query_run_jobs": {
+      "size_100_unfiltered_p1_20": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 89.309,
+          "p95": 100.85,
+          "min": 85.703,
+          "max": 102.611
+        },
+        "peak_memory_bytes": {
+          "median": 818082,
+          "max": 818458
+        },
+        "sql_statements_total": 17,
+        "sql_statements_non_pragma": 14,
+        "sql_pragma_statements": 3,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 13,
+        "sql_dml_statements": 0,
+        "sqlite_rows_returned": 389,
+        "sqlite_payload_bytes_returned": 249237,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 0,
+        "write_lock_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "writer_wait_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "returned_items": 20,
+        "total_matched": 100
+      },
+      "size_100_filtered_stage_search_title": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 83.362,
+          "p95": 85.398,
+          "min": 78.839,
+          "max": 85.797
+        },
+        "peak_memory_bytes": {
+          "median": 788798,
+          "max": 788798
+        },
+        "sql_statements_total": 17,
+        "sql_statements_non_pragma": 14,
+        "sql_pragma_statements": 3,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 13,
+        "sql_dml_statements": 0,
+        "sqlite_rows_returned": 379,
+        "sqlite_payload_bytes_returned": 230047,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 0,
+        "write_lock_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "writer_wait_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "returned_items": 20,
+        "total_matched": 27
+      },
+      "size_500_unfiltered_p1_20": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 407.831,
+          "p95": 419.156,
+          "min": 397.489,
+          "max": 421.229
+        },
+        "peak_memory_bytes": {
+          "median": 3572640,
+          "max": 3572640
+        },
+        "sql_statements_total": 17,
+        "sql_statements_non_pragma": 14,
+        "sql_pragma_statements": 3,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 13,
+        "sql_dml_statements": 0,
+        "sqlite_rows_returned": 1583,
+        "sqlite_payload_bytes_returned": 1147261,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 0,
+        "write_lock_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "writer_wait_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "returned_items": 20,
+        "total_matched": 500
+      },
+      "size_500_filtered_stage_search_title": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 406.086,
+          "p95": 423.183,
+          "min": 403.427,
+          "max": 424.485
+        },
+        "peak_memory_bytes": {
+          "median": 3528052,
+          "max": 3528052
+        },
+        "sql_statements_total": 17,
+        "sql_statements_non_pragma": 14,
+        "sql_pragma_statements": 3,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 13,
+        "sql_dml_statements": 0,
+        "sqlite_rows_returned": 1579,
+        "sqlite_payload_bytes_returned": 1139585,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 0,
+        "write_lock_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "writer_wait_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "returned_items": 20,
+        "total_matched": 147
+      }
+    },
+    "get_process_events_limit_50": {
+      "measured": true,
+      "iterations": 5,
+      "latency_ms": {
+        "p50": 25.486,
+        "p95": 28.135,
+        "min": 24.51,
+        "max": 28.342
+      },
+      "peak_memory_bytes": {
+        "median": 211309,
+        "max": 212832
+      },
+      "sql_statements_total": 8,
+      "sql_statements_non_pragma": 6,
+      "sql_pragma_statements": 2,
+      "sql_ddl_statements": 0,
+      "sql_select_statements": 5,
+      "sql_dml_statements": 0,
+      "sqlite_rows_returned": 277,
+      "sqlite_payload_bytes_returned": 41341,
+      "pdf_blob_bytes_returned": 0,
+      "connections_opened": 1,
+      "begin_immediate_locks": 0,
+      "write_lock_ms": {
+        "p50": 0.0,
+        "p95": 0.0,
+        "max": 0.0
+      },
+      "writer_wait_ms": {
+        "p50": 0.0,
+        "p95": 0.0,
+        "max": 0.0
+      },
+      "returned_events": 50,
+      "returned_deliveries": 200,
+      "returned_conflicts": 25
+    },
+    "get_run_detail_largest": {
+      "measured": true,
+      "iterations": 5,
+      "latency_ms": {
+        "p50": 8.54,
+        "p95": 9.557,
+        "min": 8.213,
+        "max": 9.704
+      },
+      "peak_memory_bytes": {
+        "median": 380089,
+        "max": 380209
+      },
+      "sql_statements_total": 13,
+      "sql_statements_non_pragma": 10,
+      "sql_pragma_statements": 3,
+      "sql_ddl_statements": 0,
+      "sql_select_statements": 9,
+      "sql_dml_statements": 0,
+      "sqlite_rows_returned": 68,
+      "sqlite_payload_bytes_returned": 188276,
+      "pdf_blob_bytes_returned": 0,
+      "connections_opened": 1,
+      "begin_immediate_locks": 0,
+      "write_lock_ms": {
+        "p50": 0.0,
+        "p95": 0.0,
+        "max": 0.0
+      },
+      "writer_wait_ms": {
+        "p50": 0.0,
+        "p95": 0.0,
+        "max": 0.0
+      }
+    },
+    "list_runs_50": {
+      "measured": true,
+      "iterations": 5,
+      "latency_ms": {
+        "p50": 4.7,
+        "p95": 5.209,
+        "min": 4.24,
+        "max": 5.312
+      },
+      "peak_memory_bytes": {
+        "median": 442265,
+        "max": 442265
+      },
+      "sql_statements_total": 5,
+      "sql_statements_non_pragma": 2,
+      "sql_pragma_statements": 3,
+      "sql_ddl_statements": 0,
+      "sql_select_statements": 2,
+      "sql_dml_statements": 0,
+      "sqlite_rows_returned": 58,
+      "sqlite_payload_bytes_returned": 227837,
+      "pdf_blob_bytes_returned": 0,
+      "connections_opened": 1,
+      "begin_immediate_locks": 0,
+      "write_lock_ms": {
+        "p50": 0.0,
+        "p95": 0.0,
+        "max": 0.0
+      },
+      "writer_wait_ms": {
+        "p50": 0.0,
+        "p95": 0.0,
+        "max": 0.0
+      }
+    },
+    "ranking_reuse_lookup_batched": {
+      "n_250_b_50_all_hit": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 40.405,
+          "p95": 41.685,
+          "min": 39.238,
+          "max": 41.933
+        },
+        "peak_memory_bytes": {
+          "median": 431696,
+          "max": 447992
+        },
+        "sql_statements_total": 8,
+        "sql_statements_non_pragma": 6,
+        "sql_pragma_statements": 2,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 6,
+        "sql_dml_statements": 0,
+        "sqlite_rows_returned": 252,
+        "sqlite_payload_bytes_returned": 96672,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 0,
+        "write_lock_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "writer_wait_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "unique_fingerprints": 250,
+        "batch_size": 50,
+        "max_indexed_queries_budget": 5,
+        "fixed_overhead_queries": 1,
+        "max_total_select_budget": 6,
+        "estimated_indexed_queries": 5,
+        "matched_entries": 250,
+        "within_budget": true
+      },
+      "n_250_b_50_mixed": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 21.817,
+          "p95": 22.708,
+          "min": 21.079,
+          "max": 22.737
+        },
+        "peak_memory_bytes": {
+          "median": 228450,
+          "max": 228450
+        },
+        "sql_statements_total": 8,
+        "sql_statements_non_pragma": 6,
+        "sql_pragma_statements": 2,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 6,
+        "sql_dml_statements": 0,
+        "sqlite_rows_returned": 127,
+        "sqlite_payload_bytes_returned": 48297,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 0,
+        "write_lock_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "writer_wait_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "unique_fingerprints": 250,
+        "batch_size": 50,
+        "max_indexed_queries_budget": 5,
+        "fixed_overhead_queries": 1,
+        "max_total_select_budget": 6,
+        "estimated_indexed_queries": 5,
+        "matched_entries": 125,
+        "within_budget": true
+      },
+      "n_250_b_50_all_miss": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 3.757,
+          "p95": 4.096,
+          "min": 3.676,
+          "max": 4.17
+        },
+        "peak_memory_bytes": {
+          "median": 24551,
+          "max": 24607
+        },
+        "sql_statements_total": 8,
+        "sql_statements_non_pragma": 6,
+        "sql_pragma_statements": 2,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 6,
+        "sql_dml_statements": 0,
+        "sqlite_rows_returned": 2,
+        "sqlite_payload_bytes_returned": 32,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 0,
+        "write_lock_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "writer_wait_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "unique_fingerprints": 250,
+        "batch_size": 50,
+        "max_indexed_queries_budget": 5,
+        "fixed_overhead_queries": 1,
+        "max_total_select_budget": 6,
+        "estimated_indexed_queries": 5,
+        "matched_entries": 0,
+        "within_budget": true
+      },
+      "n_250_b_100_all_hit": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 38.356,
+          "p95": 38.876,
+          "min": 37.882,
+          "max": 38.973
+        },
+        "peak_memory_bytes": {
+          "median": 432968,
+          "max": 449200
+        },
+        "sql_statements_total": 6,
+        "sql_statements_non_pragma": 4,
+        "sql_pragma_statements": 2,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 4,
+        "sql_dml_statements": 0,
+        "sqlite_rows_returned": 252,
+        "sqlite_payload_bytes_returned": 96672,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 0,
+        "write_lock_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "writer_wait_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "unique_fingerprints": 250,
+        "batch_size": 100,
+        "max_indexed_queries_budget": 3,
+        "fixed_overhead_queries": 1,
+        "max_total_select_budget": 4,
+        "estimated_indexed_queries": 3,
+        "matched_entries": 250,
+        "within_budget": true
+      },
+      "n_250_b_100_mixed": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 21.179,
+          "p95": 22.116,
+          "min": 20.988,
+          "max": 22.323
+        },
+        "peak_memory_bytes": {
+          "median": 228574,
+          "max": 228574
+        },
+        "sql_statements_total": 6,
+        "sql_statements_non_pragma": 4,
+        "sql_pragma_statements": 2,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 4,
+        "sql_dml_statements": 0,
+        "sqlite_rows_returned": 127,
+        "sqlite_payload_bytes_returned": 48297,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 0,
+        "write_lock_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "writer_wait_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "unique_fingerprints": 250,
+        "batch_size": 100,
+        "max_indexed_queries_budget": 3,
+        "fixed_overhead_queries": 1,
+        "max_total_select_budget": 4,
+        "estimated_indexed_queries": 3,
+        "matched_entries": 125,
+        "within_budget": true
+      },
+      "n_250_b_100_all_miss": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 3.543,
+          "p95": 3.778,
+          "min": 3.528,
+          "max": 3.812
+        },
+        "peak_memory_bytes": {
+          "median": 35593,
+          "max": 35649
+        },
+        "sql_statements_total": 6,
+        "sql_statements_non_pragma": 4,
+        "sql_pragma_statements": 2,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 4,
+        "sql_dml_statements": 0,
+        "sqlite_rows_returned": 2,
+        "sqlite_payload_bytes_returned": 32,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 0,
+        "write_lock_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "writer_wait_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "unique_fingerprints": 250,
+        "batch_size": 100,
+        "max_indexed_queries_budget": 3,
+        "fixed_overhead_queries": 1,
+        "max_total_select_budget": 4,
+        "estimated_indexed_queries": 3,
+        "matched_entries": 0,
+        "within_budget": true
+      },
+      "n_250_b_200_all_hit": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 38.323,
+          "p95": 39.267,
+          "min": 38.232,
+          "max": 39.457
+        },
+        "peak_memory_bytes": {
+          "median": 454265,
+          "max": 470497
+        },
+        "sql_statements_total": 5,
+        "sql_statements_non_pragma": 3,
+        "sql_pragma_statements": 2,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 3,
+        "sql_dml_statements": 0,
+        "sqlite_rows_returned": 252,
+        "sqlite_payload_bytes_returned": 96672,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 0,
+        "write_lock_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "writer_wait_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "unique_fingerprints": 250,
+        "batch_size": 200,
+        "max_indexed_queries_budget": 2,
+        "fixed_overhead_queries": 1,
+        "max_total_select_budget": 3,
+        "estimated_indexed_queries": 2,
+        "matched_entries": 250,
+        "within_budget": true
+      },
+      "n_250_b_200_mixed": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 21.151,
+          "p95": 21.396,
+          "min": 20.592,
+          "max": 21.403
+        },
+        "peak_memory_bytes": {
+          "median": 264852,
+          "max": 264852
+        },
+        "sql_statements_total": 5,
+        "sql_statements_non_pragma": 3,
+        "sql_pragma_statements": 2,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 3,
+        "sql_dml_statements": 0,
+        "sqlite_rows_returned": 127,
+        "sqlite_payload_bytes_returned": 48297,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 0,
+        "write_lock_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "writer_wait_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "unique_fingerprints": 250,
+        "batch_size": 200,
+        "max_indexed_queries_budget": 2,
+        "fixed_overhead_queries": 1,
+        "max_total_select_budget": 3,
+        "estimated_indexed_queries": 2,
+        "matched_entries": 125,
+        "within_budget": true
+      },
+      "n_250_b_200_all_miss": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 3.552,
+          "p95": 3.793,
+          "min": 3.43,
+          "max": 3.797
+        },
+        "peak_memory_bytes": {
+          "median": 56453,
+          "max": 56509
+        },
+        "sql_statements_total": 5,
+        "sql_statements_non_pragma": 3,
+        "sql_pragma_statements": 2,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 3,
+        "sql_dml_statements": 0,
+        "sqlite_rows_returned": 2,
+        "sqlite_payload_bytes_returned": 32,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 0,
+        "write_lock_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "writer_wait_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "unique_fingerprints": 250,
+        "batch_size": 200,
+        "max_indexed_queries_budget": 2,
+        "fixed_overhead_queries": 1,
+        "max_total_select_budget": 3,
+        "estimated_indexed_queries": 2,
+        "matched_entries": 0,
+        "within_budget": true
+      }
+    },
+    "ranking_reuse_preparation": {
+      "fresh": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 69.29,
+          "p95": 73.664,
+          "min": 67.958,
+          "max": 74.058
+        },
+        "peak_memory_bytes": {
+          "median": 489094,
+          "max": 489430
+        },
+        "sql_statements_total": 6,
+        "sql_statements_non_pragma": 4,
+        "sql_pragma_statements": 2,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 4,
+        "sql_dml_statements": 0,
+        "sqlite_rows_returned": 252,
+        "sqlite_payload_bytes_returned": 108782,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 0,
+        "write_lock_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "writer_wait_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "ranking_fingerprint_evidence_ms": {
+          "p50": 3966.092,
+          "p95": 4510.58,
+          "max": 4646.602
+        },
+        "pipeline_lookup_mapping_ms": {
+          "p50": 69.329,
+          "p95": 73.709,
+          "max": 74.102
+        },
+        "ranking_preparation_plus_lookup_total_ms": {
+          "p50": 4035.422,
+          "p95": 4583.112,
+          "max": 4718.741
+        },
+        "production_boundary": "fitcv.pipeline._collect_ranking_reuse_fingerprints then fitcv.pipeline._IndexedRankingReuseMapping.prefetch",
+        "pipeline_start_stage": "normalize",
+        "unique_input_fingerprints": 250,
+        "ranking_shortlist_jobs": 250,
+        "candidate_profile_evidence_items": 4,
+        "collected_fingerprints": 250,
+        "snapshot_fingerprints": 0,
+        "matched_entries": 250,
+        "preparation_calls": 1,
+        "fingerprints_prepared": 250
+      },
+      "resumed": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 73.02,
+          "p95": 73.323,
+          "min": 70.288,
+          "max": 73.366
+        },
+        "peak_memory_bytes": {
+          "median": 526286,
+          "max": 526302
+        },
+        "sql_statements_total": 6,
+        "sql_statements_non_pragma": 4,
+        "sql_pragma_statements": 2,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 4,
+        "sql_dml_statements": 0,
+        "sqlite_rows_returned": 252,
+        "sqlite_payload_bytes_returned": 108782,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 0,
+        "write_lock_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "writer_wait_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "ranking_fingerprint_evidence_ms": {
+          "p50": 3966.092,
+          "p95": 4510.58,
+          "max": 4646.602
+        },
+        "pipeline_lookup_mapping_ms": {
+          "p50": 73.059,
+          "p95": 73.366,
+          "max": 73.407
+        },
+        "ranking_preparation_plus_lookup_total_ms": {
+          "p50": 4036.823,
+          "p95": 4582.926,
+          "max": 4718.835
+        },
+        "production_boundary": "fitcv.pipeline._collect_ranking_reuse_fingerprints then fitcv.pipeline._IndexedRankingReuseMapping.prefetch",
+        "pipeline_start_stage": "ranking",
+        "unique_input_fingerprints": 250,
+        "ranking_shortlist_jobs": 250,
+        "candidate_profile_evidence_items": 4,
+        "collected_fingerprints": 250,
+        "snapshot_fingerprints": 125,
+        "matched_entries": 250,
+        "preparation_calls": 1,
+        "fingerprints_prepared": 250
+      },
+      "ranking_only": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 70.327,
+          "p95": 72.434,
+          "min": 68.595,
+          "max": 72.819
+        },
+        "peak_memory_bytes": {
+          "median": 488966,
+          "max": 488982
+        },
+        "sql_statements_total": 6,
+        "sql_statements_non_pragma": 4,
+        "sql_pragma_statements": 2,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 4,
+        "sql_dml_statements": 0,
+        "sqlite_rows_returned": 252,
+        "sqlite_payload_bytes_returned": 108782,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 0,
+        "write_lock_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "writer_wait_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "ranking_fingerprint_evidence_ms": {
+          "p50": 3966.092,
+          "p95": 4510.58,
+          "max": 4646.602
+        },
+        "pipeline_lookup_mapping_ms": {
+          "p50": 70.368,
+          "p95": 72.479,
+          "max": 72.864
+        },
+        "ranking_preparation_plus_lookup_total_ms": {
+          "p50": 4036.461,
+          "p95": 4579.499,
+          "max": 4715.236
+        },
+        "production_boundary": "fitcv.pipeline._collect_ranking_reuse_fingerprints then fitcv.pipeline._IndexedRankingReuseMapping.prefetch",
+        "pipeline_start_stage": "ranking",
+        "unique_input_fingerprints": 250,
+        "ranking_shortlist_jobs": 250,
+        "candidate_profile_evidence_items": 4,
+        "collected_fingerprints": 250,
+        "snapshot_fingerprints": 0,
+        "matched_entries": 250,
+        "preparation_calls": 1,
+        "fingerprints_prepared": 250
+      }
+    },
+    "resumed_ranking_snapshot_coverage": {
+      "coverage_0pct": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 84.618,
+          "p95": 86.807,
+          "min": 83.182,
+          "max": 87.243
+        },
+        "peak_memory_bytes": {
+          "median": 491910,
+          "max": 491910
+        },
+        "sql_statements_total": 6,
+        "sql_statements_non_pragma": 4,
+        "sql_pragma_statements": 2,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 4,
+        "sql_dml_statements": 0,
+        "sqlite_rows_returned": 252,
+        "sqlite_payload_bytes_returned": 111782,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 0,
+        "write_lock_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "writer_wait_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "coverage_pct": 0,
+        "unique_input_fingerprints": 250,
+        "snapshot_fingerprints": 0,
+        "preparation_calls": 1,
+        "indexed_lookup_fingerprints_requested": 250,
+        "verified_checkpoint_hits_excluded_from_db": 0,
+        "lookup_completeness": {
+          "requested": 250,
+          "hit": 250,
+          "miss": 0,
+          "unresolved": 0,
+          "complete": true
+        }
+      },
+      "coverage_25pct": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 87.441,
+          "p95": 93.328,
+          "min": 86.933,
+          "max": 94.415
+        },
+        "peak_memory_bytes": {
+          "median": 510294,
+          "max": 510294
+        },
+        "sql_statements_total": 6,
+        "sql_statements_non_pragma": 4,
+        "sql_pragma_statements": 2,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 4,
+        "sql_dml_statements": 0,
+        "sqlite_rows_returned": 252,
+        "sqlite_payload_bytes_returned": 111782,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 0,
+        "write_lock_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "writer_wait_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "coverage_pct": 25,
+        "unique_input_fingerprints": 250,
+        "snapshot_fingerprints": 62,
+        "preparation_calls": 1,
+        "indexed_lookup_fingerprints_requested": 250,
+        "verified_checkpoint_hits_excluded_from_db": 0,
+        "lookup_completeness": {
+          "requested": 250,
+          "hit": 250,
+          "miss": 0,
+          "unresolved": 0,
+          "complete": true
+        }
+      },
+      "coverage_50pct": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 89.315,
+          "p95": 91.363,
+          "min": 87.71,
+          "max": 91.634
+        },
+        "peak_memory_bytes": {
+          "median": 529174,
+          "max": 529174
+        },
+        "sql_statements_total": 6,
+        "sql_statements_non_pragma": 4,
+        "sql_pragma_statements": 2,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 4,
+        "sql_dml_statements": 0,
+        "sqlite_rows_returned": 252,
+        "sqlite_payload_bytes_returned": 111782,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 0,
+        "write_lock_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "writer_wait_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "coverage_pct": 50,
+        "unique_input_fingerprints": 250,
+        "snapshot_fingerprints": 125,
+        "preparation_calls": 1,
+        "indexed_lookup_fingerprints_requested": 250,
+        "verified_checkpoint_hits_excluded_from_db": 0,
+        "lookup_completeness": {
+          "requested": 250,
+          "hit": 250,
+          "miss": 0,
+          "unresolved": 0,
+          "complete": true
+        }
+      },
+      "coverage_100pct": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 88.995,
+          "p95": 89.815,
+          "min": 88.362,
+          "max": 89.9
+        },
+        "peak_memory_bytes": {
+          "median": 566422,
+          "max": 566422
+        },
+        "sql_statements_total": 6,
+        "sql_statements_non_pragma": 4,
+        "sql_pragma_statements": 2,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 4,
+        "sql_dml_statements": 0,
+        "sqlite_rows_returned": 252,
+        "sqlite_payload_bytes_returned": 111782,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 0,
+        "write_lock_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "writer_wait_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "coverage_pct": 100,
+        "unique_input_fingerprints": 250,
+        "snapshot_fingerprints": 250,
+        "preparation_calls": 1,
+        "indexed_lookup_fingerprints_requested": 250,
+        "verified_checkpoint_hits_excluded_from_db": 0,
+        "lookup_completeness": {
+          "requested": 250,
+          "hit": 250,
+          "miss": 0,
+          "unresolved": 0,
+          "complete": true
+        }
+      }
+    },
+    "ranking_identity_cardinality": {
+      "variants": {
+        "variants_1": {
+          "measured": true,
+          "iterations": 5,
+          "latency_ms": {
+            "p50": 16.111,
+            "p95": 17.276,
+            "min": 15.869,
+            "max": 17.356
+          },
+          "peak_memory_bytes": {
+            "median": 211020,
+            "max": 227316
+          },
+          "sql_statements_total": 4,
+          "sql_statements_non_pragma": 2,
+          "sql_pragma_statements": 2,
+          "sql_ddl_statements": 0,
+          "sql_select_statements": 2,
+          "sql_dml_statements": 0,
+          "sqlite_rows_returned": 102,
+          "sqlite_payload_bytes_returned": 47232,
+          "pdf_blob_bytes_returned": 0,
+          "connections_opened": 1,
+          "begin_immediate_locks": 0,
+          "write_lock_ms": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "writer_wait_ms": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "variants_per_fingerprint": 1,
+          "total_rows_for_stage": 100,
+          "requested_fingerprints": 100,
+          "matched_entries": 100,
+          "lookup_completeness": {
+            "requested": 100,
+            "hit": 100,
+            "miss": 0,
+            "unresolved": 0,
+            "complete": true
+          },
+          "query_plan": [
+            "SEARCH s USING INDEX ix_stage_reuse_entries_lookup (stage_id=? AND input_fingerprint=? AND result_status=?)",
+            "SEARCH pr USING INDEX sqlite_autoindex_pipeline_runs_1 (run_id=?) LEFT-JOIN",
+            "USE TEMP B-TREE FOR ORDER BY"
+          ]
+        },
+        "variants_10": {
+          "measured": true,
+          "iterations": 5,
+          "latency_ms": {
+            "p50": 16.641,
+            "p95": 16.949,
+            "min": 15.997,
+            "max": 17.023
+          },
+          "peak_memory_bytes": {
+            "median": 211120,
+            "max": 211120
+          },
+          "sql_statements_total": 4,
+          "sql_statements_non_pragma": 2,
+          "sql_pragma_statements": 2,
+          "sql_ddl_statements": 0,
+          "sql_select_statements": 2,
+          "sql_dml_statements": 0,
+          "sqlite_rows_returned": 102,
+          "sqlite_payload_bytes_returned": 47332,
+          "pdf_blob_bytes_returned": 0,
+          "connections_opened": 1,
+          "begin_immediate_locks": 0,
+          "write_lock_ms": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "writer_wait_ms": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "variants_per_fingerprint": 10,
+          "total_rows_for_stage": 1000,
+          "requested_fingerprints": 100,
+          "matched_entries": 100,
+          "lookup_completeness": {
+            "requested": 100,
+            "hit": 100,
+            "miss": 0,
+            "unresolved": 0,
+            "complete": true
+          },
+          "query_plan": [
+            "SEARCH s USING INDEX ix_stage_reuse_entries_lookup (stage_id=? AND input_fingerprint=? AND result_status=?)",
+            "SEARCH pr USING INDEX sqlite_autoindex_pipeline_runs_1 (run_id=?) LEFT-JOIN",
+            "USE TEMP B-TREE FOR ORDER BY"
+          ]
+        },
+        "variants_25": {
+          "measured": true,
+          "iterations": 5,
+          "latency_ms": {
+            "p50": 18.409,
+            "p95": 18.533,
+            "min": 18.337,
+            "max": 18.545
+          },
+          "peak_memory_bytes": {
+            "median": 211120,
+            "max": 211120
+          },
+          "sql_statements_total": 4,
+          "sql_statements_non_pragma": 2,
+          "sql_pragma_statements": 2,
+          "sql_ddl_statements": 0,
+          "sql_select_statements": 2,
+          "sql_dml_statements": 0,
+          "sqlite_rows_returned": 102,
+          "sqlite_payload_bytes_returned": 47332,
+          "pdf_blob_bytes_returned": 0,
+          "connections_opened": 1,
+          "begin_immediate_locks": 0,
+          "write_lock_ms": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "writer_wait_ms": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "variants_per_fingerprint": 25,
+          "total_rows_for_stage": 2500,
+          "requested_fingerprints": 100,
+          "matched_entries": 100,
+          "lookup_completeness": {
+            "requested": 100,
+            "hit": 100,
+            "miss": 0,
+            "unresolved": 0,
+            "complete": true
+          },
+          "query_plan": [
+            "SEARCH s USING INDEX ix_stage_reuse_entries_lookup (stage_id=? AND input_fingerprint=? AND result_status=?)",
+            "SEARCH pr USING INDEX sqlite_autoindex_pipeline_runs_1 (run_id=?) LEFT-JOIN",
+            "USE TEMP B-TREE FOR ORDER BY"
+          ]
+        }
+      },
+      "completeness_bounds": {
+        "n_999_all_hit": {
+          "measured": true,
+          "iterations": 5,
+          "latency_ms": {
+            "p50": 144.862,
+            "p95": 155.802,
+            "min": 142.367,
+            "max": 158.525
+          },
+          "peak_memory_bytes": {
+            "median": 1799882,
+            "max": 1799882
+          },
+          "sql_statements_total": 13,
+          "sql_statements_non_pragma": 11,
+          "sql_pragma_statements": 2,
+          "sql_ddl_statements": 0,
+          "sql_select_statements": 11,
+          "sql_dml_statements": 0,
+          "sqlite_rows_returned": 1001,
+          "sqlite_payload_bytes_returned": 471560,
+          "pdf_blob_bytes_returned": 0,
+          "connections_opened": 1,
+          "begin_immediate_locks": 0,
+          "write_lock_ms": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "writer_wait_ms": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "requested_fingerprints": 999,
+          "requested_limit": 999,
+          "expected_hits": 999,
+          "matched_entries": 999,
+          "missing_or_truncated_hits": 0,
+          "lookup_completeness": {
+            "status": "complete",
+            "requested": 999,
+            "hit": 999,
+            "expected_hit": 999,
+            "unresolved_not_reported_by_api": 0
+          }
+        },
+        "n_999_mixed": {
+          "measured": true,
+          "iterations": 5,
+          "latency_ms": {
+            "p50": 73.384,
+            "p95": 79.348,
+            "min": 71.492,
+            "max": 80.74
+          },
+          "peak_memory_bytes": {
+            "median": 945794,
+            "max": 945794
+          },
+          "sql_statements_total": 13,
+          "sql_statements_non_pragma": 11,
+          "sql_pragma_statements": 2,
+          "sql_ddl_statements": 0,
+          "sql_select_statements": 11,
+          "sql_dml_statements": 0,
+          "sqlite_rows_returned": 501,
+          "sqlite_payload_bytes_returned": 235560,
+          "pdf_blob_bytes_returned": 0,
+          "connections_opened": 1,
+          "begin_immediate_locks": 0,
+          "write_lock_ms": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "writer_wait_ms": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "requested_fingerprints": 999,
+          "requested_limit": 999,
+          "expected_hits": 499,
+          "matched_entries": 499,
+          "missing_or_truncated_hits": 0,
+          "lookup_completeness": {
+            "status": "complete",
+            "requested": 999,
+            "hit": 499,
+            "expected_hit": 499,
+            "unresolved_not_reported_by_api": 0
+          }
+        },
+        "n_1000_all_hit": {
+          "measured": true,
+          "iterations": 5,
+          "latency_ms": {
+            "p50": 145.804,
+            "p95": 150.762,
+            "min": 141.712,
+            "max": 151.951
+          },
+          "peak_memory_bytes": {
+            "median": 1800604,
+            "max": 1800604
+          },
+          "sql_statements_total": 13,
+          "sql_statements_non_pragma": 11,
+          "sql_pragma_statements": 2,
+          "sql_ddl_statements": 0,
+          "sql_select_statements": 11,
+          "sql_dml_statements": 0,
+          "sqlite_rows_returned": 1002,
+          "sqlite_payload_bytes_returned": 472032,
+          "pdf_blob_bytes_returned": 0,
+          "connections_opened": 1,
+          "begin_immediate_locks": 0,
+          "write_lock_ms": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "writer_wait_ms": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "requested_fingerprints": 1000,
+          "requested_limit": 1000,
+          "expected_hits": 1000,
+          "matched_entries": 1000,
+          "missing_or_truncated_hits": 0,
+          "lookup_completeness": {
+            "status": "complete",
+            "requested": 1000,
+            "hit": 1000,
+            "expected_hit": 1000,
+            "unresolved_not_reported_by_api": 0
+          }
+        },
+        "n_1000_mixed": {
+          "measured": true,
+          "iterations": 5,
+          "latency_ms": {
+            "p50": 75.516,
+            "p95": 76.244,
+            "min": 74.831,
+            "max": 76.412
+          },
+          "peak_memory_bytes": {
+            "median": 947936,
+            "max": 947936
+          },
+          "sql_statements_total": 13,
+          "sql_statements_non_pragma": 11,
+          "sql_pragma_statements": 2,
+          "sql_ddl_statements": 0,
+          "sql_select_statements": 11,
+          "sql_dml_statements": 0,
+          "sqlite_rows_returned": 502,
+          "sqlite_payload_bytes_returned": 236032,
+          "pdf_blob_bytes_returned": 0,
+          "connections_opened": 1,
+          "begin_immediate_locks": 0,
+          "write_lock_ms": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "writer_wait_ms": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "requested_fingerprints": 1000,
+          "requested_limit": 1000,
+          "expected_hits": 500,
+          "matched_entries": 500,
+          "missing_or_truncated_hits": 0,
+          "lookup_completeness": {
+            "status": "complete",
+            "requested": 1000,
+            "hit": 500,
+            "expected_hit": 500,
+            "unresolved_not_reported_by_api": 0
+          }
+        },
+        "n_1001_all_hit": {
+          "measured": true,
+          "iterations": 5,
+          "latency_ms": {
+            "p50": 152.155,
+            "p95": 160.962,
+            "min": 143.78,
+            "max": 161.451
+          },
+          "peak_memory_bytes": {
+            "median": 1800636,
+            "max": 1800636
+          },
+          "sql_statements_total": 13,
+          "sql_statements_non_pragma": 11,
+          "sql_pragma_statements": 2,
+          "sql_ddl_statements": 0,
+          "sql_select_statements": 11,
+          "sql_dml_statements": 0,
+          "sqlite_rows_returned": 1002,
+          "sqlite_payload_bytes_returned": 472032,
+          "pdf_blob_bytes_returned": 0,
+          "connections_opened": 1,
+          "begin_immediate_locks": 0,
+          "write_lock_ms": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "writer_wait_ms": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "requested_fingerprints": 1001,
+          "requested_limit": 1001,
+          "expected_hits": 1001,
+          "matched_entries": 1000,
+          "missing_or_truncated_hits": 1,
+          "lookup_completeness": {
+            "status": "truncated_at_limit",
+            "requested": 1001,
+            "hit": 1000,
+            "expected_hit": 1001,
+            "unresolved_not_reported_by_api": 1
+          }
+        },
+        "n_1001_mixed": {
+          "measured": true,
+          "iterations": 5,
+          "latency_ms": {
+            "p50": 74.571,
+            "p95": 76.035,
+            "min": 73.535,
+            "max": 76.147
+          },
+          "peak_memory_bytes": {
+            "median": 947968,
+            "max": 947968
+          },
+          "sql_statements_total": 14,
+          "sql_statements_non_pragma": 12,
+          "sql_pragma_statements": 2,
+          "sql_ddl_statements": 0,
+          "sql_select_statements": 12,
+          "sql_dml_statements": 0,
+          "sqlite_rows_returned": 502,
+          "sqlite_payload_bytes_returned": 236032,
+          "pdf_blob_bytes_returned": 0,
+          "connections_opened": 1,
+          "begin_immediate_locks": 0,
+          "write_lock_ms": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "writer_wait_ms": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "requested_fingerprints": 1001,
+          "requested_limit": 1001,
+          "expected_hits": 500,
+          "matched_entries": 500,
+          "missing_or_truncated_hits": 0,
+          "lookup_completeness": {
+            "status": "complete",
+            "requested": 1001,
+            "hit": 500,
+            "expected_hit": 500,
+            "unresolved_not_reported_by_api": 0
+          }
+        },
+        "n_2000_all_hit": {
+          "measured": true,
+          "iterations": 5,
+          "latency_ms": {
+            "p50": 149.027,
+            "p95": 158.805,
+            "min": 145.857,
+            "max": 160.637
+          },
+          "peak_memory_bytes": {
+            "median": 1808604,
+            "max": 1808604
+          },
+          "sql_statements_total": 13,
+          "sql_statements_non_pragma": 11,
+          "sql_pragma_statements": 2,
+          "sql_ddl_statements": 0,
+          "sql_select_statements": 11,
+          "sql_dml_statements": 0,
+          "sqlite_rows_returned": 1002,
+          "sqlite_payload_bytes_returned": 472032,
+          "pdf_blob_bytes_returned": 0,
+          "connections_opened": 1,
+          "begin_immediate_locks": 0,
+          "write_lock_ms": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "writer_wait_ms": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "requested_fingerprints": 2000,
+          "requested_limit": 2000,
+          "expected_hits": 2000,
+          "matched_entries": 1000,
+          "missing_or_truncated_hits": 1000,
+          "lookup_completeness": {
+            "status": "truncated_at_limit",
+            "requested": 2000,
+            "hit": 1000,
+            "expected_hit": 2000,
+            "unresolved_not_reported_by_api": 1000
+          }
+        },
+        "n_2000_mixed": {
+          "measured": true,
+          "iterations": 5,
+          "latency_ms": {
+            "p50": 157.284,
+            "p95": 158.816,
+            "min": 156.319,
+            "max": 158.865
+          },
+          "peak_memory_bytes": {
+            "median": 1808604,
+            "max": 1808604
+          },
+          "sql_statements_total": 13,
+          "sql_statements_non_pragma": 11,
+          "sql_pragma_statements": 2,
+          "sql_ddl_statements": 0,
+          "sql_select_statements": 11,
+          "sql_dml_statements": 0,
+          "sqlite_rows_returned": 1002,
+          "sqlite_payload_bytes_returned": 472032,
+          "pdf_blob_bytes_returned": 0,
+          "connections_opened": 1,
+          "begin_immediate_locks": 0,
+          "write_lock_ms": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "writer_wait_ms": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "requested_fingerprints": 2000,
+          "requested_limit": 2000,
+          "expected_hits": 1000,
+          "matched_entries": 1000,
+          "missing_or_truncated_hits": 0,
+          "lookup_completeness": {
+            "status": "complete",
+            "requested": 2000,
+            "hit": 1000,
+            "expected_hit": 1000,
+            "unresolved_not_reported_by_api": 0
+          }
+        }
+      },
+      "incomplete_run_shadowing": {
+        "requested_fingerprints": 10,
+        "matched_entries": 10,
+        "older_eligible_preserved": true
+      }
+    },
+    "cv_history_variants": {
+      "database_stats": {
+        "page_count": 950,
+        "page_size": 4096,
+        "db_bytes": 3891200
+      },
+      "ineligible_variants": {
+        "ineligible_0": {
+          "measured": true,
+          "iterations": 5,
+          "latency_ms": {
+            "p50": 3.469,
+            "p95": 4.399,
+            "min": 3.464,
+            "max": 4.586
+          },
+          "peak_memory_bytes": {
+            "median": 29655,
+            "max": 29783
+          },
+          "sql_statements_total": 6,
+          "sql_statements_non_pragma": 3,
+          "sql_pragma_statements": 3,
+          "sql_ddl_statements": 0,
+          "sql_select_statements": 3,
+          "sql_dml_statements": 0,
+          "sqlite_rows_returned": 52,
+          "sqlite_payload_bytes_returned": 11762,
+          "pdf_blob_bytes_returned": 8185,
+          "connections_opened": 1,
+          "begin_immediate_locks": 0,
+          "write_lock_ms": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "writer_wait_ms": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "ineligible_variants": 0,
+          "page_size": 25,
+          "rows_scanned": 1,
+          "pages_scanned": 1,
+          "lookup_status": "complete",
+          "source_exhausted": false,
+          "scan_cap_reached": false,
+          "matched_entries": 1,
+          "query_plan": [
+            "SEARCH cv USING INDEX ix_cv_versions_reuse_fingerprint (cv_generation_input_fingerprint=? AND generation_status=? AND submission_clearance=?)",
+            "SEARCH pr USING INDEX sqlite_autoindex_pipeline_runs_1 (run_id=?) LEFT-JOIN",
+            "USE TEMP B-TREE FOR LAST TERM OF ORDER BY"
+          ]
+        },
+        "ineligible_25": {
+          "measured": true,
+          "iterations": 5,
+          "latency_ms": {
+            "p50": 6.183,
+            "p95": 6.31,
+            "min": 6.038,
+            "max": 6.315
+          },
+          "peak_memory_bytes": {
+            "median": 50737,
+            "max": 51049
+          },
+          "sql_statements_total": 6,
+          "sql_statements_non_pragma": 3,
+          "sql_pragma_statements": 3,
+          "sql_ddl_statements": 0,
+          "sql_select_statements": 3,
+          "sql_dml_statements": 0,
+          "sqlite_rows_returned": 70,
+          "sqlite_payload_bytes_returned": 23190,
+          "pdf_blob_bytes_returned": 8185,
+          "connections_opened": 1,
+          "begin_immediate_locks": 0,
+          "write_lock_ms": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "writer_wait_ms": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "ineligible_variants": 25,
+          "page_size": 25,
+          "rows_scanned": 19,
+          "pages_scanned": 1,
+          "lookup_status": "complete",
+          "source_exhausted": false,
+          "scan_cap_reached": false,
+          "matched_entries": 1,
+          "query_plan": [
+            "SEARCH cv USING INDEX ix_cv_versions_reuse_fingerprint (cv_generation_input_fingerprint=? AND generation_status=? AND submission_clearance=?)",
+            "SEARCH pr USING INDEX sqlite_autoindex_pipeline_runs_1 (run_id=?) LEFT-JOIN",
+            "USE TEMP B-TREE FOR LAST TERM OF ORDER BY"
+          ]
+        },
+        "ineligible_150": {
+          "measured": true,
+          "iterations": 5,
+          "latency_ms": {
+            "p50": 22.549,
+            "p95": 23.975,
+            "min": 20.022,
+            "max": 24.033
+          },
+          "peak_memory_bytes": {
+            "median": 73910,
+            "max": 74222
+          },
+          "sql_statements_total": 10,
+          "sql_statements_non_pragma": 7,
+          "sql_pragma_statements": 3,
+          "sql_ddl_statements": 0,
+          "sql_select_statements": 7,
+          "sql_dml_statements": 0,
+          "sqlite_rows_returned": 164,
+          "sqlite_payload_bytes_returned": 83089,
+          "pdf_blob_bytes_returned": 8185,
+          "connections_opened": 1,
+          "begin_immediate_locks": 0,
+          "write_lock_ms": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "writer_wait_ms": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "ineligible_variants": 150,
+          "page_size": 25,
+          "rows_scanned": 113,
+          "pages_scanned": 5,
+          "lookup_status": "complete",
+          "source_exhausted": false,
+          "scan_cap_reached": false,
+          "matched_entries": 1,
+          "query_plan": [
+            "SEARCH cv USING INDEX ix_cv_versions_reuse_fingerprint (cv_generation_input_fingerprint=? AND generation_status=? AND submission_clearance=?)",
+            "SEARCH pr USING INDEX sqlite_autoindex_pipeline_runs_1 (run_id=?) LEFT-JOIN",
+            "USE TEMP B-TREE FOR LAST TERM OF ORDER BY"
+          ]
+        }
+      },
+      "scan_cap_exhaustion": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 10.549,
+          "p95": 11.232,
+          "min": 9.869,
+          "max": 11.323
+        },
+        "peak_memory_bytes": {
+          "median": 73590,
+          "max": 73710
+        },
+        "sql_statements_total": 6,
+        "sql_statements_non_pragma": 3,
+        "sql_pragma_statements": 3,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 3,
+        "sql_dml_statements": 0,
+        "sqlite_rows_returned": 100,
+        "sqlite_payload_bytes_returned": 33973,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 0,
+        "write_lock_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "writer_wait_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "ineligible_variants": 150,
+        "max_scan_rows": 50,
+        "page_size": 25,
+        "rows_scanned": 50,
+        "pages_scanned": 2,
+        "lookup_status": "incomplete",
+        "source_exhausted": false,
+        "scan_cap_reached": true,
+        "matched_entries": 0
+      },
+      "legacy_unprojected_rows": {
+        "require_identity_match_true": {
+          "measured": true,
+          "iterations": 5,
+          "latency_ms": {
+            "p50": 7.06,
+            "p95": 8.344,
+            "min": 6.485,
+            "max": 8.526
+          },
+          "peak_memory_bytes": {
+            "median": 34325,
+            "max": 34893
+          },
+          "sql_statements_total": 6,
+          "sql_statements_non_pragma": 3,
+          "sql_pragma_statements": 3,
+          "sql_ddl_statements": 0,
+          "sql_select_statements": 3,
+          "sql_dml_statements": 0,
+          "sqlite_rows_returned": 76,
+          "sqlite_payload_bytes_returned": 6707,
+          "pdf_blob_bytes_returned": 0,
+          "connections_opened": 1,
+          "begin_immediate_locks": 0,
+          "write_lock_ms": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "writer_wait_ms": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "rows_scanned": 26,
+          "pages_scanned": 2,
+          "lookup_status": "complete",
+          "matched_entries": 0
+        },
+        "require_identity_match_false": {
+          "measured": true,
+          "iterations": 5,
+          "latency_ms": {
+            "p50": 6.05,
+            "p95": 8.527,
+            "min": 5.585,
+            "max": 8.565
+          },
+          "peak_memory_bytes": {
+            "median": 34325,
+            "max": 34445
+          },
+          "sql_statements_total": 7,
+          "sql_statements_non_pragma": 4,
+          "sql_pragma_statements": 3,
+          "sql_ddl_statements": 0,
+          "sql_select_statements": 4,
+          "sql_dml_statements": 0,
+          "sqlite_rows_returned": 77,
+          "sqlite_payload_bytes_returned": 15298,
+          "pdf_blob_bytes_returned": 8185,
+          "connections_opened": 1,
+          "begin_immediate_locks": 0,
+          "write_lock_ms": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "writer_wait_ms": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "rows_scanned": 26,
+          "pages_scanned": 2,
+          "lookup_status": "complete",
+          "matched_entries": 1
+        }
+      },
+      "sequential_vs_batched_20_candidates": {
+        "sequential_single_calls": {
+          "measured": true,
+          "iterations": 5,
+          "latency_ms": {
+            "p50": 101.82,
+            "p95": 109.452,
+            "min": 93.705,
+            "max": 111.154
+          },
+          "peak_memory_bytes": {
+            "median": 51477,
+            "max": 51477
+          },
+          "sql_statements_total": 120,
+          "sql_statements_non_pragma": 60,
+          "sql_pragma_statements": 60,
+          "sql_ddl_statements": 0,
+          "sql_select_statements": 60,
+          "sql_dml_statements": 0,
+          "sqlite_rows_returned": 1140,
+          "sqlite_payload_bytes_returned": 299410,
+          "pdf_blob_bytes_returned": 163700,
+          "connections_opened": 20,
+          "begin_immediate_locks": 0,
+          "write_lock_ms": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "writer_wait_ms": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "candidate_count": 20,
+          "rows_scanned": 120,
+          "pages_scanned": 20,
+          "matched_entries": 20
+        },
+        "batched_single_call": {
+          "measured": true,
+          "iterations": 5,
+          "latency_ms": {
+            "p50": 23.749,
+            "p95": 24.38,
+            "min": 23.474,
+            "max": 24.522
+          },
+          "peak_memory_bytes": {
+            "median": 295778,
+            "max": 296610
+          },
+          "sql_statements_total": 7,
+          "sql_statements_non_pragma": 4,
+          "sql_pragma_statements": 3,
+          "sql_ddl_statements": 0,
+          "sql_select_statements": 4,
+          "sql_dml_statements": 0,
+          "sqlite_rows_returned": 190,
+          "sqlite_payload_bytes_returned": 259624,
+          "pdf_blob_bytes_returned": 163700,
+          "connections_opened": 1,
+          "begin_immediate_locks": 0,
+          "write_lock_ms": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "writer_wait_ms": {
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          },
+          "candidate_count": 20,
+          "rows_scanned": 120,
+          "pages_scanned": 2,
+          "lookup_status": "complete",
+          "matched_entries": 20
+        }
+      }
+    },
+    "reconciliation_event_growth": {
+      "events_50": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 55.423,
+          "p95": 56.34,
+          "min": 54.294,
+          "max": 56.443
+        },
+        "peak_memory_bytes": {
+          "median": 83464,
+          "max": 84014
+        },
+        "sql_statements_total": 32,
+        "sql_statements_non_pragma": 18,
+        "sql_pragma_statements": 14,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 14,
+        "sql_dml_statements": 0,
+        "sqlite_rows_returned": 269,
+        "sqlite_payload_bytes_returned": 29090,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 5,
+        "begin_immediate_locks": 1,
+        "write_lock_ms": {
+          "p50": 0.129,
+          "p95": 0.134,
+          "max": 0.134
+        },
+        "writer_wait_ms": {
+          "p50": 0.023,
+          "p95": 0.026,
+          "max": 0.027
+        },
+        "event_count": 50,
+        "get_events_calls": 2,
+        "database_stats": {
+          "page_count": 182,
+          "page_size": 4096,
+          "db_bytes": 745472
+        },
+        "reconcile_counters": {
+          "scanned_runs": 1,
+          "quiet_active_attempts": 1,
+          "abandoned_attempts": 0,
+          "requeued_attempts": 0,
+          "terminal_failed_runs": 0,
+          "uncertain_attempts": 0
+        }
+      },
+      "events_500": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 259.21,
+          "p95": 285.249,
+          "min": 247.102,
+          "max": 288.277
+        },
+        "peak_memory_bytes": {
+          "median": 511262,
+          "max": 511362
+        },
+        "sql_statements_total": 32,
+        "sql_statements_non_pragma": 18,
+        "sql_pragma_statements": 14,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 14,
+        "sql_dml_statements": 0,
+        "sqlite_rows_returned": 1169,
+        "sqlite_payload_bytes_returned": 247797,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 5,
+        "begin_immediate_locks": 1,
+        "write_lock_ms": {
+          "p50": 0.135,
+          "p95": 0.187,
+          "max": 0.2
+        },
+        "writer_wait_ms": {
+          "p50": 0.022,
+          "p95": 0.049,
+          "max": 0.056
+        },
+        "event_count": 500,
+        "get_events_calls": 2,
+        "database_stats": {
+          "page_count": 227,
+          "page_size": 4096,
+          "db_bytes": 929792
+        },
+        "reconcile_counters": {
+          "scanned_runs": 1,
+          "quiet_active_attempts": 1,
+          "abandoned_attempts": 0,
+          "requeued_attempts": 0,
+          "terminal_failed_runs": 0,
+          "uncertain_attempts": 0
+        }
+      },
+      "events_1500": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 258.154,
+          "p95": 265.905,
+          "min": 252.715,
+          "max": 266.072
+        },
+        "peak_memory_bytes": {
+          "median": 513016,
+          "max": 513066
+        },
+        "sql_statements_total": 32,
+        "sql_statements_non_pragma": 18,
+        "sql_pragma_statements": 14,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 14,
+        "sql_dml_statements": 0,
+        "sqlite_rows_returned": 1171,
+        "sqlite_payload_bytes_returned": 250294,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 5,
+        "begin_immediate_locks": 1,
+        "write_lock_ms": {
+          "p50": 0.128,
+          "p95": 0.146,
+          "max": 0.148
+        },
+        "writer_wait_ms": {
+          "p50": 0.022,
+          "p95": 0.023,
+          "max": 0.023
+        },
+        "event_count": 1500,
+        "get_events_calls": 2,
+        "database_stats": {
+          "page_count": 322,
+          "page_size": 4096,
+          "db_bytes": 1318912
+        },
+        "reconcile_counters": {
+          "scanned_runs": 1,
+          "quiet_active_attempts": 1,
+          "abandoned_attempts": 0,
+          "requeued_attempts": 0,
+          "terminal_failed_runs": 0,
+          "uncertain_attempts": 0
+        }
+      },
+      "legacy_event_beyond_page_limit": {
+        "measured": true,
+        "iterations": 1,
+        "latency_ms": {
+          "p50": 279.361,
+          "p95": 279.361,
+          "min": 279.361,
+          "max": 279.361
+        },
+        "peak_memory_bytes": {
+          "median": 491979,
+          "max": 491979
+        },
+        "sql_statements_total": 83,
+        "sql_statements_non_pragma": 47,
+        "sql_pragma_statements": 36,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 28,
+        "sql_dml_statements": 5,
+        "sqlite_rows_returned": 1290,
+        "sqlite_payload_bytes_returned": 211408,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 11,
+        "begin_immediate_locks": 3,
+        "write_lock_ms": {
+          "p50": 7.131,
+          "p95": 7.131,
+          "max": 7.131
+        },
+        "writer_wait_ms": {
+          "p50": 0.07,
+          "p95": 0.07,
+          "max": 0.024
+        },
+        "event_count_after_intent": 600,
+        "get_events_calls": 2,
+        "legacy_failure_intent_observed": false,
+        "resulting_run_status": "queued",
+        "resulting_error_message": "requeued_after_abandoned_attempt",
+        "reconcile_counters": {
+          "scanned_runs": 1,
+          "abandoned_attempts": 1,
+          "requeued_attempts": 1,
+          "terminal_failed_runs": 0,
+          "uncertain_attempts": 0
+        }
+      }
+    }
+  },
+  "storage_writes": {
+    "update_run_status_size_500": {
+      "measured": true,
+      "iterations": 5,
+      "latency_ms": {
+        "p50": 10.899,
+        "p95": 11.084,
+        "min": 9.756,
+        "max": 11.11
+      },
+      "peak_memory_bytes": {
+        "median": 9747,
+        "max": 9843
+      },
+      "sql_statements_total": 9,
+      "sql_statements_non_pragma": 5,
+      "sql_pragma_statements": 4,
+      "sql_ddl_statements": 0,
+      "sql_select_statements": 2,
+      "sql_dml_statements": 1,
+      "sqlite_rows_returned": 56,
+      "sqlite_payload_bytes_returned": 1296,
+      "pdf_blob_bytes_returned": 0,
+      "connections_opened": 1,
+      "begin_immediate_locks": 1,
+      "write_lock_ms": {
+        "p50": 2.989,
+        "p95": 3.15,
+        "max": 3.163
+      },
+      "writer_wait_ms": {
+        "p50": 0.026,
+        "p95": 0.029,
+        "max": 0.029
+      }
+    },
+    "persist_pipeline_snapshot_size_500": {
+      "measured": true,
+      "iterations": 5,
+      "latency_ms": {
+        "p50": 219.498,
+        "p95": 234.229,
+        "min": 212.741,
+        "max": 235.632
+      },
+      "peak_memory_bytes": {
+        "median": 2176133,
+        "max": 2185365
+      },
+      "sql_statements_total": 44,
+      "sql_statements_non_pragma": 40,
+      "sql_pragma_statements": 4,
+      "sql_ddl_statements": 0,
+      "sql_select_statements": 17,
+      "sql_dml_statements": 20,
+      "sqlite_rows_returned": 4094,
+      "sqlite_payload_bytes_returned": 445686,
+      "pdf_blob_bytes_returned": 0,
+      "connections_opened": 1,
+      "begin_immediate_locks": 1,
+      "write_lock_ms": {
+        "p50": 181.52,
+        "p95": 197.599,
+        "max": 199.513
+      },
+      "writer_wait_ms": {
+        "p50": 0.02,
+        "p95": 0.02,
+        "max": 0.02
+      }
+    },
+    "controlled_500_job_snapshot_paths": {
+      "atomic_worker_stage_delta": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 281.261,
+          "p95": 305.104,
+          "min": 270.582,
+          "max": 309.922
+        },
+        "peak_memory_bytes": {
+          "median": 2197708,
+          "max": 2197727
+        },
+        "sql_statements_total": 1046,
+        "sql_statements_non_pragma": 1042,
+        "sql_pragma_statements": 4,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 24,
+        "sql_dml_statements": 1015,
+        "sqlite_rows_returned": 4079,
+        "sqlite_payload_bytes_returned": 440742,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 1,
+        "write_lock_ms": {
+          "p50": 233.346,
+          "p95": 254.772,
+          "max": 258.483
+        },
+        "writer_wait_ms": {
+          "p50": 0.026,
+          "p95": 0.047,
+          "max": 0.049
+        }
+      },
+      "full_snapshot_compatibility": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 266.334,
+          "p95": 278.416,
+          "min": 252.089,
+          "max": 279.608
+        },
+        "peak_memory_bytes": {
+          "median": 2196268,
+          "max": 2196279
+        },
+        "sql_statements_total": 1045,
+        "sql_statements_non_pragma": 1041,
+        "sql_pragma_statements": 4,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 18,
+        "sql_dml_statements": 1020,
+        "sqlite_rows_returned": 4065,
+        "sqlite_payload_bytes_returned": 440260,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 1,
+        "write_lock_ms": {
+          "p50": 226.415,
+          "p95": 237.597,
+          "max": 239.315
+        },
+        "writer_wait_ms": {
+          "p50": 0.021,
+          "p95": 0.022,
+          "max": 0.022
+        }
+      },
+      "result_semantics": {
+        "changed_result_mutation_volume_per_write": 500,
+        "measured_writes_per_path": 5,
+        "unchanged_replay_measured_separately": true,
+        "atomic_worker_stage_delta": {
+          "matched_jobs": 500,
+          "returned_jobs": 500
+        },
+        "full_snapshot_compatibility": {
+          "matched_jobs": 500,
+          "returned_jobs": 500
+        },
+        "read_model_projection_matches": true
+      },
+      "unchanged_replay": {
+        "atomic_worker_stage_delta": {
+          "measured": true,
+          "iterations": 5,
+          "latency_ms": {
+            "p50": 69.867,
+            "p95": 72.112,
+            "min": 62.822,
+            "max": 72.495
+          },
+          "peak_memory_bytes": {
+            "median": 883352,
+            "max": 886504
+          },
+          "sql_statements_total": 30,
+          "sql_statements_non_pragma": 26,
+          "sql_pragma_statements": 4,
+          "sql_ddl_statements": 0,
+          "sql_select_statements": 20,
+          "sql_dml_statements": 4,
+          "sqlite_rows_returned": 1579,
+          "sqlite_payload_bytes_returned": 197742,
+          "pdf_blob_bytes_returned": 0,
+          "connections_opened": 1,
+          "begin_immediate_locks": 1,
+          "write_lock_ms": {
+            "p50": 33.846,
+            "p95": 37.553,
+            "max": 37.853
+          },
+          "writer_wait_ms": {
+            "p50": 0.023,
+            "p95": 0.025,
+            "max": 0.025
+          }
+        },
+        "full_snapshot_compatibility": {
+          "measured": true,
+          "iterations": 5,
+          "latency_ms": {
+            "p50": 211.275,
+            "p95": 218.409,
+            "min": 206.767,
+            "max": 219.171
+          },
+          "peak_memory_bytes": {
+            "median": 2158996,
+            "max": 2161836
+          },
+          "sql_statements_total": 45,
+          "sql_statements_non_pragma": 41,
+          "sql_pragma_statements": 4,
+          "sql_ddl_statements": 0,
+          "sql_select_statements": 18,
+          "sql_dml_statements": 20,
+          "sqlite_rows_returned": 4065,
+          "sqlite_payload_bytes_returned": 440260,
+          "pdf_blob_bytes_returned": 0,
+          "connections_opened": 1,
+          "begin_immediate_locks": 1,
+          "write_lock_ms": {
+            "p50": 174.686,
+            "p95": 180.106,
+            "max": 180.356
+          },
+          "writer_wait_ms": {
+            "p50": 0.02,
+            "p95": 0.021,
+            "max": 0.022
+          }
+        }
+      }
+    },
+    "snapshot_change_density": {
+      "size_100_sparse": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 62.913,
+          "p95": 67.811,
+          "min": 51.409,
+          "max": 68.479
+        },
+        "peak_memory_bytes": {
+          "median": 476767,
+          "max": 480249
+        },
+        "sql_statements_total": 64,
+        "sql_statements_non_pragma": 53,
+        "sql_pragma_statements": 11,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 30,
+        "sql_dml_statements": 18,
+        "sqlite_rows_returned": 1021,
+        "sqlite_payload_bytes_returned": 136918,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 3,
+        "begin_immediate_locks": 1,
+        "write_lock_ms": {
+          "p50": 48.102,
+          "p95": 49.253,
+          "max": 49.45
+        },
+        "writer_wait_ms": {
+          "p50": 0.021,
+          "p95": 25.307,
+          "max": 31.607
+        },
+        "snapshot_preparation_ms": {
+          "p50": 4.712,
+          "p95": 5.488,
+          "max": 5.622,
+          "boundary": "call entry through completion of pure preparation before first SQLite connection"
+        },
+        "workload": {
+          "run_jobs": 100,
+          "change_density": "sparse",
+          "changed_rows_per_write": 1,
+          "materialized_result_rows": 100,
+          "transaction_path": "commit_run_lifecycle_transition"
+        },
+        "concurrent_activity": {
+          "enabled": true,
+          "reader_queries": 4,
+          "heartbeat_updates": 4,
+          "errors": 0
+        }
+      },
+      "size_100_mixed": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 66.525,
+          "p95": 72.414,
+          "min": 60.312,
+          "max": 72.798
+        },
+        "peak_memory_bytes": {
+          "median": 477273,
+          "max": 478001
+        },
+        "sql_statements_total": 162,
+        "sql_statements_non_pragma": 151,
+        "sql_pragma_statements": 11,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 30,
+        "sql_dml_statements": 116,
+        "sqlite_rows_returned": 1021,
+        "sqlite_payload_bytes_returned": 136912,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 3,
+        "begin_immediate_locks": 1,
+        "write_lock_ms": {
+          "p50": 45.122,
+          "p95": 49.726,
+          "max": 50.551
+        },
+        "writer_wait_ms": {
+          "p50": 0.033,
+          "p95": 13.597,
+          "max": 14.395
+        },
+        "snapshot_preparation_ms": {
+          "p50": 4.791,
+          "p95": 5.271,
+          "max": 5.37,
+          "boundary": "call entry through completion of pure preparation before first SQLite connection"
+        },
+        "workload": {
+          "run_jobs": 100,
+          "change_density": "mixed",
+          "changed_rows_per_write": 50,
+          "materialized_result_rows": 100,
+          "transaction_path": "commit_run_lifecycle_transition"
+        },
+        "concurrent_activity": {
+          "enabled": true,
+          "reader_queries": 5,
+          "heartbeat_updates": 5,
+          "errors": 0
+        }
+      },
+      "size_100_full": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 67.856,
+          "p95": 71.775,
+          "min": 55.18,
+          "max": 72.181
+        },
+        "peak_memory_bytes": {
+          "median": 483857,
+          "max": 529930
+        },
+        "sql_statements_total": 262,
+        "sql_statements_non_pragma": 251,
+        "sql_pragma_statements": 11,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 30,
+        "sql_dml_statements": 216,
+        "sqlite_rows_returned": 1021,
+        "sqlite_payload_bytes_returned": 136912,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 3,
+        "begin_immediate_locks": 1,
+        "write_lock_ms": {
+          "p50": 49.315,
+          "p95": 56.204,
+          "max": 57.841
+        },
+        "writer_wait_ms": {
+          "p50": 0.024,
+          "p95": 42.338,
+          "max": 50.104
+        },
+        "snapshot_preparation_ms": {
+          "p50": 4.686,
+          "p95": 5.241,
+          "max": 5.37,
+          "boundary": "call entry through completion of pure preparation before first SQLite connection"
+        },
+        "workload": {
+          "run_jobs": 100,
+          "change_density": "full",
+          "changed_rows_per_write": 100,
+          "materialized_result_rows": 100,
+          "transaction_path": "commit_run_lifecycle_transition"
+        },
+        "concurrent_activity": {
+          "enabled": true,
+          "reader_queries": 4,
+          "heartbeat_updates": 4,
+          "errors": 0
+        }
+      },
+      "size_500_sparse": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 225.864,
+          "p95": 240.765,
+          "min": 219.818,
+          "max": 242.602
+        },
+        "peak_memory_bytes": {
+          "median": 2185645,
+          "max": 2185797
+        },
+        "sql_statements_total": 76,
+        "sql_statements_non_pragma": 65,
+        "sql_pragma_statements": 11,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 30,
+        "sql_dml_statements": 30,
+        "sqlite_rows_returned": 4221,
+        "sqlite_payload_bytes_returned": 635505,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 3,
+        "begin_immediate_locks": 1,
+        "write_lock_ms": {
+          "p50": 189.37,
+          "p95": 199.334,
+          "max": 201.597
+        },
+        "writer_wait_ms": {
+          "p50": 0.03,
+          "p95": 0.032,
+          "max": 0.032
+        },
+        "snapshot_preparation_ms": {
+          "p50": 24.224,
+          "p95": 26.011,
+          "max": 26.341,
+          "boundary": "call entry through completion of pure preparation before first SQLite connection"
+        },
+        "workload": {
+          "run_jobs": 500,
+          "change_density": "sparse",
+          "changed_rows_per_write": 5,
+          "materialized_result_rows": 500,
+          "transaction_path": "commit_run_lifecycle_transition"
+        },
+        "concurrent_activity": {
+          "enabled": true,
+          "reader_queries": 5,
+          "heartbeat_updates": 5,
+          "errors": 0
+        }
+      },
+      "size_500_mixed": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 260.653,
+          "p95": 273.425,
+          "min": 238.241,
+          "max": 276.235
+        },
+        "peak_memory_bytes": {
+          "median": 2195719,
+          "max": 2403719
+        },
+        "sql_statements_total": 566,
+        "sql_statements_non_pragma": 555,
+        "sql_pragma_statements": 11,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 30,
+        "sql_dml_statements": 520,
+        "sqlite_rows_returned": 4221,
+        "sqlite_payload_bytes_returned": 635499,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 3,
+        "begin_immediate_locks": 1,
+        "write_lock_ms": {
+          "p50": 203.967,
+          "p95": 236.608,
+          "max": 244.438
+        },
+        "writer_wait_ms": {
+          "p50": 0.023,
+          "p95": 0.046,
+          "max": 0.05
+        },
+        "snapshot_preparation_ms": {
+          "p50": 23.544,
+          "p95": 34.115,
+          "max": 36.37,
+          "boundary": "call entry through completion of pure preparation before first SQLite connection"
+        },
+        "workload": {
+          "run_jobs": 500,
+          "change_density": "mixed",
+          "changed_rows_per_write": 250,
+          "materialized_result_rows": 500,
+          "transaction_path": "commit_run_lifecycle_transition"
+        },
+        "concurrent_activity": {
+          "enabled": true,
+          "reader_queries": 5,
+          "heartbeat_updates": 5,
+          "errors": 0
+        }
+      },
+      "size_500_full": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 241.64,
+          "p95": 265.386,
+          "min": 236.49,
+          "max": 271.127
+        },
+        "peak_memory_bytes": {
+          "median": 2217463,
+          "max": 2222719
+        },
+        "sql_statements_total": 1047,
+        "sql_statements_non_pragma": 1043,
+        "sql_pragma_statements": 4,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 20,
+        "sql_dml_statements": 1020,
+        "sqlite_rows_returned": 4097,
+        "sqlite_payload_bytes_returned": 445899,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 1,
+        "write_lock_ms": {
+          "p50": 208.754,
+          "p95": 221.222,
+          "max": 223.54
+        },
+        "writer_wait_ms": {
+          "p50": 0.019,
+          "p95": 0.026,
+          "max": 0.027
+        },
+        "snapshot_preparation_ms": {
+          "p50": 24.865,
+          "p95": 25.841,
+          "max": 26.062,
+          "boundary": "call entry through completion of pure preparation before first SQLite connection"
+        },
+        "workload": {
+          "run_jobs": 500,
+          "change_density": "full",
+          "changed_rows_per_write": 500,
+          "materialized_result_rows": 500,
+          "transaction_path": "commit_run_lifecycle_transition"
+        },
+        "concurrent_activity": {
+          "enabled": true,
+          "reader_queries": 2,
+          "heartbeat_updates": 2,
+          "errors": 0
+        }
+      }
+    },
+    "sparse_snapshot_densities": {
+      "size_100_pct_1_full_export_delta_false": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 55.956,
+          "p95": 57.228,
+          "min": 54.699,
+          "max": 57.432
+        },
+        "peak_memory_bytes": {
+          "median": 470330,
+          "max": 470382
+        },
+        "sql_statements_total": 45,
+        "sql_statements_non_pragma": 41,
+        "sql_pragma_statements": 4,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 20,
+        "sql_dml_statements": 18,
+        "sqlite_rows_returned": 867,
+        "sqlite_payload_bytes_returned": 90835,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 1,
+        "write_lock_ms": {
+          "p50": 41.039,
+          "p95": 42.644,
+          "max": 42.8
+        },
+        "writer_wait_ms": {
+          "p50": 0.022,
+          "p95": 0.022,
+          "max": 0.023
+        },
+        "snapshot_preparation_ms": {
+          "p50": 4.817,
+          "p95": 4.921,
+          "max": 4.939,
+          "boundary": "call entry through completion of pure preparation before first SQLite connection"
+        },
+        "workload": {
+          "run_jobs": 100,
+          "change_density": "pct_1",
+          "changed_rows_per_write": 1,
+          "materialized_export_rows": 100,
+          "snapshot_stage_delta": false,
+          "sparse_export_subset": false
+        }
+      },
+      "size_100_pct_1_full_export_delta_true": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 25.212,
+          "p95": 26.453,
+          "min": 23.954,
+          "max": 26.629
+        },
+        "peak_memory_bytes": {
+          "median": 189567,
+          "max": 189567
+        },
+        "sql_statements_total": 43,
+        "sql_statements_non_pragma": 39,
+        "sql_pragma_statements": 4,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 25,
+        "sql_dml_statements": 12,
+        "sqlite_rows_returned": 384,
+        "sqlite_payload_bytes_returned": 42690,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 1,
+        "write_lock_ms": {
+          "p50": 12.047,
+          "p95": 12.251,
+          "max": 12.276
+        },
+        "writer_wait_ms": {
+          "p50": 0.021,
+          "p95": 0.021,
+          "max": 0.022
+        },
+        "snapshot_preparation_ms": {
+          "p50": 4.871,
+          "p95": 4.912,
+          "max": 4.913,
+          "boundary": "call entry through completion of pure preparation before first SQLite connection"
+        },
+        "workload": {
+          "run_jobs": 100,
+          "change_density": "pct_1",
+          "changed_rows_per_write": 1,
+          "materialized_export_rows": 100,
+          "snapshot_stage_delta": true,
+          "sparse_export_subset": false
+        }
+      },
+      "size_100_pct_1_sparse_export_delta_true": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 15.741,
+          "p95": 16.89,
+          "min": 15.516,
+          "max": 17.045
+        },
+        "peak_memory_bytes": {
+          "median": 51814,
+          "max": 51814
+        },
+        "sql_statements_total": 43,
+        "sql_statements_non_pragma": 39,
+        "sql_pragma_statements": 4,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 25,
+        "sql_dml_statements": 12,
+        "sqlite_rows_returned": 186,
+        "sqlite_payload_bytes_returned": 8635,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 1,
+        "write_lock_ms": {
+          "p50": 8.077,
+          "p95": 8.482,
+          "max": 8.583
+        },
+        "writer_wait_ms": {
+          "p50": 0.021,
+          "p95": 0.033,
+          "max": 0.036
+        },
+        "snapshot_preparation_ms": {
+          "p50": 0.24,
+          "p95": 0.289,
+          "max": 0.289,
+          "boundary": "call entry through completion of pure preparation before first SQLite connection"
+        },
+        "workload": {
+          "run_jobs": 100,
+          "change_density": "pct_1",
+          "changed_rows_per_write": 1,
+          "materialized_export_rows": 1,
+          "snapshot_stage_delta": true,
+          "sparse_export_subset": true
+        }
+      },
+      "size_100_pct_1_equivalence": {
+        "full_export_delta_true_matches": true,
+        "sparse_export_delta_true_matches": true
+      },
+      "size_100_pct_10_full_export_delta_false": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 60.617,
+          "p95": 68.07,
+          "min": 57.764,
+          "max": 69.276
+        },
+        "peak_memory_bytes": {
+          "median": 472442,
+          "max": 472498
+        },
+        "sql_statements_total": 63,
+        "sql_statements_non_pragma": 59,
+        "sql_pragma_statements": 4,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 20,
+        "sql_dml_statements": 36,
+        "sqlite_rows_returned": 867,
+        "sqlite_payload_bytes_returned": 90831,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 1,
+        "write_lock_ms": {
+          "p50": 45.373,
+          "p95": 52.174,
+          "max": 53.343
+        },
+        "writer_wait_ms": {
+          "p50": 0.022,
+          "p95": 0.034,
+          "max": 0.036
+        },
+        "snapshot_preparation_ms": {
+          "p50": 5.01,
+          "p95": 5.287,
+          "max": 5.309,
+          "boundary": "call entry through completion of pure preparation before first SQLite connection"
+        },
+        "workload": {
+          "run_jobs": 100,
+          "change_density": "pct_10",
+          "changed_rows_per_write": 10,
+          "materialized_export_rows": 100,
+          "snapshot_stage_delta": false,
+          "sparse_export_subset": false
+        }
+      },
+      "size_100_pct_10_full_export_delta_true": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 30.289,
+          "p95": 31.911,
+          "min": 28.919,
+          "max": 31.969
+        },
+        "peak_memory_bytes": {
+          "median": 225467,
+          "max": 225467
+        },
+        "sql_statements_total": 61,
+        "sql_statements_non_pragma": 57,
+        "sql_pragma_statements": 4,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 25,
+        "sql_dml_statements": 30,
+        "sqlite_rows_returned": 420,
+        "sqlite_payload_bytes_returned": 49096,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 1,
+        "write_lock_ms": {
+          "p50": 15.916,
+          "p95": 16.546,
+          "max": 16.645
+        },
+        "writer_wait_ms": {
+          "p50": 0.021,
+          "p95": 0.033,
+          "max": 0.035
+        },
+        "snapshot_preparation_ms": {
+          "p50": 5.094,
+          "p95": 5.484,
+          "max": 5.515,
+          "boundary": "call entry through completion of pure preparation before first SQLite connection"
+        },
+        "workload": {
+          "run_jobs": 100,
+          "change_density": "pct_10",
+          "changed_rows_per_write": 10,
+          "materialized_export_rows": 100,
+          "snapshot_stage_delta": true,
+          "sparse_export_subset": false
+        }
+      },
+      "size_100_pct_10_sparse_export_delta_true": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 22.447,
+          "p95": 24.029,
+          "min": 21.834,
+          "max": 24.076
+        },
+        "peak_memory_bytes": {
+          "median": 104135,
+          "max": 104135
+        },
+        "sql_statements_total": 61,
+        "sql_statements_non_pragma": 57,
+        "sql_pragma_statements": 4,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 25,
+        "sql_dml_statements": 30,
+        "sqlite_rows_returned": 240,
+        "sqlite_payload_bytes_returned": 18140,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 1,
+        "write_lock_ms": {
+          "p50": 12.565,
+          "p95": 13.881,
+          "max": 13.905
+        },
+        "writer_wait_ms": {
+          "p50": 0.022,
+          "p95": 0.039,
+          "max": 0.042
+        },
+        "snapshot_preparation_ms": {
+          "p50": 0.706,
+          "p95": 1.139,
+          "max": 1.246,
+          "boundary": "call entry through completion of pure preparation before first SQLite connection"
+        },
+        "workload": {
+          "run_jobs": 100,
+          "change_density": "pct_10",
+          "changed_rows_per_write": 10,
+          "materialized_export_rows": 10,
+          "snapshot_stage_delta": true,
+          "sparse_export_subset": true
+        }
+      },
+      "size_100_pct_10_equivalence": {
+        "full_export_delta_true_matches": true,
+        "sparse_export_delta_true_matches": true
+      },
+      "size_100_pct_50_full_export_delta_false": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 63.255,
+          "p95": 186.693,
+          "min": 62.189,
+          "max": 216.998
+        },
+        "peak_memory_bytes": {
+          "median": 479698,
+          "max": 479754
+        },
+        "sql_statements_total": 143,
+        "sql_statements_non_pragma": 139,
+        "sql_pragma_statements": 4,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 20,
+        "sql_dml_statements": 116,
+        "sqlite_rows_returned": 867,
+        "sqlite_payload_bytes_returned": 90831,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 1,
+        "write_lock_ms": {
+          "p50": 45.413,
+          "p95": 48.609,
+          "max": 49.392
+        },
+        "writer_wait_ms": {
+          "p50": 0.021,
+          "p95": 0.03,
+          "max": 0.032
+        },
+        "snapshot_preparation_ms": {
+          "p50": 5.119,
+          "p95": 5.953,
+          "max": 6.158,
+          "boundary": "call entry through completion of pure preparation before first SQLite connection"
+        },
+        "workload": {
+          "run_jobs": 100,
+          "change_density": "pct_50",
+          "changed_rows_per_write": 50,
+          "materialized_export_rows": 100,
+          "snapshot_stage_delta": false,
+          "sparse_export_subset": false
+        }
+      },
+      "size_100_pct_50_full_export_delta_true": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 47.589,
+          "p95": 50.013,
+          "min": 46.59,
+          "max": 50.458
+        },
+        "peak_memory_bytes": {
+          "median": 416979,
+          "max": 417035
+        },
+        "sql_statements_total": 141,
+        "sql_statements_non_pragma": 137,
+        "sql_pragma_statements": 4,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 25,
+        "sql_dml_statements": 110,
+        "sqlite_rows_returned": 580,
+        "sqlite_payload_bytes_returned": 77576,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 1,
+        "write_lock_ms": {
+          "p50": 31.379,
+          "p95": 32.891,
+          "max": 32.9
+        },
+        "writer_wait_ms": {
+          "p50": 0.022,
+          "p95": 0.022,
+          "max": 0.023
+        },
+        "snapshot_preparation_ms": {
+          "p50": 5.262,
+          "p95": 5.887,
+          "max": 5.967,
+          "boundary": "call entry through completion of pure preparation before first SQLite connection"
+        },
+        "workload": {
+          "run_jobs": 100,
+          "change_density": "pct_50",
+          "changed_rows_per_write": 50,
+          "materialized_export_rows": 100,
+          "snapshot_stage_delta": true,
+          "sparse_export_subset": false
+        }
+      },
+      "size_100_pct_50_sparse_export_delta_true": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 42.666,
+          "p95": 43.702,
+          "min": 41.278,
+          "max": 43.922
+        },
+        "peak_memory_bytes": {
+          "median": 349935,
+          "max": 349991
+        },
+        "sql_statements_total": 141,
+        "sql_statements_non_pragma": 137,
+        "sql_pragma_statements": 4,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 25,
+        "sql_dml_statements": 110,
+        "sqlite_rows_returned": 480,
+        "sqlite_payload_bytes_returned": 60380,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 1,
+        "write_lock_ms": {
+          "p50": 28.849,
+          "p95": 29.688,
+          "max": 29.885
+        },
+        "writer_wait_ms": {
+          "p50": 0.021,
+          "p95": 0.022,
+          "max": 0.022
+        },
+        "snapshot_preparation_ms": {
+          "p50": 2.698,
+          "p95": 2.862,
+          "max": 2.892,
+          "boundary": "call entry through completion of pure preparation before first SQLite connection"
+        },
+        "workload": {
+          "run_jobs": 100,
+          "change_density": "pct_50",
+          "changed_rows_per_write": 50,
+          "materialized_export_rows": 50,
+          "snapshot_stage_delta": true,
+          "sparse_export_subset": true
+        }
+      },
+      "size_100_pct_50_equivalence": {
+        "full_export_delta_true_matches": true,
+        "sparse_export_delta_true_matches": true
+      },
+      "size_100_pct_100_full_export_delta_false": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 64.206,
+          "p95": 67.416,
+          "min": 63.616,
+          "max": 67.693
+        },
+        "peak_memory_bytes": {
+          "median": 493495,
+          "max": 493551
+        },
+        "sql_statements_total": 243,
+        "sql_statements_non_pragma": 239,
+        "sql_pragma_statements": 4,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 20,
+        "sql_dml_statements": 216,
+        "sqlite_rows_returned": 867,
+        "sqlite_payload_bytes_returned": 90833,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 1,
+        "write_lock_ms": {
+          "p50": 47.409,
+          "p95": 49.46,
+          "max": 49.812
+        },
+        "writer_wait_ms": {
+          "p50": 0.022,
+          "p95": 0.03,
+          "max": 0.032
+        },
+        "snapshot_preparation_ms": {
+          "p50": 5.308,
+          "p95": 5.631,
+          "max": 5.708,
+          "boundary": "call entry through completion of pure preparation before first SQLite connection"
+        },
+        "workload": {
+          "run_jobs": 100,
+          "change_density": "pct_100",
+          "changed_rows_per_write": 100,
+          "materialized_export_rows": 100,
+          "snapshot_stage_delta": false,
+          "sparse_export_subset": false
+        }
+      },
+      "size_100_pct_100_full_export_delta_true": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 68.029,
+          "p95": 70.446,
+          "min": 65.305,
+          "max": 71.031
+        },
+        "peak_memory_bytes": {
+          "median": 493942,
+          "max": 493998
+        },
+        "sql_statements_total": 243,
+        "sql_statements_non_pragma": 239,
+        "sql_pragma_statements": 4,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 25,
+        "sql_dml_statements": 211,
+        "sqlite_rows_returned": 880,
+        "sqlite_payload_bytes_returned": 91178,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 1,
+        "write_lock_ms": {
+          "p50": 48.837,
+          "p95": 50.865,
+          "max": 51.163
+        },
+        "writer_wait_ms": {
+          "p50": 0.021,
+          "p95": 0.022,
+          "max": 0.022
+        },
+        "snapshot_preparation_ms": {
+          "p50": 5.281,
+          "p95": 5.551,
+          "max": 5.615,
+          "boundary": "call entry through completion of pure preparation before first SQLite connection"
+        },
+        "workload": {
+          "run_jobs": 100,
+          "change_density": "pct_100",
+          "changed_rows_per_write": 100,
+          "materialized_export_rows": 100,
+          "snapshot_stage_delta": true,
+          "sparse_export_subset": false
+        }
+      },
+      "size_100_pct_100_sparse_export_delta_true": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 72.484,
+          "p95": 75.134,
+          "min": 68.422,
+          "max": 75.429
+        },
+        "peak_memory_bytes": {
+          "median": 494400,
+          "max": 494456
+        },
+        "sql_statements_total": 243,
+        "sql_statements_non_pragma": 239,
+        "sql_pragma_statements": 4,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 25,
+        "sql_dml_statements": 211,
+        "sqlite_rows_returned": 880,
+        "sqlite_payload_bytes_returned": 91182,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 1,
+        "write_lock_ms": {
+          "p50": 50.967,
+          "p95": 55.258,
+          "max": 55.289
+        },
+        "writer_wait_ms": {
+          "p50": 0.024,
+          "p95": 0.025,
+          "max": 0.025
+        },
+        "snapshot_preparation_ms": {
+          "p50": 5.361,
+          "p95": 5.529,
+          "max": 5.56,
+          "boundary": "call entry through completion of pure preparation before first SQLite connection"
+        },
+        "workload": {
+          "run_jobs": 100,
+          "change_density": "pct_100",
+          "changed_rows_per_write": 100,
+          "materialized_export_rows": 100,
+          "snapshot_stage_delta": true,
+          "sparse_export_subset": true
+        }
+      },
+      "size_100_pct_100_equivalence": {
+        "full_export_delta_true_matches": true,
+        "sparse_export_delta_true_matches": true
+      },
+      "size_500_pct_1_full_export_delta_false": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 221.881,
+          "p95": 227.064,
+          "min": 213.341,
+          "max": 227.339
+        },
+        "peak_memory_bytes": {
+          "median": 2169722,
+          "max": 2169840
+        },
+        "sql_statements_total": 57,
+        "sql_statements_non_pragma": 53,
+        "sql_pragma_statements": 4,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 20,
+        "sql_dml_statements": 30,
+        "sqlite_rows_returned": 4067,
+        "sqlite_payload_bytes_returned": 446439,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 1,
+        "write_lock_ms": {
+          "p50": 183.559,
+          "p95": 191.095,
+          "max": 191.392
+        },
+        "writer_wait_ms": {
+          "p50": 0.021,
+          "p95": 0.021,
+          "max": 0.021
+        },
+        "snapshot_preparation_ms": {
+          "p50": 23.866,
+          "p95": 24.077,
+          "max": 24.082,
+          "boundary": "call entry through completion of pure preparation before first SQLite connection"
+        },
+        "workload": {
+          "run_jobs": 500,
+          "change_density": "pct_1",
+          "changed_rows_per_write": 5,
+          "materialized_export_rows": 500,
+          "snapshot_stage_delta": false,
+          "sparse_export_subset": false
+        }
+      },
+      "size_500_pct_1_full_export_delta_true": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 76.092,
+          "p95": 83.384,
+          "min": 72.691,
+          "max": 83.954
+        },
+        "peak_memory_bytes": {
+          "median": 889335,
+          "max": 889335
+        },
+        "sql_statements_total": 51,
+        "sql_statements_non_pragma": 47,
+        "sql_pragma_statements": 4,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 25,
+        "sql_dml_statements": 20,
+        "sqlite_rows_returned": 1600,
+        "sqlite_payload_bytes_returned": 204344,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 1,
+        "write_lock_ms": {
+          "p50": 40.664,
+          "p95": 43.895,
+          "max": 44.441
+        },
+        "writer_wait_ms": {
+          "p50": 0.023,
+          "p95": 0.028,
+          "max": 0.029
+        },
+        "snapshot_preparation_ms": {
+          "p50": 25.264,
+          "p95": 29.843,
+          "max": 30.631,
+          "boundary": "call entry through completion of pure preparation before first SQLite connection"
+        },
+        "workload": {
+          "run_jobs": 500,
+          "change_density": "pct_1",
+          "changed_rows_per_write": 5,
+          "materialized_export_rows": 500,
+          "snapshot_stage_delta": true,
+          "sparse_export_subset": false
+        }
+      },
+      "size_500_pct_1_sparse_export_delta_true": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 25.997,
+          "p95": 37.744,
+          "min": 25.086,
+          "max": 38.282
+        },
+        "peak_memory_bytes": {
+          "median": 178577,
+          "max": 178639
+        },
+        "sql_statements_total": 51,
+        "sql_statements_non_pragma": 47,
+        "sql_pragma_statements": 4,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 25,
+        "sql_dml_statements": 20,
+        "sqlite_rows_returned": 610,
+        "sqlite_payload_bytes_returned": 34065,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 1,
+        "write_lock_ms": {
+          "p50": 17.025,
+          "p95": 21.92,
+          "max": 22.274
+        },
+        "writer_wait_ms": {
+          "p50": 0.021,
+          "p95": 0.022,
+          "max": 0.022
+        },
+        "snapshot_preparation_ms": {
+          "p50": 0.425,
+          "p95": 0.434,
+          "max": 0.435,
+          "boundary": "call entry through completion of pure preparation before first SQLite connection"
+        },
+        "workload": {
+          "run_jobs": 500,
+          "change_density": "pct_1",
+          "changed_rows_per_write": 5,
+          "materialized_export_rows": 5,
+          "snapshot_stage_delta": true,
+          "sparse_export_subset": true
+        }
+      },
+      "size_500_pct_1_equivalence": {
+        "full_export_delta_true_matches": true,
+        "sparse_export_delta_true_matches": true
+      },
+      "size_500_pct_10_full_export_delta_false": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 244.699,
+          "p95": 249.072,
+          "min": 241.412,
+          "max": 249.489
+        },
+        "peak_memory_bytes": {
+          "median": 2177800,
+          "max": 2177856
+        },
+        "sql_statements_total": 147,
+        "sql_statements_non_pragma": 143,
+        "sql_pragma_statements": 4,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 20,
+        "sql_dml_statements": 120,
+        "sqlite_rows_returned": 4067,
+        "sqlite_payload_bytes_returned": 446435,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 1,
+        "write_lock_ms": {
+          "p50": 204.431,
+          "p95": 207.46,
+          "max": 207.827
+        },
+        "writer_wait_ms": {
+          "p50": 0.023,
+          "p95": 0.032,
+          "max": 0.035
+        },
+        "snapshot_preparation_ms": {
+          "p50": 25.569,
+          "p95": 26.739,
+          "max": 26.882,
+          "boundary": "call entry through completion of pure preparation before first SQLite connection"
+        },
+        "workload": {
+          "run_jobs": 500,
+          "change_density": "pct_10",
+          "changed_rows_per_write": 50,
+          "materialized_export_rows": 500,
+          "snapshot_stage_delta": false,
+          "sparse_export_subset": false
+        }
+      },
+      "size_500_pct_10_full_export_delta_true": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 97.468,
+          "p95": 99.739,
+          "min": 94.654,
+          "max": 99.756
+        },
+        "peak_memory_bytes": {
+          "median": 1056873,
+          "max": 1056929
+        },
+        "sql_statements_total": 141,
+        "sql_statements_non_pragma": 137,
+        "sql_pragma_statements": 4,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 25,
+        "sql_dml_statements": 110,
+        "sqlite_rows_returned": 1780,
+        "sqlite_payload_bytes_returned": 236382,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 1,
+        "write_lock_ms": {
+          "p50": 58.838,
+          "p95": 62.871,
+          "max": 63.524
+        },
+        "writer_wait_ms": {
+          "p50": 0.02,
+          "p95": 0.023,
+          "max": 0.023
+        },
+        "snapshot_preparation_ms": {
+          "p50": 24.697,
+          "p95": 25.117,
+          "max": 25.19,
+          "boundary": "call entry through completion of pure preparation before first SQLite connection"
+        },
+        "workload": {
+          "run_jobs": 500,
+          "change_density": "pct_10",
+          "changed_rows_per_write": 50,
+          "materialized_export_rows": 500,
+          "snapshot_stage_delta": true,
+          "sparse_export_subset": false
+        }
+      },
+      "size_500_pct_10_sparse_export_delta_true": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 53.6,
+          "p95": 54.19,
+          "min": 52.541,
+          "max": 54.249
+        },
+        "peak_memory_bytes": {
+          "median": 454841,
+          "max": 454961
+        },
+        "sql_statements_total": 141,
+        "sql_statements_non_pragma": 137,
+        "sql_pragma_statements": 4,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 25,
+        "sql_dml_statements": 110,
+        "sqlite_rows_returned": 880,
+        "sqlite_payload_bytes_returned": 81586,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 1,
+        "write_lock_ms": {
+          "p50": 38.158,
+          "p95": 38.53,
+          "max": 38.602
+        },
+        "writer_wait_ms": {
+          "p50": 0.022,
+          "p95": 0.022,
+          "max": 0.022
+        },
+        "snapshot_preparation_ms": {
+          "p50": 2.717,
+          "p95": 3.109,
+          "max": 3.195,
+          "boundary": "call entry through completion of pure preparation before first SQLite connection"
+        },
+        "workload": {
+          "run_jobs": 500,
+          "change_density": "pct_10",
+          "changed_rows_per_write": 50,
+          "materialized_export_rows": 50,
+          "snapshot_stage_delta": true,
+          "sparse_export_subset": true
+        }
+      },
+      "size_500_pct_10_equivalence": {
+        "full_export_delta_true_matches": true,
+        "sparse_export_delta_true_matches": true
+      },
+      "size_500_pct_50_full_export_delta_false": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 254.101,
+          "p95": 365.24,
+          "min": 252.07,
+          "max": 391.758
+        },
+        "peak_memory_bytes": {
+          "median": 2213646,
+          "max": 2213702
+        },
+        "sql_statements_total": 547,
+        "sql_statements_non_pragma": 543,
+        "sql_pragma_statements": 4,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 20,
+        "sql_dml_statements": 520,
+        "sqlite_rows_returned": 4067,
+        "sqlite_payload_bytes_returned": 446435,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 1,
+        "write_lock_ms": {
+          "p50": 210.297,
+          "p95": 295.799,
+          "max": 316.353
+        },
+        "writer_wait_ms": {
+          "p50": 0.021,
+          "p95": 0.023,
+          "max": 0.023
+        },
+        "snapshot_preparation_ms": {
+          "p50": 25.834,
+          "p95": 26.421,
+          "max": 26.565,
+          "boundary": "call entry through completion of pure preparation before first SQLite connection"
+        },
+        "workload": {
+          "run_jobs": 500,
+          "change_density": "pct_50",
+          "changed_rows_per_write": 250,
+          "materialized_export_rows": 500,
+          "snapshot_stage_delta": false,
+          "sparse_export_subset": false
+        }
+      },
+      "size_500_pct_50_full_export_delta_true": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 188.275,
+          "p95": 189.127,
+          "min": 188.043,
+          "max": 189.324
+        },
+        "peak_memory_bytes": {
+          "median": 1939307,
+          "max": 1939363
+        },
+        "sql_statements_total": 543,
+        "sql_statements_non_pragma": 539,
+        "sql_pragma_statements": 4,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 25,
+        "sql_dml_statements": 512,
+        "sqlite_rows_returned": 2580,
+        "sqlite_payload_bytes_returned": 378782,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 1,
+        "write_lock_ms": {
+          "p50": 146.212,
+          "p95": 147.83,
+          "max": 148.145
+        },
+        "writer_wait_ms": {
+          "p50": 0.022,
+          "p95": 0.023,
+          "max": 0.023
+        },
+        "snapshot_preparation_ms": {
+          "p50": 24.954,
+          "p95": 25.258,
+          "max": 25.315,
+          "boundary": "call entry through completion of pure preparation before first SQLite connection"
+        },
+        "workload": {
+          "run_jobs": 500,
+          "change_density": "pct_50",
+          "changed_rows_per_write": 250,
+          "materialized_export_rows": 500,
+          "snapshot_stage_delta": true,
+          "sparse_export_subset": false
+        }
+      },
+      "size_500_pct_50_sparse_export_delta_true": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 168.027,
+          "p95": 172.74,
+          "min": 160.729,
+          "max": 173.106
+        },
+        "peak_memory_bytes": {
+          "median": 1601491,
+          "max": 1601883
+        },
+        "sql_statements_total": 543,
+        "sql_statements_non_pragma": 539,
+        "sql_pragma_statements": 4,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 25,
+        "sql_dml_statements": 512,
+        "sqlite_rows_returned": 2080,
+        "sqlite_payload_bytes_returned": 292786,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 1,
+        "write_lock_ms": {
+          "p50": 139.937,
+          "p95": 143.822,
+          "max": 144.727
+        },
+        "writer_wait_ms": {
+          "p50": 0.022,
+          "p95": 0.023,
+          "max": 0.023
+        },
+        "snapshot_preparation_ms": {
+          "p50": 12.916,
+          "p95": 13.066,
+          "max": 13.077,
+          "boundary": "call entry through completion of pure preparation before first SQLite connection"
+        },
+        "workload": {
+          "run_jobs": 500,
+          "change_density": "pct_50",
+          "changed_rows_per_write": 250,
+          "materialized_export_rows": 250,
+          "snapshot_stage_delta": true,
+          "sparse_export_subset": true
+        }
+      },
+      "size_500_pct_50_equivalence": {
+        "full_export_delta_true_matches": true,
+        "sparse_export_delta_true_matches": true
+      },
+      "size_500_pct_100_full_export_delta_false": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 323.498,
+          "p95": 406.639,
+          "min": 302.095,
+          "max": 419.39
+        },
+        "peak_memory_bytes": {
+          "median": 2275037,
+          "max": 2275285
+        },
+        "sql_statements_total": 1047,
+        "sql_statements_non_pragma": 1043,
+        "sql_pragma_statements": 4,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 20,
+        "sql_dml_statements": 1020,
+        "sqlite_rows_returned": 4067,
+        "sqlite_payload_bytes_returned": 446437,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 1,
+        "write_lock_ms": {
+          "p50": 266.414,
+          "p95": 345.464,
+          "max": 360.613
+        },
+        "writer_wait_ms": {
+          "p50": 0.026,
+          "p95": 0.049,
+          "max": 0.051
+        },
+        "snapshot_preparation_ms": {
+          "p50": 33.063,
+          "p95": 43.896,
+          "max": 45.918,
+          "boundary": "call entry through completion of pure preparation before first SQLite connection"
+        },
+        "workload": {
+          "run_jobs": 500,
+          "change_density": "pct_100",
+          "changed_rows_per_write": 500,
+          "materialized_export_rows": 500,
+          "snapshot_stage_delta": false,
+          "sparse_export_subset": false
+        }
+      },
+      "size_500_pct_100_full_export_delta_true": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 287.632,
+          "p95": 298.261,
+          "min": 284.187,
+          "max": 298.711
+        },
+        "peak_memory_bytes": {
+          "median": 2275524,
+          "max": 2275580
+        },
+        "sql_statements_total": 1047,
+        "sql_statements_non_pragma": 1043,
+        "sql_pragma_statements": 4,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 25,
+        "sql_dml_statements": 1015,
+        "sqlite_rows_returned": 4080,
+        "sqlite_payload_bytes_returned": 446784,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 1,
+        "write_lock_ms": {
+          "p50": 235.508,
+          "p95": 247.825,
+          "max": 248.546
+        },
+        "writer_wait_ms": {
+          "p50": 0.025,
+          "p95": 0.033,
+          "max": 0.033
+        },
+        "snapshot_preparation_ms": {
+          "p50": 28.848,
+          "p95": 29.352,
+          "max": 29.432,
+          "boundary": "call entry through completion of pure preparation before first SQLite connection"
+        },
+        "workload": {
+          "run_jobs": 500,
+          "change_density": "pct_100",
+          "changed_rows_per_write": 500,
+          "materialized_export_rows": 500,
+          "snapshot_stage_delta": true,
+          "sparse_export_subset": false
+        }
+      },
+      "size_500_pct_100_sparse_export_delta_true": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 329.661,
+          "p95": 385.746,
+          "min": 297.688,
+          "max": 386.54
+        },
+        "peak_memory_bytes": {
+          "median": 2275526,
+          "max": 2275582
+        },
+        "sql_statements_total": 1047,
+        "sql_statements_non_pragma": 1043,
+        "sql_pragma_statements": 4,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 25,
+        "sql_dml_statements": 1015,
+        "sqlite_rows_returned": 4080,
+        "sqlite_payload_bytes_returned": 446788,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 1,
+        "write_lock_ms": {
+          "p50": 268.975,
+          "p95": 330.167,
+          "max": 331.64
+        },
+        "writer_wait_ms": {
+          "p50": 0.024,
+          "p95": 0.026,
+          "max": 0.026
+        },
+        "snapshot_preparation_ms": {
+          "p50": 29.85,
+          "p95": 36.537,
+          "max": 37.274,
+          "boundary": "call entry through completion of pure preparation before first SQLite connection"
+        },
+        "workload": {
+          "run_jobs": 500,
+          "change_density": "pct_100",
+          "changed_rows_per_write": 500,
+          "materialized_export_rows": 500,
+          "snapshot_stage_delta": true,
+          "sparse_export_subset": true
+        }
+      },
+      "size_500_pct_100_equivalence": {
+        "full_export_delta_true_matches": true,
+        "sparse_export_delta_true_matches": true
+      }
+    },
+    "schema_statements": {
+      "store_reusable_stage_entries": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 10.413,
+          "p95": 11.738,
+          "min": 9.704,
+          "max": 11.744
+        },
+        "peak_memory_bytes": {
+          "median": 11103,
+          "max": 11103
+        },
+        "sql_statements_total": 19,
+        "sql_statements_non_pragma": 16,
+        "sql_pragma_statements": 3,
+        "sql_ddl_statements": 3,
+        "sql_select_statements": 1,
+        "sql_dml_statements": 10,
+        "sqlite_rows_returned": 1,
+        "sqlite_payload_bytes_returned": 8,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 1,
+        "write_lock_ms": {
+          "p50": 2.427,
+          "p95": 2.637,
+          "max": 2.65
+        },
+        "writer_wait_ms": {
+          "p50": 0.019,
+          "p95": 0.021,
+          "max": 0.021
+        }
+      },
+      "lookup_reusable_stage_results": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 3.09,
+          "p95": 3.127,
+          "min": 2.939,
+          "max": 3.127
+        },
+        "peak_memory_bytes": {
+          "median": 12017,
+          "max": 12137
+        },
+        "sql_statements_total": 4,
+        "sql_statements_non_pragma": 2,
+        "sql_pragma_statements": 2,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 2,
+        "sql_dml_statements": 0,
+        "sqlite_rows_returned": 2,
+        "sqlite_payload_bytes_returned": 32,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 0,
+        "write_lock_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "writer_wait_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        }
+      },
+      "lookup_reusable_cv_versions_with_status": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 4.004,
+          "p95": 4.083,
+          "min": 3.626,
+          "max": 4.097
+        },
+        "peak_memory_bytes": {
+          "median": 17396,
+          "max": 17516
+        },
+        "sql_statements_total": 5,
+        "sql_statements_non_pragma": 2,
+        "sql_pragma_statements": 3,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 2,
+        "sql_dml_statements": 0,
+        "sqlite_rows_returned": 50,
+        "sqlite_payload_bytes_returned": 2094,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 0,
+        "write_lock_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        },
+        "writer_wait_ms": {
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0
+        }
+      },
+      "commit_run_lifecycle_transition_status": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 10.729,
+          "p95": 11.416,
+          "min": 9.811,
+          "max": 11.528
+        },
+        "peak_memory_bytes": {
+          "median": 9938,
+          "max": 10034
+        },
+        "sql_statements_total": 9,
+        "sql_statements_non_pragma": 5,
+        "sql_pragma_statements": 4,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 2,
+        "sql_dml_statements": 1,
+        "sqlite_rows_returned": 55,
+        "sqlite_payload_bytes_returned": 1280,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 1,
+        "write_lock_ms": {
+          "p50": 2.686,
+          "p95": 3.248,
+          "max": 3.347
+        },
+        "writer_wait_ms": {
+          "p50": 0.032,
+          "p95": 0.039,
+          "max": 0.039
+        }
+      },
+      "commit_run_lifecycle_transition_sparse_snapshot": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 18.061,
+          "p95": 19.491,
+          "min": 17.38,
+          "max": 19.552
+        },
+        "peak_memory_bytes": {
+          "median": 58143,
+          "max": 58212
+        },
+        "sql_statements_total": 49,
+        "sql_statements_non_pragma": 45,
+        "sql_pragma_statements": 4,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 24,
+        "sql_dml_statements": 19,
+        "sqlite_rows_returned": 158,
+        "sqlite_payload_bytes_returned": 9880,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 1,
+        "write_lock_ms": {
+          "p50": 9.211,
+          "p95": 9.619,
+          "max": 9.633
+        },
+        "writer_wait_ms": {
+          "p50": 0.025,
+          "p95": 0.029,
+          "max": 0.029
+        }
+      },
+      "update_run_status": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 9.521,
+          "p95": 9.817,
+          "min": 9.245,
+          "max": 9.823
+        },
+        "peak_memory_bytes": {
+          "median": 9688,
+          "max": 9688
+        },
+        "sql_statements_total": 9,
+        "sql_statements_non_pragma": 5,
+        "sql_pragma_statements": 4,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 2,
+        "sql_dml_statements": 1,
+        "sqlite_rows_returned": 55,
+        "sqlite_payload_bytes_returned": 1280,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 1,
+        "begin_immediate_locks": 1,
+        "write_lock_ms": {
+          "p50": 2.481,
+          "p95": 2.748,
+          "max": 2.807
+        },
+        "writer_wait_ms": {
+          "p50": 0.028,
+          "p95": 0.029,
+          "max": 0.03
+        }
+      },
+      "reconcile_abandoned_attempts": {
+        "measured": true,
+        "iterations": 5,
+        "latency_ms": {
+          "p50": 42.228,
+          "p95": 48.006,
+          "min": 35.502,
+          "max": 49.19
+        },
+        "peak_memory_bytes": {
+          "median": 80796,
+          "max": 80980
+        },
+        "sql_statements_total": 32,
+        "sql_statements_non_pragma": 18,
+        "sql_pragma_statements": 14,
+        "sql_ddl_statements": 0,
+        "sql_select_statements": 14,
+        "sql_dml_statements": 0,
+        "sqlite_rows_returned": 169,
+        "sqlite_payload_bytes_returned": 5191,
+        "pdf_blob_bytes_returned": 0,
+        "connections_opened": 5,
+        "begin_immediate_locks": 1,
+        "write_lock_ms": {
+          "p50": 0.148,
+          "p95": 0.173,
+          "max": 0.174
+        },
+        "writer_wait_ms": {
+          "p50": 0.026,
+          "p95": 0.028,
+          "max": 0.028
+        }
+      }
+    }
+  },
+  "llm_transport": {
+    "measured": false,
+    "reason": "skipped_by_flag",
+    "provider_calls": 0
+  },
+  "limitations": [
+    "stdlib sqlite3 does not expose C-level B-tree rows/pages scanned prior to WHERE filtering; sqlite_rows_returned and sqlite_payload_bytes_returned measure rows and column payloads materialized across cursor fetch calls.",
+    "LLM transport benchmark uses a local loopback ThreadingHTTPServer with instant mock JSON responses; measured latency reflects client/transport/runtime overhead and excludes remote provider inference time.",
+    "Polling cadence, end-to-end CV generation, retry behavior, and cold-cache behavior are unavailable in this local seeded benchmark and are not measured.",
+    "Ranking reuse invokes the production pipeline fingerprint/evidence collector and indexed mapping on synthetic fixtures; it does not invoke the worker-side precollector, run_pipeline end-to-end, or provider inference.",
+    "Snapshot preparation latency is measured through the pure preparation boundary before the first SQLite connection; lock wait and hold are instrumented separately. Concurrent heartbeat activity is a repeated RUNNING status refresh paired with run-detail reads.",
+    "commit_run_lifecycle_transition does not yet expose an explicit changed_stage_records contract independent of snapshot_summary.export_results; sparse_export_delta_true passes only changed rows inside export_results with snapshot_stage_delta=True while persist_pipeline_snapshot still queries all run_jobs for run_id.",
+    "lookup_reusable_stage_results returns dict[str, dict[str, Any]] without an unresolved status or with_status wrapper and clamps limit to 1000, so requests above 1000 eligible hits (1001, 2000) silently truncate at 1000.",
+    "CV reuse scheduling in fitcv.pipeline resolves reuse inside a nested closure in run_pipeline via sequential single-fingerprint calls; no standalone batched CV reuse admission helper is exposed yet, so sequential vs batched lookup is measured at sqlite_store.lookup_reusable_cv_versions_with_status."
+  ]
+}

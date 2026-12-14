@@ -561,7 +561,10 @@ def _summarize_runs(samples: list[dict[str, Any]]) -> dict[str, Any]:
         },
         "sql_statements_total": int(statistics.median(s["sql_statements_total"] for s in samples)),
         "sql_statements_non_pragma": int(statistics.median(s["sql_statements_non_pragma"] for s in samples)),
+        "sql_pragma_statements": int(statistics.median(s["sql_pragma_statements"] for s in samples)),
         "sql_ddl_statements": int(statistics.median(s["sql_ddl_statements"] for s in samples)),
+        "sql_select_statements": int(statistics.median(s["sql_select_statements"] for s in samples)),
+        "sql_dml_statements": int(statistics.median(s["sql_dml_statements"] for s in samples)),
         "sqlite_rows_returned": int(statistics.median(s["rows_returned"] for s in samples)),
         "sqlite_payload_bytes_returned": int(statistics.median(s["payload_bytes_returned"] for s in samples)),
         "pdf_blob_bytes_returned": int(statistics.median(s["pdf_blob_bytes_returned"] for s in samples)),
@@ -577,6 +580,22 @@ def _summarize_runs(samples: list[dict[str, Any]]) -> dict[str, Any]:
             "p95": round(_percentile([float(s["writer_wait_ms_total"]) for s in samples], 0.95), 3),
             "max": round(max(float(s["writer_wait_ms_max"]) for s in samples), 3),
         },
+    }
+
+
+def _explain_query_plan(conn: sqlite3.Connection, sql: str, params: tuple[Any, ...] = ()) -> list[str]:
+    rows = conn.execute(f"EXPLAIN QUERY PLAN {sql}", params).fetchall()
+    return [str(row[3]) for row in rows]
+
+
+def _db_page_stats(sqlite_store: Any, db_path: Path) -> dict[str, int]:
+    with sqlite_store._sqlite_connection(db_path, read_only=True) as conn:
+        page_count = int(conn.execute("PRAGMA page_count").fetchone()[0])
+        page_size = int(conn.execute("PRAGMA page_size").fetchone()[0])
+    return {
+        "page_count": page_count,
+        "page_size": page_size,
+        "db_bytes": page_count * page_size,
     }
 
 
@@ -1156,6 +1175,1504 @@ def _benchmark_snapshot_change_workloads(
     return results
 
 
+def _benchmark_true_sparse_snapshot_densities(
+    sqlite_store: Any,
+    *,
+    run_sizes: list[int],
+    warmups: int,
+    iterations: int,
+) -> dict[str, Any]:
+    """Measure storage handling of synthetic sparse/full exports on normalized runs.
+
+    The changed export rows are constructed by this benchmark. The live
+    pipeline stage-progress summary does not provide export_results, so this
+    measures commit_run_lifecycle_transition's storage path, not worker callback
+    scheduling or end-to-end worker progress persistence.
+    """
+    from fitcv_cp.models import PipelineRun, RunStatus
+
+    base_time = datetime.datetime(2026, 1, 2, 12, 0, 0, tzinfo=datetime.timezone.utc)
+    densities = (("pct_1", 0.01), ("pct_10", 0.10), ("pct_50", 0.50), ("pct_100", 1.0))
+    paths = (
+        ("full_export_delta_false", False, False),
+        ("full_export_delta_true", True, False),
+        ("sparse_export_delta_true", True, True),
+    )
+    results: dict[str, Any] = {}
+
+    def _make_export_row(idx: int, outcome: str) -> dict[str, Any]:
+        return {
+            "job_url": f"https://jobs.benchmark.test/sparse/{idx:05d}",
+            "pipeline_status": outcome,
+            "job_outcome": {
+                "job_key": f"input:{idx}",
+                "stage": "screening",
+                "outcome": outcome,
+                "reason_code": "bench_sparse_density",
+            },
+        }
+
+    def _seed_normalized_run(run_id: str, size: int) -> list[dict[str, Any]]:
+        jobs = _synthetic_jobs(size)
+        run = PipelineRun(
+            run_id=run_id,
+            run_name=f"Sparse Density {run_id}",
+            status=RunStatus.RUNNING,
+            triggered_by="benchmark",
+            trigger_source="benchmark",
+            jobs_path="benchmark.json",
+            config_path="benchmark.yaml",
+            created_at=base_time,
+            started_at=base_time,
+            total_jobs=size,
+            progress_completed=0,
+            progress_total=7,
+        )
+        sqlite_store.create_run_bundle(
+            run,
+            input_resource={
+                "original_filename": f"jobs-{run_id}.json",
+                "media_type": "application/json",
+                "jobs_snapshot_json": json.dumps(jobs),
+                "jobs_manifest_json": "{}",
+                "candidate_profile_name": "Benchmark Profile",
+                "candidate_profile_json": json.dumps({"name": "Benchmark"}),
+                "settings_revision": "bench-rev-1",
+                "settings_snapshot_json": json.dumps({"pipeline": {"final_top_n": 10}}),
+            },
+            jobs=jobs,
+        )
+        initial_rows = [
+            _make_export_row(idx, "passed" if idx % 2 == 0 else "rejected")
+            for idx in range(size)
+        ]
+        initial_summary = {
+            "total_jobs": size,
+            "passed_filter": size // 2,
+            "rejected_jobs": size - (size // 2),
+            "completed_stages": ["enrichment", "screening"],
+            "stage_transition_artifacts": {
+                "stages": {"screening": {"status": "completed", "output_counts": {"passed": size // 2}}}
+            },
+            "export_results": initial_rows,
+        }
+        init_res = sqlite_store.commit_run_lifecycle_transition(
+            run_id,
+            status=RunStatus.RUNNING,
+            snapshot_summary=initial_summary,
+            snapshot_stage_delta=False,
+            snapshot_status=RunStatus.RUNNING,
+            snapshot_at=base_time,
+        )
+        if init_res.get("persistence_status") != "persisted":
+            raise RuntimeError(f"initial sparse snapshot seed failed: {init_res}")
+        return initial_rows
+
+    def _read_projection_state(run_id: str, size: int) -> dict[str, Any]:
+        items: list[dict[str, Any]] = []
+        page_size = 50
+        for page in range(1, math.ceil(size / page_size) + 1):
+            items.extend(
+                sqlite_store.query_run_jobs(
+                    run_id, page=page, page_size=page_size, stage="all", result_bucket="all", sort="score_desc"
+                )["items"]
+            )
+        with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path()), read_only=True) as conn:
+            stage_rows = conn.execute(
+                """SELECT stage_id, passed_count, rejected_count, review_required_count, skipped_count
+                   FROM run_stage_executions WHERE run_id=? ORDER BY ordinal""",
+                (run_id,),
+            ).fetchall()
+            agg_row = conn.execute(
+                "SELECT stage_totals_json, cv_outcomes_json FROM run_job_result_aggregates WHERE run_id=?",
+                (run_id,),
+            ).fetchone()
+        return {
+            "job_outcomes": sorted(
+                (int(item.get("source_index") or 0), str(item.get("stage_id") or ""), str(item.get("status") or ""))
+                for item in items
+            ),
+            "stage_counts": [tuple(row) for row in stage_rows],
+            "aggregate_totals": json.loads(agg_row[0]) if agg_row and agg_row[0] else {},
+            "cv_outcomes": json.loads(agg_row[1]) if agg_row and agg_row[1] else {},
+        }
+
+    for size in run_sizes:
+        for density_name, fraction in densities:
+            changed_count = min(size, max(1, int(round(size * fraction))))
+            equivalence_states: dict[str, dict[str, Any]] = {}
+            for path_name, stage_delta_flag, sparse_export in paths:
+                run_id = f"bench-sparse-{size}-{density_name}-{path_name}"
+                baseline_rows = _seed_normalized_run(run_id, size)
+                with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path()), read_only=True) as conn:
+                    if not sqlite_store._stage_snapshot_projection_is_consistent(conn, run_id):
+                        raise RuntimeError(f"run {run_id} projection inconsistent before sparse density benchmark")
+
+                run_row = sqlite_store.get_run(run_id)
+                if run_row is None:
+                    raise RuntimeError(f"missing seeded sparse benchmark run {run_id}")
+                expected_revision = int(run_row.row_revision)
+                mutation_index = 0
+
+                def persist_density_step() -> None:
+                    nonlocal expected_revision, mutation_index
+                    changed_rows: list[dict[str, Any]] = []
+                    for idx in range(changed_count):
+                        outcome = "rejected" if (idx + mutation_index) % 2 == 0 else "passed"
+                        row = _make_export_row(idx, outcome)
+                        baseline_rows[idx] = row
+                        changed_rows.append(row)
+                    export_payload = changed_rows if sparse_export else baseline_rows
+                    summary = {
+                        "total_jobs": size,
+                        "passed_filter": size // 2,
+                        "rejected_jobs": size - (size // 2),
+                        "completed_stages": ["enrichment", "screening"],
+                        "stage_transition_artifacts": {
+                            "stages": {"screening": {"status": "completed", "output_counts": {"passed": size // 2}}}
+                        },
+                        "export_results": export_payload,
+                    }
+                    result = sqlite_store.commit_run_lifecycle_transition(
+                        run_id,
+                        status=RunStatus.RUNNING,
+                        expected_row_revision=expected_revision,
+                        snapshot_summary=summary,
+                        snapshot_status=RunStatus.RUNNING,
+                        snapshot_at=base_time + datetime.timedelta(seconds=mutation_index + 1),
+                        snapshot_stage_delta=stage_delta_flag,
+                    )
+                    if result.get("persistence_status") != "persisted":
+                        raise RuntimeError(f"sparse density write failed ({path_name}): {result}")
+                    expected_revision += 1
+                    mutation_index += 1
+
+                for _ in range(warmups):
+                    persist_density_step()
+                samples = [_measure_snapshot_call(sqlite_store, persist_density_step) for _ in range(iterations)]
+                equivalence_states[path_name] = _read_projection_state(run_id, size)
+                summary_metrics = _summarize_runs(samples)
+                summary_metrics["snapshot_preparation_ms"] = {
+                    "p50": round(_percentile([float(s["snapshot_preparation_ms"]) for s in samples], 0.50), 3),
+                    "p95": round(_percentile([float(s["snapshot_preparation_ms"]) for s in samples], 0.95), 3),
+                    "max": round(max(float(s["snapshot_preparation_ms"]) for s in samples), 3),
+                    "boundary": "call entry through completion of pure preparation before first SQLite connection",
+                }
+                summary_metrics["workload"] = {
+                    "run_jobs": size,
+                    "change_density": density_name,
+                    "changed_rows_per_write": changed_count,
+                    "materialized_export_rows": changed_count if sparse_export else size,
+                    "snapshot_stage_delta": stage_delta_flag,
+                    "sparse_export_subset": sparse_export,
+                }
+                results[f"size_{size}_{density_name}_{path_name}"] = summary_metrics
+
+            base_state = equivalence_states["full_export_delta_false"]
+            equiv = {
+                "full_export_delta_true_matches": equivalence_states["full_export_delta_true"] == base_state,
+                "sparse_export_delta_true_matches": equivalence_states["sparse_export_delta_true"] == base_state,
+            }
+            if not all(equiv.values()):
+                raise AssertionError(f"sparse snapshot density equivalence mismatch for size={size} {density_name}: {equiv}")
+            results[f"size_{size}_{density_name}_equivalence"] = equiv
+    return results
+
+
+def _benchmark_resumed_ranking_coverage(
+    sqlite_store: Any,
+    *,
+    source_run_id: str,
+    unique_count: int,
+    warmups: int,
+    iterations: int,
+) -> dict[str, Any]:
+    """Measure resumed ranking reuse resolution across 0%, 25%, 50%, and 100% checkpoint coverage."""
+    from fitcv.pipeline import _IndexedRankingReuseMapping
+
+    cand_id = "bench-cov-cand-1"
+    cfg_fp = "bench-cov-cfg-1"
+    pol_fp = "bench-cov-pol-1"
+    fingerprints = [
+        hashlib.sha256(f"bench-resumed-cov:{idx}".encode("utf-8")).hexdigest()
+        for idx in range(unique_count)
+    ]
+    sqlite_store.store_reusable_stage_entries(
+        [
+            {
+                "stage_id": "ranking_ai_score",
+                "input_fingerprint": fp,
+                "candidate_identity": cand_id,
+                "config_fingerprint": cfg_fp,
+                "policy_fingerprint": pol_fp,
+                "scope": "succeeded",
+                "source_run_id": source_run_id,
+                "result_status": "valid",
+                "payload": {
+                    "ai_score_input_fingerprint": fp,
+                    "ai_score": 0.85,
+                    "fit_label": "strong",
+                    "score_status": "valid",
+                },
+            }
+            for fp in fingerprints
+        ]
+    )
+
+    results: dict[str, Any] = {}
+    for coverage_pct in (0, 25, 50, 100):
+        snapshot_count = int(round(unique_count * (coverage_pct / 100.0)))
+        snapshot_rows = [
+            {
+                "ai_score_input_fingerprint": fp,
+                "candidate_identity": cand_id,
+                "config_fingerprint": cfg_fp,
+                "policy_fingerprint": pol_fp,
+                "scope": "succeeded",
+                "ai_score_row": {
+                    "ai_score_input_fingerprint": fp,
+                    "ai_score": 0.85,
+                    "fit_label": "strong",
+                    "score_status": "valid",
+                },
+            }
+            for fp in fingerprints[:snapshot_count]
+        ]
+        samples: list[dict[str, Any]] = []
+        last_counts: dict[str, int] = {}
+        for sample_index in range(warmups + iterations):
+            lookup_stats = {"calls": 0, "fps_requested": 0}
+
+            def lookup(*args: Any, **kwargs: Any) -> Any:
+                lookup_stats["calls"] += 1
+                if len(args) > 1 and isinstance(args[1], (list, tuple)):
+                    lookup_stats["fps_requested"] += len(args[1])
+                return sqlite_store.lookup_reusable_stage_results(*args, **kwargs)
+
+            def run_once() -> dict[str, int]:
+                mapping = _IndexedRankingReuseMapping(
+                    snapshot_rows=snapshot_rows,
+                    candidate_identity=cand_id,
+                    config_fingerprint=cfg_fp,
+                    policy_fingerprint=pol_fp,
+                    source_scope="succeeded",
+                    lookup_fn=lookup,
+                    batch_size=100,
+                )
+                mapping.prefetch(fingerprints)
+                hits = 0
+                misses = 0
+                for fp in fingerprints:
+                    if mapping.get(fp) is not None:
+                        hits += 1
+                    else:
+                        misses += 1
+                return {"hits": hits, "misses": misses}
+
+            if sample_index < warmups:
+                run_once()
+                continue
+            with _measure_sqlite(sqlite_store) as m:
+                last_counts = run_once()
+            m["preparation_calls"] = lookup_stats["calls"]
+            m["indexed_lookup_fingerprints_requested"] = lookup_stats["fps_requested"]
+            samples.append(m)
+
+        summary = _summarize_runs(samples)
+        requested_to_db = int(statistics.median(s["indexed_lookup_fingerprints_requested"] for s in samples))
+        results[f"coverage_{coverage_pct}pct"] = {
+            **summary,
+            "coverage_pct": coverage_pct,
+            "unique_input_fingerprints": unique_count,
+            "snapshot_fingerprints": snapshot_count,
+            "preparation_calls": int(statistics.median(s["preparation_calls"] for s in samples)),
+            "indexed_lookup_fingerprints_requested": requested_to_db,
+            "verified_checkpoint_hits_excluded_from_db": max(0, unique_count - requested_to_db),
+            "lookup_completeness": {
+                "requested": unique_count,
+                "hit": last_counts.get("hits", 0),
+                "miss": last_counts.get("misses", 0),
+                "unresolved": 0,
+                "complete": last_counts.get("hits", 0) == unique_count,
+            },
+        }
+    return results
+
+
+def _benchmark_ranking_identity_cardinality(
+    sqlite_store: Any,
+    *,
+    succeeded_run_id: str,
+    running_run_id: str,
+    warmups: int,
+    iterations: int,
+) -> dict[str, Any]:
+    """Measure ranking lookup under identity-variant cardinality and result-limit bounds."""
+    cand_target = "bench-card-cand-target"
+    cfg_target = "bench-card-cfg-target"
+    pol_target = "bench-card-pol-target"
+
+    variant_results: dict[str, Any] = {}
+    variant_fp_count = 100
+    for variants_per_fp in (1, 10, 25):
+        stage_id = f"ranking_ai_score_card_{variants_per_fp}"
+        fps = [
+            hashlib.sha256(f"bench-card:{variants_per_fp}:{idx}".encode("utf-8")).hexdigest()
+            for idx in range(variant_fp_count)
+        ]
+        entries: list[dict[str, Any]] = []
+        for idx, fp in enumerate(fps):
+            entries.append(
+                {
+                    "stage_id": stage_id,
+                    "input_fingerprint": fp,
+                    "candidate_identity": cand_target,
+                    "config_fingerprint": cfg_target,
+                    "policy_fingerprint": pol_target,
+                    "scope": "succeeded",
+                    "source_run_id": succeeded_run_id,
+                    "result_status": "valid",
+                    "payload": {
+                        "ai_score_input_fingerprint": fp,
+                        "ai_score": 0.88,
+                        "fit_label": "strong",
+                        "score_status": "valid",
+                    },
+                }
+            )
+            for v_idx in range(1, variants_per_fp):
+                is_running = v_idx % 4 == 0
+                entries.append(
+                    {
+                        "stage_id": stage_id,
+                        "input_fingerprint": fp,
+                        "candidate_identity": cand_target if v_idx % 3 != 1 else f"other-cand-{v_idx}",
+                        "config_fingerprint": cfg_target if v_idx % 3 != 2 else f"other-cfg-{v_idx}",
+                        "policy_fingerprint": pol_target if v_idx % 3 != 0 else f"other-pol-{v_idx}",
+                        "scope": "checkpointed" if is_running else "succeeded",
+                        "source_run_id": running_run_id if is_running else succeeded_run_id,
+                        "result_status": "valid",
+                        "payload": {
+                            "ai_score_input_fingerprint": fp,
+                            "ai_score": 0.42,
+                            "fit_label": "weak",
+                            "score_status": "valid",
+                        },
+                    }
+                )
+        sqlite_store.store_reusable_stage_entries(entries)
+
+        for _ in range(warmups):
+            sqlite_store.lookup_reusable_stage_results(
+                stage_id,
+                fps,
+                candidate_identity=cand_target,
+                config_fingerprint=cfg_target,
+                policy_fingerprint=pol_target,
+                source_scope="succeeded",
+                limit=variant_fp_count,
+                batch_size=100,
+            )
+        samples: list[dict[str, Any]] = []
+        matched_count = 0
+        for _ in range(iterations):
+            with _measure_sqlite(sqlite_store) as m:
+                found = sqlite_store.lookup_reusable_stage_results(
+                    stage_id,
+                    fps,
+                    candidate_identity=cand_target,
+                    config_fingerprint=cfg_target,
+                    policy_fingerprint=pol_target,
+                    source_scope="succeeded",
+                    limit=variant_fp_count,
+                    batch_size=100,
+                )
+            matched_count = len(found)
+            samples.append(m)
+
+        with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path()), read_only=True) as conn:
+            placeholders = ",".join("?" for _ in fps[:5])
+            plan = _explain_query_plan(
+                conn,
+                f"""
+                SELECT s.reuse_key, s.stage_id, s.input_fingerprint
+                FROM stage_reuse_entries s
+                LEFT JOIN pipeline_runs pr ON pr.run_id = s.source_run_id
+                WHERE s.stage_id = ?
+                  AND s.input_fingerprint IN ({placeholders})
+                  AND s.candidate_identity = ?
+                  AND s.config_fingerprint = ?
+                  AND s.policy_fingerprint = ?
+                  AND s.result_status IN ('valid')
+                  AND (pr.run_id IS NULL OR pr.backend_status = 'succeeded')
+                ORDER BY s.updated_at DESC, s.reuse_key DESC
+                LIMIT ?
+                """,
+                (stage_id, *fps[:5], cand_target, cfg_target, pol_target, 200),
+            )
+
+        variant_results[f"variants_{variants_per_fp}"] = {
+            **_summarize_runs(samples),
+            "variants_per_fingerprint": variants_per_fp,
+            "total_rows_for_stage": len(entries),
+            "requested_fingerprints": variant_fp_count,
+            "matched_entries": matched_count,
+            "lookup_completeness": {
+                "requested": variant_fp_count,
+                "hit": matched_count,
+                "miss": variant_fp_count - matched_count,
+                "unresolved": 0,
+                "complete": matched_count == variant_fp_count,
+            },
+            "query_plan": plan,
+        }
+
+    # Result-bound / truncation boundary across 999, 1000, 1001, 2000 fingerprints
+    bounds_stage = "ranking_ai_score_bounds"
+    max_bound = 2000
+    bound_hits = [
+        hashlib.sha256(f"bench-bound-hit:{idx}".encode("utf-8")).hexdigest()
+        for idx in range(max_bound)
+    ]
+    bound_misses = [
+        hashlib.sha256(f"bench-bound-miss:{idx}".encode("utf-8")).hexdigest()
+        for idx in range(max_bound)
+    ]
+    sqlite_store.store_reusable_stage_entries(
+        [
+            {
+                "stage_id": bounds_stage,
+                "input_fingerprint": fp,
+                "candidate_identity": cand_target,
+                "config_fingerprint": cfg_target,
+                "policy_fingerprint": pol_target,
+                "scope": "succeeded",
+                "source_run_id": succeeded_run_id,
+                "result_status": "valid",
+                "payload": {
+                    "ai_score_input_fingerprint": fp,
+                    "ai_score": 0.85,
+                    "fit_label": "strong",
+                    "score_status": "valid",
+                },
+            }
+            for fp in bound_hits
+        ]
+    )
+    bound_results: dict[str, Any] = {}
+    for count in (999, 1000, 1001, 2000):
+        half = count // 2
+        for scenario_name, fps, expected_hits in (
+            ("all_hit", bound_hits[:count], count),
+            ("mixed", [*bound_hits[:half], *bound_misses[half:count]], half),
+        ):
+            for _ in range(warmups):
+                sqlite_store.lookup_reusable_stage_results(
+                    bounds_stage,
+                    fps,
+                    candidate_identity=cand_target,
+                    config_fingerprint=cfg_target,
+                    policy_fingerprint=pol_target,
+                    source_scope="succeeded",
+                    limit=count,
+                    batch_size=100,
+                )
+            samples = []
+            matched_count = 0
+            for _ in range(iterations):
+                with _measure_sqlite(sqlite_store) as m:
+                    found = sqlite_store.lookup_reusable_stage_results(
+                        bounds_stage,
+                        fps,
+                        candidate_identity=cand_target,
+                        config_fingerprint=cfg_target,
+                        policy_fingerprint=pol_target,
+                        source_scope="succeeded",
+                        limit=count,
+                        batch_size=100,
+                    )
+                matched_count = len(found)
+                samples.append(m)
+            truncated = max(0, expected_hits - matched_count)
+            bound_results[f"n_{count}_{scenario_name}"] = {
+                **_summarize_runs(samples),
+                "requested_fingerprints": count,
+                "requested_limit": count,
+                "expected_hits": expected_hits,
+                "matched_entries": matched_count,
+                "missing_or_truncated_hits": truncated,
+                "lookup_completeness": {
+                    "status": "complete" if truncated == 0 else "truncated_at_limit",
+                    "requested": count,
+                    "hit": matched_count,
+                    "expected_hit": expected_hits,
+                    "unresolved_not_reported_by_api": truncated,
+                },
+            }
+
+    # Incomplete newer run vs eligible older run check
+    shadow_stage = "ranking_ai_score_shadow_check"
+    shadow_fps = [
+        hashlib.sha256(f"bench-shadow:{idx}".encode("utf-8")).hexdigest()
+        for idx in range(10)
+    ]
+    sqlite_store.store_reusable_stage_entries(
+        [
+            {
+                "stage_id": shadow_stage,
+                "input_fingerprint": fp,
+                "candidate_identity": cand_target,
+                "config_fingerprint": cfg_target,
+                "policy_fingerprint": pol_target,
+                "scope": "succeeded",
+                "source_run_id": succeeded_run_id,
+                "result_status": "valid",
+                "payload": {"ai_score": 0.90, "score_status": "valid"},
+            }
+            for fp in shadow_fps
+        ]
+    )
+    sqlite_store.store_reusable_stage_entries(
+        [
+            {
+                "stage_id": shadow_stage,
+                "input_fingerprint": fp,
+                "candidate_identity": cand_target,
+                "config_fingerprint": cfg_target,
+                "policy_fingerprint": pol_target,
+                "scope": "checkpointed",
+                "source_run_id": running_run_id,
+                "result_status": "valid",
+                "payload": {"ai_score": 0.10, "score_status": "valid"},
+            }
+            for fp in shadow_fps
+        ]
+    )
+    shadow_found = sqlite_store.lookup_reusable_stage_results(
+        shadow_stage,
+        shadow_fps,
+        candidate_identity=cand_target,
+        config_fingerprint=cfg_target,
+        policy_fingerprint=pol_target,
+        source_scope="succeeded",
+        limit=10,
+        batch_size=100,
+    )
+
+    return {
+        "variants": variant_results,
+        "completeness_bounds": bound_results,
+        "incomplete_run_shadowing": {
+            "requested_fingerprints": len(shadow_fps),
+            "matched_entries": len(shadow_found),
+            "older_eligible_preserved": len(shadow_found) == len(shadow_fps),
+        },
+    }
+
+
+def _benchmark_cv_history_variants(
+    sqlite_store: Any,
+    *,
+    pdf_blob_bytes: int,
+    warmups: int,
+    iterations: int,
+) -> dict[str, Any]:
+    """Measure CV reuse lookup across historical ineligible variants, scan caps, legacy rows, and batching."""
+    from fitcv.reuse_law_engine import build_indexed_reuse_envelope, build_indexed_reuse_key
+    from fitcv_cp.models import PipelineRun, RunStatus
+
+    prev_path = os.environ.get("FITCV_CP_SQLITE_PATH")
+    base_time = datetime.datetime(2026, 2, 1, 12, 0, 0, tzinfo=datetime.timezone.utc)
+    cand_target = "cv-cand-target"
+    cfg_target = "cv-cfg-target"
+    pol_target = "cv-pol-target"
+    pdf_payload = b"%PDF-1.4\n" + (b"0123456789ABCDEF" * max(1, (pdf_blob_bytes - 9) // 16))
+    pdf_checksum = hashlib.sha256(pdf_payload).hexdigest()
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="fitcv-cv-hist-bench-") as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            db_path = tmp_path / "cv_history_bench.sqlite3"
+            os.environ["FITCV_CP_SQLITE_PATH"] = str(db_path)
+            sqlite_store.initialize_control_plane_database(
+                db_path, tmp_path / "missing-profile.yaml"
+            )
+
+            succeeded_run_id = "cv-hist-succeeded"
+            running_run_id = "cv-hist-running"
+            for r_id, status in ((succeeded_run_id, RunStatus.SUCCEEDED), (running_run_id, RunStatus.RUNNING)):
+                jobs = [{"title": "Engineer", "job_url": f"https://jobs.benchmark.test/{r_id}/0"}]
+                bundle = sqlite_store.create_run_bundle(
+                    PipelineRun(
+                        run_id=r_id,
+                        run_name=r_id,
+                        status=status,
+                        triggered_by="benchmark",
+                        trigger_source="benchmark",
+                        jobs_path="benchmark.json",
+                        config_path="benchmark.yaml",
+                        created_at=base_time,
+                    ),
+                    input_resource={
+                        "original_filename": f"{r_id}.json",
+                        "media_type": "application/json",
+                        "jobs_snapshot_json": json.dumps(jobs),
+                        "jobs_manifest_json": "{}",
+                        "candidate_profile_name": "Bench",
+                        "candidate_profile_json": "{}",
+                    },
+                    jobs=jobs,
+                )
+                if r_id == succeeded_run_id:
+                    succeeded_job_id = bundle["run_job_ids"][0]
+                else:
+                    running_job_id = bundle["run_job_ids"][0]
+
+            ordinal_by_job: dict[str, int] = {}
+
+            def _insert_cv_row(
+                conn: sqlite3.Connection,
+                *,
+                version_id: str,
+                run_id: str,
+                run_job_id: str,
+                fingerprint: str,
+                generated_at: datetime.datetime,
+                candidate_identity: str | None,
+                config_fingerprint: str | None,
+                policy_fingerprint: str | None,
+                legacy: bool = False,
+            ) -> None:
+                ordinal = ordinal_by_job.get(run_job_id, 0) + 1
+                ordinal_by_job[run_job_id] = ordinal
+                input_snapshot_json: str | None = None
+                input_checksum: str | None = None
+                if not legacy:
+                    key = build_indexed_reuse_key(
+                        stage="cv_generation",
+                        input_fingerprint=fingerprint,
+                        candidate_identity=candidate_identity,
+                        config_fingerprint=config_fingerprint,
+                        policy_fingerprint=policy_fingerprint,
+                        scope="succeeded",
+                    )
+                    if key is not None:
+                        input_checksum = key.reuse_key
+                        input_snapshot_json = json.dumps(
+                            {"reuse_identity": build_indexed_reuse_envelope(key)},
+                            sort_keys=True,
+                        )
+                md_text = f"# Benchmark CV {version_id}\n\n- Python & SQL\n"
+                md_bytes = md_text.encode("utf-8")
+                md_checksum = hashlib.sha256(md_bytes).hexdigest()
+                conn.execute(
+                    """INSERT INTO cv_versions (
+                        version_id, run_job_id, ordinal, generation_status, created_at, generated_at,
+                        filename, media_type, content_length, content_checksum, content_blob,
+                        run_id, job_url, cv_markdown, cv_generation_input_fingerprint,
+                        submission_clearance, source_profile_revision, source_settings_revision,
+                        input_snapshot_json, input_checksum,
+                        pdf_status, pdf_content_length, pdf_content_checksum, pdf_content_blob
+                    ) VALUES (?, ?, ?, 'generated', ?, ?, ?, 'text/markdown; charset=utf-8', ?, ?, ?, ?, ?, ?, ?, 'eligible', ?, ?, ?, ?, 'generated', ?, ?, ?)""",
+                    (
+                        version_id,
+                        run_job_id,
+                        ordinal,
+                        generated_at.isoformat(),
+                        generated_at.isoformat(),
+                        f"{version_id}.md",
+                        len(md_bytes),
+                        md_checksum,
+                        md_bytes,
+                        run_id,
+                        f"https://jobs.benchmark.test/{version_id}",
+                        md_text,
+                        fingerprint,
+                        candidate_identity,
+                        config_fingerprint,
+                        input_snapshot_json,
+                        input_checksum,
+                        len(pdf_payload),
+                        pdf_checksum,
+                        pdf_payload,
+                    ),
+                )
+
+            with sqlite_store._sqlite_connection(db_path) as conn:
+                # 1. Ineligible variant tiers (0, 25, 150) before an older eligible row
+                variant_fps: dict[int, str] = {}
+                for ineligible_count in (0, 25, 150):
+                    fp = hashlib.sha256(f"cv-hist-variants:{ineligible_count}".encode("utf-8")).hexdigest()
+                    variant_fps[ineligible_count] = fp
+                    for idx in range(ineligible_count):
+                        is_running = idx % 4 == 0
+                        _insert_cv_row(
+                            conn,
+                            version_id=f"cv-inelig-{ineligible_count}-{idx:03d}",
+                            run_id=running_run_id if is_running else succeeded_run_id,
+                            run_job_id=running_job_id if is_running else succeeded_job_id,
+                            fingerprint=fp,
+                            generated_at=base_time + datetime.timedelta(minutes=idx + 10),
+                            candidate_identity=cand_target if idx % 3 != 0 else f"other-cand-{idx}",
+                            config_fingerprint=cfg_target if idx % 3 != 1 else f"other-cfg-{idx}",
+                            policy_fingerprint=pol_target if idx % 3 != 2 else f"other-pol-{idx}",
+                        )
+                    _insert_cv_row(
+                        conn,
+                        version_id=f"cv-elig-{ineligible_count}",
+                        run_id=succeeded_run_id,
+                        run_job_id=succeeded_job_id,
+                        fingerprint=fp,
+                        generated_at=base_time,
+                        candidate_identity=cand_target,
+                        config_fingerprint=cfg_target,
+                        policy_fingerprint=pol_target,
+                    )
+
+                # 2. Legacy unprojected rows
+                legacy_fp = hashlib.sha256(b"cv-legacy-unprojected").hexdigest()
+                for idx in range(25):
+                    _insert_cv_row(
+                        conn,
+                        version_id=f"cv-legacy-inelig-{idx:03d}",
+                        run_id=succeeded_run_id,
+                        run_job_id=succeeded_job_id,
+                        fingerprint=legacy_fp,
+                        generated_at=base_time + datetime.timedelta(minutes=idx + 1),
+                        candidate_identity=f"other-cand-{idx}",
+                        config_fingerprint=cfg_target,
+                        policy_fingerprint=None,
+                        legacy=True,
+                    )
+                _insert_cv_row(
+                    conn,
+                    version_id="cv-legacy-elig",
+                    run_id=succeeded_run_id,
+                    run_job_id=succeeded_job_id,
+                    fingerprint=legacy_fp,
+                    generated_at=base_time,
+                    candidate_identity=cand_target,
+                    config_fingerprint=cfg_target,
+                    policy_fingerprint=None,
+                    legacy=True,
+                )
+
+                # 3. Batch of 20 target fingerprints (each with 5 newer ineligible variants)
+                batch_fps: list[str] = []
+                for b_idx in range(20):
+                    fp = hashlib.sha256(f"cv-batch-{b_idx}".encode("utf-8")).hexdigest()
+                    batch_fps.append(fp)
+                    for v_idx in range(5):
+                        _insert_cv_row(
+                            conn,
+                            version_id=f"cv-batch-inelig-{b_idx}-{v_idx}",
+                            run_id=succeeded_run_id,
+                            run_job_id=succeeded_job_id,
+                            fingerprint=fp,
+                            generated_at=base_time + datetime.timedelta(minutes=v_idx + 1),
+                            candidate_identity=f"other-cand-{v_idx}",
+                            config_fingerprint=cfg_target,
+                            policy_fingerprint=pol_target,
+                        )
+                    _insert_cv_row(
+                        conn,
+                        version_id=f"cv-batch-elig-{b_idx}",
+                        run_id=succeeded_run_id,
+                        run_job_id=succeeded_job_id,
+                        fingerprint=fp,
+                        generated_at=base_time,
+                        candidate_identity=cand_target,
+                        config_fingerprint=cfg_target,
+                        policy_fingerprint=pol_target,
+                    )
+                conn.commit()
+
+            with sqlite_store._sqlite_connection(db_path, read_only=True) as conn:
+                cv_scan_plan = _explain_query_plan(
+                    conn,
+                    """
+                    SELECT cv.version_id, cv.run_id, cv.generated_at, cv.cv_generation_input_fingerprint
+                    FROM cv_versions cv
+                    LEFT JOIN pipeline_runs pr ON pr.run_id = cv.run_id
+                    WHERE cv.cv_generation_input_fingerprint IN (?)
+                      AND cv.cv_generation_input_fingerprint IS NOT NULL
+                      AND trim(cv.cv_generation_input_fingerprint) != ''
+                      AND cv.generation_status = 'generated'
+                      AND cv.submission_clearance = 'eligible'
+                      AND cv.cv_markdown IS NOT NULL
+                      AND trim(cv.cv_markdown) != ''
+                      AND (pr.run_id IS NULL OR pr.backend_status IN ('succeeded', 'awaiting_continue'))
+                    ORDER BY cv.generated_at DESC, cv.version_id DESC
+                    LIMIT ?
+                    """,
+                    (variant_fps[150], 25),
+                )
+
+            ineligible_results: dict[str, Any] = {}
+            for ineligible_count, fp in variant_fps.items():
+                for _ in range(warmups):
+                    sqlite_store.lookup_reusable_cv_versions_with_status(
+                        [fp],
+                        limit=1,
+                        candidate_identity=cand_target,
+                        config_fingerprint=cfg_target,
+                        policy_fingerprint=pol_target,
+                        source_scope="succeeded_or_checkpointed",
+                        require_identity_match=True,
+                        page_size=25,
+                    )
+                samples: list[dict[str, Any]] = []
+                last_res: dict[str, Any] = {}
+                for _ in range(iterations):
+                    with _measure_sqlite(sqlite_store) as m:
+                        last_res = sqlite_store.lookup_reusable_cv_versions_with_status(
+                            [fp],
+                            limit=1,
+                            candidate_identity=cand_target,
+                            config_fingerprint=cfg_target,
+                            policy_fingerprint=pol_target,
+                            source_scope="succeeded_or_checkpointed",
+                            require_identity_match=True,
+                            page_size=25,
+                        )
+                    samples.append(m)
+                ineligible_results[f"ineligible_{ineligible_count}"] = {
+                    **_summarize_runs(samples),
+                    "ineligible_variants": ineligible_count,
+                    "page_size": 25,
+                    "rows_scanned": int(last_res.get("rows_scanned") or 0),
+                    "pages_scanned": int(last_res.get("pages_scanned") or 0),
+                    "lookup_status": str(last_res.get("lookup_status") or ""),
+                    "source_exhausted": bool(last_res.get("source_exhausted")),
+                    "scan_cap_reached": bool(last_res.get("scan_cap_reached")),
+                    "matched_entries": len(last_res.get("matches") or {}),
+                    "query_plan": cv_scan_plan,
+                }
+
+            # Scan-cap exhaustion on 150-ineligible fingerprint
+            cap_samples: list[dict[str, Any]] = []
+            cap_res: dict[str, Any] = {}
+            for _ in range(warmups):
+                sqlite_store.lookup_reusable_cv_versions_with_status(
+                    [variant_fps[150]],
+                    limit=1,
+                    candidate_identity=cand_target,
+                    config_fingerprint=cfg_target,
+                    policy_fingerprint=pol_target,
+                    source_scope="succeeded_or_checkpointed",
+                    require_identity_match=True,
+                    page_size=25,
+                    max_scan_rows=50,
+                )
+            for _ in range(iterations):
+                with _measure_sqlite(sqlite_store) as m:
+                    cap_res = sqlite_store.lookup_reusable_cv_versions_with_status(
+                        [variant_fps[150]],
+                        limit=1,
+                        candidate_identity=cand_target,
+                        config_fingerprint=cfg_target,
+                        policy_fingerprint=pol_target,
+                        source_scope="succeeded_or_checkpointed",
+                        require_identity_match=True,
+                        page_size=25,
+                        max_scan_rows=50,
+                    )
+                cap_samples.append(m)
+            scan_cap_result = {
+                **_summarize_runs(cap_samples),
+                "ineligible_variants": 150,
+                "max_scan_rows": 50,
+                "page_size": 25,
+                "rows_scanned": int(cap_res.get("rows_scanned") or 0),
+                "pages_scanned": int(cap_res.get("pages_scanned") or 0),
+                "lookup_status": str(cap_res.get("lookup_status") or ""),
+                "source_exhausted": bool(cap_res.get("source_exhausted")),
+                "scan_cap_reached": bool(cap_res.get("scan_cap_reached")),
+                "matched_entries": len(cap_res.get("matches") or {}),
+            }
+
+            # Legacy unprojected check
+            legacy_results: dict[str, Any] = {}
+            for req_match in (True, False):
+                leg_samples: list[dict[str, Any]] = []
+                leg_res: dict[str, Any] = {}
+                for _ in range(iterations):
+                    with _measure_sqlite(sqlite_store) as m:
+                        leg_res = sqlite_store.lookup_reusable_cv_versions_with_status(
+                            [legacy_fp],
+                            limit=1,
+                            candidate_identity=cand_target,
+                            config_fingerprint=cfg_target,
+                            policy_fingerprint=pol_target if req_match else None,
+                            source_scope="succeeded_or_checkpointed",
+                            require_identity_match=req_match,
+                            page_size=25,
+                        )
+                    leg_samples.append(m)
+                legacy_results[f"require_identity_match_{str(req_match).lower()}"] = {
+                    **_summarize_runs(leg_samples),
+                    "rows_scanned": int(leg_res.get("rows_scanned") or 0),
+                    "pages_scanned": int(leg_res.get("pages_scanned") or 0),
+                    "lookup_status": str(leg_res.get("lookup_status") or ""),
+                    "matched_entries": len(leg_res.get("matches") or {}),
+                }
+
+            # Sequential single-candidate vs batched SQLite lookup
+            seq_samples: list[dict[str, Any]] = []
+            seq_matched = 0
+            seq_rows_scanned = 0
+            seq_pages_scanned = 0
+            for _ in range(warmups):
+                for fp in batch_fps:
+                    sqlite_store.lookup_reusable_cv_versions_with_status(
+                        [fp],
+                        limit=1,
+                        candidate_identity=cand_target,
+                        config_fingerprint=cfg_target,
+                        policy_fingerprint=pol_target,
+                        source_scope="succeeded_or_checkpointed",
+                        require_identity_match=True,
+                        page_size=25,
+                    )
+            for _ in range(iterations):
+                seq_matched = 0
+                seq_rows_scanned = 0
+                seq_pages_scanned = 0
+                with _measure_sqlite(sqlite_store) as m:
+                    for fp in batch_fps:
+                        r = sqlite_store.lookup_reusable_cv_versions_with_status(
+                            [fp],
+                            limit=1,
+                            candidate_identity=cand_target,
+                            config_fingerprint=cfg_target,
+                            policy_fingerprint=pol_target,
+                            source_scope="succeeded_or_checkpointed",
+                            require_identity_match=True,
+                            page_size=25,
+                        )
+                        seq_matched += len(r.get("matches") or {})
+                        seq_rows_scanned += int(r.get("rows_scanned") or 0)
+                        seq_pages_scanned += int(r.get("pages_scanned") or 0)
+                seq_samples.append(m)
+
+            batch_samples: list[dict[str, Any]] = []
+            batch_res: dict[str, Any] = {}
+            for _ in range(warmups):
+                sqlite_store.lookup_reusable_cv_versions_with_status(
+                    batch_fps,
+                    limit=len(batch_fps),
+                    candidate_identity=cand_target,
+                    config_fingerprint=cfg_target,
+                    policy_fingerprint=pol_target,
+                    source_scope="succeeded_or_checkpointed",
+                    require_identity_match=True,
+                    page_size=100,
+                )
+            for _ in range(iterations):
+                with _measure_sqlite(sqlite_store) as m:
+                    batch_res = sqlite_store.lookup_reusable_cv_versions_with_status(
+                        batch_fps,
+                        limit=len(batch_fps),
+                        candidate_identity=cand_target,
+                        config_fingerprint=cfg_target,
+                        policy_fingerprint=pol_target,
+                        source_scope="succeeded_or_checkpointed",
+                        require_identity_match=True,
+                        page_size=100,
+                    )
+                batch_samples.append(m)
+
+            return {
+                "database_stats": _db_page_stats(sqlite_store, db_path),
+                "ineligible_variants": ineligible_results,
+                "scan_cap_exhaustion": scan_cap_result,
+                "legacy_unprojected_rows": legacy_results,
+                "sequential_vs_batched_20_candidates": {
+                    "sequential_single_calls": {
+                        **_summarize_runs(seq_samples),
+                        "candidate_count": len(batch_fps),
+                        "rows_scanned": seq_rows_scanned,
+                        "pages_scanned": seq_pages_scanned,
+                        "matched_entries": seq_matched,
+                    },
+                    "batched_single_call": {
+                        **_summarize_runs(batch_samples),
+                        "candidate_count": len(batch_fps),
+                        "rows_scanned": int(batch_res.get("rows_scanned") or 0),
+                        "pages_scanned": int(batch_res.get("pages_scanned") or 0),
+                        "lookup_status": str(batch_res.get("lookup_status") or ""),
+                        "matched_entries": len(batch_res.get("matches") or {}),
+                    },
+                },
+            }
+    finally:
+        if prev_path is None:
+            os.environ.pop("FITCV_CP_SQLITE_PATH", None)
+        else:
+            os.environ["FITCV_CP_SQLITE_PATH"] = prev_path
+
+
+def _benchmark_reconciliation_event_growth(
+    sqlite_store: Any,
+    *,
+    warmups: int,
+    iterations: int,
+) -> dict[str, Any]:
+    """Measure reconcile_abandoned_attempts scaling as process event history grows."""
+    from fitcv_cp import reconciler
+    from fitcv_cp.backend_runtime import BackendRuntime, set_backend_runtime
+    from fitcv_cp.models import PipelineRun, RunEvent, RunStatus
+    from fitcv_cp.reconciler import QueueProbeResult, reconcile_abandoned_attempts
+    from fitcv_cp.store import ControlPlaneStore
+
+    prev_path = os.environ.get("FITCV_CP_SQLITE_PATH")
+    now = datetime.datetime(2026, 3, 1, 12, 0, 0, tzinfo=datetime.timezone.utc)
+    results: dict[str, Any] = {}
+
+    try:
+        for event_count in (50, 500, 1500):
+            with tempfile.TemporaryDirectory(prefix=f"fitcv-reconcile-{event_count}-") as tmp_dir:
+                tmp_path = Path(tmp_dir)
+                db_path = tmp_path / "reconcile_bench.sqlite3"
+                os.environ["FITCV_CP_SQLITE_PATH"] = str(db_path)
+                set_backend_runtime(None)
+                sqlite_store.initialize_control_plane_database(
+                    db_path, tmp_path / "missing-profile.yaml"
+                )
+                run_id = f"reconcile-run-{event_count}"
+                sqlite_store.insert_run(
+                    PipelineRun(
+                        run_id=run_id,
+                        run_name=f"Reconcile {event_count}",
+                        status=RunStatus.RUNNING,
+                        triggered_by="benchmark",
+                        trigger_source="benchmark",
+                        jobs_path="bench.json",
+                        config_path="bench.yaml",
+                        created_at=now - datetime.timedelta(minutes=30),
+                        started_at=now - datetime.timedelta(minutes=30),
+                    )
+                )
+                sqlite_store.claim_run_attempt(
+                    run_id=run_id,
+                    attempt_id=f"attempt-{event_count}",
+                    owner_token=f"owner-{event_count}",
+                    worker_id="worker-bench-1",
+                    worker_pid=12345,
+                    queue_job_id=f"rq-bench-{event_count}",
+                    lease_seconds=3600,
+                    now=now - datetime.timedelta(minutes=5),
+                    database_path=db_path,
+                )
+                with sqlite_store._sqlite_connection(db_path) as conn:
+                    sqlite_store._ensure_process_event_tables(conn)
+                    for idx in range(event_count):
+                        ev = sqlite_store.build_process_event(
+                            process_type="pipeline",
+                            process_id=run_id,
+                            operation="enrichment_progress",
+                            state="recorded",
+                            level="info",
+                            message=f"Progress event {idx}",
+                            payload={"idx": idx, "detail": "reconcile growth payload"},
+                            event_id=f"rec-evt-{event_count}-{idx:05d}",
+                            recorded_at=now - datetime.timedelta(seconds=event_count - idx),
+                        )
+                        sqlite_store._insert_process_event(conn, ev)
+                    conn.commit()
+
+                store = ControlPlaneStore(
+                    backend_runtime=BackendRuntime(backend_type="sqlite", sqlite_path=str(db_path))
+                )
+                orig_get_events = store.get_events
+                event_call_counter = {"count": 0}
+
+                def counted_get_events(rid: str) -> Any:
+                    event_call_counter["count"] += 1
+                    return orig_get_events(rid)
+
+                store.get_events = counted_get_events  # type: ignore[method-assign]
+                for _ in range(warmups):
+                    reconcile_abandoned_attempts(
+                        store,
+                        now=now,
+                        queue_probe=lambda *_a, **_kw: QueueProbeResult("active", "started"),
+                    )
+                samples: list[dict[str, Any]] = []
+                last_summary = None
+                for _ in range(iterations):
+                    event_call_counter["count"] = 0
+                    with _measure_sqlite(sqlite_store) as m:
+                        last_summary = reconcile_abandoned_attempts(
+                            store,
+                            now=now,
+                            queue_probe=lambda *_a, **_kw: QueueProbeResult("active", "started"),
+                        )
+                    m["get_events_calls"] = event_call_counter["count"]
+                    samples.append(m)
+
+                results[f"events_{event_count}"] = {
+                    **_summarize_runs(samples),
+                    "event_count": event_count,
+                    "get_events_calls": int(statistics.median(s["get_events_calls"] for s in samples)),
+                    "database_stats": _db_page_stats(sqlite_store, db_path),
+                    "reconcile_counters": {
+                        "scanned_runs": last_summary.scanned_runs if last_summary else 0,
+                        "quiet_active_attempts": last_summary.quiet_active_attempts if last_summary else 0,
+                        "abandoned_attempts": last_summary.abandoned_attempts if last_summary else 0,
+                        "requeued_attempts": last_summary.requeued_attempts if last_summary else 0,
+                        "terminal_failed_runs": last_summary.terminal_failed_runs if last_summary else 0,
+                        "uncertain_attempts": last_summary.uncertain_attempts if last_summary else 0,
+                    },
+                }
+
+        # Deterministic check: legacy failure-intent event older than the 500-event console page
+        with tempfile.TemporaryDirectory(prefix="fitcv-reconcile-beyond-page-") as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            db_path = tmp_path / "reconcile_beyond_page.sqlite3"
+            os.environ["FITCV_CP_SQLITE_PATH"] = str(db_path)
+            set_backend_runtime(None)
+            sqlite_store.initialize_control_plane_database(
+                db_path, tmp_path / "missing-profile.yaml"
+            )
+            run_id = "reconcile-legacy-beyond-500"
+            attempt_id = "attempt-legacy-500"
+            sqlite_store.insert_run(
+                PipelineRun(
+                    run_id=run_id,
+                    run_name="Legacy Intent Beyond Page",
+                    status=RunStatus.RUNNING,
+                    triggered_by="benchmark",
+                    trigger_source="benchmark",
+                    jobs_path="bench.json",
+                    config_path="bench.yaml",
+                    created_at=now - datetime.timedelta(minutes=60),
+                    started_at=now - datetime.timedelta(minutes=60),
+                )
+            )
+            sqlite_store.claim_run_attempt(
+                run_id=run_id,
+                attempt_id=attempt_id,
+                owner_token="owner-legacy-500",
+                worker_id="worker-legacy-1",
+                worker_pid=12345,
+                queue_job_id="rq-legacy-500",
+                lease_seconds=10,
+                now=now - datetime.timedelta(minutes=30),
+                database_path=db_path,
+            )
+            sqlite_store.append_event(
+                RunEvent(
+                    run_id=run_id,
+                    event_id="legacy-failure-intent-0",
+                    stage="run_attempt_failure_intent",
+                    level="error",
+                    message="Legacy failure intent before 600 newer events",
+                    created_at=now - datetime.timedelta(minutes=20),
+                    payload_json=json.dumps(
+                        {
+                            "attempt_id": attempt_id,
+                            "owner_token": "owner-legacy-500",
+                            "queue_job_id": "rq-legacy-500",
+                            "error_classification": "transient",
+                            "error_summary": "worker_crashed_legacy_intent",
+                        }
+                    ),
+                )
+            )
+            with sqlite_store._sqlite_connection(db_path) as conn:
+                sqlite_store._ensure_process_event_tables(conn)
+                for idx in range(600):
+                    ev = sqlite_store.build_process_event(
+                        process_type="pipeline",
+                        process_id=run_id,
+                        operation="noise_event",
+                        state="recorded",
+                        level="info",
+                        message=f"Newer event {idx}",
+                        payload={"idx": idx},
+                        event_id=f"noise-evt-{idx:04d}",
+                        recorded_at=now - datetime.timedelta(seconds=600 - idx),
+                    )
+                    sqlite_store._insert_process_event(conn, ev)
+                conn.commit()
+
+            store = ControlPlaneStore(
+                backend_runtime=BackendRuntime(backend_type="sqlite", sqlite_path=str(db_path))
+            )
+            orig_get_events = store.get_events
+            get_events_calls = {"count": 0}
+
+            def counted_legacy_get_events(rid: str) -> Any:
+                get_events_calls["count"] += 1
+                return orig_get_events(rid)
+
+            store.get_events = counted_legacy_get_events  # type: ignore[method-assign]
+            from fitcv_cp.retry_settings import RetrySettings
+
+            orig_enqueue = reconciler.enqueue_run_with_job_id
+            orig_sleep = reconciler.time.sleep
+            orig_retry_settings = reconciler.get_run_retry_settings
+            reconciler.enqueue_run_with_job_id = lambda **_kw: (run_id, f"retry-{run_id}-{attempt_id}")  # type: ignore[assignment]
+            reconciler.time.sleep = lambda *_a, **_kw: None  # type: ignore[assignment]
+            reconciler.get_run_retry_settings = lambda *_a, **_kw: RetrySettings(  # type: ignore[assignment]
+                maximum_attempts=3,
+                initial_backoff_seconds=0,
+                lease_seconds=900,
+                reconciler_interval_seconds=30,
+                error_detail_limit=2048,
+            )
+            try:
+                with _measure_sqlite(sqlite_store) as m:
+                    legacy_summary = reconcile_abandoned_attempts(
+                        store,
+                        now=now,
+                        queue_probe=lambda *_a, **_kw: QueueProbeResult("terminal", "failed"),
+                    )
+            finally:
+                reconciler.enqueue_run_with_job_id = orig_enqueue
+                reconciler.time.sleep = orig_sleep
+                reconciler.get_run_retry_settings = orig_retry_settings
+
+            refreshed_run = sqlite_store.get_run(run_id)
+            results["legacy_event_beyond_page_limit"] = {
+                **_summarize_runs([m]),
+                "event_count_after_intent": 600,
+                "get_events_calls": get_events_calls["count"],
+                "legacy_failure_intent_observed": bool(
+                    refreshed_run is not None
+                    and refreshed_run.error_message == "worker_crashed_legacy_intent"
+                ),
+                "resulting_run_status": refreshed_run.status.value if refreshed_run is not None else None,
+                "resulting_error_message": refreshed_run.error_message if refreshed_run is not None else None,
+                "reconcile_counters": {
+                    "scanned_runs": legacy_summary.scanned_runs,
+                    "abandoned_attempts": legacy_summary.abandoned_attempts,
+                    "requeued_attempts": legacy_summary.requeued_attempts,
+                    "terminal_failed_runs": legacy_summary.terminal_failed_runs,
+                    "uncertain_attempts": legacy_summary.uncertain_attempts,
+                },
+            }
+    finally:
+        set_backend_runtime(None)
+        if prev_path is None:
+            os.environ.pop("FITCV_CP_SQLITE_PATH", None)
+        else:
+            os.environ["FITCV_CP_SQLITE_PATH"] = prev_path
+    return results
+
+
+def _benchmark_schema_statements(
+    sqlite_store: Any,
+    *,
+    warmups: int,
+    iterations: int,
+) -> dict[str, Any]:
+    """Measure DDL, pragma, query, and lock statements on routine operations against initialized storage."""
+    from fitcv_cp.backend_runtime import BackendRuntime, set_backend_runtime
+    from fitcv_cp.models import PipelineRun, RunStatus
+    from fitcv_cp.reconciler import QueueProbeResult, reconcile_abandoned_attempts
+    from fitcv_cp.store import ControlPlaneStore
+
+    prev_path = os.environ.get("FITCV_CP_SQLITE_PATH")
+    now = datetime.datetime(2026, 3, 2, 12, 0, 0, tzinfo=datetime.timezone.utc)
+    results: dict[str, Any] = {}
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="fitcv-schema-stmt-bench-") as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            db_path = tmp_path / "schema_stmt_bench.sqlite3"
+            os.environ["FITCV_CP_SQLITE_PATH"] = str(db_path)
+            set_backend_runtime(None)
+            sqlite_store.initialize_control_plane_database(
+                db_path, tmp_path / "missing-profile.yaml"
+            )
+
+            run_id = "schema-bench-run"
+            jobs = _synthetic_jobs(50)
+            sqlite_store.create_run_bundle(
+                PipelineRun(
+                    run_id=run_id,
+                    run_name="Schema Statement Bench",
+                    status=RunStatus.RUNNING,
+                    triggered_by="benchmark",
+                    trigger_source="benchmark",
+                    jobs_path="bench.json",
+                    config_path="bench.yaml",
+                    created_at=now,
+                    started_at=now,
+                    total_jobs=50,
+                ),
+                input_resource={
+                    "original_filename": "jobs.json",
+                    "media_type": "application/json",
+                    "jobs_snapshot_json": json.dumps(jobs),
+                    "jobs_manifest_json": "{}",
+                    "candidate_profile_name": "Bench",
+                    "candidate_profile_json": "{}",
+                },
+                jobs=jobs,
+            )
+            sqlite_store.claim_run_attempt(
+                run_id=run_id,
+                attempt_id="schema-bench-attempt",
+                owner_token="owner-schema-bench",
+                worker_id="worker-schema-1",
+                worker_pid=12345,
+                queue_job_id="rq-schema-bench",
+                lease_seconds=3600,
+                now=now,
+                database_path=db_path,
+            )
+            init_summary = {
+                "total_jobs": 50,
+                "completed_stages": ["screening"],
+                "stage_transition_artifacts": {"stages": {"screening": {"status": "completed"}}},
+                "export_results": [
+                    {
+                        "job_url": jobs[idx]["job_url"],
+                        "pipeline_status": "passed",
+                        "job_outcome": {"job_key": f"input:{idx}", "stage": "screening", "outcome": "passed"},
+                    }
+                    for idx in range(50)
+                ],
+            }
+            sqlite_store.commit_run_lifecycle_transition(
+                run_id,
+                status=RunStatus.RUNNING,
+                snapshot_summary=init_summary,
+                snapshot_stage_delta=False,
+                snapshot_status=RunStatus.RUNNING,
+                snapshot_at=now,
+            )
+
+            stage_fps = [hashlib.sha256(f"schema-fp-{i}".encode("utf-8")).hexdigest() for i in range(10)]
+            stage_entries = [
+                {
+                    "stage_id": "ranking_ai_score",
+                    "input_fingerprint": fp,
+                    "candidate_identity": "cand-schema",
+                    "config_fingerprint": "cfg-schema",
+                    "policy_fingerprint": "pol-schema",
+                    "scope": "succeeded",
+                    "source_run_id": run_id,
+                    "result_status": "valid",
+                    "payload": {"ai_score": 0.8, "score_status": "valid"},
+                }
+                for fp in stage_fps
+            ]
+            store = ControlPlaneStore(
+                backend_runtime=BackendRuntime(backend_type="sqlite", sqlite_path=str(db_path))
+            )
+
+            step_idx = 0
+
+            def op_store_stage() -> None:
+                sqlite_store.store_reusable_stage_entries(stage_entries)
+
+            def op_lookup_stage() -> None:
+                sqlite_store.lookup_reusable_stage_results(
+                    "ranking_ai_score",
+                    stage_fps,
+                    candidate_identity="cand-schema",
+                    config_fingerprint="cfg-schema",
+                    policy_fingerprint="pol-schema",
+                    source_scope="succeeded",
+                    limit=10,
+                )
+
+            def op_lookup_cv() -> None:
+                sqlite_store.lookup_reusable_cv_versions_with_status(
+                    stage_fps,
+                    limit=10,
+                    candidate_identity="cand-schema",
+                    config_fingerprint="cfg-schema",
+                    policy_fingerprint="pol-schema",
+                    source_scope="succeeded_or_checkpointed",
+                    require_identity_match=True,
+                )
+
+            def op_lifecycle_status() -> None:
+                nonlocal step_idx
+                step_idx += 1
+                sqlite_store.commit_run_lifecycle_transition(
+                    run_id,
+                    status=RunStatus.RUNNING,
+                    progress_completed=step_idx % 7,
+                    progress_total=7,
+                    checkpoint={"checkpoint_status": "running", "next_stage": "ranking"},
+                )
+
+            def op_lifecycle_sparse_snapshot() -> None:
+                nonlocal step_idx
+                step_idx += 1
+                outcome = "rejected" if step_idx % 2 == 0 else "passed"
+                sqlite_store.commit_run_lifecycle_transition(
+                    run_id,
+                    status=RunStatus.RUNNING,
+                    snapshot_summary={
+                        "total_jobs": 50,
+                        "completed_stages": ["screening"],
+                        "stage_transition_artifacts": {"stages": {"screening": {"status": "completed"}}},
+                        "export_results": [
+                            {
+                                "job_url": jobs[idx]["job_url"],
+                                "pipeline_status": outcome,
+                                "job_outcome": {
+                                    "job_key": f"input:{idx}",
+                                    "stage": "screening",
+                                    "outcome": outcome,
+                                },
+                            }
+                            for idx in range(5)
+                        ],
+                    },
+                    snapshot_stage_delta=True,
+                    snapshot_status=RunStatus.RUNNING,
+                    snapshot_at=now + datetime.timedelta(seconds=step_idx),
+                )
+
+            def op_update_status() -> None:
+                nonlocal step_idx
+                step_idx += 1
+                sqlite_store.update_run_status(
+                    run_id, RunStatus.RUNNING, progress_completed=step_idx % 7, progress_total=7
+                )
+
+            def op_reconcile() -> None:
+                reconcile_abandoned_attempts(
+                    store,
+                    now=now,
+                    queue_probe=lambda *_a, **_kw: QueueProbeResult("active", "started"),
+                )
+
+            operations = (
+                ("store_reusable_stage_entries", op_store_stage),
+                ("lookup_reusable_stage_results", op_lookup_stage),
+                ("lookup_reusable_cv_versions_with_status", op_lookup_cv),
+                ("commit_run_lifecycle_transition_status", op_lifecycle_status),
+                ("commit_run_lifecycle_transition_sparse_snapshot", op_lifecycle_sparse_snapshot),
+                ("update_run_status", op_update_status),
+                ("reconcile_abandoned_attempts", op_reconcile),
+            )
+            for op_name, op_fn in operations:
+                for _ in range(warmups):
+                    op_fn()
+                samples: list[dict[str, Any]] = []
+                for _ in range(iterations):
+                    with _measure_sqlite(sqlite_store) as m:
+                        op_fn()
+                    samples.append(m)
+                results[op_name] = _summarize_runs(samples)
+    finally:
+        set_backend_runtime(None)
+        if prev_path is None:
+            os.environ.pop("FITCV_CP_SQLITE_PATH", None)
+        else:
+            os.environ["FITCV_CP_SQLITE_PATH"] = prev_path
+    return results
+
+
 class _MockLlmServer(ThreadingHTTPServer):
     def __init__(self, address: tuple[str, int]) -> None:
         super().__init__(address, _MockLlmHandler)
@@ -1474,6 +2991,9 @@ def main() -> None:
             "Polling cadence, end-to-end CV generation, retry behavior, and cold-cache behavior are unavailable in this local seeded benchmark and are not measured.",
             "Ranking reuse invokes the production pipeline fingerprint/evidence collector and indexed mapping on synthetic fixtures; it does not invoke the worker-side precollector, run_pipeline end-to-end, or provider inference.",
             "Snapshot preparation latency is measured through the pure preparation boundary before the first SQLite connection; lock wait and hold are instrumented separately. Concurrent heartbeat activity is a repeated RUNNING status refresh paired with run-detail reads.",
+            "The sparse snapshot density benchmark directly calls commit_run_lifecycle_transition and constructs changed export_results rows itself. The live pipeline stage-progress summary omits export_results, so worker progress callbacks currently use the full-snapshot path; the sparse figures measure storage handling only, not the production worker boundary or end-to-end worker scheduling.",
+            "lookup_reusable_stage_results returns a plain mapping without per-fingerprint hit/miss/unresolved status. Callers must pass a sufficient limit; the post-change fixture completed 1,001- and 2,000-hit requests when the limit matched the requested set, but cap exhaustion is not represented by the API.",
+            "fitcv.pipeline now batches CV reuse resolution through _lookup_reusable_cv_versions_batch before bounded generation scheduling. The benchmark's sequential-versus-batched CV figures exercise the storage lookup harness, not run_pipeline scheduling end-to-end.",
         ],
     }
 
@@ -1581,6 +3101,31 @@ def main() -> None:
                 warmups=args.warmups,
                 iterations=args.iterations,
             )
+            report["storage_reads"]["resumed_ranking_snapshot_coverage"] = _benchmark_resumed_ranking_coverage(
+                sqlite_store,
+                source_run_id=largest_run_id,
+                unique_count=max(120, min(max(run_sizes), 250)),
+                warmups=args.warmups,
+                iterations=args.iterations,
+            )
+            report["storage_reads"]["ranking_identity_cardinality"] = _benchmark_ranking_identity_cardinality(
+                sqlite_store,
+                succeeded_run_id=largest_run_id,
+                running_run_id=seed_info["snapshot_run_id"],
+                warmups=args.warmups,
+                iterations=args.iterations,
+            )
+            report["storage_reads"]["cv_history_variants"] = _benchmark_cv_history_variants(
+                sqlite_store,
+                pdf_blob_bytes=args.pdf_blob_bytes,
+                warmups=args.warmups,
+                iterations=args.iterations,
+            )
+            report["storage_reads"]["reconciliation_event_growth"] = _benchmark_reconciliation_event_growth(
+                sqlite_store,
+                warmups=args.warmups,
+                iterations=args.iterations,
+            )
 
             # 4. Storage writes: update_run_status and persist_pipeline_snapshot
             medium_size = run_sizes[min(1, len(run_sizes) - 1)]
@@ -1646,6 +3191,17 @@ def main() -> None:
                 iterations=args.iterations,
                 concurrent_activity=True,
                 heartbeat_run_id=seed_info["snapshot_run_id"],
+            )
+            report["storage_writes"]["sparse_snapshot_densities"] = _benchmark_true_sparse_snapshot_densities(
+                sqlite_store,
+                run_sizes=run_sizes,
+                warmups=args.warmups,
+                iterations=args.iterations,
+            )
+            report["storage_writes"]["schema_statements"] = _benchmark_schema_statements(
+                sqlite_store,
+                warmups=args.warmups,
+                iterations=args.iterations,
             )
 
         # 5. LLM transport benchmark

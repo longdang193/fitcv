@@ -8747,6 +8747,55 @@ def get_run_retry_state_events(
     ]
 
 
+def get_run_reconciliation_events(
+    run_id: str, *, database_path: Path | None = None
+) -> list[RunEvent]:
+    """Fetch latest event state only for attempts missing normalized rows."""
+    path = database_path or Path(_local_sqlite_path())
+    if not path.exists():
+        return []
+    with _sqlite_connection(path, read_only=True) as conn:
+        rows = conn.execute(
+            """WITH ranked_events AS (
+                   SELECT process_id, event_id, operation, level, message, recorded_at, payload_json,
+                          CASE WHEN operation='run_attempt'
+                               THEN json_extract(payload_json, '$.attempt.attempt_id')
+                               ELSE json_extract(payload_json, '$.attempt_id') END AS attempt_id,
+                          ROW_NUMBER() OVER (
+                              PARTITION BY operation,
+                                  CASE WHEN operation='run_attempt'
+                                       THEN json_extract(payload_json, '$.attempt.attempt_id')
+                                       ELSE json_extract(payload_json, '$.attempt_id') END
+                              ORDER BY recorded_at DESC, event_id DESC
+                          ) AS event_rank
+                   FROM process_events
+                   WHERE process_type='pipeline' AND process_id=?
+                     AND operation IN (
+                         'run_attempt', 'run_attempt_failure_intent', 'run_reconcile_diagnostic'
+                     )
+                     AND json_valid(payload_json)
+               )
+               SELECT e.process_id, e.event_id, e.operation, e.level, e.message,
+                      e.recorded_at, e.payload_json
+               FROM ranked_events AS e
+               WHERE e.event_rank=1 AND e.attempt_id IS NOT NULL
+                 AND NOT EXISTS (
+                     SELECT 1 FROM run_attempts AS a
+                     WHERE a.run_id=? AND a.attempt_id=e.attempt_id
+                 )
+               ORDER BY e.recorded_at DESC, e.event_id DESC""",
+            (run_id, run_id),
+        ).fetchall()
+    return [
+        RunEvent(
+            run_id=str(row[0]), event_id=str(row[1]), stage=str(row[2]),
+            level=str(row[3]), message=str(row[4]),
+            created_at=datetime.datetime.fromisoformat(str(row[5])), payload_json=row[6],
+        )
+        for row in rows
+    ]
+
+
 def _resolve_effective_reuse_scope(
     source_run_status: Any,
     stored_scope: Any,
@@ -9225,11 +9274,9 @@ def store_reusable_stage_entries(
             is not None
         )
         if not has_table:
-            version = int(conn.execute("PRAGMA user_version").fetchone()[0])
-            if version != CONTROL_PLANE_SCHEMA_VERSION:
-                return 0
-            _ensure_stage_reuse_schema_objects(conn)
-        _ensure_run_attempts_table(conn)
+            # Reuse schema objects are installed by startup/migration. Creating
+            # them here adds DDL and writer-lock work to ordinary reuse writes.
+            return 0
         conn.execute("BEGIN IMMEDIATE")
         try:
             conn.executemany(
@@ -9302,7 +9349,9 @@ def lookup_reusable_stage_results(
     db_path = Path(_local_sqlite_path())
     if not db_path.exists():
         return {}
-    resolved_limit = max(1, min(int(limit or 500), 1000))
+    # The requested fingerprint set is the natural bound. A fixed 1,000-row
+    # ceiling silently drops valid identities from larger resumed runs.
+    resolved_limit = max(1, min(int(limit or 500), len(normalized)))
     resolved_batch_size = max(1, min(int(batch_size or DEFAULT_RANKING_REUSE_BATCH_SIZE), 500))
 
     results: dict[str, dict[str, Any]] = {}
@@ -18030,6 +18079,9 @@ def _prepare_pipeline_snapshot(run_id: str, summary: dict[str, Any], snapshot_at
         'stage_block_updates': stage_block_updates,
         'completed_stage_updates': completed_stage_updates,
         'prepared_export_entries': prepared_export_entries,
+        'prepared_export_source_indexes': tuple(
+            sorted({entry[0] for entry in prepared_export_entries})
+        ),
     }
 
 
@@ -18057,6 +18109,10 @@ def persist_pipeline_snapshot(
     stage_block_updates = prepared_snapshot['stage_block_updates']
     completed_stage_updates = prepared_snapshot['completed_stage_updates']
     prepared_export_entries = prepared_snapshot['prepared_export_entries']
+    prepared_export_source_indexes = prepared_snapshot.get(
+        'prepared_export_source_indexes',
+        tuple(sorted({entry[0] for entry in prepared_export_entries})),
+    )
     owns_transaction = _conn is None
     connection_context = (
         nullcontext(_conn)
@@ -18144,10 +18200,28 @@ def persist_pipeline_snapshot(
                     completed_stage_updates,
                 )
 
-            job_rows = conn.execute(
-                "SELECT run_job_id, source_index, current_stage_id FROM run_jobs WHERE run_id=?",
-                (run_id,),
-            ).fetchall()
+            if stage_delta:
+                # Sparse stage snapshots carry only changed input indexes. Resolve
+                # those identities with bounded indexed reads instead of loading
+                # every job in the run into Python.
+                job_rows = []
+                for start in range(0, len(prepared_export_source_indexes), 500):
+                    source_index_batch = prepared_export_source_indexes[start : start + 500]
+                    if not source_index_batch:
+                        continue
+                    placeholders = ",".join("?" for _ in source_index_batch)
+                    job_rows.extend(
+                        conn.execute(
+                            f"SELECT run_job_id, source_index, current_stage_id FROM run_jobs "
+                            f"WHERE run_id=? AND source_index IN ({placeholders})",
+                            (run_id, *source_index_batch),
+                        ).fetchall()
+                    )
+            else:
+                job_rows = conn.execute(
+                    "SELECT run_job_id, source_index, current_stage_id FROM run_jobs WHERE run_id=?",
+                    (run_id,),
+                ).fetchall()
             jobs_by_index = {int(row["source_index"]): str(row["run_job_id"]) for row in job_rows}
             current_stage_by_job_id = {
                 str(row["run_job_id"]): str(row["current_stage_id"] or "") for row in job_rows
@@ -18256,8 +18330,9 @@ def persist_pipeline_snapshot(
                 )
 
             should_update_stage_counts = not stage_delta or bool(affected_result_job_ids)
-            all_result_jobs_changed = bool(jobs_by_index) and (
-                len(affected_result_job_ids) == len(jobs_by_index)
+            run_total_jobs = max(0, int(run_row["total_jobs"] or 0))
+            all_result_jobs_changed = run_total_jobs > 0 and (
+                len(affected_result_job_ids) == run_total_jobs
             )
             result_revision_delta = _refresh_run_job_result_aggregates_in_conn(
                 conn,
@@ -18358,7 +18433,7 @@ def persist_pipeline_snapshot(
                 partial_stages=partial_stage_count,
                 usable_results=usable_results,
             )
-            total_jobs = summary_total_jobs or len(jobs_by_index)
+            total_jobs = summary_total_jobs or int(run_row[1] or 0) or len(jobs_by_index)
             passed_jobs = terminal_counts["passed"]
             if not defer_run_update:
                 conn.execute(

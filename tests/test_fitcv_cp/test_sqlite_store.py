@@ -1572,6 +1572,12 @@ def test_provider_read_getters_do_not_create_missing_state(tmp_path: Path) -> No
 
     statements: list[str] = []
     original_connect = sqlite_store.sqlite3.connect
+    aggregate_refresh_job_ids: list[object] = []
+    original_refresh = sqlite_store._refresh_run_job_result_aggregates_in_conn
+
+    def traced_refresh(conn: sqlite3.Connection, target_run_id: str, **kwargs: object) -> int:
+        aggregate_refresh_job_ids.append(kwargs.get("run_job_ids"))
+        return original_refresh(conn, target_run_id, **kwargs)
 
     def traced_connect(*args, **kwargs):
         connection = original_connect(*args, **kwargs)
@@ -7060,6 +7066,100 @@ def test_stage_delta_falls_back_to_full_reconciliation_and_replay_is_idempotent(
     assert result[1] == repaired_row_revision
     assert aggregate == before
     assert contribution_count == 1
+
+
+def test_sparse_stage_delta_resolves_only_exported_job_indexes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run_id = "run-sparse-stage-delta"
+    _create_normalized_run_with_jobs(
+        run_id,
+        [{"title": f"Analyst {index}", "job_url": f"https://example.com/sparse-{index}"}
+         for index in range(5)],
+    )
+    summary = {
+        "total_jobs": 5,
+        "completed_stages": [],
+        "stage_transition_artifacts": {"stages": {}},
+        "export_results": [{
+            "job_url": "https://example.com/sparse-3",
+            "job_outcome": {
+                "job_key": "input:3",
+                "stage": "ranking",
+                "outcome": "accepted",
+                "reason_code": "eligible",
+            },
+        }],
+    }
+    statements: list[str] = []
+    original_connect = sqlite_store.sqlite3.connect
+    aggregate_refresh_job_ids: list[object] = []
+    original_refresh = sqlite_store._refresh_run_job_result_aggregates_in_conn
+
+    def traced_refresh(conn: sqlite3.Connection, target_run_id: str, **kwargs: object) -> int:
+        aggregate_refresh_job_ids.append(kwargs.get("run_job_ids"))
+        return original_refresh(conn, target_run_id, **kwargs)
+
+    def traced_connect(*args: object, **kwargs: object) -> sqlite3.Connection:
+        conn = original_connect(*args, **kwargs)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(sqlite_store.sqlite3, "connect", traced_connect)
+    monkeypatch.setattr(sqlite_store, "_refresh_run_job_result_aggregates_in_conn", traced_refresh)
+    sqlite_store.persist_pipeline_snapshot(
+        run_id,
+        summary,
+        run_status=RunStatus.RUNNING,
+        snapshot_at=datetime.datetime(2026, 7, 20, 12, tzinfo=datetime.timezone.utc),
+        stage_delta=True,
+    )
+    job_queries = [
+        statement.upper()
+        for statement in statements
+        if "SELECT RUN_JOB_ID, SOURCE_INDEX, CURRENT_STAGE_ID FROM RUN_JOBS" in statement.upper()
+    ]
+    assert len(job_queries) == 1
+    assert "SOURCE_INDEX IN (3)" in job_queries[0]
+    assert len(aggregate_refresh_job_ids) == 1
+    assert aggregate_refresh_job_ids[0] is not None
+    assert len(aggregate_refresh_job_ids[0]) == 1  # type: ignore[arg-type]
+
+
+def test_sparse_stage_delta_without_summary_total_preserves_full_run_total() -> None:
+    run_id = "run-sparse-stage-delta-total"
+    _create_normalized_run_with_jobs(
+        run_id,
+        [{"title": f"Analyst {index}", "job_url": f"https://example.com/total-{index}"}
+         for index in range(5)],
+    )
+    summary = {
+        "completed_stages": [],
+        "stage_transition_artifacts": {"stages": {}},
+        "export_results": [{
+            "job_url": "https://example.com/total-3",
+            "job_outcome": {
+                "job_key": "input:3",
+                "stage": "ranking",
+                "outcome": "accepted",
+                "reason_code": "eligible",
+            },
+        }],
+    }
+
+    sqlite_store.persist_pipeline_snapshot(
+        run_id,
+        summary,
+        run_status=RunStatus.RUNNING,
+        snapshot_at=datetime.datetime(2026, 7, 20, 12, tzinfo=datetime.timezone.utc),
+        stage_delta=True,
+    )
+
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+        persisted_total = conn.execute(
+            "SELECT total_jobs FROM pipeline_runs WHERE run_id=?", (run_id,)
+        ).fetchone()[0]
+    assert persisted_total == 5
 
 
 def test_full_snapshot_cancellation_replay_preserves_result_revision() -> None:

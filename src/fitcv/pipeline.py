@@ -57,9 +57,10 @@ import time
 import uuid
 import datetime
 from pathlib import Path
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from concurrent.futures import ALL_COMPLETED, FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from collections.abc import Iterable, Iterator, Mapping
 from copy import deepcopy
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, Callable, cast
 
@@ -1585,7 +1586,14 @@ def _build_candidate_reuse_identity(
     )
 
 
-def _build_stage_config_fingerprint(config: Mapping[str, Any], *, stage: str) -> str:
+def _build_stage_config_fingerprint(
+    config: Mapping[str, Any],
+    *,
+    stage: str,
+    prompt_meta: Mapping[str, Any] | None = None,
+    prompt_version: str | None = None,
+    enabled_sections: Iterable[str] | None = None,
+) -> str:
     cfg = dict(config or {})
     stage_name = str(stage or "").strip()
     if stage_name == "ranking":
@@ -1611,8 +1619,18 @@ def _build_stage_config_fingerprint(config: Mapping[str, Any], *, stage: str) ->
             cfg,
             default_model=get_cv_generation_model(cfg),
         )
-        prompt_meta = _prompt_runtime_metadata(cfg, stage_id="cv_generation", prompt_key="structured_write")
-        template_path_str = str(prompt_meta.get("template_path") or "").strip()
+        resolved_prompt_meta = (
+            dict(prompt_meta)
+            if prompt_meta is not None
+            else _prompt_runtime_metadata(cfg, stage_id="cv_generation", prompt_key="structured_write")
+        )
+        resolved_prompt_version = (
+            prompt_version if prompt_version is not None else get_cv_generation_prompt_version(cfg)
+        )
+        resolved_enabled_sections = sorted(
+            enabled_sections if enabled_sections is not None else _cv_generation_enabled_sections(cfg)
+        )
+        template_path_str = str(resolved_prompt_meta.get("template_path") or "").strip()
         template_bytes_sha256 = ""
         if template_path_str:
             try:
@@ -1628,13 +1646,13 @@ def _build_stage_config_fingerprint(config: Mapping[str, Any], *, stage: str) ->
                     "base_url": str(routing.get("base_url") or ""),
                     "wire_api": str(routing.get("wire_api") or ""),
                 },
-                "prompt_meta": prompt_meta,
-                "prompt_version": get_cv_generation_prompt_version(cfg),
+                "prompt_meta": resolved_prompt_meta,
+                "prompt_version": resolved_prompt_version,
                 "template_bytes_sha256": template_bytes_sha256,
                 "workflow": workflow_cfg,
                 "composition": dict(cv_cfg.get("composition") or {}),
                 "renderer": dict(cv_cfg.get("renderer") or {}),
-                "enabled_sections": sorted(_cv_generation_enabled_sections(cfg)),
+                "enabled_sections": resolved_enabled_sections,
                 "enrichment_version": str(cfg.get("enrichment_version") or "v1"),
             }
         )
@@ -1678,7 +1696,219 @@ def _resolve_run_reuse_source_scope(stop_after_stage: str | None) -> str:
     return "checkpointed" if stop_after_stage is not None else "succeeded"
 
 
+@dataclass(frozen=True)
+class _PreparedStageReuseContext:
+    """Immutable stage-level reuse identity and scope metadata shared across boundaries."""
+
+    stage: str
+    reuse_stage_id: str
+    enabled: bool
+    source_scope: str
+    allowed_scopes: tuple[str, ...]
+    publish_scope: str
+    candidate_identity: str
+    config_fingerprint: str
+    policy_fingerprint: str
+
+    def expected_key(
+        self,
+        input_fingerprint: str | None,
+        *,
+        scope: str | None = None,
+    ) -> IndexedReuseKey | None:
+        return build_indexed_reuse_key(
+            stage=self.reuse_stage_id,
+            input_fingerprint=input_fingerprint,
+            candidate_identity=self.candidate_identity,
+            config_fingerprint=self.config_fingerprint,
+            policy_fingerprint=self.policy_fingerprint,
+            scope=scope or self.source_scope,
+        )
+
+
+def _prepare_stage_reuse_context(
+    config: Mapping[str, Any],
+    *,
+    stage: str,
+    profile: Mapping[str, Any] | None = None,
+    evidence_projection: Mapping[str, Any] | None = None,
+    candidate_identity: str | None = None,
+    stop_after_stage: str | None = None,
+    prompt_meta: Mapping[str, Any] | None = None,
+    prompt_version: str | None = None,
+    enabled_sections: Iterable[str] | None = None,
+) -> _PreparedStageReuseContext:
+    stage_name = str(stage or "").strip()
+    reuse_stage_id = "ranking_ai_score" if stage_name == "ranking" else stage_name
+    stage_policy = resolve_reuse_stage_policy(dict(config or {}), stage_name)
+    resolved_candidate_identity = (
+        str(candidate_identity).strip()
+        if candidate_identity is not None
+        else _build_candidate_reuse_identity(profile, evidence_projection)
+    )
+    config_fingerprint = _build_stage_config_fingerprint(
+        config,
+        stage=stage_name,
+        prompt_meta=prompt_meta,
+        prompt_version=prompt_version,
+        enabled_sections=enabled_sections,
+    )
+    policy_fingerprint = _build_stage_policy_fingerprint(config, stage=stage_name)
+    source_scope = str(stage_policy.source_scope or "").strip().lower()
+    return _PreparedStageReuseContext(
+        stage=stage_name,
+        reuse_stage_id=reuse_stage_id,
+        enabled=bool(stage_policy.enabled),
+        source_scope=source_scope,
+        allowed_scopes=eligible_source_scopes(source_scope),
+        publish_scope=_resolve_run_reuse_source_scope(stop_after_stage),
+        candidate_identity=resolved_candidate_identity,
+        config_fingerprint=config_fingerprint,
+        policy_fingerprint=policy_fingerprint,
+    )
+
+
+def _lookup_reusable_cv_versions_batch(
+    fingerprints: Iterable[str],
+    *,
+    config: Mapping[str, Any],
+    reuse_context: _PreparedStageReuseContext,
+    page_size: int = 100,
+    max_scan_rows: int | None = None,
+    lookup_fn: Callable[..., Any] | None = None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Resolve a bounded batch of CV generation reuse fingerprints with per-candidate status."""
+    unique_fps = list(
+        dict.fromkeys(
+            fp
+            for fp in (str(item or "").strip() for item in fingerprints)
+            if fp
+        )
+    )
+    default_meta = {
+        "lookup_status": "complete",
+        "source_exhausted": True,
+        "scan_cap_reached": False,
+        "rows_scanned": 0,
+        "pages_scanned": 0,
+    }
+    if not unique_fps:
+        return {}, {}
+    if not reuse_context.candidate_identity or not reuse_context.allowed_scopes:
+        return {}, {fp: dict(default_meta) for fp in unique_fps}
+
+    effective_lookup = lookup_fn or lookup_reusable_cv_versions
+    if getattr(effective_lookup, "__module__", "") != "fitcv.tracker":
+        matches: dict[str, dict[str, Any]] = {}
+        meta_by_fp: dict[str, dict[str, Any]] = {}
+        try:
+            raw_matches = effective_lookup(
+                unique_fps,
+                dict(config),
+                limit=len(unique_fps),
+            )
+            if isinstance(raw_matches, Mapping):
+                for fp in unique_fps:
+                    matched_row = raw_matches.get(fp)
+                    if isinstance(matched_row, Mapping):
+                        matches[fp] = dict(matched_row)
+                    meta_by_fp[fp] = dict(default_meta)
+                return matches, meta_by_fp
+        except Exception as batch_exc:
+            if len(unique_fps) == 1:
+                fp = unique_fps[0]
+                return {}, {
+                    fp: {
+                        **default_meta,
+                        "lookup_status": "error",
+                        "lookup_error": batch_exc,
+                    }
+                }
+        for fp in unique_fps:
+            try:
+                single_res = effective_lookup([fp], dict(config), limit=1)
+                if isinstance(single_res, Mapping) and isinstance(single_res.get(fp), Mapping):
+                    matches[fp] = dict(single_res[fp])
+                meta_by_fp[fp] = dict(default_meta)
+            except Exception as exc:
+                meta_by_fp[fp] = {
+                    **default_meta,
+                    "lookup_status": "error",
+                    "lookup_error": exc,
+                }
+        return matches, meta_by_fp
+
+    from fitcv_cp import sqlite_store as cp_sqlite_store
+
+    matches = {}
+    meta_by_fp = {}
+    max_lookup_chunk = 1000
+    # The legacy scanner's row cap describes work for one requested
+    # fingerprint. A batched scan can spend the cap on unrelated rows before
+    # reaching later fingerprints, and resetting it per storage chunk makes
+    # the total scan unbounded as the request grows. Scan capped requests one
+    # fingerprint at a time.
+    lookup_chunks = (
+        [[fp] for fp in unique_fps]
+        if max_scan_rows is not None
+        else [unique_fps[start : start + max_lookup_chunk]
+              for start in range(0, len(unique_fps), max_lookup_chunk)]
+    )
+    for chunk_fps in lookup_chunks:
+        lookup_result = cp_sqlite_store.lookup_reusable_cv_versions_with_status(
+            chunk_fps,
+            limit=len(chunk_fps),
+            candidate_identity=reuse_context.candidate_identity,
+            config_fingerprint=reuse_context.config_fingerprint,
+            policy_fingerprint=reuse_context.policy_fingerprint,
+            source_scope=reuse_context.source_scope,
+            require_identity_match=True,
+            page_size=page_size,
+            max_scan_rows=max_scan_rows,
+        )
+        raw_matches = lookup_result.get("matches") if isinstance(lookup_result, Mapping) else {}
+        chunk_status = str((lookup_result or {}).get("lookup_status") or "complete")
+        chunk_exhausted = bool((lookup_result or {}).get("source_exhausted"))
+        chunk_cap_reached = bool((lookup_result or {}).get("scan_cap_reached"))
+        rows_scanned = int((lookup_result or {}).get("rows_scanned") or 0)
+        pages_scanned = int((lookup_result or {}).get("pages_scanned") or 0)
+        for fp in chunk_fps:
+            matched_row = raw_matches.get(fp) if isinstance(raw_matches, Mapping) else None
+            if isinstance(matched_row, Mapping):
+                matches[fp] = dict(matched_row)
+                meta_by_fp[fp] = {
+                    "lookup_status": "complete",
+                    "source_exhausted": chunk_exhausted,
+                    "scan_cap_reached": chunk_cap_reached,
+                    "rows_scanned": rows_scanned,
+                    "pages_scanned": pages_scanned,
+                }
+            else:
+                meta_by_fp[fp] = {
+                    "lookup_status": chunk_status,
+                    "source_exhausted": chunk_exhausted,
+                    "scan_cap_reached": chunk_cap_reached,
+                    "rows_scanned": rows_scanned,
+                    "pages_scanned": pages_scanned,
+                }
+    return matches, meta_by_fp
+
+
 DEFAULT_RANKING_REUSE_BATCH_SIZE = 100
+DEFAULT_CV_REUSE_LOOKUP_CACHE_SIZE = 100
+
+
+def _retain_cv_reuse_lookup(
+    cache: dict[str, tuple[dict[str, Any] | None, dict[str, Any]]],
+    fingerprint: str,
+    value: tuple[dict[str, Any] | None, dict[str, Any]],
+    *,
+    limit: int = DEFAULT_CV_REUSE_LOOKUP_CACHE_SIZE,
+) -> None:
+    """Retain recent hydrated CV lookups without growing with run size."""
+    cache[fingerprint] = value
+    while len(cache) > max(1, limit):
+        cache.pop(next(iter(cache)))
 
 
 def _resolve_ranking_reuse_batch_size(config: Mapping[str, Any] | None) -> int:
@@ -1767,32 +1997,56 @@ class _IndexedRankingReuseMapping(Mapping[str, dict[str, Any]]):
         self,
         *,
         snapshot_rows: list[dict[str, Any]] | None,
-        candidate_identity: str,
-        config_fingerprint: str,
-        policy_fingerprint: str,
-        source_scope: str,
+        candidate_identity: str = "",
+        config_fingerprint: str = "",
+        policy_fingerprint: str = "",
+        source_scope: str = "",
         lookup_fn: Callable[..., dict[str, dict[str, Any]]],
         batch_size: int = DEFAULT_RANKING_REUSE_BATCH_SIZE,
+        reuse_context: _PreparedStageReuseContext | None = None,
     ) -> None:
+        self._candidate_identity = str(
+            candidate_identity or (reuse_context.candidate_identity if reuse_context is not None else "") or ""
+        ).strip()
+        self._config_fingerprint = str(
+            config_fingerprint or (reuse_context.config_fingerprint if reuse_context is not None else "") or ""
+        ).strip()
+        self._policy_fingerprint = str(
+            policy_fingerprint or (reuse_context.policy_fingerprint if reuse_context is not None else "") or ""
+        ).strip()
+        self._source_scope = str(
+            source_scope or (reuse_context.source_scope if reuse_context is not None else "") or ""
+        ).strip().lower()
+        self._allowed_scopes = eligible_source_scopes(self._source_scope)
+        self._lookup_fn = lookup_fn
+        self._batch_size = max(1, min(int(batch_size or DEFAULT_RANKING_REUSE_BATCH_SIZE), 500))
+        self._expected_keys: dict[str, IndexedReuseKey | None] = {}
+        self._verified_snapshot_cache: dict[str, dict[str, Any]] = {}
         self._snapshot_by_fp: dict[str, dict[str, Any]] = {}
+        self._indexed_cache: dict[str, dict[str, Any]] = {}
+        self._prefetched_fingerprints: set[str] = set()
+        self._unresolved_fingerprints: set[str] = set()
+        self._supports_batch_size_kwarg = self._lookup_accepts_batch_size(lookup_fn)
+        self._last_lookup_completeness: dict[str, Any] = {
+            "requested": 0,
+            "verified_checkpoint_hits": 0,
+            "indexed_requested": 0,
+            "hit": 0,
+            "miss": 0,
+            "unresolved": 0,
+            "complete": True,
+        }
         for row in list(snapshot_rows or []):
             if not isinstance(row, Mapping):
                 continue
             fp = str(row.get("ai_score_input_fingerprint") or "").strip()
-            payload = row.get("ai_score_row")
-            if not fp or not isinstance(payload, Mapping) or fp in self._snapshot_by_fp:
+            if not fp or fp in self._verified_snapshot_cache:
                 continue
-            self._snapshot_by_fp[fp] = dict(row)
-        self._candidate_identity = str(candidate_identity or "").strip()
-        self._config_fingerprint = str(config_fingerprint or "").strip()
-        self._policy_fingerprint = str(policy_fingerprint or "").strip()
-        self._source_scope = str(source_scope or "").strip().lower()
-        self._allowed_scopes = eligible_source_scopes(self._source_scope)
-        self._lookup_fn = lookup_fn
-        self._batch_size = max(1, min(int(batch_size or DEFAULT_RANKING_REUSE_BATCH_SIZE), 500))
-        self._indexed_cache: dict[str, dict[str, Any]] = {}
-        self._prefetched_fingerprints: set[str] = set()
-        self._supports_batch_size_kwarg = self._lookup_accepts_batch_size(lookup_fn)
+            row_dict = dict(row)
+            verified_payload = self._snapshot_matches(fp, row_dict)
+            if verified_payload is not None:
+                self._verified_snapshot_cache[fp] = verified_payload
+                self._snapshot_by_fp[fp] = row_dict
 
     @staticmethod
     def _lookup_accepts_batch_size(lookup_fn: Callable[..., Any]) -> bool:
@@ -1805,7 +2059,9 @@ class _IndexedRankingReuseMapping(Mapping[str, dict[str, Any]]):
         )
 
     def _expected_key(self, fingerprint: str) -> IndexedReuseKey | None:
-        return build_indexed_reuse_key(
+        if fingerprint in self._expected_keys:
+            return self._expected_keys[fingerprint]
+        key = build_indexed_reuse_key(
             stage="ranking_ai_score",
             input_fingerprint=fingerprint,
             candidate_identity=self._candidate_identity,
@@ -1813,6 +2069,8 @@ class _IndexedRankingReuseMapping(Mapping[str, dict[str, Any]]):
             policy_fingerprint=self._policy_fingerprint,
             scope=self._source_scope,
         )
+        self._expected_keys[fingerprint] = key
+        return key
 
     def _snapshot_matches(self, fingerprint: str, entry: dict[str, Any]) -> dict[str, Any] | None:
         payload = entry.get("ai_score_row")
@@ -1826,23 +2084,44 @@ class _IndexedRankingReuseMapping(Mapping[str, dict[str, Any]]):
         expected = self._expected_key(fingerprint)
         if expected is None or not self._allowed_scopes:
             return None
+        reuse_identity = entry.get("reuse_identity")
+        reuse_meta = dict(reuse_identity) if isinstance(reuse_identity, Mapping) else {}
+        entry_stage = str(
+            entry.get("stage") or entry.get("stage_id") or reuse_meta.get("stage") or ""
+        ).strip()
+        if entry_stage and entry_stage not in {"ranking", "ranking_ai_score"}:
+            return None
+        entry_status = str(entry.get("result_status") or entry.get("status") or "").strip().lower()
+        if entry_status and entry_status != "valid":
+            return None
         entry_candidate = str(
             entry.get("candidate_identity")
             or entry.get("candidate_profile_id")
+            or reuse_meta.get("candidate_identity")
             or ""
         ).strip()
         if entry_candidate and entry_candidate != expected.candidate_identity:
             return None
-        entry_config = str(entry.get("config_fingerprint") or "").strip()
+        entry_config = str(
+            entry.get("config_fingerprint") or reuse_meta.get("config_fingerprint") or ""
+        ).strip()
         if entry_config and entry_config != expected.config_fingerprint:
             return None
-        entry_policy = str(entry.get("policy_fingerprint") or "").strip()
+        entry_policy = str(
+            entry.get("policy_fingerprint") or reuse_meta.get("policy_fingerprint") or ""
+        ).strip()
         if entry_policy and entry_policy != expected.policy_fingerprint:
             return None
-        entry_scope = str(
-            entry.get("scope") or entry.get("source_scope") or entry.get("source_run_status") or ""
+        raw_scope = str(
+            entry.get("scope")
+            or entry.get("source_scope")
+            or reuse_meta.get("scope")
+            or entry.get("source_run_status")
+            or ""
         ).strip().lower()
-        if entry_scope and entry_scope not in self._allowed_scopes:
+        if raw_scope == "awaiting_continue":
+            raw_scope = "checkpointed"
+        if raw_scope and raw_scope not in self._allowed_scopes:
             return None
         return deepcopy(payload)
 
@@ -1853,11 +2132,19 @@ class _IndexedRankingReuseMapping(Mapping[str, dict[str, Any]]):
     ) -> None:
         if not isinstance(indexed_rows, Mapping):
             return
+        rows_map: Mapping[str, Any] = indexed_rows
+        if "matches" in indexed_rows and isinstance(indexed_rows.get("matches"), Mapping):
+            rows_map = cast(Mapping[str, Any], indexed_rows["matches"])
+            unresolved = indexed_rows.get("unresolved_fingerprints")
+            if isinstance(unresolved, Iterable) and not isinstance(unresolved, (str, bytes)):
+                self._unresolved_fingerprints.update(
+                    str(item or "").strip() for item in unresolved if str(item or "").strip()
+                )
         for fp in batch_fps:
             expected = self._expected_key(fp)
             if expected is None:
                 continue
-            matched_entry = indexed_rows.get(fp)
+            matched_entry = rows_map.get(fp)
             if not isinstance(matched_entry, Mapping):
                 continue
             matched, _reason = verify_indexed_reuse_candidate(
@@ -1873,6 +2160,7 @@ class _IndexedRankingReuseMapping(Mapping[str, dict[str, Any]]):
                 and normalize_score_state(payload)["score_status"] == SCORE_STATUS_VALID
             ):
                 self._indexed_cache[fp] = deepcopy(payload)
+                self._unresolved_fingerprints.discard(fp)
 
     def prefetch(self, fingerprints: Iterable[str]) -> dict[str, dict[str, Any]]:
         if not self._allowed_scopes:
@@ -1881,40 +2169,91 @@ class _IndexedRankingReuseMapping(Mapping[str, dict[str, Any]]):
             dict.fromkeys(
                 fp
                 for fp in (str(item or "").strip() for item in fingerprints)
-                if fp and fp not in self._prefetched_fingerprints and self._expected_key(fp) is not None
+                if fp and self._expected_key(fp) is not None
             )
         )
         if not unique_fps:
             return {}
-        if self._supports_batch_size_kwarg:
-            indexed_rows = self._lookup_fn(
-                "ranking_ai_score",
-                unique_fps,
-                candidate_identity=self._candidate_identity,
-                config_fingerprint=self._config_fingerprint,
-                policy_fingerprint=self._policy_fingerprint,
-                source_scope=self._source_scope,
-                allowed_statuses=("valid",),
-                limit=len(unique_fps),
-                batch_size=self._batch_size,
-            )
-            self._record_verified_batch_results(unique_fps, indexed_rows)
-        else:
-            for start in range(0, len(unique_fps), self._batch_size):
-                batch = unique_fps[start : start + self._batch_size]
-                indexed_rows = self._lookup_fn(
-                    "ranking_ai_score",
-                    batch,
-                    candidate_identity=self._candidate_identity,
-                    config_fingerprint=self._config_fingerprint,
-                    policy_fingerprint=self._policy_fingerprint,
-                    source_scope=self._source_scope,
-                    allowed_statuses=("valid",),
-                    limit=len(batch),
-                )
-                self._record_verified_batch_results(batch, indexed_rows)
-        self._prefetched_fingerprints.update(unique_fps)
-        return {fp: self._indexed_cache[fp] for fp in unique_fps if fp in self._indexed_cache}
+        verified_checkpoint_fps: list[str] = []
+        lookup_fps: list[str] = []
+        for fp in unique_fps:
+            if fp in self._verified_snapshot_cache:
+                verified_checkpoint_fps.append(fp)
+                self._prefetched_fingerprints.add(fp)
+            elif fp not in self._prefetched_fingerprints:
+                lookup_fps.append(fp)
+
+        if lookup_fps:
+            # Chunk at <= 1000 so storage calls never truncate at sqlite_store's 1000-row limit clamp.
+            max_lookup_chunk = 1000
+            for chunk_start in range(0, len(lookup_fps), max_lookup_chunk):
+                chunk_fps = lookup_fps[chunk_start : chunk_start + max_lookup_chunk]
+                try:
+                    if self._supports_batch_size_kwarg:
+                        indexed_rows = self._lookup_fn(
+                            "ranking_ai_score",
+                            chunk_fps,
+                            candidate_identity=self._candidate_identity,
+                            config_fingerprint=self._config_fingerprint,
+                            policy_fingerprint=self._policy_fingerprint,
+                            source_scope=self._source_scope,
+                            allowed_statuses=("valid",),
+                            limit=len(chunk_fps),
+                            batch_size=self._batch_size,
+                        )
+                        self._record_verified_batch_results(chunk_fps, indexed_rows)
+                    else:
+                        for start in range(0, len(chunk_fps), self._batch_size):
+                            batch = chunk_fps[start : start + self._batch_size]
+                            indexed_rows = self._lookup_fn(
+                                "ranking_ai_score",
+                                batch,
+                                candidate_identity=self._candidate_identity,
+                                config_fingerprint=self._config_fingerprint,
+                                policy_fingerprint=self._policy_fingerprint,
+                                source_scope=self._source_scope,
+                                allowed_statuses=("valid",),
+                                limit=len(batch),
+                            )
+                            self._record_verified_batch_results(batch, indexed_rows)
+                except Exception:
+                    logger.warning(
+                        "Indexed ranking reuse lookup failed for %d fingerprints; marking unresolved",
+                        len(chunk_fps),
+                        exc_info=True,
+                    )
+                    self._unresolved_fingerprints.update(chunk_fps)
+                self._prefetched_fingerprints.update(chunk_fps)
+
+        hits = 0
+        misses = 0
+        unresolved = 0
+        resolved: dict[str, dict[str, Any]] = {}
+        for fp in unique_fps:
+            verified_snapshot = self._verified_snapshot_cache.get(fp)
+            if verified_snapshot is not None:
+                resolved[fp] = deepcopy(verified_snapshot)
+                hits += 1
+            elif fp in self._indexed_cache:
+                resolved[fp] = deepcopy(self._indexed_cache[fp])
+                hits += 1
+            elif fp in self._unresolved_fingerprints:
+                unresolved += 1
+            else:
+                misses += 1
+        self._last_lookup_completeness = {
+            "requested": len(unique_fps),
+            "verified_checkpoint_hits": len(verified_checkpoint_fps),
+            "indexed_requested": len(lookup_fps),
+            "hit": hits,
+            "miss": misses,
+            "unresolved": unresolved,
+            "complete": unresolved == 0,
+        }
+        return resolved
+
+    def lookup_completeness(self) -> dict[str, Any]:
+        return dict(self._last_lookup_completeness)
 
     def get(self, key: str, default: Any = None) -> Any:
         fingerprint = str(key or "").strip()
@@ -1922,16 +2261,15 @@ class _IndexedRankingReuseMapping(Mapping[str, dict[str, Any]]):
             return default
         if not self._allowed_scopes or self._expected_key(fingerprint) is None:
             return default
+        verified_snapshot = self._verified_snapshot_cache.get(fingerprint)
+        if verified_snapshot is not None:
+            self._prefetched_fingerprints.add(fingerprint)
+            return deepcopy(verified_snapshot)
         if fingerprint not in self._prefetched_fingerprints:
             self.prefetch([fingerprint])
         cached = self._indexed_cache.get(fingerprint)
         if cached is not None:
             return deepcopy(cached)
-        snapshot_entry = self._snapshot_by_fp.get(fingerprint)
-        if snapshot_entry is not None:
-            snapshot_payload = self._snapshot_matches(fingerprint, snapshot_entry)
-            if snapshot_payload is not None:
-                return snapshot_payload
         return default
 
     def __getitem__(self, key: str) -> dict[str, Any]:
@@ -2056,13 +2394,27 @@ def _reuse_anomaly_payload(
 def _build_late_stage_reuse_snapshots(
     *,
     ai_scores: list[dict[str, Any]],
+    candidate_identity: str | None = None,
+    config_fingerprint: str | None = None,
+    policy_fingerprint: str | None = None,
+    scope: str | None = None,
 ) -> dict[str, Any]:
+    identity_meta: dict[str, str] = {}
+    if candidate_identity:
+        identity_meta["candidate_identity"] = str(candidate_identity)
+    if config_fingerprint:
+        identity_meta["config_fingerprint"] = str(config_fingerprint)
+    if policy_fingerprint:
+        identity_meta["policy_fingerprint"] = str(policy_fingerprint)
+    if scope:
+        identity_meta["scope"] = str(scope)
     return {
         "schema_version": "late_stage_reuse_v1",
         "ranking_ai_scores": [
             {
                 "job_url": str(row.get("job_url") or ""),
                 "ai_score_input_fingerprint": str(row.get("ai_score_input_fingerprint") or ""),
+                **identity_meta,
                 "ai_score_row": deepcopy(row),
             }
             for row in ai_scores
@@ -4635,6 +4987,7 @@ def run_pipeline(
     checkpoint_payload: dict[str, Any] | None = None,
     reuse_snapshots: dict[str, Any] | None = None,
     stage_progress_callback: Callable[[dict[str, Any]], None] | None = None,
+    defer_reuse_publication: bool = False,
 ) -> dict[str, Any]:
     """Run the full FitCV candidate pipeline end-to-end.
 
@@ -4969,6 +5322,12 @@ def run_pipeline(
 
         converged_profile = converge_candidate_profile_for_runtime(profile or {})
         evidence_projection = build_evidence_projection(converged_profile)
+        shared_candidate_identity = _build_candidate_reuse_identity(
+            converged_profile or profile,
+            evidence_projection,
+        )
+        ranking_reuse_context: _PreparedStageReuseContext | None = None
+        deferred_ranking_reusable_entries: list[dict[str, Any]] = []
         passed_jobs = list(state["passed_jobs"])
         candidate_filter_rejected_jobs = list(state["candidate_filter_rejected_jobs"])
         passed_job_urls = [extract_job_url(job) for job in passed_jobs if extract_job_url(job)]
@@ -5232,31 +5591,23 @@ def run_pipeline(
 
         if PIPELINE_STAGE_SEQUENCE.index(start_stage) <= PIPELINE_STAGE_SEQUENCE.index("ranking"):
             ranking_concurrency = _ranking_stage_concurrency(config)
-            ranking_reuse_policy = resolve_reuse_stage_policy(config, "ranking")
-            ranking_candidate_identity = _build_candidate_reuse_identity(
-                profile,
-                evidence_projection,
-            )
-            ranking_config_fingerprint = _build_stage_config_fingerprint(
+            ranking_reuse_context = _prepare_stage_reuse_context(
                 config,
                 stage="ranking",
-            )
-            ranking_policy_fingerprint = _build_stage_policy_fingerprint(
-                config,
-                stage="ranking",
+                profile=profile,
+                evidence_projection=evidence_projection,
+                candidate_identity=shared_candidate_identity,
+                stop_after_stage=stop_after_stage,
             )
             ranking_batch_size = _resolve_ranking_reuse_batch_size(config)
             effective_ranking_reuse_index: Mapping[str, dict[str, Any]] = (
                 _IndexedRankingReuseMapping(
                     snapshot_rows=normalized_reuse_snapshots["ranking_ai_scores"],
-                    candidate_identity=ranking_candidate_identity,
-                    config_fingerprint=ranking_config_fingerprint,
-                    policy_fingerprint=ranking_policy_fingerprint,
-                    source_scope=ranking_reuse_policy.source_scope,
+                    reuse_context=ranking_reuse_context,
                     lookup_fn=lookup_reusable_stage_results,
                     batch_size=ranking_batch_size,
                 )
-                if ranking_reuse_policy.enabled
+                if ranking_reuse_context.enabled
                 else {}
             )
             ranking_resolve_routing_callback = resolve_llm_routing
@@ -5324,8 +5675,7 @@ def run_pipeline(
                 or run_job_ids is not None
                 or getattr(store_final_ranking, "__module__", "") == "fitcv.ranking"
             )
-            if should_persist_stage_reuse and ranking_candidate_identity:
-                ranking_scope_tag = _resolve_run_reuse_source_scope(stop_after_stage)
+            if should_persist_stage_reuse and ranking_reuse_context.candidate_identity:
                 reusable_entries: list[dict[str, Any]] = []
                 for row in ai_scores:
                     if str(row.get("ai_score_reuse_status") or "") not in {
@@ -5338,26 +5688,19 @@ def run_pipeline(
                         continue
                     reusable_entries.append(
                         {
-                            "stage_id": "ranking_ai_score",
+                            "stage_id": ranking_reuse_context.reuse_stage_id,
                             "input_fingerprint": fp,
-                            "candidate_identity": ranking_candidate_identity,
-                            "config_fingerprint": ranking_config_fingerprint,
-                            "policy_fingerprint": ranking_policy_fingerprint,
-                            "scope": ranking_scope_tag,
+                            "candidate_identity": ranking_reuse_context.candidate_identity,
+                            "config_fingerprint": ranking_reuse_context.config_fingerprint,
+                            "policy_fingerprint": ranking_reuse_context.policy_fingerprint,
+                            "scope": ranking_reuse_context.publish_scope,
                             "source_run_id": run_id,
                             "result_status": "valid",
                             "payload": row,
                         }
                     )
                 if reusable_entries:
-                    try:
-                        store_reusable_stage_results(reusable_entries)
-                    except Exception:
-                        logger.warning(
-                            "[run_id=%s] Failed to persist indexed ranking reuse entries",
-                            run_id,
-                            exc_info=True,
-                        )
+                    deferred_ranking_reusable_entries = reusable_entries
             reused_ai_count = sum(
                 1
                 for row in ai_scores
@@ -5440,6 +5783,10 @@ def run_pipeline(
                 stage_progress_callback=stage_progress_callback,
             )
             if stage_boundary_result is not None:
+                if defer_reuse_publication and deferred_ranking_reusable_entries:
+                    stage_boundary_result["_deferred_reusable_stage_entries"] = (
+                        deferred_ranking_reusable_entries
+                    )
                 return stage_boundary_result
 
         ai_scores = list(state["ai_scores"])
@@ -5496,26 +5843,31 @@ def run_pipeline(
             configured_cv_generation_concurrency,
             total_candidates,
         )
-        cv_generation_reuse_policy = resolve_reuse_stage_policy(config, "cv_generation")
-        cv_generation_reuse_enabled = bool(cv_generation_reuse_policy.enabled)
         cv_generation_fingerprint_by_index: dict[int, str] = {}
         top_k = int((config.get("pipeline") or {}).get("evidence_top_k") or 8)
         configured_final_top_n = int((config.get("pipeline") or {}).get("final_top_n", 15))
         resolved_evidence_projection = evidence_projection or build_evidence_projection(converged_profile)
-        cv_generation_candidate_identity = _build_candidate_reuse_identity(
-            converged_profile or profile,
-            resolved_evidence_projection,
-        )
-        cv_generation_config_fingerprint = _build_stage_config_fingerprint(
+        cv_reuse_context = _prepare_stage_reuse_context(
             config,
             stage="cv_generation",
+            profile=converged_profile or profile,
+            evidence_projection=resolved_evidence_projection,
+            candidate_identity=(
+                shared_candidate_identity
+                if resolved_evidence_projection is evidence_projection
+                else None
+            ),
+            stop_after_stage=stop_after_stage,
+            prompt_meta=cv_generation_prompt_runtime,
+            prompt_version=cv_prompt_version_value,
+            enabled_sections=enabled_cv_sections,
         )
-        cv_generation_policy_fingerprint = _build_stage_policy_fingerprint(
-            config,
-            stage="cv_generation",
-        )
-        cv_generation_source_scope = _resolve_run_reuse_source_scope(stop_after_stage)
-        cv_generation_allowed_scopes = eligible_source_scopes(cv_generation_reuse_policy.source_scope)
+        cv_generation_reuse_enabled = cv_reuse_context.enabled
+        cv_generation_candidate_identity = cv_reuse_context.candidate_identity
+        cv_generation_config_fingerprint = cv_reuse_context.config_fingerprint
+        cv_generation_policy_fingerprint = cv_reuse_context.policy_fingerprint
+        cv_generation_source_scope = cv_reuse_context.publish_scope
+        cv_generation_allowed_scopes = cv_reuse_context.allowed_scopes
         cv_generation_workflow_settings = dict(((config.get("cv") or {}).get("workflow") or {}))
         cv_generation_force_regenerate = cv_generation_workflow_settings.get("regenerate") is True
 
@@ -5524,14 +5876,7 @@ def run_pipeline(
             *,
             scope: str | None = None,
         ) -> IndexedReuseKey | None:
-            return build_indexed_reuse_key(
-                stage="cv_generation",
-                input_fingerprint=fingerprint,
-                candidate_identity=cv_generation_candidate_identity,
-                config_fingerprint=cv_generation_config_fingerprint,
-                policy_fingerprint=cv_generation_policy_fingerprint,
-                scope=scope or cv_generation_reuse_policy.source_scope,
-            )
+            return cv_reuse_context.expected_key(fingerprint, scope=scope)
 
         cv_generation_reuse_cfg = dict(((config.get("reuse") or {}).get("cv_generation") or {}))
 
@@ -5547,45 +5892,16 @@ def run_pipeline(
         cv_reuse_page_size = _parse_optional_positive_int(cv_generation_reuse_cfg.get("page_size")) or 100
         cv_reuse_max_scan_rows = _parse_optional_positive_int(cv_generation_reuse_cfg.get("max_scan_rows"))
 
-        def _lookup_indexed_reusable_cv_version(
-            fingerprint: str,
-        ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
-            default_meta = {
-                "lookup_status": "complete",
-                "source_exhausted": True,
-                "scan_cap_reached": False,
-            }
-            if not fingerprint or not cv_generation_candidate_identity or not cv_generation_allowed_scopes:
-                return None, default_meta
-            if getattr(lookup_reusable_cv_versions, "__module__", "") != "fitcv.tracker":
-                return (
-                    lookup_reusable_cv_versions(
-                        [fingerprint],
-                        config,
-                        limit=1,
-                    ).get(fingerprint),
-                    default_meta,
-                )
-            from fitcv_cp import sqlite_store as cp_sqlite_store
-
-            lookup_result = cp_sqlite_store.lookup_reusable_cv_versions_with_status(
-                [fingerprint],
-                limit=1,
-                candidate_identity=cv_generation_candidate_identity,
-                config_fingerprint=cv_generation_config_fingerprint,
-                policy_fingerprint=cv_generation_policy_fingerprint,
-                source_scope=cv_generation_reuse_policy.source_scope,
-                require_identity_match=True,
+        def _lookup_indexed_reusable_cv_versions_batch(
+            fingerprints: Iterable[str],
+        ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+            return _lookup_reusable_cv_versions_batch(
+                fingerprints,
+                config=config,
+                reuse_context=cv_reuse_context,
                 page_size=cv_reuse_page_size,
                 max_scan_rows=cv_reuse_max_scan_rows,
             )
-            return lookup_result["matches"].get(fingerprint), {
-                "lookup_status": str(lookup_result.get("lookup_status") or "complete"),
-                "source_exhausted": bool(lookup_result.get("source_exhausted")),
-                "scan_cap_reached": bool(lookup_result.get("scan_cap_reached")),
-                "rows_scanned": int(lookup_result.get("rows_scanned") or 0),
-                "pages_scanned": int(lookup_result.get("pages_scanned") or 0),
-            }
 
         def _detach_stale_reused_source_pdf(
             version_id: str | None,
@@ -6572,11 +6888,15 @@ def run_pipeline(
             content_checksum = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
             stored_pdf_status = str(reusable_record.get("pdf_status") or "").strip().lower()
             stored_pdf_len = reusable_record.get("pdf_content_length")
+            try:
+                stored_pdf_len_int = int(stored_pdf_len) if stored_pdf_len is not None else None
+            except (TypeError, ValueError):
+                stored_pdf_len_int = -1
             stored_pdf_sum = str(reusable_record.get("pdf_content_checksum") or "").strip().lower()
             stored_bytes_ok = (
                 pdf_content is not None
                 and stored_pdf_status != "failed"
-                and (stored_pdf_len is None or int(stored_pdf_len) == len(pdf_content))
+                and (stored_pdf_len_int is None or stored_pdf_len_int == len(pdf_content))
                 and (not stored_pdf_sum or stored_pdf_sum == hashlib.sha256(pdf_content).hexdigest())
             )
             candidate_identities: list[dict[str, Any]] = []
@@ -7325,9 +7645,35 @@ def run_pipeline(
             pending_prep_futures: dict[Future[dict[str, Any]], int] = {}
             prepared_buffer: list[tuple[int, dict[str, Any], dict[str, Any], str]] = []
             pending_gen_futures: dict[Future[dict[str, Any]], int] = {}
+            cv_reuse_lookup_cache: dict[str, tuple[dict[str, Any] | None, dict[str, Any]]] = {}
             completed_gen_count = 0
             heartbeat_count = 0
             heartbeat_started_monotonic = time.monotonic()
+
+            def _record_completed_prep_future(
+                prep_future: Future[dict[str, Any]],
+                prep_index: int,
+            ) -> None:
+                nonlocal ready_count
+                prep_outcome = prep_future.result()
+                if prep_outcome["kind"] == "handoff_failure":
+                    failure = prep_outcome["failure"]
+                    handoff_failures_by_index[prep_index] = {
+                        **failure["job"],
+                        "status": str(failure.get("status") or "generation_failed"),
+                        "error": {"code": failure["code"], "stage": "ranking"},
+                    }
+                else:
+                    ready_count += 1
+                    heapq.heappush(
+                        prepared_buffer,
+                        (
+                            prep_index,
+                            prep_outcome["analysis_record"],
+                            prep_outcome["work_item"],
+                            prep_outcome["reuse_fingerprint"],
+                        ),
+                    )
 
             with (
                 ThreadPoolExecutor(max_workers=prep_concurrency) as prep_executor,
@@ -7343,38 +7689,89 @@ def run_pipeline(
                         if cancellation_check and cancellation_check():
                             raise PipelineCancelled("Cancelled during CV generation")
 
-                        while prepared_buffer and len(pending_gen_futures) < generation_capacity:
+                        available_gen_slots = generation_capacity - len(pending_gen_futures)
+                        if (
+                            prepared_buffer
+                            and available_gen_slots > 1
+                            and len(prepared_buffer) < available_gen_slots
+                            and pending_prep_futures
+                            and cv_generation_reuse_enabled
+                            and not cv_generation_force_regenerate
+                        ):
+                            coalesce_done, _ = wait(
+                                list(pending_prep_futures),
+                                timeout=0.01,
+                                return_when=ALL_COMPLETED,
+                            )
+                            for extra_future in coalesce_done:
+                                if extra_future in pending_prep_futures:
+                                    _record_completed_prep_future(
+                                        extra_future,
+                                        pending_prep_futures.pop(extra_future),
+                                    )
+
+                        admitted_batch: list[tuple[int, dict[str, Any], dict[str, Any], str]] = []
+                        while prepared_buffer and len(admitted_batch) < available_gen_slots:
+                            admitted_batch.append(heapq.heappop(prepared_buffer))
+
+                        if admitted_batch:
                             if cancellation_check and cancellation_check():
                                 raise PipelineCancelled("Cancelled during CV generation")
-                            input_index, analysis_record, work_item, reuse_fingerprint = heapq.heappop(
-                                prepared_buffer
-                            )
-                            if reuse_fingerprint:
-                                cv_generation_fingerprint_by_index[input_index] = reuse_fingerprint
-                            runtime = _begin_cv_generation_item(
-                                input_index, analysis_record, work_item
-                            )
-                            runtime["reuse_fingerprint"] = reuse_fingerprint
-                            generation_runtime_by_index[input_index] = runtime
-                            reusable_record = None
-                            reuse_lookup_meta: dict[str, Any] | None = None
-                            if (
-                                cv_generation_reuse_enabled
-                                and not cv_generation_force_regenerate
-                                and reuse_fingerprint
-                                and work_item.get("preparation_exception") is None
-                            ):
-                                reusable_record, reuse_lookup_meta = _lookup_indexed_reusable_cv_version(
-                                    reuse_fingerprint
+                            if cv_generation_reuse_enabled and not cv_generation_force_regenerate:
+                                batch_fps_to_lookup = list(
+                                    dict.fromkeys(
+                                        reuse_fp
+                                        for _idx, _ar, work_item, reuse_fp in admitted_batch
+                                        if reuse_fp
+                                        and work_item.get("preparation_exception") is None
+                                        and reuse_fp not in cv_reuse_lookup_cache
+                                    )
                                 )
-                            runtime["reuse_lookup_meta"] = reuse_lookup_meta
-                            gen_future = gen_executor.submit(
-                                _compute_for_index,
-                                input_index,
-                                runtime,
-                                reusable_record,
-                            )
-                            pending_gen_futures[gen_future] = input_index
+                                if batch_fps_to_lookup:
+                                    batch_matches, batch_meta = _lookup_indexed_reusable_cv_versions_batch(
+                                        batch_fps_to_lookup
+                                    )
+                                    for fp in batch_fps_to_lookup:
+                                        _retain_cv_reuse_lookup(
+                                            cv_reuse_lookup_cache,
+                                            fp,
+                                            (
+                                                batch_matches.get(fp),
+                                                dict(batch_meta.get(fp) or {"lookup_status": "complete"}),
+                                            ),
+                                        )
+
+                            for input_index, analysis_record, work_item, reuse_fingerprint in admitted_batch:
+                                if reuse_fingerprint:
+                                    cv_generation_fingerprint_by_index[input_index] = reuse_fingerprint
+                                reusable_record = None
+                                reuse_lookup_meta: dict[str, Any] | None = None
+                                if (
+                                    cv_generation_reuse_enabled
+                                    and not cv_generation_force_regenerate
+                                    and reuse_fingerprint
+                                    and work_item.get("preparation_exception") is None
+                                ):
+                                    cached_lookup = cv_reuse_lookup_cache.get(reuse_fingerprint)
+                                    if cached_lookup is not None:
+                                        reusable_record, reuse_lookup_meta = cached_lookup
+                                        lookup_err = (reuse_lookup_meta or {}).get("lookup_error")
+                                        if isinstance(lookup_err, Exception):
+                                            work_item["preparation_exception"] = lookup_err
+                                            reusable_record = None
+                                runtime = _begin_cv_generation_item(
+                                    input_index, analysis_record, work_item
+                                )
+                                runtime["reuse_fingerprint"] = reuse_fingerprint
+                                runtime["reuse_lookup_meta"] = reuse_lookup_meta
+                                generation_runtime_by_index[input_index] = runtime
+                                gen_future = gen_executor.submit(
+                                    _compute_for_index,
+                                    input_index,
+                                    runtime,
+                                    reusable_record,
+                                )
+                                pending_gen_futures[gen_future] = input_index
 
                         while (
                             next_prep_index < total_candidates
@@ -7435,25 +7832,7 @@ def run_pipeline(
                         for future in completed_futures:
                             if future in pending_prep_futures:
                                 input_index = pending_prep_futures.pop(future)
-                                prep_outcome = future.result()
-                                if prep_outcome["kind"] == "handoff_failure":
-                                    failure = prep_outcome["failure"]
-                                    handoff_failures_by_index[input_index] = {
-                                        **failure["job"],
-                                        "status": str(failure.get("status") or "generation_failed"),
-                                        "error": {"code": failure["code"], "stage": "ranking"},
-                                    }
-                                else:
-                                    ready_count += 1
-                                    heapq.heappush(
-                                        prepared_buffer,
-                                        (
-                                            input_index,
-                                            prep_outcome["analysis_record"],
-                                            prep_outcome["work_item"],
-                                            prep_outcome["reuse_fingerprint"],
-                                        ),
-                                    )
+                                _record_completed_prep_future(future, input_index)
                             elif future in pending_gen_futures:
                                 input_index = pending_gen_futures.pop(future)
                                 try:
@@ -7470,6 +7849,9 @@ def run_pipeline(
                                 settled_gen_indices.add(input_index)
                                 generation_runtime_by_index.pop(input_index, None)
                                 cv_generation_fingerprint_by_index.pop(input_index, None)
+
+                        for done_prep in [f for f in list(pending_prep_futures) if f.done()]:
+                            _record_completed_prep_future(done_prep, pending_prep_futures.pop(done_prep))
 
                         _flush_settled_in_order()
                 except BaseException:
@@ -7535,8 +7917,40 @@ def run_pipeline(
             profile=profile,
             config=config,
         )
+        if deferred_ranking_reusable_entries:
+            if defer_reuse_publication:
+                summary["_deferred_reusable_stage_entries"] = deferred_ranking_reusable_entries
+            else:
+                try:
+                    store_reusable_stage_results(deferred_ranking_reusable_entries)
+                except Exception:
+                    logger.warning(
+                        "[run_id=%s] Failed to persist deferred indexed ranking reuse entries",
+                        run_id,
+                        exc_info=True,
+                    )
         late_stage_reuse_snapshots = _build_late_stage_reuse_snapshots(
             ai_scores=ai_scores,
+            candidate_identity=(
+                ranking_reuse_context.candidate_identity
+                if ranking_reuse_context is not None
+                else shared_candidate_identity
+            ),
+            config_fingerprint=(
+                ranking_reuse_context.config_fingerprint
+                if ranking_reuse_context is not None
+                else None
+            ),
+            policy_fingerprint=(
+                ranking_reuse_context.policy_fingerprint
+                if ranking_reuse_context is not None
+                else None
+            ),
+            scope=(
+                ranking_reuse_context.publish_scope
+                if ranking_reuse_context is not None
+                else _resolve_run_reuse_source_scope(stop_after_stage)
+            ),
         )
         summary: dict[str, Any] = {
             "run_id": run_id,

@@ -65,6 +65,7 @@ from fitcv.pipeline import (
     PipelineCancelled,
     is_confirmed_screening_excluded,
     run_pipeline,
+    store_reusable_stage_results,
 )
 from fitcv.ranking_contract import (
     SCORE_STATUS_VALID,
@@ -2424,27 +2425,40 @@ def _resolve_worker_reuse_jobs(
     ai_top_n: int,
 ) -> list[dict[str, Any]]:
     candidate_limit = max(1, int(ai_top_n))
+
+    def bounded_mappings(value: Any) -> list[dict[str, Any]]:
+        copied: list[dict[str, Any]] = []
+        if not isinstance(value, list):
+            return copied
+        for item in value:
+            if not isinstance(item, Mapping):
+                continue
+            copied.append(dict(item))
+            if len(copied) >= candidate_limit:
+                break
+        return copied
+
     if isinstance(checkpoint_payload, Mapping):
         shortlist = checkpoint_payload.get("shortlist")
         if isinstance(shortlist, list) and shortlist:
-            return [dict(item) for item in shortlist if isinstance(item, Mapping)][:candidate_limit]
+            return bounded_mappings(shortlist)
         enriched = checkpoint_payload.get("enriched")
         if isinstance(enriched, list) and enriched:
-            return [dict(item) for item in enriched if isinstance(item, Mapping)][:candidate_limit]
+            return bounded_mappings(enriched)
     try:
         structured = list_run_structured_jobs(run_id)
         if isinstance(structured, list) and structured:
-            return [dict(item) for item in structured if isinstance(item, Mapping)][:candidate_limit]
+            return bounded_mappings(structured)
     except Exception:
         pass
     raw_jobs_json = getattr(run_record, "jobs_input_json", None) if run_record is not None else None
     if isinstance(raw_jobs_json, list) and raw_jobs_json:
-        return [dict(item) for item in raw_jobs_json if isinstance(item, Mapping)][:candidate_limit]
+        return bounded_mappings(raw_jobs_json)
     if isinstance(raw_jobs_json, str) and raw_jobs_json.strip():
         try:
             decoded = json.loads(raw_jobs_json)
             if isinstance(decoded, list) and decoded:
-                return [dict(item) for item in decoded if isinstance(item, Mapping)][:candidate_limit]
+                return bounded_mappings(decoded)
         except Exception:
             pass
     # A path is only a locator, not evidence that these bytes belong to this run.
@@ -3641,6 +3655,51 @@ def _resolve_synonym_proposals_seed_payload_json(
     return latest_payload
 
 
+def _publish_deferred_reuse_entries_after_commit(
+    *,
+    run_id: str,
+    entries: Any,
+    commit_result: Any,
+    expected_status: RunStatus,
+    expected_scope: str,
+    client: Any,
+    lease_controller: _AttemptLeaseController | None,
+) -> None:
+    if (
+        not isinstance(entries, list)
+        or not entries
+        or not isinstance(commit_result, Mapping)
+        or str(commit_result.get("persistence_status") or "") != "persisted"
+    ):
+        return
+    if any(
+        not isinstance(entry, Mapping)
+        or str(entry.get("scope") or "").strip().lower() != expected_scope
+        for entry in entries
+    ):
+        return
+    try:
+        if lease_controller is not None:
+            lease_controller.assert_owned()
+        committed_run = get_run(run_id, client=client)
+        committed_status = getattr(committed_run, "status", None)
+        if str(getattr(committed_status, "value", committed_status) or "") != expected_status.value:
+            return
+        if expected_scope == "checkpointed" and str(
+            getattr(committed_run, "checkpoint_status", "") or ""
+        ) != "awaiting_continue":
+            return
+        if lease_controller is not None:
+            lease_controller.assert_owned()
+        store_reusable_stage_results(entries)
+    except Exception:
+        logger.warning(
+            "[run_id=%s] Failed to publish committed indexed reuse entries",
+            run_id,
+            exc_info=True,
+        )
+
+
 def execute_pipeline_run(
     run_id: str,
     jobs_path: str,
@@ -4040,7 +4099,10 @@ def execute_pipeline_run(
                     checkpoint_payload=checkpoint_payload,
                     reuse_snapshots=compatibility_reuse_snapshots,
                     stage_progress_callback=_stage_progress_callback if run_mode == "run_all" else None,
+                    defer_reuse_publication=True,
                 )
+
+            deferred_reuse_entries = summary.pop("_deferred_reusable_stage_entries", [])
 
             paused_after_stage = str(summary.get("paused_after_stage") or "").strip() or None
             if paused_after_stage is not None and _stage_technical_failure(summary) is not None:
@@ -4090,7 +4152,16 @@ def execute_pipeline_run(
                             ),
                         ),
                     }
-                    commit_run_lifecycle_transition(run_id, **transition)
+                    commit_result = commit_run_lifecycle_transition(run_id, **transition)
+                    _publish_deferred_reuse_entries_after_commit(
+                        run_id=run_id,
+                        entries=deferred_reuse_entries,
+                        commit_result=commit_result,
+                        expected_status=RunStatus.AWAITING_CONTINUE,
+                        expected_scope="checkpointed",
+                        client=client,
+                        lease_controller=lease_controller,
+                    )
                     if lease_controller is not None:
                         lease_controller.release("paused", now=checkpoint_time)
                 except AttemptOwnershipLostError:
@@ -4478,7 +4549,17 @@ def execute_pipeline_run(
                         snapshot_status=terminal_status,
                         snapshot_at=artifact_snapshot_at,
                     )
-                commit_run_lifecycle_transition(run_id, **terminal_transition)
+                commit_result = commit_run_lifecycle_transition(run_id, **terminal_transition)
+                if terminal_status is RunStatus.SUCCEEDED:
+                    _publish_deferred_reuse_entries_after_commit(
+                        run_id=run_id,
+                        entries=deferred_reuse_entries,
+                        commit_result=commit_result,
+                        expected_status=RunStatus.SUCCEEDED,
+                        expected_scope="succeeded",
+                        client=client,
+                        lease_controller=lease_controller,
+                    )
                 if lease_controller is not None:
                     lease_controller.release(str(terminal_status.value), now=finished_at)
                 export_results = list(summary.get("export_results") or [])
