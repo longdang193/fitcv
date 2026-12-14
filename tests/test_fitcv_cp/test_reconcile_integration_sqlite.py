@@ -15,6 +15,7 @@ tags:
 import datetime
 import json
 import tempfile
+import threading
 from pathlib import Path
 from unittest.mock import patch
 
@@ -337,6 +338,186 @@ def test_reconciler_finalizes_persisted_failure_intent_once_after_queue_exit() -
             assert len(terminal_events) == 1
             attempts = list_run_attempts("run-failure-intent", database_path=db_path)
             assert attempts[0]["status"] == "failed"
+
+
+def test_reconciler_sqlite_backoff_preserves_eligibility_and_auto_publishes() -> None:
+    now = datetime.datetime.now(datetime.timezone.utc)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_path = Path(tmpdir) / "fitcv_cp.sqlite3"
+        with patch.dict("os.environ", {"FITCV_CP_SQLITE_PATH": str(db_path)}, clear=False):
+            startup_control_plane_database(db_path, Path(tmpdir) / "missing-profile.yaml")
+            insert_run(
+                PipelineRun(
+                    run_id="r-local-backoff",
+                    status=RunStatus.RUNNING,
+                    triggered_by="admin",
+                    trigger_source="local",
+                    jobs_path="data/jobs.json",
+                    config_path=".env.yaml",
+                    created_at=now - datetime.timedelta(minutes=5),
+                    queue_job_id="stale-rq-job",
+                )
+            )
+            claim_run_attempt(
+                run_id="r-local-backoff",
+                attempt_id="a1",
+                owner_token="tok-1",
+                worker_id="worker-1",
+                worker_pid=999,
+                queue_job_id="stale-rq-job",
+                lease_seconds=1,
+                now=now - datetime.timedelta(seconds=10),
+                database_path=db_path,
+            )
+
+            enqueued = threading.Event()
+            reconcile_done = threading.Event()
+
+            def _fake_enqueue(*_args, **kwargs):
+                enqueued.set()
+                return (kwargs["run_id"], kwargs["queue_job_id"])
+
+            store = ControlPlaneStore()
+            orig_reconcile_cp = store.reconcile_candidate_profile_attempts
+
+            def _track_reconcile_done(*, now):
+                try:
+                    return orig_reconcile_cp(now=now)
+                finally:
+                    if enqueued.is_set():
+                        reconcile_done.set()
+
+            store.reconcile_candidate_profile_attempts = _track_reconcile_done
+            with (
+                patch(
+                    "fitcv_cp.reconciler.get_run_retry_settings",
+                    return_value=RetrySettings(
+                        maximum_attempts=3,
+                        initial_backoff_seconds=1,
+                        lease_seconds=900,
+                        reconciler_interval_seconds=30,
+                        error_detail_limit=2048,
+                    ),
+                ),
+                patch(
+                    "fitcv_cp.reconciler.enqueue_run_with_job_id",
+                    side_effect=_fake_enqueue,
+                ) as enqueue_mock,
+            ):
+                summary = reconcile_abandoned_attempts(
+                    store,
+                    queue_probe=lambda *_args, **_kwargs: QueueProbeResult("missing"),
+                )
+                assert summary.abandoned_attempts == 1
+                assert summary.requeued_attempts == 0
+
+                during_backoff = get_run("r-local-backoff")
+                assert during_backoff is not None
+                assert during_backoff.status is RunStatus.QUEUED
+                assert not (during_backoff.queue_job_id or "").strip()
+
+                assert reconcile_done.wait(timeout=5.0), "deferred retry did not auto-publish after backoff"
+                enqueue_mock.assert_called_once()
+                assert enqueue_mock.call_args.kwargs["queue_job_id"] == "retry-r-local-backoff-a1"
+
+            after_backoff = get_run("r-local-backoff")
+            assert after_backoff is not None
+            assert after_backoff.status is RunStatus.QUEUED
+            assert after_backoff.queue_job_id == "retry-r-local-backoff-a1"
+
+
+def test_reconciler_sqlite_deferred_queued_unbound_attempt_publishes_after_deadline() -> None:
+    now = datetime.datetime.now(datetime.timezone.utc)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_path = Path(tmpdir) / "fitcv_cp.sqlite3"
+        with patch.dict("os.environ", {"FITCV_CP_SQLITE_PATH": str(db_path)}, clear=False):
+            startup_control_plane_database(db_path, Path(tmpdir) / "missing-profile.yaml")
+            insert_run(
+                PipelineRun(
+                    run_id="r-queued-unbound",
+                    status=RunStatus.QUEUED,
+                    triggered_by="admin",
+                    trigger_source="local",
+                    jobs_path="data/jobs.json",
+                    config_path=".env.yaml",
+                    created_at=now - datetime.timedelta(minutes=5),
+                    queue_job_id="",
+                )
+            )
+            append_event(
+                RunEvent(
+                    run_id="r-queued-unbound",
+                    event_id="ev-abandoned-unbound",
+                    stage="run_attempt",
+                    level="warning",
+                    message="abandoned",
+                    created_at=now - datetime.timedelta(seconds=30),
+                    payload_json=json.dumps(
+                        run_attempt_payload_v1(
+                            attempt_id="a-unbound",
+                            status="abandoned",
+                            lease_expires_at=now - datetime.timedelta(seconds=45),
+                        ),
+                        ensure_ascii=False,
+                    ),
+                )
+            )
+            append_event(
+                RunEvent(
+                    run_id="r-queued-unbound",
+                    event_id="ev-deferred-unbound",
+                    stage="run_retry_deferred",
+                    level="info",
+                    message="deferred",
+                    created_at=now,
+                    payload_json=json.dumps(
+                        {
+                            "attempt_id": "a-unbound",
+                            "not_before": (now + datetime.timedelta(seconds=10)).isoformat(),
+                        },
+                        ensure_ascii=False,
+                    ),
+                )
+            )
+
+            store = ControlPlaneStore()
+            with (
+                patch(
+                    "fitcv_cp.reconciler.get_run_retry_settings",
+                    return_value=RetrySettings(
+                        maximum_attempts=3,
+                        initial_backoff_seconds=10,
+                        lease_seconds=900,
+                        reconciler_interval_seconds=30,
+                        error_detail_limit=2048,
+                    ),
+                ),
+                patch(
+                    "fitcv_cp.reconciler.enqueue_run_with_job_id",
+                    return_value=("r-queued-unbound", "retry-r-queued-unbound-a-unbound"),
+                ) as enqueue_mock,
+            ):
+                before = reconcile_abandoned_attempts(
+                    store,
+                    now=now + datetime.timedelta(seconds=5),
+                    queue_probe=lambda *_args, **_kwargs: QueueProbeResult("missing"),
+                )
+                assert before.requeued_attempts == 0
+                enqueue_mock.assert_not_called()
+
+                after = reconcile_abandoned_attempts(
+                    store,
+                    now=now + datetime.timedelta(seconds=10),
+                    queue_probe=lambda *_args, **_kwargs: QueueProbeResult("missing"),
+                )
+                assert after.requeued_attempts == 1
+                enqueue_mock.assert_called_once()
+                assert enqueue_mock.call_args.kwargs["queue_job_id"] == "retry-r-queued-unbound-a-unbound"
+
+            refreshed = get_run("r-queued-unbound")
+            assert refreshed is not None
+            assert refreshed.status is RunStatus.QUEUED
+            assert refreshed.queue_job_id == "retry-r-queued-unbound-a-unbound"
 
 
 
