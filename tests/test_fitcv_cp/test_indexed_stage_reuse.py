@@ -19,6 +19,9 @@ def _configure_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     profile_path.write_text("name: Test Candidate\n", encoding="utf-8")
     monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(db_path))
     monkeypatch.setenv("FITCV_CANDIDATE_PROFILE_PATH", str(profile_path))
+    # A previous test may have configured a process-wide runtime whose SQLite
+    # path takes precedence over FITCV_CP_SQLITE_PATH.
+    monkeypatch.setattr(sqlite_store, "get_backend_runtime", lambda: None)
     sqlite_store.initialize_control_plane_database(db_path, profile_path)
     return db_path
 

@@ -9,10 +9,18 @@ from fitcv.job_sources import JobSourceError, build_scanner_request
 from fitcv_cp import scan_worker, sqlite_store
 
 
+def _initialize_test_database(database_path: Path, tmp_path: Path) -> None:
+    sqlite_store.initialize_control_plane_database(
+        database_path,
+        tmp_path / "candidate-profile.yaml",
+    )
+
+
 def test_execute_scan_claims_and_commits_canonical_output(monkeypatch, tmp_path: Path) -> None:
     database_path = tmp_path / "scan-worker.sqlite3"
     monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(database_path))
     monkeypatch.setattr(sqlite_store, "get_backend_runtime", lambda: None)
+    _initialize_test_database(database_path, tmp_path)
     company = sqlite_store.create_tracked_company(
         company_name="Acme", careers_url="https://acme.jobs.personio.de/",
         provider_id="personio", provider_label="Personio", database_path=database_path,
@@ -38,6 +46,7 @@ def test_execute_scan_applies_whole_word_include_and_exclude_title_filters(monke
     database_path = tmp_path / "scan-worker-title-filter.sqlite3"
     monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(database_path))
     monkeypatch.setattr(sqlite_store, "get_backend_runtime", lambda: None)
+    _initialize_test_database(database_path, tmp_path)
     company = sqlite_store.create_tracked_company(
         company_name="Acme", careers_url="https://acme.jobs.personio.de/",
         provider_id="personio", provider_label="Personio", database_path=database_path,
@@ -83,6 +92,7 @@ def test_execute_scan_applies_global_cap_to_provider_requests(monkeypatch, tmp_p
     database_path = tmp_path / "scan-worker-cap.sqlite3"
     monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(database_path))
     monkeypatch.setattr(sqlite_store, "get_backend_runtime", lambda: None)
+    _initialize_test_database(database_path, tmp_path)
     companies = [
         sqlite_store.create_tracked_company(
             company_name=f"Acme {index}",
@@ -133,6 +143,7 @@ def test_execute_scan_cancels_after_provider_result_without_output(monkeypatch, 
     database_path = tmp_path / "scan-worker-cancel.sqlite3"
     monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(database_path))
     monkeypatch.setattr(sqlite_store, "get_backend_runtime", lambda: None)
+    _initialize_test_database(database_path, tmp_path)
     company = sqlite_store.create_tracked_company(
         company_name="Acme",
         careers_url="https://acme.jobs.personio.de/",
@@ -181,6 +192,7 @@ def test_execute_scan_uses_immutable_snapshot_config_after_registry_mutation(mon
     database_path = tmp_path / "scan-worker-snapshot.sqlite3"
     monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(database_path))
     monkeypatch.setattr(sqlite_store, "get_backend_runtime", lambda: None)
+    _initialize_test_database(database_path, tmp_path)
     company = sqlite_store.create_tracked_company(
         company_name="Acme",
         careers_url="https://acme.jobs.personio.de/",
@@ -276,6 +288,7 @@ def test_execute_scan_provider_failure_has_no_output_success_row(monkeypatch, tm
     database_path = tmp_path / "scan-worker-failure.sqlite3"
     monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(database_path))
     monkeypatch.setattr(sqlite_store, "get_backend_runtime", lambda: None)
+    _initialize_test_database(database_path, tmp_path)
     company = sqlite_store.create_tracked_company(
         company_name="Acme",
         careers_url="https://acme.jobs.personio.de/",

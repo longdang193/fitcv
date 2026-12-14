@@ -655,6 +655,10 @@ def test_store_filter_results_integration(
     from fitcv_cp.models import PipelineRun, RunStatus
 
     monkeypatch.setattr(sqlite_store, "get_backend_runtime", lambda: None)
+    sqlite_store.initialize_control_plane_database(
+        tmp_path / "fitcv_cp.sqlite3",
+        tmp_path / "candidate-profile.yaml",
+    )
     sqlite_store.create_run_bundle(
         PipelineRun(
             run_id="run-integration-test",
@@ -693,6 +697,10 @@ def test_store_filter_results_persists_sqlite_rows(monkeypatch: pytest.MonkeyPat
     from fitcv_cp.models import PipelineRun, RunStatus
 
     monkeypatch.setattr(sqlite_store, "get_backend_runtime", lambda: None)
+    sqlite_store.initialize_control_plane_database(
+        tmp_path / "fitcv_cp.sqlite3",
+        tmp_path / "candidate-profile.yaml",
+    )
 
     sqlite_store.create_run_bundle(
         PipelineRun(
