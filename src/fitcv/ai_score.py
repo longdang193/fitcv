@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from fitcv.config import (
+    DEFAULT_RANKING_REQUEST_MAX_CHARS,
     get_prompt_replacement,
     get_prompt_replacement_metadata,
     get_ranking_ai_score_model,
@@ -71,13 +72,26 @@ from fitcv.ranking_contract import (
 logger = logging.getLogger(__name__)
 
 RANKING_INPUT_CONTRACT_VERSION = "ranking_input_v3"
-RANKING_REQUEST_MAX_CHARS = 25_000
+RANKING_REQUEST_MAX_CHARS = DEFAULT_RANKING_REQUEST_MAX_CHARS
 RANKING_RAW_JD_MAX_CHARS = 10_000
 RANKING_TERM_MAX_CHARS = 160
 RANKING_EVIDENCE_TEXT_MAX_CHARS = 400
 RANKING_MAX_SKILLS = 8
 RANKING_MAX_REQUIREMENT_IDS = 32
 _RESOLVED_RANKING_REQUEST_KEY = "_resolved_ranking_request"
+
+
+def _ranking_request_max_chars(config: dict[str, Any] | None) -> int:
+    raw_value = ((config or {}).get("pipeline") or {}).get("ranking_request_max_chars")
+    if raw_value is None:
+        return RANKING_REQUEST_MAX_CHARS
+    if isinstance(raw_value, bool):
+        return RANKING_REQUEST_MAX_CHARS
+    try:
+        value = int(raw_value)
+    except (TypeError, ValueError, OverflowError):
+        return RANKING_REQUEST_MAX_CHARS
+    return value if value > 0 else RANKING_REQUEST_MAX_CHARS
 
 
 class RankingInputBudgetExceeded(ValueError):
@@ -250,6 +264,7 @@ def build_ai_score_contract_fingerprint(
             route = None
     payload = {
         "ai_score_model": get_ranking_ai_score_model(config),
+        "ranking_request_max_chars": _ranking_request_max_chars(config),
         "route": {
             key: getattr(route, key, None)
             for key in ("provider", "base_url", "wire_api", "model", "timeout_seconds", "temperature", "configuration_revision", "model_record_id")
@@ -299,6 +314,7 @@ def build_ai_score_input_fingerprint(
                 "prompt_truncated",
                 "prompt_truncation_steps",
                 "visibility_manifest",
+                "request_max_chars",
                 "fingerprint",
             )
         }
@@ -321,6 +337,7 @@ def build_ranking_request(
     from fitcv.embeddings import build_job_summary_text
 
     source = ranking_input or {}
+    request_max_chars = _ranking_request_max_chars(config)
     def _structured_payload(value: Any) -> dict[str, Any] | None:
         try:
             parsed = json.loads(str(value or ""))
@@ -545,9 +562,9 @@ def build_ranking_request(
     def serialized_request_size(prompt_value: str) -> int:
         return len(json.dumps({**base_request_payload, "prompt": prompt_value}, ensure_ascii=False))
 
-    if serialized_request_size("") > RANKING_REQUEST_MAX_CHARS:
+    if serialized_request_size("") > request_max_chars:
         raise RankingInputBudgetExceeded(
-            f"ranking request mandatory contract exceeds {RANKING_REQUEST_MAX_CHARS:,} characters"
+            f"ranking request mandatory contract exceeds {request_max_chars:,} characters"
         )
     truncation_steps: list[str] = []
     if candidate_summary_truncated:
@@ -591,16 +608,16 @@ def build_ranking_request(
             return prompt_by_evidence_count[evidence_count]
 
         floor_prompt = prompt_for_count(0)
-        if serialized_request_size(floor_prompt) > RANKING_REQUEST_MAX_CHARS:
+        if serialized_request_size(floor_prompt) > request_max_chars:
             continue
         full_count = len(selected_evidence)
-        if serialized_request_size(prompt_for_count(full_count)) <= RANKING_REQUEST_MAX_CHARS:
+        if serialized_request_size(prompt_for_count(full_count)) <= request_max_chars:
             chosen_count = full_count
         else:
             low, high = 0, full_count
             while low < high:
                 middle = (low + high + 1) // 2
-                if serialized_request_size(prompt_for_count(middle)) <= RANKING_REQUEST_MAX_CHARS:
+                if serialized_request_size(prompt_for_count(middle)) <= request_max_chars:
                     low = middle
                 else:
                     high = middle - 1
@@ -626,7 +643,7 @@ def build_ranking_request(
             },
         }
         raise RankingInputBudgetExceeded(
-            f"ranking request mandatory contract exceeds {RANKING_REQUEST_MAX_CHARS:,} characters",
+            f"ranking request mandatory contract exceeds {request_max_chars:,} characters",
             visibility_manifest=visibility_manifest,
         )
     request = LlmTaskRequest(routing_part="ranking_ai_score", prompt=prompt, response_mode="json_object")
@@ -644,6 +661,7 @@ def build_ranking_request(
         "request": request,
         "route": route,
         "request_payload": request_payload,
+        "request_max_chars": request_max_chars,
         "route_payload": route_payload,
         "bounded_ranking_input": bounded_ranking_input,
         "canonical_checksums": dict((source.get("contract_metadata") or {}).get("canonical_checksums") or {}),
@@ -793,8 +811,8 @@ def build_ranking_input_diagnostics(
             for value in dict(metadata.get("mandatory_omissions") or {}).values()
         ),
         "request_char_count": serialized_request,
-        "request_max_chars": RANKING_REQUEST_MAX_CHARS,
-        "request_within_budget": serialized_request is None or serialized_request <= RANKING_REQUEST_MAX_CHARS,
+        "request_max_chars": int((request_record or {}).get("request_max_chars") or RANKING_REQUEST_MAX_CHARS),
+        "request_within_budget": serialized_request is None or serialized_request <= int((request_record or {}).get("request_max_chars") or RANKING_REQUEST_MAX_CHARS),
         "prompt_truncated": bool((request_record or {}).get("prompt_truncated")),
         "prompt_truncation_steps": list((request_record or {}).get("prompt_truncation_steps") or []),
         "visibility_manifest": dict((request_record or {}).get("visibility_manifest") or {}),
@@ -1266,7 +1284,7 @@ def build_ranking_job_input(
             ensure_ascii=False,
         )
     )
-    evidence_character_budget = max(0, RANKING_REQUEST_MAX_CHARS - empty_request_size)
+    evidence_character_budget = max(0, _ranking_request_max_chars(config) - empty_request_size)
     projected_evidence = select_ranking_evidence(
         canonical_evidence_pool,
         job,
@@ -1732,7 +1750,7 @@ def run_ai_scoring(
                 "ranking_input_diagnostics": {
                     "contract_version": RANKING_INPUT_CONTRACT_VERSION,
                     "request_within_budget": False,
-                    "request_max_chars": RANKING_REQUEST_MAX_CHARS,
+                    "request_max_chars": _ranking_request_max_chars(config),
                     "prompt_truncated": True,
                     "prompt_truncation_steps": ["mandatory_core_did_not_fit"],
                     "mandatory_omissions": dict(exc.visibility_manifest.get("mandatory_omissions") or {}),

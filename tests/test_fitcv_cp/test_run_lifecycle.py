@@ -74,6 +74,10 @@ def test_terminal_run_decision_preserves_partial_results() -> None:
         unresolved_jobs=0, partial_stages=0, usable_results=3,
     ) == (RunStatus.SUCCEEDED, False, "succeeded")
     assert run_lifecycle.decide_terminal_run(
+        orchestration_completed=True, cancelled=False, required_failure=False,
+        unresolved_jobs=0, partial_stages=1, usable_results=3,
+    ) == (RunStatus.SUCCEEDED, True, "partial_completion")
+    assert run_lifecycle.decide_terminal_run(
         orchestration_completed=False, cancelled=False, required_failure=True,
         unresolved_jobs=0, partial_stages=0, usable_results=2,
     ) == (RunStatus.FAILED, True, "partial_completion")

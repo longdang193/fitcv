@@ -210,6 +210,7 @@ export const PIPELINE_SECTIONS: PipelineSectionDef[] = [
     ownedKeys: [
       "pipeline.ai_score_top_n",
       "pipeline.final_top_n",
+      "pipeline.ranking_request_max_chars",
       "ranking_policy.declared_preference_component_weights.domain",
       "ranking_policy.declared_preference_component_weights.role_family",
       "ranking_policy.declared_preference_component_weights.work_mode",
@@ -239,6 +240,22 @@ export const PIPELINE_SECTIONS: PipelineSectionDef[] = [
             max: 100,
             step: 1,
             defaultValue: 15,
+          },
+        ],
+      },
+      {
+        title: "Request Budget",
+        fields: [
+          {
+            key: "pipeline.ranking_request_max_chars",
+            label: "Ranking Request Character Budget",
+            description: "Maximum serialized character budget for each AI ranking request before optional evidence is trimmed.",
+            type: "number",
+            min: 1000,
+            max: 500000,
+            step: 1,
+            integer: true,
+            defaultValue: 25000,
           },
         ],
       },

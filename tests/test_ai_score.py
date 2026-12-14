@@ -967,6 +967,32 @@ def test_ranking_request_rejects_prompt_exceeding_25000_char_contract(
         )
 
 
+def test_ranking_request_uses_configured_character_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    route = SimpleNamespace(
+        provider="openai_compatible", base_url="https://provider.example/v1", wire_api="responses",
+        model="test-model", timeout_seconds=12.0, request_start_interval_secs=0.0,
+        auth_mode="env", temperature=0.0, model_record_id="model-record", configuration_revision="configuration",
+    )
+    monkeypatch.setattr(ai_score_module, "build_scoring_prompt", lambda *args, **kwargs: "x" * 25_001)
+
+    request = build_ranking_request(
+        {},
+        "candidate",
+        [],
+        {"pipeline": {"ranking_request_max_chars": 26_000}},
+        ranking_input={"job_requirements": "job", "candidate_summary": "candidate", "candidate_evidence": []},
+        resolved_route=route,
+    )
+
+    assert request["request_max_chars"] == 26_000
+    assert len(json.dumps(request["request_payload"], ensure_ascii=False)) <= 26_000
+    assert build_ai_score_contract_fingerprint({})["fingerprint"] != build_ai_score_contract_fingerprint(
+        {"pipeline": {"ranking_request_max_chars": 26_000}}
+    )["fingerprint"]
+
+
 def test_ranking_request_resolves_custom_prompt_once_across_budget_retries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

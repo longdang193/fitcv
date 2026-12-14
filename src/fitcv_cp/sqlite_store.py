@@ -14333,13 +14333,26 @@ def _cv_outcome_totals_sql(
                    AND v.content_checksum IS NOT NULL
                ) AS has_usable_cv,
                (
-                 r_gen.run_job_id IS NULL
-                 AND r_ana.run_job_id IS NULL
-                 AND EXISTS (
-                   SELECT 1 FROM run_job_stage_results r_nr
-                   WHERE r_nr.run_job_id = j.run_job_id
-                     AND r_nr.stage_id IN ('shortlisting', 'ranking')
-                     AND r_nr.status = 'skipped'
+                 (
+                   r_gen.run_job_id IS NULL
+                   AND r_ana.run_job_id IS NULL
+                   AND EXISTS (
+                     SELECT 1 FROM run_job_stage_results r_nr
+                     WHERE r_nr.run_job_id = j.run_job_id
+                       AND r_nr.stage_id IN ('shortlisting', 'ranking')
+                       AND r_nr.status = 'skipped'
+                   )
+                 )
+                 OR (
+                   r_gen.status = 'pending'
+                   AND (r_ana.run_job_id IS NULL OR r_ana.status = 'pending')
+                   AND latest_cv.run_job_id IS NULL
+                   AND EXISTS (
+                     SELECT 1 FROM run_job_stage_results r_prev
+                     WHERE r_prev.run_job_id = j.run_job_id
+                       AND r_prev.stage_id IN ('screening', 'shortlisting', 'ranking')
+                       AND r_prev.status IN ('rejected', 'blocked', 'failed', 'skipped')
+                   )
                  )
                ) AS cv_not_reached,
                COALESCE(latest_cv.generation_status, '') AS generation_status,
@@ -15295,14 +15308,29 @@ def _cv_outcome_totals(
             evidence=evidence,
             usable_cv_job_ids=usable_cv_job_ids,
         )
-        cv_not_reached = generation is None and analysis is None and any(
-            stage_id in {"shortlisting", "ranking"}
-            and str(stage_row["status"]) == JobStageStatus.SKIPPED.value
-            for stage_id, stage_row in stages.items()
-        )
         cv_row = latest_cv.get(job_id)
         generation_status = str(cv_row["generation_status"] or "") if cv_row is not None else ""
         pdf_status = str(cv_row["pdf_status"] or "") if cv_row is not None else ""
+        prior_stage_did_not_pass = any(
+            stage_id in {"screening", "shortlisting", "ranking"}
+            and str(stage_row["status"]) in {"rejected", "blocked", "failed", "skipped"}
+            for stage_id, stage_row in stages.items()
+        )
+        cv_not_reached = (
+            generation is None
+            and analysis is None
+            and any(
+                stage_id in {"shortlisting", "ranking"}
+                and str(stage_row["status"]) == JobStageStatus.SKIPPED.value
+                for stage_id, stage_row in stages.items()
+            )
+        ) or (
+            generation is not None
+            and str(generation["status"]) == JobStageStatus.PENDING.value
+            and (analysis is None or str(analysis["status"]) == JobStageStatus.PENDING.value)
+            and cv_row is None
+            and prior_stage_did_not_pass
+        )
         review_required = result_status == JobStageStatus.REVIEW_REQUIRED.value or generation_status == "review_required"
         is_failed = result_status in {"failed", "rejected", "blocked"} or generation_status in {
             "generation_failed", "validation_failed", "persistence_failed",

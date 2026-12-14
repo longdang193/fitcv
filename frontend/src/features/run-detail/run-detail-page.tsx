@@ -2433,9 +2433,6 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
                   }
                   label={cvStageProjection.display_label || cvStageProjection.label}
                 />
-                <span className="cv-stage-run-status" data-run-status={run.backend_status}>
-                  Run: {runStatusLabel}
-                </span>
                 {cvStageProjection.detail && (
                   <span className="cv-stage-summary-detail">{cvStageProjection.detail}</span>
                 )}

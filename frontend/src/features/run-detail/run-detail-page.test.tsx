@@ -3998,8 +3998,8 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
       });
       await flushMountedPromises();
 
-      // Independent Run status visible in CV Generation summary alongside content quality and PDF status
-      expect(container.querySelector('[data-run-status="succeeded"]')?.textContent).toBe("Run: Succeeded");
+      // Run status is already visible in Run Overview and is not repeated in the CV summary.
+      expect(container.querySelector(".cv-stage-run-status")).toBeNull();
       expect(container.querySelector(".cv-stage-summary-counts")?.textContent).not.toContain("PDF unavailable");
 
       // Legacy pdf_failed row with download_pdf=true shows PDF ready & enabled download button
