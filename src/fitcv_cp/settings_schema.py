@@ -18,7 +18,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from fitcv.config import load_config
+from fitcv.config import DEFAULT_RANKING_REQUEST_MAX_CHARS, load_config
 from fitcv.cv_presets import SUPPORTED_PRESETS
 from fitcv.rule_filter import DEFAULT_SELECTED_RULE_FILTERS, RULE_FILTER_SIGNALS
 
@@ -169,6 +169,18 @@ SETTINGS_SCHEMA: list[dict[str, Any]] = [
         "description": "Higher values improve semantic coverage, but they increase LLM reranking time and cost.",
         "group": "retrieval",
         "config_path": ["pipeline", "ai_score_top_n"],
+    },
+    {
+        "key": "pipeline.ranking_request_max_chars",
+        "type": "int",
+        "default": DEFAULT_RANKING_REQUEST_MAX_CHARS,
+        "min": 1_000,
+        "max": 500_000,
+        "label": "Ranking Request Character Budget",
+        "description": "Maximum serialized character budget for each AI ranking request before optional evidence is trimmed. Increase this only when your ranking provider supports larger inputs.",
+        "group": "retrieval",
+        "config_path": ["pipeline", "ranking_request_max_chars"],
+        "stage": "ranking",
     },
     {
         "key": "pipeline.final_top_n",
@@ -1688,7 +1700,14 @@ def settings_native_input_attrs(key: str) -> dict[str, str]:
     entry = _ALL_SCHEMA_BY_KEY[key]
     entry_type = str(entry.get("type") or "")
     if entry_type == "int":
-        return {"min": "1", "step": "1"}
+        attrs = {
+            name: str(entry[name])
+            for name in ("min", "max", "step")
+            if name in entry
+        }
+        attrs.setdefault("min", "1")
+        attrs.setdefault("step", "1")
+        return attrs
     if entry_type != "float":
         return {}
     if any(name in entry for name in ("min", "max", "step")):
@@ -1710,14 +1729,12 @@ def coerce_value(key: str, raw: Any) -> int | float | str | bool | list[str]:
     """Cast raw value (string or numeric) to the type declared in the schema."""
     entry = _ALL_SCHEMA_BY_KEY[key]  # raises KeyError for unknown keys
     if entry["type"] == "int":
-        if key == "cv.workflow.max_rounds":
-            if isinstance(raw, bool) or isinstance(raw, float) and not raw.is_integer():
-                raise ValueError(f"{key} must be a positive integer")
-            try:
-                return int(raw)
-            except (TypeError, ValueError) as exc:
-                raise ValueError(f"{key} must be a positive integer") from exc
-        return int(raw)
+        if isinstance(raw, bool) or isinstance(raw, float) and not raw.is_integer():
+            raise ValueError(f"{key} must be a positive integer")
+        try:
+            return int(raw)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"{key} must be a positive integer") from exc
     elif entry["type"] == "float":
         return float(raw)
     elif entry["type"] == "str":
@@ -1755,6 +1772,12 @@ def validate_settings(settings: dict[str, Any]) -> None:
         if entry["type"] == "int":
             if not isinstance(value, int) or value < 1:
                 raise ValidationError(f"{key} must be an integer >= 1, got {value!r}")
+            minimum = entry.get("min")
+            maximum = entry.get("max")
+            if (minimum is not None and value < int(minimum)) or (
+                maximum is not None and value > int(maximum)
+            ):
+                raise ValidationError(f"{key} must be in range [{minimum}, {maximum}], got {value!r}")
         elif entry["type"] == "float":
             fval = float(value)
             if not math.isfinite(fval):
@@ -2033,6 +2056,9 @@ def pipeline_settings_projection(
                 {"title": "Candidate Scope", "rows": [
                     row("pipeline.ai_score_top_n", kind="mirror", owner_page="overview"),
                     row("pipeline.final_top_n", kind="mirror", owner_page="overview"),
+                ]},
+                {"title": "Request Budget", "rows": [
+                    row("pipeline.ranking_request_max_chars"),
                 ]},
                 {"title": "Scoring", "rows": [managed(
                     "factor-weights",

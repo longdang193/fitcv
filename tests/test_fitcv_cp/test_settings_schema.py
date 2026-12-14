@@ -34,6 +34,7 @@ from fitcv_cp.settings_schema import (
     RETIRED_SETTINGS_KEYS,
     NON_OVERRIDABLE_SETTINGS_KEYS,
     apply_settings_to_config,
+    coerce_value,
     editable_agentic_settings_keys,
     editable_settings_keys,
     excluded_agentic_settings_keys,
@@ -136,6 +137,7 @@ def test_settings_schema_rows_own_stage_and_surface_metadata_for_stage_exception
     schema_by_key = {entry["key"]: entry for entry in SETTINGS_SCHEMA}
     assert schema_by_key["pipeline.vector_search_top_n"]["stage"] == "shortlist"
     assert schema_by_key["pipeline.ai_score_top_n"]["stage"] == "ranking"
+    assert schema_by_key["pipeline.ranking_request_max_chars"]["stage"] == "ranking"
     assert schema_by_key["pipeline.evidence_top_k"]["stage"] == "cross_stage"
     assert schema_by_key["cv_analysis.semantic_alignment.enabled"]["control_surface"] == "agentic_runtime"
 
@@ -668,7 +670,29 @@ def test_pipeline_projection_marks_editable_readonly_and_hidden_rows() -> None:
     assert rows["cv_analysis.experience_evidence_mode"]["kind"] == "direct"
     assert rows["cv_analysis.experience_evidence_mode"]["default"] == "full"
     assert rows["cv_analysis.semantic_alignment.model"]["kind"] == "readonly"
+    assert rows["pipeline.ranking_request_max_chars"]["default"] == 25_000
     assert "cv_generation_model" not in rows
+
+
+def test_ranking_request_budget_setting_is_projected_and_applied_to_runtime_config() -> None:
+    projection = pipeline_settings_projection({})
+    ranking_rows = [
+        row
+        for section in next(page for page in projection["pages"] if page["id"] == "ranking")["sections"]
+        for row in section["rows"]
+    ]
+    budget_row = next(row for row in ranking_rows if row.get("key") == "pipeline.ranking_request_max_chars")
+    assert budget_row["input_attrs"] == {"min": "1000", "max": "500000", "step": "1"}
+
+    config: dict = {}
+    apply_settings_to_config(config, {"pipeline.ranking_request_max_chars": 30_000})
+    assert config["pipeline"]["ranking_request_max_chars"] == 30_000
+    with pytest.raises(ValidationError, match="ranking_request_max_chars"):
+        validate_settings({"pipeline.ranking_request_max_chars": 999})
+    with pytest.raises(ValidationError, match="ranking_request_max_chars"):
+        validate_settings({"pipeline.ranking_request_max_chars": 500_001})
+    with pytest.raises(ValueError, match="positive integer"):
+        coerce_value("pipeline.ranking_request_max_chars", 25_000.5)
 
 
 def test_experience_evidence_mode_is_an_enum_with_explicit_runtime_metadata() -> None:

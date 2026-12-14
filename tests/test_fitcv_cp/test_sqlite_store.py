@@ -5189,7 +5189,7 @@ def test_run_job_pages_return_unfiltered_full_population_cv_outcomes(
 ) -> None:
     run_id = "run-cv-outcome-totals"
     job_ids = _create_normalized_run_with_jobs(
-        run_id, [{"title": f"Job {index}"} for index in range(9)]
+        run_id, [{"title": f"Job {index}"} for index in range(12)]
     )
     cv_versions = (
         (0, "accepted", "generated"),
@@ -5213,6 +5213,12 @@ def test_run_job_pages_return_unfiltered_full_population_cv_outcomes(
         (6, "cv-generation", "pending"),
         (7, "shortlisting", "skipped"),
         (8, "ranking", "skipped"),
+        (9, "screening", "rejected"),
+        (9, "cv-generation", "pending"),
+        (10, "ranking", "blocked"),
+        (10, "cv-generation", "pending"),
+        (11, "enrichment", "failed"),
+        (11, "cv-generation", "pending"),
     )
     with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
         conn.executemany(
@@ -5226,10 +5232,10 @@ def test_run_job_pages_return_unfiltered_full_population_cv_outcomes(
         conn.commit()
 
     expected = {
-        "total": 9,
+        "total": 12,
         "passed": 4,
         "rejected": 1,
-        "skipped": 3,
+        "skipped": 6,
         "accepted": 1,
         "review_required": 1,
         "not_validated": 0,
@@ -5238,6 +5244,28 @@ def test_run_job_pages_return_unfiltered_full_population_cv_outcomes(
         "analysis_only": 1,
         "running": 1,
     }
+    with sqlite_store._sqlite_connection(
+        Path(sqlite_store._local_sqlite_path()), read_only=True
+    ) as conn:
+        conn.row_factory = sqlite3.Row
+        jobs = conn.execute(
+            "SELECT * FROM run_jobs WHERE run_id=? ORDER BY source_index", (run_id,)
+        ).fetchall()
+        rows = conn.execute(
+            "SELECT r.* FROM run_job_stage_results r JOIN run_jobs j USING (run_job_id) "
+            "WHERE j.run_id=?",
+            (run_id,),
+        ).fetchall()
+        results_by_job = {
+            job_id: {str(row["stage_id"]): row for row in rows if str(row["run_job_id"]) == job_id}
+            for job_id in job_ids
+        }
+        legacy_cv_outcomes = sqlite_store._cv_outcome_totals(
+            conn, run_id, jobs, results_by_job, set(job_ids[:3])
+        )
+        sql_cv_outcomes = sqlite_store._cv_outcome_totals_sql(conn, run_id)
+    assert legacy_cv_outcomes == sql_cv_outcomes
+    assert legacy_cv_outcomes == expected
     monkeypatch.setattr(
         sqlite_store,
         "_cv_outcome_totals_sql",
@@ -5261,6 +5289,68 @@ def test_run_job_pages_return_unfiltered_full_population_cv_outcomes(
     )
     assert response.status_code == 200
     assert response.json()["meta"]["cv_outcomes"] == expected
+
+
+@pytest.mark.parametrize(
+    ("stage_id", "outcome", "reason_code"),
+    [
+        ("enrich", "failed", "enrichment_failed"),
+        ("rule_filter", "rejected", "screening_rejected"),
+    ],
+)
+def test_sparse_upstream_failure_invalidates_cached_cv_outcome(
+    stage_id: str,
+    outcome: str,
+    reason_code: str,
+) -> None:
+    run_id = "run-screening-cv-outcome-invalidation"
+    run_job_ids = _create_normalized_run_with_jobs(
+        run_id,
+        [
+            {"title": "Rejected before ranking", "job_url": "https://example.com/rejected"},
+            {"title": "Still awaiting ranking", "job_url": "https://example.com/pending"},
+        ],
+    )
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+        conn.executemany(
+            "INSERT INTO run_job_stage_results(run_job_id, stage_id, status, evidence_json) "
+            "VALUES (?, 'cv-generation', 'pending', '{}')",
+            [(run_job_id,) for run_job_id in run_job_ids],
+        )
+        sqlite_store._refresh_run_job_result_aggregates_in_conn(conn, run_id)
+        conn.commit()
+    sqlite_store.persist_pipeline_snapshot(
+        run_id,
+        {"total_jobs": 2, "export_results": []},
+        run_status=RunStatus.RUNNING,
+        snapshot_at=datetime.datetime(2026, 12, 14, tzinfo=datetime.timezone.utc),
+    )
+
+    initial = sqlite_store.query_run_jobs(run_id, page_size=10)["cv_outcomes"]
+    assert initial["running"] == 2
+
+    sqlite_store.persist_pipeline_snapshot(
+        run_id,
+        {
+            "total_jobs": 1,
+            "export_results": [{
+                "job_url": "https://example.com/rejected",
+                "job_outcome": {
+                    "job_key": "input:0",
+                    "stage": stage_id,
+                    "outcome": outcome,
+                    "reason_code": reason_code,
+                },
+            }],
+        },
+        run_status=RunStatus.RUNNING,
+        snapshot_at=datetime.datetime(2026, 12, 14, tzinfo=datetime.timezone.utc),
+        stage_delta=True,
+    )
+
+    outcomes = sqlite_store.query_run_jobs(run_id, page_size=10)["cv_outcomes"]
+    assert outcomes["skipped"] == 1
+    assert outcomes["running"] == 1
 
 
 def test_paged_job_listing_uses_cv_hints_without_draft_inventory_scan(

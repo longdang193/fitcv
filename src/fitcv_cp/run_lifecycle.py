@@ -124,11 +124,13 @@ def decide_terminal_run(
 ) -> tuple[RunStatus, bool, str]:
     if cancelled:
         status = RunStatus.CANCELLED
-    elif not orchestration_completed or required_failure or unresolved_jobs or partial_stages:
+    elif not orchestration_completed or required_failure or unresolved_jobs:
         status = RunStatus.FAILED
     else:
         status = RunStatus.SUCCEEDED
-    partial_completion = status != RunStatus.SUCCEEDED and usable_results > 0
+    partial_completion = usable_results > 0 and (
+        status != RunStatus.SUCCEEDED or partial_stages > 0
+    )
     return status, partial_completion, "partial_completion" if partial_completion else status.value
 
 ACTIVE_RUN_STATUS_VALUES = frozenset(

@@ -113,6 +113,13 @@ def test_dev_launcher_tracks_vite_process_directly() -> None:
     assert 'Start-Process -FilePath "npm.cmd"' not in dev_script
 
 
+def test_vite_entrypoint_is_defined_in_launcher_script_scope() -> None:
+    dev_script = (REPO_ROOT / "start_fitcv_dev.ps1").read_text(encoding="utf-8")
+    script_scope = dev_script.split("function Test-FitCVProcessOwnership", 1)[0]
+
+    assert '$expectedViteEntrypoint = Join-Path $frontendRoot "node_modules\\vite\\bin\\vite.js"' in script_scope
+
+
 def test_backend_ownership_accepts_repo_launcher_with_venv_or_path_python() -> None:
     dev_script = (REPO_ROOT / "start_fitcv_dev.ps1").read_text(encoding="utf-8")
     stop_script = (REPO_ROOT / "stop_fitcv.ps1").read_text(encoding="utf-8")

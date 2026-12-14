@@ -857,7 +857,11 @@ def test_stage_delta_transition_updates_only_changed_results_atomically(
     assert rows_after[1] == rows_before[1]
     assert result_revision_after == result_revision_before + 1
     changed_sql = [statement.strip().lower() for statement in changed_subset_statements]
-    assert sum("with filtered_jobs as" in statement for statement in changed_sql) == 0
+    cv_outcome_queries = [
+        statement for statement in changed_sql if "with filtered_jobs as" in statement
+    ]
+    assert len(cv_outcome_queries) == 1
+    assert "run_job_id in (select value from json_each(" in cv_outcome_queries[0]
     assert not any("group by r.stage_id" in statement for statement in changed_sql)
     assert sum(statement.startswith("begin immediate") for statement in changed_sql) == 1
     assert len(changed_sql) <= 60

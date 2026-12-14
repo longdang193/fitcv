@@ -80,6 +80,9 @@ describe("Pipeline Settings Dialog & Feature Suite", () => {
       expect(screeningMembers).toContain("contract_type_excluded");
       expect(screeningMembers).toContain("experience_level_excluded");
 
+      const rankingKeys = PIPELINE_SECTIONS.find((s) => s.id === "ranking")!.ownedKeys;
+      expect(rankingKeys).toContain("pipeline.ranking_request_max_chars");
+
       const cvGenSection = PIPELINE_SECTIONS.find((s) => s.id === "cv-generation")!;
       const cvGenKeys = cvGenSection.ownedKeys;
       expect(cvGenKeys).toContain("cv.workflow.max_rounds");
@@ -295,6 +298,7 @@ describe("Pipeline Settings Dialog & Feature Suite", () => {
       expect(defaults["pipeline.vector_search_top_n"]).toBe(50);
       expect(defaults["pipeline.ai_score_top_n"]).toBe(50);
       expect(defaults["pipeline.final_top_n"]).toBe(15);
+      expect(defaults["pipeline.ranking_request_max_chars"]).toBe(25000);
       expect(defaults["pipeline.evidence_top_k"]).toBe(5);
       expect(defaults["global_job_filters.applications_count_max"]).toBe(200);
       expect(defaults["global_job_filters.max_age_days"]).toBe(30);
@@ -628,7 +632,55 @@ describe("Pipeline Settings Dialog & Feature Suite", () => {
       })
     );
     expect(rankingMarkup).toContain("Inactive · Holistic AI baseline");
+    expect(rankingMarkup).toContain("Request Budget");
+    expect(rankingMarkup).toContain("Ranking Request Character Budget");
+    expect(rankingMarkup).toContain("Maximum serialized character budget for each AI ranking request before optional evidence is trimmed.");
+    expect(rankingMarkup).toContain('id="pipeline-setting-pipeline-ranking_request_max_chars"');
+    expect(rankingMarkup).toContain('value="25000"');
     expect(prefGroup?.fields.every((f) => f.description.includes("does not change final ranking scores"))).toBe(true);
+  });
+
+  it("validates, tracks, and resets pipeline.ranking_request_max_chars via Ranking section fallback defaults", () => {
+    const rankingSection = PIPELINE_SECTIONS.find((s) => s.id === "ranking")!;
+    const overviewSection = PIPELINE_SECTIONS.find((s) => s.id === "overview")!;
+    const budgetField = rankingSection.groups
+      .flatMap((g) => g.fields)
+      .find((f) => f.key === "pipeline.ranking_request_max_chars")!;
+
+    expect(budgetField).toBeDefined();
+    expect(budgetField.defaultValue).toBe(25000);
+    expect(validatePipelineSettingField(budgetField, 25000)).toBeNull();
+    expect(validatePipelineSettingField(budgetField, 30000)).toBeNull();
+    expect(validatePipelineSettingField(budgetField, 999)).toContain("at least 1000");
+    expect(validatePipelineSettingField(budgetField, 25000.5)).toContain("whole integer");
+    expect(validatePipelineSettingField(budgetField, 500001)).toContain("at most 500000");
+    expect(validatePipelineSettingField(budgetField, "")).toContain("valid number");
+
+    const fallbackDefaults = buildFallbackDefaults();
+    expect(fallbackDefaults["pipeline.ranking_request_max_chars"]).toBe(25000);
+
+    const modifiedDraft: Record<string, any> = {
+      ...fallbackDefaults,
+      "pipeline.ranking_request_max_chars": 32000,
+    };
+    const dirtyChanges = getDirtyChanges(fallbackDefaults, modifiedDraft);
+    expect(dirtyChanges).toEqual({ "pipeline.ranking_request_max_chars": 32000 });
+    expect(buildPipelinePatchChanges(dirtyChanges, modifiedDraft)).toEqual({
+      "pipeline.ranking_request_max_chars": 32000,
+    });
+
+    // Overview restore does not touch ranking_request_max_chars; Ranking restore resets it to 25000
+    expect(overviewSection.ownedKeys).not.toContain("pipeline.ranking_request_max_chars");
+    expect(rankingSection.ownedKeys).toContain("pipeline.ranking_request_max_chars");
+
+    const afterRankingReset: Record<string, any> = { ...modifiedDraft };
+    for (const key of rankingSection.ownedKeys) {
+      if (fallbackDefaults[key] !== undefined) {
+        afterRankingReset[key] = fallbackDefaults[key];
+      }
+    }
+    expect(afterRankingReset["pipeline.ranking_request_max_chars"]).toBe(25000);
+    expect(getDirtyChanges(fallbackDefaults, afterRankingReset)).toEqual({});
   });
 
   it("discloses effective generation workflow read-only without polluting ownedKeys or dirty changes", () => {
