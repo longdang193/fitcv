@@ -1,0 +1,10 @@
+@GitHub Review this exact OpenSpec change revision in longdang193/fitcv:
+https://github.com/longdang193/fitcv/blob/0b67eab5233d2a6819b4398e9d761698e2534f63/openspec/changes/rehome-shared-evidence-retrieval-settings/.openspec.yaml
+https://github.com/longdang193/fitcv/blob/0b67eab5233d2a6819b4398e9d761698e2534f63/openspec/changes/rehome-shared-evidence-retrieval-settings/proposal.md
+https://github.com/longdang193/fitcv/blob/0b67eab5233d2a6819b4398e9d761698e2534f63/openspec/changes/rehome-shared-evidence-retrieval-settings/design.md
+https://github.com/longdang193/fitcv/blob/0b67eab5233d2a6819b4398e9d761698e2534f63/openspec/changes/rehome-shared-evidence-retrieval-settings/tasks.md
+https://github.com/longdang193/fitcv/blob/0b67eab5233d2a6819b4398e9d761698e2534f63/openspec/changes/rehome-shared-evidence-retrieval-settings/specs/candidate-evidence-retrieval/spec.md
+
+Scope: read-only review of the OpenSpec proposal, design, tasks, and capability spec for shared evidence-retrieval settings.
+Context: rehome-shared-evidence-retrieval-settings at commit 0b67eab5233d2a6819b4398e9d761698e2534f63.
+Question: Identify actionable specification or planning issues, especially gaps or contradictions in current behavior ownership, migration compatibility and precedence, Preference Fit Balance/Factor Weights presentation, retired-setting handling, rollback-window governance for legacy shortlist modes, task ordering, and verifiability. Order findings by severity, cite the affected file and section, and explain the concrete risk. If there are no actionable findings, say so and note review limits. Do not modify files or dispatch additional reviews.

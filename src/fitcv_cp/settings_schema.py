@@ -36,26 +36,26 @@ _CV_PRESET_OPTIONS = sorted(SUPPORTED_PRESETS)
 _RULE_FILTER_SELECTABLE_OPTIONS = [str(item["code"]) for item in RULE_FILTER_SIGNALS]
 _RESPONSIBILITY_ALIGNMENT_WEIGHT_KEYS: frozenset[str] = frozenset(
     {
-    "cv_analysis.semantic_alignment.responsibility_lexical_weight",
-    "cv_analysis.semantic_alignment.responsibility_semantic_weight",
+    "evidence_retrieval.semantic_alignment.responsibility_lexical_weight",
+    "evidence_retrieval.semantic_alignment.responsibility_semantic_weight",
     }
 )
 _DOMAIN_ALIGNMENT_WEIGHT_KEYS: frozenset[str] = frozenset(
     {
-    "cv_analysis.semantic_alignment.domain_lexical_weight",
-    "cv_analysis.semantic_alignment.domain_semantic_weight",
+    "evidence_retrieval.semantic_alignment.domain_lexical_weight",
+    "evidence_retrieval.semantic_alignment.domain_semantic_weight",
     }
 )
 _REQUIRED_SKILL_ALIGNMENT_WEIGHT_KEYS: frozenset[str] = frozenset(
     {
-    "cv_analysis.semantic_alignment.required_skill_lexical_weight",
-    "cv_analysis.semantic_alignment.required_skill_semantic_weight",
+    "evidence_retrieval.semantic_alignment.required_skill_lexical_weight",
+    "evidence_retrieval.semantic_alignment.required_skill_semantic_weight",
     }
 )
 _ROLE_ALIGNMENT_WEIGHT_KEYS: frozenset[str] = frozenset(
     {
-    "cv_analysis.semantic_alignment.role_lexical_weight",
-    "cv_analysis.semantic_alignment.role_semantic_weight",
+    "evidence_retrieval.semantic_alignment.role_lexical_weight",
+    "evidence_retrieval.semantic_alignment.role_semantic_weight",
     }
 )
 
@@ -66,13 +66,14 @@ _AGENTIC_ADVANCED_QUALITY_TARGET_KEYS: frozenset[str] = (
     | _ROLE_ALIGNMENT_WEIGHT_KEYS
 )
 _AGENTIC_ADVANCED_THROUGHPUT_KEYS: frozenset[str] = frozenset({
-    "cv_analysis.semantic_alignment.channel_pool_size",
+    "evidence_retrieval.semantic_alignment.channel_pool_size",
 })
 _AGENTIC_ADVANCED_DIAGNOSTIC_KEYS: frozenset[str] = frozenset({
-    "cv_analysis.semantic_alignment.model",
+    "evidence_retrieval.semantic_alignment.model",
 })
 _UI_SURFACE_EDITABLE = "editable"
 _UI_SURFACE_METADATA_ONLY = "metadata_only"
+_UI_SURFACE_HIDDEN_LEGACY = "hidden_legacy"
 _UI_DEPRECATION_ACTIVE = "active"
 _UI_DEPRECATION_HIDDEN = "hidden_deprecated"
 _AGENTIC_SECTION_CORE = "agentic-core"
@@ -93,9 +94,11 @@ def _ranking_policy_setting(
     name: str,
     label: str,
     description: str,
+    *,
+    ui_surface: str | None = None,
 ) -> dict[str, Any]:
     values = dict(_RANKING_POLICY_DEFAULTS.get(section) or {})
-    return {
+    entry: dict[str, Any] = {
         "key": f"ranking_policy.{section}.{name}",
         "type": "float",
         "default": float(values[name]),
@@ -104,6 +107,9 @@ def _ranking_policy_setting(
         "group": "ranking",
         "config_path": ["ranking_policy", section, name],
     }
+    if ui_surface is not None:
+        entry["ui_surface"] = ui_surface
+    return entry
 
 
 # ── schema registry ──────────────────────────────────────────────────────────
@@ -111,16 +117,17 @@ def _ranking_policy_setting(
 SETTINGS_SCHEMA: list[dict[str, Any]] = [
     # ── Retrieval ─────────────────────────────────────────────────────────────
     {
-        "key": "cv_analysis.experience_evidence_mode",
+        "key": "evidence_retrieval.experience_evidence_mode",
         "type": "str",
         "default": "full",
         "options": ["loose", "full", "strict"],
         "label": "Match strictness",
-        "description": "Controls whether project evidence can surface experience-shaped matches while keeping professional qualifiers explicit.",
+        "description": "Controls whether project evidence can surface experience-shaped matches across Shortlisting and CV Generation while keeping professional qualifiers explicit.",
         "group": "agentic",
-        "config_path": ["cv_analysis", "experience_evidence_mode"],
+        "config_path": ["evidence_retrieval", "experience_evidence_mode"],
+        "legacy_config_path": ["cv_analysis", "experience_evidence_mode"],
         "agentic_section": _AGENTIC_SECTION_CORE,
-        "stage": "cv_analysis",
+        "stage": "cross_stage",
         "control_surface": "agentic_runtime",
     },
     {
@@ -291,115 +298,126 @@ SETTINGS_SCHEMA: list[dict[str, Any]] = [
         "agentic_section": _AGENTIC_SECTION_CORE,
     },
     {
-        "key": "cv_analysis.semantic_alignment.enabled",
+        "key": "evidence_retrieval.semantic_alignment.enabled",
         "type": "bool",
         "default": False,
         "label": "Semantic Alignment Enabled",
-        "description": "Enable hybrid lexical-plus-semantic scoring for cv_analysis required-skill, role, domain, and responsibility alignment.",
+        "description": "Enable hybrid lexical-plus-semantic scoring for Shortlisting and CV Generation required-skill, role, domain, and responsibility alignment.",
         "group": "retrieval",
-        "config_path": ["cv_analysis", "semantic_alignment", "enabled"],
+        "config_path": ["evidence_retrieval", "semantic_alignment", "enabled"],
+        "legacy_config_path": ["cv_analysis", "semantic_alignment", "enabled"],
         "agentic_section": _AGENTIC_SECTION_CORE,
     },
     {
-        "key": "cv_analysis.semantic_alignment.model",
+        "key": "evidence_retrieval.semantic_alignment.model",
         "type": "str",
         "default": "text-embedding-005",
         "label": "Semantic Alignment Model",
-        "description": "Embedding model used for cv_analysis semantic skill, role, domain, and responsibility similarity.",
+        "description": "Read-only embedding model used for shared semantic skill, role, domain, and responsibility similarity.",
         "options": ["text-embedding-005"],
         "ui_surface": _UI_SURFACE_METADATA_ONLY,
         "group": "retrieval",
-        "config_path": ["cv_analysis", "semantic_alignment", "model"],
+        "config_path": ["evidence_retrieval", "semantic_alignment", "model"],
+        "legacy_config_path": ["cv_analysis", "semantic_alignment", "model"],
         "agentic_section": _AGENTIC_SECTION_ADVANCED,
     },
     {
-        "key": "cv_analysis.semantic_alignment.required_skill_lexical_weight",
+        "key": "evidence_retrieval.semantic_alignment.required_skill_lexical_weight",
         "type": "float",
         "default": 0.70,
         "label": "Required Skill Lexical Weight",
-        "description": "Relative weight of lexical overlap inside cv_analysis required-skill support.",
+        "description": "Relative weight of lexical overlap inside shared required-skill support for Shortlisting and CV Generation.",
         "group": "retrieval",
-        "config_path": ["cv_analysis", "semantic_alignment", "required_skill_lexical_weight"],
+        "config_path": ["evidence_retrieval", "semantic_alignment", "required_skill_lexical_weight"],
+        "legacy_config_path": ["cv_analysis", "semantic_alignment", "required_skill_lexical_weight"],
         "agentic_section": _AGENTIC_SECTION_ADVANCED,
     },
     {
-        "key": "cv_analysis.semantic_alignment.required_skill_semantic_weight",
+        "key": "evidence_retrieval.semantic_alignment.required_skill_semantic_weight",
         "type": "float",
         "default": 0.30,
         "label": "Required Skill Semantic Weight",
-        "description": "Relative weight of embedding similarity inside cv_analysis required-skill support.",
+        "description": "Relative weight of embedding similarity inside shared required-skill support for Shortlisting and CV Generation.",
         "group": "retrieval",
-        "config_path": ["cv_analysis", "semantic_alignment", "required_skill_semantic_weight"],
+        "config_path": ["evidence_retrieval", "semantic_alignment", "required_skill_semantic_weight"],
+        "legacy_config_path": ["cv_analysis", "semantic_alignment", "required_skill_semantic_weight"],
         "agentic_section": _AGENTIC_SECTION_ADVANCED,
     },
     {
-        "key": "cv_analysis.semantic_alignment.role_lexical_weight",
+        "key": "evidence_retrieval.semantic_alignment.role_lexical_weight",
         "type": "float",
         "default": 0.60,
         "label": "Role Lexical Weight",
-        "description": "Relative weight of lexical overlap and role-family heuristics inside cv_analysis role alignment.",
+        "description": "Relative weight of lexical overlap and role-family heuristics inside shared role alignment.",
         "group": "retrieval",
-        "config_path": ["cv_analysis", "semantic_alignment", "role_lexical_weight"],
+        "config_path": ["evidence_retrieval", "semantic_alignment", "role_lexical_weight"],
+        "legacy_config_path": ["cv_analysis", "semantic_alignment", "role_lexical_weight"],
         "agentic_section": _AGENTIC_SECTION_ADVANCED,
     },
     {
-        "key": "cv_analysis.semantic_alignment.role_semantic_weight",
+        "key": "evidence_retrieval.semantic_alignment.role_semantic_weight",
         "type": "float",
         "default": 0.40,
         "label": "Role Semantic Weight",
-        "description": "Relative weight of embedding similarity inside cv_analysis role alignment.",
+        "description": "Relative weight of embedding similarity inside shared role alignment.",
         "group": "retrieval",
-        "config_path": ["cv_analysis", "semantic_alignment", "role_semantic_weight"],
+        "config_path": ["evidence_retrieval", "semantic_alignment", "role_semantic_weight"],
+        "legacy_config_path": ["cv_analysis", "semantic_alignment", "role_semantic_weight"],
         "agentic_section": _AGENTIC_SECTION_ADVANCED,
     },
     {
-        "key": "cv_analysis.semantic_alignment.responsibility_lexical_weight",
+        "key": "evidence_retrieval.semantic_alignment.responsibility_lexical_weight",
         "type": "float",
         "default": 0.25,
         "label": "Responsibility Lexical Weight",
-        "description": "Relative weight of lexical overlap inside cv_analysis responsibility alignment.",
+        "description": "Relative weight of lexical overlap inside shared responsibility alignment.",
         "group": "retrieval",
-        "config_path": ["cv_analysis", "semantic_alignment", "responsibility_lexical_weight"],
+        "config_path": ["evidence_retrieval", "semantic_alignment", "responsibility_lexical_weight"],
+        "legacy_config_path": ["cv_analysis", "semantic_alignment", "responsibility_lexical_weight"],
         "agentic_section": _AGENTIC_SECTION_ADVANCED,
     },
     {
-        "key": "cv_analysis.semantic_alignment.responsibility_semantic_weight",
+        "key": "evidence_retrieval.semantic_alignment.responsibility_semantic_weight",
         "type": "float",
         "default": 0.75,
         "label": "Responsibility Semantic Weight",
-        "description": "Relative weight of embedding similarity inside cv_analysis responsibility alignment.",
+        "description": "Relative weight of embedding similarity inside shared responsibility alignment.",
         "group": "retrieval",
-        "config_path": ["cv_analysis", "semantic_alignment", "responsibility_semantic_weight"],
+        "config_path": ["evidence_retrieval", "semantic_alignment", "responsibility_semantic_weight"],
+        "legacy_config_path": ["cv_analysis", "semantic_alignment", "responsibility_semantic_weight"],
         "agentic_section": _AGENTIC_SECTION_ADVANCED,
     },
     {
-        "key": "cv_analysis.semantic_alignment.domain_lexical_weight",
+        "key": "evidence_retrieval.semantic_alignment.domain_lexical_weight",
         "type": "float",
         "default": 0.40,
         "label": "Domain Lexical Weight",
-        "description": "Relative weight of lexical overlap inside cv_analysis domain alignment.",
+        "description": "Relative weight of lexical overlap inside shared domain alignment.",
         "group": "retrieval",
-        "config_path": ["cv_analysis", "semantic_alignment", "domain_lexical_weight"],
+        "config_path": ["evidence_retrieval", "semantic_alignment", "domain_lexical_weight"],
+        "legacy_config_path": ["cv_analysis", "semantic_alignment", "domain_lexical_weight"],
         "agentic_section": _AGENTIC_SECTION_ADVANCED,
     },
     {
-        "key": "cv_analysis.semantic_alignment.domain_semantic_weight",
+        "key": "evidence_retrieval.semantic_alignment.domain_semantic_weight",
         "type": "float",
         "default": 0.60,
         "label": "Domain Semantic Weight",
-        "description": "Relative weight of embedding similarity inside cv_analysis domain alignment.",
+        "description": "Relative weight of embedding similarity inside shared domain alignment.",
         "group": "retrieval",
-        "config_path": ["cv_analysis", "semantic_alignment", "domain_semantic_weight"],
+        "config_path": ["evidence_retrieval", "semantic_alignment", "domain_semantic_weight"],
+        "legacy_config_path": ["cv_analysis", "semantic_alignment", "domain_semantic_weight"],
         "agentic_section": _AGENTIC_SECTION_ADVANCED,
     },
     {
-        "key": "cv_analysis.semantic_alignment.channel_pool_size",
+        "key": "evidence_retrieval.semantic_alignment.channel_pool_size",
         "type": "int",
         "default": 4,
         "label": "Semantic Channel Pool Size",
-        "description": "Maximum number of candidates retained per cv_analysis retrieval channel before merge and final bounded selection.",
+        "description": "Maximum number of candidates retained per retrieval channel for Shortlisting and CV Generation before merge and final selection.",
         "group": "retrieval",
-        "config_path": ["cv_analysis", "semantic_alignment", "channel_pool_size"],
+        "config_path": ["evidence_retrieval", "semantic_alignment", "channel_pool_size"],
+        "legacy_config_path": ["cv_analysis", "semantic_alignment", "channel_pool_size"],
         "agentic_section": _AGENTIC_SECTION_ADVANCED,
     },
     # ── Timing / Throttling ───────────────────────────────────────────────────
@@ -452,26 +470,26 @@ SETTINGS_SCHEMA: list[dict[str, Any]] = [
     },
     # ── Ranking Policy ────────────────────────────────────────────────────────
     *[
-        _ranking_policy_setting(section, name, label, description)
-        for section, name, label, description in (
-            ("structured_factor_weights", "must_have_match", "Structured Weight: Must-Have Match", "Relative weight of required-skill coverage within structured_fit."),
-            ("structured_factor_weights", "title_relevance", "Structured Weight: Title Relevance", "Relative weight of target-role alignment within structured_fit."),
-            ("structured_factor_weights", "seniority_fit", "Structured Weight: Seniority Fit", "Relative weight of seniority alignment within structured_fit."),
-            ("structured_factor_weights", "declared_preference_fit", "Structured Weight: Declared Preference Fit", "Relative weight of explicit candidate preferences within structured_fit."),
-            ("structured_factor_weights", "location_fit", "Structured Weight: Location Fit", "Relative weight of canonical location fit when ranking-enabled."),
-            ("structured_factor_weights", "language_fit", "Structured Weight: Language Fit", "Relative weight of canonical language fit when ranking-enabled."),
-            ("declared_preference_component_weights", "domain", "Declared Preference Weight: Domain", "Relative domain importance within declared_preference_fit."),
-            ("declared_preference_component_weights", "role_family", "Declared Preference Weight: Role Family", "Relative role-family importance within declared_preference_fit."),
-            ("declared_preference_component_weights", "work_mode", "Declared Preference Weight: Work Mode", "Relative work-mode importance within declared_preference_fit."),
-            ("missing_value_defaults", "holistic_ai_fit", "Missing Default: Holistic AI Fit", "Stable fallback for a missing holistic AI fit scalar."),
-            ("missing_value_defaults", "must_have_match", "Missing Default: Must-Have Match", "Stable fallback for missing required-skill coverage."),
-            ("missing_value_defaults", "title_relevance", "Missing Default: Title Relevance", "Stable fallback for missing title relevance."),
-            ("missing_value_defaults", "seniority_fit", "Missing Default: Seniority Fit", "Stable fallback for missing seniority fit."),
-            ("missing_value_defaults", "declared_preference_fit", "Missing Default: Declared Preference Fit", "Stable fallback for missing declared preference fit."),
-            ("missing_value_defaults", "location_fit", "Missing Default: Location Fit", "Stable fallback for missing location fit."),
-            ("missing_value_defaults", "language_fit", "Missing Default: Language Fit", "Stable fallback for missing language fit."),
-            ("fit_label_thresholds", "strong", "Threshold: Strong Baseline Fit", "Minimum unrounded baseline_fit classified as strong."),
-            ("fit_label_thresholds", "stretch", "Threshold: Stretch Baseline Fit", "Minimum unrounded baseline_fit classified as stretch."),
+        _ranking_policy_setting(section, name, label, description, ui_surface=ui_surface)
+        for section, name, label, description, ui_surface in (
+            ("structured_factor_weights", "must_have_match", "Structured Weight: Must-Have Match", "Structured-fit diagnostic/reserved weight for required-skill coverage; does not affect the current holistic final score.", _UI_SURFACE_METADATA_ONLY),
+            ("structured_factor_weights", "title_relevance", "Structured Weight: Title Relevance", "Structured-fit diagnostic/reserved weight for target-role alignment; does not affect the current holistic final score.", _UI_SURFACE_METADATA_ONLY),
+            ("structured_factor_weights", "seniority_fit", "Structured Weight: Seniority Fit", "Structured-fit diagnostic/reserved weight for seniority alignment; does not affect the current holistic final score.", _UI_SURFACE_METADATA_ONLY),
+            ("structured_factor_weights", "declared_preference_fit", "Structured Weight: Declared Preference Fit", "Structured-fit diagnostic/reserved weight for explicit candidate preferences; does not affect the current holistic final score.", _UI_SURFACE_METADATA_ONLY),
+            ("structured_factor_weights", "location_fit", "Structured Weight: Location Fit", "Structured-fit diagnostic/reserved weight for canonical location fit; does not affect the current holistic final score.", _UI_SURFACE_METADATA_ONLY),
+            ("structured_factor_weights", "language_fit", "Structured Weight: Language Fit", "Structured-fit diagnostic/reserved weight for canonical language fit; does not affect the current holistic final score.", _UI_SURFACE_METADATA_ONLY),
+            ("declared_preference_component_weights", "domain", "Declared Preference Weight: Domain", "Relative domain importance within declared_preference_fit.", _UI_SURFACE_HIDDEN_LEGACY),
+            ("declared_preference_component_weights", "role_family", "Declared Preference Weight: Role Family", "Relative role-family importance within declared_preference_fit.", _UI_SURFACE_HIDDEN_LEGACY),
+            ("declared_preference_component_weights", "work_mode", "Declared Preference Weight: Work Mode", "Relative work-mode importance within declared_preference_fit.", _UI_SURFACE_HIDDEN_LEGACY),
+            ("missing_value_defaults", "holistic_ai_fit", "Missing Default: Holistic AI Fit", "Stable fallback for a missing holistic AI fit scalar.", None),
+            ("missing_value_defaults", "must_have_match", "Missing Default: Must-Have Match", "Stable fallback for missing required-skill coverage.", None),
+            ("missing_value_defaults", "title_relevance", "Missing Default: Title Relevance", "Stable fallback for missing title relevance.", None),
+            ("missing_value_defaults", "seniority_fit", "Missing Default: Seniority Fit", "Stable fallback for missing seniority fit.", None),
+            ("missing_value_defaults", "declared_preference_fit", "Missing Default: Declared Preference Fit", "Stable fallback for missing declared preference fit.", None),
+            ("missing_value_defaults", "location_fit", "Missing Default: Location Fit", "Stable fallback for missing location fit.", None),
+            ("missing_value_defaults", "language_fit", "Missing Default: Language Fit", "Stable fallback for missing language fit.", None),
+            ("fit_label_thresholds", "strong", "Threshold: Strong Baseline Fit", "Minimum unrounded baseline_fit classified as strong.", None),
+            ("fit_label_thresholds", "stretch", "Threshold: Stretch Baseline Fit", "Minimum unrounded baseline_fit classified as stretch.", None),
         )
     ],
     # ── Global Job Filters ──────────────────────────────────────────────────────────────────────
@@ -670,6 +688,10 @@ def settings_schema_with_runtime_defaults(
             entry["default"] = _copy_default_value(baseline_default)
             continue
         resolved_default = _resolve_config_path_default(baseline_config, config_path)
+        if resolved_default is None:
+            legacy_path = entry.get("legacy_config_path")
+            if isinstance(legacy_path, list) and legacy_path:
+                resolved_default = _resolve_config_path_default(baseline_config, legacy_path)
         if resolved_default is not None:
             if isinstance(declared_default, list) and isinstance(resolved_default, list):
                 baseline_default = [str(value) for value in resolved_default]
@@ -756,8 +778,8 @@ def _derive_settings_sections() -> dict[str, list[str]]:
 def _derive_agentic_settings_sections() -> dict[str, list[str]]:
     return {
         "agentic-enablement": _ordered_key_projection([
-            "cv_analysis.experience_evidence_mode",
-            "cv_analysis.semantic_alignment.enabled",
+            "evidence_retrieval.experience_evidence_mode",
+            "evidence_retrieval.semantic_alignment.enabled",
             "synonym_management.propose_enabled",
             "synonym_management.apply_approved_enabled",
             "reuse.enrich.enabled",
@@ -777,16 +799,16 @@ def _derive_agentic_settings_sections() -> dict[str, list[str]]:
             "synonym_management.auto_accept_ai_action_enabled",
         ]),
         "agentic-advanced": _ordered_key_projection([
-            "cv_analysis.semantic_alignment.model",
-            "cv_analysis.semantic_alignment.required_skill_lexical_weight",
-            "cv_analysis.semantic_alignment.required_skill_semantic_weight",
-            "cv_analysis.semantic_alignment.role_lexical_weight",
-            "cv_analysis.semantic_alignment.role_semantic_weight",
-            "cv_analysis.semantic_alignment.responsibility_lexical_weight",
-            "cv_analysis.semantic_alignment.responsibility_semantic_weight",
-            "cv_analysis.semantic_alignment.domain_lexical_weight",
-            "cv_analysis.semantic_alignment.domain_semantic_weight",
-            "cv_analysis.semantic_alignment.channel_pool_size",
+            "evidence_retrieval.semantic_alignment.model",
+            "evidence_retrieval.semantic_alignment.required_skill_lexical_weight",
+            "evidence_retrieval.semantic_alignment.required_skill_semantic_weight",
+            "evidence_retrieval.semantic_alignment.role_lexical_weight",
+            "evidence_retrieval.semantic_alignment.role_semantic_weight",
+            "evidence_retrieval.semantic_alignment.responsibility_lexical_weight",
+            "evidence_retrieval.semantic_alignment.responsibility_semantic_weight",
+            "evidence_retrieval.semantic_alignment.domain_lexical_weight",
+            "evidence_retrieval.semantic_alignment.domain_semantic_weight",
+            "evidence_retrieval.semantic_alignment.channel_pool_size",
         ]),
     }
 
@@ -840,6 +862,11 @@ _METADATA_ONLY_KEYS: frozenset[str] = frozenset(
     for entry in SETTINGS_SCHEMA
     if entry.get("ui_surface") == _UI_SURFACE_METADATA_ONLY
 )
+_HIDDEN_LEGACY_KEYS: frozenset[str] = frozenset(
+    entry["key"]
+    for entry in SETTINGS_SCHEMA
+    if entry.get("ui_surface") == _UI_SURFACE_HIDDEN_LEGACY
+)
 _EDITABLE_KEYS: frozenset[str] = frozenset(
     entry["key"]
     for entry in SETTINGS_SCHEMA
@@ -871,6 +898,7 @@ _PREFERENCE_WEIGHT_KEYS: frozenset[str] = frozenset(
     s["key"] for s in SETTINGS_SCHEMA
     if s["key"].startswith("ranking_policy.declared_preference_component_weights.")
 )
+PREFERENCE_FIT_BALANCE_KEYS: frozenset[str] = _PREFERENCE_WEIGHT_KEYS
 
 # Declarative constraint registry (Task 4 Step 1): behavior still enforced by legacy checks below.
 _RELATIONAL_ORDER_CONSTRAINTS: tuple[tuple[str, str, bool, str], ...] = (
@@ -897,10 +925,10 @@ _RELATIONAL_ORDER_CONSTRAINTS: tuple[tuple[str, str, bool, str], ...] = (
 _WEIGHT_SUM_CONSTRAINTS: tuple[tuple[frozenset[str], str], ...] = (
     (_STRUCTURED_WEIGHT_KEYS, "ranking_policy.structured_factor_weights"),
     (_PREFERENCE_WEIGHT_KEYS, "ranking_policy.declared_preference_component_weights"),
-    (_RESPONSIBILITY_ALIGNMENT_WEIGHT_KEYS, "cv_analysis responsibility semantic alignment weights"),
-    (_REQUIRED_SKILL_ALIGNMENT_WEIGHT_KEYS, "cv_analysis required-skill semantic alignment weights"),
-    (_ROLE_ALIGNMENT_WEIGHT_KEYS, "cv_analysis role semantic alignment weights"),
-    (_DOMAIN_ALIGNMENT_WEIGHT_KEYS, "cv_analysis domain semantic alignment weights"),
+    (_RESPONSIBILITY_ALIGNMENT_WEIGHT_KEYS, "evidence_retrieval responsibility semantic alignment weights"),
+    (_REQUIRED_SKILL_ALIGNMENT_WEIGHT_KEYS, "evidence_retrieval required-skill semantic alignment weights"),
+    (_ROLE_ALIGNMENT_WEIGHT_KEYS, "evidence_retrieval role semantic alignment weights"),
+    (_DOMAIN_ALIGNMENT_WEIGHT_KEYS, "evidence_retrieval domain semantic alignment weights"),
 )
 
 
@@ -999,6 +1027,7 @@ _GROUP_TO_WORKFLOW_STAGES: dict[str, tuple[str, ...]] = {
         _WORKFLOW_STAGE_CV_GENERATION,
     ),
     "agentic": (
+        _WORKFLOW_STAGE_SHORTLIST,
         _WORKFLOW_STAGE_CV_GENERATION,
     ),
     "cv_composition": (
@@ -1019,7 +1048,7 @@ _GROUP_TO_APPLIES_WHEN: dict[str, str] = {
     "run_lifecycle": "Used by control-plane timeout guard for queued/running/manual-wait runs.",
     "ranking": "Used during reranking, fit labeling, and gap classification.",
     "timing": "Used by enrich, ranking, and cv_generation runtime throttling/concurrency controls.",
-    "agentic": "Used by CV-analysis semantic alignment and synonym-management controls.",
+    "agentic": "Used by shared evidence-retrieval semantic alignment and synonym-management controls.",
     "cv_composition": "Used when CV generation decides section visibility and output composition intent.",
     "cv_validation": "Used by post-generation CV validation checks.",
     "cv_preset": "Used when resolving CV preset/model defaults for generation.",
@@ -1049,9 +1078,13 @@ def _seed_schema_entry_metadata(entry: dict[str, Any]) -> None:
         entry.setdefault("stage", _STAGE_CROSS_STAGE)
         entry.setdefault("control_surface", _CONTROL_SURFACE_STANDARD_PIPELINE)
         return
-    if key.startswith("cv_analysis.semantic_alignment."):
+    if key.startswith("evidence_retrieval.semantic_alignment."):
         entry.setdefault("stage", _STAGE_CROSS_STAGE)
         entry.setdefault("control_surface", _CONTROL_SURFACE_AGENTIC_RUNTIME)
+        entry.setdefault(
+            "workflow_stages",
+            [_WORKFLOW_STAGE_SHORTLIST, _WORKFLOW_STAGE_CV_GENERATION, _STAGE_CROSS_STAGE],
+        )
 
 for _schema_entry in SETTINGS_SCHEMA:
     _seed_schema_entry_metadata(_schema_entry)
@@ -1182,7 +1215,7 @@ def _default_decision_area(entry: dict[str, Any]) -> str:
             "synonym_management.apply_approved_enabled",
         }:
             return _DECISION_AREA_ENABLEMENT
-    if key.startswith("cv_analysis.semantic_alignment."):
+    if key.startswith("evidence_retrieval.semantic_alignment."):
         if key.endswith("_weight"):
             return _DECISION_AREA_QUALITY_TARGETS
         if key.endswith("channel_pool_size"):
@@ -1217,10 +1250,10 @@ def _build_settings_ia_metadata() -> dict[str, dict[str, Any]]:
             # Keep per-key canonical stage and workflow participation explicitly separated.
             "workflow_stages": _default_workflow_stages(entry, stage_id),
             "risk": risk,
-            "runtime_used": key not in _METADATA_ONLY_KEYS,
+            "runtime_used": key not in _METADATA_ONLY_KEYS and key not in _HIDDEN_LEGACY_KEYS,
             "metadata_only": key in _METADATA_ONLY_KEYS,
-            "override_policy": "hidden_until_enabled" if key not in _METADATA_ONLY_KEYS else "disabled",
-            "can_override": key not in _METADATA_ONLY_KEYS,
+            "override_policy": "hidden_until_enabled" if key in _EDITABLE_KEYS else "disabled",
+            "can_override": key in _EDITABLE_KEYS,
             "is_dangerous": risk == "high" or group in _DANGER_ZONE_GROUPS,
             "advanced": _default_ia_domain(entry) == _IA_DOMAIN_ADVANCED,
             "complexity_view": COMPLEXITY_VIEW_ADVANCED if _default_ia_domain(entry) == _IA_DOMAIN_ADVANCED else COMPLEXITY_VIEW_BASIC,
@@ -1488,19 +1521,11 @@ def build_settings_page_spec() -> dict[str, Any]:
                 {
                     "id": "ranking-weights",
                     "title": "Structured Factor Weights",
-                    "helper": "All six structured-factor weights must sum to 1.0 (±0.01). Baseline mode remains fixed to holistic AI only.",
+                    "helper": "Structured-fit diagnostic/reserved values. These weights inform structured-fit diagnostics and do not affect the current holistic final score.",
                     "submit_kind": "group",
                     "submit_slug": "ranking-weights",
+                    "read_only": True,
                     "keys": RANKING_GROUPS["ranking-weights"],
-                },
-                {
-                    "id": "ranking-preference-fit",
-                    "title": "Declared Preference Mix",
-                    "helper": "Split explicit preference alignment across domain, role family, and work mode.",
-                    "submit_kind": "group",
-                    "submit_slug": "preference-fit-weights",
-                    "form_id": "form-preference-fit-weights",
-                    "keys": RANKING_GROUPS["preference-fit-weights"],
                 },
                 {
                     "id": "ranking-missing-defaults",
@@ -1874,12 +1899,12 @@ def merge_and_validate_settings(
         for entry in settings_schema_with_runtime_defaults(baseline_config)
     }
     for index, source in enumerate((current_settings or {}, changes)):
-        for raw_key, raw_value in source.items():
-            key = canonical_settings_key(raw_key)
+        normalized_source = _normalize_settings_aliases(source)
+        for key, raw_value in normalized_source.items():
             if index == 0 and key in RETIRED_SETTINGS_KEYS:
                 continue
             if key not in _ALL_SCHEMA_BY_KEY:
-                raise ValidationError(f"Unknown setting key: '{raw_key}'")
+                raise ValidationError(f"Unknown setting key: '{key}'")
             try:
                 effective[key] = coerce_value(key, raw_value)
             except (TypeError, ValueError) as exc:
@@ -1887,7 +1912,7 @@ def merge_and_validate_settings(
 
     changed_keys = {canonical_settings_key(key) for key in changes}
     if changed_keys & _AGENTIC_ADVANCED_QUALITY_TARGET_KEYS and not effective[
-        "cv_analysis.semantic_alignment.enabled"
+        "evidence_retrieval.semantic_alignment.enabled"
     ]:
         raise ValidationError("Turn on Semantic Alignment before changing semantic match weights.")
 
@@ -1915,7 +1940,10 @@ def derive_settings_warnings(settings: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def settings_disabled_reasons(settings: dict[str, Any]) -> dict[str, str]:
-    if bool(settings.get("cv_analysis.semantic_alignment.enabled")):
+    enabled = settings.get("evidence_retrieval.semantic_alignment.enabled")
+    if enabled is None:
+        enabled = settings.get("cv_analysis.semantic_alignment.enabled")
+    if bool(enabled):
         return {}
     return {
         "cv-skills": "Turn on Semantic Alignment to configure Skills Match.",
@@ -2042,11 +2070,39 @@ def pipeline_settings_projection(
         },
         {
             "id": "shortlisting",
-            "title": "Shortlisting",
-            "description": "Control how many screened listings continue to ranking.",
-            "sections": [{"title": "Candidate Scope", "rows": [
-                row("pipeline.vector_search_top_n", kind="mirror", owner_page="overview"),
-            ]}],
+            "title": "Evidence & Shortlisting",
+            "description": "Control shortlisting pool size and shared evidence retrieval used by requirement-aware Shortlisting and CV Generation.",
+            "sections": [
+                {"title": "Candidate Scope", "rows": [
+                    row("pipeline.vector_search_top_n", kind="mirror", owner_page="overview"),
+                ]},
+                {
+                    "title": "Evidence Scope",
+                    "description": "Shared evidence-matching rules applied during Shortlisting assessment and CV Generation evidence selection.",
+                    "rows": [
+                        row("evidence_retrieval.experience_evidence_mode", label="Match strictness"),
+                    ],
+                },
+                {
+                    "title": "Semantic Alignment",
+                    "description": "Shared semantic matching and candidate-pool bounds for Shortlisting and CV Generation.",
+                    "rows": [
+                        row("evidence_retrieval.semantic_alignment.enabled", label="Semantic Alignment"),
+                        row("evidence_retrieval.semantic_alignment.model", kind="readonly", label="Embedding Model"),
+                        row("evidence_retrieval.semantic_alignment.channel_pool_size", label="Semantic Channel Pool Size"),
+                    ],
+                },
+                {
+                    "title": "Match Methods",
+                    "description": "Balance exact wording against semantic similarity for Shortlisting and CV Generation.",
+                    "rows": [
+                        managed("cv-skills", "Skills Match", "Balance exact skill wording against semantic similarity.", sorted(_REQUIRED_SKILL_ALIGNMENT_WEIGHT_KEYS)),
+                        managed("cv-role", "Role Match", "Balance exact role wording against semantic similarity.", sorted(_ROLE_ALIGNMENT_WEIGHT_KEYS)),
+                        managed("cv-responsibilities", "Responsibilities Match", "Balance exact responsibility wording against semantic similarity.", sorted(_RESPONSIBILITY_ALIGNMENT_WEIGHT_KEYS)),
+                        managed("cv-domain", "Domain Match", "Balance exact domain wording against semantic similarity.", sorted(_DOMAIN_ALIGNMENT_WEIGHT_KEYS)),
+                    ],
+                },
+            ],
         },
         {
             "id": "ranking",
@@ -2060,17 +2116,12 @@ def pipeline_settings_projection(
                 {"title": "Request Budget", "rows": [
                     row("pipeline.ranking_request_max_chars"),
                 ]},
-                {"title": "Scoring", "rows": [managed(
-                    "factor-weights",
-                    "Factor Weights",
-                    "Set how strongly each fit factor influences the final ranking score.",
-                    RANKING_GROUPS["ranking-weights"],
-                    details_groups=[{
-                        "id": "preference-fit",
-                        "label": "Preference Fit Balance",
-                        "keys": RANKING_GROUPS["preference-fit-weights"],
-                    }],
-                )]},
+                {
+                    "title": "Factor Weights",
+                    "badge": "Read-only · Diagnostic / Reserved",
+                    "description": "Structured-fit diagnostic/reserved values. These weights inform structured-fit diagnostics and do not affect the current holistic final score.",
+                    "rows": [row(key, kind="readonly") for key in RANKING_GROUPS["ranking-weights"]],
+                },
                 {"title": "Fit Labels", "rows": [
                     row("ranking_policy.fit_label_thresholds.strong"),
                     row("ranking_policy.fit_label_thresholds.stretch"),
@@ -2080,25 +2131,14 @@ def pipeline_settings_projection(
         {
             "id": "cv-generation",
             "title": "CV Generation",
-            "description": "Choose content and evidence settings for generated CVs.",
+            "description": "Choose content and output limits for generated CVs.",
             "sections": [
                 {"title": "Composition", "rows": [
                     managed("included-sections", "Included Sections", "Choose which CV sections are included.", CV_GROUPS["cv-composition"]),
                     row("cv.workflow.max_rounds"),
                 ]},
-                {"title": "Evidence Scope", "rows": [
+                {"title": "Evidence Scope", "description": "Final evidence items retained per ranked job. Shared matching and strictness settings live in Evidence & Shortlisting.", "rows": [
                     row("pipeline.evidence_top_k", kind="mirror", owner_page="overview"),
-                    row("cv_analysis.experience_evidence_mode", label="Match strictness"),
-                ]},
-                {"title": "Semantic Alignment", "rows": [
-                    row("cv_analysis.semantic_alignment.enabled", label="Semantic Alignment"),
-                    row("cv_analysis.semantic_alignment.model", kind="readonly", label="Embedding Model"),
-                ]},
-                {"title": "Match Methods", "rows": [
-                    managed("cv-skills", "Skills Match", "Balance exact skill wording against semantic similarity.", sorted(_REQUIRED_SKILL_ALIGNMENT_WEIGHT_KEYS)),
-                    managed("cv-role", "Role Match", "Balance exact role wording against semantic similarity.", sorted(_ROLE_ALIGNMENT_WEIGHT_KEYS)),
-                    managed("cv-responsibilities", "Responsibilities Match", "Balance exact responsibility wording against semantic similarity.", sorted(_RESPONSIBILITY_ALIGNMENT_WEIGHT_KEYS)),
-                    managed("cv-domain", "Domain Match", "Balance exact domain wording against semantic similarity.", sorted(_DOMAIN_ALIGNMENT_WEIGHT_KEYS)),
                 ]},
             ],
         },
@@ -2145,26 +2185,61 @@ def apply_settings_to_config(config: dict[str, Any], settings: dict[str, Any]) -
     """
     normalized = _normalize_settings_aliases(settings)
     for key, value in normalized.items():
-        path = _ALL_SCHEMA_BY_KEY[key]["config_path"]
-        target = config
-        for part in path[:-1]:
-            target = target.setdefault(part, {})
-        target[path[-1]] = value
+        entry = _ALL_SCHEMA_BY_KEY[key]
+        for path in (entry["config_path"], entry.get("legacy_config_path")):
+            if not path:
+                continue
+            target = config
+            for part in path[:-1]:
+                target = target.setdefault(part, {})
+            target[path[-1]] = value
+
 
 _LEGACY_THROUGHPUT_ALIAS_TO_CANONICAL: dict[str, str] = {}
+_LEGACY_RETRIEVAL_ALIAS_TO_CANONICAL: dict[str, str] = {
+    "cv_analysis.experience_evidence_mode": "evidence_retrieval.experience_evidence_mode",
+    "cv_analysis.semantic_alignment.enabled": "evidence_retrieval.semantic_alignment.enabled",
+    "cv_analysis.semantic_alignment.model": "evidence_retrieval.semantic_alignment.model",
+    "cv_analysis.semantic_alignment.required_skill_lexical_weight": "evidence_retrieval.semantic_alignment.required_skill_lexical_weight",
+    "cv_analysis.semantic_alignment.required_skill_semantic_weight": "evidence_retrieval.semantic_alignment.required_skill_semantic_weight",
+    "cv_analysis.semantic_alignment.role_lexical_weight": "evidence_retrieval.semantic_alignment.role_lexical_weight",
+    "cv_analysis.semantic_alignment.role_semantic_weight": "evidence_retrieval.semantic_alignment.role_semantic_weight",
+    "cv_analysis.semantic_alignment.responsibility_lexical_weight": "evidence_retrieval.semantic_alignment.responsibility_lexical_weight",
+    "cv_analysis.semantic_alignment.responsibility_semantic_weight": "evidence_retrieval.semantic_alignment.responsibility_semantic_weight",
+    "cv_analysis.semantic_alignment.domain_lexical_weight": "evidence_retrieval.semantic_alignment.domain_lexical_weight",
+    "cv_analysis.semantic_alignment.domain_semantic_weight": "evidence_retrieval.semantic_alignment.domain_semantic_weight",
+    "cv_analysis.semantic_alignment.channel_pool_size": "evidence_retrieval.semantic_alignment.channel_pool_size",
+}
+_LEGACY_ALIAS_TO_CANONICAL: dict[str, str] = {
+    **_LEGACY_THROUGHPUT_ALIAS_TO_CANONICAL,
+    **_LEGACY_RETRIEVAL_ALIAS_TO_CANONICAL,
+}
+_CANONICAL_TO_LEGACY_ALIASES: dict[str, tuple[str, ...]] = {}
+for _legacy_key, _canonical_key in _LEGACY_ALIAS_TO_CANONICAL.items():
+    _CANONICAL_TO_LEGACY_ALIASES.setdefault(_canonical_key, ())
+    _CANONICAL_TO_LEGACY_ALIASES[_canonical_key] = (
+        *_CANONICAL_TO_LEGACY_ALIASES[_canonical_key],
+        _legacy_key,
+    )
+
+
+def legacy_aliases_for_canonical_key(key: str) -> tuple[str, ...]:
+    canonical = canonical_settings_key(key)
+    return _CANONICAL_TO_LEGACY_ALIASES.get(canonical, ())
+
 
 def canonical_settings_key(key: str) -> str:
     raw_key = str(key or "").strip()
-    return _LEGACY_THROUGHPUT_ALIAS_TO_CANONICAL.get(raw_key, raw_key)
+    return _LEGACY_ALIAS_TO_CANONICAL.get(raw_key, raw_key)
+
 
 def _normalize_settings_aliases(settings: dict[str, Any]) -> dict[str, Any]:
-    """Apply canonical-over-legacy precedence for throughput compatibility aliases."""
-    normalized = dict(settings)
-    for legacy_key, canonical_key in _LEGACY_THROUGHPUT_ALIAS_TO_CANONICAL.items():
-        if canonical_key in normalized:
-            continue
-        if legacy_key in normalized:
-            normalized[canonical_key] = normalized[legacy_key]
+    """Apply canonical-over-legacy precedence within one settings source layer."""
+    normalized: dict[str, Any] = {}
+    for raw_key, raw_value in settings.items():
+        key = canonical_settings_key(raw_key)
+        if key == raw_key or key not in normalized:
+            normalized[key] = raw_value
     return normalized
 
 

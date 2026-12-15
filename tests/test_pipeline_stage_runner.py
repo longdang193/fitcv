@@ -615,6 +615,127 @@ def test_valid_current_fingerprints_and_complete_coverage_remain_reusable(monkey
     assert admitted[0]["coverage"]["required"]["supported"] == 1
 
 
+def test_pre_migration_coverage_snapshot_without_retrieval_identity_is_recomputed(monkeypatch) -> None:
+    from fitcv.contracts import build_coverage_fingerprints
+
+    retrieval_calls: list[int] = []
+
+    def retrieve(_profile, _job, top_k, *, config=None, evidence_projection=None):
+        retrieval_calls.append(top_k)
+        return {
+            "assessment_candidates": [
+                {
+                    "evidence_id": "ev-current",
+                    "content_hash": "current-content",
+                    "requirement_assessments": {
+                        "req-1": {
+                            "qualified_support": True,
+                            "canonical_match": True,
+                            "qualifier_status": "verified",
+                        }
+                    },
+                }
+            ]
+        }
+
+    monkeypatch.setattr(
+        pipeline_stage_runner,
+        "build_evidence_projection",
+        lambda profile: {"items": [{"evidence_id": "ev-1"}], "fingerprint": "projection-historical"},
+    )
+    monkeypatch.setattr(pipeline_stage_runner, "retrieve_evidence_bundle", retrieve)
+    profile = {"revision": "profile-historical"}
+    historical_config = {
+        "pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"},
+        "cv_analysis": {"experience_evidence_mode": "full"},
+    }
+    current_config = {
+        "pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"},
+        "evidence_retrieval": {"experience_evidence_mode": "full"},
+    }
+    evidence_items = [
+        {
+            "occurrence_id": "req-1",
+            "requirement_id": "req-1",
+            "support_status": "supported",
+            "evidence_id": "ev-1",
+            "content_hash": "content-1",
+        }
+    ]
+    historical_job = {
+        "job_url": "https://example.test/pre-migration-reuse",
+        "requirement_occurrences": [
+            {"occurrence_id": "req-1", "category": "required", "source_wording": "Python"}
+        ],
+        "requirement_coverage": evidence_items,
+    }
+    historical_fingerprints = build_coverage_fingerprints(
+        requirement_contract="requirement_occurrence_v1",
+        assessment_inputs={
+            "job_identity": historical_job["job_url"],
+            "requirements": [],
+            "responsibilities": [],
+            "preferred_skills": [],
+            "requirement_occurrences": historical_job["requirement_occurrences"],
+            "candidate_profile_revision": "profile-historical",
+            "evidence_projection_fingerprint": "projection-historical",
+        },
+        evidence_compatibility=[
+            {
+                "occurrence_id": "req-1",
+                "evidence_id": "ev-1",
+                "evidence_revision": None,
+                "revision": None,
+                "content_hash": "content-1",
+                "evidence_content_hash": None,
+                "projection_version": None,
+            }
+        ],
+        retrieval_policy={"strategy": "hybrid_rrf_v1", "top_k": 3},
+        support_policy="requirement_aware_v1",
+    )
+    assert historical_fingerprints["fingerprint"] == (
+        "2be146fc4792c5fb7d626f8841cb42e402c9789ca0321bf6315b69ae2604c3ea"
+    )
+    historical_job["coverage_fingerprints"] = historical_fingerprints
+    historical_job["coverage"] = {
+        "states": [
+            {
+                "occurrence_id": "req-1",
+                "category": "required",
+                "state": "S",
+                "assessment_complete": True,
+                "failure_derived": False,
+            }
+        ],
+        "required": {"supported": 1, "partial": 0, "not_evidenced": 0, "unknown": 0, "total": 1, "ratio": 1.0, "active": True},
+        "duties": {"supported": 0, "partial": 0, "not_evidenced": 0, "unknown": 0, "total": 0, "ratio": None, "active": False},
+        "preferred": {"supported": 0, "partial": 0, "not_evidenced": 0, "unknown": 0, "total": 0, "ratio": None, "active": False},
+        "active_core_mask": {"required": True, "duties": False},
+        "assessment_complete": True,
+        "failure_derived": False,
+    }
+
+    state: dict = {}
+    admitted, *_ = pipeline_stage_runner._execute_requirement_aware_shortlist_stage(
+        run_id="run-pre-migration-reuse",
+        state=state,
+        profile=profile,
+        passed_jobs=[historical_job],
+        config=current_config,
+        reporter=None,
+        pipeline_store=_stage5_store(),
+        set_span_attributes=lambda attributes: None,
+    )
+
+    assert len(admitted) == 1
+    assert retrieval_calls == [3]
+    assert admitted[0]["coverage"]["required"]["supported"] == 1
+    assert state["shortlist_diagnostics"]["coverage_reuse_rejections"][historical_job["job_url"]] == (
+        "coverage_fingerprint_retrieval_policy_stale"
+    )
+
+
 def test_current_fingerprint_does_not_reuse_coverage_missing_a_current_occurrence(monkeypatch) -> None:
     from fitcv.contracts import build_coverage_fingerprints
 

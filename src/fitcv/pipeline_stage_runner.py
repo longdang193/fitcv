@@ -34,7 +34,10 @@ from fitcv.config import (
 )
 from fitcv.ai_score import build_ranking_input_diagnostics, build_ranking_job_input
 from fitcv.evidence import (
+    _cv_analysis_policy_settings,
+    _semantic_alignment_settings,
     build_evidence_projection,
+    resolve_experience_evidence_mode,
     retrieve_evidence_bundle,
     select_ranking_evidence,
 )
@@ -182,7 +185,13 @@ def _coverage_fingerprint_components(
             for item in evidence
             if isinstance(item, Mapping)
         ],
-        "retrieval_policy": {"strategy": resolve_retrieval_strategy(dict(config)), "top_k": 3},
+        "retrieval_policy": {
+            "strategy": resolve_retrieval_strategy(dict(config)),
+            "top_k": 3,
+            "experience_evidence_mode": resolve_experience_evidence_mode(dict(config)),
+            "semantic_alignment": _semantic_alignment_settings(dict(config)),
+            "selection_policy": _cv_analysis_policy_settings(dict(config)),
+        },
         "support_policy": resolve_shortlist_policy(dict(config), strategy="core_pareto_evidence_v1"),
     }
 

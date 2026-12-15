@@ -2,76 +2,80 @@
 
 ## Purpose
 
-Defines the shared, stage-independent retrieval of candidate evidence for requirement-aware Shortlisting and CV Generation, including its settings ownership, compatibility behavior, and diagnostic presentation.
+Defines the shared, stage-independent retrieval of candidate evidence for requirement-aware Shortlisting and CV Generation, including configuration migration and historical compatibility.
 
 ## ADDED Requirements
 
-### Requirement: Shared evidence retrieval owns its settings
-The system SHALL load evidence matching, evidence selection, and channel-pool settings from a shared evidence-retrieval configuration contract used by every active caller.
+### Requirement: Active callers use one shared evidence-retrieval contract
+The system SHALL load matching, experience-evidence, and selection settings from `evidence_retrieval.semantic_alignment.*`, `evidence_retrieval.experience_evidence_mode`, and `evidence_retrieval.selection_policy` consistently for every active caller.
 
 #### Scenario: Requirement-aware Shortlisting assesses a job
 - **WHEN** a job enters requirement-aware Shortlisting
-- **THEN** candidate evidence is retrieved using the shared evidence-retrieval settings
-- **AND** the resulting assessments remain inputs to shortlist admission
+- **THEN** candidate evidence and assessments use the resolved shared retrieval settings
+- **AND** those assessments remain inputs to shortlist admission
 
 #### Scenario: CV Generation prepares evidence
 - **WHEN** CV Generation prepares evidence for a ranked job
-- **THEN** it uses the same shared evidence-retrieval settings and semantics as Shortlisting
+- **THEN** it uses the same resolved retrieval settings and semantics as Shortlisting
 
-### Requirement: Semantic alignment controls lexical and semantic evidence matching
-The system SHALL use the configured semantic-alignment toggle, supported model, per-channel lexical/semantic weights, and channel-pool size for shared candidate-evidence retrieval.
+### Requirement: Semantic alignment settings control evidence matching
+The system SHALL apply the configured semantic toggle, supported model, channel weights, and pool bound without losing saved values when semantic matching is disabled.
 
-#### Scenario: Semantic alignment is enabled and available
-- **WHEN** retrieval evaluates evidence with semantic alignment enabled and its embedding backend available
+#### Scenario: Semantic matching is enabled and available
+- **WHEN** retrieval evaluates evidence with semantic matching enabled and its embedding backend available
 - **THEN** each supported channel combines lexical and semantic scores using its configured weights
 - **AND** retrieval considers no more than the configured pool size per channel
 
-#### Scenario: Semantic alignment is disabled or unavailable
-- **WHEN** semantic alignment is disabled or its embedding backend cannot provide a score
+#### Scenario: Semantic matching is disabled or unavailable
+- **WHEN** semantic matching is disabled or the embedding backend cannot provide a score
 - **THEN** retrieval continues with lexical matching and reports the applicable fallback diagnostic
+- **AND** disabling the setting does not clear its saved model or channel weights
 
-### Requirement: Evidence retrieval settings identify their shared effect
-Pipeline Settings SHALL expose active evidence-retrieval controls under a shared evidence or Shortlisting section and describe their effects on both shortlist requirement assessment and CV evidence selection.
+### Requirement: Experience-evidence and selection policies retain their behavior
+The system SHALL apply each supported experience-evidence mode and evidence-selection policy value through the shared contract to every applicable active caller.
 
-#### Scenario: User views active retrieval controls
+#### Scenario: Experience-evidence mode is selected
+- **WHEN** a supported experience-evidence mode is configured
+- **THEN** each applicable caller applies that mode's existing evidence eligibility behavior
+
+#### Scenario: Evidence-selection policy is configured
+- **WHEN** a supported evidence-selection policy value is configured
+- **THEN** each applicable caller applies its existing selection, quota, and trimming behavior
+
+### Requirement: Legacy aliases preserve per-source configuration precedence
+The system SHALL preserve established source precedence when mapping legacy retrieval aliases to canonical settings and SHALL distinguish explicit values from defaults.
+
+#### Scenario: A legacy explicit value conflicts with a lower-priority canonical default
+- **WHEN** an explicit legacy value and a canonical default provide different values for the same setting
+- **THEN** the explicit legacy value remains effective under the established source precedence
+
+#### Scenario: Canonical and legacy values conflict in one source
+- **WHEN** canonical and legacy values for one setting are both explicitly present in the same source layer
+- **THEN** the canonical value takes precedence for that setting without overriding higher-priority source layers
+
+#### Scenario: Partial values include false or zero
+- **WHEN** a source contains a partial settings object with an explicit `false` or `0` value
+- **THEN** the explicit value is preserved during alias normalization and merge
+
+### Requirement: Historical runs retain captured retrieval semantics and safe reuse
+The system SHALL resolve historical retrieval using the run's captured settings and preserve reuse only when compatibility with the historical artifact identity is established.
+
+#### Scenario: A historical snapshot contains legacy retrieval settings
+- **WHEN** an older run is inspected or resumed with legacy retrieval keys
+- **THEN** its effective retrieval settings follow the snapshot's historical semantics rather than current defaults
+
+#### Scenario: A pre-migration artifact is eligible for reuse
+- **WHEN** a historical artifact has a pre-migration fingerprint and its effective inputs and retrieval settings match the current request
+- **THEN** the existing reuse lookup can select that artifact without rewriting the historical snapshot
+
+#### Scenario: Historical reuse identity cannot be proven
+- **WHEN** the compatibility layer cannot establish that a historical artifact matches the current retrieval contract
+- **THEN** the system recomputes the result instead of reusing an uncertain artifact
+
+### Requirement: Settings identify the shared retrieval effect
+Pipeline Settings SHALL expose active retrieval controls in a shared Evidence or Shortlisting area and describe their effects on Shortlisting assessment and CV evidence selection.
+
+#### Scenario: A user views active retrieval controls
 - **WHEN** a user opens Pipeline Settings
-- **THEN** semantic alignment and its active matching controls are presented as shared evidence-retrieval settings
-- **AND** the embedding model is shown as read-only when only one model is supported
-
-### Requirement: Inactive ranking controls are not presented as effective ranking choices
-Pipeline Settings SHALL omit editable Preference Fit Balance controls while preserving Factor Weights as read-only diagnostics clearly labeled as reserved or inactive under the active holistic-only baseline.
-
-#### Scenario: User edits ranking settings
-- **WHEN** a user opens or saves Pipeline Settings under the holistic-only baseline
-- **THEN** Preference Fit Balance cannot be edited as a ranking control
-- **AND** Factor Weights remain visible only as read-only diagnostic or reserved values
-
-### Requirement: Legacy evidence settings remain readable during migration
-The system SHALL accept supported historical evidence-retrieval settings from the retired `cv_analysis` namespace while treating the shared evidence-retrieval namespace as canonical for new settings and run snapshots.
-
-#### Scenario: Historical settings contain only legacy keys
-- **WHEN** a saved configuration or run snapshot contains supported evidence-retrieval values under `cv_analysis`
-- **THEN** the system resolves those values to the shared retrieval contract without changing their effective behavior
-- **AND** new settings writes and snapshots use the canonical shared namespace
-
-### Requirement: Legacy shortlist modes are governed by the rollback window
-The system SHALL retain `legacy_retrieval_v1` and `legacy_production_v1` as selectable compatibility modes only while their rollback window remains open; after closure, their removal and schema-default alignment with the promoted runtime configuration SHALL be handled as a separately approved change.
-
-#### Scenario: Rollback window remains open
-- **WHEN** the legacy shortlist rollback window is still supported
-- **THEN** the legacy modes remain available with their existing behavior
-- **AND** the active runtime defaults remain the promoted shortlist strategy and policy
-
-#### Scenario: Rollback window is closed
-- **WHEN** the rollback-window exit criteria are met and a removal change is approved
-- **THEN** the legacy shortlist modes are removed
-- **AND** settings schema defaults match the promoted runtime configuration
-
-#### Scenario: Canonical and legacy values conflict
-- **WHEN** both canonical and legacy values for the same retrieval setting are present
-- **THEN** the canonical shared value takes precedence deterministically
-- **AND** the legacy value does not silently overwrite it
-
-#### Scenario: Retired settings remain in stored configuration
-- **WHEN** a stored configuration contains already-retired CV Analysis settings during compatibility cleanup
-- **THEN** those settings remain hidden from editable Pipeline Settings and do not select a deprecated execution stage
+- **THEN** active retrieval controls are presented as shared evidence settings
+- **AND** the embedding model is read-only when only one model is supported

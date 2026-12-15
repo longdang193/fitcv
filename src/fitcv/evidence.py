@@ -47,7 +47,7 @@ from fitcv.candidate import (
     flatten_skills,
     managed_candidate_profile_provenance,
 )
-from fitcv.config import get_embedding_model
+from fitcv.config import get_embedding_model, normalize_evidence_retrieval_config
 from fitcv.semantic_snapshot import (
     build_semantic_snapshot,
     compile_semantic_policy,
@@ -270,7 +270,8 @@ class SemanticAlignmentSettings:
 def _selection_policy_model(config: dict[str, Any] | None) -> SelectionPolicy:
     selection_policy: dict[str, Any] = {}
     if isinstance(config, dict):
-        selection_policy = dict((config.get("cv_analysis") or {}).get("selection_policy") or {})
+        normalized = normalize_evidence_retrieval_config(config)
+        selection_policy = dict((normalized.get("evidence_retrieval") or {}).get("selection_policy") or {})
     channel_weights = dict(selection_policy.get("channel_weights") or {})
     quotas = dict(selection_policy.get("quotas") or {})
     trimming = dict(selection_policy.get("trimming") or {})
@@ -781,8 +782,9 @@ def _cosine_similarity(lhs: list[float], rhs: list[float]) -> float:
 def _semantic_alignment_settings_model(config: dict[str, Any] | None) -> SemanticAlignmentSettings:
     semantic_alignment: dict[str, Any] = {}
     if isinstance(config, dict):
-        cv_analysis_config = dict(config.get("cv_analysis") or {})
-        semantic_alignment = dict(cv_analysis_config.get("semantic_alignment") or {})
+        normalized = normalize_evidence_retrieval_config(config)
+        retrieval_config = dict(normalized.get("evidence_retrieval") or {})
+        semantic_alignment = dict(retrieval_config.get("semantic_alignment") or {})
     return SemanticAlignmentSettings(
         enabled=bool(
             semantic_alignment.get("enabled", DEFAULT_SEMANTIC_ALIGNMENT_ENABLED)
@@ -843,7 +845,8 @@ def _semantic_alignment_settings(config: dict[str, Any] | None) -> dict[str, Any
 
 
 def resolve_experience_evidence_mode(config: dict[str, Any] | None) -> str:
-    value = str(dict(config or {}).get("cv_analysis", {}).get("experience_evidence_mode") or "full").strip().lower()
+    normalized = normalize_evidence_retrieval_config(config)
+    value = str((normalized.get("evidence_retrieval") or {}).get("experience_evidence_mode") or "full").strip().lower()
     return value if value in EXPERIENCE_EVIDENCE_MODES else "full"
 
 

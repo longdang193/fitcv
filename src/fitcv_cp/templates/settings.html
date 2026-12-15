@@ -13,7 +13,7 @@
   <div id="pipeline-settings-sections" class="stack">
     {% for section in pipeline_page.sections %}
     <details class="section-card collapsible-section setting-section" data-section open>
-      <summary><span class="section-heading"><strong>{{ section.title }}</strong></span></summary>
+      <summary><span class="section-heading"><strong>{{ section.title }}{% if section.badge %} <span class="badge">{{ section.badge }}</span>{% endif %}</strong>{% if section.description %}<span>{{ section.description }}</span>{% endif %}</span></summary>
       <div class="section-content settings-card">
       {% for row in section.rows %}
       {% set value = pipeline_resource['values'].get(row.key) if row.key else none %}
@@ -21,8 +21,8 @@
       {% set disabled_reason = pipeline_resource['disabled_reasons'].get(row.id) %}
       <div class="settings-row row{% if row.kind == 'mirror' %} is-mirror{% elif disabled_reason %} is-disabled{% endif %}" data-setting-row="{{ row.id }}">
         <span>
-          {% if row.kind in ['direct', 'membership'] %}<label for="{{ control_id }}"><strong>{{ row.label }}</strong></label>{% else %}<strong>{{ row.label }}</strong>{% endif %}
-          <p>{{ row.description }}</p>
+          {% if row.kind in ['direct', 'membership'] %}<label for="{{ control_id }}"><strong>{{ row.label }}</strong></label>{% elif row.kind in ['mirror', 'readonly'] %}<span id="{{ control_id }}-label"><strong>{{ row.label }}</strong></span>{% else %}<strong>{{ row.label }}</strong>{% endif %}
+          <p id="{{ control_id }}-desc">{{ row.description }}</p>
           {% if row.kind == 'mirror' %}<p class="supporting-text">Managed in Overview.</p>{% endif %}
           {% if row.kind == 'manage' %}<span class="transaction-summary" data-transaction-summary="{{ row.id }}">{{ row['keys']|length }} settings</span><p class="supporting-text" id="disabled-{{ row.id }}" data-disabled-reason="{{ row.id }}">{{ disabled_reason or '' }}</p>{% endif %}
         </span>
@@ -31,12 +31,14 @@
           <label class="switch"><input id="{{ control_id }}" data-setting-key="{{ row.key }}" data-setting-member="{{ row.member }}" data-setting-type="bool" data-pipeline-mutable type="checkbox"{% if row.member in pipeline_resource['values'].get(row.key, []) %} checked{% endif %} aria-label="{{ row.label }}"><span class="track" aria-hidden="true"></span></label>
           {% elif row.kind == 'direct' and row.type == 'bool' %}
           <label class="switch"><input id="{{ control_id }}" data-setting-key="{{ row.key }}" data-setting-type="bool" data-pipeline-mutable type="checkbox"{% if value %} checked{% endif %} aria-label="{{ row.label }}"><span class="track" aria-hidden="true"></span></label>
+          {% elif row.kind == 'direct' and row.options %}
+          <select class="field" id="{{ control_id }}" data-setting-key="{{ row.key }}" data-setting-type="{{ row.type }}" data-pipeline-mutable aria-label="{{ row.label }}" aria-describedby="{{ control_id }}-desc">{% for opt in row.options %}<option value="{{ opt }}"{% if value == opt %} selected{% endif %}>{{ opt|title }}</option>{% endfor %}</select>
           {% elif row.kind == 'direct' and row.type in ['int', 'float'] %}
           <input class="field" id="{{ control_id }}" data-setting-key="{{ row.key }}" data-setting-type="{{ row.type }}" data-pipeline-mutable type="number" value="{{ value }}"{% for name, attr in row.input_attrs.items() %} {{ name }}="{{ attr }}"{% endfor %} required aria-label="{{ row.label }}">
           {% elif row.kind == 'manage' %}
           <button class="btn-secondary" type="button" data-manage-row="{{ row.id }}" data-pipeline-mutable{% if disabled_reason %} disabled data-server-disabled="true" aria-describedby="disabled-{{ row.id }}"{% endif %}>Manage</button>
           {% elif row.kind in ['mirror', 'readonly'] %}
-          <span class="mirror-value" data-setting-value="{{ row.key }}">{% if value is sequence and value is not string %}{{ value|join(', ') }}{% else %}{{ value }}{% endif %}</span>
+          <span class="mirror-value" id="{{ control_id }}" data-setting-value="{{ row.key }}" role="textbox" aria-readonly="true" tabindex="0" aria-labelledby="{{ control_id }}-label" aria-describedby="{{ control_id }}-desc">{% if value is sequence and value is not string %}{{ value|join(', ') }}{% else %}{{ value }}{% endif %}</span>
           {% endif %}
         </span>
       </div>

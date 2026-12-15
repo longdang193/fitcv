@@ -4392,6 +4392,155 @@ def test_update_status_and_events_persist() -> None:
     assert len(events) == 1
     assert json.loads(str(events[0].payload_json)) == {"attempt": 1}
 
+
+def test_cv_generation_start_event_marks_active_stage_running() -> None:
+    run_id = "run-cv-generation-stage-start"
+    _create_normalized_run_with_jobs(
+        run_id,
+        [{"title": "Analyst", "job_url": "https://example.com/analyst"}],
+    )
+    sqlite_store.update_run_status(run_id, RunStatus.RUNNING)
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+        conn.execute(
+            """UPDATE run_stage_executions
+               SET status='skipped', progress_total=30, finished_at='prior-snapshot'
+               WHERE run_id=? AND stage_id='cv-generation'""",
+            (run_id,),
+        )
+        conn.commit()
+
+    event = RunEvent(
+        run_id=run_id,
+        event_id="cv-generation-start-1",
+        stage="layer4_cv_generation_started",
+        level="info",
+        message="CV generation started [item 1/15]",
+        created_at=datetime.datetime.now(datetime.timezone.utc),
+        payload_json=json.dumps(
+            {
+                "event_name": "cv_generation_started",
+                "input_snapshot": {"generation_index": 0, "generation_total": 15},
+                "artifact_refs": {"stage_id": "cv_generation"},
+            }
+        ),
+    )
+    sqlite_store.append_event(event)
+
+    with sqlite_store._sqlite_connection(
+        Path(sqlite_store._local_sqlite_path()), read_only=True
+    ) as conn:
+        stage = conn.execute(
+            """SELECT status, progress_completed, progress_total, started_at, finished_at
+               FROM run_stage_executions WHERE run_id=? AND stage_id='cv-generation'""",
+            (run_id,),
+        ).fetchone()
+
+    stored_event = sqlite_store.get_events(run_id)[0]
+    assert tuple(stage[:3]) == ("running", 0, 15)
+    assert stage[3] == stored_event.created_at.isoformat()
+    assert stage[4] is None
+    detail = sqlite_store.get_run_detail(run_id)
+    cv_stage = next(item for item in detail["stages"] if item["stage_id"] == "cv-generation")
+    assert cv_stage["status"] == "running"
+    assert cv_stage["progress_total"] == 15
+
+
+def test_enrichment_progress_event_marks_active_stage_running() -> None:
+    run_id = "run-enrichment-stage-progress"
+    _create_normalized_run_with_jobs(
+        run_id,
+        [{"title": "Analyst", "job_url": "https://example.com/analyst"}],
+    )
+    sqlite_store.update_run_status(run_id, RunStatus.RUNNING)
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+        conn.execute(
+            """UPDATE run_stage_executions
+               SET status='skipped', progress_total=0, finished_at='prior-snapshot'
+               WHERE run_id=? AND stage_id='enrichment'""",
+            (run_id,),
+        )
+        conn.commit()
+
+    event = RunEvent(
+        run_id=run_id,
+        event_id="enrichment-work-progress-1",
+        stage="enrich_heartbeat",
+        level="info",
+        message="Enrich in progress",
+        created_at=datetime.datetime.now(datetime.timezone.utc),
+        payload_json=json.dumps(
+            {"phase": "work_progress", "fresh_jobs_total": 30}
+        ),
+    )
+    sqlite_store.append_event(event)
+
+    with sqlite_store._sqlite_connection(
+        Path(sqlite_store._local_sqlite_path()), read_only=True
+    ) as conn:
+        stage = conn.execute(
+            """SELECT status, progress_completed, progress_total, started_at, finished_at
+               FROM run_stage_executions WHERE run_id=? AND stage_id='enrichment'""",
+            (run_id,),
+        ).fetchone()
+
+    stored_event = sqlite_store.get_events(run_id)[0]
+    assert tuple(stage[:3]) == ("running", 0, 30)
+    assert stage[3] == stored_event.created_at.isoformat()
+    assert stage[4] is None
+    detail = sqlite_store.get_run_detail(run_id)
+    enrichment = next(item for item in detail["stages"] if item["stage_id"] == "enrichment")
+    assert enrichment["status"] == "running"
+    assert enrichment["progress_total"] == 30
+
+
+def test_cv_generation_start_event_does_not_reopen_terminal_stage() -> None:
+    run_id = "run-cv-generation-stage-terminal"
+    _create_normalized_run_with_jobs(
+        run_id,
+        [{"title": "Analyst", "job_url": "https://example.com/analyst"}],
+    )
+    sqlite_store.update_run_status(run_id, RunStatus.RUNNING)
+    finished_at = "2026-12-15T17:00:00+00:00"
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+        conn.execute(
+            """UPDATE run_stage_executions
+               SET status='succeeded', progress_completed=15, progress_total=15,
+                   started_at='2026-12-15T16:00:00+00:00', finished_at=?
+               WHERE run_id=? AND stage_id='cv-generation'""",
+            (finished_at, run_id),
+        )
+        conn.commit()
+
+    event = RunEvent(
+        run_id=run_id,
+        event_id="cv-generation-start-late",
+        stage="layer4_cv_generation_started",
+        level="info",
+        message="CV generation started [item 1/15]",
+        created_at=datetime.datetime.now(datetime.timezone.utc),
+        payload_json=json.dumps(
+            {
+                "event_name": "cv_generation_started",
+                "input_snapshot": {"generation_index": 0, "generation_total": 15},
+                "artifact_refs": {"stage_id": "cv_generation"},
+            }
+        ),
+    )
+    sqlite_store.append_event(event)
+
+    with sqlite_store._sqlite_connection(
+        Path(sqlite_store._local_sqlite_path()), read_only=True
+    ) as conn:
+        stage = conn.execute(
+            """SELECT status, progress_completed, progress_total, started_at, finished_at
+               FROM run_stage_executions WHERE run_id=? AND stage_id='cv-generation'""",
+            (run_id,),
+        ).fetchone()
+
+    assert tuple(stage) == (
+        "succeeded", 15, 15, "2026-12-15T16:00:00+00:00", finished_at
+    )
+
 def test_update_status_running_clears_terminal_finished_at_for_replay() -> None:
     run = _make_run("run-replay")
     run.status = RunStatus.SUCCEEDED

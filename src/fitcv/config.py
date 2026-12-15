@@ -72,6 +72,7 @@ _POLICY_FILE_CANDIDATES = [
     ("pipeline", ("runtime/pipeline.yaml", "pipeline.yaml")),
     ("ranking", ("policy/ranking.yaml", "ranking.yaml")),
     ("eligibility", ("policy/eligibility.yaml",)),
+    ("evidence_retrieval", ("policy/evidence_retrieval.yaml", "evidence_retrieval.yaml")),
     ("cv_analysis", ("policy/cv_analysis.yaml", "cv_analysis.yaml")),
     ("prompts", ("runtime/prompts.yaml", "prompts.yaml")),
     ("cv", ("policy/cv.yaml", "cv.yaml")),
@@ -172,6 +173,44 @@ def resolve_shortlist_policy(config: dict[str, Any] | None, *, strategy: str | N
 
 def resolve_shortlist_shadow_enabled(config: dict[str, Any] | None) -> bool:
     return bool(((config or {}).get("pipeline") or {}).get("shortlist_shadow_enabled", False))
+
+
+def _merge_missing_retrieval_values(primary: Any, fallback: Any) -> dict[str, Any]:
+    """Fill missing retrieval leaves from an alias while preserving primary values."""
+    result = dict(primary) if isinstance(primary, dict) else {}
+    if not isinstance(fallback, dict):
+        return result
+    for key, value in fallback.items():
+        if key not in result:
+            result[key] = value
+        elif isinstance(result[key], dict) and isinstance(value, dict):
+            result[key] = _merge_missing_retrieval_values(result[key], value)
+    return result
+
+
+def normalize_evidence_retrieval_config(config: dict[str, Any] | None) -> dict[str, Any]:
+    """Project legacy retrieval aliases into the canonical owner, leaf by leaf.
+
+    Call this on one source layer before merging it with another. Existing
+    canonical leaves win within the layer; the source merge remains responsible
+    for precedence between caller config, policy defaults, and run overrides.
+    """
+    normalized = dict(config) if isinstance(config, dict) else {}
+    legacy = normalized.get("cv_analysis")
+    canonical = normalized.get("evidence_retrieval")
+    if not isinstance(legacy, dict) and not isinstance(canonical, dict):
+        return normalized
+
+    legacy_retrieval = {}
+    if isinstance(legacy, dict):
+        for key in ("semantic_alignment", "experience_evidence_mode", "selection_policy"):
+            if key in legacy:
+                legacy_retrieval[key] = legacy[key]
+    normalized["evidence_retrieval"] = _merge_missing_retrieval_values(
+        canonical,
+        legacy_retrieval,
+    )
+    return normalized
 SUPPORTED_PROVIDER_TYPES = frozenset({"openai", "openai_compatible"})
 SUPPORTED_AUTH_MODES = frozenset({"required", "optional", "none"})
 SUPPORTED_WIRE_APIS = frozenset({"responses", "chat_completions"})
@@ -1399,7 +1438,8 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
                 "Use canonical runtime/control-plane config owners instead.",
                 retired_path,
             )
-    cfg = _normalize_config_keys(cfg)
+    cfg = normalize_evidence_retrieval_config(_normalize_config_keys(cfg))
+    env_has_retrieval_settings = "evidence_retrieval" in cfg
     env_cfg_snapshot = dict(cfg)
     if "eligibility_policy" in env_cfg_snapshot:
         raise ValueError(
@@ -1443,6 +1483,7 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
                 else frozenset()
             ),
         )
+        policy = normalize_evidence_retrieval_config(policy)
         if policy_name == "skill_synonyms":
             _normalize_skill_synonyms(
                 policy.get("skill_synonyms"), source=str(resolved_policy_path)
@@ -1465,6 +1506,14 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
         if policy_name == "pipeline":
             pipeline_policy_snapshot = dict(policy)
         loaded_policy_paths[policy_name] = resolved_policy_path
+        if (
+            policy_name in {"evidence_retrieval", "cv_analysis"}
+            and not env_has_retrieval_settings
+            and isinstance(policy.get("evidence_retrieval"), dict)
+        ):
+            cfg["evidence_retrieval"] = _merge_missing_retrieval_values(
+                cfg.get("evidence_retrieval"), policy["evidence_retrieval"]
+            )
         for key, value in policy.items():
             if key not in cfg:  # never overwrite .env.yaml values
                 cfg[key] = value

@@ -64,12 +64,12 @@ def test_all_expected_keys_present():
     """@proves settings_system.settings-schema-registry"""
     keys = {s["key"] for s in SETTINGS_SCHEMA}
     assert "pipeline.final_top_n" in keys
-    assert "cv_analysis.semantic_alignment.enabled" in keys
-    assert "cv_analysis.experience_evidence_mode" in keys
-    assert "cv_analysis.semantic_alignment.required_skill_lexical_weight" in keys
-    assert "cv_analysis.semantic_alignment.role_semantic_weight" in keys
-    assert "cv_analysis.semantic_alignment.responsibility_lexical_weight" in keys
-    assert "cv_analysis.semantic_alignment.domain_semantic_weight" in keys
+    assert "evidence_retrieval.semantic_alignment.enabled" in keys
+    assert "evidence_retrieval.experience_evidence_mode" in keys
+    assert "evidence_retrieval.semantic_alignment.required_skill_lexical_weight" in keys
+    assert "evidence_retrieval.semantic_alignment.role_semantic_weight" in keys
+    assert "evidence_retrieval.semantic_alignment.responsibility_lexical_weight" in keys
+    assert "evidence_retrieval.semantic_alignment.domain_semantic_weight" in keys
     assert "run_lifecycle.max_runtime_minutes" in keys
     assert "ranking_policy.structured_factor_weights.must_have_match" in keys
     assert "ranking_policy.fit_label_thresholds.strong" in keys
@@ -121,8 +121,10 @@ def test_settings_ia_domain_filter_returns_expected_keys() -> None:
     assert "cv_summary_enabled" in general_keys
     assert "cv_skills_enabled" in general_keys
     rules_keys = set(settings_keys_for_domain("rules"))
-    assert "ranking_policy.structured_factor_weights.must_have_match" in rules_keys
+    assert "ranking_policy.fit_label_thresholds.strong" in rules_keys
     assert "rule_filter.selected_filters" in rules_keys
+    layers_keys = set(settings_keys_for_domain("layers"))
+    assert "ranking_policy.structured_factor_weights.must_have_match" in layers_keys
 
 def test_settings_ia_stage_filter_returns_expected_keys() -> None:
     enrich_keys = set(settings_keys_for_workflow_stage("enrich"))
@@ -139,7 +141,7 @@ def test_settings_schema_rows_own_stage_and_surface_metadata_for_stage_exception
     assert schema_by_key["pipeline.ai_score_top_n"]["stage"] == "ranking"
     assert schema_by_key["pipeline.ranking_request_max_chars"]["stage"] == "ranking"
     assert schema_by_key["pipeline.evidence_top_k"]["stage"] == "cross_stage"
-    assert schema_by_key["cv_analysis.semantic_alignment.enabled"]["control_surface"] == "agentic_runtime"
+    assert schema_by_key["evidence_retrieval.semantic_alignment.enabled"]["control_surface"] == "agentic_runtime"
 
 
 def test_settings_ia_workflow_stages_include_canonical_stage_for_all_keys() -> None:
@@ -206,8 +208,8 @@ def test_settings_ia_contract_timing_workflow_stages_cover_late_agentic_stages()
 
 def test_deprecated_cv_analysis_settings_project_as_cross_stage_metadata() -> None:
     metadata = settings_ia_metadata_by_key()
-    assert metadata["cv_analysis.semantic_alignment.enabled"]["stage"] == "cross_stage"
-    assert "cv_analysis" not in metadata["cv_analysis.semantic_alignment.enabled"]["workflow_stages"]
+    assert metadata["evidence_retrieval.semantic_alignment.enabled"]["stage"] == "cross_stage"
+    assert "cv_analysis" not in metadata["evidence_retrieval.semantic_alignment.enabled"]["workflow_stages"]
 
 def test_danger_zone_settings_keys_contains_high_risk_groups() -> None:
     keys = set(danger_zone_settings_keys())
@@ -261,8 +263,14 @@ def test_schema_has_required_fields():
 
 def test_schema_tracks_metadata_only_keys_from_registry_truth() -> None:
     assert metadata_only_settings_keys() == {
-        "cv_analysis.semantic_alignment.model",
+        "evidence_retrieval.semantic_alignment.model",
         "cv_preset",
+        "ranking_policy.structured_factor_weights.must_have_match",
+        "ranking_policy.structured_factor_weights.title_relevance",
+        "ranking_policy.structured_factor_weights.seniority_fit",
+        "ranking_policy.structured_factor_weights.declared_preference_fit",
+        "ranking_policy.structured_factor_weights.location_fit",
+        "ranking_policy.structured_factor_weights.language_fit",
     }
 
 
@@ -270,7 +278,9 @@ def test_schema_tracks_editable_keys_separately_from_metadata_only() -> None:
     editable_keys = editable_settings_keys()
     assert "cv_generation_model" in editable_keys
     assert "cv_preset" not in editable_keys
-    assert "cv_analysis.semantic_alignment.model" not in editable_keys
+    assert "evidence_retrieval.semantic_alignment.model" not in editable_keys
+    assert "ranking_policy.structured_factor_weights.must_have_match" not in editable_keys
+    assert "ranking_policy.declared_preference_component_weights.domain" not in editable_keys
 
 
 def test_settings_native_input_attrs_follow_existing_schema_conventions() -> None:
@@ -394,8 +404,8 @@ def test_settings_sections_exclude_legacy_retrieval_advanced_slug() -> None:
 
 def test_agentic_settings_section_ownership_is_explicit() -> None:
     assert AGENTIC_SETTINGS_SECTIONS["agentic-enablement"] == [
-        "cv_analysis.experience_evidence_mode",
-        "cv_analysis.semantic_alignment.enabled",
+        "evidence_retrieval.experience_evidence_mode",
+        "evidence_retrieval.semantic_alignment.enabled",
         "synonym_management.propose_enabled",
         "synonym_management.apply_approved_enabled",
         "reuse.enrich.enabled",
@@ -415,25 +425,25 @@ def test_agentic_settings_section_ownership_is_explicit() -> None:
         "synonym_management.auto_accept_ai_action_enabled",
     ]
     assert AGENTIC_SETTINGS_SECTIONS["agentic-advanced"] == [
-        "cv_analysis.semantic_alignment.model",
-        "cv_analysis.semantic_alignment.required_skill_lexical_weight",
-        "cv_analysis.semantic_alignment.required_skill_semantic_weight",
-        "cv_analysis.semantic_alignment.role_lexical_weight",
-        "cv_analysis.semantic_alignment.role_semantic_weight",
-        "cv_analysis.semantic_alignment.responsibility_lexical_weight",
-        "cv_analysis.semantic_alignment.responsibility_semantic_weight",
-        "cv_analysis.semantic_alignment.domain_lexical_weight",
-        "cv_analysis.semantic_alignment.domain_semantic_weight",
-        "cv_analysis.semantic_alignment.channel_pool_size",
+        "evidence_retrieval.semantic_alignment.model",
+        "evidence_retrieval.semantic_alignment.required_skill_lexical_weight",
+        "evidence_retrieval.semantic_alignment.required_skill_semantic_weight",
+        "evidence_retrieval.semantic_alignment.role_lexical_weight",
+        "evidence_retrieval.semantic_alignment.role_semantic_weight",
+        "evidence_retrieval.semantic_alignment.responsibility_lexical_weight",
+        "evidence_retrieval.semantic_alignment.responsibility_semantic_weight",
+        "evidence_retrieval.semantic_alignment.domain_lexical_weight",
+        "evidence_retrieval.semantic_alignment.domain_semantic_weight",
+        "evidence_retrieval.semantic_alignment.channel_pool_size",
     ]
 
 
 def test_agentic_settings_mutability_distinguishes_editable_metadata_only_and_excluded() -> None:
     assert metadata_only_agentic_settings_keys() == {
-        "cv_analysis.semantic_alignment.model",
+        "evidence_retrieval.semantic_alignment.model",
     }
     assert editable_agentic_settings_keys() == {
-        "cv_analysis.experience_evidence_mode",
+        "evidence_retrieval.experience_evidence_mode",
         "synonym_management.propose_enabled",
         "synonym_management.apply_approved_enabled",
         "reuse.enrich.enabled",
@@ -443,16 +453,16 @@ def test_agentic_settings_mutability_distinguishes_editable_metadata_only_and_ex
         "synonym_management.auto_triage_recommendation_enabled",
         "synonym_management.auto_accept_suggestions_enabled",
         "synonym_management.auto_accept_ai_action_enabled",
-        "cv_analysis.semantic_alignment.enabled",
-        "cv_analysis.semantic_alignment.required_skill_lexical_weight",
-        "cv_analysis.semantic_alignment.required_skill_semantic_weight",
-        "cv_analysis.semantic_alignment.role_lexical_weight",
-        "cv_analysis.semantic_alignment.role_semantic_weight",
-        "cv_analysis.semantic_alignment.responsibility_lexical_weight",
-        "cv_analysis.semantic_alignment.responsibility_semantic_weight",
-        "cv_analysis.semantic_alignment.domain_lexical_weight",
-        "cv_analysis.semantic_alignment.domain_semantic_weight",
-        "cv_analysis.semantic_alignment.channel_pool_size",
+        "evidence_retrieval.semantic_alignment.enabled",
+        "evidence_retrieval.semantic_alignment.required_skill_lexical_weight",
+        "evidence_retrieval.semantic_alignment.required_skill_semantic_weight",
+        "evidence_retrieval.semantic_alignment.role_lexical_weight",
+        "evidence_retrieval.semantic_alignment.role_semantic_weight",
+        "evidence_retrieval.semantic_alignment.responsibility_lexical_weight",
+        "evidence_retrieval.semantic_alignment.responsibility_semantic_weight",
+        "evidence_retrieval.semantic_alignment.domain_lexical_weight",
+        "evidence_retrieval.semantic_alignment.domain_semantic_weight",
+        "evidence_retrieval.semantic_alignment.channel_pool_size",
     }
     assert excluded_agentic_settings_keys() == {
         "cv_prompt_version",
@@ -666,10 +676,11 @@ def test_pipeline_projection_marks_editable_readonly_and_hidden_rows() -> None:
         for section in page["sections"]
         for row in section["rows"]
     }
-    assert rows["cv_analysis.semantic_alignment.enabled"]["kind"] == "direct"
-    assert rows["cv_analysis.experience_evidence_mode"]["kind"] == "direct"
-    assert rows["cv_analysis.experience_evidence_mode"]["default"] == "full"
-    assert rows["cv_analysis.semantic_alignment.model"]["kind"] == "readonly"
+    assert rows["evidence_retrieval.semantic_alignment.enabled"]["kind"] == "direct"
+    assert rows["evidence_retrieval.experience_evidence_mode"]["kind"] == "direct"
+    assert rows["evidence_retrieval.experience_evidence_mode"]["default"] == "full"
+    assert rows["evidence_retrieval.semantic_alignment.model"]["kind"] == "readonly"
+    assert rows["evidence_retrieval.semantic_alignment.channel_pool_size"]["kind"] == "direct"
     assert rows["pipeline.ranking_request_max_chars"]["default"] == 25_000
     assert "cv_generation_model" not in rows
 
@@ -696,7 +707,7 @@ def test_ranking_request_budget_setting_is_projected_and_applied_to_runtime_conf
 
 
 def test_experience_evidence_mode_is_an_enum_with_explicit_runtime_metadata() -> None:
-    entry = next(item for item in SETTINGS_SCHEMA if item["key"] == "cv_analysis.experience_evidence_mode")
+    entry = next(item for item in SETTINGS_SCHEMA if item["key"] == "evidence_retrieval.experience_evidence_mode")
     assert entry["type"] == "str"
     assert entry["default"] == "full"
     assert entry["options"] == ["loose", "full", "strict"]
@@ -712,18 +723,19 @@ def test_experience_evidence_mode_accepts_supported_values(value: str) -> None:
 
 @pytest.mark.parametrize("value", ["", "   ", "balanced", None])
 def test_experience_evidence_mode_rejects_blank_or_unknown_values(value: object) -> None:
-    with pytest.raises(ValidationError, match="cv_analysis.experience_evidence_mode"):
-        validate_settings({"cv_analysis.experience_evidence_mode": value})
+    with pytest.raises(ValidationError, match="evidence_retrieval.experience_evidence_mode"):
+        validate_settings({"evidence_retrieval.experience_evidence_mode": value})
 
 
 def test_experience_evidence_mode_applies_to_nested_config_and_defaults_to_full() -> None:
     config: dict[str, object] = {}
-    apply_settings_to_config(config, {"cv_analysis.experience_evidence_mode": "strict"})
+    apply_settings_to_config(config, {"evidence_retrieval.experience_evidence_mode": "strict"})
+    assert config["evidence_retrieval"] == {"experience_evidence_mode": "strict"}
     assert config["cv_analysis"] == {"experience_evidence_mode": "strict"}
     entry = next(
         item
         for item in settings_schema_module.settings_schema_with_runtime_defaults({})
-        if item["key"] == "cv_analysis.experience_evidence_mode"
+        if item["key"] == "evidence_retrieval.experience_evidence_mode"
     )
     assert entry["default"] == "full"
 
@@ -766,9 +778,8 @@ def test_experience_evidence_mode_applies_to_nested_config_and_defaults_to_full(
         for section in pages["ranking"]["sections"]
         for row in section["rows"]
     }
-    preference_details = ranking_rows["factor-weights"]["details_groups"][0]
-    assert preference_details["id"] == "preference-fit"
-    assert [field["key"] for field in preference_details["fields"]] == preference_details["keys"]
+    assert "factor-weights" not in ranking_rows
+    assert ranking_rows["ranking_policy.structured_factor_weights.must_have_match"]["kind"] == "readonly"
 
     projected_keys = {
         key
@@ -1159,9 +1170,8 @@ def test_preference_fit_weights_group_has_three_keys() -> None:
 
 def test_ranking_weight_copy_matches_runtime_semantics():
     schema_by_key = {entry["key"]: entry for entry in SETTINGS_SCHEMA}
-    assert schema_by_key["ranking_policy.structured_factor_weights.title_relevance"]["description"] == (
-        "Relative weight of target-role alignment within structured_fit."
-    )
+    assert "structured-fit diagnostic/reserved" in schema_by_key["ranking_policy.structured_factor_weights.title_relevance"]["description"].lower()
+    assert "does not affect the current holistic final score" in schema_by_key["ranking_policy.structured_factor_weights.title_relevance"]["description"].lower()
     assert schema_by_key["ranking_policy.structured_factor_weights.declared_preference_fit"]["label"] == (
         "Structured Weight: Declared Preference Fit"
     )
@@ -1302,7 +1312,7 @@ def test_settings_sections_retrieval_core_stays_focused_on_selection_funnel():
 def test_agentic_sections_own_semantic_alignment_enablement() -> None:
     from fitcv_cp.settings_schema import AGENTIC_SETTINGS_SECTIONS
 
-    assert "cv_analysis.semantic_alignment.enabled" in AGENTIC_SETTINGS_SECTIONS["agentic-enablement"]
+    assert "evidence_retrieval.semantic_alignment.enabled" in AGENTIC_SETTINGS_SECTIONS["agentic-enablement"]
 
 
 def test_settings_sections_global_job_filters_has_two_keys():
@@ -1928,5 +1938,100 @@ def test_legacy_cv_required_toggles_are_removed_from_schema() -> None:
     assert "cv_projects_required" not in schema_by_key
 
 
+def test_evidence_retrieval_canonical_keys_and_shared_shortlisting_projection() -> None:
+    schema_keys = {entry["key"] for entry in SETTINGS_SCHEMA}
+    canonical_keys = {
+        "evidence_retrieval.experience_evidence_mode",
+        "evidence_retrieval.semantic_alignment.enabled",
+        "evidence_retrieval.semantic_alignment.model",
+        "evidence_retrieval.semantic_alignment.channel_pool_size",
+        "evidence_retrieval.semantic_alignment.required_skill_lexical_weight",
+        "evidence_retrieval.semantic_alignment.required_skill_semantic_weight",
+        "evidence_retrieval.semantic_alignment.role_lexical_weight",
+        "evidence_retrieval.semantic_alignment.role_semantic_weight",
+        "evidence_retrieval.semantic_alignment.responsibility_lexical_weight",
+        "evidence_retrieval.semantic_alignment.responsibility_semantic_weight",
+        "evidence_retrieval.semantic_alignment.domain_lexical_weight",
+        "evidence_retrieval.semantic_alignment.domain_semantic_weight",
+    }
+    assert canonical_keys <= schema_keys
+    assert not any(key.startswith("evidence_retrieval.selection_policy.") for key in schema_keys)
+
+    projection = pipeline_settings_projection({})
+    pages = {page["id"]: page for page in projection["pages"]}
+    shortlisting_rows = [
+        row
+        for section in pages["shortlisting"]["sections"]
+        for row in section["rows"]
+    ]
+    shortlisting_keys = {
+        key
+        for row in shortlisting_rows
+        for key in ([row["key"]] if row.get("key") else row.get("keys", []))
+    }
+    assert canonical_keys <= shortlisting_keys
+    model_row = next(row for row in shortlisting_rows if row.get("key") == "evidence_retrieval.semantic_alignment.model")
+    assert model_row["kind"] == "readonly"
+    assert any(row.get("key") == "evidence_retrieval.semantic_alignment.channel_pool_size" for row in shortlisting_rows)
+
+    cv_gen_keys = {
+        key
+        for section in pages["cv-generation"]["sections"]
+        for row in section["rows"]
+        for key in ([row["key"]] if row.get("key") else row.get("keys", []))
+    }
+    assert not any(key.startswith("evidence_retrieval.") or key.startswith("cv_analysis.") for key in cv_gen_keys)
 
 
+def test_ranking_projection_hides_preference_fit_and_keeps_factor_weights_readonly() -> None:
+    projection = pipeline_settings_projection({})
+    pages = {page["id"]: page for page in projection["pages"]}
+    ranking_rows = [
+        row
+        for section in pages["ranking"]["sections"]
+        for row in section["rows"]
+    ]
+    projected_keys = {
+        key
+        for row in ranking_rows
+        for key in ([row["key"]] if row.get("key") else row.get("keys", []))
+    }
+    assert not any("declared_preference_component_weights" in key for key in projected_keys)
+    assert all(
+        not any("declared_preference_component_weights" in g["id"] or g["id"] == "preference-fit" for g in row.get("details_groups", []))
+        for row in ranking_rows
+    )
+    factor_rows = [
+        row for row in ranking_rows if str(row.get("key") or "").startswith("ranking_policy.structured_factor_weights.")
+    ]
+    assert len(factor_rows) == 6
+    assert all(row["kind"] == "readonly" for row in factor_rows)
+    for key in (
+        "ranking_policy.structured_factor_weights.must_have_match",
+        "ranking_policy.structured_factor_weights.title_relevance",
+        "ranking_policy.structured_factor_weights.seniority_fit",
+        "ranking_policy.structured_factor_weights.declared_preference_fit",
+        "ranking_policy.structured_factor_weights.location_fit",
+        "ranking_policy.structured_factor_weights.language_fit",
+    ):
+        assert key in metadata_only_settings_keys()
+        assert key not in editable_settings_keys()
+
+
+def test_shortlist_legacy_modes_remain_selectable_with_unchanged_defaults() -> None:
+    schema_by_key = {entry["key"]: entry for entry in SETTINGS_SCHEMA}
+    assert schema_by_key["pipeline.shortlist_strategy"]["default"] == "legacy_retrieval_v1"
+    assert schema_by_key["pipeline.shortlist_strategy"]["options"] == [
+        "legacy_retrieval_v1",
+        "core_pareto_evidence_v1",
+    ]
+    assert schema_by_key["pipeline.shortlist_policy"]["default"] == "legacy_production_v1"
+    assert schema_by_key["pipeline.shortlist_policy"]["options"] == [
+        "legacy_production_v1",
+        "requirement_aware_v1",
+        "shadow",
+    ]
+    validate_settings({
+        "pipeline.shortlist_strategy": "legacy_retrieval_v1",
+        "pipeline.shortlist_policy": "legacy_production_v1",
+    })

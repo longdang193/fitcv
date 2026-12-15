@@ -370,7 +370,7 @@ def test_pipeline_section_urls_render_server_owned_settings(local_client: TestCl
     sections = {
         "enrichment": "Enrichment",
         "screening": "Screening",
-        "shortlisting": "Shortlisting",
+        "shortlisting": "Evidence &amp; Shortlisting",
         "ranking": "Ranking",
         "cv-generation": "CV Generation",
         "runtime-limits": "Runtime &amp; Limits",
@@ -409,7 +409,8 @@ def test_pipeline_settings_render_prototype_component_contract(local_client: Tes
         r'<input[^>]+data-setting-key="pipeline\.vector_search_top_n"[^>]+type="number"[^>]+min="1"[^>]+step="1"',
         overview,
     )
-    assert 'class="transaction-summary"' in ranking
+    assert 'class="transaction-summary"' in cv_generation
+    assert 'aria-readonly="true"' in ranking
     assert "CV Analysis" not in cv_generation
 
 
@@ -1036,3 +1037,30 @@ def test_controller_settings_save_and_prompt_reset(local_client: TestClient) -> 
 
     assert response.status_code == 410
     assert overlay_path.read_bytes() == before
+
+
+def test_settings_surfaces_move_shared_retrieval_and_enforce_readonly_factor_weights(
+    local_client: TestClient,
+) -> None:
+    _complete_onboarding()
+
+    shortlisting = local_client.get("/admin/settings/shortlisting").text
+    ranking = local_client.get("/admin/settings/ranking").text
+
+    assert "Evidence &amp; Shortlisting" in shortlisting
+    assert 'data-setting-key="evidence_retrieval.experience_evidence_mode"' in shortlisting
+    assert "<select" in shortlisting
+    assert 'data-setting-key="evidence_retrieval.semantic_alignment.enabled"' in shortlisting
+    assert 'data-setting-key="evidence_retrieval.semantic_alignment.channel_pool_size"' in shortlisting
+    assert 'data-setting-value="evidence_retrieval.semantic_alignment.model"' in shortlisting
+    assert 'aria-readonly="true"' in shortlisting
+    assert 'data-manage-row="cv-skills"' in shortlisting
+
+    assert "Preference Fit Balance" not in ranking
+    assert "declared_preference_component_weights" not in ranking
+    assert "Factor Weights" in ranking
+    assert "diagnostic" in ranking.lower()
+    assert "holistic final score" in ranking.lower()
+    assert 'data-manage-row="factor-weights"' not in ranking
+    assert 'data-setting-key="ranking_policy.structured_factor_weights.must_have_match"' not in ranking
+    assert 'data-setting-value="ranking_policy.structured_factor_weights.must_have_match"' in ranking

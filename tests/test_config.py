@@ -1905,6 +1905,108 @@ def test_load_config_loads_canonical_eligibility_policy_and_fingerprint(tmp_path
     )
 
 
+def test_retrieval_alias_normalization_is_leafwise_and_canonical_wins_same_source() -> None:
+    source = {
+        "cv_analysis": {
+            "experience_evidence_mode": "strict",
+            "semantic_alignment": {"enabled": False, "channel_pool_size": 0},
+            "selection_policy": {"requirement_gain_weight": 0.0, "quotas": {"project_entry_top_k": 3}},
+        },
+        "evidence_retrieval": {
+            "experience_evidence_mode": "loose",
+            "semantic_alignment": {"enabled": True},
+            "selection_policy": {"quotas": {"experience_entry_top_k": 1}},
+        },
+    }
+
+    normalized = config_module.normalize_evidence_retrieval_config(source)
+
+    assert normalized["evidence_retrieval"]["experience_evidence_mode"] == "loose"
+    assert normalized["evidence_retrieval"]["semantic_alignment"] == {
+        "enabled": True,
+        "channel_pool_size": 0,
+    }
+    assert normalized["evidence_retrieval"]["selection_policy"] == {
+        "requirement_gain_weight": 0.0,
+        "quotas": {"experience_entry_top_k": 1, "project_entry_top_k": 3},
+    }
+    assert source["cv_analysis"]["semantic_alignment"]["enabled"] is False
+
+
+def test_load_config_preserves_env_legacy_values_over_canonical_policy_defaults(tmp_path: Path) -> None:
+    env_yaml = _write_minimal_eligibility_config(tmp_path)
+    env_yaml.write_text(
+        "gcp_project: test\n"
+        "cv_analysis:\n"
+        "  experience_evidence_mode: loose\n"
+        "  semantic_alignment:\n"
+        "    enabled: false\n"
+        "    channel_pool_size: 0\n"
+        "  selection_policy:\n"
+        "    requirement_gain_weight: 0.0\n",
+        encoding="utf-8",
+    )
+    retrieval_policy = tmp_path / "config" / "policy" / "evidence_retrieval.yaml"
+    retrieval_policy.write_text(
+        "evidence_retrieval:\n"
+        "  experience_evidence_mode: strict\n"
+        "  semantic_alignment:\n"
+        "    enabled: true\n"
+        "    channel_pool_size: 4\n"
+        "  selection_policy:\n"
+        "    requirement_gain_weight: 0.25\n",
+        encoding="utf-8",
+    )
+
+    cfg = load_config(env_yaml)
+
+    assert cfg["evidence_retrieval"]["experience_evidence_mode"] == "loose"
+    assert cfg["evidence_retrieval"]["semantic_alignment"]["enabled"] is False
+    assert cfg["evidence_retrieval"]["semantic_alignment"]["channel_pool_size"] == 0
+    assert cfg["evidence_retrieval"]["selection_policy"]["requirement_gain_weight"] == 0.0
+
+
+def test_load_config_combines_legacy_and_canonical_policy_sources_with_canonical_leaf_priority(tmp_path: Path) -> None:
+    env_yaml = _write_minimal_eligibility_config(tmp_path)
+    legacy_policy = tmp_path / "config" / "policy" / "cv_analysis.yaml"
+    legacy_policy.write_text(
+        "cv_analysis:\n"
+        "  experience_evidence_mode: loose\n"
+        "  semantic_alignment:\n"
+        "    enabled: false\n"
+        "    channel_pool_size: 0\n"
+        "  selection_policy:\n"
+        "    requirement_gain_weight: 0.0\n"
+        "    quotas:\n"
+        "      project_entry_top_k: 3\n",
+        encoding="utf-8",
+    )
+    canonical_policy = tmp_path / "config" / "policy" / "evidence_retrieval.yaml"
+    canonical_policy.write_text(
+        "evidence_retrieval:\n"
+        "  experience_evidence_mode: strict\n"
+        "  semantic_alignment:\n"
+        "    enabled: true\n"
+        "  selection_policy:\n"
+        "    quotas:\n"
+        "      experience_entry_top_k: 1\n",
+        encoding="utf-8",
+    )
+
+    cfg = load_config(env_yaml)
+
+    assert cfg["evidence_retrieval"]["experience_evidence_mode"] == "strict"
+    assert cfg["evidence_retrieval"]["semantic_alignment"] == {
+        "enabled": True,
+        "channel_pool_size": 0,
+    }
+    assert cfg["evidence_retrieval"]["selection_policy"]["requirement_gain_weight"] == 0.0
+    assert cfg["evidence_retrieval"]["selection_policy"]["quotas"] == {
+        "experience_entry_top_k": 1,
+        "project_entry_top_k": 3,
+    }
+
+
 def test_load_config_requires_canonical_eligibility_policy_in_strict_mode(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

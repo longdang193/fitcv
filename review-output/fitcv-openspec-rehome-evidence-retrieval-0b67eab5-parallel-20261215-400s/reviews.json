@@ -1,0 +1,32 @@
+{
+  "reviews": [
+    {
+      "repository": "longdang193/fitcv",
+      "effort": "High",
+      "review_urls": [
+        "https://github.com/longdang193/fitcv/blob/0b67eab5233d2a6819b4398e9d761698e2534f63/openspec/changes/rehome-shared-evidence-retrieval-settings/.openspec.yaml",
+        "https://github.com/longdang193/fitcv/blob/0b67eab5233d2a6819b4398e9d761698e2534f63/openspec/changes/rehome-shared-evidence-retrieval-settings/proposal.md",
+        "https://github.com/longdang193/fitcv/blob/0b67eab5233d2a6819b4398e9d761698e2534f63/openspec/changes/rehome-shared-evidence-retrieval-settings/design.md",
+        "https://github.com/longdang193/fitcv/blob/0b67eab5233d2a6819b4398e9d761698e2534f63/openspec/changes/rehome-shared-evidence-retrieval-settings/tasks.md",
+        "https://github.com/longdang193/fitcv/blob/0b67eab5233d2a6819b4398e9d761698e2534f63/openspec/changes/rehome-shared-evidence-retrieval-settings/specs/candidate-evidence-retrieval/spec.md"
+      ],
+      "prompt_file": "C:\\Users\\HOANG PHI LONG DANG\\repos\\JOB-PROJECT\\review-output\\fitcv-openspec-rehome-evidence-retrieval-0b67eab5-parallel-20261215-400s\\review-prompt.txt",
+      "commit_sha": "0b67eab5233d2a6819b4398e9d761698e2534f63",
+      "model": "GPT-5.6"
+    },
+    {
+      "repository": "longdang193/fitcv",
+      "effort": "High",
+      "review_urls": [
+        "https://github.com/longdang193/fitcv/blob/0b67eab5233d2a6819b4398e9d761698e2534f63/openspec/changes/rehome-shared-evidence-retrieval-settings/.openspec.yaml",
+        "https://github.com/longdang193/fitcv/blob/0b67eab5233d2a6819b4398e9d761698e2534f63/openspec/changes/rehome-shared-evidence-retrieval-settings/proposal.md",
+        "https://github.com/longdang193/fitcv/blob/0b67eab5233d2a6819b4398e9d761698e2534f63/openspec/changes/rehome-shared-evidence-retrieval-settings/design.md",
+        "https://github.com/longdang193/fitcv/blob/0b67eab5233d2a6819b4398e9d761698e2534f63/openspec/changes/rehome-shared-evidence-retrieval-settings/tasks.md",
+        "https://github.com/longdang193/fitcv/blob/0b67eab5233d2a6819b4398e9d761698e2534f63/openspec/changes/rehome-shared-evidence-retrieval-settings/specs/candidate-evidence-retrieval/spec.md"
+      ],
+      "prompt_file": "C:\\Users\\HOANG PHI LONG DANG\\repos\\JOB-PROJECT\\review-output\\fitcv-openspec-rehome-evidence-retrieval-0b67eab5-parallel-20261215-400s\\review-prompt.txt",
+      "commit_sha": "0b67eab5233d2a6819b4398e9d761698e2534f63",
+      "model": "GPT-6.2"
+    }
+  ]
+}
