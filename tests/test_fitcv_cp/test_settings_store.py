@@ -148,6 +148,7 @@ def test_load_active_editable_settings_excludes_metadata_only_keys() -> None:
     result = load_active_editable_settings()
 
     assert result == {
+        "evidence_retrieval.semantic_alignment.model": "gemini-embedding-001",
         "cv_generation_model": "cx/gpt-5.5",
     }
 

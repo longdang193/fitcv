@@ -891,8 +891,9 @@ describe("Pipeline Settings Dialog & Feature Suite", () => {
       expect(markup).toContain('id="pipeline-setting-evidence_retrieval-semantic_alignment-enabled"');
       expect(markup).toContain('id="pipeline-setting-evidence_retrieval-semantic_alignment-model"');
       expect(markup).toContain('id="pipeline-setting-evidence_retrieval-semantic_alignment-channel_pool_size"');
-      expect(markup).toContain('role="textbox"');
-      expect(markup).toContain('aria-readonly="true"');
+      expect(markup).toContain('id="pipeline-setting-evidence_retrieval-semantic_alignment-embedding_backend"');
+      expect(markup).toContain('id="pipeline-setting-evidence_retrieval-semantic_alignment-embedding_dimension"');
+      expect(markup).toContain("BGE-M3 (offline)");
     });
 
     it("removes Preference Fit Balance and labels Factor Weights as diagnostic/reserved read-only values", () => {

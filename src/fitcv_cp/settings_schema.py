@@ -68,9 +68,16 @@ _AGENTIC_ADVANCED_QUALITY_TARGET_KEYS: frozenset[str] = (
 _AGENTIC_ADVANCED_THROUGHPUT_KEYS: frozenset[str] = frozenset({
     "evidence_retrieval.semantic_alignment.channel_pool_size",
 })
-_AGENTIC_ADVANCED_DIAGNOSTIC_KEYS: frozenset[str] = frozenset({
+_AGENTIC_ADVANCED_DIAGNOSTIC_KEYS: frozenset[str] = frozenset()
+_EMBEDDING_CONFIG_KEYS = (
+    "evidence_retrieval.semantic_alignment.embedding_backend",
     "evidence_retrieval.semantic_alignment.model",
-})
+    "evidence_retrieval.semantic_alignment.embedding_dimension",
+)
+_EMBEDDING_LOCAL_DIMENSIONS = {
+    "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2": 384,
+    "BAAI/bge-m3": 1024,
+}
 _UI_SURFACE_EDITABLE = "editable"
 _UI_SURFACE_METADATA_ONLY = "metadata_only"
 _UI_SURFACE_HIDDEN_LEGACY = "hidden_legacy"
@@ -309,16 +316,37 @@ SETTINGS_SCHEMA: list[dict[str, Any]] = [
         "agentic_section": _AGENTIC_SECTION_CORE,
     },
     {
+        "key": "evidence_retrieval.semantic_alignment.embedding_backend",
+        "type": "str",
+        "default": "google_gemini",
+        "label": "Embedding Backend",
+        "description": "Google Gemini sends evidence to the API; Sentence Transformers runs locally after model installation.",
+        "options": ["google_gemini", "sentence_transformers"],
+        "group": "retrieval",
+        "config_path": ["evidence_retrieval", "semantic_alignment", "embedding_backend"],
+        "agentic_section": _AGENTIC_SECTION_ADVANCED,
+    },
+    {
         "key": "evidence_retrieval.semantic_alignment.model",
         "type": "str",
         "default": "gemini-embedding-001",
-        "label": "Semantic Alignment Model",
-        "description": "Read-only embedding model used for shared semantic skill, role, domain, and responsibility similarity.",
-        "options": ["gemini-embedding-001"],
-        "ui_surface": _UI_SURFACE_METADATA_ONLY,
+        "label": "Embedding Model",
+        "description": "Shared semantic embedding model; local models must be installed before offline use.",
         "group": "retrieval",
         "config_path": ["evidence_retrieval", "semantic_alignment", "model"],
         "legacy_config_path": ["cv_analysis", "semantic_alignment", "model"],
+        "agentic_section": _AGENTIC_SECTION_ADVANCED,
+    },
+    {
+        "key": "evidence_retrieval.semantic_alignment.embedding_dimension",
+        "type": "int",
+        "default": 768,
+        "min": 1,
+        "max": 3072,
+        "label": "Embedding Dimensions",
+        "description": "Gemini: 768, 1536 or 3072. Local models use their native output dimension.",
+        "group": "retrieval",
+        "config_path": ["evidence_retrieval", "semantic_alignment", "embedding_dimension"],
         "agentic_section": _AGENTIC_SECTION_ADVANCED,
     },
     {
@@ -699,6 +727,15 @@ def settings_schema_with_runtime_defaults(
                 baseline_default = resolved_default
         entry["baseline_default"] = _copy_default_value(baseline_default)
         entry["default"] = _copy_default_value(baseline_default)
+    # Resolve legacy explicit backend/dimension aliases consistently with the runtime.
+    semantic_entries = {entry["key"]: entry for entry in schema if entry["key"] in _EMBEDDING_CONFIG_KEYS}
+    from fitcv.embeddings import get_embedding_backend, get_embedding_dimension, get_shortlist_embedding_model
+    backend = get_embedding_backend(baseline_config)
+    if backend in {"google_gemini", "sentence_transformers"}:
+        effective_embedding = (backend, get_shortlist_embedding_model(baseline_config), get_embedding_dimension(baseline_config, backend))
+        for key, value in zip(_EMBEDDING_CONFIG_KEYS, effective_embedding, strict=True):
+            semantic_entries[key]["baseline_default"] = value
+            semantic_entries[key]["default"] = value
     return schema
 
 def _ordered_schema_keys(predicate: Any) -> list[str]:
@@ -799,7 +836,7 @@ def _derive_agentic_settings_sections() -> dict[str, list[str]]:
             "synonym_management.auto_accept_ai_action_enabled",
         ]),
         "agentic-advanced": _ordered_key_projection([
-            "evidence_retrieval.semantic_alignment.model",
+            *_EMBEDDING_CONFIG_KEYS,
             "evidence_retrieval.semantic_alignment.required_skill_lexical_weight",
             "evidence_retrieval.semantic_alignment.required_skill_semantic_weight",
             "evidence_retrieval.semantic_alignment.role_lexical_weight",
@@ -1220,8 +1257,8 @@ def _default_decision_area(entry: dict[str, Any]) -> str:
             return _DECISION_AREA_QUALITY_TARGETS
         if key.endswith("channel_pool_size"):
             return _DECISION_AREA_THROUGHPUT
-        if key.endswith(".model") or key.endswith(".enabled"):
-            return _DECISION_AREA_ENABLEMENT if key.endswith(".enabled") else _DECISION_AREA_DIAGNOSTICS
+        if key in _EMBEDDING_CONFIG_KEYS or key.endswith(".enabled"):
+            return _DECISION_AREA_ENABLEMENT
     if group == "retrieval":
         return _DECISION_AREA_THROUGHPUT
     if group == "ranking":
@@ -1867,6 +1904,15 @@ def validate_settings(settings: dict[str, Any]) -> None:
                         f"{key} must be one of {', '.join(options)}, got invalid entries: {unknown!r}"
                     )
 
+    if all(key in normalized for key in _EMBEDDING_CONFIG_KEYS):
+        backend, model, dimension = (normalized[key] for key in _EMBEDDING_CONFIG_KEYS)
+        if backend == "google_gemini" and (model != "gemini-embedding-001" or dimension not in {768, 1536, 3072}):
+            raise ValidationError("Google Gemini requires gemini-embedding-001 and 768, 1536 or 3072 dimensions.")
+        if backend == "sentence_transformers" and (model.startswith("gemini-") or model == "text-embedding-005"):
+            raise ValidationError("Select a local Sentence Transformers model for offline embeddings.")
+        if backend == "sentence_transformers" and model in _EMBEDDING_LOCAL_DIMENSIONS and dimension != _EMBEDDING_LOCAL_DIMENSIONS[model]:
+            raise ValidationError(f"{model} requires {_EMBEDDING_LOCAL_DIMENSIONS[model]} dimensions.")
+
     # ── relational constraints ────────────────────────────────────────────────
     for lhs_key, rhs_key, strict, message_template in _RELATIONAL_ORDER_CONSTRAINTS:
         lhs = normalized.get(lhs_key)
@@ -2088,7 +2134,7 @@ def pipeline_settings_projection(
                     "description": "Shared semantic matching and candidate-pool bounds for Shortlisting and CV Generation.",
                     "rows": [
                         row("evidence_retrieval.semantic_alignment.enabled", label="Semantic Alignment"),
-                        row("evidence_retrieval.semantic_alignment.model", kind="readonly", label="Embedding Model"),
+                        managed("embedding-configuration", "Embedding Configuration", "Configure online or local embeddings together.", list(_EMBEDDING_CONFIG_KEYS)),
                         row("evidence_retrieval.semantic_alignment.channel_pool_size", label="Semantic Channel Pool Size"),
                     ],
                 },
@@ -2193,6 +2239,10 @@ def apply_settings_to_config(config: dict[str, Any], settings: dict[str, Any]) -
             for part in path[:-1]:
                 target = target.setdefault(part, {})
             target[path[-1]] = value
+    # The settings overlay must not be masked by a legacy top-level alias.
+    for key, alias in zip(_EMBEDDING_CONFIG_KEYS, ("embedding_backend", "shortlist_embedding_model", "embedding_dimension"), strict=True):
+        if key in normalized and alias in config:
+            config[alias] = normalized[key]
 
 
 _LEGACY_THROUGHPUT_ALIAS_TO_CANONICAL: dict[str, str] = {}
