@@ -9811,9 +9811,9 @@ def get_run_cancellation_state(run_id: str) -> dict[str, Any] | None:
 
 
 def list_run_cv_generation_debug_snapshots(
-    *, exclude_run_id: str | None = None
+    *, exclude_run_id: str | None = None, limit: int | None = 50
 ) -> list[dict[str, str]]:
-    """Project only historical CV debug snapshots needed by determinism checks."""
+    """Project only bounded recent historical CV debug snapshots for determinism checks."""
     path = Path(_local_sqlite_path())
     if not path.exists():
         return []
@@ -9825,12 +9825,17 @@ def list_run_cv_generation_debug_snapshots(
     if exclude_run_id:
         clauses.append("run_id <> ?")
         params.append(exclude_run_id)
+    sql = (
+        "SELECT run_id, json_extract(compatibility_json, '$.cv_generation_debug_json') "
+        "AS cv_generation_debug_json FROM pipeline_runs WHERE "
+        + " AND ".join(clauses)
+        + " ORDER BY created_at DESC, run_id DESC"
+    )
+    if limit is not None:
+        sql += " LIMIT ?"
+        params.append(max(1, int(limit)))
     with _sqlite_connection(path, read_only=True) as conn:
-        rows = conn.execute(
-            "SELECT run_id, json_extract(compatibility_json, '$.cv_generation_debug_json') "
-            "AS cv_generation_debug_json FROM pipeline_runs WHERE " + " AND ".join(clauses),
-            params,
-        ).fetchall()
+        rows = conn.execute(sql, params).fetchall()
     return [
         {"run_id": str(row[0]), "cv_generation_debug_json": str(row[1])}
         for row in rows
@@ -10551,6 +10556,23 @@ def commit_run_lifecycle_transition(
                 if status_result["persistence_status"] != "persisted":
                     conn.rollback()
                     return status_result
+
+            if (
+                status == RunStatus.AWAITING_CONTINUE
+                and expected_attempt_id is not None
+                and expected_owner_token is not None
+            ):
+                released_iso = (
+                    snapshot_at or datetime.datetime.now(datetime.timezone.utc)
+                ).astimezone(datetime.timezone.utc).isoformat()
+                conn.execute(
+                    """UPDATE run_attempts
+                       SET status = 'paused',
+                           released_at = COALESCE(released_at, ?),
+                           updated_at = ?
+                       WHERE attempt_id = ? AND run_id = ? AND owner_token = ? AND status = 'running'""",
+                    (released_iso, released_iso, expected_attempt_id, run_id, expected_owner_token),
+                )
 
             if event is not None:
                 _insert_process_event(conn, event)

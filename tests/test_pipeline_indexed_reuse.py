@@ -1975,3 +1975,36 @@ def test_prepared_stage_reuse_context_parity_and_rejection() -> None:
         _prepare_stage_reuse_context(config, stage="ranking", profile=profile).policy_fingerprint
         != _prepare_stage_reuse_context(changed_policy_cfg, stage="ranking", profile=profile).policy_fingerprint
     )
+
+
+def test_standalone_run_pipeline_without_persisted_run_preserves_deferred_ranking_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup_control_plane_db(tmp_path, monkeypatch)
+    job = _base_job()
+    profile = _base_profile()
+    config = _base_config()
+    scorer = MagicMock(
+        return_value=[
+            {
+                "job_url": job["job_url"],
+                "ai_score": 0.91,
+                "fit_label": "strong",
+                "score_reasoning": "Grounded SQL + Python match.",
+                "matched_strengths": ["SQL", "Python"],
+                "key_risks": [],
+            }
+        ]
+    )
+
+    result = _run_ranking_only(
+        run_id="run-standalone-no-row",
+        job=copy.deepcopy(job),
+        profile=copy.deepcopy(profile),
+        config=copy.deepcopy(config),
+        mock_ai_scoring=scorer,
+        defer_reuse_publication=False,
+    )
+
+    assert result["ranking_reuse_publication_status"] == "deferred"
+    assert len(result["_deferred_reusable_stage_entries"]) == 1

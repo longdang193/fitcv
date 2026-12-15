@@ -1574,6 +1574,8 @@ def _publish_direct_ranking_reuse_after_commit(
         from fitcv_cp import sqlite_store as cp_sqlite_store
 
         committed_run = cp_sqlite_store.get_run(run_id)
+        if committed_run is None:
+            return "deferred"
         status = getattr(committed_run, "status", None)
         status_value = str(getattr(status, "value", status) or "")
         if status_value != expected_status:

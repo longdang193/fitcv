@@ -498,6 +498,31 @@ class _AttemptLeaseController:
             return result
 
 
+def _release_attempt_with_retry(
+    lease_controller: _AttemptLeaseController,
+    status: str,
+    *,
+    now: datetime.datetime | None = None,
+    diagnostic_code: str | None = None,
+    diagnostic_message: str | None = None,
+    max_attempts: int = 3,
+) -> dict[str, Any]:
+    """Retry transient attempt-release failures so continuation/reconciliation is not blocked."""
+    result: dict[str, Any] = {"released": False, "ownership_lost": False}
+    for attempt in range(max(1, int(max_attempts))):
+        result = lease_controller.release(
+            status,
+            now=now,
+            diagnostic_code=diagnostic_code,
+            diagnostic_message=diagnostic_message,
+        )
+        if result.get("released") or result.get("ownership_lost"):
+            return result
+        if attempt + 1 < max_attempts:
+            time.sleep(0.05 * (attempt + 1))
+    return result
+
+
 def _load_requirement_resolutions(run: Any, profile: dict[str, Any]) -> list[dict[str, Any]]:
     candidate_profile_id = str(runtime_profile_value(profile, "candidate_profile_id") or "").strip()
     candidate_profile_revision = str(
@@ -4284,7 +4309,16 @@ def execute_pipeline_run(
                         lease_controller=lease_controller,
                     )
                     if lease_controller is not None:
-                        lease_controller.release("paused", now=checkpoint_time)
+                        release_result = _release_attempt_with_retry(
+                            lease_controller,
+                            "paused",
+                            now=checkpoint_time,
+                        )
+                        if not release_result.get("released") and not release_result.get("ownership_lost"):
+                            logger.warning(
+                                "[run_id=%s] Checkpoint state persisted but attempt release remains retryable",
+                                run_id,
+                            )
                 except AttemptOwnershipLostError:
                     raise
                 except PipelineCancelled:
@@ -4454,6 +4488,7 @@ def execute_pipeline_run(
                     try:
                         prior_runs = list_run_cv_generation_debug_snapshots(
                             exclude_run_id=run_id,
+                            limit=50,
                         )
                     except Exception:
                         prior_runs = []

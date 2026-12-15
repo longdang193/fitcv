@@ -788,3 +788,19 @@ def test_owner_change_at_failure_intent_write_emits_no_intent_event() -> None:
         for call in append_event.call_args_list
     )
     commit.assert_not_called()
+
+
+def test_release_attempt_with_retry_recovers_from_transient_failure() -> None:
+    from fitcv_cp.worker_job import _release_attempt_with_retry
+
+    controller = MagicMock()
+    controller.release.side_effect = [
+        {"released": False, "ownership_lost": False},
+        {"released": True, "ownership_lost": False},
+    ]
+
+    with patch("fitcv_cp.worker_job.time.sleep"):
+        result = _release_attempt_with_retry(controller, "paused")
+
+    assert result == {"released": True, "ownership_lost": False}
+    assert controller.release.call_count == 2

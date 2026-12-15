@@ -9329,3 +9329,58 @@ def test_lookup_reusable_cv_versions_pages_past_ineligible_and_duplicate_rows_an
     assert capped["lookup_status"] == "incomplete"
     assert capped["scan_cap_reached"] is True
     assert capped["source_exhausted"] is False
+
+
+def test_awaiting_continue_commit_atomically_releases_attempt_for_continuation() -> None:
+    run_id = "run-checkpoint-atomic-release"
+    _insert_run(_make_run(run_id))
+    claimed = sqlite_store.claim_run_attempt(
+        run_id=run_id,
+        attempt_id="attempt-1",
+        owner_token="token-1",
+        worker_id="worker-1",
+        worker_pid=1,
+        lease_seconds=60,
+    )
+    assert claimed["claimed"] is True
+
+    committed = sqlite_store.commit_run_lifecycle_transition(
+        run_id,
+        status=RunStatus.AWAITING_CONTINUE,
+        expected_attempt_id="attempt-1",
+        expected_owner_token="token-1",
+        checkpoint={
+            "checkpoint_status": "awaiting_continue",
+            "next_stage": "ranking",
+            "last_completed_stage": "enrich",
+            "completed_stages": ["ingest", "enrich"],
+            "checkpoint_payload_json": "{}",
+        },
+    )
+    assert committed["persistence_status"] == "persisted"
+
+    # Even before a separate release_run_attempt call completes, continuation can claim a new attempt.
+    next_claim = sqlite_store.claim_run_attempt(
+        run_id=run_id,
+        attempt_id="attempt-2",
+        owner_token="token-2",
+        worker_id="worker-2",
+        worker_pid=2,
+        lease_seconds=60,
+    )
+    assert next_claim["claimed"] is True
+
+
+def test_list_run_cv_generation_debug_snapshots_respects_recent_limit() -> None:
+    base_time = datetime.datetime(2026, 12, 10, tzinfo=datetime.timezone.utc)
+    for idx in range(4):
+        run = _make_run(f"run-cv-diag-{idx}")
+        run.created_at = base_time + datetime.timedelta(hours=idx)
+        run.cv_generation_debug_json = json.dumps({"debug_records": [{"idx": idx}]})
+        _insert_run(run)
+
+    rows = sqlite_store.list_run_cv_generation_debug_snapshots(
+        exclude_run_id="run-cv-diag-current",
+        limit=2,
+    )
+    assert [row["run_id"] for row in rows] == ["run-cv-diag-3", "run-cv-diag-2"]
