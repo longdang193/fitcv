@@ -242,6 +242,10 @@ def test_run_pipeline_defers_checkpoint_reuse_publication_to_worker(
         "rj-deferred-reuse",
         status=RunStatus.AWAITING_CONTINUE,
     )
+    sqlite_store.update_run_checkpoint(
+        "run-deferred-reuse",
+        checkpoint_status="awaiting_continue",
+    )
     job = _base_job()
     profile = _base_profile()
     config = _base_config()
