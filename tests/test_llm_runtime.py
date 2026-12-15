@@ -1528,3 +1528,160 @@ def test_transport_pool_close_wakes_waiter_blocked_on_full_provider_slot_and_sca
     assert not holder_thread.is_alive()
     assert all(client.closed for client in clients)
     assert pool.in_flight_count() == 0
+
+
+class _CancelledSentinel(Exception):
+    pass
+
+
+def test_execute_llm_task_cancels_during_retry_backoff_without_sleeping_full_interval() -> None:
+    import time
+
+    attempts = 0
+    cancelled = threading.Event()
+
+    def adapter(_request: LlmTaskRequest, _route: LlmRouting, _api_key: str) -> LlmAdapterResponse:
+        nonlocal attempts
+        attempts += 1
+        raise LlmAdapterError("adapter_timeout", "timed out", retryable=True)
+
+    def check_cancelled() -> None:
+        if cancelled.is_set():
+            raise _CancelledSentinel("cancelled during backoff")
+
+    timer = threading.Timer(0.05, cancelled.set)
+    timer.start()
+    started = time.monotonic()
+    try:
+        with (
+            patch("fitcv.llm_runtime.resolve_llm_routing", return_value=_route()),
+            patch("fitcv.llm_runtime.resolve_llm_api_key", return_value="secret"),
+            pytest.raises(_CancelledSentinel, match="cancelled during backoff"),
+        ):
+            execute_llm_task(
+                _request(),
+                parser=lambda response: json.loads(response.raw_text),
+                validator=lambda value: LlmValidationResult(valid=True, errors=[], details={}),
+                adapter=adapter,
+                retry_policy={"maximum_attempts": 3, "initial_backoff_seconds": 5.0},
+                cancellation_callback=check_cancelled,
+            )
+    finally:
+        timer.cancel()
+
+    elapsed = time.monotonic() - started
+    assert attempts == 1
+    assert elapsed < 1.0
+
+
+def test_execute_llm_task_cancels_during_parse_retry_backoff_without_wrapping_error() -> None:
+    import time
+
+    attempts = 0
+    cancelled = threading.Event()
+
+    def adapter(_request: LlmTaskRequest, _route: LlmRouting, _api_key: str) -> LlmAdapterResponse:
+        nonlocal attempts
+        attempts += 1
+        return _response("not valid json")
+
+    def check_cancelled() -> None:
+        if cancelled.is_set():
+            raise _CancelledSentinel("cancelled during parse backoff")
+
+    timer = threading.Timer(0.05, cancelled.set)
+    timer.start()
+    started = time.monotonic()
+    try:
+        with (
+            patch("fitcv.llm_runtime.resolve_llm_routing", return_value=_route()),
+            patch("fitcv.llm_runtime.resolve_llm_api_key", return_value="secret"),
+            pytest.raises(_CancelledSentinel, match="cancelled during parse backoff"),
+        ):
+            execute_llm_task(
+                _request(),
+                parser=lambda response: json.loads(response.raw_text),
+                validator=lambda value: LlmValidationResult(valid=True, errors=[], details={}),
+                adapter=adapter,
+                retry_policy={"maximum_attempts": 3, "initial_backoff_seconds": 5.0},
+                cancellation_callback=check_cancelled,
+            )
+    finally:
+        timer.cancel()
+
+    elapsed = time.monotonic() - started
+    assert attempts == 1
+    assert elapsed < 1.0
+
+
+def test_execute_llm_task_cancels_while_waiting_for_provider_slot() -> None:
+    import time
+
+    pool = LlmTransportPool()
+    route = replace(_route(), provider="openai_compatible", max_in_flight=1)
+    slot_entered = threading.Event()
+    release_slot = threading.Event()
+    cancelled = threading.Event()
+
+    def holder() -> None:
+        with pool.provider_slot(route):
+            slot_entered.set()
+            assert release_slot.wait(timeout=3.0)
+
+    def check_cancelled() -> None:
+        if cancelled.is_set():
+            raise _CancelledSentinel("cancelled while waiting for slot")
+
+    holder_thread = threading.Thread(target=holder)
+    holder_thread.start()
+    assert slot_entered.wait(timeout=2.0)
+
+    timer = threading.Timer(0.05, cancelled.set)
+    timer.start()
+    started = time.monotonic()
+    try:
+        with (
+            patch("fitcv.llm_runtime.resolve_llm_api_key", return_value="secret"),
+            pytest.raises(_CancelledSentinel, match="cancelled while waiting for slot"),
+        ):
+            execute_llm_task(
+                _request(),
+                parser=lambda response: json.loads(response.raw_text),
+                validator=lambda value: LlmValidationResult(valid=True, errors=[], details={}),
+                adapter=lambda *_a: _response(),
+                resolved_route=route,
+                transport_pool=pool,
+                cancellation_callback=check_cancelled,
+            )
+    finally:
+        timer.cancel()
+        release_slot.set()
+        holder_thread.join(timeout=2.0)
+        pool.close()
+
+    assert (time.monotonic() - started) < 1.0
+    assert pool.in_flight_count() == 0
+
+
+def test_execute_llm_task_without_cancellation_callback_preserves_single_backoff_sleep(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleep_calls: list[float] = []
+    attempts = 0
+
+    def adapter(_request: LlmTaskRequest, _route: LlmRouting, _api_key: str) -> LlmAdapterResponse:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise LlmAdapterError("adapter_timeout", "timed out", retryable=True)
+        return _response()
+
+    monkeypatch.setattr("fitcv.llm_runtime.time.sleep", sleep_calls.append)
+    result = _run(
+        adapter=adapter,
+        retry_policy={"maximum_attempts": 2, "initial_backoff_seconds": 3},
+    )
+
+    assert result.status == "succeeded"
+    assert attempts == 2
+    assert sleep_calls == [3]

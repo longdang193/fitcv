@@ -578,9 +578,21 @@ the intent in the `run_attempts` row with one conditional transaction matching
 `attempt_id`, `run_id`, `owner_token`, and `status=running`. The
 `run_attempt_failure_intent` history event is best effort; reconciliation can
 recover from the durable row even when that event is missing. It marks both the
-run and attempt failed atomically after queue state confirms owner exit. If the
-intent write fails or ownership changed, no intent event is emitted and normal
-expired-attempt recovery remains eligible.
+attempt failed after queue state confirms owner exit. Retryable failures with
+remaining capacity keep the run eligible while the reconciler applies the
+configured retry policy and stable queue identity; permanent or exhausted
+failures terminalize the run. Cancellation and uncertain queue publication
+continue to fence retry publication. If the intent write fails or ownership
+changed, no intent event is emitted and normal expired-attempt recovery remains
+eligible.
+
+Worker checkpoints and terminal lifecycle commits carry the current attempt
+owner token and run row revision. SQLite checks both in the same transaction as
+the checkpoint or terminal data. Required terminal artifacts are committed with
+the outcome before attempt release or succeeded-scope reuse publication. A
+transient release failure remains retryable. Journal recovery and reporting run
+after commit; their failures are logged for independent recovery and do not
+change the committed lifecycle result.
 
 Retry publication is observable in the run event history:
 

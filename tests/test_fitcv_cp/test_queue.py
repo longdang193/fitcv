@@ -139,9 +139,7 @@ def test_enqueue_candidate_profile_stage_uses_stable_rq_target() -> None:
     assert call.kwargs["job_id"] == job_id
 
 
-def test_enqueue_run_with_job_id_wires_fixed_rq_retry_when_attempts_exceed_one() -> None:
-    from rq.job import Retry
-
+def test_enqueue_run_with_job_id_leaves_rq_retries_to_reconciliation() -> None:
     from fitcv_cp.queue import enqueue_run_with_job_id
 
     mock_q = MagicMock()
@@ -149,30 +147,26 @@ def test_enqueue_run_with_job_id_wires_fixed_rq_retry_when_attempts_exceed_one()
     mock_job.id = "rq-job-abc"
     mock_q.enqueue.return_value = mock_job
     from fitcv_cp.retry_settings import RetrySettings
+    settings = RetrySettings(
+        maximum_attempts=3,
+        initial_backoff_seconds=10,
+        lease_seconds=900,
+        reconciler_interval_seconds=30,
+        error_detail_limit=2048,
+    )
 
-    with patch("fitcv_cp.queue.get_queue", return_value=mock_q):
-        with patch.dict("os.environ", {"FITCV_CP_INLINE_EXECUTION": "0"}, clear=False):
-            with patch(
-                "fitcv_cp.retry_settings.load_retry_settings",
-                return_value=RetrySettings(
-                    maximum_attempts=3,
-                    initial_backoff_seconds=10,
-                    lease_seconds=900,
-                    reconciler_interval_seconds=30,
-                    error_detail_limit=2048,
-                ),
-            ):
-                _run_id, _job_id = enqueue_run_with_job_id(
-                    jobs_path="data/jobs.json",
-                    config_path=".env.yaml",
-                    triggered_by="admin",
-                    redis_url="redis://localhost:6379/0",
-                )
+    with patch("fitcv_cp.queue.get_queue", return_value=mock_q), patch(
+        "fitcv_cp.retry_settings.get_run_retry_settings", return_value=settings
+    ), patch.dict("os.environ", {"FITCV_CP_INLINE_EXECUTION": "0"}, clear=False):
+        _run_id, _job_id = enqueue_run_with_job_id(
+            jobs_path="data/jobs.json",
+            config_path=".env.yaml",
+            triggered_by="admin",
+            redis_url="redis://localhost:6379/0",
+        )
 
     _fn, _args, kwargs = mock_q.enqueue.mock_calls[0]
-    assert isinstance(kwargs.get("retry"), Retry)
-    assert kwargs["retry"].max == 2
-    assert kwargs["retry"].intervals == [10]
+    assert kwargs["retry"] is None
     assert "attempt_id" not in kwargs
 
 
@@ -315,7 +309,56 @@ def test_run_inline_job_after_delay_waits_before_execution() -> None:
     )
 
 
-def test_run_inline_job_retries_with_same_scalar_backoff() -> None:
+def test_run_inline_job_marks_success_after_single_worker_execution() -> None:
+    with patch("fitcv_cp.worker_job.execute_pipeline_run") as execute:
+        queue_module._run_inline_job(
+            "inline-retry",
+            "run-retry",
+            "data/jobs.json",
+            ".env.yaml",
+        )
+
+    execute.assert_called_once()
+    assert queue_module._INLINE_JOB_STATUS["inline-retry"] == "finished"
+
+
+def test_stable_inline_job_id_can_be_resubmitted_after_busy_rejection() -> None:
+    from fitcv_cp.local_app import LocalAppBusyError
+
+    executor = MagicMock()
+    executor.submit.side_effect = [LocalAppBusyError("busy"), None]
+    with patch("fitcv_cp.local_app.get_local_job_executor", return_value=executor), patch.dict(
+        "os.environ",
+        {"FITCV_CP_INLINE_EXECUTION": "1", "FITCV_LOCAL_MODE": "1"},
+        clear=False,
+    ):
+        try:
+            queue_module.enqueue_run_with_job_id(
+                jobs_path="data/jobs.json",
+                config_path=".env.yaml",
+                triggered_by="admin",
+                run_id="run-busy-retry",
+                queue_job_id="retry-run-busy-retry-a1",
+            )
+        except LocalAppBusyError:
+            pass
+        else:
+            raise AssertionError("the first admission should be rejected while busy")
+
+        result = queue_module.enqueue_run_with_job_id(
+            jobs_path="data/jobs.json",
+            config_path=".env.yaml",
+            triggered_by="admin",
+            run_id="run-busy-retry",
+            queue_job_id="retry-run-busy-retry-a1",
+        )
+
+    assert result == ("run-busy-retry", "retry-run-busy-retry-a1")
+    assert executor.submit.call_count == 2
+    queue_module._INLINE_JOB_STATUS.pop("retry-run-busy-retry-a1", None)
+
+
+def test_inline_execution_leaves_retry_decisions_to_reconciliation() -> None:
     from fitcv_cp.retry_settings import RetrySettings
 
     with patch(
@@ -329,18 +372,22 @@ def test_run_inline_job_retries_with_same_scalar_backoff() -> None:
         ),
     ), patch(
         "fitcv_cp.worker_job.execute_pipeline_run",
-        side_effect=[RuntimeError("one"), RuntimeError("two"), None],
-    ) as execute, patch("fitcv_cp.queue.time.sleep") as sleep:
+        side_effect=RuntimeError("retryable worker failure"),
+    ) as execute, patch("fitcv_cp.sqlite_store.update_run_status") as update_status, patch(
+        "fitcv_cp.sqlite_store.append_event"
+    ) as append_event, patch("fitcv_cp.queue.time.sleep") as sleep:
         queue_module._run_inline_job(
-            "inline-retry",
-            "run-retry",
+            "inline-owner-contract",
+            "run-owner-contract",
             "data/jobs.json",
             ".env.yaml",
         )
 
-    assert execute.call_count == 3
-    assert [call.args for call in sleep.call_args_list] == [(7,), (7,)]
-    assert queue_module._INLINE_JOB_STATUS["inline-retry"] == "finished"
+    execute.assert_called_once()
+    update_status.assert_not_called()
+    append_event.assert_not_called()
+    sleep.assert_not_called()
+    assert queue_module._INLINE_JOB_STATUS["inline-owner-contract"] == "failed"
 
 
 def test_get_queue_job_status_normalizes_rq_runtime_values() -> None:

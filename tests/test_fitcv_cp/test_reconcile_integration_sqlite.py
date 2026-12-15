@@ -372,7 +372,7 @@ def test_reconciler_sqlite_requeues_once_for_duplicate_expired_attempts() -> Non
             assert get_run("r1").status == RunStatus.QUEUED
 
 
-def test_reconciler_finalizes_persisted_failure_intent_once_after_queue_exit() -> None:
+def test_reconciler_requeues_persisted_transient_failure_intent_once_after_queue_exit() -> None:
     now = datetime.datetime.now(datetime.timezone.utc)
     with tempfile.TemporaryDirectory() as tmpdir:
         db_path = Path(tmpdir) / "fitcv_cp.sqlite3"
@@ -451,8 +451,11 @@ def test_reconciler_finalizes_persisted_failure_intent_once_after_queue_exit() -
                         )
                     )
 
-            assert get_run("run-failure-intent").status is RunStatus.FAILED
-            assert all(summary.requeued_attempts == 0 for summary in summaries)
+            run = get_run("run-failure-intent")
+            assert run is not None
+            assert run.status is RunStatus.QUEUED
+            assert run.queue_job_id == "retry-run-failure-intent-attempt-failure-intent"
+            assert [summary.requeued_attempts for summary in summaries] == [1, 1]
             with sqlite_store._sqlite_connection(db_path, read_only=True) as conn:
                 terminal_events = conn.execute(
                     """SELECT event_id FROM process_events

@@ -613,6 +613,59 @@ def test_legacy_shadow_shortlist_is_non_authoritative(monkeypatch) -> None:
     assert state["shortlist_diagnostics"]["shadow"]["legacy_excluded"] == 1
 
 
+def test_legacy_shadow_shortlist_reuses_prepared_embeddings_for_overlapping_jobs(monkeypatch) -> None:
+    from fitcv.pipeline_stage_runner import execute_shortlist_stage
+    from fitcv.embeddings import build_job_summary_signature_record
+
+    monkeypatch.setattr(
+        "fitcv.pipeline_stage_runner.retrieve_evidence_bundle",
+        lambda *args, **kwargs: {"selected_evidence": [], "unselected_top_candidates": []},
+    )
+    job = {"job_url": "https://example.com/overlap", "title": "Data Engineer"}
+    overlapping_copy = {"job_url": job["job_url"], "title": job["title"]}
+    shadow_only = {"job_url": "https://example.com/shadow-only", "title": "Analyst"}
+    state: dict = {"recall_safe_evaluation_pool": [overlapping_copy, shadow_only]}
+    embedding_calls: list[list[str]] = []
+
+    def fake_embed(jobs, _config):
+        embedding_calls.append([row["job_url"] for row in jobs])
+        for row in jobs:
+            row["embedding_input_signature"] = build_job_summary_signature_record(row)["signature"]
+            row["embedding_contract_fingerprint"] = "contract-v1"
+            row["embedding_reuse_status"] = "fresh"
+
+    execute_shortlist_stage(
+        run_id="run-shadow-overlap",
+        state=state,
+        profile={"preferences": {}, "experiences": []},
+        passed_jobs=[job],
+        config={"pipeline": {"shortlist_shadow_enabled": True}},
+        vector_top_n=50,
+        reporter=None,
+        pipeline_store=SimpleNamespace(
+            embed_and_store_jobs=fake_embed,
+            store_shortlist=lambda rows, config: None,
+            store_shortlist_admission_ledger=lambda rows, diagnostics, run_id, config: None,
+        ),
+        observe_span=lambda *args, **kwargs: nullcontext(),
+        set_span_attributes=lambda attributes: None,
+        run_vector_search=lambda _profile, urls, _config, **_kwargs: {
+            "production_rows": [{"job_url": urls[0]}],
+            "audit_rows": [],
+            "diagnostics": {},
+            "candidate_query": {},
+        },
+        materialize_scoring_shortlist=lambda rows, jobs: [{**jobs[0], **rows[0]}],
+        unique_job_urls=lambda rows: [str(row["job_url"]) for row in rows],
+        raw_shortlist_anomaly_urls=lambda rows, jobs: [],
+    )
+
+    assert embedding_calls == [[job["job_url"]], [shadow_only["job_url"]]]
+    assert overlapping_copy["embedding_input_signature"] == job["embedding_input_signature"]
+    assert overlapping_copy["embedding_contract_fingerprint"] == "contract-v1"
+    assert state["shortlist"] == [{**job, "job_url": job["job_url"]}]
+
+
 def test_rule_filter_stage_builds_context_once_and_preserves_full_payload() -> None:
     from contextlib import nullcontext
     from types import SimpleNamespace

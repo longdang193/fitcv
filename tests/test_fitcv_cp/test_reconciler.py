@@ -12,6 +12,7 @@ tags:
 import datetime
 import json
 from dataclasses import dataclass, field
+from pathlib import Path
 from unittest.mock import patch
 
 from fitcv_cp.models import PipelineRun, RunEvent, RunStatus
@@ -59,6 +60,70 @@ def test_reconcile_abandoned_attempts_includes_candidate_profile_recovery() -> N
     assert store.candidate_reconciliations == [now]
     assert summary.candidate_profile_abandoned_attempts == 2
     assert summary.candidate_profile_purged_sources == 1
+
+
+def test_sqlite_failure_intent_uses_reconciler_retry_policy_after_owner_exit() -> None:
+    now = datetime.datetime.now(datetime.timezone.utc)
+    run = PipelineRun(
+        run_id="r-failure-intent-retry",
+        status=RunStatus.RUNNING,
+        triggered_by="admin",
+        trigger_source="worker",
+        jobs_path="jobs.json",
+        config_path="config.yaml",
+        created_at=now,
+        queue_job_id="queue-job",
+    )
+    store = _FakeStore(runs=[run], events_by_run_id={}, appended=[], status_updates=[])
+    store.list_actionable_runs = lambda: [run]
+    attempt = {
+        "attempt_id": "attempt-failed",
+        "source": "sqlite",
+        "status": "running",
+        "owner_token": "owner-token",
+        "worker_pid": 42,
+        "queue_job_id": "queue-job",
+        "lease_expires_at": now - datetime.timedelta(seconds=1),
+        "failure_intent": {
+            "attempt_id": "attempt-failed",
+            "owner_token": "owner-token",
+            "queue_job_id": "queue-job",
+            "error_classification": "transient",
+            "error_summary": "provider timeout",
+        },
+    }
+    with (
+        patch(
+            "fitcv_cp.reconciler.get_run_retry_settings",
+            return_value=RetrySettings(
+                maximum_attempts=3,
+                initial_backoff_seconds=0,
+                lease_seconds=900,
+                reconciler_interval_seconds=30,
+                error_detail_limit=2048,
+            ),
+        ),
+        patch("fitcv_cp.reconciler._load_merged_attempts", return_value=[attempt]),
+        patch("fitcv_cp.reconciler._sqlite_path_for_store", return_value=Path("fake.sqlite")),
+        patch(
+            "fitcv_cp.reconciler.sqlite_store.finalize_run_attempt_failure",
+            return_value={"persistence_status": "persisted"},
+        ) as finalize_failure,
+        patch("fitcv_cp.reconciler.sqlite_store.get_run", return_value=run),
+        patch("fitcv_cp.reconciler._requeue_run", return_value="accepted") as requeue,
+    ):
+        summary = reconcile_abandoned_attempts(
+            store,
+            now=now,
+            queue_probe=lambda *_args, **_kwargs: QueueProbeResult("terminal"),
+        )
+
+    assert finalize_failure.called, summary
+    assert finalize_failure.call_args.kwargs["terminal_run"] is False
+    requeue.assert_called_once()
+    assert requeue.call_args.kwargs["attempt_id"] == "attempt-failed"
+    assert summary.requeued_attempts == 1
+    assert summary.terminal_failed_runs == 0
 
 
 def test_reconcile_abandoned_attempts_marks_failed_when_retry_disabled() -> None:

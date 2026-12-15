@@ -342,6 +342,25 @@ def test_deterministic_job_embedding_is_reused_on_unchanged_rerun(
     assert second_job["embedding_reuse_status"] == REUSED_CACHED_EMBEDDING_STATUS
 
 
+def test_cached_job_batch_skips_empty_sqlite_write(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    from fitcv.embeddings import embed_and_store_jobs
+
+    monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(tmp_path / "fitcv.sqlite3"))
+    job = {"job_url": "https://example.com/job-1", "title": "Data Engineer", "required_skills": ["SQL"]}
+    assert embed_and_store_jobs([dict(job)], {}) == 1
+
+    write_attempts: list[object] = []
+    monkeypatch.setattr("fitcv.embeddings.run_sqlite_io_retry", write_attempts.append)
+
+    cached_job = dict(job)
+    assert embed_and_store_jobs([cached_job], {}) == 0
+    assert cached_job["embedding_reuse_status"] == REUSED_CACHED_EMBEDDING_STATUS
+    assert write_attempts == []
+
+
 def test_embedding_batch_stops_retrying_failed_backend_after_first_row(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,

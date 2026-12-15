@@ -173,6 +173,8 @@ def _run_ranking_only(
     profile: dict[str, Any],
     config: dict[str, Any],
     stop_after_stage: str | None = "ranking",
+    defer_reuse_publication: bool = False,
+    disable_ranking_reuse: bool = False,
     mock_ai_scoring: MagicMock,
 ) -> dict[str, Any]:
     with (
@@ -195,12 +197,15 @@ def _run_ranking_only(
         patch("fitcv.pipeline.run_ai_scoring", mock_ai_scoring),
         patch("fitcv.pipeline.store_final_ranking"),
     ):
+        if disable_ranking_reuse:
+            config["reuse"]["ranking"]["enabled"] = False
         return run_pipeline(
             "data/sample_jobs.json",
             config_path=".env.yaml",
             config=config,
             run_id=run_id,
             stop_after_stage=stop_after_stage,
+            defer_reuse_publication=defer_reuse_publication,
         )
 
 
@@ -364,6 +369,7 @@ def _run_cv_generation_stage(
     stop_after_stage: str | None = None,
     mock_workflow: MagicMock,
     defer_reuse_publication: bool = False,
+    reporter: object | None = None,
 ) -> dict[str, Any]:
     cv_config = copy.deepcopy(config)
     if not defer_reuse_publication:
@@ -407,6 +413,7 @@ def _run_cv_generation_stage(
             config=cv_config,
             run_id=run_id,
             run_job_ids=[run_job_id],
+            reporter=reporter,
             stop_after_stage=stop_after_stage,
             defer_reuse_publication=defer_reuse_publication,
         )
@@ -465,6 +472,95 @@ def test_run_pipeline_defers_fresh_ranking_entries_until_summary_exists(
 
     assert result["cvs_generated"] == 1
     assert len(result["_deferred_reusable_stage_entries"]) == 1
+    assert result["ranking_reuse_publication_status"] == "deferred"
+
+
+def test_run_pipeline_ranking_only_exposes_deferred_reuse_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = _setup_control_plane_db(tmp_path, monkeypatch)
+    _insert_run_and_job(db_path, "run-ranking-only-deferred", "rj-ranking-only-deferred", status=RunStatus.RUNNING)
+
+    result = _run_ranking_only(
+        run_id="run-ranking-only-deferred",
+        job=_base_job(),
+        profile=_base_profile(),
+        config=_base_config(),
+        mock_ai_scoring=MagicMock(return_value=[{"job_url": "https://example.com/job/1", "ai_score": 0.9}]),
+    )
+
+    assert result["ranking_reuse_publication_status"] == "deferred"
+    assert len(result["_deferred_reusable_stage_entries"]) == 1
+
+
+def test_cv_persistence_survives_reporting_and_diagnostic_callback_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = _setup_control_plane_db(tmp_path, monkeypatch)
+    job = _base_job()
+    profile = _base_profile()
+    config = _base_config()
+    run_job_id = "rj-cv-callback-failure"
+    run_id = "run-cv-callback-failure"
+    _insert_run_and_job(db_path, run_id, run_job_id, status=RunStatus.SUCCEEDED)
+    markdown = "# Test Candidate\n## Experience\nBuilt SQL and Python pipelines.\n## Skills\nSQL, Python\n"
+    pdf_bytes = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n"
+
+    def fake_workflow(*, artifact_dir: Path, **_kwargs: Any) -> dict[str, Any]:
+        pdf_path = Path(artifact_dir) / "cv.pdf"
+        pdf_path.parent.mkdir(parents=True, exist_ok=True)
+        pdf_path.write_bytes(pdf_bytes)
+        return {
+            "outcome": "accepted",
+            "verdict": "PASS",
+            "revision_count": 1,
+            "revision_budget": 2,
+            "termination_reason": "validator_pass",
+            "cv_markdown": markdown,
+            "check_errors": [],
+            "pdf_status": "accepted",
+            "input_fingerprint": "workflow-internal-fp",
+            "render_acceptance": {
+                "render_status": "pass",
+                "renderer_status": "rendered",
+                "page_count": 1,
+                "page_fit_status": "pass",
+                "artifact_pdf_path": str(pdf_path),
+                "artifact_checksum": hashlib.sha256(pdf_bytes).hexdigest(),
+                "content_sha256": hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
+                "template_sha256": "c" * 64,
+                "render_config_fingerprint": "d" * 64,
+                **build_markdown_render_proof_identity(markdown, config),
+                "native_page_geometry": "A4",
+                "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
+            },
+        }
+
+    reporter = MagicMock()
+
+    def fail_cv_result_report(channel: str, *_args: Any, **_kwargs: Any) -> None:
+        if channel == "layer4_cv_generation_result":
+            raise RuntimeError("reporting unavailable")
+
+    reporter.emit.side_effect = fail_cv_result_report
+    with patch(
+        "fitcv.pipeline._emit_cv_generation_item_observation",
+        side_effect=RuntimeError("diagnostics unavailable"),
+    ):
+        result = _run_cv_generation_stage(
+            run_id=run_id,
+            run_job_id=run_job_id,
+            job=copy.deepcopy(job),
+            profile=copy.deepcopy(profile),
+            config=copy.deepcopy(config),
+            mock_workflow=MagicMock(side_effect=fake_workflow),
+            reporter=reporter,
+        )
+
+    persisted_versions = sqlite_store.list_cv_versions(run_job_id)
+    assert result["cvs_generated"] == 1
+    assert len(persisted_versions) == 1
+    assert persisted_versions[0]["cv_markdown"] == markdown
 
 
 def test_run_pipeline_cv_generation_consumes_indexed_cv_version_and_misses_on_identity_mismatch(

@@ -5184,6 +5184,88 @@ def test_terminal_run_settlement_retries_pending_process_event_journal(
     ]
 
 
+def test_lifecycle_commit_remains_persisted_when_post_commit_journal_recovery_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run_id = "run-terminal-journal-recovery-failure"
+    _create_normalized_run_with_jobs(run_id, [{"title": "Settlement"}])
+
+    def fail_recovery(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(sqlite_store, "recover_process_event_journal", fail_recovery)
+
+    result = sqlite_store.commit_run_lifecycle_transition(
+        run_id,
+        status=RunStatus.SUCCEEDED,
+        finished_at=datetime.datetime.now(datetime.timezone.utc),
+    )
+
+    assert result["persistence_status"] == "persisted"
+    assert sqlite_store.get_run(run_id).status == RunStatus.SUCCEEDED
+
+
+def test_failure_intent_finalization_remains_persisted_when_journal_recovery_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run_id = "run-failure-intent-journal-recovery-failure"
+    _create_normalized_run_with_jobs(run_id, [{"title": "Settlement"}])
+    claim = sqlite_store.claim_run_attempt(
+        run_id=run_id,
+        attempt_id="attempt-failure-intent-journal",
+        owner_token="owner-failure-intent-journal",
+        worker_id="worker",
+        worker_pid=1,
+        lease_seconds=60,
+    )
+    assert claim["claimed"] is True
+
+    def fail_recovery(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(sqlite_store, "recover_process_event_journal", fail_recovery)
+
+    result = sqlite_store.finalize_run_attempt_failure(
+        run_id,
+        attempt_id="attempt-failure-intent-journal",
+        owner_token="owner-failure-intent-journal",
+        finished_at=datetime.datetime.now(datetime.timezone.utc),
+        error_message="provider timeout",
+    )
+
+    assert result["persistence_status"] == "persisted"
+    assert sqlite_store.get_run(run_id).status == RunStatus.FAILED
+
+
+def test_retryable_failure_intent_finalization_keeps_run_actionable() -> None:
+    run_id = "run-retryable-failure-intent"
+    _create_normalized_run_with_jobs(run_id, [{"title": "Retry"}])
+    claim = sqlite_store.claim_run_attempt(
+        run_id=run_id,
+        attempt_id="attempt-retryable-failure-intent",
+        owner_token="owner-retryable-failure-intent",
+        worker_id="worker",
+        worker_pid=1,
+        lease_seconds=60,
+    )
+    assert claim["claimed"] is True
+    sqlite_store.update_run_status(run_id, RunStatus.RUNNING)
+
+    result = sqlite_store.finalize_run_attempt_failure(
+        run_id,
+        attempt_id="attempt-retryable-failure-intent",
+        owner_token="owner-retryable-failure-intent",
+        finished_at=datetime.datetime.now(datetime.timezone.utc),
+        error_message="provider timeout",
+        terminal_run=False,
+    )
+
+    assert result["persistence_status"] == "persisted"
+    assert sqlite_store.get_run(run_id).status == RunStatus.RUNNING
+    attempt = sqlite_store.list_run_attempts(run_id)[0]
+    assert attempt["status"] == "failed"
+
+
 def test_run_job_pages_return_unfiltered_full_population_cv_outcomes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -7456,6 +7538,87 @@ def test_lifecycle_snapshot_preparation_finishes_before_opening_writer_connectio
     )
     assert stale_result["degradation_reason"] == "run_revision_conflict"
     assert sqlite_store.get_run(run_id).row_revision == committed_revision
+
+
+def test_lifecycle_transition_is_fenced_by_current_attempt_owner() -> None:
+    run_id = "run-lifecycle-owner-fence"
+    _insert_run(_make_run(run_id))
+    first = sqlite_store.claim_run_attempt(
+        run_id=run_id,
+        attempt_id="attempt-old",
+        owner_token="token-old",
+        worker_id="worker-old",
+        worker_pid=1,
+        lease_seconds=60,
+    )
+    assert first["claimed"] is True
+    abandoned = sqlite_store.reconcile_abandon_run_attempt(
+        run_id=run_id,
+        attempt_id="attempt-old",
+        require_expired=False,
+    )
+    assert abandoned["transitioned"] is True
+    second = sqlite_store.claim_run_attempt(
+        run_id=run_id,
+        attempt_id="attempt-new",
+        owner_token="token-new",
+        worker_id="worker-new",
+        worker_pid=2,
+        lease_seconds=60,
+    )
+    assert second["claimed"] is True
+
+    stale_owner_result = sqlite_store.commit_run_lifecycle_transition(
+        run_id,
+        status=RunStatus.SUCCEEDED,
+        expected_attempt_id="attempt-old",
+        expected_owner_token="token-old",
+    )
+
+    assert stale_owner_result["persistence_status"] == "degraded"
+    assert stale_owner_result["degradation_reason"] == "attempt_ownership_lost"
+    assert sqlite_store.get_run(run_id).status is RunStatus.QUEUED
+
+    current_owner_result = sqlite_store.commit_run_lifecycle_transition(
+        run_id,
+        status=RunStatus.SUCCEEDED,
+        expected_attempt_id="attempt-new",
+        expected_owner_token="token-new",
+    )
+
+    assert current_owner_result["persistence_status"] == "persisted"
+    assert sqlite_store.get_run(run_id).status is RunStatus.SUCCEEDED
+
+
+def test_run_cancellation_state_reads_only_requested_timestamp() -> None:
+    run = _make_run("run-summary-cancel-state")
+    run.status = RunStatus.CANCELLING
+    run.cancel_requested_at = datetime.datetime(2026, 12, 15, tzinfo=datetime.timezone.utc)
+    _insert_run(run)
+
+    state = sqlite_store.get_run_cancellation_state(run.run_id)
+
+    assert state == {"cancel_requested_at": run.cancel_requested_at.isoformat()}
+
+
+def test_cv_determinism_projection_avoids_full_run_hydration() -> None:
+    prior = _make_run("run-determinism-prior")
+    prior.cv_generation_debug_json = json.dumps({"debug_records": [{"status": "accepted"}]})
+    prior.effective_settings_json = json.dumps({"unused": "x" * 10000})
+    _insert_run(prior)
+
+    with patch(
+        "fitcv_cp.sqlite_store._normalized_run_from_row",
+        side_effect=AssertionError("full PipelineRun hydration was used"),
+    ):
+        rows = sqlite_store.list_run_cv_generation_debug_snapshots(
+            exclude_run_id="run-determinism-current"
+        )
+
+    assert rows == [{
+        "run_id": prior.run_id,
+        "cv_generation_debug_json": prior.cv_generation_debug_json,
+    }]
 
 
 def test_persist_direct_generation_snapshot_reconciles_disjoint_job_outcomes() -> None:

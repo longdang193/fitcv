@@ -9791,6 +9791,53 @@ def get_run(run_id: str, *_compat_args: Any, **_compat_kwargs: Any) -> Optional[
     return _normalized_run_from_row(row) if row is not None else None
 
 
+def get_run_cancellation_state(run_id: str) -> dict[str, Any] | None:
+    """Read only the persisted cancel request used by the worker poll loop."""
+    path = Path(_local_sqlite_path())
+    if not path.exists():
+        return None
+    with _sqlite_connection(path, read_only=True) as conn:
+        _require_control_plane_schema(conn)
+        row = conn.execute(
+            """SELECT CASE WHEN json_valid(compatibility_json)
+                       THEN json_extract(compatibility_json, '$.cancel_requested_at') END
+                       AS cancel_requested_at
+               FROM pipeline_runs WHERE run_id = ?""",
+            (run_id,),
+        ).fetchone()
+    if row is None:
+        return None
+    return {"cancel_requested_at": row[0]}
+
+
+def list_run_cv_generation_debug_snapshots(
+    *, exclude_run_id: str | None = None
+) -> list[dict[str, str]]:
+    """Project only historical CV debug snapshots needed by determinism checks."""
+    path = Path(_local_sqlite_path())
+    if not path.exists():
+        return []
+    clauses = [
+        "json_valid(compatibility_json)",
+        "json_type(compatibility_json, '$.cv_generation_debug_json') = 'text'",
+    ]
+    params: list[Any] = []
+    if exclude_run_id:
+        clauses.append("run_id <> ?")
+        params.append(exclude_run_id)
+    with _sqlite_connection(path, read_only=True) as conn:
+        rows = conn.execute(
+            "SELECT run_id, json_extract(compatibility_json, '$.cv_generation_debug_json') "
+            "AS cv_generation_debug_json FROM pipeline_runs WHERE " + " AND ".join(clauses),
+            params,
+        ).fetchall()
+    return [
+        {"run_id": str(row[0]), "cv_generation_debug_json": str(row[1])}
+        for row in rows
+        if row[1] is not None
+    ]
+
+
 def run_exists(run_id: str, *_compat_args: Any, **_compat_kwargs: Any) -> bool:
     path = Path(_local_sqlite_path())
     if not path.exists():
@@ -9803,7 +9850,7 @@ def run_exists(run_id: str, *_compat_args: Any, **_compat_kwargs: Any) -> bool:
 
 
 def get_run_summary(run_id: str) -> dict[str, Any] | None:
-    """Read operational summary columns for a single run without decoding compatibility payloads."""
+    """Read operational summary columns and only the cancellation timestamp from compatibility data."""
     path = Path(_local_sqlite_path())
     if not path.exists():
         return None
@@ -9956,7 +10003,11 @@ def _apply_run_status_in_conn(
         """SELECT run_id, backend_status, status_detail, started_at, finished_at,
                   error_code, error_message, partial_completion,
                   progress_completed, progress_total, total_jobs, passed_jobs,
-                  rejected_jobs, cvs_generated, row_revision
+                  rejected_jobs, cvs_generated, row_revision, compatibility_json,
+                  CASE WHEN json_valid(compatibility_json)
+                       THEN json_extract(compatibility_json, '$.results_export_json') END
+                       AS prior_results_export_json,
+                  results_export_dirty
            FROM pipeline_runs WHERE run_id = ?""",
         (run_id,),
     ).fetchone()
@@ -10141,6 +10192,27 @@ def _apply_run_status_in_conn(
         for field_name in compatibility_fields:
             _validate_pipeline_runs_json_field_name(field_name)
         compat_json_updates.update(compatibility_fields)
+    refresh_export_projection = False
+    export_projection_structured_count: int | None = None
+    if "results_export_json" in compat_json_updates:
+        next_export_json = compat_json_updates["results_export_json"]
+        if not isinstance(next_export_json, str):
+            next_export_json = json.dumps(next_export_json, ensure_ascii=False, sort_keys=True, default=str)
+        export_results_changed = row["prior_results_export_json"] != next_export_json
+        refresh_export_projection = export_results_changed or bool(row["results_export_dirty"])
+        if refresh_export_projection:
+            try:
+                export_projection_structured_count = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM run_structured_jobs WHERE run_id=?", (run_id,)
+                    ).fetchone()[0]
+                )
+            except sqlite3.OperationalError:
+                export_projection_structured_count = 0
+        if export_results_changed:
+            # Snapshot rows and their serialized export may both change in the
+            # same lifecycle transaction. Count that as one revision event.
+            job_result_revision_delta = max(job_result_revision_delta, 1)
     for field_name, field_value in compat_json_updates.items():
         compat_assignments.extend([
             f"'$.{field_name}'",
@@ -10158,6 +10230,9 @@ def _apply_run_status_in_conn(
     if queue_job_id is not None:
         extra_assignments.append("queue_job_id = ?")
         extra_params.append(queue_job_id)
+    if export_projection_structured_count is not None:
+        extra_assignments.extend(["projected_structured_count = ?", "results_export_dirty = 0"])
+        extra_params.append(export_projection_structured_count)
     if "settings_used_json" in compat_json_updates:
         extra_assignments.extend([
             "settings_used_json = ?",
@@ -10220,6 +10295,8 @@ def _apply_run_status_in_conn(
             run_id,
         ),
     )
+    if refresh_export_projection:
+        _refresh_run_job_query_projections_in_conn(conn, run_id, update_run=False)
     return _persistence_result("persisted")
 
 
@@ -10364,6 +10441,8 @@ def commit_run_lifecycle_transition(
     progress_completed: int | None = None,
     progress_total: int | None = None,
     expected_row_revision: int | None = None,
+    expected_attempt_id: str | None = None,
+    expected_owner_token: str | None = None,
     reset_stage_progress: bool = False,
     checkpoint: dict[str, Any] | None = None,
     snapshot_summary: dict[str, Any] | None = None,
@@ -10374,6 +10453,8 @@ def commit_run_lifecycle_transition(
     event: ProcessEvent | None = None,
 ) -> PersistenceResult:
     """Commit one logical run lifecycle/checkpoint/snapshot transition in one transaction."""
+    if (expected_attempt_id is None) != (expected_owner_token is None):
+        raise ValueError("expected_attempt_id and expected_owner_token must be provided together")
     prepared_snapshot = (
         _prepare_pipeline_snapshot(run_id, snapshot_summary, snapshot_at or datetime.datetime.now(datetime.timezone.utc))
         if snapshot_summary is not None else None
@@ -10396,6 +10477,20 @@ def commit_run_lifecycle_transition(
                 if int(row["row_revision"]) != int(expected_row_revision):
                     conn.rollback()
                     return _persistence_result("degraded", "run_revision_conflict")
+
+            if expected_attempt_id is not None and expected_owner_token is not None:
+                _ensure_run_attempts_table(conn)
+                attempt = conn.execute(
+                    "SELECT owner_token, status FROM run_attempts WHERE run_id = ? AND attempt_id = ?",
+                    (run_id, expected_attempt_id),
+                ).fetchone()
+                if (
+                    attempt is None
+                    or str(attempt["status"]) != "running"
+                    or str(attempt["owner_token"]) != expected_owner_token
+                ):
+                    conn.rollback()
+                    return _persistence_result("degraded", "attempt_ownership_lost")
 
             snapshot_fields: dict[str, Any] | None = None
             result_revision_delta = 0
@@ -10466,7 +10561,14 @@ def commit_run_lifecycle_transition(
                 conn.rollback()
             raise
     if status in {RunStatus.SUCCEEDED, RunStatus.FAILED, RunStatus.CANCELLED}:
-        recover_process_event_journal("pipeline", run_id)
+        try:
+            recover_process_event_journal("pipeline", run_id)
+        except Exception:
+            logger.warning(
+                "[run_id=%s] Post-commit process event journal recovery deferred",
+                run_id,
+                exc_info=True,
+            )
     return _persistence_result("persisted")
 
 
@@ -10478,9 +10580,10 @@ def finalize_run_attempt_failure(
     finished_at: datetime.datetime,
     error_message: str,
     expected_row_revision: int | None = None,
+    terminal_run: bool = True,
     database_path: Path | None = None,
 ) -> PersistenceResult:
-    """Atomically fail the run and its intent-bearing attempt after owner exit."""
+    """Finalize an intent-bearing attempt after owner exit, optionally terminalizing its run."""
     db_path = database_path or Path(_local_sqlite_path())
     current_iso = finished_at.isoformat()
     with _sqlite_connection(db_path) as conn:
@@ -10502,17 +10605,18 @@ def finalize_run_attempt_failure(
                 conn.rollback()
                 return _persistence_result("degraded", f"attempt_{attempt['status']}")
 
-            status_result = _apply_run_status_in_conn(
-                conn,
-                run_id,
-                RunStatus.FAILED,
-                finished_at=finished_at,
-                error_message=error_message,
-                expected_row_revision=expected_row_revision,
-            )
-            if status_result["persistence_status"] != "persisted":
-                conn.rollback()
-                return status_result
+            if terminal_run:
+                status_result = _apply_run_status_in_conn(
+                    conn,
+                    run_id,
+                    RunStatus.FAILED,
+                    finished_at=finished_at,
+                    error_message=error_message,
+                    expected_row_revision=expected_row_revision,
+                )
+                if status_result["persistence_status"] != "persisted":
+                    conn.rollback()
+                    return status_result
             changed = conn.execute(
                 """UPDATE run_attempts
                    SET status = 'failed', released_at = ?, finished_at = ?,
@@ -10529,7 +10633,14 @@ def finalize_run_attempt_failure(
             if conn.in_transaction:
                 conn.rollback()
             raise
-    recover_process_event_journal("pipeline", run_id)
+    try:
+        recover_process_event_journal("pipeline", run_id)
+    except Exception:
+        logger.warning(
+            "[run_id=%s] Post-commit process event journal recovery deferred after failure finalization",
+            run_id,
+            exc_info=True,
+        )
     return _persistence_result("persisted")
 
 
@@ -12778,32 +12889,57 @@ def _update_run_compatibility_field(run_id: str, field_name: str, value: Any) ->
 
 
 def update_run_results_export(run_id: str, results_export_json: str, *_args: Any, **_kwargs: Any) -> PersistenceResult:
-    with _sqlite_connection(Path(_local_sqlite_path())) as conn:
+    db_path = Path(_local_sqlite_path())
+
+    def _results_signature(payload: str | None) -> str:
+        parsed = _decode_json_or_none(payload)
+        results = parsed.get("results") if isinstance(parsed, dict) else None
+        return json.dumps(results, ensure_ascii=False, sort_keys=True, default=str)
+
+    next_results_signature = _results_signature(results_export_json)
+    previous_export_json: str | None = None
+    previous_results_signature: str | None = None
+    if db_path.exists():
+        with _sqlite_connection(db_path, read_only=True) as read_conn:
+            _require_control_plane_schema(read_conn)
+            previous_row = read_conn.execute(
+                """SELECT CASE WHEN json_valid(compatibility_json)
+                           THEN json_extract(compatibility_json, '$.results_export_json') END
+                   FROM pipeline_runs WHERE run_id=?""",
+                (run_id,),
+            ).fetchone()
+        if previous_row is not None and previous_row[0] is not None:
+            previous_export_json = str(previous_row[0])
+            previous_results_signature = _results_signature(previous_export_json)
+
+    with _sqlite_connection(db_path) as conn:
         conn.row_factory = sqlite3.Row
         _require_control_plane_schema(conn)
         conn.execute("BEGIN IMMEDIATE")
         try:
             run_row = conn.execute(
-                "SELECT compatibility_json FROM pipeline_runs WHERE run_id=?", (run_id,)
+                """SELECT CASE WHEN json_valid(compatibility_json)
+                           THEN json_extract(compatibility_json, '$.results_export_json') END
+                           AS results_export_json, results_export_dirty
+                   FROM pipeline_runs WHERE run_id=?""",
+                (run_id,),
             ).fetchone()
-            previous_compatibility = _decode_json_or_none(run_row[0]) if run_row else None
-            previous_export = _decode_json_or_none(
-                previous_compatibility.get("results_export_json")
-                if isinstance(previous_compatibility, dict) else None
-            )
-            next_export = _decode_json_or_none(results_export_json)
-            previous_results = previous_export.get("results") if isinstance(previous_export, dict) else None
-            next_results = next_export.get("results") if isinstance(next_export, dict) else None
-            export_results_changed = json.dumps(
-                previous_results, ensure_ascii=False, sort_keys=True, default=str
-            ) != json.dumps(next_results, ensure_ascii=False, sort_keys=True, default=str)
+            current_export_json = str(run_row["results_export_json"]) if run_row and run_row["results_export_json"] is not None else None
+            if current_export_json == previous_export_json:
+                current_results_signature = previous_results_signature
+            else:
+                # A concurrent export writer changed the snapshot after the
+                # pre-lock read; retain correctness with a rare in-lock decode.
+                current_results_signature = _results_signature(current_export_json)
+            export_results_changed = current_results_signature != next_results_signature
             result = _apply_run_compatibility_field_in_conn(
                 conn, run_id, "results_export_json", results_export_json
             )
             if result["persistence_status"] != "persisted":
                 conn.rollback()
                 return result
-            _refresh_run_job_query_projections_in_conn(conn, run_id)
+            if export_results_changed or bool(run_row["results_export_dirty"]):
+                _refresh_run_job_query_projections_in_conn(conn, run_id)
             if export_results_changed:
                 conn.execute(
                     "UPDATE pipeline_runs SET job_result_revision=job_result_revision+1 WHERE run_id=?",
@@ -13592,7 +13728,9 @@ def _compute_run_job_projection_fields(
     }
 
 
-def _refresh_run_job_query_projections_in_conn(conn: sqlite3.Connection, run_id: str) -> None:
+def _refresh_run_job_query_projections_in_conn(
+    conn: sqlite3.Connection, run_id: str, *, update_run: bool = True
+) -> None:
     jobs = conn.execute(
         """SELECT run_job_id, source_url, title, company, location, work_mode,
                   language, seniority, role_family, domain, skills_json, source_snapshot_json
@@ -13672,10 +13810,11 @@ def _refresh_run_job_query_projections_in_conn(conn: sqlite3.Connection, run_id:
                WHERE run_job_id=?""",
             updates,
         )
-    conn.execute(
-        "UPDATE pipeline_runs SET projected_structured_count=?, results_export_dirty=0 WHERE run_id=?",
-        (structured_count, run_id),
-    )
+    if update_run:
+        conn.execute(
+            "UPDATE pipeline_runs SET projected_structured_count=?, results_export_dirty=0 WHERE run_id=?",
+            (structured_count, run_id),
+        )
 
 
 def _index_structured_payload_rows(

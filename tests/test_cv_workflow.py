@@ -1341,3 +1341,234 @@ def test_review_required_and_not_validated_render_pdf_and_preserve_markdown_on_p
     assert unval["outcome"] == "not_validated"
     assert unval["pdf_status"] == "accepted"
     assert unval["cv_sha256"] == hashlib.sha256((dir_unval / "cv.md").read_text(encoding="utf-8").encode("utf-8")).hexdigest()
+
+
+class _WorkflowCancelled(Exception):
+    pass
+
+
+def test_run_cv_workflow_cancels_between_workflow_nodes(tmp_path, monkeypatch) -> None:
+    from fitcv.cv_workflow import runtime
+
+    calls: list[str] = []
+    cancelled = False
+
+    def invoke(prompt_id, _state, _config, **_kwargs):
+        nonlocal cancelled
+        stage = prompt_id.rsplit(".", 2)[1]
+        calls.append(stage)
+        if stage == "research":
+            cancelled = True
+            return {"text": "# Review\n\nJD."}
+        if stage == "compose":
+            return {"text": "# Candidate\n\n## Summary\nGrounded."}
+        return {"verdict": "PASS", "corrections": [], "warnings": []}
+
+    def check_cancelled() -> None:
+        if cancelled:
+            raise _WorkflowCancelled("cancelled after research")
+
+    monkeypatch.setattr(runtime, "_invoke_agent", invoke)
+    with pytest.raises(_WorkflowCancelled, match="cancelled after research"):
+        runtime.run_cv_workflow(
+            job={"job_id": "cancel-nodes-1", "title": "Analyst", "description": "Build reports."},
+            profile={},
+            config={},
+            artifact_dir=tmp_path,
+            cancellation_callback=check_cancelled,
+        )
+
+    assert calls == ["research"]
+    assert not (tmp_path / "cv.md").exists()
+    assert not (tmp_path / "workflow.json").exists()
+
+
+def test_run_cv_workflow_cancels_before_revision_round(tmp_path, monkeypatch) -> None:
+    from fitcv.cv_workflow import runtime
+
+    calls: list[str] = []
+    cancelled = False
+
+    def invoke(prompt_id, _state, _config, **_kwargs):
+        nonlocal cancelled
+        stage = prompt_id.rsplit(".", 2)[1]
+        calls.append(stage)
+        if stage == "validate":
+            cancelled = True
+            return {"verdict": "REVISE", "corrections": ["Add concrete SQL scope."], "warnings": []}
+        if stage == "compose":
+            return {"text": "# Candidate\n\n## Summary\nDraft 1."}
+        return {"text": "# Review\n\nJD."}
+
+    def check_cancelled() -> None:
+        if cancelled:
+            raise _WorkflowCancelled("cancelled after validator")
+
+    monkeypatch.setattr(runtime, "_invoke_agent", invoke)
+    with pytest.raises(_WorkflowCancelled, match="cancelled after validator"):
+        runtime.run_cv_workflow(
+            job={"job_id": "cancel-revise-1", "title": "Analyst", "description": "Build reports."},
+            profile={},
+            config={"cv": {"workflow": {"max_rounds": 2}}},
+            artifact_dir=tmp_path,
+            cancellation_callback=check_cancelled,
+        )
+
+    assert calls == ["research", "compose", "validate"]
+
+
+def test_run_cv_workflow_propagates_cancellation_through_llm_retry_backoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    import time
+    from fitcv.cv_workflow import runtime
+    from fitcv.llm_runtime import LlmAdapterError
+    from fitcv.runtime_routing import LlmRouting
+
+    cancelled = threading.Event()
+    attempts = 0
+
+    def adapter(_request, _route, _api_key):
+        nonlocal attempts
+        attempts += 1
+        raise LlmAdapterError("adapter_timeout", "timed out", retryable=True)
+
+    def check_cancelled() -> None:
+        if cancelled.is_set():
+            raise _WorkflowCancelled("cancelled in llm retry")
+
+    route = LlmRouting(
+        provider="openai_compatible",
+        base_url="https://provider.example/v1",
+        wire_api="responses",
+        model="cx/test-model",
+        timeout_seconds=12.0,
+    )
+    monkeypatch.setattr("fitcv.runtime_routing.resolve_llm_routing", lambda *_a, **_k: route)
+    monkeypatch.setattr("fitcv.llm_runtime.resolve_llm_api_key", lambda *_a, **_k: "secret")
+    config = {
+        "runtime_inputs": {
+            "system_settings_snapshot": {
+                "maximum_attempts": 3,
+                "initial_backoff_seconds": 5.0,
+            }
+        }
+    }
+
+    timer = threading.Timer(0.05, cancelled.set)
+    timer.start()
+    started = time.monotonic()
+    try:
+        with pytest.raises(_WorkflowCancelled, match="cancelled in llm retry"):
+            runtime.run_cv_workflow(
+                job={"job_id": "cancel-llm-1", "title": "Analyst", "description": "Build reports."},
+                profile={},
+                config=config,
+                artifact_dir=tmp_path,
+                adapter=adapter,
+                cancellation_callback=check_cancelled,
+            )
+    finally:
+        timer.cancel()
+
+    assert attempts == 1
+    assert (time.monotonic() - started) < 1.0
+    assert not (tmp_path / "workflow.json").exists()
+
+
+def test_run_cv_workflow_cancels_before_pdf_rendering_preserving_pending_markdown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    from fitcv.cv_workflow import runtime
+
+    cancelled = False
+    render_calls: list[str] = []
+
+    def invoke(prompt_id, _state, _config, **_kwargs):
+        if prompt_id.endswith("validate.v1"):
+            return {"verdict": "PASS", "corrections": [], "warnings": []}
+        return {"text": "# Candidate\n\n## Summary\nGrounded." if "compose" in prompt_id else "# Review\n\nJD."}
+
+    original_write_text = Path.write_text
+
+    def flip_cancel_on_cv_write(self: Path, data: str, *args: Any, **kwargs: Any) -> int:
+        nonlocal cancelled
+        written = original_write_text(self, data, *args, **kwargs)
+        if self.name == "cv.md":
+            cancelled = True
+        return written
+
+    def check_cancelled() -> None:
+        if cancelled:
+            raise _WorkflowCancelled("cancelled before render")
+
+    monkeypatch.setattr(runtime, "_invoke_agent", invoke)
+    monkeypatch.setattr(Path, "write_text", flip_cancel_on_cv_write)
+    monkeypatch.setattr(
+        "fitcv.cv_generator.render_cv_native_acceptance",
+        lambda md, *_a, **_k: render_calls.append(md) or {"render_status": "pass"},
+    )
+
+    with pytest.raises(_WorkflowCancelled, match="cancelled before render"):
+        runtime.run_cv_workflow(
+            job={"job_id": "cancel-render-1", "title": "Analyst", "description": "Build reports."},
+            profile={},
+            config={},
+            artifact_dir=tmp_path,
+            cancellation_callback=check_cancelled,
+        )
+
+    assert render_calls == []
+    assert (tmp_path / "cv.md").read_text(encoding="utf-8").startswith("# Candidate")
+    manifest = json.loads((tmp_path / "workflow.json").read_text(encoding="utf-8"))
+    assert manifest["outcome"] == "accepted"
+    assert manifest["pdf_status"] == "pending"
+
+    # Resuming without cancellation renders PDF without re-running agents.
+    cancelled = False
+    resumed = runtime.run_cv_workflow(
+        job={"job_id": "cancel-render-1", "title": "Analyst", "description": "Build reports."},
+        profile={},
+        config={},
+        artifact_dir=tmp_path,
+    )
+    assert resumed["reused"] is True
+    assert len(render_calls) == 1
+
+
+def test_run_cv_workflow_reused_pending_pdf_cancels_before_render(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fitcv.cv_workflow import runtime
+
+    render_calls: list[str] = []
+
+    def invoke(prompt_id, _state, _config, **_kwargs):
+        if prompt_id.endswith("validate.v1"):
+            return {"verdict": "PASS", "corrections": [], "warnings": []}
+        return {"text": "# Candidate\n\n## Summary\nGrounded." if "compose" in prompt_id else "# Review\n\nJD."}
+
+    monkeypatch.setattr(runtime, "_invoke_agent", invoke)
+    monkeypatch.setattr(
+        "fitcv.cv_generator.render_cv_native_acceptance",
+        lambda md, *_a, **_k: render_calls.append(md) or {"render_status": "render_failed"},
+    )
+    kwargs = {
+        "job": {"job_id": "cancel-reused-render-1", "title": "Analyst", "description": "Build reports."},
+        "profile": {},
+        "config": {},
+        "artifact_dir": tmp_path,
+    }
+    first = runtime.run_cv_workflow(**kwargs)
+    assert first["pdf_status"] == "failed"
+    assert len(render_calls) == 1
+
+    with pytest.raises(_WorkflowCancelled, match="cancelled before reused render"):
+        runtime.run_cv_workflow(
+            **kwargs,
+            cancellation_callback=lambda: (_ for _ in ()).throw(_WorkflowCancelled("cancelled before reused render")),
+        )
+
+    assert len(render_calls) == 1

@@ -729,6 +729,161 @@ def test_commit_run_lifecycle_transition_is_atomic_and_batches_snapshot(
     assert not any(item.event_id == bad_ev.event_id for item in sqlite_store.get_events(run.run_id))
 
 
+def test_terminal_lifecycle_commit_refreshes_export_projection_atomically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure_db(tmp_path, monkeypatch)
+    run = _make_run("run-atomic-export-projection", status=RunStatus.RUNNING)
+    sqlite_store.create_run_bundle(
+        run,
+        input_resource={
+            "original_filename": "jobs.json",
+            "media_type": "application/json",
+            "jobs_snapshot_json": run.jobs_input_json or "[]",
+            "jobs_manifest_json": "{}",
+            "candidate_profile_name": "Test Candidate",
+            "candidate_profile_json": "{}",
+        },
+        jobs=[{"title": "Backend Engineer", "company": "Acme", "job_url": "https://example.com/atomic"}],
+    )
+    with sqlite3.connect(sqlite_store._local_sqlite_path()) as conn:
+        before_revision = int(conn.execute(
+            "SELECT job_result_revision FROM pipeline_runs WHERE run_id=?", (run.run_id,)
+        ).fetchone()[0])
+        conn.execute(
+            "UPDATE run_jobs SET query_projection_version=0 WHERE run_id=?", (run.run_id,)
+        )
+        conn.execute(
+            "UPDATE pipeline_runs SET results_export_dirty=1 WHERE run_id=?", (run.run_id,)
+        )
+        conn.commit()
+
+    result = sqlite_store.commit_run_lifecycle_transition(
+        run.run_id,
+        status=RunStatus.SUCCEEDED,
+        finished_at=datetime.datetime.now(datetime.timezone.utc),
+        compatibility_fields={
+            "results_export_json": json.dumps({
+                "results": [{
+                    "job_url": "https://example.com/atomic",
+                    "job_outcome": {"job_key": "input:0", "stage": "ranking", "outcome": "accepted"},
+                }]
+            }),
+        },
+    )
+
+    assert result["persistence_status"] == "persisted"
+    with sqlite3.connect(sqlite_store._local_sqlite_path()) as conn:
+        projection_version, dirty, revision = conn.execute(
+            "SELECT query_projection_version, results_export_dirty, job_result_revision "
+            "FROM run_jobs JOIN pipeline_runs USING (run_id) WHERE pipeline_runs.run_id=?",
+            (run.run_id,),
+        ).fetchone()
+    assert projection_version == 1
+    assert dirty == 0
+    assert revision == before_revision + 1
+
+
+def test_unchanged_export_skips_projection_refresh_until_marked_dirty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure_db(tmp_path, monkeypatch)
+    run = _make_run("run-export-refresh-dirty-gate", status=RunStatus.RUNNING)
+    sqlite_store.create_run_bundle(
+        run,
+        input_resource={
+            "original_filename": "jobs.json",
+            "media_type": "application/json",
+            "jobs_snapshot_json": run.jobs_input_json or "[]",
+            "jobs_manifest_json": "{}",
+            "candidate_profile_name": "Test Candidate",
+            "candidate_profile_json": "{}",
+        },
+        jobs=[{"title": "Backend Engineer", "company": "Acme", "job_url": "https://example.com/export-gate"}],
+    )
+    export_json = json.dumps({"results": [{
+        "job_url": "https://example.com/export-gate",
+        "job_outcome": {"job_key": "input:0", "stage": "ranking", "outcome": "accepted"},
+    }]})
+    original_refresh = sqlite_store._refresh_run_job_query_projections_in_conn
+    refresh_calls = 0
+
+    def count_refresh(*args, **kwargs):
+        nonlocal refresh_calls
+        refresh_calls += 1
+        return original_refresh(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite_store, "_refresh_run_job_query_projections_in_conn", count_refresh)
+    transition = {
+        "status": RunStatus.SUCCEEDED,
+        "compatibility_fields": {"results_export_json": export_json},
+    }
+    assert sqlite_store.commit_run_lifecycle_transition(run.run_id, **transition)["persistence_status"] == "persisted"
+    assert sqlite_store.commit_run_lifecycle_transition(run.run_id, **transition)["persistence_status"] == "persisted"
+    assert refresh_calls == 1
+
+    with sqlite3.connect(sqlite_store._local_sqlite_path()) as conn:
+        conn.execute("UPDATE pipeline_runs SET results_export_dirty=1 WHERE run_id=?", (run.run_id,))
+        conn.commit()
+    assert sqlite_store.commit_run_lifecycle_transition(run.run_id, **transition)["persistence_status"] == "persisted"
+    assert refresh_calls == 2
+
+
+def test_standalone_export_update_skips_unchanged_projection_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure_db(tmp_path, monkeypatch)
+    run = _make_run("run-export-update-refresh-gate", status=RunStatus.RUNNING)
+    sqlite_store.create_run_bundle(
+        run,
+        input_resource={
+            "original_filename": "jobs.json",
+            "media_type": "application/json",
+            "jobs_snapshot_json": run.jobs_input_json or "[]",
+            "jobs_manifest_json": "{}",
+            "candidate_profile_name": "Test Candidate",
+            "candidate_profile_json": "{}",
+        },
+        jobs=[{"title": "Backend Engineer", "company": "Acme", "job_url": "https://example.com/export-update-gate"}],
+    )
+    export_json = json.dumps({"results": [{
+        "job_url": "https://example.com/export-update-gate",
+        "job_outcome": {"job_key": "input:0", "stage": "ranking", "outcome": "accepted"},
+    }]})
+    original_refresh = sqlite_store._refresh_run_job_query_projections_in_conn
+    refresh_calls = 0
+    with sqlite3.connect(sqlite_store._local_sqlite_path()) as conn:
+        initial_result_revision = int(conn.execute(
+            "SELECT job_result_revision FROM pipeline_runs WHERE run_id=?", (run.run_id,)
+        ).fetchone()[0])
+
+    def count_refresh(*args, **kwargs):
+        nonlocal refresh_calls
+        refresh_calls += 1
+        return original_refresh(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite_store, "_refresh_run_job_query_projections_in_conn", count_refresh)
+    assert sqlite_store.update_run_results_export(run.run_id, export_json)["persistence_status"] == "persisted"
+    with sqlite3.connect(sqlite_store._local_sqlite_path()) as conn:
+        after_changed_export = int(conn.execute(
+            "SELECT job_result_revision FROM pipeline_runs WHERE run_id=?", (run.run_id,)
+        ).fetchone()[0])
+    assert after_changed_export == initial_result_revision + 1
+    equivalent_export = json.dumps(json.loads(export_json), indent=2)
+    assert sqlite_store.update_run_results_export(run.run_id, equivalent_export)["persistence_status"] == "persisted"
+    assert refresh_calls == 1
+    with sqlite3.connect(sqlite_store._local_sqlite_path()) as conn:
+        assert int(conn.execute(
+            "SELECT job_result_revision FROM pipeline_runs WHERE run_id=?", (run.run_id,)
+        ).fetchone()[0]) == after_changed_export
+
+    with sqlite3.connect(sqlite_store._local_sqlite_path()) as conn:
+        conn.execute("UPDATE pipeline_runs SET results_export_dirty=1 WHERE run_id=?", (run.run_id,))
+        conn.commit()
+    assert sqlite_store.update_run_results_export(run.run_id, equivalent_export)["persistence_status"] == "persisted"
+    assert refresh_calls == 2
+
+
 def test_stage_delta_transition_updates_only_changed_results_atomically(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1085,7 +1240,9 @@ def test_lifecycle_transition_updates_pipeline_run_once(
         ).fetchall()
     assert len(observed) == 1
     assert observed[0][1] == before[0] + 1
-    assert observed[0][3] == before[1] + int(with_snapshot)
+    # Export and snapshot changes are committed as one logical lifecycle
+    # transition, so either path advances the public result revision once.
+    assert observed[0][3] == before[1] + 1
 
     persisted = sqlite_store.get_run(run.run_id)
     assert persisted is not None

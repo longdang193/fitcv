@@ -33,6 +33,27 @@ def test_controlled_executor_holds_until_release_and_captures_result() -> None:
         assert executor.result() == "snapshot-A"
 
 
+def test_controlled_executor_runs_admission_callback_only_for_accepted_submission() -> None:
+    admitted: list[str] = []
+    with ControlledLocalJobExecutor() as executor:
+        executor.submit(lambda: None)
+        executor.wait_submitted()
+        with executor.admit_after(lambda: admitted.append("rejected")):
+            with pytest.raises(RuntimeError, match="already owns active work"):
+                executor.submit(lambda: None)
+        assert admitted == []
+
+        executor.release()
+        executor.result(timeout=2)
+        with executor.admit_after(lambda: admitted.append("accepted")):
+            executor.submit(lambda: None)
+        executor.wait_submitted()
+        executor.release()
+        executor.result(timeout=2)
+
+    assert admitted == ["accepted"]
+
+
 def test_controlled_executor_releases_exactly_once() -> None:
     with ControlledLocalJobExecutor() as executor:
         executor.submit(lambda: None)

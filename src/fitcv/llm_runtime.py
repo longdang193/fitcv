@@ -137,6 +137,7 @@ class _ProviderConcurrencyLimiter:
         route: LlmRouting,
         *,
         abort_check: Callable[[], bool] | None = None,
+        cancellation_callback: Callable[[], None] | None = None,
     ):
         provider = str(route.provider or "").strip().lower() or "default"
         limit = _resolve_provider_max_in_flight(route)
@@ -158,9 +159,15 @@ class _ProviderConcurrencyLimiter:
             while state.in_flight >= limit:
                 if abort_check is not None and abort_check():
                     raise RuntimeError("LLM transport scope is closed")
-                state.condition.wait()
+                if cancellation_callback is not None:
+                    cancellation_callback()
+                    state.condition.wait(timeout=_CANCEL_POLL_INTERVAL_SECONDS)
+                else:
+                    state.condition.wait()
             if abort_check is not None and abort_check():
                 raise RuntimeError("LLM transport scope is closed")
+            if cancellation_callback is not None:
+                cancellation_callback()
             state.in_flight += 1
         held_counts[provider] = 1
         try:
@@ -202,10 +209,19 @@ class LlmTransportPool:
         return self._provider_limiter.in_flight_count(provider)
 
     @contextmanager
-    def provider_slot(self, route: LlmRouting):
+    def provider_slot(
+        self,
+        route: LlmRouting,
+        *,
+        cancellation_callback: Callable[[], None] | None = None,
+    ):
         if self._is_closed():
             raise RuntimeError("LLM transport scope is closed")
-        with self._provider_limiter.acquire(route, abort_check=self._is_closed):
+        with self._provider_limiter.acquire(
+            route,
+            abort_check=self._is_closed,
+            cancellation_callback=cancellation_callback,
+        ):
             yield
 
     def get(self, route: LlmRouting, api_key: str) -> Any:
@@ -248,10 +264,20 @@ class LlmTransportPool:
             client.close()
 
     @contextmanager
-    def lease(self, route: LlmRouting, api_key: str):
+    def lease(
+        self,
+        route: LlmRouting,
+        api_key: str,
+        *,
+        cancellation_callback: Callable[[], None] | None = None,
+    ):
         if self._is_closed():
             raise RuntimeError("LLM transport scope is closed")
-        with self._provider_limiter.acquire(route, abort_check=self._is_closed):
+        with self._provider_limiter.acquire(
+            route,
+            abort_check=self._is_closed,
+            cancellation_callback=cancellation_callback,
+        ):
             with self._lock:
                 client = self.get(route, api_key)
                 identity = id(client)
@@ -570,21 +596,61 @@ def _payload_fingerprint(payload: dict[str, Any]) -> str:
     canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
+_CANCEL_POLL_INTERVAL_SECONDS = 0.05
+
+
+def _sleep_with_cancellation(
+    seconds: float,
+    cancellation_callback: Callable[[], None] | None = None,
+    *,
+    sleep_fn: Callable[[float], None] | None = None,
+    monotonic_fn: Callable[[], float] | None = None,
+    poll_interval: float = _CANCEL_POLL_INTERVAL_SECONDS,
+) -> None:
+    """Sleep for `seconds` while waking periodically to honor cooperative cancellation."""
+    active_sleep = sleep_fn if sleep_fn is not None else time.sleep
+    active_monotonic = monotonic_fn if monotonic_fn is not None else time.monotonic
+    if cancellation_callback is None:
+        if seconds > 0:
+            active_sleep(seconds)
+        return
+    cancellation_callback()
+    remaining = float(seconds)
+    while remaining > 0.0:
+        slice_seconds = min(remaining, poll_interval)
+        step_start = active_monotonic()
+        active_sleep(slice_seconds)
+        cancellation_callback()
+        elapsed = active_monotonic() - step_start
+        remaining -= max(slice_seconds, elapsed)
+
+
 @contextmanager
 def _acquire_provider_slot(
     route: LlmRouting,
     *,
     transport_pool: LlmTransportPool | None = None,
+    cancellation_callback: Callable[[], None] | None = None,
 ):
     if transport_pool is not None:
-        with transport_pool.provider_slot(route):
-            yield
+        if cancellation_callback is not None:
+            with transport_pool.provider_slot(route, cancellation_callback=cancellation_callback):
+                yield
+        else:
+            with transport_pool.provider_slot(route):
+                yield
         return
-    with _DEFAULT_PROVIDER_LIMITER.acquire(route):
+    with _DEFAULT_PROVIDER_LIMITER.acquire(route, cancellation_callback=cancellation_callback):
         yield
 
 
-def _wait_for_provider_request_start(route: LlmRouting) -> None:
+def _wait_for_provider_request_start(
+    route: LlmRouting,
+    *,
+    cancellation_callback: Callable[[], None] | None = None,
+) -> None:
+    if cancellation_callback is not None:
+        cancellation_callback()
     interval = route.request_start_interval_secs
     if interval <= 0.0:
         return
@@ -595,7 +661,12 @@ def _wait_for_provider_request_start(route: LlmRouting) -> None:
         _NEXT_REQUEST_START_BY_PROVIDER[provider] = reserved_start + interval
     wait_seconds = reserved_start - now
     if wait_seconds > 0.0:
-        _REQUEST_START_SLEEP(wait_seconds)
+        _sleep_with_cancellation(
+            wait_seconds,
+            cancellation_callback,
+            sleep_fn=_REQUEST_START_SLEEP,
+            monotonic_fn=_REQUEST_START_MONOTONIC,
+        )
 
 
 LlmAdapter: TypeAlias = Callable[[LlmTaskRequest, LlmRouting, str], LlmAdapterResponse]
@@ -730,8 +801,28 @@ def execute_llm_task(
     resolved_route: LlmRouting | None = None,
     transport_pool: LlmTransportPool | None = None,
     retry_policy: dict[str, Any] | None = None,
+    cancellation_callback: Callable[[], None] | None = None,
 ) -> LlmRuntimeResult:
     _validate_request(request)
+    cancelled_exc: BaseException | None = None
+
+    def _check_cancelled() -> None:
+        nonlocal cancelled_exc
+        if cancellation_callback is None:
+            return
+        try:
+            cancellation_callback()
+        except BaseException as exc:
+            cancelled_exc = exc
+            raise
+
+    def _is_cancellation_error(exc: BaseException) -> bool:
+        return (cancelled_exc is not None and exc is cancelled_exc) or (
+            type(exc).__name__ == "PipelineCancelled"
+        )
+
+    _check_cancelled()
+    active_cancel_check = _check_cancelled if cancellation_callback is not None else None
     started = time.monotonic()
     normalized_retry = normalize_retry_policy(retry_policy, include_defaults=True)
     maximum_attempts = normalized_retry["maximum_attempts"]
@@ -775,14 +866,20 @@ def execute_llm_task(
     logical_request = request
 
     for attempt_number in range(1, maximum_attempts + 1):
+        _check_cancelled()
         try:
-            with _acquire_provider_slot(route, transport_pool=transport_pool):
-                _wait_for_provider_request_start(route)
+            with _acquire_provider_slot(
+                route,
+                transport_pool=transport_pool,
+                cancellation_callback=active_cancel_check,
+            ):
+                _wait_for_provider_request_start(route, cancellation_callback=active_cancel_check)
                 if default_adapter:
                     response = selected_adapter(logical_request, route, api_key, transport_pool=transport_pool)
                 else:
                     response = selected_adapter(logical_request, route, api_key)
         except LlmAdapterError as exc:
+            _check_cancelled()
             failure = LlmRuntimeFailure(
                 stage="adapter",
                 code=exc.code,
@@ -795,7 +892,7 @@ def execute_llm_task(
             attempt_summaries.append(_attempt_summary(attempt_number, status="failed", failure=failure))
             if exc.retryable and attempt_number < maximum_attempts:
                 if backoff_seconds > 0:
-                    time.sleep(backoff_seconds)
+                    _sleep_with_cancellation(backoff_seconds, active_cancel_check)
                 continue
             return _failed(
                 request,
@@ -809,6 +906,8 @@ def execute_llm_task(
                 attempt_summaries=tuple(attempt_summaries),
             )
         except Exception as exc:
+            if _is_cancellation_error(exc):
+                raise
             failure = LlmRuntimeFailure(
                 stage="adapter",
                 code="adapter_contract_error",
@@ -827,6 +926,7 @@ def execute_llm_task(
                 attempt_count=attempt_number,
                 attempt_summaries=tuple(attempt_summaries),
             )
+        _check_cancelled()
         if not isinstance(response, LlmAdapterResponse):
             failure = LlmRuntimeFailure(
                 stage="adapter",
@@ -852,6 +952,9 @@ def execute_llm_task(
         try:
             parsed_value = parser(response)
         except Exception as exc:
+            if _is_cancellation_error(exc):
+                raise
+            _check_cancelled()
             failure = LlmRuntimeFailure(
                 stage="parse",
                 code="parse_error",
@@ -861,7 +964,7 @@ def execute_llm_task(
             attempt_summaries.append(_attempt_summary(attempt_number, status="failed", failure=failure))
             if attempt_number < maximum_attempts:
                 if backoff_seconds > 0:
-                    time.sleep(backoff_seconds)
+                    _sleep_with_cancellation(backoff_seconds, active_cancel_check)
                 continue
             return _failed(
                 request,
@@ -875,6 +978,8 @@ def execute_llm_task(
         try:
             validation = validator(parsed_value)
         except Exception as exc:
+            if _is_cancellation_error(exc):
+                raise
             failure = LlmRuntimeFailure(
                 stage="validate",
                 code="validation_error",
@@ -912,6 +1017,7 @@ def execute_llm_task(
                 attempt_summaries=tuple(attempt_summaries),
             )
         if not validation.valid:
+            _check_cancelled()
             failure = LlmRuntimeFailure(
                 stage="validate",
                 code="validation_error",
@@ -933,7 +1039,7 @@ def execute_llm_task(
                 )
             if attempt_number < maximum_attempts:
                 if backoff_seconds > 0:
-                    time.sleep(backoff_seconds)
+                    _sleep_with_cancellation(backoff_seconds, active_cancel_check)
                 continue
             return _failed(
                 request,

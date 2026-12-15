@@ -156,7 +156,11 @@ from fitcv.pipeline_stages.common import (
     debug_record_output_sample,
     debug_record_changed_sample,
 )
-from fitcv.embeddings import embed_and_store_candidate, embed_and_store_jobs
+from fitcv.embeddings import (
+    embed_and_store_candidate,
+    embed_and_store_jobs,
+    embed_shadow_evaluation_pool,
+)
 from fitcv.enrich import (
     ENRICHMENT_FALLBACK_STATUS,
     FRESH_ENRICHMENT_STATUS,
@@ -1547,6 +1551,48 @@ def store_reusable_stage_results(entries: list[dict[str, Any]]) -> int:
     from fitcv_cp import sqlite_store as cp_sqlite_store
 
     return cp_sqlite_store.store_reusable_stage_entries(entries)
+
+
+def _publish_direct_ranking_reuse_after_commit(
+    *,
+    run_id: str,
+    entries: list[dict[str, Any]],
+) -> str:
+    if not entries:
+        return "not_required"
+    scopes = {str(entry.get("scope") or "").strip().lower() for entry in entries}
+    if len(scopes) != 1:
+        return "ineligible"
+    scope = next(iter(scopes))
+    expected_status = {
+        "succeeded": "succeeded",
+        "checkpointed": "awaiting_continue",
+    }.get(scope)
+    if expected_status is None:
+        return "ineligible"
+    try:
+        from fitcv_cp import sqlite_store as cp_sqlite_store
+
+        committed_run = cp_sqlite_store.get_run(run_id)
+        status = getattr(committed_run, "status", None)
+        status_value = str(getattr(status, "value", status) or "")
+        if status_value != expected_status:
+            if status_value in {"queued", "running", "awaiting_continue"}:
+                return "deferred"
+            return "ineligible"
+        if scope == "checkpointed" and str(
+            getattr(committed_run, "checkpoint_status", "") or ""
+        ) != "awaiting_continue":
+            return "deferred"
+        store_reusable_stage_results(entries)
+        return "published"
+    except Exception:
+        logger.warning(
+            "[run_id=%s] Failed to publish committed indexed ranking reuse entries",
+            run_id,
+            exc_info=True,
+        )
+        return "failed"
 
 
 def _stable_reuse_sha256(payload: Mapping[str, Any]) -> str:
@@ -2941,7 +2987,10 @@ def _run_cv_workflow_generation(
     requirement_context: dict[str, Any],
     artifact_dir: Path,
     force_regenerate: bool = False,
+    cancellation_callback: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
+    if cancellation_callback is not None:
+        cancellation_callback()
     workflow_job = dict(job)
     has_description = any(
         str(workflow_job.get(key) or "").strip()
@@ -2964,16 +3013,19 @@ def _run_cv_workflow_generation(
                 parts.append(f"{label}: {raw_val.strip()}")
         if title and len(parts) > 1:
             workflow_job["job_description"] = "\n".join(parts)
-    return run_cv_workflow(
-        job=workflow_job,
-        profile=profile,
-        config=config,
-        selected_evidence=selected_evidence,
-        evidence_selection_summary=evidence_selection_summary,
-        requirement_context=requirement_context,
-        artifact_dir=artifact_dir,
-        force_regenerate=force_regenerate,
-    )
+    workflow_kwargs: dict[str, Any] = {
+        "job": workflow_job,
+        "profile": profile,
+        "config": config,
+        "selected_evidence": selected_evidence,
+        "evidence_selection_summary": evidence_selection_summary,
+        "requirement_context": requirement_context,
+        "artifact_dir": artifact_dir,
+        "force_regenerate": force_regenerate,
+    }
+    if cancellation_callback is not None:
+        workflow_kwargs["cancellation_callback"] = cancellation_callback
+    return run_cv_workflow(**workflow_kwargs)
 
 
 def _is_persistable_cv_generation_result(
@@ -5010,6 +5062,10 @@ def run_pipeline(
         canonical identifier for summaries, events, and persisted records.
     run_job_ids:
         Optional source-order control-plane identities for managed runs.
+    defer_reuse_publication:
+        Return eligible ranking reuse entries to the owning executor for publication
+        after its durable run or checkpoint commit. Direct calls also defer when the
+        current durable run state is not yet eligible.
 
     Returns
     -------
@@ -5019,6 +5075,8 @@ def run_pipeline(
         passed_filter   : number of jobs that passed rule filtering
         ranked          : number of jobs in the final shortlist
         cvs_generated   : number of successfully generated + validated CVs
+        ranking_reuse_publication_status: publication state for fresh ranking entries
+        _deferred_reusable_stage_entries: entries still pending durable eligibility
     """
     if config is None:
         config = load_config(config_path)
@@ -5369,7 +5427,12 @@ def run_pipeline(
                     if resolve_shortlist_shadow_enabled(config):
                         evaluation_pool = list(state.get("recall_safe_evaluation_pool") or passed_jobs)
                         if effective_strategy != "lexical_v1":
-                            pipeline_store.embed_and_store_jobs(evaluation_pool, config)
+                            embed_shadow_evaluation_pool(
+                                passed_jobs,
+                                evaluation_pool,
+                                config,
+                                pipeline_store.embed_and_store_jobs,
+                            )
                         shadow_legacy_result = run_vector_search(
                             profile,
                             [str(job.get("job_url") or "") for job in evaluation_pool],
@@ -5783,10 +5846,21 @@ def run_pipeline(
                 stage_progress_callback=stage_progress_callback,
             )
             if stage_boundary_result is not None:
-                if defer_reuse_publication and deferred_ranking_reusable_entries:
-                    stage_boundary_result["_deferred_reusable_stage_entries"] = (
-                        deferred_ranking_reusable_entries
-                    )
+                ranking_reuse_publication_status = "not_required"
+                if deferred_ranking_reusable_entries:
+                    if defer_reuse_publication:
+                        ranking_reuse_publication_status = "deferred"
+                    else:
+                        ranking_reuse_publication_status = _publish_direct_ranking_reuse_after_commit(
+                            run_id=run_id,
+                            entries=deferred_ranking_reusable_entries,
+                        )
+                stage_boundary_result["_deferred_reusable_stage_entries"] = (
+                    deferred_ranking_reusable_entries
+                    if defer_reuse_publication or ranking_reuse_publication_status == "deferred"
+                    else []
+                )
+                stage_boundary_result["ranking_reuse_publication_status"] = ranking_reuse_publication_status
                 return stage_boundary_result
 
         ai_scores = list(state["ai_scores"])
@@ -6211,23 +6285,38 @@ def run_pipeline(
             accepted_debug_record["run_job_id"] = str(job.get("run_job_id") or "").strip() or None
             accepted_debug_record["raw_job_fingerprint"] = str(job.get("raw_job_fingerprint") or "").strip() or None
             cv_generation_debug_records.append(accepted_debug_record)
-            _emit_cv_generation_item_observation(
-                run_id=run_id,
-                analysis_record=analysis_record,
-                debug_record=accepted_debug_record,
-            )
-            _emit_cv_generation_result_event(
-                state=state,
-                status=generation_status,
-                attempt_count=generation_attempt_count,
-                retry_count=max(generation_attempt_count - 1, 0) + int(state.get("pipeline_retry_count") or 0),
-                latency_ms=latency_ms,
-                reuse_status=str(canonical_result.get("cv_generation_reuse_status") or "") or None,
-                reused_cv_version_id=str(canonical_result.get("reused_cv_version_id") or "") or None,
-                cv_generation_input_fingerprint=cv_generation_input_fingerprint,
-                review_required_reason_code=str(accepted_debug_record.get("review_required_reason_code") or ""),
-                validation_evidence_fingerprint=str(accepted_debug_record.get("validation_evidence_fingerprint") or ""),
-            )
+            try:
+                _emit_cv_generation_item_observation(
+                    run_id=run_id,
+                    analysis_record=analysis_record,
+                    debug_record=accepted_debug_record,
+                )
+            except Exception:
+                logger.warning(
+                    "[run_id=%s] Failed to publish persisted CV outcome diagnostics",
+                    run_id,
+                    exc_info=True,
+                )
+            try:
+                _emit_cv_generation_result_event(
+                    state=state,
+                    status=generation_status,
+                    attempt_count=generation_attempt_count,
+                    retry_count=max(generation_attempt_count - 1, 0)
+                    + int(state.get("pipeline_retry_count") or 0),
+                    latency_ms=latency_ms,
+                    reuse_status=str(canonical_result.get("cv_generation_reuse_status") or "") or None,
+                    reused_cv_version_id=str(canonical_result.get("reused_cv_version_id") or "") or None,
+                    cv_generation_input_fingerprint=cv_generation_input_fingerprint,
+                    review_required_reason_code=str(accepted_debug_record.get("review_required_reason_code") or ""),
+                    validation_evidence_fingerprint=str(accepted_debug_record.get("validation_evidence_fingerprint") or ""),
+                )
+            except Exception:
+                logger.warning(
+                    "[run_id=%s] Failed to report persisted CV outcome",
+                    run_id,
+                    exc_info=True,
+                )
 
         def _handle_cv_generation_failure(
             *,
@@ -6945,6 +7034,8 @@ def run_pipeline(
                     if isinstance(config, dict)
                     else None
                 )
+                if cancellation_check and cancellation_check():
+                    raise PipelineCancelled("Cancelled before CV PDF rendering")
                 try:
                     rerender_result = render_cv_native_acceptance(
                         markdown,
@@ -6953,6 +7044,8 @@ def run_pipeline(
                         artifact_name="cv",
                         markdown_native=True,
                     )
+                    if cancellation_check and cancellation_check():
+                        raise PipelineCancelled("Cancelled during CV PDF rendering")
                     rerender_acceptance = dict(rerender_result) if isinstance(rerender_result, Mapping) else {}
                     pdf_path_value = str(rerender_acceptance.get("artifact_pdf_path") or "").strip()
                     rerender_pdf_bytes: bytes | None = None
@@ -6984,6 +7077,8 @@ def run_pipeline(
                             rerender_acceptance.get("error_message")
                             or "Canonical PDF rendering or proof verification failed for reused Markdown."
                         )[:240]
+                except PipelineCancelled:
+                    raise
                 except Exception as exc:
                     pdf_error_code = str(getattr(exc, "diagnostic_code", None) or "renderer_execution_failed")[:64]
                     pdf_error_message = " ".join(str(exc or "Canonical PDF rendering failed.").split())[:240]
@@ -7177,14 +7272,18 @@ def run_pipeline(
             artifact_dir.mkdir(parents=True, exist_ok=True)
             workflow_settings = dict(((config.get("cv") or {}).get("workflow") or {}))
             candidate_dir = artifact_dir / "prompt-first-workflow"
+            def _cv_workflow_cancellation_callback() -> None:
+                if cancellation_check is not None and cancellation_check():
+                    raise PipelineCancelled("Cancelled during CV workflow")
+
             try:
-                workflow_result = _run_cv_workflow_generation(
-                    job=job,
-                    profile=profile or {},
-                    config=config,
-                    selected_evidence=list(generation_state.get("evidence_used") or []),
-                    evidence_selection_summary=dict(generation_state.get("evidence_selection_summary") or {}),
-                    requirement_context={
+                workflow_kwargs: dict[str, Any] = {
+                    "job": job,
+                    "profile": profile or {},
+                    "config": config,
+                    "selected_evidence": list(generation_state.get("evidence_used") or []),
+                    "evidence_selection_summary": dict(generation_state.get("evidence_selection_summary") or {}),
+                    "requirement_context": {
                         "analysis_input_summary": dict(generation_state.get("analysis_input_summary") or {}),
                         "analysis_grounding": generation_state.get("analysis_grounding"),
                         "gap_summary": generation_state.get("gap"),
@@ -7194,9 +7293,12 @@ def run_pipeline(
                         "authoritative_score": generation_state.get("authoritative_score"),
                         "authoritative_rank": generation_state.get("authoritative_rank"),
                     },
-                    artifact_dir=candidate_dir,
-                    force_regenerate=workflow_settings.get("regenerate") is True,
-                )
+                    "artifact_dir": candidate_dir,
+                    "force_regenerate": workflow_settings.get("regenerate") is True,
+                }
+                if cancellation_check is not None:
+                    workflow_kwargs["cancellation_callback"] = _cv_workflow_cancellation_callback
+                workflow_result = _run_cv_workflow_generation(**workflow_kwargs)
             except PipelineCancelled:
                 raise
             except Exception as exc:
@@ -7457,12 +7559,15 @@ def run_pipeline(
                         canonical_outcome.get("deferred_reporter_payload"),
                     )
                     if deferred_reporter_payload is not None and reporter is not None:
-                        reporter.emit(
-                            str(deferred_reporter_payload.get("channel") or "layer4_cv_generation_result"),
-                            str(deferred_reporter_payload.get("level") or "info"),
-                            str(deferred_reporter_payload.get("message") or ""),
-                            cast(dict[str, Any], deferred_reporter_payload.get("payload") or {}),
-                        )  # type: ignore[union-attr]
+                        try:
+                            reporter.emit(
+                                str(deferred_reporter_payload.get("channel") or "layer4_cv_generation_result"),
+                                str(deferred_reporter_payload.get("level") or "info"),
+                                str(deferred_reporter_payload.get("message") or ""),
+                                cast(dict[str, Any], deferred_reporter_payload.get("payload") or {}),
+                            )  # type: ignore[union-attr]
+                        except Exception:
+                            logger.warning("[run_id=%s] Failed to publish CV outcome event", run_id, exc_info=True)
                     deferred_debug_record = cast(
                         dict[str, Any] | None,
                         canonical_outcome.get("deferred_debug_record"),
@@ -7522,11 +7627,13 @@ def run_pipeline(
                     elif deferred_debug_record is not None:
                         cv_generation_debug_records.append(deferred_debug_record)
                         if cast(bool, canonical_outcome.get("deferred_observation")):
-                            _emit_cv_generation_item_observation(
+                            try:
+                                _emit_cv_generation_item_observation(
                                 run_id=run_id,
                                 analysis_record=analysis_record,
-                                debug_record=deferred_debug_record,
-                            )
+                                debug_record=deferred_debug_record,                                )
+                            except Exception:
+                                logger.warning("[run_id=%s] Failed to publish CV outcome diagnostics", run_id, exc_info=True)
                     settled_debug_by_index[generation_index] = cv_generation_debug_records[debug_count_before:]
                     del cv_generation_debug_records[debug_count_before:]
                     return
@@ -7649,6 +7756,9 @@ def run_pipeline(
             completed_gen_count = 0
             heartbeat_count = 0
             heartbeat_started_monotonic = time.monotonic()
+            last_heartbeat_monotonic = heartbeat_started_monotonic
+            heartbeat_interval_secs = 15.0
+            cancel_poll_interval_secs = 0.05
 
             def _record_completed_prep_future(
                 prep_future: Future[dict[str, Any]],
@@ -7674,6 +7784,35 @@ def run_pipeline(
                             prep_outcome["reuse_fingerprint"],
                         ),
                     )
+
+            def _settle_done_gen_futures(
+                done_items: list[tuple[Future[dict[str, Any]], int]],
+            ) -> PipelineCancelled | None:
+                nonlocal completed_gen_count
+                cancelled_exc: PipelineCancelled | None = None
+                for future, input_index in sorted(done_items, key=lambda item: item[1]):
+                    if future.cancelled():
+                        continue
+                    try:
+                        compute_outcome = future.result()
+                    except PipelineCancelled as exc:
+                        if cancelled_exc is None:
+                            cancelled_exc = exc
+                        continue
+                    except Exception as exc:
+                        compute_outcome = {"_compute_exception": exc}
+                    compute_exc = compute_outcome.get("_compute_exception")
+                    if isinstance(compute_exc, PipelineCancelled):
+                        if cancelled_exc is None:
+                            cancelled_exc = compute_exc
+                        continue
+                    completed_gen_count += 1
+                    _settle_cv_generation_item(input_index, compute_outcome)
+                    settled_gen_indices.add(input_index)
+                    generation_runtime_by_index.pop(input_index, None)
+                    cv_generation_fingerprint_by_index.pop(input_index, None)
+                _flush_settled_in_order()
+                return cancelled_exc
 
             with (
                 ThreadPoolExecutor(max_workers=prep_concurrency) as prep_executor,
@@ -7703,12 +7842,23 @@ def run_pipeline(
                                 timeout=0.01,
                                 return_when=ALL_COMPLETED,
                             )
-                            for extra_future in coalesce_done:
-                                if extra_future in pending_prep_futures:
-                                    _record_completed_prep_future(
-                                        extra_future,
-                                        pending_prep_futures.pop(extra_future),
-                                    )
+                            coalesce_items = sorted(
+                                [
+                                    (extra_future, pending_prep_futures.pop(extra_future))
+                                    for extra_future in coalesce_done
+                                    if extra_future in pending_prep_futures
+                                ],
+                                key=lambda item: item[1],
+                            )
+                            coalesce_cancelled: PipelineCancelled | None = None
+                            for extra_future, prep_index in coalesce_items:
+                                try:
+                                    _record_completed_prep_future(extra_future, prep_index)
+                                except PipelineCancelled as exc:
+                                    if coalesce_cancelled is None:
+                                        coalesce_cancelled = exc
+                            if coalesce_cancelled is not None:
+                                raise coalesce_cancelled
 
                         admitted_batch: list[tuple[int, dict[str, Any], dict[str, Any], str]] = []
                         while prepared_buffer and len(admitted_batch) < available_gen_slots:
@@ -7742,6 +7892,8 @@ def run_pipeline(
                                         )
 
                             for input_index, analysis_record, work_item, reuse_fingerprint in admitted_batch:
+                                if cancellation_check and cancellation_check():
+                                    raise PipelineCancelled("Cancelled during CV generation")
                                 if reuse_fingerprint:
                                     cv_generation_fingerprint_by_index[input_index] = reuse_fingerprint
                                 reusable_record = None
@@ -7790,11 +7942,38 @@ def run_pipeline(
                         if not active_futures:
                             break
 
-                        completed_futures, _ = wait(
-                            active_futures,
-                            timeout=15.0,
-                            return_when=FIRST_COMPLETED,
-                        )
+                        if cancellation_check is None:
+                            completed_futures, _ = wait(
+                                active_futures,
+                                timeout=heartbeat_interval_secs,
+                                return_when=FIRST_COMPLETED,
+                            )
+                        else:
+                            completed_futures = set()
+                            while True:
+                                if cancellation_check():
+                                    raise PipelineCancelled("Cancelled during CV generation")
+                                remaining_until_heartbeat = max(
+                                    0.0,
+                                    heartbeat_interval_secs - (time.monotonic() - last_heartbeat_monotonic),
+                                )
+                                slice_timeout = (
+                                    min(cancel_poll_interval_secs, remaining_until_heartbeat)
+                                    if remaining_until_heartbeat > 0.0
+                                    else cancel_poll_interval_secs
+                                )
+                                completed_futures, _ = wait(
+                                    active_futures,
+                                    timeout=slice_timeout,
+                                    return_when=FIRST_COMPLETED,
+                                )
+                                if completed_futures:
+                                    break
+                                if cancellation_check():
+                                    raise PipelineCancelled("Cancelled during CV generation")
+                                if (time.monotonic() - last_heartbeat_monotonic) >= heartbeat_interval_secs:
+                                    last_heartbeat_monotonic = time.monotonic()
+                                    break
                         if not completed_futures:
                             if cancellation_check and cancellation_check():
                                 raise PipelineCancelled("Cancelled during CV generation")
@@ -7829,40 +8008,46 @@ def run_pipeline(
                                 )
                             continue
 
+                        done_prep_items: list[tuple[Future[dict[str, Any]], int]] = []
+                        done_gen_items: list[tuple[Future[dict[str, Any]], int]] = []
                         for future in completed_futures:
                             if future in pending_prep_futures:
-                                input_index = pending_prep_futures.pop(future)
-                                _record_completed_prep_future(future, input_index)
+                                done_prep_items.append((future, pending_prep_futures.pop(future)))
                             elif future in pending_gen_futures:
-                                input_index = pending_gen_futures.pop(future)
-                                try:
-                                    compute_outcome = future.result()
-                                except PipelineCancelled:
-                                    raise
-                                except Exception as exc:
-                                    compute_outcome = {"_compute_exception": exc}
-                                compute_exc = compute_outcome.get("_compute_exception")
-                                if isinstance(compute_exc, PipelineCancelled):
-                                    raise compute_exc
-                                completed_gen_count += 1
-                                _settle_cv_generation_item(input_index, compute_outcome)
-                                settled_gen_indices.add(input_index)
-                                generation_runtime_by_index.pop(input_index, None)
-                                cv_generation_fingerprint_by_index.pop(input_index, None)
-
+                                done_gen_items.append((future, pending_gen_futures.pop(future)))
                         for done_prep in [f for f in list(pending_prep_futures) if f.done()]:
-                            _record_completed_prep_future(done_prep, pending_prep_futures.pop(done_prep))
+                            done_prep_items.append((done_prep, pending_prep_futures.pop(done_prep)))
+                        for done_gen in [f for f in list(pending_gen_futures) if f.done()]:
+                            done_gen_items.append((done_gen, pending_gen_futures.pop(done_gen)))
 
-                        _flush_settled_in_order()
-                except BaseException:
+                        batch_cancelled = _settle_done_gen_futures(done_gen_items)
+                        for future, input_index in sorted(done_prep_items, key=lambda item: item[1]):
+                            try:
+                                _record_completed_prep_future(future, input_index)
+                            except PipelineCancelled as exc:
+                                if batch_cancelled is None:
+                                    batch_cancelled = exc
+                        if batch_cancelled is not None:
+                            raise batch_cancelled
+                except BaseException as exc:
                     for active_future in list(pending_prep_futures) + list(pending_gen_futures):
                         active_future.cancel()
+                    if isinstance(exc, PipelineCancelled) and pending_gen_futures:
+                        completed_gen_items = [
+                            (future, pending_gen_futures.pop(future))
+                            for future in list(pending_gen_futures)
+                            if future.done() and not future.cancelled()
+                        ]
+                        if completed_gen_items:
+                            _settle_done_gen_futures(completed_gen_items)
                     prepared_buffer.clear()
                     generation_runtime_by_index.clear()
                     cv_generation_fingerprint_by_index.clear()
                     raise
 
         _flush_settled_in_order()
+        if cancellation_check and cancellation_check():
+            raise PipelineCancelled("Cancelled during CV generation")
         for failure_index in sorted(handoff_failures_by_index):
             cv_generation_debug_records.append(handoff_failures_by_index[failure_index])
         cv_generation_debug_records.extend(flushed_generated_debug_records)
@@ -7917,14 +8102,14 @@ def run_pipeline(
             profile=profile,
             config=config,
         )
-        if deferred_ranking_reusable_entries and not defer_reuse_publication:
-            try:
-                store_reusable_stage_results(deferred_ranking_reusable_entries)
-            except Exception:
-                logger.warning(
-                    "[run_id=%s] Failed to persist deferred indexed ranking reuse entries",
-                    run_id,
-                    exc_info=True,
+        ranking_reuse_publication_status = "not_required"
+        if deferred_ranking_reusable_entries:
+            if defer_reuse_publication:
+                ranking_reuse_publication_status = "deferred"
+            else:
+                ranking_reuse_publication_status = _publish_direct_ranking_reuse_after_commit(
+                    run_id=run_id,
+                    entries=deferred_ranking_reusable_entries,
                 )
         late_stage_reuse_snapshots = _build_late_stage_reuse_snapshots(
             ai_scores=ai_scores,
@@ -7987,8 +8172,12 @@ def run_pipeline(
                 config=config,
             ),
         }
-        if defer_reuse_publication and deferred_ranking_reusable_entries:
-            summary["_deferred_reusable_stage_entries"] = deferred_ranking_reusable_entries
+        summary["ranking_reuse_publication_status"] = ranking_reuse_publication_status
+        summary["_deferred_reusable_stage_entries"] = (
+            deferred_ranking_reusable_entries
+            if defer_reuse_publication or ranking_reuse_publication_status == "deferred"
+            else []
+        )
         logger.info("Pipeline run complete [run_id=%s] summary=%s", run_id, summary)
         if reporter is not None:
             generation_quality = _build_cv_generation_quality_metrics(cv_generation_debug_records)
