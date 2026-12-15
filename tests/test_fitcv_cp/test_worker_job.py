@@ -1116,6 +1116,49 @@ def test_worker_marks_succeeded_on_success():
     assert mock_commit_transition.call_args.kwargs["status"] is RunStatus.SUCCEEDED
     assert mock_run_pipeline.call_args.kwargs["run_job_ids"] == ["rj-1", "rj-2"]
 
+
+def test_worker_publishes_deferred_reuse_only_after_success_commit():
+    client = MagicMock()
+    client.query.return_value.result.return_value = iter([])
+    mock_run = MagicMock(effective_settings_json=None, status=RunStatus.SUCCEEDED)
+    mock_run.cancel_requested_at = None
+    events: list[str] = []
+
+    def commit_transition(_run_id: str, **_kwargs: object) -> dict[str, str]:
+        events.append("commit")
+        return {"persistence_status": "persisted"}
+
+    summary = {
+        "run_id": "r-reuse-publish",
+        "total_jobs": 1,
+        "passed_filter": 1,
+        "ranked": 1,
+        "cvs_generated": 1,
+        "_deferred_reusable_stage_entries": [
+            {"scope": "succeeded", "payload": {"ai_score": 0.9}}
+        ],
+    }
+    with patch("fitcv_cp.worker_job.run_pipeline", return_value=summary), \
+         patch("fitcv_cp.worker_job.list_run_job_ids_for_run", return_value=[]), \
+         patch("fitcv_cp.worker_job._get_bq", return_value=client), \
+         patch("fitcv_cp.worker_job.get_run", return_value=mock_run), \
+         patch("fitcv_cp.worker_job.update_run_status"), \
+         patch("fitcv_cp.worker_job.commit_run_lifecycle_transition", side_effect=commit_transition), \
+         patch(
+             "fitcv_cp.worker_job.store_reusable_stage_results",
+             side_effect=lambda _entries: events.append("publish"),
+         ) as store_reuse:
+        execute_pipeline_run(
+            run_id="r-reuse-publish",
+            jobs_path="data/sample_jobs.json",
+            config_path=".env.yaml",
+        )
+
+    store_reuse.assert_called_once_with([
+        {"scope": "succeeded", "payload": {"ai_score": 0.9}}
+    ])
+    assert events == ["commit", "publish"]
+
 def test_worker_persists_terminal_artifact_mirror_for_succeeded_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import fitcv_cp.app as app_module
 
@@ -2861,13 +2904,17 @@ def test_worker_records_cv_generation_failure_after_ranking():
                 },
             },
         },
+        "_deferred_reusable_stage_entries": [
+            {"scope": "succeeded", "payload": {"ai_score": 0.9}}
+        ],
     }
 
-    with patch("fitcv_cp.worker_job.run_pipeline", return_value=summary), \
+    with patch("fitcv_cp.worker_job.run_pipeline", return_value=summary) as mock_run_pipeline, \
          patch("fitcv_cp.worker_job._get_bq", return_value=client), \
          patch("fitcv_cp.worker_job.get_run", return_value=mock_run), \
          patch("fitcv_cp.worker_job.update_run_status") as mock_update_status, \
          patch("fitcv_cp.worker_job.commit_run_lifecycle_transition") as mock_commit_transition, \
+         patch("fitcv_cp.worker_job.store_reusable_stage_results") as mock_store_reuse, \
          patch("fitcv_cp.worker_job.update_run_checkpoint") as mock_update_checkpoint, \
          patch("fitcv_cp.worker_job.update_run_progress") as mock_update_progress:
         execute_pipeline_run(run_id="r1", jobs_path="data/sample_jobs.json", config_path=".env.yaml")
@@ -2884,6 +2931,8 @@ def test_worker_records_cv_generation_failure_after_ranking():
         "normalize", "enrich", "rule_filter", "shortlist", "ranking"
     ]
     assert checkpoint["checkpoint_payload_json"] == mock_run.checkpoint_payload_json
+    assert mock_run_pipeline.call_args.kwargs["defer_reuse_publication"] is True
+    mock_store_reuse.assert_not_called()
     mock_update_progress.assert_not_called()
 
 
