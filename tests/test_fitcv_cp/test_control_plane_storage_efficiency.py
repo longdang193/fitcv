@@ -1308,3 +1308,306 @@ def test_lifecycle_snapshot_conflict_and_failure_roll_back_all_writes(
             "SELECT COUNT(*) FROM run_job_stage_results WHERE run_job_id IN "
             "(SELECT run_job_id FROM run_jobs WHERE run_id=?)", (run.run_id,)
         ).fetchone()[0] == 0
+
+
+def _trace_in_lock_statements(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[str]]:
+    trace: dict[str, list[str]] = {"all": [], "in_lock": []}
+    original_connect = sqlite_store.sqlite3.connect
+
+    def traced_connect(*args: object, **kwargs: object) -> sqlite3.Connection:
+        conn = original_connect(*args, **kwargs)
+        state = {"in_lock": False}
+
+        def on_stmt(stmt: str) -> None:
+            normalized = stmt.lstrip().upper()
+            trace["all"].append(stmt)
+            if normalized.startswith("BEGIN IMMEDIATE"):
+                state["in_lock"] = True
+                return
+            if state["in_lock"] and normalized.startswith(("COMMIT", "ROLLBACK")):
+                state["in_lock"] = False
+                return
+            if state["in_lock"] and not normalized.startswith("PRAGMA"):
+                trace["in_lock"].append(stmt)
+
+        conn.set_trace_callback(on_stmt)
+        return conn
+
+    monkeypatch.setattr(sqlite_store.sqlite3, "connect", traced_connect)
+    return trace
+
+
+def test_export_transaction_prepares_projections_before_writer_lock_and_preserves_outputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fitcv.enrich import _ensure_sqlite_run_structured_jobs_table
+
+    db_path = _configure_db(tmp_path, monkeypatch)
+    run = _make_run("run-export-prelock-prep", status=RunStatus.RUNNING)
+    jobs = [
+        {
+            "title": f"Backend Engineer {idx:02d}",
+            "company": f"Acme {idx % 5}",
+            "job_url": f"https://example.com/export-prep/{idx:02d}",
+            "raw_job_fingerprint": f"fp-export-{idx:02d}",
+            "ai_score": round(0.95 - idx * 0.01, 4),
+            "score_status": "valid",
+        }
+        for idx in range(20)
+    ]
+    created = sqlite_store.create_run_bundle(
+        run,
+        input_resource={
+            "original_filename": "jobs.json",
+            "media_type": "application/json",
+            "jobs_snapshot_json": json.dumps(jobs),
+            "jobs_manifest_json": "{}",
+            "candidate_profile_name": "Test Candidate",
+            "candidate_profile_json": "{}",
+        },
+        jobs=jobs,
+    )
+    run_job_ids = created["run_job_ids"]
+    with sqlite3.connect(db_path) as conn:
+        _ensure_sqlite_run_structured_jobs_table(conn)
+        conn.executemany(
+            "INSERT INTO run_structured_jobs (run_id, job_url, payload_json, enriched_at) VALUES (?, ?, ?, ?)",
+            [
+                (
+                    run.run_id,
+                    jobs[idx]["job_url"],
+                    json.dumps({
+                        "run_job_id": run_job_ids[idx],
+                        "job_url": jobs[idx]["job_url"],
+                        "raw_job_fingerprint": jobs[idx]["raw_job_fingerprint"],
+                        "location": "Berlin, Germany",
+                        "required_skills_canonical": ["python", "sql"],
+                        "ai_score": jobs[idx]["ai_score"],
+                        "score_status": "valid",
+                    }),
+                    "2026-12-15T10:00:00+00:00",
+                )
+                for idx in range(len(jobs))
+            ],
+        )
+        conn.commit()
+
+    def build_export(score_offset: float) -> str:
+        return json.dumps({
+            "results": [
+                {
+                    "job_url": job["job_url"],
+                    "raw_job_fingerprint": job["raw_job_fingerprint"],
+                    "scores": {
+                        "ai_score": round(job["ai_score"] - score_offset, 4),
+                        "score_status": "valid",
+                    },
+                    "job_outcome": {
+                        "job_key": f"input:{idx}",
+                        "stage": "ranking",
+                        "outcome": "passed",
+                    },
+                }
+                for idx, job in enumerate(jobs)
+            ]
+        })
+
+    # 1. Direct export update prepares projections before acquiring BEGIN IMMEDIATE.
+    trace = _trace_in_lock_statements(monkeypatch)
+    first_export = build_export(0.05)
+    result = sqlite_store.update_run_results_export(run.run_id, first_export)
+    assert result["persistence_status"] == "persisted"
+    in_lock_selects = [s for s in trace["in_lock"] if s.lstrip().upper().startswith("SELECT")]
+    assert len(in_lock_selects) <= 3
+    assert not any("FROM RUN_JOBS WHERE RUN_ID" in s.upper() and "COUNT(*)" not in s.upper() for s in in_lock_selects)
+    assert not any("PAYLOAD_JSON FROM RUN_STRUCTURED_JOBS" in s.upper() for s in in_lock_selects)
+    assert not any("SELECT COMPATIBILITY_JSON FROM PIPELINE_RUNS" in s.upper() for s in in_lock_selects)
+
+    page_after_prepared = sqlite_store.query_run_jobs(run.run_id, page=1, page_size=20, sort="score_desc")
+    assert page_after_prepared["items"][0]["ai_score"] == pytest.approx(0.90)
+
+    # Verify equivalence against an in-lock full projection rebuild.
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        sqlite_store._refresh_run_job_query_projections_in_conn(conn, run.run_id)
+        conn.commit()
+    page_after_full_rebuild = sqlite_store.query_run_jobs(run.run_id, page=1, page_size=20, sort="score_desc")
+    assert [
+        (item["run_job_id"], item["ai_score"], item["score_status"])
+        for item in page_after_prepared["items"]
+    ] == [
+        (item["run_job_id"], item["ai_score"], item["score_status"])
+        for item in page_after_full_rebuild["items"]
+    ]
+
+    # 2. Lifecycle commit with results_export_json also prepares projections before lock.
+    lifecycle_trace = _trace_in_lock_statements(monkeypatch)
+    lifecycle_export = build_export(0.10)
+    lifecycle_res = sqlite_store.commit_run_lifecycle_transition(
+        run.run_id,
+        status=RunStatus.RUNNING,
+        compatibility_fields={"results_export_json": lifecycle_export},
+    )
+    assert lifecycle_res["persistence_status"] == "persisted"
+    lifecycle_in_lock_selects = [
+        s for s in lifecycle_trace["in_lock"] if s.lstrip().upper().startswith("SELECT")
+    ]
+    assert len(lifecycle_in_lock_selects) <= 4
+    assert not any("FROM RUN_JOBS WHERE RUN_ID" in s.upper() and "COUNT(*)" not in s.upper() for s in lifecycle_in_lock_selects)
+    assert not any("PAYLOAD_JSON FROM RUN_STRUCTURED_JOBS" in s.upper() for s in lifecycle_in_lock_selects)
+    assert sqlite_store.query_run_jobs(run.run_id, page=1, page_size=20, sort="score_desc")["items"][0]["ai_score"] == pytest.approx(0.85)
+
+    # 3. Concurrent modification after pre-lock preparation safely falls back in-lock.
+    orig_prepare = sqlite_store._prepare_export_projection_state
+
+    def stale_prepare(target_db_path: Path, target_run_id: str, target_export_json: str):
+        prepped = orig_prepare(target_db_path, target_run_id, target_export_json)
+        with sqlite3.connect(target_db_path) as conn:
+            conn.execute(
+                "UPDATE pipeline_runs SET row_revision=row_revision+1 WHERE run_id=?",
+                (target_run_id,),
+            )
+            conn.commit()
+        return prepped
+
+    monkeypatch.setattr(sqlite_store, "_prepare_export_projection_state", stale_prepare)
+    fallback_export = build_export(0.15)
+    assert sqlite_store.update_run_results_export(run.run_id, fallback_export)["persistence_status"] == "persisted"
+    assert sqlite_store.query_run_jobs(run.run_id, page=1, page_size=20, sort="score_desc")["items"][0]["ai_score"] == pytest.approx(0.80)
+
+    # 4. Compatibility edge cases: missing run and malformed export JSON.
+    missing_res = sqlite_store.update_run_results_export("missing-run-id", fallback_export)
+    assert missing_res["persistence_status"] == "degraded"
+    assert missing_res["degradation_reason"] == "run_not_found"
+    assert sqlite_store.update_run_results_export(run.run_id, "not-valid-json")["persistence_status"] == "persisted"
+
+
+def test_cancellation_state_poll_bounds_queries_payload_and_matches_get_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = _configure_db(tmp_path, monkeypatch)
+    assert sqlite_store.get_run_cancellation_state("nonexistent-run") is None
+
+    run = _make_run("run-cancel-poll-bounds", status=RunStatus.RUNNING, large_compat_pad="z" * 24000)
+    sqlite_store.insert_run(run)
+
+    original_connect = sqlite_store.sqlite3.connect
+
+    def measure_call(fn):
+        selects: list[str] = []
+        payload_bytes = 0
+
+        class CountingCursor(sqlite3.Cursor):
+            def execute(self, sql, parameters=()):
+                self._last_sql = sql
+                return super().execute(sql, parameters)
+
+            def fetchone(self):
+                nonlocal payload_bytes
+                row = super().fetchone()
+                if row is not None and "pipeline_runs" in (getattr(self, "_last_sql", "") or "").lower():
+                    payload_bytes += sum(
+                        len(v.encode("utf-8")) if isinstance(v, str) else len(v) if isinstance(v, (bytes, bytearray)) else 8
+                        for v in tuple(row)
+                        if v is not None
+                    )
+                return row
+
+        class CountingConnection(sqlite3.Connection):
+            def cursor(self, factory=None):
+                return super().cursor(factory or CountingCursor)
+
+            def execute(self, sql, parameters=(), /):
+                return self.cursor().execute(sql, parameters)
+
+        def tracked_connect(*args, **kwargs):
+            kwargs.setdefault("factory", CountingConnection)
+            conn = original_connect(*args, **kwargs)
+            conn.set_trace_callback(
+                lambda stmt: selects.append(stmt) if stmt.lstrip().upper().startswith("SELECT") else None
+            )
+            return conn
+
+        monkeypatch.setattr(sqlite_store.sqlite3, "connect", tracked_connect)
+        try:
+            result = fn()
+        finally:
+            monkeypatch.setattr(sqlite_store.sqlite3, "connect", original_connect)
+        return result, selects, payload_bytes
+
+    _, full_selects, full_bytes = measure_call(lambda: sqlite_store.get_run(run.run_id))
+    assert len(full_selects) <= 2
+    assert full_bytes > 20000
+
+    monkeypatch.setattr(
+        sqlite_store,
+        "_normalized_run_from_row",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("unexpected full hydration")),
+    )
+    unset_state, unset_selects, unset_bytes = measure_call(
+        lambda: sqlite_store.get_run_cancellation_state(run.run_id)
+    )
+    assert unset_state == {"cancel_requested_at": None}
+    assert len(unset_selects) <= 2
+    assert unset_bytes <= 256
+
+    cancel_ts = "2026-12-15T11:00:00+00:00"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE pipeline_runs SET compatibility_json = json_set(compatibility_json, '$.cancel_requested_at', ?) WHERE run_id=?",
+            (cancel_ts, run.run_id),
+        )
+        conn.commit()
+    set_state, set_selects, set_bytes = measure_call(
+        lambda: sqlite_store.get_run_cancellation_state(run.run_id)
+    )
+    assert set_state == {"cancel_requested_at": cancel_ts}
+    assert len(set_selects) <= 2
+    assert set_bytes <= 256
+
+    # Compatibility: invalid JSON compatibility_json fails safe as None without raising.
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("PRAGMA ignore_check_constraints = ON")
+        conn.execute("UPDATE pipeline_runs SET compatibility_json = 'not-json' WHERE run_id=?", (run.run_id,))
+        conn.commit()
+    assert sqlite_store.get_run_cancellation_state(run.run_id) == {"cancel_requested_at": None}
+
+
+def test_cv_determinism_history_projection_bounds_queries_and_skips_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = _configure_db(tmp_path, monkeypatch)
+    base_time = datetime.datetime(2026, 12, 1, tzinfo=datetime.timezone.utc)
+    for idx in range(55):
+        run = _make_run(f"run-det-hist-{idx:03d}", status=RunStatus.SUCCEEDED, large_compat_pad="p" * 8192)
+        run.created_at = base_time + datetime.timedelta(minutes=idx)
+        run.cv_generation_debug_json = json.dumps({"debug_records": [{"idx": idx, "status": "accepted"}]})
+        sqlite_store.insert_run(run)
+
+    # Empty-string debug payloads should not consume slots in the bounded 50-run window.
+    empty_run = _make_run("run-det-empty", status=RunStatus.SUCCEEDED)
+    empty_run.created_at = base_time + datetime.timedelta(minutes=100)
+    empty_run.cv_generation_debug_json = "   "
+    sqlite_store.insert_run(empty_run)
+
+    current_run = _make_run("run-det-current", status=RunStatus.RUNNING)
+    current_run.created_at = base_time + datetime.timedelta(minutes=101)
+    current_run.cv_generation_debug_json = json.dumps({"debug_records": [{"idx": 999}]})
+    sqlite_store.insert_run(current_run)
+
+    statements = _trace_statements(monkeypatch)
+    monkeypatch.setattr(
+        sqlite_store,
+        "_normalized_run_from_row",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("unexpected full hydration")),
+    )
+    snapshots = sqlite_store.list_run_cv_generation_debug_snapshots(
+        exclude_run_id="run-det-current",
+        limit=50,
+    )
+    selects = [s for s in statements if s.lstrip().upper().startswith("SELECT")]
+    assert len(selects) == 1
+    assert len(snapshots) == 50
+    assert all(row["run_id"] not in {"run-det-current", "run-det-empty"} for row in snapshots)
+    assert snapshots[0]["run_id"] == "run-det-hist-054"
+    assert snapshots[-1]["run_id"] == "run-det-hist-005"

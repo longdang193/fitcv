@@ -68,6 +68,8 @@ class _TrackedCursor(sqlite3.Cursor):
         if not isinstance(conn, _TrackedConnection):
             return
         conn._metrics["rows_returned"] += len(rows)
+        if conn._lock_started_at is not None:
+            conn._metrics["in_lock_rows_returned"] += len(rows)
         col_names = [str(desc[0] or "") for desc in (self.description or ())]
         pdf_idx = col_names.index("pdf_content_blob") if "pdf_content_blob" in col_names else -1
         for row in rows:
@@ -77,6 +79,8 @@ class _TrackedCursor(sqlite3.Cursor):
                 values = (row,)
             row_bytes = sum(_value_byte_length(v) for v in values)
             conn._metrics["payload_bytes_returned"] += row_bytes
+            if conn._lock_started_at is not None:
+                conn._metrics["in_lock_payload_bytes_returned"] += row_bytes
             if 0 <= pdf_idx < len(values):
                 conn._metrics["pdf_blob_bytes_returned"] += _value_byte_length(values[pdf_idx])
 
@@ -172,8 +176,12 @@ class _TrackedConnection(sqlite3.Connection):
             self._metrics["sql_ddl_statements"] += 1
         elif normalized.startswith("SELECT"):
             self._metrics["sql_select_statements"] += 1
+            if self._lock_started_at is not None:
+                self._metrics["in_lock_sql_select_statements"] += 1
         elif normalized.startswith(("INSERT", "UPDATE", "DELETE", "REPLACE")):
             self._metrics["sql_dml_statements"] += 1
+            if self._lock_started_at is not None:
+                self._metrics["in_lock_sql_dml_statements"] += 1
 
 
 
@@ -190,6 +198,10 @@ def _measure_sqlite(sqlite_store: Any) -> Iterator[dict[str, Any]]:
         "rows_returned": 0,
         "payload_bytes_returned": 0,
         "pdf_blob_bytes_returned": 0,
+        "in_lock_sql_select_statements": 0,
+        "in_lock_sql_dml_statements": 0,
+        "in_lock_rows_returned": 0,
+        "in_lock_payload_bytes_returned": 0,
         "begin_immediate_locks": 0,
         "writer_wait_ms_total": 0.0,
         "writer_wait_ms_max": 0.0,
@@ -3117,11 +3129,180 @@ def _benchmark_operational_hot_paths(
             "sql_dml_statements_median": int(
                 statistics.median(sample["sql_dml_statements"] for sample in export_update_samples)
             ),
+            "in_lock_sql_dml_statements_median": int(
+                statistics.median(sample["in_lock_sql_dml_statements"] for sample in export_update_samples)
+            ),
+            "in_lock_sql_select_statements_median": int(
+                statistics.median(sample["in_lock_sql_select_statements"] for sample in export_update_samples)
+            ),
             "begin_immediate_locks_median": int(
                 statistics.median(sample["begin_immediate_locks"] for sample in export_update_samples)
             ),
         },
     }
+
+    # Measure changing 500-row export writes (with 500 run_jobs + 500 run_structured_jobs)
+    # on both standalone update_run_results_export and commit_run_lifecycle_transition.
+    from fitcv.enrich import _ensure_sqlite_run_structured_jobs_table
+
+    export_prep_run_id = "bench-export-prep-500"
+    export_prep_jobs = _synthetic_jobs(500)
+    export_base_time = datetime.datetime(2026, 1, 2, 12, 0, 0, tzinfo=datetime.timezone.utc)
+    export_created = sqlite_store.create_run_bundle(
+        PipelineRun(
+            run_id=export_prep_run_id,
+            run_name="Benchmark Export Prep 500",
+            status=RunStatus.RUNNING,
+            triggered_by="benchmark",
+            trigger_source="benchmark",
+            jobs_path="benchmark.json",
+            config_path="benchmark.yaml",
+            created_at=export_base_time,
+            started_at=export_base_time,
+            total_jobs=500,
+        ),
+        input_resource={
+            "original_filename": "jobs-export-500.json",
+            "media_type": "application/json",
+            "jobs_snapshot_json": json.dumps(export_prep_jobs),
+            "jobs_manifest_json": "{}",
+            "candidate_profile_name": "Benchmark Profile",
+            "candidate_profile_json": json.dumps({"name": "Benchmark"}),
+            "settings_revision": "bench-rev-1",
+            "settings_snapshot_json": json.dumps({"pipeline": {"final_top_n": 10}}),
+        },
+        jobs=export_prep_jobs,
+    )
+    export_prep_job_ids = export_created["run_job_ids"]
+    with sqlite_store._sqlite_connection(db_path) as conn:
+        _ensure_sqlite_run_structured_jobs_table(conn)
+        conn.executemany(
+            """INSERT INTO run_structured_jobs (run_id, job_url, payload_json, enriched_at)
+               VALUES (?, ?, ?, ?)""",
+            [
+                (
+                    export_prep_run_id,
+                    export_prep_jobs[idx]["job_url"],
+                    json.dumps({
+                        "run_job_id": export_prep_job_ids[idx],
+                        "job_url": export_prep_jobs[idx]["job_url"],
+                        "raw_job_fingerprint": export_prep_jobs[idx]["raw_job_fingerprint"],
+                        "location": export_prep_jobs[idx]["location"],
+                        "location_type": export_prep_jobs[idx]["work_mode"],
+                        "seniority": export_prep_jobs[idx]["seniority"],
+                        "job_family": export_prep_jobs[idx]["role_family"],
+                        "domain": export_prep_jobs[idx]["domain"],
+                        "required_skills_canonical": ["python", "sql"],
+                        "ai_score": export_prep_jobs[idx]["ai_score"],
+                        "score_status": "valid",
+                    }),
+                    export_base_time.isoformat(),
+                )
+                for idx in range(len(export_prep_job_ids))
+            ],
+        )
+        conn.commit()
+
+    def _build_export_payload_for_step(step: int) -> str:
+        score_delta = 0.01 if step % 2 else 0.0
+        rows = [
+            {
+                "job_url": job["job_url"],
+                "raw_job_fingerprint": job["raw_job_fingerprint"],
+                "pipeline_status": "passed" if idx % 2 == 0 else "rejected",
+                "scores": {
+                    "ai_score": round(float(job["ai_score"]) - score_delta, 4),
+                    "score_status": "valid",
+                    "baseline_rank": idx + 1,
+                    "final_rank": idx + 1,
+                },
+                "job_outcome": {
+                    "job_key": f"input:{idx}",
+                    "stage": "ranking",
+                    "outcome": "passed" if idx % 2 == 0 else "rejected",
+                    "reason_code": "bench_export",
+                },
+            }
+            for idx, job in enumerate(export_prep_jobs)
+        ]
+        return json.dumps({"results": rows}, ensure_ascii=False, sort_keys=True, default=str)
+
+    export_payload_a = _build_export_payload_for_step(0)
+    export_payload_b = _build_export_payload_for_step(1)
+    changing_export_latencies: list[float] = []
+    changing_export_samples: list[dict[str, Any]] = []
+    for sample_index in range(warmups + iterations):
+        payload = export_payload_a if sample_index % 2 == 0 else export_payload_b
+        started = time.perf_counter()
+        with _measure_sqlite(sqlite_store) as metrics:
+            result = sqlite_store.update_run_results_export(export_prep_run_id, payload)
+        if result.get("persistence_status") != "persisted":
+            raise RuntimeError(f"changing export benchmark write failed: {result}")
+        if sample_index >= warmups:
+            changing_export_latencies.append((time.perf_counter() - started) * 1000.0)
+            changing_export_samples.append(metrics)
+
+    lifecycle_export_latencies: list[float] = []
+    lifecycle_export_samples: list[dict[str, Any]] = []
+    for sample_index in range(warmups + iterations):
+        payload = export_payload_b if sample_index % 2 == 0 else export_payload_a
+        started = time.perf_counter()
+        with _measure_sqlite(sqlite_store) as metrics:
+            result = sqlite_store.commit_run_lifecycle_transition(
+                export_prep_run_id,
+                status=RunStatus.RUNNING,
+                compatibility_fields={"results_export_json": payload},
+            )
+        if result.get("persistence_status") != "persisted":
+            raise RuntimeError(f"lifecycle export benchmark write failed: {result}")
+        if sample_index >= warmups:
+            lifecycle_export_latencies.append((time.perf_counter() - started) * 1000.0)
+            lifecycle_export_samples.append(metrics)
+
+    def _export_write_summary(latencies: list[float], samples: list[dict[str, Any]]) -> dict[str, Any]:
+        return {
+            "workload": {"export_rows": 500, "structured_rows": 500, "warmups": warmups, "iterations": iterations},
+            "latency_ms": _latency_summary(latencies),
+            "writer_lock_hold_ms": _latency_summary(
+                [float(sample["write_lock_ms_total"]) for sample in samples]
+            ),
+            "writer_wait_ms": _latency_summary(
+                [float(sample["writer_wait_ms_total"]) for sample in samples]
+            ),
+            "operation_counters": {
+                "begin_immediate_locks_median": int(
+                    statistics.median(sample["begin_immediate_locks"] for sample in samples)
+                ),
+                "sql_select_statements_median": int(
+                    statistics.median(sample["sql_select_statements"] for sample in samples)
+                ),
+                "sql_dml_statements_median": int(
+                    statistics.median(sample["sql_dml_statements"] for sample in samples)
+                ),
+                "in_lock_sql_select_statements_median": int(
+                    statistics.median(sample["in_lock_sql_select_statements"] for sample in samples)
+                ),
+                "in_lock_sql_dml_statements_median": int(
+                    statistics.median(sample["in_lock_sql_dml_statements"] for sample in samples)
+                ),
+                "in_lock_rows_returned_median": int(
+                    statistics.median(sample["in_lock_rows_returned"] for sample in samples)
+                ),
+                "in_lock_payload_bytes_returned_median": int(
+                    statistics.median(sample["in_lock_payload_bytes_returned"] for sample in samples)
+                ),
+                "peak_memory_bytes_median": int(
+                    statistics.median(sample["peak_memory_bytes"] for sample in samples)
+                ),
+            },
+        }
+
+    results["changing_export_update"] = _export_write_summary(
+        changing_export_latencies, changing_export_samples
+    )
+    results["lifecycle_export_commit"] = _export_write_summary(
+        lifecycle_export_latencies, lifecycle_export_samples
+    )
 
     # Compare full compatibility hydration with the compact projection used by
     # the worker cancellation check; this measures reads, not poll cadence.
@@ -3156,8 +3337,12 @@ def _benchmark_operational_hot_paths(
                 "get_run_calls": iterations if path_name == "full_run_hydration" else 0,
                 "get_run_cancellation_state_calls": iterations if path_name == "single_field_cancellation_state" else 0,
                 "cancel_requested_at_reads": iterations,
+                "sql_statements_total_median": int(statistics.median(s["sql_statements_total"] for s in poll_samples)),
                 "sql_select_statements_median": int(statistics.median(s["sql_select_statements"] for s in poll_samples)),
                 "rows_returned_median": int(statistics.median(s["rows_returned"] for s in poll_samples)),
+                "sqlite_payload_bytes_returned_median": int(
+                    statistics.median(s["payload_bytes_returned"] for s in poll_samples)
+                ),
             },
         }
     results["cancellation_control_state_poll"] = {
@@ -3327,12 +3512,13 @@ def _benchmark_operational_hot_paths(
     for path_name, read_history in (
         (
             "full_run_hydration",
-            lambda: sqlite_store.list_runs(limit=10000, include_archived=True),
+            lambda: sqlite_store.list_runs(limit=50, include_archived=True),
         ),
         (
             "cv_debug_projection",
             lambda: sqlite_store.list_run_cv_generation_debug_snapshots(
-                exclude_run_id=delta_run_id
+                exclude_run_id=delta_run_id,
+                limit=50,
             ),
         ),
     ):
@@ -3359,8 +3545,12 @@ def _benchmark_operational_hot_paths(
             "operation_counters": {
                 "run_or_snapshot_rows_returned": returned_count,
                 "cv_debug_payload_bytes_returned": returned_payload_bytes,
+                "sql_statements_total_median": int(statistics.median(s["sql_statements_total"] for s in samples)),
                 "sql_select_statements_median": int(statistics.median(s["sql_select_statements"] for s in samples)),
                 "rows_returned_median": int(statistics.median(s["rows_returned"] for s in samples)),
+                "sqlite_payload_bytes_returned_median": int(
+                    statistics.median(s["payload_bytes_returned"] for s in samples)
+                ),
             },
         }
     results["cv_determinism_history_read"] = {
@@ -3442,7 +3632,7 @@ def main() -> None:
             "The sparse snapshot density benchmark directly calls commit_run_lifecycle_transition and constructs changed export_results rows itself. The live pipeline stage-progress summary omits export_results, so worker progress callbacks currently use the full-snapshot path; the sparse figures measure storage handling only, not the production worker boundary or end-to-end worker scheduling.",
             "lookup_reusable_stage_results returns a plain mapping without per-fingerprint hit/miss/unresolved status. Callers must pass a sufficient limit; the post-change fixture completed 1,001- and 2,000-hit requests when the limit matched the requested set, but cap exhaustion is not represented by the API.",
             "fitcv.pipeline now batches CV reuse resolution through _lookup_reusable_cv_versions_batch before bounded generation scheduling. The benchmark's sequential-versus-batched CV figures exercise the storage lookup harness, not run_pipeline scheduling end-to-end.",
-            "Operational hot-path measurements are standalone fixed-workload observations and make no paired before/after improvement claims. Cancellation polling measures repeated durable run-state reads, not the worker's two-second throttle cadence. Shadow embedding overlap uses a no-op callback to exclude provider inference.",
+            "Operational hot-path measurements use fixed synthetic workloads under the same harness configuration; paired before/after comparisons require running the same benchmark revision before and after a change. Cancellation polling measures repeated durable run-state reads, not the worker's two-second throttle cadence. Shadow embedding overlap uses a no-op callback to exclude provider inference.",
         ],
     }
 

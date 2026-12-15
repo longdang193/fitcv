@@ -1326,6 +1326,69 @@ def test_run_pipeline_emits_run_all_stage_progress_after_normalize() -> None:
     assert progress_snapshots[0]["completed_stages"] == ["normalize"]
 
 
+def test_run_pipeline_emits_screening_delta_from_stage_owned_rows() -> None:
+    progress_snapshots: list[dict[str, object]] = []
+    raw_jobs = [
+        {"job_url": "https://example.com/pass", "job_title": "Data Analyst"},
+        {"job_url": "https://example.com/reject", "job_title": "Data Analyst"},
+    ]
+    normalized_jobs = [
+        {**raw_jobs[0], "run_job_id": "run-job-pass"},
+        {**raw_jobs[1], "run_job_id": "run-job-reject"},
+    ]
+    enriched_jobs = [dict(job) for job in normalized_jobs]
+    filter_result = {
+        "passed": ["https://example.com/pass"],
+        "passed_records": [{"job_url": "https://example.com/pass", "marks": []}],
+        "rejected": [{"job_url": "https://example.com/reject", "reasons": ["policy_rejected"]}],
+    }
+    config = {
+        "pipeline": {"vector_search_top_n": 25, "final_top_n": 10},
+        "paths": {"candidate_profile": "data/profile.yaml"},
+    }
+
+    with patch("fitcv.pipeline.parse_jobs_file", return_value=raw_jobs), \
+         patch("fitcv.pipeline.normalize_batch", return_value=normalized_jobs), \
+         patch("fitcv.pipeline.normalize_batch_with_exclusions", return_value=(normalized_jobs, [])), \
+         patch("fitcv.pipeline.prepare_raw_rows", return_value=[]), \
+         patch("fitcv.pipeline.load_raw_jobs"), \
+         patch("fitcv.pipeline.apply_pre_enrichment_global_filters", return_value={
+             "passed": [job["job_url"] for job in normalized_jobs], "rejected": []
+         }), \
+         patch("fitcv.pipeline._enrich_jobs_with_reuse", return_value=(enriched_jobs, enriched_jobs)), \
+         patch("fitcv.pipeline.load_profile_yaml", return_value={"preferences": {}}), \
+         patch("fitcv.pipeline.flatten_skills", return_value=[]), \
+         patch("fitcv.pipeline.apply_rule_filters", return_value=filter_result), \
+         patch("fitcv.pipeline.store_filter_results"):
+        run_pipeline(
+            jobs_path="data/jobs.json",
+            config=config,
+            run_id="run-progress-screening",
+            run_job_ids=["run-job-pass", "run-job-reject"],
+            stop_after_stage="rule_filter",
+            stage_progress_callback=progress_snapshots.append,
+        )
+
+    screening_snapshot = next(
+        snapshot for snapshot in progress_snapshots
+        if snapshot.get("last_completed_stage") == "rule_filter"
+    )
+    deltas = screening_snapshot["stage_record_deltas"]
+    screening_delta = next(delta for delta in deltas if delta["stage_id"] == "screening")
+    assert screening_delta["schema_version"] == "stage_record_delta.v1"
+    assert screening_delta["complete"] is True
+    assert screening_delta["record_count"] == 2
+    assert screening_delta["affected_run_job_ids"] == ["run-job-pass", "run-job-reject"]
+    assert [
+        (record["run_job_id"], record["status"], record["reason_code"])
+        for record in screening_delta["records"]
+    ] == [
+        ("run-job-pass", "passed", None),
+        ("run-job-reject", "rejected", "policy_rejected"),
+    ]
+    assert len(screening_snapshot["export_results"]) == 2
+
+
 def test_materialize_scoring_shortlist_excludes_raw_hits_absent_from_passed_jobs() -> None:
     passed_jobs = [
         {"job_url": "https://example.com/1", "title": "Data Engineer"},

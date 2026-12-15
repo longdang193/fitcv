@@ -9820,6 +9820,7 @@ def list_run_cv_generation_debug_snapshots(
     clauses = [
         "json_valid(compatibility_json)",
         "json_type(compatibility_json, '$.cv_generation_debug_json') = 'text'",
+        "length(trim(json_extract(compatibility_json, '$.cv_generation_debug_json'))) > 0",
     ]
     params: list[Any] = []
     if exclude_run_id:
@@ -10003,6 +10004,7 @@ def _apply_run_status_in_conn(
     checkpoint: dict[str, Any] | None = None,
     compatibility_fields: dict[str, Any] | None = None,
     job_result_revision_delta: int = 0,
+    prepared_export_projection: dict[str, Any] | None = None,
 ) -> PersistenceResult:
     row = conn.execute(
         """SELECT run_id, backend_status, status_detail, started_at, finished_at,
@@ -10199,21 +10201,39 @@ def _apply_run_status_in_conn(
         compat_json_updates.update(compatibility_fields)
     refresh_export_projection = False
     export_projection_structured_count: int | None = None
+    prepared_export_proj_for_conn: dict[str, Any] | None = None
     if "results_export_json" in compat_json_updates:
         next_export_json = compat_json_updates["results_export_json"]
         if not isinstance(next_export_json, str):
             next_export_json = json.dumps(next_export_json, ensure_ascii=False, sort_keys=True, default=str)
-        export_results_changed = row["prior_results_export_json"] != next_export_json
-        refresh_export_projection = export_results_changed or bool(row["results_export_dirty"])
+        compat_json_updates["results_export_json"] = next_export_json
+        current_export_json = (
+            str(row["prior_results_export_json"])
+            if row["prior_results_export_json"] is not None
+            else None
+        )
+        current_dirty = bool(row["results_export_dirty"])
+        prepped_matches_row = (
+            prepared_export_projection is not None
+            and int(row["row_revision"]) == prepared_export_projection["prelock_row_revision"]
+            and current_export_json == prepared_export_projection["previous_export_json"]
+            and current_dirty == prepared_export_projection["prelock_dirty"]
+        )
+        if prepped_matches_row:
+            export_results_changed = bool(prepared_export_projection["export_results_changed"])
+            prepared_export_proj_for_conn = prepared_export_projection["prepared_projection"]
+        else:
+            export_results_changed, _ = _export_results_changed(
+                current_export_json, next_export_json
+            )
+        refresh_export_projection = export_results_changed or current_dirty
         if refresh_export_projection:
-            try:
+            if prepared_export_proj_for_conn is not None:
                 export_projection_structured_count = int(
-                    conn.execute(
-                        "SELECT COUNT(*) FROM run_structured_jobs WHERE run_id=?", (run_id,)
-                    ).fetchone()[0]
+                    prepared_export_proj_for_conn["structured_stats"][0]
                 )
-            except sqlite3.OperationalError:
-                export_projection_structured_count = 0
+            else:
+                export_projection_structured_count = _structured_stats_in_conn(conn, run_id)[0]
         if export_results_changed:
             # Snapshot rows and their serialized export may both change in the
             # same lifecycle transaction. Count that as one revision event.
@@ -10301,7 +10321,20 @@ def _apply_run_status_in_conn(
         ),
     )
     if refresh_export_projection:
-        _refresh_run_job_query_projections_in_conn(conn, run_id, update_run=False)
+        actual_structured_count = _refresh_run_job_query_projections_in_conn(
+            conn,
+            run_id,
+            update_run=False,
+            _prepared_projection=prepared_export_proj_for_conn,
+        )
+        if (
+            export_projection_structured_count is None
+            or actual_structured_count != export_projection_structured_count
+        ):
+            conn.execute(
+                "UPDATE pipeline_runs SET projected_structured_count=?, results_export_dirty=0 WHERE run_id=?",
+                (actual_structured_count, run_id),
+            )
     return _persistence_result("persisted")
 
 
@@ -10465,6 +10498,18 @@ def commit_run_lifecycle_transition(
         if snapshot_summary is not None else None
     )
     db_path = Path(_local_sqlite_path())
+    prepared_compat_fields = dict(compatibility_fields) if compatibility_fields else None
+    prepared_export_projection: dict[str, Any] | None = None
+    if prepared_compat_fields and "results_export_json" in prepared_compat_fields:
+        next_export_json = prepared_compat_fields["results_export_json"]
+        if not isinstance(next_export_json, str):
+            next_export_json = json.dumps(
+                next_export_json, ensure_ascii=False, sort_keys=True, default=str
+            )
+            prepared_compat_fields["results_export_json"] = next_export_json
+        prepared_export_projection = _prepare_export_projection_state(
+            db_path, run_id, next_export_json
+        )
     with _sqlite_connection(db_path) as conn:
         conn.row_factory = sqlite3.Row
         _require_control_plane_schema(conn)
@@ -10550,8 +10595,9 @@ def commit_run_lifecycle_transition(
                     reset_stage_progress=reset_stage_progress,
                     snapshot_fields=snapshot_fields,
                     checkpoint=checkpoint,
-                    compatibility_fields=compatibility_fields,
+                    compatibility_fields=prepared_compat_fields,
                     job_result_revision_delta=result_revision_delta,
+                    prepared_export_projection=prepared_export_projection,
                 )
                 if status_result["persistence_status"] != "persisted":
                     conn.rollback()
@@ -12856,6 +12902,9 @@ def _apply_run_compatibility_field_in_conn(
     value: Any,
     *,
     expected_row_revision: int | None = None,
+    projected_structured_count: int | None = None,
+    clear_results_export_dirty: bool = False,
+    job_result_revision_delta: int = 0,
 ) -> PersistenceResult:
     _validate_pipeline_runs_json_field_name(field_name)
     assignments = [
@@ -12877,6 +12926,14 @@ def _apply_run_compatibility_field_in_conn(
     elif field_name == "effective_settings_json":
         assignments.append("settings_revision = ?")
         params.append(hashlib.sha256(str(value or "{}").encode("utf-8")).hexdigest())
+    if projected_structured_count is not None:
+        assignments.append("projected_structured_count = ?")
+        params.append(int(projected_structured_count))
+    if clear_results_export_dirty:
+        assignments.append("results_export_dirty = 0")
+    if job_result_revision_delta:
+        assignments.append("job_result_revision = job_result_revision + ?")
+        params.append(int(job_result_revision_delta))
     assignments.append("row_revision = row_revision + 1")
 
     where_clause = "run_id = ?"
@@ -12912,27 +12969,7 @@ def _update_run_compatibility_field(run_id: str, field_name: str, value: Any) ->
 
 def update_run_results_export(run_id: str, results_export_json: str, *_args: Any, **_kwargs: Any) -> PersistenceResult:
     db_path = Path(_local_sqlite_path())
-
-    def _results_signature(payload: str | None) -> str:
-        parsed = _decode_json_or_none(payload)
-        results = parsed.get("results") if isinstance(parsed, dict) else None
-        return json.dumps(results, ensure_ascii=False, sort_keys=True, default=str)
-
-    next_results_signature = _results_signature(results_export_json)
-    previous_export_json: str | None = None
-    previous_results_signature: str | None = None
-    if db_path.exists():
-        with _sqlite_connection(db_path, read_only=True) as read_conn:
-            _require_control_plane_schema(read_conn)
-            previous_row = read_conn.execute(
-                """SELECT CASE WHEN json_valid(compatibility_json)
-                           THEN json_extract(compatibility_json, '$.results_export_json') END
-                   FROM pipeline_runs WHERE run_id=?""",
-                (run_id,),
-            ).fetchone()
-        if previous_row is not None and previous_row[0] is not None:
-            previous_export_json = str(previous_row[0])
-            previous_results_signature = _results_signature(previous_export_json)
+    prepped = _prepare_export_projection_state(db_path, run_id, results_export_json)
 
     with _sqlite_connection(db_path) as conn:
         conn.row_factory = sqlite3.Row
@@ -12940,33 +12977,73 @@ def update_run_results_export(run_id: str, results_export_json: str, *_args: Any
         conn.execute("BEGIN IMMEDIATE")
         try:
             run_row = conn.execute(
-                """SELECT CASE WHEN json_valid(compatibility_json)
-                           THEN json_extract(compatibility_json, '$.results_export_json') END
-                           AS results_export_json, results_export_dirty
+                """SELECT row_revision,
+                          CASE WHEN json_valid(compatibility_json)
+                               THEN json_extract(compatibility_json, '$.results_export_json') END
+                               AS results_export_json,
+                          results_export_dirty
                    FROM pipeline_runs WHERE run_id=?""",
                 (run_id,),
             ).fetchone()
-            current_export_json = str(run_row["results_export_json"]) if run_row and run_row["results_export_json"] is not None else None
-            if current_export_json == previous_export_json:
-                current_results_signature = previous_results_signature
+            if run_row is None:
+                conn.rollback()
+                return _persistence_result("degraded", "run_not_found")
+            current_export_json = (
+                str(run_row["results_export_json"])
+                if run_row["results_export_json"] is not None
+                else None
+            )
+            current_dirty = bool(run_row["results_export_dirty"])
+            prepped_matches_row = (
+                prepped is not None
+                and int(run_row["row_revision"]) == prepped["prelock_row_revision"]
+                and current_export_json == prepped["previous_export_json"]
+                and current_dirty == prepped["prelock_dirty"]
+            )
+            prepared_proj: dict[str, Any] | None = None
+            if prepped_matches_row:
+                export_results_changed = bool(prepped["export_results_changed"])
+                prepared_proj = prepped["prepared_projection"]
             else:
-                # A concurrent export writer changed the snapshot after the
-                # pre-lock read; retain correctness with a rare in-lock decode.
-                current_results_signature = _results_signature(current_export_json)
-            export_results_changed = current_results_signature != next_results_signature
+                # Concurrent export write after pre-lock preparation; recompute safely in-lock.
+                export_results_changed, _ = _export_results_changed(
+                    current_export_json, results_export_json
+                )
+            refresh_export_projection = export_results_changed or current_dirty
+            precomputed_structured_count = (
+                int(prepared_proj["structured_stats"][0])
+                if refresh_export_projection and prepared_proj is not None
+                else None
+            )
             result = _apply_run_compatibility_field_in_conn(
-                conn, run_id, "results_export_json", results_export_json
+                conn,
+                run_id,
+                "results_export_json",
+                results_export_json,
+                projected_structured_count=precomputed_structured_count,
+                clear_results_export_dirty=(
+                    refresh_export_projection and precomputed_structured_count is not None
+                ),
+                job_result_revision_delta=1 if export_results_changed else 0,
             )
             if result["persistence_status"] != "persisted":
                 conn.rollback()
                 return result
-            if export_results_changed or bool(run_row["results_export_dirty"]):
-                _refresh_run_job_query_projections_in_conn(conn, run_id)
-            if export_results_changed:
-                conn.execute(
-                    "UPDATE pipeline_runs SET job_result_revision=job_result_revision+1 WHERE run_id=?",
-                    (run_id,),
+            if refresh_export_projection:
+                actual_structured_count = _refresh_run_job_query_projections_in_conn(
+                    conn,
+                    run_id,
+                    update_run=False,
+                    _prepared_projection=prepared_proj,
                 )
+                if (
+                    precomputed_structured_count is None
+                    or actual_structured_count != precomputed_structured_count
+                ):
+                    conn.execute(
+                        "UPDATE pipeline_runs SET projected_structured_count=?, results_export_dirty=0 WHERE run_id=?",
+                        (actual_structured_count, run_id),
+                    )
             conn.commit()
             return result
         except Exception:
@@ -13750,36 +13827,43 @@ def _compute_run_job_projection_fields(
     }
 
 
-def _refresh_run_job_query_projections_in_conn(
-    conn: sqlite3.Connection, run_id: str, *, update_run: bool = True
-) -> None:
-    jobs = conn.execute(
-        """SELECT run_job_id, source_url, title, company, location, work_mode,
-                  language, seniority, role_family, domain, skills_json, source_snapshot_json
-           FROM run_jobs WHERE run_id=?""",
-        (run_id,),
-    ).fetchall()
+def _decode_results_export_signature(payload: str | None) -> tuple[Any, str]:
+    parsed = _decode_json_or_none(payload)
+    results = parsed.get("results") if isinstance(parsed, dict) else None
+    return parsed, json.dumps(results, ensure_ascii=False, sort_keys=True, default=str)
+
+
+def _export_results_changed(
+    previous_export_json: str | None, next_export_json: str
+) -> tuple[bool, Any]:
+    if previous_export_json == next_export_json:
+        return False, None
+    if previous_export_json is None:
+        return True, None
+    next_parsed, next_sig = _decode_results_export_signature(next_export_json)
+    _, prev_sig = _decode_results_export_signature(previous_export_json)
+    return prev_sig != next_sig, next_parsed
+
+
+def _structured_stats_in_conn(conn: sqlite3.Connection, run_id: str) -> tuple[int, str, int]:
     try:
-        structured_count = int(
-            conn.execute(
-                "SELECT COUNT(*) FROM run_structured_jobs WHERE run_id=?",
-                (run_id,),
-            ).fetchone()[0]
-        )
+        row = conn.execute(
+            """SELECT COUNT(*), COALESCE(MAX(enriched_at), ''), COALESCE(SUM(length(payload_json)), 0)
+               FROM run_structured_jobs WHERE run_id=?""",
+            (run_id,),
+        ).fetchone()
     except sqlite3.OperationalError:
-        structured_count = 0
-    structured_by_identity = _run_structured_payloads(conn, run_id) if structured_count > 0 else {}
-    run_row = conn.execute(
-        "SELECT compatibility_json FROM pipeline_runs WHERE run_id=?",
-        (run_id,),
-    ).fetchone()
-    compatibility = _decode_json_or_none(run_row[0]) if run_row is not None else None
-    export_payload = _decode_json_or_none(
-        compatibility.get("results_export_json") if isinstance(compatibility, dict) else None
-    )
-    export_by_identity = _identity_payload_index(
-        export_payload.get("results", []) if isinstance(export_payload, dict) else []
-    )
+        return (0, "", 0)
+    if row is None:
+        return (0, "", 0)
+    return (int(row[0] or 0), str(row[1] or ""), int(row[2] or 0))
+
+
+def _compute_run_job_projection_updates(
+    jobs: list[Any],
+    structured_by_identity: dict[str, dict[str, Any]],
+    export_by_identity: dict[str, dict[str, Any]],
+) -> list[tuple[Any, ...]]:
     updates: list[tuple[Any, ...]] = []
     for row in jobs:
         run_job_id = str(row[0])
@@ -13815,15 +13899,176 @@ def _refresh_run_job_query_projections_in_conn(
             canonical=canonical,
             export_row=export_row,
         )
-        updates.append(
-            (
-                proj["ai_score"],
-                proj["score_status"],
-                proj["search_text_normalized"],
-                proj["title_sort_key"],
-                run_job_id,
-            )
+        next_tuple = (
+            proj["ai_score"],
+            proj["score_status"],
+            proj["search_text_normalized"],
+            proj["title_sort_key"],
+            1,
         )
+        current_tuple = (
+            row[12],
+            row[13],
+            row[14],
+            row[15],
+            int(row[16] or 0),
+        )
+        if next_tuple != current_tuple:
+            updates.append((*next_tuple[:4], run_job_id))
+    return updates
+
+
+def _prepare_export_projection_state(
+    db_path: Path, run_id: str, results_export_json: str
+) -> dict[str, Any] | None:
+    """Prepare export change detection and run-job query projections before opening a write lock."""
+    if not db_path.exists():
+        return None
+    with _sqlite_connection(db_path, read_only=True) as read_conn:
+        read_conn.row_factory = sqlite3.Row
+        _require_control_plane_schema(read_conn)
+        run_row = read_conn.execute(
+            """SELECT row_revision, results_export_dirty,
+                      CASE WHEN json_valid(compatibility_json)
+                           THEN json_extract(compatibility_json, '$.results_export_json') END
+                           AS results_export_json
+               FROM pipeline_runs WHERE run_id=?""",
+            (run_id,),
+        ).fetchone()
+        if run_row is None:
+            return None
+        previous_export_json = (
+            str(run_row["results_export_json"])
+            if run_row["results_export_json"] is not None
+            else None
+        )
+        prelock_dirty = bool(run_row["results_export_dirty"])
+        prelock_row_revision = int(run_row["row_revision"])
+        export_results_changed, next_parsed = _export_results_changed(
+            previous_export_json, results_export_json
+        )
+
+        if not export_results_changed and not prelock_dirty:
+            return {
+                "prelock_row_revision": prelock_row_revision,
+                "prelock_dirty": False,
+                "previous_export_json": previous_export_json,
+                "export_results_changed": False,
+                "prepared_projection": None,
+            }
+
+        if next_parsed is None:
+            next_parsed = _decode_json_or_none(results_export_json)
+        jobs = read_conn.execute(
+            """SELECT run_job_id, source_url, title, company, location, work_mode,
+                      language, seniority, role_family, domain, skills_json, source_snapshot_json,
+                      ai_score, score_status, search_text_normalized, title_sort_key,
+                      query_projection_version
+               FROM run_jobs WHERE run_id=?""",
+            (run_id,),
+        ).fetchall()
+        try:
+            structured_rows = read_conn.execute(
+                "SELECT job_url, payload_json, enriched_at FROM run_structured_jobs WHERE run_id=?",
+                (run_id,),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            structured_rows = []
+        structured_count = len(structured_rows)
+        max_enriched_at = max((str(r[2] or "") for r in structured_rows), default="")
+        structured_payload_chars = sum(len(str(r[1] or "")) for r in structured_rows)
+        structured_by_identity = (
+            _index_structured_payload_rows(read_conn, run_id, structured_rows)
+            if structured_count > 0
+            else {}
+        )
+        export_by_identity = _identity_payload_index(
+            next_parsed.get("results", []) if isinstance(next_parsed, dict) else []
+        )
+        changed_updates = _compute_run_job_projection_updates(
+            jobs, structured_by_identity, export_by_identity
+        )
+        return {
+            "prelock_row_revision": prelock_row_revision,
+            "prelock_dirty": prelock_dirty,
+            "previous_export_json": previous_export_json,
+            "export_results_changed": export_results_changed,
+            "prepared_projection": {
+                "job_count": len(jobs),
+                "structured_stats": (
+                    structured_count,
+                    max_enriched_at,
+                    structured_payload_chars,
+                ),
+                "changed_updates": changed_updates,
+            },
+        }
+
+
+def _refresh_run_job_query_projections_in_conn(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    update_run: bool = True,
+    _prepared_projection: dict[str, Any] | None = None,
+) -> int:
+    if _prepared_projection is not None:
+        job_count = int(
+            conn.execute("SELECT COUNT(*) FROM run_jobs WHERE run_id=?", (run_id,)).fetchone()[0]
+        )
+        struct_stats = _structured_stats_in_conn(conn, run_id)
+        if (
+            job_count == _prepared_projection["job_count"]
+            and struct_stats == _prepared_projection["structured_stats"]
+        ):
+            updates = _prepared_projection["changed_updates"]
+            if updates:
+                conn.executemany(
+                    """UPDATE run_jobs
+                       SET ai_score=?, score_status=?, search_text_normalized=?, title_sort_key=?,
+                           query_projection_version=1
+                       WHERE run_job_id=?""",
+                    updates,
+                )
+            if update_run:
+                conn.execute(
+                    "UPDATE pipeline_runs SET projected_structured_count=?, results_export_dirty=0 WHERE run_id=?",
+                    (struct_stats[0], run_id),
+                )
+            return int(struct_stats[0])
+
+    jobs = conn.execute(
+        """SELECT run_job_id, source_url, title, company, location, work_mode,
+                  language, seniority, role_family, domain, skills_json, source_snapshot_json,
+                  ai_score, score_status, search_text_normalized, title_sort_key,
+                  query_projection_version
+           FROM run_jobs WHERE run_id=?""",
+        (run_id,),
+    ).fetchall()
+    try:
+        structured_count = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM run_structured_jobs WHERE run_id=?",
+                (run_id,),
+            ).fetchone()[0]
+        )
+    except sqlite3.OperationalError:
+        structured_count = 0
+    structured_by_identity = _run_structured_payloads(conn, run_id) if structured_count > 0 else {}
+    run_row = conn.execute(
+        "SELECT compatibility_json FROM pipeline_runs WHERE run_id=?",
+        (run_id,),
+    ).fetchone()
+    compatibility = _decode_json_or_none(run_row[0]) if run_row is not None else None
+    export_payload = _decode_json_or_none(
+        compatibility.get("results_export_json") if isinstance(compatibility, dict) else None
+    )
+    export_by_identity = _identity_payload_index(
+        export_payload.get("results", []) if isinstance(export_payload, dict) else []
+    )
+    updates = _compute_run_job_projection_updates(
+        jobs, structured_by_identity, export_by_identity
+    )
     if updates:
         conn.executemany(
             """UPDATE run_jobs
@@ -13837,6 +14082,7 @@ def _refresh_run_job_query_projections_in_conn(
             "UPDATE pipeline_runs SET projected_structured_count=?, results_export_dirty=0 WHERE run_id=?",
             (structured_count, run_id),
         )
+    return structured_count
 
 
 def _index_structured_payload_rows(
@@ -18309,7 +18555,104 @@ def _prepare_pipeline_snapshot(run_id: str, summary: dict[str, Any], snapshot_at
         'prepared_export_source_indexes': tuple(
             sorted({entry[0] for entry in prepared_export_entries})
         ),
+        'stage_record_deltas': (
+            summary.get('stage_record_deltas')
+            if isinstance(summary.get('stage_record_deltas'), list)
+            else None
+        ),
     }
+
+
+def _resolve_stage_record_deltas_in_conn(
+    conn: sqlite3.Connection,
+    run_id: str,
+    stage_record_deltas: Any,
+    *,
+    active_stage_ids: set[str],
+) -> list[tuple[int, str, str, Any, Any, str]] | None:
+    """Validate producer-owned stage deltas and resolve identities inside the writer transaction."""
+    if not isinstance(stage_record_deltas, list) or len(stage_record_deltas) != 1:
+        return None
+    delta = stage_record_deltas[0]
+    if not isinstance(delta, dict):
+        return None
+    stage_id = str(delta.get("stage_id") or "").strip()
+    if (
+        delta.get("schema_version") != "stage_record_delta.v1"
+        or delta.get("complete") is not True
+        or stage_id != "screening"
+        or stage_id not in active_stage_ids
+    ):
+        return None
+    affected_values = delta.get("affected_run_job_ids")
+    records = delta.get("records")
+    if not isinstance(affected_values, list) or not affected_values or not isinstance(records, list):
+        return None
+    affected_ids = [str(value or "").strip() for value in affected_values]
+    if any(not value for value in affected_ids) or len(set(affected_ids)) != len(affected_ids):
+        return None
+    if (
+        not records
+        or len(records) != len(affected_ids)
+        or delta.get("record_count") != len(records)
+    ):
+        return None
+
+    normalized_records: list[tuple[str, str, str, Any, Any, str]] = []
+    seen_record_ids: set[str] = set()
+    for record in records:
+        if not isinstance(record, dict):
+            return None
+        run_job_id = str(record.get("run_job_id") or "").strip()
+        record_stage_id = str(record.get("stage_id") or "").strip()
+        status = str(record.get("status") or "").strip()
+        outcome_code = record.get("outcome_code")
+        reason_code = record.get("reason_code")
+        evidence = record.get("evidence")
+        if (
+            not run_job_id
+            or run_job_id in seen_record_ids
+            or record_stage_id != stage_id
+            or status not in {"passed", "rejected"}
+            or not isinstance(outcome_code, str)
+            or (reason_code is not None and not isinstance(reason_code, str))
+            or not isinstance(evidence, dict)
+        ):
+            return None
+        if status == "passed" and (outcome_code != "advanced" or reason_code is not None):
+            return None
+        if status == "rejected" and outcome_code != "rejected":
+            return None
+        seen_record_ids.add(run_job_id)
+        normalized_records.append(
+            (
+                run_job_id,
+                stage_id,
+                status,
+                outcome_code,
+                reason_code,
+                json.dumps(evidence, ensure_ascii=False, sort_keys=True),
+            )
+        )
+    if seen_record_ids != set(affected_ids):
+        return None
+
+    jobs_by_id: dict[str, int] = {}
+    for start in range(0, len(affected_ids), 500):
+        batch = affected_ids[start : start + 500]
+        placeholders = ",".join("?" for _ in batch)
+        rows = conn.execute(
+            f"SELECT run_job_id, source_index FROM run_jobs WHERE run_id=? "
+            f"AND run_job_id IN ({placeholders})",
+            (run_id, *batch),
+        ).fetchall()
+        jobs_by_id.update({str(row[0]): int(row[1]) for row in rows})
+    if set(jobs_by_id) != set(affected_ids):
+        return None
+    return [
+        (jobs_by_id[run_job_id], stage_id, status, outcome_code, reason_code, evidence_json)
+        for run_job_id, stage_id, status, outcome_code, reason_code, evidence_json in normalized_records
+    ]
 
 
 def persist_pipeline_snapshot(
@@ -18340,6 +18683,7 @@ def persist_pipeline_snapshot(
         'prepared_export_source_indexes',
         tuple(sorted({entry[0] for entry in prepared_export_entries})),
     )
+    stage_record_deltas = prepared_snapshot.get('stage_record_deltas')
     owns_transaction = _conn is None
     connection_context = (
         nullcontext(_conn)
@@ -18360,7 +18704,32 @@ def persist_pipeline_snapshot(
         try:
             if owns_transaction:
                 conn.execute("BEGIN IMMEDIATE")
-            if stage_delta and not _stage_snapshot_projection_is_consistent(conn, run_id):
+            if stage_delta and stage_record_deltas is not None:
+                resolved_delta_entries = _resolve_stage_record_deltas_in_conn(
+                    conn,
+                    run_id,
+                    stage_record_deltas,
+                    active_stage_ids=active_stage_ids,
+                )
+                projections_consistent = _stage_snapshot_projection_is_consistent(conn, run_id)
+                full_snapshot_indexes = {entry[0] for entry in prepared_export_entries}
+                delta_indexes = (
+                    {entry[0] for entry in resolved_delta_entries}
+                    if resolved_delta_entries is not None
+                    else set()
+                )
+                if (
+                    resolved_delta_entries is None
+                    or not projections_consistent
+                    or not delta_indexes.issubset(full_snapshot_indexes)
+                ):
+                    stage_delta = False
+                else:
+                    prepared_export_entries = resolved_delta_entries
+                    prepared_export_source_indexes = tuple(
+                        sorted({entry[0] for entry in resolved_delta_entries})
+                    )
+            elif stage_delta and not _stage_snapshot_projection_is_consistent(conn, run_id):
                 # Incremental writes assume the normalized stage and aggregate projections
                 # are already complete. Fall back to the canonical rebuild when an older
                 # or interrupted writer left either projection partial.

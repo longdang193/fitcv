@@ -31,6 +31,22 @@ Input jobs contract and normalization: [job-data-input.md](job-data-input.md).
 - `ranking`: authoritative fit scoring and decision labels
 - `cv_generation`: consumes authoritative Ranking handoffs, prepares optional evidence, and runs the LangGraph Researcher → Composer → Validator workflow; fit labels and optional evidence are advisory, while identity, provenance, and evidence attribution remain validated
 
+## Progress Snapshot Persistence
+
+At the ordinary `rule_filter` progress boundary, the pipeline can provide a
+producer-owned `screening` delta for the exact enriched input set. Each record
+names its `run_job_id` and stage and carries only the screening result and its
+evidence. The producer emits the delta only when pass and reject outputs form a
+complete, unique identity partition of the enriched inputs; the progress
+summary also carries the complete export snapshot for fallback.
+
+The worker selects this delta only for a current `PipelineRun` and a complete
+summary. SQLite validates stage, run-job membership, and identity-set
+completeness inside the lifecycle transaction before writing any delta rows.
+Missing or invalid identities, or inconsistent stored projections, route the
+same atomic transition through full-snapshot reconciliation. Other progress
+boundaries retain the full-snapshot path.
+
 ### Experience Evidence Strictness
 
 `cv_analysis.experience_evidence_mode` is a run-scoped setting with `full` as

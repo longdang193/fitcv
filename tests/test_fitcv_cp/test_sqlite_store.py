@@ -7341,6 +7341,274 @@ def test_sparse_stage_delta_resolves_only_exported_job_indexes(
     assert len(aggregate_refresh_job_ids[0]) == 1  # type: ignore[arg-type]
 
 
+def test_typed_stage_record_delta_matches_full_snapshot_for_screening_updates() -> None:
+    direct_run_id = "run-typed-stage-delta-direct"
+    fallback_run_id = "run-typed-stage-delta-full"
+    jobs = [
+        {"title": f"Analyst {index}", "job_url": f"https://example.com/typed-delta-{index}"}
+        for index in range(5)
+    ]
+    direct_job_ids = _create_normalized_run_with_jobs(direct_run_id, jobs)
+    _create_normalized_run_with_jobs(fallback_run_id, jobs)
+    timestamp = datetime.datetime(2026, 12, 15, 12, tzinfo=datetime.timezone.utc)
+
+    def full_summary(run_id: str, statuses: list[str]) -> dict[str, object]:
+        return {
+            "total_jobs": len(jobs),
+            "completed_stages": ["enrichment", "screening"],
+            "stage_transition_artifacts": {"stages": {"screening": {"status": "completed"}}},
+            "export_results": [
+                {
+                    "job_url": job["job_url"],
+                    "job_outcome": {
+                        "job_key": f"input:{index}",
+                        "stage": "screening",
+                        "outcome": "rejected" if statuses[index] == "rejected" else "accepted",
+                        "reason_code": "policy_rejected" if statuses[index] == "rejected" else None,
+                    },
+                }
+                for index, job in enumerate(jobs)
+            ],
+        }
+
+    initial_statuses = ["passed"] * len(jobs)
+    target_statuses = ["passed"] * len(jobs)
+    target_statuses[2] = "rejected"
+    for run_id in (direct_run_id, fallback_run_id):
+        sqlite_store.persist_pipeline_snapshot(
+            run_id,
+            full_summary(run_id, initial_statuses),
+            run_status=RunStatus.RUNNING,
+            snapshot_at=timestamp,
+        )
+
+    direct_summary = full_summary(direct_run_id, target_statuses)
+    direct_summary["stage_record_deltas"] = [{
+        "schema_version": "stage_record_delta.v1",
+        "stage_id": "screening",
+        "complete": True,
+        "record_count": 1,
+        "affected_run_job_ids": [direct_job_ids[2]],
+        "records": [{
+            "run_job_id": direct_job_ids[2],
+            "stage_id": "screening",
+            "status": "rejected",
+            "outcome_code": "rejected",
+            "reason_code": "policy_rejected",
+            "evidence": {"reasons": ["policy_rejected"]},
+        }],
+    }]
+    traced_refresh_job_ids: list[object] = []
+    original_refresh = sqlite_store._refresh_run_job_result_aggregates_in_conn
+
+    def traced_refresh(conn: sqlite3.Connection, target_run_id: str, **kwargs: object) -> int:
+        traced_refresh_job_ids.append(kwargs.get("run_job_ids"))
+        return original_refresh(conn, target_run_id, **kwargs)
+
+    with patch.object(sqlite_store, "_refresh_run_job_result_aggregates_in_conn", side_effect=traced_refresh):
+        result = sqlite_store.commit_run_lifecycle_transition(
+            direct_run_id,
+            status=RunStatus.RUNNING,
+            snapshot_summary=direct_summary,
+            snapshot_stage_delta=True,
+            snapshot_status=RunStatus.RUNNING,
+            snapshot_at=timestamp + datetime.timedelta(minutes=1),
+        )
+    assert result["persistence_status"] == "persisted"
+    assert traced_refresh_job_ids == [{direct_job_ids[2]}]
+
+    sqlite_store.persist_pipeline_snapshot(
+        fallback_run_id,
+        full_summary(fallback_run_id, target_statuses),
+        run_status=RunStatus.RUNNING,
+        snapshot_at=timestamp + datetime.timedelta(minutes=1),
+    )
+
+    def persisted_state(run_id: str) -> tuple[list[tuple[object, ...]], str]:
+        with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+            rows = conn.execute(
+                """SELECT j.source_index, r.status, r.outcome_code, r.reason_code
+                   FROM run_jobs j JOIN run_job_stage_results r USING (run_job_id)
+                   WHERE j.run_id=? AND r.stage_id='screening' ORDER BY j.source_index""",
+                (run_id,),
+            ).fetchall()
+            aggregate = conn.execute(
+                "SELECT stage_totals_json FROM run_job_result_aggregates WHERE run_id=?",
+                (run_id,),
+            ).fetchone()[0]
+        return [tuple(row) for row in rows], str(aggregate)
+
+    direct_state = persisted_state(direct_run_id)
+    fallback_state = persisted_state(fallback_run_id)
+    assert direct_state == fallback_state
+
+
+def test_invalid_typed_stage_record_identity_uses_full_snapshot_fallback() -> None:
+    run_id = "run-typed-stage-delta-invalid-id"
+    fallback_run_id = "run-typed-stage-delta-invalid-id-full"
+    jobs = [
+        {"title": f"Analyst {index}", "job_url": f"https://example.com/invalid-typed-{index}"}
+        for index in range(3)
+    ]
+    _create_normalized_run_with_jobs(run_id, jobs)
+    _create_normalized_run_with_jobs(fallback_run_id, jobs)
+    timestamp = datetime.datetime(2026, 12, 15, 12, tzinfo=datetime.timezone.utc)
+    summary = {
+        "total_jobs": len(jobs),
+        "completed_stages": ["enrichment", "screening"],
+        "stage_transition_artifacts": {"stages": {"screening": {"status": "completed"}}},
+        "export_results": [
+            {
+                "job_url": job["job_url"],
+                "job_outcome": {
+                    "job_key": f"input:{index}",
+                    "stage": "screening",
+                    "outcome": "accepted",
+                },
+            }
+            for index, job in enumerate(jobs)
+        ],
+        "stage_record_deltas": [{
+            "schema_version": "stage_record_delta.v1",
+            "stage_id": "screening",
+            "complete": True,
+            "record_count": 1,
+            "affected_run_job_ids": ["job-from-another-run"],
+            "records": [{
+                "run_job_id": "job-from-another-run",
+                "stage_id": "screening",
+                "status": "rejected",
+                "outcome_code": "rejected",
+                "reason_code": "invalid_identity",
+                "evidence": {},
+            }],
+        }],
+    }
+    invalid_delta_result = sqlite_store.commit_run_lifecycle_transition(
+        run_id,
+        status=RunStatus.RUNNING,
+        snapshot_summary=summary,
+        snapshot_stage_delta=True,
+        snapshot_status=RunStatus.RUNNING,
+        snapshot_at=timestamp,
+    )
+    assert invalid_delta_result["persistence_status"] == "persisted"
+    sqlite_store.persist_pipeline_snapshot(
+        fallback_run_id,
+        {key: value for key, value in summary.items() if key != "stage_record_deltas"},
+        run_status=RunStatus.RUNNING,
+        snapshot_at=timestamp,
+    )
+
+    def projected_rows(target_run_id: str) -> list[tuple[object, ...]]:
+        with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+            return [tuple(row) for row in conn.execute(
+                """SELECT j.source_index, r.status, r.outcome_code, r.reason_code
+                   FROM run_jobs j JOIN run_job_stage_results r USING (run_job_id)
+                   WHERE j.run_id=? AND r.stage_id='screening' ORDER BY j.source_index""",
+                (target_run_id,),
+            ).fetchall()]
+
+    assert projected_rows(run_id) == projected_rows(fallback_run_id)
+
+
+def test_typed_stage_delta_with_inconsistent_projection_uses_full_snapshot() -> None:
+    run_id = "run-typed-stage-delta-inconsistent"
+    fallback_run_id = "run-typed-stage-delta-inconsistent-full"
+    jobs = [
+        {"title": f"Analyst {index}", "job_url": f"https://example.com/inconsistent-typed-{index}"}
+        for index in range(2)
+    ]
+    run_job_ids = _create_normalized_run_with_jobs(run_id, jobs)
+    _create_normalized_run_with_jobs(fallback_run_id, jobs)
+    timestamp = datetime.datetime(2026, 12, 15, 12, tzinfo=datetime.timezone.utc)
+
+    def summary(rejected_index: int | None) -> dict[str, object]:
+        return {
+            "total_jobs": len(jobs),
+            "completed_stages": ["enrichment", "screening"],
+            "stage_transition_artifacts": {"stages": {"screening": {"status": "completed"}}},
+            "export_results": [
+                {
+                    "job_url": job["job_url"],
+                    "job_outcome": {
+                        "job_key": f"input:{index}",
+                        "stage": "screening",
+                        "outcome": "rejected" if rejected_index == index else "accepted",
+                        "reason_code": "policy_rejected" if rejected_index == index else None,
+                    },
+                }
+                for index, job in enumerate(jobs)
+            ],
+        }
+
+    for target_run_id in (run_id, fallback_run_id):
+        sqlite_store.persist_pipeline_snapshot(
+            target_run_id,
+            summary(None),
+            run_status=RunStatus.RUNNING,
+            snapshot_at=timestamp,
+        )
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+        conn.execute(
+            "DELETE FROM run_job_result_contributions WHERE run_job_id=?",
+            (run_job_ids[1],),
+        )
+
+    delta_summary = summary(0)
+    delta_summary["stage_record_deltas"] = [{
+        "schema_version": "stage_record_delta.v1",
+        "stage_id": "screening",
+        "complete": True,
+        "record_count": 1,
+        "affected_run_job_ids": [run_job_ids[0]],
+        "records": [{
+            "run_job_id": run_job_ids[0],
+            "stage_id": "screening",
+            "status": "rejected",
+            "outcome_code": "rejected",
+            "reason_code": "policy_rejected",
+            "evidence": {"reasons": ["policy_rejected"]},
+        }],
+    }]
+    result = sqlite_store.commit_run_lifecycle_transition(
+        run_id,
+        status=RunStatus.RUNNING,
+        snapshot_summary=delta_summary,
+        snapshot_stage_delta=True,
+        snapshot_status=RunStatus.RUNNING,
+        snapshot_at=timestamp + datetime.timedelta(minutes=1),
+    )
+    assert result["persistence_status"] == "persisted"
+    sqlite_store.persist_pipeline_snapshot(
+        fallback_run_id,
+        summary(0),
+        run_status=RunStatus.RUNNING,
+        snapshot_at=timestamp + datetime.timedelta(minutes=1),
+    )
+
+    def projection(target_run_id: str) -> tuple[list[tuple[object, ...]], str, int]:
+        with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+            rows = conn.execute(
+                """SELECT j.source_index, r.status, r.outcome_code, r.reason_code
+                   FROM run_jobs j JOIN run_job_stage_results r USING (run_job_id)
+                   WHERE j.run_id=? AND r.stage_id='screening' ORDER BY j.source_index""",
+                (target_run_id,),
+            ).fetchall()
+            totals = conn.execute(
+                "SELECT stage_totals_json FROM run_job_result_aggregates WHERE run_id=?",
+                (target_run_id,),
+            ).fetchone()[0]
+            contributions = conn.execute(
+                "SELECT COUNT(*) FROM run_job_result_contributions WHERE run_id=?",
+                (target_run_id,),
+            ).fetchone()[0]
+        return [tuple(row) for row in rows], str(totals), int(contributions)
+
+    assert projection(run_id) == projection(fallback_run_id)
+    assert projection(run_id)[2] == len(jobs)
+
+
 def test_sparse_stage_delta_without_summary_total_preserves_full_run_total() -> None:
     run_id = "run-sparse-stage-delta-total"
     _create_normalized_run_with_jobs(
