@@ -61,6 +61,7 @@ from fitcv.config import (
     load_prompt_task_registry,
     parse_runtime_synonym_overlay_yaml,
     parse_skill_synonym_overlay_yaml,
+    normalize_evidence_retrieval_config,
     resolve_cv_generation_runtime_expectation,
 )
 from fitcv.evidence import EXPERIENCE_EVIDENCE_POLICY_VERSION, resolve_experience_evidence_mode
@@ -216,6 +217,7 @@ from fitcv_cp.settings_schema import (
     DECISION_STATUS_RECOMMENDED,
     RANKING_GROUPS,
     SETTINGS_SCHEMA,
+    PREFERENCE_FIT_BALANCE_KEYS,
     RETIRED_SETTINGS_KEYS,
     NON_OVERRIDABLE_SETTINGS_KEYS,
     ValidationError,
@@ -1273,6 +1275,10 @@ def _apply_trigger_runtime_envelope(
     candidate_profile_json: str | None,
     run_mode: str,
 ) -> dict[str, Any]:
+    effective_config = normalize_evidence_retrieval_config(
+        effective_config,
+        remove_legacy_aliases=True,
+    )
     synonym_management = dict(effective_config.get("synonym_management") or {})
     synonym_management.setdefault("auto_accept_suggestions_enabled", False)
     synonym_management.setdefault("auto_accept_ai_action_enabled", True)
@@ -3429,6 +3435,21 @@ def _can_upload_synonym_overlay(run: PipelineRun) -> bool:
     )
 
 
+def _normalize_snapshot_retrieval_compat(resolved: dict[str, Any]) -> dict[str, Any]:
+    evidence_retrieval = dict(resolved.get("evidence_retrieval") or {})
+    cv_analysis = dict(resolved.get("cv_analysis") or {})
+    mode = evidence_retrieval.get("experience_evidence_mode") or cv_analysis.get("experience_evidence_mode") or "full"
+    evidence_retrieval.setdefault("experience_evidence_mode", mode)
+    cv_analysis.setdefault("experience_evidence_mode", mode)
+    if "semantic_alignment" in evidence_retrieval and "semantic_alignment" not in cv_analysis:
+        cv_analysis["semantic_alignment"] = dict(evidence_retrieval["semantic_alignment"] or {})
+    elif "semantic_alignment" in cv_analysis and "semantic_alignment" not in evidence_retrieval:
+        evidence_retrieval["semantic_alignment"] = dict(cv_analysis["semantic_alignment"] or {})
+    resolved["evidence_retrieval"] = evidence_retrieval
+    resolved["cv_analysis"] = cv_analysis
+    return resolved
+
+
 def _load_run_effective_config_snapshot(
     run: PipelineRun,
     *,
@@ -3437,18 +3458,10 @@ def _load_run_effective_config_snapshot(
     if run.effective_settings_json:
         payload = decode_json_object_or_none(run.effective_settings_json)
         if payload is not None:
-            resolved = apply_synonym_management_defaults(payload)
-            cv_analysis = dict(resolved.get("cv_analysis") or {})
-            cv_analysis.setdefault("experience_evidence_mode", "full")
-            resolved["cv_analysis"] = cv_analysis
-            return resolved
+            return _normalize_snapshot_retrieval_compat(apply_synonym_management_defaults(payload))
     if fallback_to_runtime_config:
         try:
-            resolved = apply_synonym_management_defaults(load_config(run.config_path))
-            cv_analysis = dict(resolved.get("cv_analysis") or {})
-            cv_analysis.setdefault("experience_evidence_mode", "full")
-            resolved["cv_analysis"] = cv_analysis
-            return resolved
+            return _normalize_snapshot_retrieval_compat(apply_synonym_management_defaults(load_config(run.config_path)))
         except (FileNotFoundError, ValueError):
             return {}
     return {}
@@ -8476,7 +8489,14 @@ def create_app(
         }
 
     def _pipeline_changes(changes: dict[str, Any]) -> dict[str, Any]:
-        canonical = {canonical_settings_key(key): value for key, value in changes.items()}
+        canonical: dict[str, Any] = {}
+        for raw_key, raw_value in changes.items():
+            key = canonical_settings_key(raw_key)
+            if key in PREFERENCE_FIT_BALANCE_KEYS:
+                # Preserve stored Preference Fit Balance values while ignoring legacy write attempts.
+                continue
+            if key == raw_key or key not in canonical:
+                canonical[key] = raw_value
         invalid = sorted(set(canonical) - pipeline_owned_keys)
         if invalid:
             raise ApiError(
@@ -8542,6 +8562,12 @@ def create_app(
         return merged
 
     all_settings_sections = _section_submit_keys_from_page_spec()
+    read_only_group_slugs = {
+        str(card["submit_slug"])
+        for section in settings_page_spec["sections"]
+        for card in section["cards"]
+        if str(card.get("submit_kind") or "") == "group" and bool(card.get("read_only", False))
+    }
     hidden_deprecated_keys = hidden_deprecated_settings_keys()
 
     def _filter_canonical_settings_payload(settings: dict[str, Any]) -> dict[str, Any]:
@@ -8954,16 +8980,16 @@ def create_app(
                     has_missing_required=is_missing_required,
                     has_quality_risk=bool(ia_contract.get("is_dangerous") and key in active),
                 )
-                semantic_alignment_enabled = bool(effective.get("cv_analysis.semantic_alignment.enabled"))
+                semantic_alignment_enabled = bool(effective.get("evidence_retrieval.semantic_alignment.enabled"))
                 apply_approved_enabled = bool(effective.get("synonym_management.apply_approved_enabled"))
                 owner_label = "Settings"
                 active_label = "Yes"
                 compatibility_alias_for = str(entry.get("compatibility_alias_for") or "").strip()
                 compatibility_aliases = list(canonical_compatibility_aliases.get(key) or [])
-                if key == "cv_analysis.semantic_alignment.model":
+                if key == "evidence_retrieval.semantic_alignment.model":
                     owner_label = "Runtime Contract"
                     active_label = "Yes"
-                elif key.startswith("cv_analysis.semantic_alignment.") and key.endswith("_semantic_weight"):
+                elif key.startswith("evidence_retrieval.semantic_alignment.") and key.endswith("_semantic_weight"):
                     owner_label = "Settings"
                     active_label = "Yes" if semantic_alignment_enabled else "No (semantic alignment OFF)"
                 elif key == "synonym_management.auto_accept_suggestions_enabled":
@@ -9405,7 +9431,12 @@ def create_app(
             raise HTTPException(status_code=422, detail=str(exc))
         overridable_keys = editable_settings_keys()
         known_setting_keys = {str(entry["key"]) for entry in SETTINGS_SCHEMA}
-        for k, v in normalized_overrides.items():
+        canonical_overrides: dict[str, Any] = {}
+        for raw_k, v in normalized_overrides.items():
+            k = canonical_settings_key(raw_k)
+            if k == raw_k or k not in canonical_overrides:
+                canonical_overrides[k] = v
+        for k, v in canonical_overrides.items():
             if k in RETIRED_SETTINGS_KEYS:
                 raise HTTPException(
                     status_code=422,
@@ -9433,9 +9464,37 @@ def create_app(
             validate_settings(coerced_overrides)
         except ValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
-        effective_config = dict(base_config)
-        apply_settings_to_config(effective_config, active_settings)
-        apply_settings_to_config(effective_config, coerced_overrides)
+        def _merge_config_layer(
+            base: dict[str, Any], layer: dict[str, Any]
+        ) -> dict[str, Any]:
+            merged = dict(base)
+            for key, value in layer.items():
+                previous = merged.get(key)
+                if isinstance(value, dict):
+                    merged[key] = _merge_config_layer(
+                        previous if isinstance(previous, dict) else {},
+                        value,
+                    )
+                else:
+                    merged[key] = value
+            return merged
+
+        def _settings_config_layer(settings: dict[str, Any]) -> dict[str, Any]:
+            layer: dict[str, Any] = {}
+            apply_settings_to_config(layer, settings)
+            return normalize_evidence_retrieval_config(layer)
+
+        # Normalize each source in isolation so a lower-priority canonical
+        # value cannot mask a higher-priority legacy alias during composition.
+        effective_config = normalize_evidence_retrieval_config(base_config)
+        effective_config = _merge_config_layer(
+            effective_config,
+            _settings_config_layer(active_settings),
+        )
+        effective_config = _merge_config_layer(
+            effective_config,
+            _settings_config_layer(coerced_overrides),
+        )
         # Recompute derived fields (required_cv_sections, etc.) from effective composition
         effective_config = apply_cv_compatibility_projection(effective_config)
 
@@ -14364,7 +14423,11 @@ def create_app(
     def reset_pipeline_settings(
         request: Request, body: PipelineSettingsReset, response: Response
     ) -> dict:
-        reset_keys = [canonical_settings_key(key) for key in body.keys]
+        reset_keys = [
+            key
+            for key in (canonical_settings_key(raw_key) for raw_key in body.keys)
+            if key not in PREFERENCE_FIT_BALANCE_KEYS
+        ]
         invalid = sorted(set(reset_keys) - pipeline_owned_keys)
         if invalid:
             raise ApiError(
@@ -14483,6 +14546,12 @@ def create_app(
     @app.post("/settings/{key}", status_code=200)
     def update_setting(key: str, body: SettingUpdate) -> dict:
         canonical_key = canonical_settings_key(key)
+        if canonical_key in PREFERENCE_FIT_BALANCE_KEYS:
+            stored = load_active_settings()
+            return {
+                "key": canonical_key,
+                "value": stored.get(canonical_key, schema_by_key[canonical_key]["default"]),
+            }
         if canonical_key in metadata_only_keys:
             raise HTTPException(status_code=422, detail=f"Setting '{key}' is metadata-only and cannot be saved through single-key routes")
         if canonical_key in hidden_deprecated_keys:
@@ -14537,6 +14606,8 @@ def create_app(
         form = await request.form()
         value = form.get("value", "")
         canonical_key = canonical_settings_key(key)
+        if canonical_key in PREFERENCE_FIT_BALANCE_KEYS:
+            return RedirectResponse("/admin/settings", status_code=303)
         if canonical_key in metadata_only_keys:
             active = load_active_settings()
             return templates.TemplateResponse(
@@ -14597,12 +14668,45 @@ def create_app(
         if target_registry is None:
             raise HTTPException(status_code=404, detail=f"Unknown group: {group_name!r}")
 
+        if group_name == "preference-fit-weights":
+            return RedirectResponse("/admin/settings", status_code=303)
+
         keys = [key for key in target_registry[group_name] if key not in hidden_deprecated_keys]
         form = await request.form()
         active = load_active_settings()
         hidden_submitted = sorted(
             key for key in hidden_deprecated_keys if key in form
         )
+
+        def _error_response(msg: str, *, include_draft: bool = True) -> HTMLResponse:
+            context_kwargs: dict[str, Any] = {
+                "group_error": {group_name: msg},
+                "active_group_name": group_name,
+            }
+            if include_draft:
+                context_kwargs["group_draft"] = {
+                    group_name: {key: _settings_form_value(form, key) for key in keys}
+                }
+            return templates.TemplateResponse(
+                request=request,
+                name="settings.html",
+                context=_build_settings_context(active, **context_kwargs),
+                status_code=422,
+            )
+
+        if hidden_submitted:
+            return _error_response(
+                "Hidden deprecated settings are not writable via settings routes: "
+                + ", ".join(hidden_submitted)
+            )
+
+        if group_name == "ranking-weights" or group_name in read_only_group_slugs:
+            msg = (
+                "Factor Weights are read-only structured-fit diagnostic/reserved values and cannot be modified."
+                if group_name == "ranking-weights"
+                else f"Group '{group_name}' is read-only and cannot be modified."
+            )
+            return _error_response(msg, include_draft=False)
 
         # Coerce all keys in the group
         coerced: dict = {}
@@ -14616,25 +14720,6 @@ def create_app(
                 coerced[key] = coerce_value(key, raw)
             except (KeyError, ValueError) as exc:
                 coerce_errors.append(str(exc))
-
-        def _error_response(msg: str) -> HTMLResponse:
-            return templates.TemplateResponse(
-                request=request,
-                name="settings.html",
-                context=_build_settings_context(
-                    active,
-                    group_error={group_name: msg},
-                    group_draft={group_name: {key: _settings_form_value(form, key) for key in keys}},
-                    active_group_name=group_name,
-                ),
-                status_code=422,
-            )
-
-        if hidden_submitted:
-            return _error_response(
-                "Hidden deprecated settings are not writable via settings routes: "
-                + ", ".join(hidden_submitted)
-            )
 
         if coerce_errors:
             return _error_response("; ".join(coerce_errors))

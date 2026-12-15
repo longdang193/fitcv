@@ -1,37 +1,46 @@
 # Tasks
 
-## 1. Establish current behavior and migration fixtures
+## 1. Establish ownership and capture pre-migration behavior
 
-- [ ] 1.1 Inventory every active shared-retrieval config consumer and legacy `cv_analysis` path; record which settings affect Shortlisting admission, CV evidence selection, diagnostics, and fingerprints, verified by a caller map and source-backed test list.
-- [ ] 1.2 Add parity fixtures for representative shortlist assessments and generated-CV evidence under the current configuration; verify the fixture values reflect the existing runtime behavior.
-- [ ] 1.3 Add configuration-normalization tests for legacy-only, canonical-only, and conflicting mixed values; verify canonical precedence and unchanged effective settings.
+- [x] 1.1 Build a per-setting migration matrix with old/new paths, effective defaults, valid values, config sources and current precedence, runtime consumers, UI/API projection, historical-read behavior, and fingerprint participation; verify it against source callers, settings schema, policy files, and tests before any schema/default migration.
+- [x] 1.2 Compare the matrix with every synchronized OpenSpec capability; verify there is no existing owner for shared retrieval settings, ranking-settings presentation, or shortlist strategy selection, and record the ownership rationale.
+- [x] 1.3 Capture baseline Shortlisting assessments, selected CV evidence, experience-evidence behavior, selection-policy behavior, and ranking diagnostics; verify expected values against the current runtime configuration. Characterization evidence and the sequencing deviation are recorded in design.md.
+- [x] 1.4 Preserve representative pre-migration run snapshots, fingerprint values, and reusable artifacts as fixtures; verify the fixtures are consumed by the actual historical reuse lookup path.
 
-## 2. Introduce canonical shared evidence-retrieval configuration
+## 2. Finalize compatibility contracts before moving settings
 
-- [ ] 2.1 Move shared semantic-alignment, experience-evidence, and selection-policy defaults to the `evidence_retrieval` namespace and canonical policy file; verify fresh configuration loads and schema validation succeeds.
-- [ ] 2.2 Normalize supported legacy `cv_analysis` settings and policy-file values into the canonical structure before validation and execution; verify old snapshots remain readable and new snapshots use canonical keys.
-- [ ] 2.3 Normalize retrieval settings before evidence/reuse fingerprint generation; verify equivalent legacy and canonical configurations retain equivalent fingerprints and eligible reuse behavior.
+- [x] 2.1 Write a source-and-setting precedence matrix covering policy defaults, persisted settings, explicit overrides, run snapshots, old/new policy files, partial nested values, and explicit false/zero; verify existing source order is preserved and canonical-over-legacy applies only within the same source layer.
+- [x] 2.2 Record the legacy shortlist rollback owner, current state, measurable exit criteria, approval mechanism, and evidence location; verify closure alone leaves legacy modes supported and that removal requires a separate approved implementation change.
+- [x] 2.3 Specify and test settings-write handling: hidden Preference Fit Balance aliases are ignored without changing stored values or failing unrelated updates; retired settings survive unrelated writes; historical diagnostics remain readable.
 
-## 3. Migrate active retrieval callers without changing behavior
+## 3. Migrate shared configuration atomically with compatibility
 
-- [ ] 3.1 Update requirement-aware Shortlisting to consume the shared normalized retrieval contract; verify candidate assessment and admission parity fixtures pass for lexical-only and semantic-enabled modes.
-- [ ] 3.2 Update CV Generation evidence preparation and any retained historical compatibility caller to consume the same shared normalized retrieval contract; verify selected evidence and fallback diagnostics match parity fixtures.
-- [ ] 3.3 Add regression coverage for disabled semantic alignment, backend-unavailable lexical fallback, supported embedding model selection, per-channel weights, and channel-pool bounds; verify each setting changes only its specified retrieval behavior.
+- [x] 3.1 Add canonical `evidence_retrieval` defaults and policy ownership together with per-source legacy normalization; verify legacy-only values cannot be shadowed by lower-priority canonical defaults and new writes use canonical keys.
+- [x] 3.2 Test the complete precedence matrix for explicit canonical/legacy values, old/new policy files, partial objects, explicit false/zero, and conflicting sources; verify the resolved effective value matches established source priority.
+- [x] 3.3 Preserve historical snapshot defaulting and settings semantics without rewriting snapshots; verify old snapshots load using captured or historically applicable values rather than current defaults.
+- [x] 3.4 Preserve pre-migration fingerprint and reuse compatibility; verify actual lookup reuses eligible historical fixtures and rejects mismatched or unprovable identities safely.
+- [x] 3.5 Regress legacy policy overrides against flat canonical defaults and verify newly serialized run snapshots contain canonical retrieval settings only.
 
-## 4. Align Pipeline Settings with active ownership
+## 4. Migrate all active retrieval callers
 
-- [ ] 4.1 Move shared retrieval controls to the shared Evidence/Shortlisting settings group and clarify their effect on shortlist assessments and CV evidence; verify the UI renders canonical keys and saves them through the settings API.
-- [ ] 4.2 Remove editable Preference Fit Balance controls while preserving legacy reads needed by diagnostics and historical snapshots; verify writes are rejected or omitted and historical ranking artifacts still load.
-- [ ] 4.3 Keep Factor Weights read-only and label them diagnostic/reserved under the holistic-only baseline; verify the settings UI exposes no edit control and accurately describes their current effect.
-- [ ] 4.4 Keep the embedding model read-only while only one model is supported and ensure semantic-match controls are disabled when semantic alignment is off; verify UI accessibility and saved values.
+- [x] 4.1 Update requirement-aware Shortlisting to consume the shared normalized retrieval contract; verify assessment and admission parity against baseline fixtures.
+- [x] 4.2 Update CV Generation evidence preparation and any retained historical compatibility caller to consume the same normalized contract; verify selected evidence and fallback diagnostics against baseline fixtures.
+- [x] 4.3 Add setting-specific regression tests for semantic toggle/model/channel weights/pool bounds, every supported experience-evidence mode, and every supported selection-policy value; verify each setting retains its current observable effect for applicable callers.
+- [x] 4.4 Verify semantic-alignment controls can be disabled and re-enabled without clearing or changing saved model/weight values; verify retrieval uses lexical fallback while disabled or when embeddings are unavailable.
 
-## 5. Preserve compatibility and review adjacent options
+## 5. Align Pipeline Settings and diagnostics
 
-- [ ] 5.1 Keep retired CV Analysis controls hidden and ignored for execution while legacy settings remain stored; verify old values neither re-enable a deprecated stage nor block settings load.
-- [ ] 5.2 Separately audit `legacy_retrieval_v1` and `legacy_production_v1` against current rollback needs; record the rollback-window owner, exit criteria, retain/remove recommendation, and verification evidence. Keep options while rollback is supported; if the window has closed, propose removing them and aligning schema defaults with the promoted runtime config in a separate approved change.
-- [ ] 5.3 Document the canonical setting names, compatibility precedence, and criteria for removing legacy reads; verify docs match the config loader and settings API behavior.
+- [x] 5.1 Move shared retrieval controls to the shared Evidence/Shortlisting area and describe their Shortlisting and CV Generation effects; verify canonical settings load and save through the settings API.
+- [x] 5.2 Remove Preference Fit Balance from the settings surface, preserve stored values and historical diagnostics, and ignore legacy write attempts without failing unrelated valid updates; verify each behavior through API and UI round-trip tests.
+- [x] 5.3 Keep Factor Weights read-only and label them as structured-fit diagnostics that do not affect the holistic final score; verify diagnostic values remain available and no edit control is exposed.
+- [x] 5.4 Keep retired CV workflow/concurrency/reuse/preference-optimization values hidden and preserved across unrelated settings writes, ignored by active execution, and non-blocking for valid settings loads; verify legacy round trips and non-selection.
 
-## 6. Integrated verification
+## 6. Preserve and document shortlist rollback compatibility
 
-- [ ] 6.1 Run focused config, evidence-retrieval, Shortlisting, CV Generation, settings API, and frontend tests; verify all relevant test suites pass.
-- [ ] 6.2 Verify the OpenSpec change against the implementation and validate the change artifacts; record any remaining legacy compatibility limitation explicitly.
+- [x] 6.1 Keep `legacy_retrieval_v1` and `legacy_production_v1` selectable with current behavior throughout this change; verify the promoted runtime strategy and policy remain the active defaults.
+- [x] 6.2 Document the rollback audit outcome and removal criteria; if the window is closed, create a separate approved removal proposal rather than disabling options in this change.
+
+## 7. Integrated verification
+
+- [x] 7.1 Run focused config, historical snapshot/reuse, evidence-retrieval, Shortlisting, CV Generation, settings API, and frontend tests; verify migration parity and compatibility assertions pass.
+- [x] 7.2 Validate all OpenSpec deltas and check each requirement against its owning capability and acceptance tests; record unresolved compatibility limits explicitly.

@@ -27,9 +27,11 @@ from typing import Any, Callable
 from fitcv.persistence import get_local_sqlite_path, sqlite_connection
 from fitcv_cp.backend_runtime import get_backend_runtime
 from fitcv_cp.settings_schema import (
+    RETIRED_SETTINGS_KEYS,
     canonical_settings_key,
     coerce_value,
     editable_settings_keys,
+    legacy_aliases_for_canonical_key,
     merge_and_validate_settings,
 )
 from fitcv_cp.retry_policy import (
@@ -200,6 +202,10 @@ def _decode_active_settings_rows(
     for _, row in ordered_rows:
         original_key = str(row["setting_key"])
         canonical_key = canonical_settings_key(original_key)
+        if canonical_key in RETIRED_SETTINGS_KEYS:
+            # Preserve retired rows in SQLite across unrelated reads/writes while
+            # excluding them from active execution and reuse decisions.
+            continue
         if canonical_key in seen_valid:
             continue
         raw_value_json = str(row["setting_value_json"])
@@ -317,9 +323,14 @@ def mutate_settings_atomically(
                     current_settings=candidate_overrides,
                 )
                 if canonical_resets:
+                    keys_to_delete = {
+                        key
+                        for reset_key in canonical_resets
+                        for key in (reset_key, *legacy_aliases_for_canonical_key(reset_key))
+                    }
                     conn.executemany(
                         "DELETE FROM pipeline_settings WHERE setting_key = ?",
-                        [(key,) for key in canonical_resets],
+                        [(key,) for key in sorted(keys_to_delete)],
                     )
                 now = datetime.datetime.now(datetime.timezone.utc).isoformat()
                 rows = [

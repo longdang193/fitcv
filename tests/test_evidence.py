@@ -925,6 +925,11 @@ def test_strict_experience_policy_distinguishes_project_and_employment_sources()
         descriptor,
         {"cv_analysis": {"experience_evidence_mode": "strict"}},
     )
+    canonical_project_assessment = evidence_module._assess_requirement_support(
+        project_item,
+        descriptor,
+        {"evidence_retrieval": {"experience_evidence_mode": "strict"}},
+    )
     employment_assessment = evidence_module._assess_requirement_support(
         employment_item,
         descriptor,
@@ -933,6 +938,7 @@ def test_strict_experience_policy_distinguishes_project_and_employment_sources()
 
     assert project_assessment["professional_evidence_required"] is True
     assert project_assessment["qualified_support"] is False
+    assert canonical_project_assessment == project_assessment
     assert employment_assessment["professional_evidence_required"] is False
     assert employment_assessment["qualified_support"] is True
 
@@ -1580,6 +1586,36 @@ def test_retrieve_evidence_bundle_returns_bounded_final_top_k_with_selection_rea
         assert item["selection_reasons"]
         assert item["matched_channels"]
         assert item["selection_score"] >= 0.0
+
+
+def test_canonical_retrieval_settings_preserve_selected_cv_evidence() -> None:
+    profile = _cached_evidence_profile(
+        _cached_evidence_item("ev-python", ["Python"], "Built Python data pipelines"),
+        _cached_evidence_item("ev-sql", ["SQL"], "Built SQL reporting"),
+    )
+    job = {"required_skills": ["Python"], "responsibilities": ["Build data pipelines"]}
+    selection_policy = {
+        "channel_weights": {channel: (1.0 if channel == "required_skill_support" else 0.0) for channel in evidence_module.RETRIEVAL_CHANNELS},
+        "requirement_gain_weight": 0.0,
+        "quotas": {"project_entry_top_k": 1},
+    }
+    semantic_alignment = {"enabled": False, "channel_pool_size": 2}
+    legacy = retrieve_evidence_bundle(
+        profile,
+        job,
+        top_k=1,
+        config={"cv_analysis": {"semantic_alignment": semantic_alignment, "selection_policy": selection_policy}},
+    )
+    canonical = retrieve_evidence_bundle(
+        profile,
+        job,
+        top_k=1,
+        config={"evidence_retrieval": {"semantic_alignment": semantic_alignment, "selection_policy": selection_policy}},
+    )
+
+    assert canonical["selected_evidence_ids"] == legacy["selected_evidence_ids"]
+    assert canonical["selected_evidence"] == legacy["selected_evidence"]
+    assert canonical["selection_policy"] == legacy["selection_policy"]
 
 
 def test_retrieve_evidence_bundle_does_not_fill_top_k_without_marginal_gain() -> None:
@@ -2460,6 +2496,213 @@ def test_semantic_alignment_model_matches_public_settings_dict_partial_config() 
     assert settings["channel_pool_size"] == 6
     assert settings["required_skill_semantic_weight"] == 0.45
     assert settings["required_skill_lexical_weight"] == 0.70
+
+
+def test_pre_migration_run_snapshot_retains_its_retrieval_contract_fingerprint() -> None:
+    # Captured before evidence_retrieval became the canonical settings owner.
+    snapshot = {
+        "pipeline": {"evidence_top_k": 6},
+        "cv_analysis": {
+            "experience_evidence_mode": "strict",
+            "semantic_alignment": {
+                "enabled": False,
+                "model": "text-embedding-005",
+                "required_skill_lexical_weight": 0.7,
+                "required_skill_semantic_weight": 0.3,
+                "channel_pool_size": 4,
+            },
+            "selection_policy": {
+                "requirement_gain_weight": 0.0,
+                "quotas": {"experience_entry_top_k": 1},
+            },
+        },
+    }
+
+    contract = evidence_module.build_cv_analysis_contract_fingerprint(snapshot)
+
+    assert contract["fingerprint"] == "e4033e383bf3fe6706b7148621f7b4d0c4a13046363c67802987bdc5292da9e8"
+    assert contract["payload"]["experience_evidence_mode"] == "strict"
+    assert contract["payload"]["semantic_alignment"]["enabled"] is False
+    assert contract["payload"]["selection_policy"]["requirement_gain_weight"] == 0.0
+
+
+def test_canonical_retrieval_settings_preserve_pre_migration_contract_identity() -> None:
+    legacy_snapshot = {
+        "pipeline": {"evidence_top_k": 6},
+        "cv_analysis": {
+            "experience_evidence_mode": "strict",
+            "semantic_alignment": {
+                "enabled": False,
+                "model": "text-embedding-005",
+                "required_skill_lexical_weight": 0.7,
+                "required_skill_semantic_weight": 0.3,
+                "channel_pool_size": 4,
+            },
+            "selection_policy": {
+                "requirement_gain_weight": 0.0,
+                "quotas": {"experience_entry_top_k": 1},
+            },
+        },
+    }
+    canonical_snapshot = {
+        "pipeline": {"evidence_top_k": 6},
+        "evidence_retrieval": {
+            "experience_evidence_mode": "strict",
+            "semantic_alignment": {
+                "enabled": False,
+                "model": "text-embedding-005",
+                "required_skill_lexical_weight": 0.7,
+                "required_skill_semantic_weight": 0.3,
+                "channel_pool_size": 4,
+            },
+            "selection_policy": {
+                "requirement_gain_weight": 0.0,
+                "quotas": {"experience_entry_top_k": 1},
+            },
+        },
+    }
+
+    legacy_contract = evidence_module.build_cv_analysis_contract_fingerprint(legacy_snapshot)
+    canonical_contract = evidence_module.build_cv_analysis_contract_fingerprint(canonical_snapshot)
+
+    assert canonical_contract == legacy_contract
+
+
+def test_legacy_and_canonical_retrieval_settings_resolve_identically() -> None:
+    legacy = {
+        "cv_analysis": {
+            "experience_evidence_mode": "strict",
+            "semantic_alignment": {"enabled": False, "channel_pool_size": 0},
+            "selection_policy": {"requirement_gain_weight": 0.0, "quotas": {"project_entry_top_k": 3}},
+        }
+    }
+    canonical = {
+        "evidence_retrieval": {
+            "experience_evidence_mode": "strict",
+            "semantic_alignment": {"enabled": False, "channel_pool_size": 0},
+            "selection_policy": {"requirement_gain_weight": 0.0, "quotas": {"project_entry_top_k": 3}},
+        }
+    }
+
+    assert evidence_module.resolve_experience_evidence_mode(canonical) == "strict"
+    assert evidence_module.resolve_experience_evidence_mode(canonical) == evidence_module.resolve_experience_evidence_mode(legacy)
+    assert evidence_module._semantic_alignment_settings(canonical) == evidence_module._semantic_alignment_settings(legacy)
+    assert evidence_module._cv_analysis_policy_settings(canonical) == evidence_module._cv_analysis_policy_settings(legacy)
+
+
+def test_pre_migration_cv_analysis_snapshot_is_reused_by_real_analysis_lookup() -> None:
+    from fitcv import agentic_cv_analysis
+
+    profile = {
+        "name": "Historical Candidate",
+        "skills": [{"name": "Python"}],
+        "experiences": [],
+        "projects": [],
+        "years_experience": 4,
+        "_runtime_compatibility": {
+            "managed_candidate_profile_provenance": True,
+            "candidate_profile_id": "candidate-historical",
+            "candidate_profile_revision": "4",
+            "candidate_profile_checksum": "profile-historical",
+        },
+    }
+    job = {
+        "job_url": "https://example.test/historical-analysis",
+        "title": "Data Analyst",
+        "baseline_fit": 0.9,
+        "baseline_fit_label": "strong",
+        "required_skills": ["Python"],
+        "preferred_skills": [],
+        "responsibilities": [],
+        "raw_job_fingerprint": "job-historical",
+    }
+    legacy_config = {
+        "pipeline": {"evidence_top_k": 3},
+        "ranking_policy": {"fit_label_thresholds": {"strong": 0.7, "stretch": 0.4}},
+        "cv_analysis": {
+            "experience_evidence_mode": "strict",
+            "semantic_alignment": {"enabled": False, "channel_pool_size": 0},
+            "selection_policy": {"requirement_gain_weight": 0.0},
+        },
+    }
+    current_config = {
+        "pipeline": {"evidence_top_k": 3},
+        "ranking_policy": {"fit_label_thresholds": {"strong": 0.7, "stretch": 0.4}},
+        "evidence_retrieval": {
+            "experience_evidence_mode": "strict",
+            "semantic_alignment": {"enabled": False, "channel_pool_size": 0},
+            "selection_policy": {"requirement_gain_weight": 0.0},
+        },
+    }
+    from fitcv.candidate import converge_candidate_profile_for_runtime
+
+    profile = converge_candidate_profile_for_runtime(profile)
+    historical_fp = evidence_module.build_cv_analysis_input_fingerprint(profile, job, legacy_config)
+    historical_components = agentic_cv_analysis._build_analysis_input_components(
+        historical_fp["payload"], legacy_config
+    )
+    historical_record = {
+        "raw_job_fingerprint": "job-historical",
+        "job_url": job["job_url"],
+        "job_title": job["title"],
+        "status": "ready_for_generation",
+        "analysis_input_fingerprint": historical_fp["fingerprint"],
+        "analysis_input_components": historical_components,
+        "analysis_reuse_status": "fresh_compute",
+        "reuse_decision": {"decision": "fresh_compute"},
+        "ranking_fit_label": "strong",
+        "fit_classification": "strong",
+        "decision_chain": {},
+        "job_snapshot": dict(job),
+        "evidence_payload": [{"evidence_id": "historical-ev-1", "evidence_type": "experience_entry"}],
+        "evidence_used": [{"evidence_type": "experience_entry"}],
+        "evidence_selection_summary": {"selected_evidence_count": 1, "fallback_used": False},
+        "gap_summary": {"matched": ["Python"], "missing": []},
+        "requirement_coverage": [],
+        "section_confidence_hints": {},
+        "do_not_claim": [],
+        "outcome_reason": None,
+        "error": None,
+        "cv_analysis_trace": {"step_id": "cv_analysis"},
+    }
+
+    with patch("fitcv.agentic_cv_analysis.retrieve_evidence_bundle") as retrieve:
+        result = agentic_cv_analysis.analyze_ranked_job(
+            job,
+            profile,
+            current_config,
+            reusable_record=historical_record,
+        )
+
+    assert result["analysis_reuse_status"] == "reused_exact_match", result["reuse_decision"]
+    assert result["reuse_decision"]["reason_code"] == "exact_fingerprint_match"
+    assert result["evidence_payload"] == historical_record["evidence_payload"]
+    retrieve.assert_not_called()
+
+    changed_config = {
+        **current_config,
+        "evidence_retrieval": {
+            **current_config["evidence_retrieval"],
+            "selection_policy": {"requirement_gain_weight": 0.5},
+        },
+    }
+    with patch(
+        "fitcv.agentic_cv_analysis.retrieve_evidence_bundle",
+        return_value={"selected_evidence": []},
+    ) as retrieve, patch(
+        "fitcv.agentic_cv_analysis.compute_gap",
+        return_value={"matched": ["Python"], "missing": []},
+    ):
+        recomputed = agentic_cv_analysis.analyze_ranked_job(
+            job,
+            profile,
+            changed_config,
+            reusable_record=historical_record,
+        )
+
+    assert recomputed["analysis_reuse_status"] == "fresh_compute"
+    assert recomputed["reuse_decision"]["reason_code"] == "analysis_input_fingerprint_mismatch"
+    retrieve.assert_called_once()
 
 
 # ── store_evidence_selection ───────────────────────────────────────────────────

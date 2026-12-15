@@ -8242,11 +8242,92 @@ def append_process_event(
     conn: sqlite3.Connection | None = None,
     raise_on_conflict: bool = False,
 ) -> dict[str, str]:
+    def apply_active_stage_event(conn: sqlite3.Connection) -> None:
+        if event.process_type != "pipeline":
+            return
+        payload = _decode_json_or_none(event.payload_json)
+        if not isinstance(payload, dict):
+            return
+        stage_id: str | None = None
+        event_total = 0
+        if event.operation == "layer4_cv_generation_started":
+            artifact_refs = payload.get("artifact_refs")
+            input_snapshot = payload.get("input_snapshot")
+            if (
+                payload.get("event_name") != "cv_generation_started"
+                or not isinstance(artifact_refs, dict)
+                or str(artifact_refs.get("stage_id") or "") != "cv_generation"
+                or not isinstance(input_snapshot, dict)
+            ):
+                return
+            stage_id = "cv-generation"
+            try:
+                event_total = int(input_snapshot.get("generation_total") or 0)
+            except (TypeError, ValueError):
+                event_total = 0
+        elif event.operation == "enrich_heartbeat":
+            if str(payload.get("phase") or "").strip().lower() not in {
+                "work_start", "batch_start", "work_progress", "batch_progress"
+            }:
+                return
+            stage_id = "enrichment"
+            try:
+                event_total = int(payload.get("fresh_jobs_total") or 0)
+            except (TypeError, ValueError):
+                event_total = 0
+        else:
+            return
+
+        row = conn.execute(
+            """SELECT p.backend_status, s.status, s.progress_completed, s.progress_total,
+                      s.started_at, s.finished_at
+               FROM pipeline_runs p
+               JOIN run_stage_executions s ON s.run_id=p.run_id
+               WHERE p.run_id=? AND s.stage_id=?""",
+            (event.process_id, stage_id),
+        ).fetchone()
+        if row is None or str(row[0]) not in {"queued", "running", "cancelling"}:
+            return
+        stage_status = str(row[1])
+        if stage_status not in {"pending", "skipped", "running"}:
+            return
+
+        recorded_at = event.recorded_at.isoformat()
+        next_completed = 0 if stage_status == "skipped" else int(row[2] or 0)
+        next_total = event_total if event_total > 0 else int(row[3] or 0)
+        next_started_at = recorded_at if stage_status == "skipped" else str(row[4] or recorded_at)
+        next_finished_at = None if stage_status == "skipped" else row[5]
+        if (
+            stage_status == "running"
+            and next_completed == int(row[2] or 0)
+            and next_total == int(row[3] or 0)
+            and next_started_at == row[4]
+            and next_finished_at == row[5]
+        ):
+            return
+        conn.execute(
+            """UPDATE run_stage_executions
+               SET status='running', progress_completed=?, progress_total=?,
+                   started_at=?, finished_at=?, row_revision=row_revision+1
+               WHERE run_id=? AND stage_id=?
+                 AND status IN ('pending', 'skipped', 'running')""",
+            (
+                next_completed,
+                next_total,
+                next_started_at,
+                next_finished_at,
+                event.process_id,
+                stage_id,
+            ),
+        )
+
     if conn is not None:
         _require_process_event_tables(conn)
         disposition = _insert_process_event(
             conn, event, delivery_sinks=delivery_sinks, raise_on_conflict=raise_on_conflict
         )
+        if disposition == "inserted":
+            apply_active_stage_event(conn)
         return {
             "persistence_status": "persisted" if disposition != "conflict" else "failed",
             "degradation_reason": "none" if disposition != "conflict" else "event_fingerprint_conflict",
@@ -8263,6 +8344,8 @@ def append_process_event(
                 delivery_sinks=delivery_sinks,
                 raise_on_conflict=raise_on_conflict,
             )
+            if disposition == "inserted":
+                apply_active_stage_event(local_conn)
             local_conn.commit()
     except Exception as exc:
         logger.warning(

@@ -114,7 +114,7 @@ def test_local_settings_prunes_retired_runtime_rows(tmp_path, monkeypatch):
     assert rows == []
 
 
-def test_local_settings_prunes_retired_cv_workflow_selectors(tmp_path, monkeypatch):
+def test_local_settings_preserves_retired_cv_workflow_selectors(tmp_path, monkeypatch):
     sqlite_path = tmp_path / "settings.sqlite3"
     monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(sqlite_path))
     ss.save_setting("cv.workflow.max_rounds", 4, updated_by="local")
@@ -135,10 +135,13 @@ def test_local_settings_prunes_retired_cv_workflow_selectors(tmp_path, monkeypat
     assert not set(retired_keys) & active.keys()
     with sqlite3.connect(sqlite_path) as conn:
         rows = conn.execute(
-            "SELECT setting_key FROM pipeline_settings WHERE setting_key IN (?, ?)",
+            "SELECT setting_key, setting_value_json FROM pipeline_settings WHERE setting_key IN (?, ?) ORDER BY setting_key",
             retired_keys,
         ).fetchall()
-    assert rows == []
+    assert rows == [
+        ("cv.workflow.enabled", "false"),
+        ("cv.workflow.mode", '"incumbent"'),
+    ]
 
 
 def test_local_settings_read_surfaces_disk_io_error_without_rotating_database_family(

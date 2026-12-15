@@ -4153,6 +4153,34 @@ def test_trigger_runtime_envelope_snapshots_system_retry_resource(
     assert effective["runtime_inputs"]["system_settings_snapshot"] == system_snapshot
 
 
+def test_trigger_runtime_envelope_serializes_retrieval_settings_canonically() -> None:
+    from fitcv_cp import app as app_module
+
+    effective = app_module._apply_trigger_runtime_envelope(
+        {
+            "cv_analysis": {
+                "experience_evidence_mode": "strict",
+                "semantic_alignment": {"enabled": False},
+                "diagnostics": {"full_stage_traces": True},
+            },
+            "evidence_retrieval": {
+                "experience_evidence_mode": "strict",
+                "semantic_alignment": {"enabled": False},
+            },
+        },
+        jobs_input_source=None,
+        jobs_input_json=None,
+        jobs_input_manifest_json=None,
+        candidate_profile_source=None,
+        candidate_profile_json=None,
+        run_mode="run_all",
+    )
+
+    assert effective["evidence_retrieval"]["experience_evidence_mode"] == "strict"
+    assert effective["evidence_retrieval"]["semantic_alignment"]["enabled"] is False
+    assert effective["cv_analysis"] == {"diagnostics": {"full_stage_traces": True}}
+
+
 def test_post_runs_queue_failure_terminalizes_existing_run(tmp_path) -> None:
     jobs_file = tmp_path / "jobs.json"
     jobs_file.write_text(json.dumps([_valid_fitcv_job(jobUrl="http://a.com", job_url="http://a.com")]), encoding="utf-8")
@@ -7342,6 +7370,92 @@ def test_post_runs_with_config_overrides(tmp_path):
     effective_config = json.loads(insert_run.call_args.args[0].effective_settings_json)
     assert effective_config["cv"]["workflow"]["max_rounds"] == 4
     assert effective_config["pipeline"]["final_top_n"] == 5
+
+
+def test_post_runs_normalizes_retrieval_sources_before_precedence_merge(tmp_path):
+    jobs_file = tmp_path / "jobs.json"
+    jobs_file.write_text(
+        json.dumps([_valid_fitcv_job(jobUrl="http://a.com", job_url="http://a.com")]),
+        encoding="utf-8",
+    )
+    profile_path = tmp_path / "profile.yaml"
+    profile_path.write_text(_minimal_valid_profile_yaml(), encoding="utf-8")
+    captured = {}
+
+    with patch("fitcv_cp.app.insert_run", side_effect=lambda run, *args, **kwargs: captured.setdefault("run", run)), \
+         patch("fitcv_cp.app.submit_run", return_value=RunSubmission(run_id="run-123", queue_job_id="q", backend_run_id="q", backend="default_queue")), \
+         patch("fitcv_cp.app.update_run_queue_job_id"), \
+         patch("fitcv_cp.app.load_active_settings", return_value={
+             "evidence_retrieval.semantic_alignment.enabled": False,
+             "cv_analysis.semantic_alignment.enabled": True,
+             "cv_analysis.semantic_alignment.required_skill_lexical_weight": 1.0,
+             "cv_analysis.semantic_alignment.required_skill_semantic_weight": 0.0,
+         }), \
+         patch("fitcv_cp.app.load_config", return_value={
+             "gcp_project": "p",
+             "pipeline": {"final_top_n": 10},
+             "paths": {"candidate_profile": str(profile_path)},
+             "evidence_retrieval": {
+                 "semantic_alignment": {
+                     "enabled": True,
+                     "channel_pool_size": 4,
+                     "required_skill_lexical_weight": 0.6,
+                     "required_skill_semantic_weight": 0.4,
+                 },
+             },
+         }):
+        response = TestClient(_app()).post(
+            "/runs",
+            json={
+                "jobs_path": str(jobs_file),
+                "config_overrides": {
+                    "cv_analysis.semantic_alignment.enabled": True,
+                },
+            },
+        )
+
+    assert response.status_code == 201, response.text
+    effective = json.loads(captured["run"].effective_settings_json)
+    retrieval = effective["evidence_retrieval"]
+    assert retrieval["semantic_alignment"]["enabled"] is True
+    assert retrieval["semantic_alignment"]["channel_pool_size"] == 4
+    assert retrieval["semantic_alignment"]["required_skill_lexical_weight"] == 1.0
+    assert retrieval["semantic_alignment"]["required_skill_semantic_weight"] == 0.0
+
+
+def test_post_runs_canonical_retrieval_override_wins_its_legacy_alias(tmp_path):
+    jobs_file = tmp_path / "jobs.json"
+    jobs_file.write_text(
+        json.dumps([_valid_fitcv_job(jobUrl="http://a.com", job_url="http://a.com")]),
+        encoding="utf-8",
+    )
+    profile_path = tmp_path / "profile.yaml"
+    profile_path.write_text(_minimal_valid_profile_yaml(), encoding="utf-8")
+    captured = {}
+
+    with patch("fitcv_cp.app.insert_run", side_effect=lambda run, *args, **kwargs: captured.setdefault("run", run)), \
+         patch("fitcv_cp.app.submit_run", return_value=RunSubmission(run_id="run-123", queue_job_id="q", backend_run_id="q", backend="default_queue")), \
+         patch("fitcv_cp.app.update_run_queue_job_id"), \
+         patch("fitcv_cp.app.load_active_settings", return_value={}), \
+         patch("fitcv_cp.app.load_config", return_value={
+             "gcp_project": "p",
+             "pipeline": {"final_top_n": 10},
+             "paths": {"candidate_profile": str(profile_path)},
+         }):
+        response = TestClient(_app()).post(
+            "/runs",
+            json={
+                "jobs_path": str(jobs_file),
+                "config_overrides": {
+                    "evidence_retrieval.semantic_alignment.enabled": False,
+                    "cv_analysis.semantic_alignment.enabled": True,
+                },
+            },
+        )
+
+    assert response.status_code == 201, response.text
+    effective = json.loads(captured["run"].effective_settings_json)
+    assert effective["evidence_retrieval"]["semantic_alignment"]["enabled"] is False
 
 
 def test_post_runs_rejects_invalid_config_overrides():
@@ -13966,21 +14080,20 @@ _VALID_WEIGHTS = {
 
 
 def test_grouped_save_valid_ranking_weights_redirects():
-    """Valid 6-weight form POST → 303 redirect; save_settings_group called."""
+    """Factor Weights are read-only; grouped form POST returns 422 without saving."""
     with patch("fitcv_cp.app.save_settings_group") as mock_group_save, \
          patch("fitcv_cp.app.load_active_settings", return_value={}):
         resp = TestClient(_app(), follow_redirects=False).post(
             "/admin/settings/group/ranking-weights",
             data=_VALID_WEIGHTS,
         )
-    assert resp.status_code == 303
-    mock_group_save.assert_called_once()
-    saved_keys = set(mock_group_save.call_args[0][0].keys())
-    assert saved_keys == set(_VALID_WEIGHTS.keys())
+    assert resp.status_code == 422
+    assert "read-only" in resp.text.lower()
+    mock_group_save.assert_not_called()
 
 
 def test_grouped_save_weights_dont_sum_to_one_returns_422():
-    """Weights summing to 0.9 → 422; no write."""
+    """Factor Weights are read-only regardless of weight sum; 422 without write."""
     bad_weights = dict(_VALID_WEIGHTS)
     bad_weights["ranking_policy.structured_factor_weights.must_have_match"] = "0.20"
     with patch("fitcv_cp.app.save_settings_group") as mock_group_save, \
@@ -13990,19 +14103,38 @@ def test_grouped_save_weights_dont_sum_to_one_returns_422():
             data=bad_weights,
         )
     assert resp.status_code == 422
+    assert "read-only" in resp.text.lower()
     mock_group_save.assert_not_called()
 
 
 def test_grouped_save_weights_error_is_rendered_in_compatibility_response():
+    """Read-only Factor Weights error is rendered in compatibility HTML response without saving."""
     bad_weights = dict(_VALID_WEIGHTS)
     bad_weights["ranking_policy.structured_factor_weights.must_have_match"] = "0.20"
-    with patch("fitcv_cp.app.load_active_settings", return_value={}):
+    with patch("fitcv_cp.app.save_settings_group") as mock_group_save, \
+         patch("fitcv_cp.app.load_active_settings", return_value={}):
         resp = TestClient(_app()).post(
             "/admin/settings/group/ranking-weights",
             data=bad_weights,
         )
     assert resp.status_code == 422
-    assert "sum to 1.0" in resp.text
+    assert "Factor Weights are read-only" in resp.text
+    mock_group_save.assert_not_called()
+
+
+def test_grouped_save_ranking_weights_rejects_hidden_deprecated_before_read_only():
+    """Hidden deprecated keys are rejected before read-only group handling."""
+    payload = dict(_VALID_WEIGHTS)
+    payload["cv_generation_model"] = "cx/gpt-5.4-mini"
+    with patch("fitcv_cp.app.save_settings_group") as mock_group_save, \
+         patch("fitcv_cp.app.load_active_settings", return_value={}):
+        resp = TestClient(_app()).post(
+            "/admin/settings/group/ranking-weights",
+            data=payload,
+        )
+    assert resp.status_code == 422
+    assert "Hidden deprecated settings are not writable" in resp.text
+    mock_group_save.assert_not_called()
 
 
 def test_grouped_save_fit_label_thresholds_valid():
@@ -14307,7 +14439,7 @@ def test_post_settings_section_agentic_enablement_valid_redirects() -> None:
 
     assert resp.status_code == 303
     assert "cv.agentic_late_stage.enabled" not in captured["values"]
-    assert captured["values"]["cv_analysis.semantic_alignment.enabled"] is True
+    assert captured["values"]["evidence_retrieval.semantic_alignment.enabled"] is True
 
 
 def test_post_settings_section_agentic_reuse_valid_redirects() -> None:
@@ -14345,8 +14477,8 @@ def test_post_settings_section_agentic_advanced_omits_metadata_only_input() -> N
         )
 
     assert resp.status_code == 303
-    assert "cv_analysis.semantic_alignment.model" not in captured["values"]
-    assert "cv_analysis.semantic_alignment.role_semantic_weight" in captured["values"]
+    assert "evidence_retrieval.semantic_alignment.model" not in captured["values"]
+    assert "evidence_retrieval.semantic_alignment.role_semantic_weight" in captured["values"]
 
 
 def test_post_settings_section_agentic_automation_uses_canonical_synonym_keys() -> None:
@@ -18333,7 +18465,7 @@ def test_grouped_save_cv_generation_valid_redirects():
 
 
 def test_grouped_save_cv_generation_rejects_empty_model():
-    """Empty cv_generation_model → 422 (handled by cv-preset group)."""
+    """Empty cv_generation_model → 422 with hidden-setting message (handled by cv-preset group)."""
     with patch("fitcv_cp.app.save_settings_group") as mock_save, \
          patch("fitcv_cp.app.load_active_settings", return_value={}):
         resp = TestClient(_app()).post(
@@ -18344,6 +18476,7 @@ def test_grouped_save_cv_generation_rejects_empty_model():
             },
         )
     assert resp.status_code == 422
+    assert "Hidden deprecated settings are not writable" in resp.text
     mock_save.assert_not_called()
 
 
@@ -21454,3 +21587,206 @@ def test_local_accepted_upload_is_visible_in_runs_and_run_detail(
     profile_snapshot = json.loads(persisted.candidate_profile_json)
     assert profile_snapshot["_runtime_compatibility"]["candidate_profile_id"] == profile_id
     assert json.loads(persisted.jobs_input_json)[0]["title"] == "Accepted Test Job"
+
+
+def test_pipeline_settings_retired_rows_and_preference_fit_preservation_round_trip() -> None:
+    from fitcv_cp import settings_store
+
+    app = _app()
+    sqlite_path = Path(os.environ["FITCV_CP_SQLITE_PATH"])
+    settings_store.save_setting("pipeline.final_top_n", 10, updated_by="admin")
+    with sqlite3.connect(sqlite_path) as conn:
+        conn.executemany(
+            "INSERT INTO pipeline_settings (setting_key, setting_value_json, updated_by, updated_at) VALUES (?, ?, ?, ?)",
+            [
+                ("cv.workflow.enabled", json.dumps(False), "legacy", "2026-01-01T00:00:00+00:00"),
+                ("cv.workflow.mode", json.dumps("incumbent"), "legacy", "2026-01-01T00:00:00+00:00"),
+                ("stage_runtime.cv_analysis.concurrency", json.dumps(3), "legacy", "2026-01-01T00:00:00+00:00"),
+                ("reuse.cv_analysis.enabled", json.dumps(False), "legacy", "2026-01-01T00:00:00+00:00"),
+                ("preference_optimization.ranking_mode", json.dumps("personalized"), "legacy", "2026-01-01T00:00:00+00:00"),
+                ("ranking_policy.declared_preference_component_weights.domain", json.dumps(0.6), "legacy", "2026-01-01T00:00:00+00:00"),
+                ("ranking_policy.declared_preference_component_weights.role_family", json.dumps(0.25), "legacy", "2026-01-01T00:00:00+00:00"),
+                ("ranking_policy.declared_preference_component_weights.work_mode", json.dumps(0.15), "legacy", "2026-01-01T00:00:00+00:00"),
+            ],
+        )
+        conn.commit()
+
+    client = TestClient(app)
+    initial = client.get("/settings/pipeline")
+    assert initial.status_code == 200
+    payload = initial.json()["data"]
+    assert "ranking_policy.declared_preference_component_weights.domain" not in payload["values"]
+    assert "cv.workflow.mode" not in payload["values"]
+    assert "evidence_retrieval.semantic_alignment.enabled" in payload["values"]
+    assert "evidence_retrieval.semantic_alignment.channel_pool_size" in payload["values"]
+
+    mixed_patch = client.patch(
+        "/settings/pipeline",
+        json={
+            "changes": {
+                "ranking_policy.declared_preference_component_weights.domain": 0.9,
+                "pipeline.final_top_n": 12,
+            },
+            "expected_revision": payload["revision"],
+        },
+    )
+    assert mixed_patch.status_code == 200, mixed_patch.text
+    assert mixed_patch.json()["data"]["values"]["pipeline.final_top_n"] == 12
+
+    with sqlite3.connect(sqlite_path) as conn:
+        stored = {
+            row[0]: json.loads(row[1])
+            for row in conn.execute("SELECT setting_key, setting_value_json FROM pipeline_settings").fetchall()
+        }
+    assert stored["pipeline.final_top_n"] == 12
+    assert stored["cv.workflow.enabled"] is False
+    assert stored["cv.workflow.mode"] == "incumbent"
+    assert stored["stage_runtime.cv_analysis.concurrency"] == 3
+    assert stored["reuse.cv_analysis.enabled"] is False
+    assert stored["preference_optimization.ranking_mode"] == "personalized"
+    assert stored["ranking_policy.declared_preference_component_weights.domain"] == 0.6
+    assert stored["ranking_policy.declared_preference_component_weights.role_family"] == 0.25
+    assert stored["ranking_policy.declared_preference_component_weights.work_mode"] == 0.15
+
+
+def test_factor_weights_are_read_only_across_pipeline_and_admin_routes() -> None:
+    client = TestClient(_app())
+    patch_resp = client.patch(
+        "/settings/pipeline",
+        json={
+            "changes": {
+                "ranking_policy.structured_factor_weights.must_have_match": 0.5,
+                "ranking_policy.structured_factor_weights.title_relevance": 0.1,
+                "ranking_policy.structured_factor_weights.seniority_fit": 0.1,
+                "ranking_policy.structured_factor_weights.declared_preference_fit": 0.1,
+                "ranking_policy.structured_factor_weights.location_fit": 0.1,
+                "ranking_policy.structured_factor_weights.language_fit": 0.1,
+            }
+        },
+    )
+    assert patch_resp.status_code == 422
+    assert patch_resp.json()["error"]["field_errors"][0]["code"] == "read_only"
+
+    group_resp = client.post(
+        "/admin/settings/group/ranking-weights",
+        data=_VALID_WEIGHTS,
+    )
+    assert group_resp.status_code == 422
+
+
+def test_historical_ranking_diagnostics_and_legacy_snapshot_remain_readable(
+    tmp_path: Path,
+) -> None:
+    app = _app()
+    historical_effective_settings = {
+        "cv_analysis": {
+            "experience_evidence_mode": "strict",
+            "semantic_alignment": {"enabled": True, "model": "text-embedding-005", "channel_pool_size": 4},
+        },
+        "ranking_policy": {
+            "structured_factor_weights": {
+                "must_have_match": 0.30,
+                "title_relevance": 0.20,
+                "seniority_fit": 0.15,
+                "declared_preference_fit": 0.15,
+                "location_fit": 0.10,
+                "language_fit": 0.10,
+            },
+            "declared_preference_component_weights": {
+                "domain": 0.50,
+                "role_family": 0.30,
+                "work_mode": 0.20,
+            },
+        },
+    }
+    historical_stage_artifacts = {
+        "ranking": {
+            "stage_id": "ranking",
+            "status": "succeeded",
+            "outputs_sample": [
+                {
+                    "job_url": "https://example.com/job/1",
+                    "ai_score": 0.88,
+                    "baseline_fit": 0.88,
+                    "structured_fit": 0.74,
+                    "declared_preference_fit": 0.65,
+                }
+            ],
+        }
+    }
+    now = datetime.datetime.now(datetime.timezone.utc)
+    run = PipelineRun(
+        run_id="hist-diag-1",
+        status=RunStatus.SUCCEEDED,
+        triggered_by="admin",
+        trigger_source="web",
+        created_at=now,
+        started_at=now,
+        finished_at=now,
+        jobs_path=str(tmp_path / "jobs.json"),
+        config_path=str(tmp_path / "config.yaml"),
+        effective_settings_json=json.dumps(historical_effective_settings),
+        settings_used_json=json.dumps(historical_effective_settings),
+        stage_transition_artifacts_json=json.dumps(historical_stage_artifacts),
+    )
+    sqlite_store.insert_run(run)
+
+    client = TestClient(app)
+    settings_used_resp = client.get("/admin/runs/hist-diag-1/settings-used.json")
+    assert settings_used_resp.status_code == 200
+    used_json = settings_used_resp.json()
+    assert used_json["ranking_policy"]["declared_preference_component_weights"]["domain"] == 0.5
+    assert used_json["ranking_policy"]["structured_factor_weights"]["must_have_match"] == 0.3
+
+    artifacts_resp = client.get("/admin/runs/hist-diag-1/stage-artifacts.json")
+    assert artifacts_resp.status_code == 200
+    assert artifacts_resp.json()["ranking"]["outputs_sample"][0]["declared_preference_fit"] == 0.65
+
+
+def test_disabling_semantic_alignment_preserves_persisted_weights_and_model() -> None:
+    app = _app()
+    client = TestClient(app)
+    initial = client.get("/settings/pipeline").json()["data"]
+    enable_resp = client.patch(
+        "/settings/pipeline",
+        json={
+            "changes": {
+                "evidence_retrieval.semantic_alignment.enabled": True,
+                "evidence_retrieval.semantic_alignment.required_skill_lexical_weight": 0.65,
+                "evidence_retrieval.semantic_alignment.required_skill_semantic_weight": 0.35,
+            },
+            "expected_revision": initial["revision"],
+        },
+    )
+    assert enable_resp.status_code == 200, enable_resp.text
+    disable_resp = client.patch(
+        "/settings/pipeline",
+        json={
+            "changes": {
+                "evidence_retrieval.semantic_alignment.enabled": False,
+            },
+            "expected_revision": enable_resp.json()["data"]["revision"],
+        },
+    )
+    assert disable_resp.status_code == 200, disable_resp.text
+    values = disable_resp.json()["data"]["values"]
+    assert values["evidence_retrieval.semantic_alignment.enabled"] is False
+    assert values["evidence_retrieval.semantic_alignment.model"] == "text-embedding-005"
+    assert values["evidence_retrieval.semantic_alignment.required_skill_lexical_weight"] == 0.65
+    assert values["evidence_retrieval.semantic_alignment.required_skill_semantic_weight"] == 0.35
+
+    reenable_resp = client.patch(
+        "/settings/pipeline",
+        json={
+            "changes": {
+                "evidence_retrieval.semantic_alignment.enabled": True,
+            },
+            "expected_revision": disable_resp.json()["data"]["revision"],
+        },
+    )
+    assert reenable_resp.status_code == 200, reenable_resp.text
+    reenabled_values = reenable_resp.json()["data"]["values"]
+    assert reenabled_values["evidence_retrieval.semantic_alignment.enabled"] is True
+    assert reenabled_values["evidence_retrieval.semantic_alignment.model"] == "text-embedding-005"
+    assert reenabled_values["evidence_retrieval.semantic_alignment.required_skill_lexical_weight"] == 0.65
+    assert reenabled_values["evidence_retrieval.semantic_alignment.required_skill_semantic_weight"] == 0.35

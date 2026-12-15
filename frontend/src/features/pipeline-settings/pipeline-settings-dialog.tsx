@@ -528,8 +528,8 @@ export const PipelineSettingsDialog: React.FC<PipelineSettingsDialogProps> = ({
   if (!open) return null;
 
   const isSemanticDisabled =
-    activeSection.id === "cv-generation" &&
-    draftValues["cv_analysis.semantic_alignment.enabled"] === false;
+    activeSection.id === "shortlisting" &&
+    draftValues["evidence_retrieval.semantic_alignment.enabled"] === false;
 
   return (
     <dialog
@@ -649,9 +649,12 @@ export const PipelineSettingsDialog: React.FC<PipelineSettingsDialogProps> = ({
               <div className="pipeline-groups-stack">
                 {activeSection.groups.map((grp) => {
                   const groupIsDisabled =
-                    activeSection.id === "cv-generation" &&
+                    activeSection.id === "shortlisting" &&
                     grp.title === "Match Methods" &&
                     isSemanticDisabled;
+                  const disabledBannerId = groupIsDisabled
+                    ? `pipeline-disabled-${activeSection.id}-${grp.title.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`
+                    : undefined;
 
                   return (
                     <details
@@ -672,12 +675,17 @@ export const PipelineSettingsDialog: React.FC<PipelineSettingsDialogProps> = ({
                       </summary>
                       <div className="section-content">
                         {groupIsDisabled && (
-                          <div style={{ padding: "10px 22px", background: "var(--surface-2)", color: "var(--muted)", fontSize: 13 }}>
+                          <div
+                            id={disabledBannerId}
+                            style={{ padding: "10px 22px", background: "var(--surface-2)", color: "var(--muted)", fontSize: 13 }}
+                          >
                             Turn on Semantic Alignment to configure Match Methods.
                           </div>
                         )}
                         {grp.fields.map((field) => {
                           const controlId = "pipeline-setting-" + field.key.replace(/\./g, "-") + (field.member ? "-" + field.member : "");
+                          const labelId = `${controlId}-label`;
+                          const descId = `${controlId}-desc`;
                           const isMembership = field.type === "membership";
                           const isReadonly = field.type === "readonly";
                           const isBoolean = field.type === "boolean";
@@ -698,14 +706,24 @@ export const PipelineSettingsDialog: React.FC<PipelineSettingsDialogProps> = ({
                               : field.defaultValue ?? "";
 
                           const isFieldDisabled = groupIsDisabled;
+                          const controlDescribedBy =
+                            isFieldDisabled && disabledBannerId
+                              ? `${disabledBannerId} ${descId}`
+                              : descId;
 
                           return (
                             <div key={controlId} className={"setting-row" + (isFieldDisabled ? " is-disabled" : "")}>
                               <div>
-                                <label htmlFor={controlId}>
-                                  <strong>{field.label}</strong>
-                                </label>
-                                <p>{field.description}</p>
+                                {isReadonly ? (
+                                  <span id={labelId}>
+                                    <strong>{field.label}</strong>
+                                  </span>
+                                ) : (
+                                  <label htmlFor={controlId}>
+                                    <strong>{field.label}</strong>
+                                  </label>
+                                )}
+                                <p id={descId}>{field.description}</p>
                               </div>
                               <div className="control">
                                 {isMembership && (
@@ -719,6 +737,7 @@ export const PipelineSettingsDialog: React.FC<PipelineSettingsDialogProps> = ({
                                         handleMembershipToggle(field.key, field.member!, e.target.checked)
                                       }
                                       aria-label={field.label}
+                                      aria-describedby={controlDescribedBy}
                                     />
                                     <span className="track" aria-hidden="true" />
                                   </label>
@@ -733,6 +752,7 @@ export const PipelineSettingsDialog: React.FC<PipelineSettingsDialogProps> = ({
                                       disabled={isFieldDisabled}
                                       onChange={(e) => handleFieldChange(field.key, e.target.checked)}
                                       aria-label={field.label}
+                                      aria-describedby={controlDescribedBy}
                                     />
                                     <span className="track" aria-hidden="true" />
                                   </label>
@@ -759,6 +779,7 @@ export const PipelineSettingsDialog: React.FC<PipelineSettingsDialogProps> = ({
                                       handleFieldChange(field.key, Number.isFinite(v) ? v : raw);
                                     }}
                                     aria-label={field.label}
+                                    aria-describedby={controlDescribedBy}
                                   />
                                 )}
 
@@ -770,6 +791,7 @@ export const PipelineSettingsDialog: React.FC<PipelineSettingsDialogProps> = ({
                                     disabled={isFieldDisabled}
                                     onChange={(e) => handleFieldChange(field.key, e.target.value)}
                                     aria-label={field.label}
+                                    aria-describedby={controlDescribedBy}
                                   >
                                     {(field.options || []).map((option) => (
                                       <option key={option.value} value={option.value}>
@@ -780,8 +802,16 @@ export const PipelineSettingsDialog: React.FC<PipelineSettingsDialogProps> = ({
                                 )}
 
                                 {isReadonly && (
-                                  <span className="mirror-value" id={controlId}>
-                                    {field.readonlyValue || draftValues[field.key] || field.defaultValue}
+                                  <span
+                                    className="mirror-value"
+                                    id={controlId}
+                                    role="textbox"
+                                    aria-readonly="true"
+                                    tabIndex={0}
+                                    aria-labelledby={labelId}
+                                    aria-describedby={descId}
+                                  >
+                                    {field.readonlyValue ?? draftValues[field.key] ?? field.defaultValue}
                                   </span>
                                 )}
                               </div>

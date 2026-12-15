@@ -282,3 +282,56 @@ def test_mutate_settings_atomically_serializes_relational_updates() -> None:
     active = load_active_settings()
     assert active["pipeline.ai_score_top_n"] <= active["pipeline.vector_search_top_n"]
 
+
+def test_retired_settings_rows_survive_reads_and_unrelated_writes() -> None:
+    save_setting("pipeline.final_top_n", 10, updated_by="admin")
+    sqlite_path = Path(os.environ["FITCV_CP_SQLITE_PATH"])
+    retired_rows = [
+        ("cv.workflow.enabled", json.dumps(False), "legacy", "2026-01-01T00:00:00+00:00"),
+        ("cv.workflow.mode", json.dumps("incumbent"), "legacy", "2026-01-01T00:00:00+00:00"),
+        ("stage_runtime.cv_analysis.concurrency", json.dumps(3), "legacy", "2026-01-01T00:00:00+00:00"),
+        ("reuse.cv_analysis.enabled", json.dumps(False), "legacy", "2026-01-01T00:00:00+00:00"),
+        ("preference_optimization.ranking_mode", json.dumps("personalized"), "legacy", "2026-01-01T00:00:00+00:00"),
+        ("preference_optimization.personalization_strength", "{obsolete-malformed", "legacy", "2026-01-01T00:00:00+00:00"),
+        ("unknown.bogus.setting", json.dumps("prune-me"), "legacy", "2026-01-01T00:00:00+00:00"),
+    ]
+    with sqlite3.connect(sqlite_path) as conn:
+        conn.executemany(
+            "INSERT INTO pipeline_settings (setting_key, setting_value_json, updated_by, updated_at) VALUES (?, ?, ?, ?)",
+            retired_rows,
+        )
+        conn.commit()
+
+    active = load_active_settings()
+    assert active == {"pipeline.final_top_n": 10}
+
+    mutate_settings_atomically(changes={"pipeline.final_top_n": 12}, updated_by="admin")
+    assert load_active_settings() == {"pipeline.final_top_n": 12}
+
+    with sqlite3.connect(sqlite_path) as conn:
+        persisted = {
+            row[0]: row[1]
+            for row in conn.execute("SELECT setting_key, setting_value_json FROM pipeline_settings").fetchall()
+        }
+    assert "unknown.bogus.setting" not in persisted
+    for key, raw_json, _, _ in retired_rows[:-1]:
+        assert persisted[key] == raw_json
+
+
+def test_load_active_settings_normalizes_legacy_retrieval_aliases_with_canonical_precedence() -> None:
+    sqlite_path = Path(os.environ["FITCV_CP_SQLITE_PATH"])
+    with sqlite3.connect(sqlite_path) as conn:
+        ss._ensure_local_pipeline_settings_table(conn)
+        conn.executemany(
+            "INSERT INTO pipeline_settings (setting_key, setting_value_json, updated_by, updated_at) VALUES (?, ?, ?, ?)",
+            [
+                ("cv_analysis.experience_evidence_mode", json.dumps("strict"), "legacy", "2026-01-01T00:00:00+00:00"),
+                ("cv_analysis.semantic_alignment.enabled", json.dumps(False), "legacy", "2026-01-02T00:00:00+00:00"),
+                ("evidence_retrieval.semantic_alignment.enabled", json.dumps(True), "admin", "2026-01-01T00:00:00+00:00"),
+            ],
+        )
+        conn.commit()
+
+    active = load_active_settings()
+    assert active["evidence_retrieval.experience_evidence_mode"] == "strict"
+    assert active["evidence_retrieval.semantic_alignment.enabled"] is True

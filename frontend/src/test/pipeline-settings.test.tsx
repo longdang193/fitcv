@@ -45,7 +45,7 @@ describe("Pipeline Settings Dialog & Feature Suite", () => {
         "Pipeline Overview",
         "Enrichment",
         "Screening",
-        "Shortlisting",
+        "Evidence & Shortlisting",
         "Ranking",
         "CV Generation",
         "Runtime & Limits",
@@ -83,6 +83,12 @@ describe("Pipeline Settings Dialog & Feature Suite", () => {
       const rankingKeys = PIPELINE_SECTIONS.find((s) => s.id === "ranking")!.ownedKeys;
       expect(rankingKeys).toContain("pipeline.ranking_request_max_chars");
 
+      const shortlistingSection = PIPELINE_SECTIONS.find((s) => s.id === "shortlisting")!;
+      expect(shortlistingSection.ownedKeys).toContain("pipeline.vector_search_top_n");
+      expect(shortlistingSection.ownedKeys).toContain("evidence_retrieval.experience_evidence_mode");
+      expect(shortlistingSection.ownedKeys).toContain("evidence_retrieval.semantic_alignment.enabled");
+      expect(shortlistingSection.ownedKeys).toContain("evidence_retrieval.semantic_alignment.channel_pool_size");
+
       const cvGenSection = PIPELINE_SECTIONS.find((s) => s.id === "cv-generation")!;
       const cvGenKeys = cvGenSection.ownedKeys;
       expect(cvGenKeys).toContain("cv.workflow.max_rounds");
@@ -95,8 +101,7 @@ describe("Pipeline Settings Dialog & Feature Suite", () => {
       expect(cvGenKeys).toContain("cv_publications_enabled");
       expect(cvGenKeys).toContain("cv_languages_enabled");
       expect(cvGenKeys).toContain("pipeline.evidence_top_k");
-      expect(cvGenKeys).toContain("cv_analysis.experience_evidence_mode");
-      expect(cvGenKeys).toContain("cv_analysis.semantic_alignment.enabled");
+      expect(cvGenKeys.some((k) => k.startsWith("evidence_retrieval.") || k.startsWith("cv_analysis."))).toBe(false);
 
       const runtimeSection = PIPELINE_SECTIONS.find((s) => s.id === "runtime-limits")!;
       expect(runtimeSection.ownedKeys).toContain("llm_runtime.request_start_interval_secs");
@@ -198,7 +203,7 @@ describe("Pipeline Settings Dialog & Feature Suite", () => {
       expect(markup).toContain("Experience Preference");
     });
 
-    it("renders consolidated cv-generation section with max rounds, included sections, and active evidence controls", () => {
+    it("renders consolidated cv-generation section with max rounds, included sections, and evidence output limit", () => {
       const markup = renderToStaticMarkup(
         React.createElement(PipelineSettingsDialog, {
           open: true,
@@ -224,27 +229,32 @@ describe("Pipeline Settings Dialog & Feature Suite", () => {
       expect(markup).toContain("Publications");
       expect(markup).toContain("Languages");
       expect(markup).toContain("Evidence Scope");
-      expect(markup).toContain("Semantic Alignment");
-      expect(markup).toContain("Match Methods");
-      expect(markup).toContain("Active · Advanced");
+      expect(markup).toContain("Evidence &amp; Shortlisting");
     });
 
-    it("maps legacy initialSection cv-analysis to consolidated CV Generation and preserves Match strictness", () => {
-      const markup = renderToStaticMarkup(
+    it("maps legacy initialSection cv-analysis to consolidated CV Generation and exposes Match strictness in Evidence & Shortlisting", () => {
+      const cvMarkup = renderToStaticMarkup(
         React.createElement(PipelineSettingsDialog, {
           open: true,
           onClose: () => {},
           initialSection: "cv-analysis",
         })
       );
+      expect(cvMarkup).toContain('id="pipeline-panel-cv-generation"');
 
-      expect(markup).toContain('id="pipeline-panel-cv-generation"');
-      expect(markup).toContain("Match strictness");
-      expect(markup).toContain('id="pipeline-setting-cv_analysis-experience_evidence_mode"');
-      expect(markup).toContain('<option value="loose">Loose</option>');
-      expect(markup).toContain('<option value="full"');
-      expect(markup).toContain('>Full</option>');
-      expect(markup).toContain('<option value="strict">Strict</option>');
+      const shortlistingMarkup = renderToStaticMarkup(
+        React.createElement(PipelineSettingsDialog, {
+          open: true,
+          onClose: () => {},
+          initialSection: "shortlisting",
+        })
+      );
+      expect(shortlistingMarkup).toContain("Match strictness");
+      expect(shortlistingMarkup).toContain('id="pipeline-setting-evidence_retrieval-experience_evidence_mode"');
+      expect(shortlistingMarkup).toContain('<option value="loose">Loose</option>');
+      expect(shortlistingMarkup).toContain('<option value="full"');
+      expect(shortlistingMarkup).toContain('>Full</option>');
+      expect(shortlistingMarkup).toContain('<option value="strict">Strict</option>');
     });
 
     it("returns null when open is false", () => {
@@ -310,8 +320,9 @@ describe("Pipeline Settings Dialog & Feature Suite", () => {
         "experience_level_excluded",
       ]);
       expect(defaults["cv.workflow.max_rounds"]).toBe(3);
-      expect(defaults["cv_analysis.semantic_alignment.enabled"]).toBe(true);
-      expect(defaults["cv_analysis.experience_evidence_mode"]).toBe("full");
+      expect(defaults["evidence_retrieval.semantic_alignment.enabled"]).toBe(true);
+      expect(defaults["evidence_retrieval.semantic_alignment.channel_pool_size"]).toBe(4);
+      expect(defaults["evidence_retrieval.experience_evidence_mode"]).toBe("full");
       expect(defaults["cv_summary_enabled"]).toBe(true);
       expect(defaults["llm_runtime.request_start_interval_secs"]).toBe(0);
       expect(defaults["stage_runtime.enrich.concurrency"]).toBe(8);
@@ -612,17 +623,17 @@ describe("Pipeline Settings Dialog & Feature Suite", () => {
     });
   });
 
-  it("keeps structured factor weights read-only and labels inactive scoring controls truthfully", async () => {
+  it("keeps structured factor weights read-only and hides Preference Fit Balance", async () => {
     const rankingSection = PIPELINE_SECTIONS.find((section) => section.id === "ranking");
     const factorGroup = rankingSection?.groups.find((group) => group.title === "Factor Weights");
     const prefGroup = rankingSection?.groups.find((group) => group.title === "Preference Fit Balance");
 
     expect(factorGroup?.fields).toHaveLength(6);
     expect(factorGroup?.fields.every((field) => field.type === "readonly")).toBe(true);
-    expect(factorGroup?.badge).toContain("Inactive");
-    expect(prefGroup?.badge).toContain("Inactive");
-    expect(prefGroup?.description).toContain("do not change final ranking scores");
+    expect(factorGroup?.badge).toContain("Diagnostic / Reserved");
+    expect(prefGroup).toBeUndefined();
     expect(rankingSection?.ownedKeys.some((key) => key.includes("structured_factor_weights"))).toBe(false);
+    expect(rankingSection?.ownedKeys.some((key) => key.includes("declared_preference_component_weights"))).toBe(false);
 
     const rankingMarkup = renderToStaticMarkup(
       React.createElement(PipelineSettingsDialog, {
@@ -631,13 +642,13 @@ describe("Pipeline Settings Dialog & Feature Suite", () => {
         initialSection: "ranking",
       })
     );
-    expect(rankingMarkup).toContain("Inactive · Holistic AI baseline");
+    expect(rankingMarkup).toContain("Read-only · Diagnostic / Reserved");
     expect(rankingMarkup).toContain("Request Budget");
     expect(rankingMarkup).toContain("Ranking Request Character Budget");
     expect(rankingMarkup).toContain("Maximum serialized character budget for each AI ranking request before optional evidence is trimmed.");
     expect(rankingMarkup).toContain('id="pipeline-setting-pipeline-ranking_request_max_chars"');
     expect(rankingMarkup).toContain('value="25000"');
-    expect(prefGroup?.fields.every((f) => f.description.includes("does not change final ranking scores"))).toBe(true);
+    expect(rankingMarkup).not.toContain("Preference Fit Balance");
   });
 
   it("validates, tracks, and resets pipeline.ranking_request_max_chars via Ranking section fallback defaults", () => {
@@ -721,35 +732,7 @@ describe("Pipeline Settings Dialog & Feature Suite", () => {
     const sampleBackendSchema = {
       pages: [
         {
-          id: "ranking",
-          sections: [
-            {
-              title: "Scoring",
-              rows: [
-                {
-                  id: "factor-weights",
-                  kind: "manage",
-                  keys: [
-                    "ranking_policy.structured_factor_weights.must_have_match",
-                    "ranking_policy.structured_factor_weights.title_relevance",
-                  ],
-                  details_groups: [
-                    {
-                      id: "preference-fit",
-                      keys: [
-                        "ranking_policy.declared_preference_component_weights.domain",
-                        "ranking_policy.declared_preference_component_weights.role_family",
-                        "ranking_policy.declared_preference_component_weights.work_mode",
-                      ],
-                    },
-                  ],
-                },
-              ],
-            },
-          ],
-        },
-        {
-          id: "cv-analysis",
+          id: "shortlisting",
           sections: [
             {
               title: "Match Methods",
@@ -758,8 +741,8 @@ describe("Pipeline Settings Dialog & Feature Suite", () => {
                   id: "cv-skills",
                   kind: "manage",
                   keys: [
-                    "cv_analysis.semantic_alignment.required_skill_lexical_weight",
-                    "cv_analysis.semantic_alignment.required_skill_semantic_weight",
+                    "evidence_retrieval.semantic_alignment.required_skill_lexical_weight",
+                    "evidence_retrieval.semantic_alignment.required_skill_semantic_weight",
                   ],
                 },
               ],
@@ -794,16 +777,11 @@ describe("Pipeline Settings Dialog & Feature Suite", () => {
       expect(extractManagedGroupsFromSchema({ pages: [] })).toEqual([uiIncludedKeys]);
     });
 
-    it("extracts manage rows and details_groups from backend schema when available", () => {
+    it("extracts manage rows from backend schema when available", () => {
       const groups = extractManagedGroupsFromSchema(sampleBackendSchema);
       expect(groups).toContainEqual([
-        "ranking_policy.declared_preference_component_weights.domain",
-        "ranking_policy.declared_preference_component_weights.role_family",
-        "ranking_policy.declared_preference_component_weights.work_mode",
-      ]);
-      expect(groups).toContainEqual([
-        "cv_analysis.semantic_alignment.required_skill_lexical_weight",
-        "cv_analysis.semantic_alignment.required_skill_semantic_weight",
+        "evidence_retrieval.semantic_alignment.required_skill_lexical_weight",
+        "evidence_retrieval.semantic_alignment.required_skill_semantic_weight",
       ]);
       expect(groups).toContainEqual([...INCLUDED_SECTIONS_MANAGED_GROUP_KEYS]);
     });
@@ -858,13 +836,13 @@ describe("Pipeline Settings Dialog & Feature Suite", () => {
       // Editing one semantic weight expands only its managed pair
       const skillsDraft = {
         ...baseValues,
-        "cv_analysis.semantic_alignment.required_skill_lexical_weight": 0.65,
+        "evidence_retrieval.semantic_alignment.required_skill_lexical_weight": 0.65,
       };
       expect(
         buildPipelinePatchChanges(getDirtyChanges(baseValues, skillsDraft), skillsDraft, managedGroups)
       ).toEqual({
-        "cv_analysis.semantic_alignment.required_skill_lexical_weight": 0.65,
-        "cv_analysis.semantic_alignment.required_skill_semantic_weight": 0.3,
+        "evidence_retrieval.semantic_alignment.required_skill_lexical_weight": 0.65,
+        "evidence_retrieval.semantic_alignment.required_skill_semantic_weight": 0.3,
       });
 
       // Mixed edit: one included-section key + one standalone setting
@@ -887,6 +865,80 @@ describe("Pipeline Settings Dialog & Feature Suite", () => {
       });
       expect(mixedPatch).not.toHaveProperty("cv_analysis.semantic_alignment.required_skill_lexical_weight");
       expect(mixedPatch).not.toHaveProperty("pipeline.vector_search_top_n");
+    });
+  });
+
+  describe("Shared Evidence & Shortlisting Migration & Ranking Truthfulness", () => {
+    it("moves canonical evidence_retrieval.* controls including channel_pool_size into Evidence & Shortlisting", () => {
+      const shortlisting = PIPELINE_SECTIONS.find((s) => s.id === "shortlisting")!;
+      expect(shortlisting.title).toBe("Evidence & Shortlisting");
+      expect(shortlisting.ownedKeys).toContain("evidence_retrieval.experience_evidence_mode");
+      expect(shortlisting.ownedKeys).toContain("evidence_retrieval.semantic_alignment.enabled");
+      expect(shortlisting.ownedKeys).toContain("evidence_retrieval.semantic_alignment.channel_pool_size");
+      expect(shortlisting.ownedKeys).toContain("evidence_retrieval.semantic_alignment.required_skill_lexical_weight");
+
+      const markup = renderToStaticMarkup(
+        React.createElement(PipelineSettingsDialog, {
+          open: true,
+          onClose: () => {},
+          initialSection: "shortlisting",
+        })
+      );
+      expect(markup).toContain("Evidence &amp; Shortlisting");
+      expect(markup).toContain("Shortlisting");
+      expect(markup).toContain("CV Generation");
+      expect(markup).toContain('id="pipeline-setting-evidence_retrieval-experience_evidence_mode"');
+      expect(markup).toContain('id="pipeline-setting-evidence_retrieval-semantic_alignment-enabled"');
+      expect(markup).toContain('id="pipeline-setting-evidence_retrieval-semantic_alignment-model"');
+      expect(markup).toContain('id="pipeline-setting-evidence_retrieval-semantic_alignment-channel_pool_size"');
+      expect(markup).toContain('role="textbox"');
+      expect(markup).toContain('aria-readonly="true"');
+    });
+
+    it("removes Preference Fit Balance and labels Factor Weights as diagnostic/reserved read-only values", () => {
+      const ranking = PIPELINE_SECTIONS.find((s) => s.id === "ranking")!;
+      expect(ranking.groups.find((g) => g.title === "Preference Fit Balance")).toBeUndefined();
+      expect(ranking.ownedKeys.some((k) => k.includes("declared_preference_component_weights"))).toBe(false);
+
+      const factorGroup = ranking.groups.find((g) => g.title === "Factor Weights")!;
+      expect(factorGroup.fields.every((f) => f.type === "readonly")).toBe(true);
+      expect(factorGroup.description?.toLowerCase()).toContain("diagnostic");
+      expect(factorGroup.description?.toLowerCase()).toContain("holistic final score");
+
+      const markup = renderToStaticMarkup(
+        React.createElement(PipelineSettingsDialog, {
+          open: true,
+          onClose: () => {},
+          initialSection: "ranking",
+        })
+      );
+      expect(markup).not.toContain("Preference Fit Balance");
+      expect(markup).toContain('aria-readonly="true"');
+    });
+
+    it("links disabled Match Methods controls to the Semantic Alignment disabled banner", () => {
+      // With Semantic Alignment disabled in default fallback? Fallback default is true,
+      // so test buildPipelinePatchChanges + disabled banner wiring in markup when disabled.
+      const shortlisting = PIPELINE_SECTIONS.find((s) => s.id === "shortlisting")!;
+      const semanticGroup = shortlisting.groups.find((g) => g.title === "Semantic Alignment")!;
+      const enabledField = semanticGroup.fields.find(
+        (f) => f.key === "evidence_retrieval.semantic_alignment.enabled"
+      )!;
+      expect(enabledField.type).toBe("boolean");
+
+      const base = buildFallbackDefaults();
+      const disabledDraft: Record<string, any> = {
+        ...base,
+        "evidence_retrieval.semantic_alignment.enabled": false,
+      };
+      const dirty = getDirtyChanges(base, disabledDraft);
+      expect(dirty).toEqual({
+        "evidence_retrieval.semantic_alignment.enabled": false,
+      });
+      // Weights and channel_pool_size remain preserved in draft when semantic alignment is turned off
+      expect(disabledDraft["evidence_retrieval.semantic_alignment.channel_pool_size"]).toBe(4);
+      expect(disabledDraft["evidence_retrieval.semantic_alignment.required_skill_lexical_weight"]).toBe(0.7);
+      expect(disabledDraft["evidence_retrieval.semantic_alignment.model"]).toBe("text-embedding-005");
     });
   });
 

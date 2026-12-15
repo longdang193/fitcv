@@ -208,9 +208,9 @@ def build_analysis_input_summary(job: dict[str, Any]) -> dict[str, Any]:
 
 def _experience_mode_config(config: dict[str, Any], mode: str) -> dict[str, Any]:
     resolved = dict(config)
-    cv_analysis = dict(resolved.get("cv_analysis") or {})
-    cv_analysis["experience_evidence_mode"] = mode
-    resolved["cv_analysis"] = cv_analysis
+    evidence_retrieval = dict(resolved.get("evidence_retrieval") or {})
+    evidence_retrieval["experience_evidence_mode"] = mode
+    resolved["evidence_retrieval"] = evidence_retrieval
     return resolved
 
 

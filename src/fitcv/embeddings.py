@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 from functools import lru_cache
 from typing import Any
 
-from fitcv.config import get_embedding_model
+from fitcv.config import get_embedding_model, normalize_evidence_retrieval_config
 from fitcv.shortlist_runtime import (
     build_contract_fingerprint,
     configure_sqlite_connection,
@@ -148,7 +148,8 @@ def build_job_summary_signature_record(structured_jd: dict[str, Any]) -> dict[st
 
 
 def _semantic_alignment_config(config: dict[str, Any]) -> dict[str, Any]:
-    return dict((config.get("cv_analysis") or {}).get("semantic_alignment") or {})
+    normalized = normalize_evidence_retrieval_config(config)
+    return dict((normalized.get("evidence_retrieval") or {}).get("semantic_alignment") or {})
 
 
 def get_embedding_backend(config: dict[str, Any]) -> str:
