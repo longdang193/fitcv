@@ -93,7 +93,9 @@ def test_enqueue_run_with_job_id_uses_caller_created_binding() -> None:
 def test_enqueue_scan_uses_stable_queue_job_id() -> None:
     mock_q = MagicMock()
     mock_q.enqueue.return_value.id = "scan-scan-123"
-    with patch("fitcv_cp.queue.get_queue", return_value=mock_q):
+    with patch("fitcv_cp.queue.get_queue", return_value=mock_q), patch(
+        "fitcv_cp.sqlite_store.get_scan_queue_job_id", return_value=None
+    ):
         with patch.dict("os.environ", {"FITCV_CP_INLINE_EXECUTION": "0"}):
             from fitcv_cp.queue import enqueue_scan_with_job_id
 
@@ -356,6 +358,28 @@ def test_stable_inline_job_id_can_be_resubmitted_after_busy_rejection() -> None:
     assert result == ("run-busy-retry", "retry-run-busy-retry-a1")
     assert executor.submit.call_count == 2
     queue_module._INLINE_JOB_STATUS.pop("retry-run-busy-retry-a1", None)
+
+
+def test_packaged_inline_pipeline_reconciles_after_executor_slot_is_released() -> None:
+    from concurrent.futures import Future
+
+    future = Future()
+    executor = MagicMock()
+    executor.submit.return_value = future
+    store = MagicMock()
+    with patch("fitcv_cp.local_app.get_local_job_executor", return_value=executor), \
+         patch("fitcv_cp.app._CP_STORE", store), \
+         patch("fitcv_cp.reconciler.reconcile_abandoned_attempts") as reconcile, \
+         patch.dict("os.environ", {"FITCV_CP_INLINE_EXECUTION": "1", "FITCV_LOCAL_MODE": "1"}, clear=False):
+        job_id = queue_module.enqueue_run_with_job_id(
+            "jobs.json", "config.yaml", "admin", run_id="run-local-reconcile",
+            queue_job_id="retry-run-local-reconcile-a1",
+        )[1]
+        assert job_id == "retry-run-local-reconcile-a1"
+        reconcile.assert_not_called()
+        future.set_result(None)
+
+    reconcile.assert_called_once_with(store)
 
 
 def test_inline_execution_leaves_retry_decisions_to_reconciliation() -> None:

@@ -96,10 +96,23 @@ def _enqueue_inline_after_delay(
         from fitcv_cp.local_app import LocalAppBusyError, get_local_job_executor
 
         try:
-            get_local_job_executor().submit(target, queue_job_id, *args)
+            future = get_local_job_executor().submit(target, queue_job_id, *args)
         except LocalAppBusyError:
             _INLINE_JOB_STATUS.pop(queue_job_id, None)
             raise
+        if target is _run_inline_job_after_delay and callable(getattr(future, "add_done_callback", None)):
+            def reconcile_after_completion(_future: object) -> None:
+                try:
+                    from fitcv_cp.app import _CP_STORE
+                    from fitcv_cp.reconciler import reconcile_abandoned_attempts
+
+                    if _CP_STORE is not None:
+                        reconcile_abandoned_attempts(_CP_STORE)
+                except Exception:
+                    # The normal reconciliation service/startup pass can retry.
+                    pass
+
+            future.add_done_callback(reconcile_after_completion)
         return queue_job_id
     thread = threading.Thread(
         target=target,

@@ -112,6 +112,12 @@ def _commit_run_queued_state(
     queue_job_id: str,
     error_message: str,
 ) -> bool:
+    db_path = _sqlite_path_for_store(store)
+    if db_path is not None:
+        fresh_run = sqlite_store.get_run(run.run_id, database_path=db_path)
+        if fresh_run is None or getattr(fresh_run, "cancel_requested_at", None) is not None:
+            return False
+        run = fresh_run
     expected_revision = getattr(run, "row_revision", None)
     lifecycle_commit = getattr(store, "commit_run_lifecycle_transition", None)
     if callable(lifecycle_commit) and expected_revision is not None:
@@ -501,6 +507,12 @@ def _requeue_run(
     queue_probe: Callable[..., QueueProbeResult],
     on_deferred: Callable[[datetime.datetime], None] | None = None,
 ) -> str:
+    db_path = _sqlite_path_for_store(store)
+    if db_path is not None:
+        fresh_run = sqlite_store.get_run(run.run_id, database_path=db_path)
+        if fresh_run is None or getattr(fresh_run, "cancel_requested_at", None) is not None:
+            return "rejected"
+        run = fresh_run
     stable_job_id = f"retry-{run.run_id}-{attempt_id}"
     prior = None
     pending_intent = False
@@ -639,6 +651,11 @@ def _requeue_run(
                 record("rejected", str(exc))
                 return "rejected"
             except Exception as exc:
+                from fitcv_cp.local_app import LocalAppBusyError
+
+                if isinstance(exc, LocalAppBusyError):
+                    record("rejected", str(exc))
+                    return "rejected"
                 retry_probe = _invoke_queue_probe(queue_probe, stable_job_id, worker_pid=None)
                 if retry_probe.state in {"active", "terminal"}:
                     accepted = True
@@ -690,6 +707,11 @@ def _requeue_run(
             record("rejected", str(exc))
             return "rejected"
         except Exception as exc:
+            from fitcv_cp.local_app import LocalAppBusyError
+
+            if isinstance(exc, LocalAppBusyError):
+                record("rejected", str(exc))
+                return "rejected"
             probe = _invoke_queue_probe(queue_probe, stable_job_id, worker_pid=None)
             if probe.state in {"active", "terminal"}:
                 accepted = True
@@ -882,7 +904,7 @@ def reconcile_abandoned_attempts(
                     continue
                 if result.get("persistence_status") != "persisted":
                     continue
-            elif callable(getattr(store, "commit_run_lifecycle_transition", None)) and expected_revision is not None:
+            elif not retryable and callable(getattr(store, "commit_run_lifecycle_transition", None)) and expected_revision is not None:
                 result = store.commit_run_lifecycle_transition(
                     run.run_id,
                     status=RunStatus.FAILED,
@@ -892,14 +914,14 @@ def reconcile_abandoned_attempts(
                 )
                 if isinstance(result, dict) and result.get("persistence_status") not in {None, "persisted"}:
                     continue
-            elif getattr(run, "status", None) in {RunStatus.QUEUED, RunStatus.RUNNING}:
+            elif not retryable and getattr(run, "status", None) in {RunStatus.QUEUED, RunStatus.RUNNING}:
                 store.update_run_status(
                     run.run_id,
                     RunStatus.FAILED,
                     finished_at=now,
                     error_message=str(failure_intent.get("error_summary") or "worker_failure"),
                 )
-            else:
+            elif not retryable:
                 continue
 
             store.append_event(
