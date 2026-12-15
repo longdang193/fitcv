@@ -1377,16 +1377,51 @@ def test_run_pipeline_emits_screening_delta_from_stage_owned_rows() -> None:
     screening_delta = next(delta for delta in deltas if delta["stage_id"] == "screening")
     assert screening_delta["schema_version"] == "stage_record_delta.v1"
     assert screening_delta["complete"] is True
-    assert screening_delta["record_count"] == 2
-    assert screening_delta["affected_run_job_ids"] == ["run-job-pass", "run-job-reject"]
+    assert len(screening_snapshot["export_results"]) == 2
+    export_by_run_job_id = {
+        str(row["run_job_id"]): row for row in screening_snapshot["export_results"]
+    }
+    canonical_screening_rows = {
+        run_job_id: row
+        for run_job_id, row in export_by_run_job_id.items()
+        if row.get("job_outcome", {}).get("stage") in {"rule_filter", "screening"}
+    }
+    assert screening_delta["record_count"] == len(canonical_screening_rows)
+    assert screening_delta["affected_run_job_ids"] == list(canonical_screening_rows)
     assert [
         (record["run_job_id"], record["status"], record["reason_code"])
         for record in screening_delta["records"]
     ] == [
-        ("run-job-pass", "passed", None),
-        ("run-job-reject", "rejected", "policy_rejected"),
+        (
+            run_job_id,
+            "rejected" if row["job_outcome"]["outcome"] == "rejected" else "passed",
+            row["job_outcome"].get("reason_code"),
+        )
+        for run_job_id, row in canonical_screening_rows.items()
     ]
-    assert len(screening_snapshot["export_results"]) == 2
+    assert {record["run_job_id"] for record in screening_delta["records"]} == set(
+        canonical_screening_rows
+    )
+    for record in screening_delta["records"]:
+        export_row = export_by_run_job_id[record["run_job_id"]]
+        outcome = export_row["job_outcome"]
+        cv_analysis = export_row.get("cv_analysis") if isinstance(export_row.get("cv_analysis"), dict) else {}
+        assert record["evidence"] == {
+            "evidence_ref": outcome.get("evidence_ref"),
+            "skip_is_terminal_rejection": False,
+            "pipeline_status": export_row.get("pipeline_status"),
+            "recommendation": (
+                export_row.get("fit_classification")
+                or export_row.get("recommendation")
+                or cv_analysis.get("fit_classification")
+            ),
+            "ranking_fit_label": export_row.get("ranking_fit_label")
+            or cv_analysis.get("ranking_fit_label"),
+            "experience_evidence_summary": export_row.get("experience_evidence_summary")
+            or cv_analysis.get("experience_evidence_summary")
+            or {},
+            "failure_diagnostic": export_row.get("failure_diagnostic"),
+        }
 
 
 def test_materialize_scoring_shortlist_excludes_raw_hits_absent_from_passed_jobs() -> None:

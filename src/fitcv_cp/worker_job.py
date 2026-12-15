@@ -3500,6 +3500,17 @@ def _snapshot_stage_delta_is_safe(run_record: Any, summary: dict[str, Any]) -> b
         if not isinstance(affected, list) or not affected or not isinstance(records, list):
             return False
         affected_ids = [str(value or "").strip() for value in affected]
+        screening_export_ids: list[str] = []
+        for export_row in summary["export_results"]:
+            if not isinstance(export_row, dict):
+                return False
+            outcome = export_row.get("job_outcome")
+            if not isinstance(outcome, dict) or outcome.get("stage") != "screening":
+                continue
+            export_run_job_id = str(export_row.get("run_job_id") or "").strip()
+            if not export_run_job_id:
+                return False
+            screening_export_ids.append(export_run_job_id)
         record_ids = [
             str(record.get("run_job_id") or "").strip()
             for record in records
@@ -3508,6 +3519,7 @@ def _snapshot_stage_delta_is_safe(run_record: Any, summary: dict[str, Any]) -> b
         records_valid = all(
             isinstance(record, dict)
             and record.get("stage_id") == "screening"
+            and isinstance(record.get("status"), str)
             and record.get("status") in {"passed", "rejected"}
             and isinstance(record.get("outcome_code"), str)
             and (record.get("reason_code") is None or isinstance(record.get("reason_code"), str))
@@ -3526,6 +3538,8 @@ def _snapshot_stage_delta_is_safe(run_record: Any, summary: dict[str, Any]) -> b
             and all(record_ids)
             and len(record_ids) == len(set(record_ids))
             and set(record_ids) == set(affected_ids)
+            and len(screening_export_ids) == len(set(screening_export_ids))
+            and set(record_ids) == set(screening_export_ids)
             and delta.get("record_count") == len(record_ids)
             and records_valid
         )

@@ -7395,7 +7395,15 @@ def test_typed_stage_record_delta_matches_full_snapshot_for_screening_updates() 
             "status": "rejected",
             "outcome_code": "rejected",
             "reason_code": "policy_rejected",
-            "evidence": {"reasons": ["policy_rejected"]},
+            "evidence": {
+                "evidence_ref": None,
+                "skip_is_terminal_rejection": False,
+                "pipeline_status": None,
+                "recommendation": None,
+                "ranking_fit_label": None,
+                "experience_evidence_summary": {},
+                "failure_diagnostic": None,
+            },
         }],
     }]
     traced_refresh_job_ids: list[object] = []
@@ -7441,6 +7449,105 @@ def test_typed_stage_record_delta_matches_full_snapshot_for_screening_updates() 
     direct_state = persisted_state(direct_run_id)
     fallback_state = persisted_state(fallback_run_id)
     assert direct_state == fallback_state
+
+
+def test_typed_screening_delta_preserves_other_canonical_export_stages() -> None:
+    direct_run_id = "run-typed-stage-delta-with-nonscreening"
+    fallback_run_id = "run-typed-stage-full-with-nonscreening"
+    jobs = [
+        {"title": f"Analyst {index}", "job_url": f"https://example.com/mixed-delta-{index}"}
+        for index in range(3)
+    ]
+    direct_job_ids = _create_normalized_run_with_jobs(direct_run_id, jobs)
+    _create_normalized_run_with_jobs(fallback_run_id, jobs)
+    timestamp = datetime.datetime(2026, 12, 15, 12, tzinfo=datetime.timezone.utc)
+    exports = [
+        {
+            "job_url": jobs[0]["job_url"],
+            "run_job_id": direct_job_ids[0],
+            "pipeline_status": "rejected_before_enrichment",
+            "job_outcome": {
+                "job_key": "input:0", "stage": "enrichment", "outcome": "rejected",
+                "reason_code": "global_filter",
+            },
+        },
+        {
+            "job_url": jobs[1]["job_url"],
+            "run_job_id": direct_job_ids[1],
+            "pipeline_status": "rejected_after_enrichment",
+            "job_outcome": {
+                "job_key": "input:1", "stage": "screening", "outcome": "rejected",
+                "reason_code": "policy_rejected",
+            },
+        },
+        {
+            "job_url": jobs[2]["job_url"],
+            "run_job_id": direct_job_ids[2],
+            "pipeline_status": "deduplicated_before_enrichment",
+            "job_outcome": {
+                "job_key": "input:2", "stage": "enrichment", "outcome": "rejected",
+                "reason_code": "duplicate_job_url",
+            },
+        },
+    ]
+
+    def full_summary() -> dict[str, object]:
+        return {
+            "total_jobs": len(jobs),
+            "completed_stages": ["normalize", "enrichment", "screening"],
+            "stage_transition_artifacts": {"stages": {"screening": {"status": "completed"}}},
+            "export_results": exports,
+        }
+
+    direct_summary = full_summary()
+    direct_summary["stage_record_deltas"] = [{
+        "schema_version": "stage_record_delta.v1",
+        "stage_id": "screening",
+        "complete": True,
+        "record_count": 1,
+        "affected_run_job_ids": [direct_job_ids[1]],
+        "records": [{
+            "run_job_id": direct_job_ids[1],
+            "stage_id": "screening",
+            "status": "rejected",
+            "outcome_code": "rejected",
+            "reason_code": "policy_rejected",
+            "evidence": {
+                "evidence_ref": None,
+                "skip_is_terminal_rejection": False,
+                "pipeline_status": "rejected_after_enrichment",
+                "recommendation": None,
+                "ranking_fit_label": None,
+                "experience_evidence_summary": {},
+                "failure_diagnostic": None,
+            },
+        }],
+    }]
+    sqlite_store.persist_pipeline_snapshot(
+        direct_run_id,
+        direct_summary,
+        run_status=RunStatus.RUNNING,
+        snapshot_at=timestamp,
+        stage_delta=True,
+    )
+    sqlite_store.persist_pipeline_snapshot(
+        fallback_run_id,
+        full_summary(),
+        run_status=RunStatus.RUNNING,
+        snapshot_at=timestamp,
+    )
+
+    def stage_rows(run_id: str) -> list[tuple[object, ...]]:
+        with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+            return [tuple(row) for row in conn.execute(
+                """SELECT j.source_index, r.stage_id, r.status, r.outcome_code,
+                          r.reason_code, r.evidence_json
+                   FROM run_jobs j JOIN run_job_stage_results r USING (run_job_id)
+                   WHERE j.run_id=? ORDER BY j.source_index, r.stage_id""",
+                (run_id,),
+            ).fetchall()]
+
+    assert stage_rows(direct_run_id) == stage_rows(fallback_run_id)
 
 
 def test_invalid_typed_stage_record_identity_uses_full_snapshot_fallback() -> None:

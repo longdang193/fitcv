@@ -18619,7 +18619,9 @@ def _resolve_stage_record_deltas_in_conn(
             or not isinstance(evidence, dict)
         ):
             return None
-        if status == "passed" and (outcome_code != "advanced" or reason_code is not None):
+        if status == "passed" and (
+            outcome_code not in {"accepted", "advanced"} or reason_code is not None
+        ):
             return None
         if status == "rejected" and outcome_code != "rejected":
             return None
@@ -18712,22 +18714,35 @@ def persist_pipeline_snapshot(
                     active_stage_ids=active_stage_ids,
                 )
                 projections_consistent = _stage_snapshot_projection_is_consistent(conn, run_id)
-                full_snapshot_indexes = {entry[0] for entry in prepared_export_entries}
-                delta_indexes = (
-                    {entry[0] for entry in resolved_delta_entries}
+                canonical_screening_entries = {
+                    entry[0]: entry for entry in prepared_export_entries if entry[1] == "screening"
+                }
+                delta_screening_entries = (
+                    {entry[0]: entry for entry in resolved_delta_entries}
                     if resolved_delta_entries is not None
-                    else set()
+                    else {}
+                )
+                delta_matches_canonical_screening = (
+                    bool(delta_screening_entries)
+                    and set(delta_screening_entries).issubset(canonical_screening_entries)
+                    and all(
+                        delta_screening_entries[source_index] == canonical_screening_entries[source_index]
+                        for source_index in delta_screening_entries
+                    )
                 )
                 if (
                     resolved_delta_entries is None
                     or not projections_consistent
-                    or not delta_indexes.issubset(full_snapshot_indexes)
+                    or not delta_matches_canonical_screening
                 ):
                     stage_delta = False
                 else:
-                    prepared_export_entries = resolved_delta_entries
+                    prepared_export_entries = [
+                        *[entry for entry in prepared_export_entries if entry[1] != "screening"],
+                        *resolved_delta_entries,
+                    ]
                     prepared_export_source_indexes = tuple(
-                        sorted({entry[0] for entry in resolved_delta_entries})
+                        sorted({entry[0] for entry in prepared_export_entries})
                     )
             elif stage_delta and not _stage_snapshot_projection_is_consistent(conn, run_id):
                 # Incremental writes assume the normalized stage and aggregate projections

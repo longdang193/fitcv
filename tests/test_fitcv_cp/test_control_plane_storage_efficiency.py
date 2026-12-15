@@ -1482,6 +1482,82 @@ def test_export_transaction_prepares_projections_before_writer_lock_and_preserve
     assert sqlite_store.update_run_results_export(run.run_id, "not-valid-json")["persistence_status"] == "persisted"
 
 
+def test_structured_payload_update_fences_stale_prepared_projection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fitcv.enrich import _ensure_sqlite_run_structured_jobs_table, load_run_structured_jobs
+
+    db_path = _configure_db(tmp_path, monkeypatch)
+    run = _make_run("run-structured-payload-projection-fence", status=RunStatus.RUNNING)
+    job = {
+        "title": "Backend Engineer",
+        "company": "Example Co",
+        "job_url": "https://example.com/structured-payload-fence",
+        "raw_job_fingerprint": "fp-structured-payload-fence",
+    }
+    created = sqlite_store.create_run_bundle(
+        run,
+        input_resource={
+            "original_filename": "jobs.json",
+            "media_type": "application/json",
+            "jobs_snapshot_json": json.dumps([job]),
+            "jobs_manifest_json": "{}",
+            "candidate_profile_name": "Test Candidate",
+            "candidate_profile_json": "{}",
+        },
+        jobs=[job],
+    )
+    run_job_id = created["run_job_ids"][0]
+    with sqlite3.connect(db_path) as conn:
+        _ensure_sqlite_run_structured_jobs_table(conn)
+
+    timestamp = "2026-12-15T10:00:00+00:00"
+    structured = {
+        "run_job_id": run_job_id,
+        "job_url": job["job_url"],
+        "raw_job_fingerprint": job["raw_job_fingerprint"],
+        "location": "Rome, Italy",
+        "required_skills_canonical": ["python"],
+        "enriched_at": timestamp,
+    }
+    load_run_structured_jobs([structured], run.run_id, {})
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE run_jobs SET search_text_normalized='stale projection' WHERE run_job_id=?",
+            (run_job_id,),
+        )
+        conn.commit()
+    export_json = json.dumps({
+        "results": [{
+            "job_url": job["job_url"],
+            "raw_job_fingerprint": job["raw_job_fingerprint"],
+            "job_outcome": {"job_key": "input:0", "stage": "ranking", "outcome": "accepted"},
+        }]
+    })
+    prepare = sqlite_store._prepare_export_projection_state
+
+    def update_payload_after_preparation(target_db_path: Path, target_run_id: str, target_export: str):
+        prepared = prepare(target_db_path, target_run_id, target_export)
+        load_run_structured_jobs(
+            [{**structured, "location": "Lyon, Italy"}],
+            run.run_id,
+            {},
+        )
+        return prepared
+
+    monkeypatch.setattr(sqlite_store, "_prepare_export_projection_state", update_payload_after_preparation)
+    result = sqlite_store.update_run_results_export(run.run_id, export_json)
+    assert result["persistence_status"] == "persisted"
+
+    with sqlite3.connect(db_path) as conn:
+        search_text = str(conn.execute(
+            "SELECT search_text_normalized FROM run_jobs WHERE run_job_id=?",
+            (run_job_id,),
+        ).fetchone()[0])
+    assert "lyon" in search_text
+    assert "rome" not in search_text
+
+
 def test_cancellation_state_poll_bounds_queries_payload_and_matches_get_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

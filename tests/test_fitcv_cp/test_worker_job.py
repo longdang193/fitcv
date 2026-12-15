@@ -5400,6 +5400,7 @@ def test_worker_threads_typed_stage_record_delta_into_snapshot_commit() -> None:
         "stage_transition_artifacts": {"stages": {"screening": {"status": "completed"}}},
         "stage_record_deltas": [delta],
         "export_results": [{
+                "run_job_id": "job-a",
             "job_outcome": {
                 "job_key": "input:0",
                 "stage": "screening",
@@ -5456,6 +5457,10 @@ def test_worker_uses_full_snapshot_for_legacy_or_partial_run_state() -> None:
     typed_delta_summary = {
         **full_summary,
         "last_completed_stage": "rule_filter",
+        "export_results": [
+            {"run_job_id": "job-a", "job_outcome": {"stage": "screening", "outcome": "accepted"}},
+            {"run_job_id": "job-b", "job_outcome": {"stage": "screening", "outcome": "rejected"}},
+        ],
         "stage_record_deltas": [{
             "schema_version": "stage_record_delta.v1",
             "stage_id": "screening",
@@ -5486,6 +5491,17 @@ def test_worker_uses_full_snapshot_for_legacy_or_partial_run_state() -> None:
             }],
         },
     )
+    malformed_status_summary = {
+        **typed_delta_summary,
+        "stage_record_deltas": [{
+            **typed_delta_summary["stage_record_deltas"][0],
+            "records": [{
+                **typed_delta_summary["stage_record_deltas"][0]["records"][0],
+                "status": ["passed"],
+            }, typed_delta_summary["stage_record_deltas"][0]["records"][1]],
+        }],
+    }
+    assert not _snapshot_stage_delta_is_safe(run_record, malformed_status_summary)
     assert not _snapshot_stage_delta_is_safe(
         run_record,
         {**typed_delta_summary, "export_results": None},

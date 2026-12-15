@@ -2665,7 +2665,6 @@ def _build_stage_progress_summary(
     candidate_query_components: dict[str, Any] | None = None,
     candidate_query_debug: dict[str, Any] | None = None,
     final_top_n: int | None = None,
-    stage_record_deltas: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     raw_jobs = list(state.get("raw_jobs") or [])
     normalized = list(state.get("normalized") or [])
@@ -2770,93 +2769,69 @@ def _build_stage_progress_summary(
             stage_transition_artifacts=stage_transition_artifacts,
             config=config,
         )
-        summary["stage_record_deltas"] = list(stage_record_deltas or [])
+        screening_delta = _build_screening_stage_record_delta(summary["export_results"])
+        summary["stage_record_deltas"] = [screening_delta] if screening_delta is not None else []
     return summary
 
 
 def _build_screening_stage_record_delta(
-    enriched: list[dict[str, Any]],
-    passed_jobs: list[dict[str, Any]],
-    rejected_jobs: list[dict[str, Any]],
+    export_results: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
-    """Build an exact screening-stage update from its input and result partition."""
-    source_by_url: dict[str, dict[str, Any]] = {}
-    run_job_ids: list[str] = []
-    for row in enriched:
-        if not isinstance(row, dict):
-            return None
-        job_url = extract_job_url(row)
-        run_job_id = str(row.get("run_job_id") or "").strip()
-        if not job_url or not run_job_id or job_url in source_by_url or run_job_id in run_job_ids:
-            return None
-        source_by_url[job_url] = row
-        run_job_ids.append(run_job_id)
-    if not source_by_url:
-        return None
-
-    passed_by_url: dict[str, dict[str, Any]] = {}
-    for row in passed_jobs:
-        if not isinstance(row, dict):
-            return None
-        job_url = extract_job_url(row)
-        if not job_url or job_url in passed_by_url or job_url not in source_by_url:
-            return None
-        if str(row.get("run_job_id") or "").strip() != str(source_by_url[job_url]["run_job_id"]).strip():
-            return None
-        if not isinstance(row.get("marks", []), list):
-            return None
-        passed_by_url[job_url] = row
-
-    rejected_by_url: dict[str, dict[str, Any]] = {}
-    for row in rejected_jobs:
-        if not isinstance(row, dict):
-            return None
-        job_url = extract_job_url(row)
-        if not job_url or job_url in rejected_by_url or job_url not in source_by_url:
-            return None
-        rejected_run_job_id = str(row.get("run_job_id") or "").strip()
-        if rejected_run_job_id and rejected_run_job_id != str(source_by_url[job_url]["run_job_id"]).strip():
-            return None
-        if not isinstance(row.get("reasons", []), list) or not isinstance(row.get("marks", []), list):
-            return None
-        rejected_by_url[job_url] = row
-    if set(passed_by_url).intersection(rejected_by_url):
-        return None
-    if set(passed_by_url).union(rejected_by_url) != set(source_by_url):
-        return None
-
+    """Build the screening delta from canonical exports so it matches full persistence."""
     records: list[dict[str, Any]] = []
-    for job_url, source_row in source_by_url.items():
-        rejection = rejected_by_url.get(job_url)
-        if rejection is None:
-            records.append(
-                {
-                    "run_job_id": str(source_row["run_job_id"]),
-                    "stage_id": "screening",
-                    "status": "passed",
-                    "outcome_code": "advanced",
-                    "reason_code": None,
-                    "evidence": {},
-                }
-            )
+    run_job_ids: set[str] = set()
+    for row in export_results:
+        if not isinstance(row, dict):
+            return None
+        outcome = row.get("job_outcome")
+        if not isinstance(outcome, dict) or outcome.get("stage") not in {"rule_filter", "screening"}:
             continue
-        reasons = [str(reason) for reason in list(rejection.get("reasons") or []) if str(reason)]
+        run_job_id = str(row.get("run_job_id") or "").strip()
+        outcome_code = str(outcome.get("outcome") or "").strip()
+        reason_code = outcome.get("reason_code")
+        if (
+            not run_job_id
+            or run_job_id in run_job_ids
+            or outcome_code not in {"accepted", "rejected"}
+            or (reason_code is not None and not isinstance(reason_code, str))
+        ):
+            return None
+        cv_analysis = row.get("cv_analysis") if isinstance(row.get("cv_analysis"), dict) else {}
+        evidence = {
+            "evidence_ref": outcome.get("evidence_ref"),
+            "skip_is_terminal_rejection": False,
+            "pipeline_status": row.get("pipeline_status"),
+            "recommendation": (
+                row.get("fit_classification")
+                or row.get("recommendation")
+                or cv_analysis.get("fit_classification")
+            ),
+            "ranking_fit_label": row.get("ranking_fit_label")
+            or cv_analysis.get("ranking_fit_label"),
+            "experience_evidence_summary": row.get("experience_evidence_summary")
+            or cv_analysis.get("experience_evidence_summary")
+            or {},
+            "failure_diagnostic": row.get("failure_diagnostic"),
+        }
         records.append(
             {
-                "run_job_id": str(source_row["run_job_id"]),
+                "run_job_id": run_job_id,
                 "stage_id": "screening",
-                "status": "rejected",
-                "outcome_code": "rejected",
-                "reason_code": reasons[0] if reasons else "rule_filter_rejected",
-                "evidence": {"reasons": reasons, "marks": list(rejection.get("marks") or [])},
+                "status": "rejected" if outcome_code == "rejected" else "passed",
+                "outcome_code": outcome_code,
+                "reason_code": reason_code,
+                "evidence": evidence,
             }
         )
+        run_job_ids.add(run_job_id)
+    if not records:
+        return None
     return {
         "schema_version": "stage_record_delta.v1",
         "stage_id": "screening",
         "complete": True,
         "record_count": len(records),
-        "affected_run_job_ids": run_job_ids,
+        "affected_run_job_ids": [record["run_job_id"] for record in records],
         "records": records,
     }
 
@@ -2914,7 +2889,6 @@ def _handle_stage_boundary(
     candidate_query_debug: dict[str, Any],
     final_top_n: int,
     stage_progress_callback: Callable[[dict[str, Any]], None] | None,
-    stage_record_deltas: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
     if stage_progress_callback is not None:
         stage_progress_callback(
@@ -2929,7 +2903,6 @@ def _handle_stage_boundary(
                 candidate_query_components=candidate_query_components,
                 candidate_query_debug=candidate_query_debug,
                 final_top_n=final_top_n,
-                stage_record_deltas=stage_record_deltas,
             )
         )
     if stop_after_stage == last_completed_stage:
@@ -5459,11 +5432,6 @@ def run_pipeline(
                     passed_jobs,
                     candidate_filter_rejected_jobs,
                 )
-                screening_stage_record_delta = _build_screening_stage_record_delta(
-                    enriched,
-                    passed_jobs,
-                    candidate_filter_rejected_jobs,
-                )
                 set_span_attributes(
                     {
                         "candidate_skills": len(candidate_skill_names),
@@ -5485,11 +5453,6 @@ def run_pipeline(
                 candidate_query_debug=candidate_query_debug,
                 final_top_n=final_top_n,
                 stage_progress_callback=stage_progress_callback,
-                stage_record_deltas=(
-                    [screening_stage_record_delta]
-                    if screening_stage_record_delta is not None
-                    else []
-                ),
             )
             if stage_boundary_result is not None:
                 return stage_boundary_result
