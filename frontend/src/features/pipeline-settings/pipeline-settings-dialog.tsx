@@ -389,7 +389,23 @@ export const PipelineSettingsDialog: React.FC<PipelineSettingsDialogProps> = ({
   const dirtyCount = Object.keys(dirtyChanges).length;
 
   const handleFieldChange = (key: string, value: any) => {
-    setDraftValues((prev) => ({ ...prev, [key]: value }));
+    setDraftValues((prev) => {
+      const next = { ...prev, [key]: value };
+      const prefix = "evidence_retrieval.semantic_alignment.";
+      const backendKey = prefix + "embedding_backend";
+      const modelKey = prefix + "model";
+      const dimensionKey = prefix + "embedding_dimension";
+      const localDefault = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2";
+      if (key === backendKey && value !== prev[backendKey]) {
+        next[modelKey] = value === "google_gemini" ? "gemini-embedding-001" : localDefault;
+        next[dimensionKey] = value === "google_gemini" ? 768 : 384;
+      }
+      if (key === modelKey && value !== prev[modelKey]) {
+        next[backendKey] = value === "gemini-embedding-001" ? "google_gemini" : "sentence_transformers";
+        next[dimensionKey] = value === "gemini-embedding-001" ? 768 : value === "BAAI/bge-m3" ? 1024 : 384;
+      }
+      return next;
+    });
   };
 
   const handleMembershipToggle = (key: string, member: string, checked: boolean) => {
@@ -793,6 +809,9 @@ export const PipelineSettingsDialog: React.FC<PipelineSettingsDialogProps> = ({
                                     aria-label={field.label}
                                     aria-describedby={controlDescribedBy}
                                   >
+                                    {selectVal && !(field.options || []).some((option) => option.value === selectVal) && (
+                                      <option value={selectVal}>{selectVal} (configured)</option>
+                                    )}
                                     {(field.options || []).map((option) => (
                                       <option key={option.value} value={option.value}>
                                         {option.label}

@@ -1052,8 +1052,7 @@ def test_settings_surfaces_move_shared_retrieval_and_enforce_readonly_factor_wei
     assert "<select" in shortlisting
     assert 'data-setting-key="evidence_retrieval.semantic_alignment.enabled"' in shortlisting
     assert 'data-setting-key="evidence_retrieval.semantic_alignment.channel_pool_size"' in shortlisting
-    assert 'data-setting-value="evidence_retrieval.semantic_alignment.model"' in shortlisting
-    assert 'aria-readonly="true"' in shortlisting
+    assert 'data-manage-row="embedding-configuration"' in shortlisting
     assert 'data-manage-row="cv-skills"' in shortlisting
 
     assert "Preference Fit Balance" not in ranking

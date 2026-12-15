@@ -14,6 +14,7 @@ evidence_retrieval:
     enabled: true
     embedding_backend: google_gemini
     model: gemini-embedding-001
+    embedding_dimension: 768
     required_skill_lexical_weight: 0.70
     required_skill_semantic_weight: 0.30
     role_lexical_weight: 0.60

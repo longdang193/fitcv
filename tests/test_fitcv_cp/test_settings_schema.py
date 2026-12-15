@@ -263,7 +263,6 @@ def test_schema_has_required_fields():
 
 def test_schema_tracks_metadata_only_keys_from_registry_truth() -> None:
     assert metadata_only_settings_keys() == {
-        "evidence_retrieval.semantic_alignment.model",
         "cv_preset",
         "ranking_policy.structured_factor_weights.must_have_match",
         "ranking_policy.structured_factor_weights.title_relevance",
@@ -278,7 +277,7 @@ def test_schema_tracks_editable_keys_separately_from_metadata_only() -> None:
     editable_keys = editable_settings_keys()
     assert "cv_generation_model" in editable_keys
     assert "cv_preset" not in editable_keys
-    assert "evidence_retrieval.semantic_alignment.model" not in editable_keys
+    assert "evidence_retrieval.semantic_alignment.model" in editable_keys
     assert "ranking_policy.structured_factor_weights.must_have_match" not in editable_keys
     assert "ranking_policy.declared_preference_component_weights.domain" not in editable_keys
 
@@ -425,7 +424,9 @@ def test_agentic_settings_section_ownership_is_explicit() -> None:
         "synonym_management.auto_accept_ai_action_enabled",
     ]
     assert AGENTIC_SETTINGS_SECTIONS["agentic-advanced"] == [
+        "evidence_retrieval.semantic_alignment.embedding_backend",
         "evidence_retrieval.semantic_alignment.model",
+        "evidence_retrieval.semantic_alignment.embedding_dimension",
         "evidence_retrieval.semantic_alignment.required_skill_lexical_weight",
         "evidence_retrieval.semantic_alignment.required_skill_semantic_weight",
         "evidence_retrieval.semantic_alignment.role_lexical_weight",
@@ -439,10 +440,11 @@ def test_agentic_settings_section_ownership_is_explicit() -> None:
 
 
 def test_agentic_settings_mutability_distinguishes_editable_metadata_only_and_excluded() -> None:
-    assert metadata_only_agentic_settings_keys() == {
-        "evidence_retrieval.semantic_alignment.model",
-    }
+    assert metadata_only_agentic_settings_keys() == set()
     assert editable_agentic_settings_keys() == {
+        "evidence_retrieval.semantic_alignment.embedding_backend",
+        "evidence_retrieval.semantic_alignment.model",
+        "evidence_retrieval.semantic_alignment.embedding_dimension",
         "evidence_retrieval.experience_evidence_mode",
         "synonym_management.propose_enabled",
         "synonym_management.apply_approved_enabled",
@@ -679,7 +681,7 @@ def test_pipeline_projection_marks_editable_readonly_and_hidden_rows() -> None:
     assert rows["evidence_retrieval.semantic_alignment.enabled"]["kind"] == "direct"
     assert rows["evidence_retrieval.experience_evidence_mode"]["kind"] == "direct"
     assert rows["evidence_retrieval.experience_evidence_mode"]["default"] == "full"
-    assert rows["evidence_retrieval.semantic_alignment.model"]["kind"] == "readonly"
+    assert rows["embedding-configuration"]["kind"] == "manage"
     assert rows["evidence_retrieval.semantic_alignment.channel_pool_size"]["kind"] == "direct"
     assert rows["pipeline.ranking_request_max_chars"]["default"] == 25_000
     assert "cv_generation_model" not in rows
@@ -1970,8 +1972,9 @@ def test_evidence_retrieval_canonical_keys_and_shared_shortlisting_projection() 
         for key in ([row["key"]] if row.get("key") else row.get("keys", []))
     }
     assert canonical_keys <= shortlisting_keys
-    model_row = next(row for row in shortlisting_rows if row.get("key") == "evidence_retrieval.semantic_alignment.model")
-    assert model_row["kind"] == "readonly"
+    model_row = next(row for row in shortlisting_rows if row.get("id") == "embedding-configuration")
+    assert model_row["kind"] == "manage"
+    assert set(model_row["keys"]) == {"evidence_retrieval.semantic_alignment.embedding_backend", "evidence_retrieval.semantic_alignment.model", "evidence_retrieval.semantic_alignment.embedding_dimension"}
     assert any(row.get("key") == "evidence_retrieval.semantic_alignment.channel_pool_size" for row in shortlisting_rows)
 
     cv_gen_keys = {
@@ -2035,3 +2038,21 @@ def test_shortlist_legacy_modes_remain_selectable_with_unchanged_defaults() -> N
         "pipeline.shortlist_strategy": "legacy_retrieval_v1",
         "pipeline.shortlist_policy": "legacy_production_v1",
     })
+
+
+def test_embedding_configuration_validates_online_and_offline_as_one_contract() -> None:
+    from fitcv_cp.settings_schema import validate_settings, ValidationError, apply_settings_to_config
+    from fitcv.embeddings import get_embedding_backend, get_embedding_dimension, get_shortlist_embedding_model
+    prefix = "evidence_retrieval.semantic_alignment."
+    settings = {prefix + "embedding_backend": "sentence_transformers", prefix + "model": "BAAI/bge-m3", prefix + "embedding_dimension": 1024}
+    validate_settings(settings)
+    config = {"embedding_backend": "google_gemini", "embedding_dimension": 768, "shortlist_embedding_model": "gemini-embedding-001"}
+    apply_settings_to_config(config, settings)
+    assert get_embedding_backend(config) == "sentence_transformers"
+    assert get_shortlist_embedding_model(config) == "BAAI/bge-m3"
+    assert get_embedding_dimension(config) == 1024
+    with pytest.raises(ValidationError):
+        validate_settings({**settings, prefix + "embedding_dimension": 768})
+    with pytest.raises(ValidationError):
+        validate_settings({**settings, prefix + "embedding_backend": "google_gemini"})
+    validate_settings({prefix + "embedding_backend": "google_gemini", prefix + "model": "gemini-embedding-001", prefix + "embedding_dimension": 1536})
