@@ -1275,6 +1275,10 @@ def _apply_trigger_runtime_envelope(
     candidate_profile_json: str | None,
     run_mode: str,
 ) -> dict[str, Any]:
+    effective_config = normalize_evidence_retrieval_config(
+        effective_config,
+        remove_legacy_aliases=True,
+    )
     synonym_management = dict(effective_config.get("synonym_management") or {})
     synonym_management.setdefault("auto_accept_suggestions_enabled", False)
     synonym_management.setdefault("auto_accept_ai_action_enabled", True)

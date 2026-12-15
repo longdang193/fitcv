@@ -8326,7 +8326,7 @@ def append_process_event(
         disposition = _insert_process_event(
             conn, event, delivery_sinks=delivery_sinks, raise_on_conflict=raise_on_conflict
         )
-        if disposition != "conflict":
+        if disposition == "inserted":
             apply_active_stage_event(conn)
         return {
             "persistence_status": "persisted" if disposition != "conflict" else "failed",
@@ -8344,7 +8344,7 @@ def append_process_event(
                 delivery_sinks=delivery_sinks,
                 raise_on_conflict=raise_on_conflict,
             )
-            if disposition != "conflict":
+            if disposition == "inserted":
                 apply_active_stage_event(local_conn)
             local_conn.commit()
     except Exception as exc:

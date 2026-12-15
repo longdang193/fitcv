@@ -4153,6 +4153,34 @@ def test_trigger_runtime_envelope_snapshots_system_retry_resource(
     assert effective["runtime_inputs"]["system_settings_snapshot"] == system_snapshot
 
 
+def test_trigger_runtime_envelope_serializes_retrieval_settings_canonically() -> None:
+    from fitcv_cp import app as app_module
+
+    effective = app_module._apply_trigger_runtime_envelope(
+        {
+            "cv_analysis": {
+                "experience_evidence_mode": "strict",
+                "semantic_alignment": {"enabled": False},
+                "diagnostics": {"full_stage_traces": True},
+            },
+            "evidence_retrieval": {
+                "experience_evidence_mode": "strict",
+                "semantic_alignment": {"enabled": False},
+            },
+        },
+        jobs_input_source=None,
+        jobs_input_json=None,
+        jobs_input_manifest_json=None,
+        candidate_profile_source=None,
+        candidate_profile_json=None,
+        run_mode="run_all",
+    )
+
+    assert effective["evidence_retrieval"]["experience_evidence_mode"] == "strict"
+    assert effective["evidence_retrieval"]["semantic_alignment"]["enabled"] is False
+    assert effective["cv_analysis"] == {"diagnostics": {"full_stage_traces": True}}
+
+
 def test_post_runs_queue_failure_terminalizes_existing_run(tmp_path) -> None:
     jobs_file = tmp_path / "jobs.json"
     jobs_file.write_text(json.dumps([_valid_fitcv_job(jobUrl="http://a.com", job_url="http://a.com")]), encoding="utf-8")

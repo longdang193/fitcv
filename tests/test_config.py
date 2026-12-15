@@ -2007,6 +2007,33 @@ def test_load_config_combines_legacy_and_canonical_policy_sources_with_canonical
     }
 
 
+def test_load_config_legacy_policy_values_override_flat_canonical_defaults(tmp_path: Path) -> None:
+    env_yaml = _write_minimal_eligibility_config(tmp_path)
+    (tmp_path / "config" / "evidence_retrieval.yaml").write_text(
+        "evidence_retrieval:\n"
+        "  experience_evidence_mode: full\n"
+        "  semantic_alignment:\n"
+        "    enabled: true\n"
+        "    channel_pool_size: 4\n",
+        encoding="utf-8",
+    )
+    legacy_policy = tmp_path / "config" / "policy" / "cv_analysis.yaml"
+    legacy_policy.write_text(
+        "cv_analysis:\n"
+        "  experience_evidence_mode: strict\n"
+        "  semantic_alignment:\n"
+        "    enabled: false\n"
+        "    channel_pool_size: 0\n",
+        encoding="utf-8",
+    )
+
+    cfg = load_config(env_yaml)
+
+    assert cfg["evidence_retrieval"]["experience_evidence_mode"] == "strict"
+    assert cfg["evidence_retrieval"]["semantic_alignment"]["enabled"] is False
+    assert cfg["evidence_retrieval"]["semantic_alignment"]["channel_pool_size"] == 0
+
+
 def test_load_config_requires_canonical_eligibility_policy_in_strict_mode(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

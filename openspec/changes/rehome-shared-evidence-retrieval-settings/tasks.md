@@ -19,6 +19,7 @@
 - [x] 3.2 Test the complete precedence matrix for explicit canonical/legacy values, old/new policy files, partial objects, explicit false/zero, and conflicting sources; verify the resolved effective value matches established source priority.
 - [x] 3.3 Preserve historical snapshot defaulting and settings semantics without rewriting snapshots; verify old snapshots load using captured or historically applicable values rather than current defaults.
 - [x] 3.4 Preserve pre-migration fingerprint and reuse compatibility; verify actual lookup reuses eligible historical fixtures and rejects mismatched or unprovable identities safely.
+- [x] 3.5 Regress legacy policy overrides against flat canonical defaults and verify newly serialized run snapshots contain canonical retrieval settings only.
 
 ## 4. Migrate all active retrieval callers
 

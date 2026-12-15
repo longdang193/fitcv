@@ -4541,6 +4541,51 @@ def test_cv_generation_start_event_does_not_reopen_terminal_stage() -> None:
         "succeeded", 15, 15, "2026-12-15T16:00:00+00:00", finished_at
     )
 
+
+def test_duplicate_cv_generation_start_event_does_not_reopen_skipped_stage() -> None:
+    from fitcv_cp.models import build_process_event
+
+    run_id = "run-cv-generation-stage-duplicate"
+    _create_normalized_run_with_jobs(
+        run_id,
+        [{"title": "Analyst", "job_url": "https://example.com/analyst"}],
+    )
+    sqlite_store.update_run_status(run_id, RunStatus.RUNNING)
+    event = build_process_event(
+        process_type="pipeline",
+        process_id=run_id,
+        event_id="cv-generation-start-duplicate",
+        operation="layer4_cv_generation_started",
+        state="progress",
+        level="info",
+        message="CV generation started [item 1/15]",
+        payload={
+            "event_name": "cv_generation_started",
+            "input_snapshot": {"generation_index": 0, "generation_total": 15},
+            "artifact_refs": {"stage_id": "cv_generation"},
+        },
+    )
+    sqlite_store.append_process_event(event)
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+        conn.execute(
+            """UPDATE run_stage_executions SET status='skipped', finished_at='finished'
+               WHERE run_id=? AND stage_id='cv-generation'""",
+            (run_id,),
+        )
+        conn.commit()
+
+    sqlite_store.append_process_event(event)
+
+    with sqlite_store._sqlite_connection(
+        Path(sqlite_store._local_sqlite_path()), read_only=True
+    ) as conn:
+        stage = conn.execute(
+            "SELECT status, finished_at FROM run_stage_executions WHERE run_id=? AND stage_id='cv-generation'",
+            (run_id,),
+        ).fetchone()
+    assert tuple(stage) == ("skipped", "finished")
+
+
 def test_update_status_running_clears_terminal_finished_at_for_replay() -> None:
     run = _make_run("run-replay")
     run.status = RunStatus.SUCCEEDED

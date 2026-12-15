@@ -16,3 +16,8 @@ The system SHALL persist an active stage as running when a valid start or progre
 #### Scenario: A late start event follows a terminal transition
 - **WHEN** a terminal stage transition is already persisted before a duplicate or delayed start event arrives
 - **THEN** the terminal stage status and completion timestamp remain unchanged
+
+#### Scenario: An equal event is delivered again
+- **WHEN** an already-persisted start or progress event is delivered again with the same fingerprint
+- **THEN** event persistence remains idempotent
+- **AND** replaying the event does not reapply its stage-state transition

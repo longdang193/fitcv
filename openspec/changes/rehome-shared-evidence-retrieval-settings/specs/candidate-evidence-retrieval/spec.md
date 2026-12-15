@@ -57,6 +57,12 @@ The system SHALL preserve established source precedence when mapping legacy retr
 - **WHEN** a source contains a partial settings object with an explicit `false` or `0` value
 - **THEN** the explicit value is preserved during alias normalization and merge
 
+#### Scenario: New run snapshots use canonical retrieval keys
+- **WHEN** a new run captures its effective retrieval settings
+- **THEN** migrated retrieval values are stored under `evidence_retrieval.*`
+- **AND** the equivalent legacy aliases are omitted from the new snapshot
+- **AND** unrelated `cv_analysis` diagnostics remain preserved
+
 ### Requirement: Historical runs retain captured retrieval semantics and safe reuse
 The system SHALL resolve historical retrieval using the run's captured settings and preserve reuse only when compatibility with the historical artifact identity is established.
 

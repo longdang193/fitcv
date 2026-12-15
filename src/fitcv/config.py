@@ -188,7 +188,11 @@ def _merge_missing_retrieval_values(primary: Any, fallback: Any) -> dict[str, An
     return result
 
 
-def normalize_evidence_retrieval_config(config: dict[str, Any] | None) -> dict[str, Any]:
+def normalize_evidence_retrieval_config(
+    config: dict[str, Any] | None,
+    *,
+    remove_legacy_aliases: bool = False,
+) -> dict[str, Any]:
     """Project legacy retrieval aliases into the canonical owner, leaf by leaf.
 
     Call this on one source layer before merging it with another. Existing
@@ -210,6 +214,14 @@ def normalize_evidence_retrieval_config(config: dict[str, Any] | None) -> dict[s
         canonical,
         legacy_retrieval,
     )
+    if remove_legacy_aliases and isinstance(legacy, dict):
+        legacy_without_retrieval = dict(legacy)
+        for key in ("semantic_alignment", "experience_evidence_mode", "selection_policy"):
+            legacy_without_retrieval.pop(key, None)
+        if legacy_without_retrieval:
+            normalized["cv_analysis"] = legacy_without_retrieval
+        else:
+            normalized.pop("cv_analysis", None)
     return normalized
 SUPPORTED_PROVIDER_TYPES = frozenset({"openai", "openai_compatible"})
 SUPPORTED_AUTH_MODES = frozenset({"required", "optional", "none"})
@@ -1511,9 +1523,23 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
             and not env_has_retrieval_settings
             and isinstance(policy.get("evidence_retrieval"), dict)
         ):
-            cfg["evidence_retrieval"] = _merge_missing_retrieval_values(
-                cfg.get("evidence_retrieval"), policy["evidence_retrieval"]
+            current_retrieval = cfg.get("evidence_retrieval")
+            legacy_policy_overrides_defaults = (
+                policy_name == "cv_analysis"
+                and not (
+                    (canonical_path := loaded_policy_paths.get("evidence_retrieval"))
+                    and canonical_path.parent.name == "policy"
+                    and canonical_path.name == "evidence_retrieval.yaml"
+                )
             )
+            if legacy_policy_overrides_defaults:
+                cfg["evidence_retrieval"] = _merge_missing_retrieval_values(
+                    policy["evidence_retrieval"], current_retrieval
+                )
+            else:
+                cfg["evidence_retrieval"] = _merge_missing_retrieval_values(
+                    current_retrieval, policy["evidence_retrieval"]
+                )
         for key, value in policy.items():
             if key not in cfg:  # never overwrite .env.yaml values
                 cfg[key] = value
