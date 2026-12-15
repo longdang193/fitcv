@@ -5363,6 +5363,72 @@ def test_shared_progress_snapshot_persists_normalized_pipeline_state() -> None:
     assert "stage_transition_artifacts_json" in transition["compatibility_fields"]
 
 
+def test_worker_threads_typed_stage_record_delta_into_snapshot_commit() -> None:
+    from fitcv_cp.models import PipelineRun
+    from fitcv_cp.worker_job import _persist_shared_progress_snapshot
+
+    snapshot_at = datetime.datetime(2026, 12, 15, 12, tzinfo=datetime.timezone.utc)
+    run_record = PipelineRun(
+        run_id="run-typed-progress",
+        status=RunStatus.RUNNING,
+        triggered_by="tester",
+        trigger_source="test",
+        jobs_path="jobs.json",
+        config_path=".env.yaml",
+        created_at=snapshot_at,
+        stage_transition_artifacts_json=None,
+        completed_stages=[],
+    )
+    delta = {
+        "schema_version": "stage_record_delta.v1",
+        "stage_id": "screening",
+        "complete": True,
+        "record_count": 1,
+        "affected_run_job_ids": ["job-a"],
+        "records": [{
+            "run_job_id": "job-a",
+            "stage_id": "screening",
+            "status": "passed",
+            "outcome_code": "advanced",
+            "reason_code": None,
+            "evidence": {"marks": []},
+        }],
+    }
+    summary = {
+        "completed_stages": ["normalize", "enrich", "rule_filter"],
+        "last_completed_stage": "rule_filter",
+        "stage_transition_artifacts": {"stages": {"screening": {"status": "completed"}}},
+        "stage_record_deltas": [delta],
+        "export_results": [{
+                "run_job_id": "job-a",
+            "job_outcome": {
+                "job_key": "input:0",
+                "stage": "screening",
+                "outcome": "accepted",
+            },
+        }],
+    }
+    with patch("fitcv_cp.worker_job.get_run", return_value=run_record), \
+         patch("fitcv_cp.worker_job.update_run_status"), \
+         patch("fitcv_cp.worker_job.update_run_progress"), \
+         patch("fitcv_cp.worker_job.update_run_stage_transition_artifacts"), \
+         patch("fitcv_cp.worker_job._persist_mapping_suggestions_snapshot"), \
+         patch("fitcv_cp.worker_job._synonym_propose_enabled_from_run_record", return_value=False), \
+         patch("fitcv_cp.worker_job.commit_run_lifecycle_transition") as mock_commit_transition:
+        _persist_shared_progress_snapshot(
+            run_id=run_record.run_id,
+            run_record=run_record,
+            summary=summary,
+            snapshot_at=snapshot_at,
+            client=None,
+            run_status=RunStatus.RUNNING,
+        )
+
+    transition = mock_commit_transition.call_args.kwargs
+    assert transition["snapshot_stage_delta"] is True
+    assert transition["snapshot_summary"]["stage_record_deltas"] == [delta]
+
+
 def test_worker_uses_full_snapshot_for_legacy_or_partial_run_state() -> None:
     from types import SimpleNamespace
 
@@ -5388,6 +5454,58 @@ def test_worker_uses_full_snapshot_for_legacy_or_partial_run_state() -> None:
         created_at=now,
     )
     assert _snapshot_stage_delta_is_safe(run_record, full_summary)
+    typed_delta_summary = {
+        **full_summary,
+        "last_completed_stage": "rule_filter",
+        "export_results": [
+            {"run_job_id": "job-a", "job_outcome": {"stage": "screening", "outcome": "accepted"}},
+            {"run_job_id": "job-b", "job_outcome": {"stage": "screening", "outcome": "rejected"}},
+        ],
+        "stage_record_deltas": [{
+            "schema_version": "stage_record_delta.v1",
+            "stage_id": "screening",
+            "complete": True,
+            "record_count": 2,
+            "affected_run_job_ids": ["job-a", "job-b"],
+            "records": [
+                {
+                    "run_job_id": "job-a", "stage_id": "screening", "status": "passed",
+                    "outcome_code": "advanced", "reason_code": None, "evidence": {},
+                },
+                {
+                    "run_job_id": "job-b", "stage_id": "screening", "status": "rejected",
+                    "outcome_code": "rejected", "reason_code": "policy_rejected", "evidence": {},
+                },
+            ],
+        }],
+    }
+    assert _snapshot_stage_delta_is_safe(run_record, typed_delta_summary)
+    assert not _snapshot_stage_delta_is_safe(
+        run_record,
+        {
+            **typed_delta_summary,
+            "stage_record_deltas": [{
+                "stage_id": "screening",
+                "affected_run_job_ids": ["job-a", "job-b"],
+                "records": [typed_delta_summary["stage_record_deltas"][0]["records"][0]],
+            }],
+        },
+    )
+    malformed_status_summary = {
+        **typed_delta_summary,
+        "stage_record_deltas": [{
+            **typed_delta_summary["stage_record_deltas"][0],
+            "records": [{
+                **typed_delta_summary["stage_record_deltas"][0]["records"][0],
+                "status": ["passed"],
+            }, typed_delta_summary["stage_record_deltas"][0]["records"][1]],
+        }],
+    }
+    assert not _snapshot_stage_delta_is_safe(run_record, malformed_status_summary)
+    assert not _snapshot_stage_delta_is_safe(
+        run_record,
+        {**typed_delta_summary, "export_results": None},
+    )
     assert not _snapshot_stage_delta_is_safe(run_record, {"completed_stages": []})
     # This is the shape emitted by the live pipeline stage-progress callback:
     # artifact metadata is present, but no authoritative changed export rows.
@@ -6851,3 +6969,138 @@ def test_execute_manual_cv_generation_unranked_preserves_artifacts_and_handles_p
         assert json.loads(run_after.stage_transition_artifacts_json) == stage_artifacts
     finally:
         shutil.rmtree(Path("artifacts") / "live_run_run-worker-unranked", ignore_errors=True)
+
+
+def test_worker_cancellation_poll_throttles_and_ignores_blank_timestamp() -> None:
+    client = MagicMock()
+    client.query.return_value.result.return_value = iter([])
+    mock_run = MagicMock()
+    mock_run.effective_settings_json = None
+    mock_run.cancel_requested_at = None
+
+    observed_checks: list[bool] = []
+    clock = {"now": 10.0}
+    poll_responses = iter([
+        {"cancel_requested_at": "   "},
+        {"cancel_requested_at": "2026-12-15T11:00:00+00:00"},
+    ])
+
+    def run_pipeline_stub(**kwargs):
+        check = kwargs["cancellation_check"]
+        observed_checks.append(check())
+        clock["now"] = 10.5
+        observed_checks.append(check())
+        clock["now"] = 12.1
+        observed_checks.append(check())
+        return {
+            "run_id": "r-cancel-throttle",
+            "total_jobs": 0,
+            "passed_filter": 0,
+            "ranked": 0,
+            "cvs_generated": 0,
+            "export_results": [],
+        }
+
+    with patch("fitcv_cp.worker_job._get_bq", return_value=client), \
+         patch("fitcv_cp.worker_job.get_run", return_value=mock_run), \
+         patch("fitcv_cp.worker_job.time.monotonic", side_effect=lambda: clock["now"]), \
+         patch(
+             "fitcv_cp.worker_job.get_run_cancellation_state",
+             side_effect=lambda _run_id: next(poll_responses),
+         ) as mock_cancel_state, \
+         patch("fitcv_cp.worker_job.run_pipeline", side_effect=run_pipeline_stub), \
+         patch("fitcv_cp.worker_job.update_run_status"), \
+         patch("fitcv_cp.worker_job.commit_run_lifecycle_transition"), \
+         patch("fitcv_cp.worker_job.append_event"):
+        execute_pipeline_run(
+            run_id="r-cancel-throttle",
+            jobs_path="data/jobs.json",
+            config_path=".env.yaml",
+        )
+
+    assert observed_checks == [False, False, True]
+    assert mock_cancel_state.call_count == 2
+
+
+def test_worker_determinism_diagnostic_uses_bounded_projection_and_tolerates_non_dict() -> None:
+    client = MagicMock()
+    client.query.return_value.result.return_value = iter([])
+    mock_run = MagicMock()
+    mock_run.effective_settings_json = None
+    mock_run.cancel_requested_at = None
+    mock_run.checkpoint_payload_json = None
+    mock_run.triggered_by = "admin"
+    mock_run.jobs_input_source = "upload"
+    mock_run.candidate_profile_source = "default_config"
+    mock_run.created_at = None
+    mock_run.started_at = None
+    mock_run.finished_at = None
+    mock_run.synonym_proposals_json = None
+    mock_run.run_mode = "run_all"
+
+    prior_snapshots = [
+        {"run_id": "r-legacy-list", "cv_generation_debug_json": "[]"},
+        {
+            "run_id": "r-prior-mismatch",
+            "cv_generation_debug_json": json.dumps({
+                "debug_records": [
+                    {
+                        "status": "validation_failed",
+                        "cv_generation_input_fingerprint": "in-fp-1",
+                        "validation_evidence_fingerprint": "ev-fp-1",
+                    }
+                ]
+            }),
+        },
+    ]
+
+    with patch("fitcv_cp.worker_job.run_pipeline", return_value={
+        "run_id": "r-det-worker",
+        "total_jobs": 1,
+        "passed_filter": 1,
+        "ranked": 1,
+        "cvs_generated": 1,
+        "completed_stages": [
+            "normalize", "enrich", "rule_filter", "shortlist", "ranking", "cv_analysis", "cv_generation"
+        ],
+        "cv_generation_debug_records": [
+            {
+                "status": "accepted",
+                "job_url": "https://example.com/det-1",
+                "cv_generation_input_fingerprint": "in-fp-1",
+                "validation_evidence_fingerprint": "ev-fp-1",
+            }
+        ],
+        "stage_transition_artifacts": {"artifacts": {"stages": {"cv_generation": {"status": "completed"}}}},
+        "export_results": [],
+    }), patch("fitcv_cp.worker_job._get_bq", return_value=client), \
+       patch("fitcv_cp.worker_job.get_run", return_value=mock_run), \
+       patch(
+           "fitcv_cp.worker_job.list_run_cv_generation_debug_snapshots",
+           return_value=prior_snapshots,
+       ) as mock_det_snapshots, \
+       patch(
+           "fitcv_cp.worker_job.list_runs",
+           side_effect=AssertionError("determinism check must not hydrate full runs"),
+       ), \
+       patch("fitcv_cp.worker_job.update_run_status"), \
+       patch("fitcv_cp.worker_job.commit_run_lifecycle_transition"), \
+       patch("fitcv_cp.worker_job.append_event") as mock_append:
+        execute_pipeline_run(
+            run_id="r-det-worker",
+            jobs_path="data/sample_jobs.json",
+            config_path=".env.yaml",
+        )
+
+    mock_det_snapshots.assert_called_once_with(exclude_run_id="r-det-worker", limit=50)
+    det_events = [
+        call.args[0]
+        for call in mock_append.call_args_list
+        if call.args and getattr(call.args[0], "stage", "") == "determinism_violation"
+    ]
+    assert len(det_events) == 1
+    payload = json.loads(str(det_events[0].payload_json))
+    assert payload["mismatch_count"] == 1
+    assert payload["mismatches"][0]["prior_run_id"] == "r-prior-mismatch"
+    assert payload["mismatches"][0]["current_status"] == "accepted"
+    assert payload["mismatches"][0]["prior_status"] == "validation_failed"

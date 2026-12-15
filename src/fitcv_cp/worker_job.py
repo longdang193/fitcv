@@ -3474,7 +3474,75 @@ def _sync_central_synonym_suggestions(
             remaining_ids = next_remaining
 
 def _snapshot_stage_delta_is_safe(run_record: Any, summary: dict[str, Any]) -> bool:
-    """Use deltas only for normalized runs with the complete current snapshot shape."""
+    """Use only complete full snapshots or explicitly complete producer deltas."""
+    if "stage_record_deltas" in summary:
+        if (
+            not isinstance(run_record, PipelineRun)
+            or summary.get("last_completed_stage") != "rule_filter"
+            or not isinstance(summary.get("export_results"), list)
+            or not isinstance(summary.get("stage_transition_artifacts"), dict)
+            or not isinstance(summary.get("completed_stages"), list)
+        ):
+            return False
+        deltas = summary.get("stage_record_deltas")
+        if not isinstance(deltas, list) or len(deltas) != 1:
+            return False
+        delta = deltas[0]
+        if (
+            not isinstance(delta, dict)
+            or delta.get("schema_version") != "stage_record_delta.v1"
+            or delta.get("stage_id") != "screening"
+            or delta.get("complete") is not True
+        ):
+            return False
+        affected = delta.get("affected_run_job_ids")
+        records = delta.get("records")
+        if not isinstance(affected, list) or not affected or not isinstance(records, list):
+            return False
+        affected_ids = [str(value or "").strip() for value in affected]
+        screening_export_ids: list[str] = []
+        for export_row in summary["export_results"]:
+            if not isinstance(export_row, dict):
+                return False
+            outcome = export_row.get("job_outcome")
+            if not isinstance(outcome, dict) or outcome.get("stage") != "screening":
+                continue
+            export_run_job_id = str(export_row.get("run_job_id") or "").strip()
+            if not export_run_job_id:
+                return False
+            screening_export_ids.append(export_run_job_id)
+        record_ids = [
+            str(record.get("run_job_id") or "").strip()
+            for record in records
+            if isinstance(record, dict) and record.get("stage_id") == "screening"
+        ]
+        records_valid = all(
+            isinstance(record, dict)
+            and record.get("stage_id") == "screening"
+            and isinstance(record.get("status"), str)
+            and record.get("status") in {"passed", "rejected"}
+            and isinstance(record.get("outcome_code"), str)
+            and (record.get("reason_code") is None or isinstance(record.get("reason_code"), str))
+            and isinstance(record.get("evidence"), dict)
+            and (
+                record.get("status") != "passed"
+                or (record.get("outcome_code") == "advanced" and record.get("reason_code") is None)
+            )
+            and (record.get("status") != "rejected" or record.get("outcome_code") == "rejected")
+            for record in records
+        )
+        return (
+            all(affected_ids)
+            and len(affected_ids) == len(set(affected_ids))
+            and len(record_ids) == len(records)
+            and all(record_ids)
+            and len(record_ids) == len(set(record_ids))
+            and set(record_ids) == set(affected_ids)
+            and len(screening_export_ids) == len(set(screening_export_ids))
+            and set(record_ids) == set(screening_export_ids)
+            and delta.get("record_count") == len(record_ids)
+            and records_valid
+        )
     return (
         isinstance(run_record, PipelineRun)
         and isinstance(summary.get("export_results"), list)
@@ -4135,7 +4203,8 @@ def execute_pipeline_run(
                         lease_controller.assert_owned()
                     current_summary = get_run_cancellation_state(run_id)
                     _last_cancel_check_result = bool(
-                        current_summary and current_summary.get("cancel_requested_at") is not None
+                        current_summary
+                        and str(current_summary.get("cancel_requested_at") or "").strip()
                     )
                     _maybe_renew_attempt_lease()
                 except AttemptOwnershipLostError:
@@ -4500,6 +4569,8 @@ def execute_pipeline_run(
                         try:
                             prior_payload = json.loads(prior_debug_json)
                         except Exception:
+                            continue
+                        if not isinstance(prior_payload, dict):
                             continue
                         prior_records = list(prior_payload.get("debug_records") or prior_payload.get("cv_generation_debug_records") or [])
                         for prior_record in prior_records:

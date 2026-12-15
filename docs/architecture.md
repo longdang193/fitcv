@@ -206,6 +206,31 @@ before issuing one final `pipeline_runs` update. That update advances
 `row_revision` once; conflicts and failures roll back the snapshot and related
 event writes within the same transaction.
 
+#### Operational Read/Export Hot-Path Boundaries
+
+- **Cancellation polling (`get_run_cancellation_state`)**: The worker's
+  2-second cooperative cancellation poll reads only
+  `json_extract(compatibility_json, '$.cancel_requested_at')` from
+  `pipeline_runs` instead of hydrating the full `PipelineRun` record. Empty or
+  non-JSON values resolve safely to uncancelled without failing the poll.
+- **Bounded determinism history (`list_run_cv_generation_debug_snapshots`)**:
+  Terminal CV determinism checks query only non-empty
+  `cv_generation_debug_json` strings ordered by `created_at DESC, run_id DESC`
+  with `limit=50` (excluding the active run) rather than hydrating full historical
+  `PipelineRun` objects via `list_runs`, and tolerate legacy non-dict debug
+  payloads.
+- **Export transaction preparation and projection gating**: Both
+  `update_run_results_export` and `commit_run_lifecycle_transition` (when
+  `results_export_json` is supplied) prepare export change detection, structured
+  job resolution, and changed `run_jobs` query-projection updates in a read-only
+  pass before acquiring `BEGIN IMMEDIATE`. Inside the writer lock, they verify
+  run revision, prior export payload, `results_export_dirty`, `run_jobs` count,
+  and `run_structured_jobs` aggregate stats; uncontended writes apply only
+  changed `run_jobs` updates and one `pipeline_runs` update (skipping
+  projection refreshes altogether when export `results` are unchanged and
+  `results_export_dirty == 0`), while concurrent modifications fall back cleanly
+  to the in-lock full projection rebuild.
+
 ### Runtime Hot-Path Benchmark
 
 Run the fixed-data control-plane benchmark from the repository root before a
@@ -267,6 +292,29 @@ These are deterministic local fixture measurements, not provider or production
 latency guarantees. The compatibility API still returns a plain mapping without
 per-fingerprint `unresolved` status; callers must request a sufficient result
 limit.
+
+For the operational read/export hot-path pair (`--sizes 100,500 --warmups 1 --iterations 5 --skip-llm-transport`),
+pre-lock export projection preparation reduced SQLite writer-lock hold time on
+the 500-row changing export workload (`update_run_results_export`) from p50
+`692.995 ms` (`p95=700.571 ms`, `max=701.431 ms`, `1,003` in-lock rows returned,
+`1,058,711` in-lock payload bytes, `5` in-lock SELECTs, `503` in-lock DML) to p50
+`43.645 ms` (`p95=139.723 ms`, `max=162.417 ms`, `3` in-lock rows returned,
+`164,477` in-lock payload bytes, `3` in-lock SELECTs, `501` in-lock DML) while
+total end-to-end latency remained comparable (`905.689 ms` vs `899.843 ms` p50).
+On `commit_run_lifecycle_transition` with a changing 500-row export, writer-lock
+hold fell from p50 `701.867 ms` (`p95=756.747 ms`, `max=763.218 ms`) to p50
+`37.575 ms` (`p95=66.530 ms`, `max=72.804 ms`), in-lock rows fell from `1,004` to
+`3`, and in-lock payload bytes fell from `1,245,546` to `351,296`. Repeated
+500-row identical `update_run_results_export` writes recorded `0` projection
+refreshes, `1` in-lock DML, `4.399 ms` p50 writer-lock hold, and p50 latency
+down from `124.625 ms` to `24.260 ms`. Within the same benchmark run,
+`get_run_cancellation_state` reduced SQLite payload returned per read from
+`99,294` bytes (`get_run`) to `1,180` bytes (p50 `8.054 ms` vs `9.415 ms`, both
+`2` SELECTs including schema verification), and
+`list_run_cv_generation_debug_snapshots(..., limit=50)` over 64 historical runs
+with 16 KiB unrelated compatibility payloads each reduced read latency from
+`32.193 ms` (`list_runs(limit=50)`, `2` SELECTs, `105` rows, `1,056,930` bytes)
+to `11.546 ms` (`1` SELECT, `50` rows, `140,100` bytes).
 
 Lifecycle snapshot rows, stage aliases, evidence payloads, and deterministic
 JSON serialization are prepared before the lifecycle writer opens its SQLite

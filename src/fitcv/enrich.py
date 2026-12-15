@@ -2834,6 +2834,7 @@ def load_run_structured_jobs(
     with sqlite_connection(db_path) as conn:
         _configure_sqlite_connection(conn)
         _ensure_sqlite_run_structured_jobs_table(conn)
+        changes_before_upsert = conn.total_changes
         conn.executemany(
             """
             INSERT INTO run_structured_jobs(run_id, job_url, payload_json, enriched_at)
@@ -2841,6 +2842,8 @@ def load_run_structured_jobs(
             ON CONFLICT(run_id, job_url) DO UPDATE SET
                 payload_json = excluded.payload_json,
                 enriched_at = excluded.enriched_at
+            WHERE payload_json IS NOT excluded.payload_json
+               OR enriched_at IS NOT excluded.enriched_at
             """,
             [
                 (
@@ -2862,6 +2865,11 @@ def load_run_structured_jobs(
         ).fetchone() is not None:
             from fitcv_cp import sqlite_store as cp_sqlite_store
 
+            if conn.total_changes > changes_before_upsert:
+                conn.execute(
+                    "UPDATE pipeline_runs SET row_revision=row_revision+1 WHERE run_id=?",
+                    (run_id,),
+                )
             cp_sqlite_store._refresh_run_job_query_projections_in_conn(conn, run_id)
         conn.commit()
     return len(rows)

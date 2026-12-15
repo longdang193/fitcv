@@ -2737,7 +2737,7 @@ def _build_stage_progress_summary(
     )
     completed_stages = completed_pipeline_stages_through(last_completed_stage)
     next_stage = next_pipeline_stage(last_completed_stage)
-    return {
+    summary = {
         "run_id": run_id,
         "last_completed_stage": last_completed_stage,
         "completed_stages": completed_stages,
@@ -2748,6 +2748,91 @@ def _build_stage_progress_summary(
         "cvs_generated": len(cv_results),
         "mapping_suggestions": _collect_mapping_suggestions(enriched, run_id),
         "stage_transition_artifacts": stage_transition_artifacts,
+    }
+    if last_completed_stage == "rule_filter":
+        summary["export_results"] = _build_export_results(
+            raw_jobs=raw_jobs,
+            enriched=enriched,
+            deduplicated_jobs=deduplicated_jobs,
+            pre_filter_rejected=pre_filter_rejected_jobs,
+            candidate_filter_rejected=candidate_filter_rejected_jobs,
+            passed_jobs=passed_jobs,
+            raw_shortlist=raw_shortlist,
+            shortlist_for_scoring=shortlist,
+            ranking_inputs=ranking_inputs,
+            ranked=ranked,
+            cv_analysis_results=cv_analysis_results,
+            cv_results=cv_results,
+            cv_generation_debug_records=cv_generation_debug_records,
+            vector_search_top_n=vector_top_n_value,
+            run_id=run_id,
+            stage_transition_artifacts=stage_transition_artifacts,
+            config=config,
+        )
+        screening_delta = _build_screening_stage_record_delta(summary["export_results"])
+        summary["stage_record_deltas"] = [screening_delta] if screening_delta is not None else []
+    return summary
+
+
+def _build_screening_stage_record_delta(
+    export_results: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Build the screening delta from canonical exports so it matches full persistence."""
+    records: list[dict[str, Any]] = []
+    run_job_ids: set[str] = set()
+    for row in export_results:
+        if not isinstance(row, dict):
+            return None
+        outcome = row.get("job_outcome")
+        if not isinstance(outcome, dict) or outcome.get("stage") not in {"rule_filter", "screening"}:
+            continue
+        run_job_id = str(row.get("run_job_id") or "").strip()
+        outcome_code = str(outcome.get("outcome") or "").strip()
+        reason_code = outcome.get("reason_code")
+        if (
+            not run_job_id
+            or run_job_id in run_job_ids
+            or outcome_code not in {"accepted", "rejected"}
+            or (reason_code is not None and not isinstance(reason_code, str))
+        ):
+            return None
+        cv_analysis = row.get("cv_analysis") if isinstance(row.get("cv_analysis"), dict) else {}
+        evidence = {
+            "evidence_ref": outcome.get("evidence_ref"),
+            "skip_is_terminal_rejection": False,
+            "pipeline_status": row.get("pipeline_status"),
+            "recommendation": (
+                row.get("fit_classification")
+                or row.get("recommendation")
+                or cv_analysis.get("fit_classification")
+            ),
+            "ranking_fit_label": row.get("ranking_fit_label")
+            or cv_analysis.get("ranking_fit_label"),
+            "experience_evidence_summary": row.get("experience_evidence_summary")
+            or cv_analysis.get("experience_evidence_summary")
+            or {},
+            "failure_diagnostic": row.get("failure_diagnostic"),
+        }
+        records.append(
+            {
+                "run_job_id": run_job_id,
+                "stage_id": "screening",
+                "status": "rejected" if outcome_code == "rejected" else "passed",
+                "outcome_code": outcome_code,
+                "reason_code": reason_code,
+                "evidence": evidence,
+            }
+        )
+        run_job_ids.add(run_job_id)
+    if not records:
+        return None
+    return {
+        "schema_version": "stage_record_delta.v1",
+        "stage_id": "screening",
+        "complete": True,
+        "record_count": len(records),
+        "affected_run_job_ids": [record["run_job_id"] for record in records],
+        "records": records,
     }
 
 
