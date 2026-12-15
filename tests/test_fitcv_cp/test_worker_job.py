@@ -2861,13 +2861,17 @@ def test_worker_records_cv_generation_failure_after_ranking():
                 },
             },
         },
+        "_deferred_reusable_stage_entries": [
+            {"scope": "succeeded", "payload": {"ai_score": 0.9}}
+        ],
     }
 
-    with patch("fitcv_cp.worker_job.run_pipeline", return_value=summary), \
+    with patch("fitcv_cp.worker_job.run_pipeline", return_value=summary) as mock_run_pipeline, \
          patch("fitcv_cp.worker_job._get_bq", return_value=client), \
          patch("fitcv_cp.worker_job.get_run", return_value=mock_run), \
          patch("fitcv_cp.worker_job.update_run_status") as mock_update_status, \
          patch("fitcv_cp.worker_job.commit_run_lifecycle_transition") as mock_commit_transition, \
+         patch("fitcv_cp.worker_job.store_reusable_stage_results") as mock_store_reuse, \
          patch("fitcv_cp.worker_job.update_run_checkpoint") as mock_update_checkpoint, \
          patch("fitcv_cp.worker_job.update_run_progress") as mock_update_progress:
         execute_pipeline_run(run_id="r1", jobs_path="data/sample_jobs.json", config_path=".env.yaml")
@@ -2884,6 +2888,8 @@ def test_worker_records_cv_generation_failure_after_ranking():
         "normalize", "enrich", "rule_filter", "shortlist", "ranking"
     ]
     assert checkpoint["checkpoint_payload_json"] == mock_run.checkpoint_payload_json
+    assert mock_run_pipeline.call_args.kwargs["defer_reuse_publication"] is True
+    mock_store_reuse.assert_not_called()
     mock_update_progress.assert_not_called()
 
 

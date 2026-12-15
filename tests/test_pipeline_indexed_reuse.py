@@ -232,6 +232,48 @@ def _publish_succeeded_ranking_scores_for_test(
     ])
 
 
+def test_run_pipeline_defers_checkpoint_reuse_publication_to_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = _setup_control_plane_db(tmp_path, monkeypatch)
+    _insert_run_and_job(
+        db_path,
+        "run-deferred-reuse",
+        "rj-deferred-reuse",
+        status=RunStatus.AWAITING_CONTINUE,
+    )
+    job = _base_job()
+    profile = _base_profile()
+    config = _base_config()
+    scorer = MagicMock(
+        return_value=[
+            {
+                "job_url": job["job_url"],
+                "ai_score": 0.88,
+                "fit_label": "strong",
+                "score_reasoning": "Grounded SQL + Python match.",
+                "matched_strengths": ["SQL", "Python"],
+                "key_risks": [],
+            }
+        ]
+    )
+
+    with patch("fitcv.pipeline.store_reusable_stage_results") as store_reuse:
+        result = _run_ranking_only(
+            run_id="run-deferred-reuse",
+            job=copy.deepcopy(job),
+            profile=copy.deepcopy(profile),
+            config=copy.deepcopy(config),
+            mock_ai_scoring=scorer,
+            defer_reuse_publication=True,
+        )
+
+    entries = result["_deferred_reusable_stage_entries"]
+    assert len(entries) == 1
+    assert entries[0]["scope"] == "checkpointed"
+    store_reuse.assert_not_called()
+
+
 def test_run_pipeline_ranking_reuses_indexed_entries_without_export_scans_and_misses_on_identity_changes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
