@@ -938,7 +938,7 @@ describe("Pipeline Settings Dialog & Feature Suite", () => {
       // Weights and channel_pool_size remain preserved in draft when semantic alignment is turned off
       expect(disabledDraft["evidence_retrieval.semantic_alignment.channel_pool_size"]).toBe(4);
       expect(disabledDraft["evidence_retrieval.semantic_alignment.required_skill_lexical_weight"]).toBe(0.7);
-      expect(disabledDraft["evidence_retrieval.semantic_alignment.model"]).toBe("text-embedding-005");
+      expect(disabledDraft["evidence_retrieval.semantic_alignment.model"]).toBe("gemini-embedding-001");
     });
   });
 

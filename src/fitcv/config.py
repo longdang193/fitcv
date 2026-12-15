@@ -2007,7 +2007,8 @@ def _normalize_cv_acceptance_policy(raw: Any) -> dict[str, Any]:
 
 
 def get_embedding_model(config: dict[str, Any]) -> str:
-    return str(config.get("embedding_model") or "text-embedding-005")
+    semantic_model = ((normalize_evidence_retrieval_config(config).get("evidence_retrieval") or {}).get("semantic_alignment") or {}).get("model")
+    return str(semantic_model or config.get("embedding_model") or "gemini-embedding-001")
 
 
 def get_ranking_prompt_id(config: dict[str, Any]) -> str:

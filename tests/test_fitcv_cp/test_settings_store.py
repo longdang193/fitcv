@@ -139,7 +139,7 @@ def test_load_active_editable_settings_excludes_metadata_only_keys() -> None:
     save_settings_group(
         {
             "cv_preset": "europass",
-            "cv_analysis.semantic_alignment.model": "text-embedding-005",
+            "cv_analysis.semantic_alignment.model": "gemini-embedding-001",
             "cv_generation_model": "cx/gpt-5.5",
         },
         updated_by="admin",

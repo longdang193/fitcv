@@ -310,6 +310,35 @@ def test_semantic_alignment_reports_actual_embedding_backend() -> None:
     assert backend["contract_fingerprint"]
 
 
+def test_gemini_embedding_uses_semantic_evidence_cache() -> None:
+    vector = [0.25] * 768
+    result = {
+        "embedding": vector,
+        "backend_id": "google_gemini",
+        "configured_model": "gemini-embedding-001",
+        "dimension": 768,
+        "model_revision": None,
+        "preprocessing_version": "normalize_whitespace_v1",
+        "contract_fingerprint": "gemini-contract",
+    }
+    runtime_state = evidence_module._semantic_runtime_state()
+    config = {"embedding_backend": "google_gemini", "embedding_model": "gemini-embedding-001"}
+
+    with patch("fitcv.evidence.generate_embedding_with_metadata", return_value=result) as generate:
+        first = evidence_module._embed_text_cached(
+            "semantic text", config=config, model_name="gemini-embedding-001",
+            runtime_state=runtime_state, cache_namespace="job",
+        )
+        second = evidence_module._embed_text_cached(
+            "semantic text", config=config, model_name="gemini-embedding-001",
+            runtime_state=runtime_state, cache_namespace="job",
+        )
+
+    assert first == second == vector
+    assert generate.call_count == 1
+    assert runtime_state["semantic_backend_id"] == "google_gemini"
+
+
 def test_semantic_alignment_disables_hash_backend_instead_of_scoring_hash_vectors() -> None:
     profile = _cached_evidence_profile(_cached_evidence_item("ev-sql", ["SQL"], "Built SQL reports"))
     bundle = retrieve_evidence_bundle(

@@ -62,7 +62,7 @@ from fitcv.contracts import (
     ROLE_ALIGNMENT_CHANNEL,
 )
 from fitcv.embeddings import (
-    SENTENCE_TRANSFORMERS_BACKEND,
+    SEMANTIC_EMBEDDING_BACKENDS,
     build_embedding_backend_metadata,
     build_embedding_contract_fingerprint,
     generate_embedding_with_metadata,
@@ -1081,7 +1081,7 @@ def _embed_text_cached(
     normalized_text = " ".join(str(text).split()).strip()
     if not normalized_text:
         return []
-    if get_embedding_backend(config) != SENTENCE_TRANSFORMERS_BACKEND:
+    if get_embedding_backend(config) not in SEMANTIC_EMBEDDING_BACKENDS:
         return []
     if runtime_state.get("semantic_backend_failed"):
         return []
@@ -1098,7 +1098,7 @@ def _embed_text_cached(
     else:
         cached_backend_id = ""
         cached_vector = None
-    if cached_backend_id == SENTENCE_TRANSFORMERS_BACKEND and isinstance(cached_vector, list):
+    if cached_backend_id in SEMANTIC_EMBEDDING_BACKENDS and isinstance(cached_vector, list):
         if cache_namespace == "candidate":
             runtime_state["candidate_embedding_reused_count"] = int(
                 runtime_state.get("candidate_embedding_reused_count") or 0
@@ -1113,7 +1113,7 @@ def _embed_text_cached(
             cached = _CANDIDATE_EMBEDDING_CACHE.get(cache_key)
             if cached is not None:
                 _CANDIDATE_EMBEDDING_CACHE.move_to_end(cache_key)
-        if isinstance(cached, dict) and str(cached.get("backend_id") or "") == SENTENCE_TRANSFORMERS_BACKEND:
+        if isinstance(cached, dict) and str(cached.get("backend_id") or "") in SEMANTIC_EMBEDDING_BACKENDS:
             cached_vector = cached.get("embedding")
             if not isinstance(cached_vector, list):
                 cached_vector = None
@@ -1139,7 +1139,7 @@ def _embed_text_cached(
             "contract_fingerprint",
         )
     }
-    if actual_backend_id != SENTENCE_TRANSFORMERS_BACKEND:
+    if actual_backend_id not in SEMANTIC_EMBEDDING_BACKENDS:
         runtime_state["semantic_backend_failed"] = True
         return []
     vector = list(embedding_result["embedding"])
@@ -4114,7 +4114,7 @@ def retrieve_evidence_bundle(
     semantic_settings = _semantic_alignment_settings(config)
     semantic_requested = bool(semantic_settings["enabled"])
     semantic_disabled_reason = None
-    if semantic_requested and get_embedding_backend(config or {}) != SENTENCE_TRANSFORMERS_BACKEND:
+    if semantic_requested and get_embedding_backend(config or {}) not in SEMANTIC_EMBEDDING_BACKENDS:
         semantic_settings["enabled"] = False
         semantic_disabled_reason = "non_semantic_embedding_backend"
     runtime_state = _semantic_runtime_state()

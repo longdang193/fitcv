@@ -39,13 +39,17 @@ SHORTLIST_SUMMARY_SCHEMA_VERSION = "shortlist_job_summary_v3"
 SHORTLIST_SUMMARY_MAX_ITEMS = 8
 SHORTLIST_SUMMARY_MAX_ITEM_CHARS = 160
 EMBEDDING_CONTRACT_VERSION = "embedding_v2"
-SHORTLIST_DEFAULT_EMBEDDING_MODEL = "text-embedding-005"
+SHORTLIST_DEFAULT_EMBEDDING_MODEL = "gemini-embedding-001"
+GEMINI_EMBEDDING_BACKEND = "google_gemini"
+GEMINI_EMBEDDING_MODEL = "gemini-embedding-001"
+GEMINI_EMBEDDING_DIMENSION = 768
 REUSED_CACHED_EMBEDDING_STATUS = "reused_cached_embedding"
 FRESH_EMBEDDING_STATUS = "fresh_embedding"
 SQLITE_EMBED_DIM = 256
 EMBEDDING_FAILURE_POLICY_DEFAULT = "deterministic_fallback"
 EMBEDDING_FAILURE_POLICY_RAISE = "raise"
 SENTENCE_TRANSFORMERS_BACKEND = "sentence_transformers"
+SEMANTIC_EMBEDDING_BACKENDS = frozenset({SENTENCE_TRANSFORMERS_BACKEND, GEMINI_EMBEDDING_BACKEND})
 DETERMINISTIC_EMBEDDING_MODEL = "hash-v1"
 DEFAULT_SENTENCE_TRANSFORMERS_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 DEFAULT_SENTENCE_TRANSFORMERS_REVISION = "e8f8c211226b894fcb81acc59f3b34ba3efd5f42"
@@ -158,13 +162,14 @@ def get_embedding_backend(config: dict[str, Any]) -> str:
         or _semantic_alignment_config(config).get("embedding_backend")
         or "sqlite_deterministic_local"
     ).strip().lower()
-    return backend if backend in {"sqlite_deterministic_local", SENTENCE_TRANSFORMERS_BACKEND} else "sqlite_deterministic_local"
+    return backend if backend == "sqlite_deterministic_local" or backend in SEMANTIC_EMBEDDING_BACKENDS else "sqlite_deterministic_local"
 
 
 def get_shortlist_embedding_model(config: dict[str, Any]) -> str:
     """Return the embedding model identifier used for shortlist job summaries."""
     return str(
         config.get("shortlist_embedding_model")
+        or _semantic_alignment_config(config).get("model")
         or config.get("embedding_model")
         or get_embedding_model(config)
         or SHORTLIST_DEFAULT_EMBEDDING_MODEL
@@ -193,6 +198,8 @@ def get_embedding_dimension(config: dict[str, Any], backend: str | None = None) 
     selected_backend = backend or get_embedding_backend(config)
     if selected_backend == SENTENCE_TRANSFORMERS_BACKEND:
         return int(config.get("embedding_dimension") or _semantic_alignment_config(config).get("embedding_dimension") or SENTENCE_TRANSFORMERS_DEFAULT_DIM)
+    if selected_backend == GEMINI_EMBEDDING_BACKEND:
+        return int(config.get("embedding_dimension") or _semantic_alignment_config(config).get("embedding_dimension") or GEMINI_EMBEDDING_DIMENSION)
     return SQLITE_EMBED_DIM
 
 
@@ -205,7 +212,7 @@ def build_embedding_contract_fingerprint(
     selected_backend = backend or get_embedding_backend(config)
     model_name = (
         DETERMINISTIC_EMBEDDING_MODEL
-        if selected_backend != SENTENCE_TRANSFORMERS_BACKEND
+        if selected_backend not in SEMANTIC_EMBEDDING_BACKENDS
         else str(configured_model or get_shortlist_embedding_model(config))
     )
     payload = {
@@ -432,6 +439,34 @@ def _sentence_transformer_embedding(text: str, model_name: str, revision: str | 
     return [float(value) for value in values]
 
 
+@lru_cache(maxsize=4)
+def _get_gemini_client(api_key: str) -> Any:
+    """Build and reuse a Google GenAI client for this process and API key."""
+    from google import genai
+
+    return genai.Client(api_key=api_key)
+
+
+def _gemini_embedding(text: str, model_name: str, dimension: int) -> list[float]:
+    import os
+
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY is required for the Google Gemini embedding backend")
+    response = _get_gemini_client(api_key).models.embed_content(
+        model=model_name,
+        contents=" ".join(text.split()).strip(),
+        config={"output_dimensionality": dimension},
+    )
+    embeddings = getattr(response, "embeddings", None) or []
+    if not embeddings:
+        raise ValueError("Gemini embedding response did not contain an embedding")
+    values = getattr(embeddings[0], "values", None)
+    if values is None:
+        raise ValueError("Gemini embedding response did not contain vector values")
+    return [float(value) for value in values]
+
+
 def generate_embedding(
     text: str,
     config: dict[str, Any],
@@ -448,12 +483,15 @@ def generate_embedding_with_metadata(
     model_name: str | None = None,
 ) -> dict[str, Any]:
     backend = get_embedding_backend(config)
-    if backend != SENTENCE_TRANSFORMERS_BACKEND:
+    if backend not in SEMANTIC_EMBEDDING_BACKENDS:
         return _deterministic_embedding_result(text, config, backend=backend)
     selected_model = str(model_name or get_shortlist_embedding_model(config))
     revision = get_embedding_model_revision(config, selected_model)
     try:
-        vector = _sentence_transformer_embedding(text, selected_model, revision)
+        if backend == GEMINI_EMBEDDING_BACKEND:
+            vector = _gemini_embedding(text, selected_model, get_embedding_dimension(config, backend))
+        else:
+            vector = _sentence_transformer_embedding(text, selected_model, revision)
         expected_dimension = get_embedding_dimension(config, backend)
         if len(vector) != expected_dimension:
             raise ValueError(
@@ -469,10 +507,14 @@ def generate_embedding_with_metadata(
         }
     except Exception as exc:
         if get_embedding_failure_policy(config) == EMBEDDING_FAILURE_POLICY_RAISE:
+            if backend == GEMINI_EMBEDDING_BACKEND:
+                raise RuntimeError(
+                    f"Google Gemini embedding backend unavailable: {selected_model}; check GEMINI_API_KEY and API access"
+                ) from exc
             raise RuntimeError(
                 f"sentence-transformers embedding backend unavailable: {selected_model}@{revision or 'default'}"
             ) from exc
-        logger.warning("sentence-transformers backend unavailable; using deterministic fallback", exc_info=True)
+        logger.warning("%s embedding backend unavailable; using deterministic fallback", backend, exc_info=True)
         return _deterministic_embedding_result(text, config, backend="sqlite_deterministic_local")
 
 
@@ -590,13 +632,13 @@ def embed_and_store_jobs(
         if key in existing:
             job["embedding_reuse_status"] = REUSED_CACHED_EMBEDDING_STATUS
             continue
-        if backend_failed and configured_backend == SENTENCE_TRANSFORMERS_BACKEND:
+        if backend_failed and configured_backend in SEMANTIC_EMBEDDING_BACKENDS:
             embedding_result = _deterministic_embedding_result(chunk["chunk_text"], config)
         else:
             embedding_result = generate_embedding_with_metadata(chunk["chunk_text"], config)
             if (
-                configured_backend == SENTENCE_TRANSFORMERS_BACKEND
-                and str(embedding_result.get("backend_id") or "") != SENTENCE_TRANSFORMERS_BACKEND
+                configured_backend in SEMANTIC_EMBEDDING_BACKENDS
+                and str(embedding_result.get("backend_id") or "") != configured_backend
             ):
                 backend_failed = True
         vector = list(embedding_result["embedding"])
@@ -697,13 +739,13 @@ def embed_and_store_candidate(
     configured_backend = get_embedding_backend(config)
     backend_failed = False
     for chunk in candidate_chunks:
-        if backend_failed and configured_backend == SENTENCE_TRANSFORMERS_BACKEND:
+        if backend_failed and configured_backend in SEMANTIC_EMBEDDING_BACKENDS:
             embedding_result = _deterministic_embedding_result(chunk["chunk_text"], config)
         else:
             embedding_result = generate_embedding_with_metadata(chunk["chunk_text"], config)
             if (
-                configured_backend == SENTENCE_TRANSFORMERS_BACKEND
-                and str(embedding_result.get("backend_id") or "") != SENTENCE_TRANSFORMERS_BACKEND
+                configured_backend in SEMANTIC_EMBEDDING_BACKENDS
+                and str(embedding_result.get("backend_id") or "") != configured_backend
             ):
                 backend_failed = True
         vector = list(embedding_result["embedding"])

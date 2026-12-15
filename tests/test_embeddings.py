@@ -21,6 +21,9 @@ from fitcv.embeddings import (
     DETERMINISTIC_EMBEDDING_MODEL,
     EMBEDDING_FAILURE_POLICY_RAISE,
     FRESH_EMBEDDING_STATUS,
+    GEMINI_EMBEDDING_BACKEND,
+    GEMINI_EMBEDDING_DIMENSION,
+    GEMINI_EMBEDDING_MODEL,
     REUSED_CACHED_EMBEDDING_STATUS,
     SENTENCE_TRANSFORMERS_BACKEND,
     SQLITE_EMBED_DIM,
@@ -34,6 +37,8 @@ from fitcv.embeddings import (
     generate_embedding,
     generate_embedding_with_metadata,
     get_embedding_failure_policy,
+    get_embedding_backend,
+    get_shortlist_embedding_model,
 )
 
 
@@ -290,6 +295,83 @@ class TestSentenceTransformersEmbedding:
 
         assert result["backend_id"] == "sqlite_deterministic_local"
         assert result["contract_fingerprint"] != build_embedding_contract_fingerprint(config)["fingerprint"]
+
+
+class TestGeminiEmbedding:
+    def test_selects_configured_gemini_model_and_768_dimension(self) -> None:
+        config = {
+            "embedding_backend": GEMINI_EMBEDDING_BACKEND,
+            "embedding_model": GEMINI_EMBEDDING_MODEL,
+        }
+
+        metadata = build_embedding_backend_metadata(config)
+
+        assert metadata["backend_id"] == GEMINI_EMBEDDING_BACKEND
+        assert metadata["configured_model"] == GEMINI_EMBEDDING_MODEL
+        assert metadata["dimension"] == GEMINI_EMBEDDING_DIMENSION == 768
+
+    def test_canonical_retrieval_settings_override_legacy_embedding_aliases(self) -> None:
+        config = {
+            "embedding_model": "legacy-model",
+            "evidence_retrieval": {
+                "semantic_alignment": {
+                    "embedding_backend": GEMINI_EMBEDDING_BACKEND,
+                    "model": GEMINI_EMBEDDING_MODEL,
+                }
+            },
+        }
+
+        assert get_embedding_backend(config) == GEMINI_EMBEDDING_BACKEND
+        assert get_shortlist_embedding_model(config) == GEMINI_EMBEDDING_MODEL
+
+    def test_calls_google_genai_with_model_and_output_dimension(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls = []
+        fake_client = SimpleNamespace(
+            models=SimpleNamespace(
+                embed_content=lambda **kwargs: (
+                    calls.append(kwargs) or SimpleNamespace(embeddings=[SimpleNamespace(values=[0.1] * 768)])
+                )
+            )
+        )
+        monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+        config = {"embedding_backend": GEMINI_EMBEDDING_BACKEND, "embedding_model": GEMINI_EMBEDDING_MODEL}
+
+        with patch("fitcv.embeddings._get_gemini_client", return_value=fake_client):
+            result = generate_embedding_with_metadata("semantic text", config)
+
+        assert result["backend_id"] == GEMINI_EMBEDDING_BACKEND
+        assert len(result["embedding"]) == GEMINI_EMBEDDING_DIMENSION
+        assert calls == [{
+            "model": GEMINI_EMBEDDING_MODEL,
+            "contents": "semantic text",
+            "config": {"output_dimensionality": GEMINI_EMBEDDING_DIMENSION},
+        }]
+
+    def test_missing_api_key_falls_back_or_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+        config = {"embedding_backend": GEMINI_EMBEDDING_BACKEND, "embedding_model": GEMINI_EMBEDDING_MODEL}
+
+        fallback = generate_embedding_with_metadata("text", config)
+        assert fallback["backend_id"] == "sqlite_deterministic_local"
+        assert len(fallback["embedding"]) == SQLITE_EMBED_DIM
+
+        with pytest.raises(RuntimeError, match="GEMINI_API_KEY"):
+            generate_embedding_with_metadata(
+                "text", {**config, "embedding_failure_policy": EMBEDDING_FAILURE_POLICY_RAISE}
+            )
+
+    def test_contract_changes_with_gemini_backend_model_or_dimension(self) -> None:
+        base = {
+            "embedding_backend": GEMINI_EMBEDDING_BACKEND,
+            "embedding_model": GEMINI_EMBEDDING_MODEL,
+        }
+
+        assert build_embedding_contract_fingerprint(base)["fingerprint"] != build_embedding_contract_fingerprint(
+            {**base, "embedding_model": "another-model"}
+        )["fingerprint"]
+        assert build_embedding_contract_fingerprint(base)["fingerprint"] != build_embedding_contract_fingerprint(
+            {**base, "embedding_dimension": GEMINI_EMBEDDING_DIMENSION - 1}
+        )["fingerprint"]
 
 
 def test_fallback_job_embedding_is_not_reused_after_backend_recovery(

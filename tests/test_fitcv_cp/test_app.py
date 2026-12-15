@@ -14235,7 +14235,7 @@ def _retrieval_core_section_form(
 
 def _retrieval_advanced_section_form(
     *,
-    semantic_alignment_model: str = "text-embedding-005",
+    semantic_alignment_model: str = "gemini-embedding-001",
     required_skill_lexical_weight: str = "0.70",
     required_skill_semantic_weight: str = "0.30",
     role_lexical_weight: str = "0.60",
@@ -14273,7 +14273,7 @@ def _agentic_core_section_form(
 
 def _agentic_advanced_section_form(
     *,
-    semantic_alignment_model: str = "text-embedding-005",
+    semantic_alignment_model: str = "gemini-embedding-001",
     required_skill_lexical_weight: str = "0.70",
     required_skill_semantic_weight: str = "0.30",
     role_lexical_weight: str = "0.60",
@@ -14505,7 +14505,7 @@ def test_post_settings_section_agentic_automation_uses_canonical_synonym_keys() 
 def test_post_settings_key_rejects_metadata_only_agentic_setting() -> None:
     resp = TestClient(_app()).post(
         "/settings/cv_analysis.semantic_alignment.model",
-        json={"value": "text-embedding-005", "updated_by": "admin"},
+        json={"value": "gemini-embedding-001", "updated_by": "admin"},
     )
     assert resp.status_code == 422
     assert "metadata-only" in resp.json()["detail"]
@@ -14515,7 +14515,7 @@ def test_admin_post_settings_key_rejects_metadata_only_agentic_setting() -> None
     with patch("fitcv_cp.app.load_active_settings", return_value={}):
         resp = TestClient(_app(), follow_redirects=False).post(
             "/admin/settings/cv_analysis.semantic_alignment.model",
-            data={"value": "text-embedding-005"},
+            data={"value": "gemini-embedding-001"},
         )
     assert resp.status_code == 422
     assert "metadata-only" in resp.text
@@ -21771,7 +21771,7 @@ def test_disabling_semantic_alignment_preserves_persisted_weights_and_model() ->
     assert disable_resp.status_code == 200, disable_resp.text
     values = disable_resp.json()["data"]["values"]
     assert values["evidence_retrieval.semantic_alignment.enabled"] is False
-    assert values["evidence_retrieval.semantic_alignment.model"] == "text-embedding-005"
+    assert values["evidence_retrieval.semantic_alignment.model"] == "gemini-embedding-001"
     assert values["evidence_retrieval.semantic_alignment.required_skill_lexical_weight"] == 0.65
     assert values["evidence_retrieval.semantic_alignment.required_skill_semantic_weight"] == 0.35
 
@@ -21787,6 +21787,6 @@ def test_disabling_semantic_alignment_preserves_persisted_weights_and_model() ->
     assert reenable_resp.status_code == 200, reenable_resp.text
     reenabled_values = reenable_resp.json()["data"]["values"]
     assert reenabled_values["evidence_retrieval.semantic_alignment.enabled"] is True
-    assert reenabled_values["evidence_retrieval.semantic_alignment.model"] == "text-embedding-005"
+    assert reenabled_values["evidence_retrieval.semantic_alignment.model"] == "gemini-embedding-001"
     assert reenabled_values["evidence_retrieval.semantic_alignment.required_skill_lexical_weight"] == 0.65
     assert reenabled_values["evidence_retrieval.semantic_alignment.required_skill_semantic_weight"] == 0.35

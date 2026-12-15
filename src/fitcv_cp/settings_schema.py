@@ -311,10 +311,10 @@ SETTINGS_SCHEMA: list[dict[str, Any]] = [
     {
         "key": "evidence_retrieval.semantic_alignment.model",
         "type": "str",
-        "default": "text-embedding-005",
+        "default": "gemini-embedding-001",
         "label": "Semantic Alignment Model",
         "description": "Read-only embedding model used for shared semantic skill, role, domain, and responsibility similarity.",
-        "options": ["text-embedding-005"],
+        "options": ["gemini-embedding-001"],
         "ui_surface": _UI_SURFACE_METADATA_ONLY,
         "group": "retrieval",
         "config_path": ["evidence_retrieval", "semantic_alignment", "model"],

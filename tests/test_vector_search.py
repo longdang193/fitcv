@@ -639,9 +639,11 @@ def _candidate_query_record(embedding: list[float], backend_id: str = "sentence_
     }
 
 
+@pytest.mark.parametrize("backend_id", ["sentence_transformers", "google_gemini"])
 def test_run_vector_search_uses_total_order_and_bounded_audit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    backend_id: str,
 ) -> None:
     db_path = tmp_path / "fitcv.sqlite3"
     monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(db_path))
@@ -657,7 +659,7 @@ def test_run_vector_search_uses_total_order_and_bounded_audit(
         )
     monkeypatch.setattr(
         "fitcv.vector_search.resolve_candidate_query_embedding",
-        lambda *_args, **_kwargs: _candidate_query_record([1.0, 0.0]),
+        lambda *_args, **_kwargs: _candidate_query_record([1.0, 0.0], backend_id=backend_id),
     )
     config = {"pipeline": {"vector_search_top_n": 1, "shortlist_audit_sample_n": 2}}
 

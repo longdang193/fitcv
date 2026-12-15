@@ -28,6 +28,7 @@ from fitcv.candidate import flatten_rankable_skills, flatten_skills, infer_role_
 from fitcv.config import MIXED_FALLBACK_RETRIEVAL_STRATEGY
 from fitcv.ranking import compute_declared_preference_fit_details, compute_must_have_match, compute_title_relevance
 from fitcv.embeddings import (
+    SEMANTIC_EMBEDDING_BACKENDS,
     build_embedding_backend_metadata,
     build_embedding_contract_fingerprint,
     generate_embedding_with_metadata,
@@ -1022,7 +1023,7 @@ def run_vector_search(
     audit_sample_n = int((config.get("pipeline") or {}).get("shortlist_audit_sample_n", 0))
     candidate_query_record = resolve_candidate_query_embedding(profile, config)
     embedding_backend_id = str(candidate_query_record.get("embedding_backend_id") or "").strip()
-    if embedding_backend_id and embedding_backend_id != "sentence_transformers":
+    if embedding_backend_id and embedding_backend_id not in SEMANTIC_EMBEDDING_BACKENDS:
         if structured_jobs is None:
             return _unavailable_search_result(
                 eligible_job_urls,

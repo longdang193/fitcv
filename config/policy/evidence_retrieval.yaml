@@ -12,7 +12,8 @@ evidence_retrieval:
   experience_evidence_mode: full
   semantic_alignment:
     enabled: true
-    model: text-embedding-005
+    embedding_backend: google_gemini
+    model: gemini-embedding-001
     required_skill_lexical_weight: 0.70
     required_skill_semantic_weight: 0.30
     role_lexical_weight: 0.60
