@@ -4635,15 +4635,24 @@ def test_worker_pipeline_cancelled_exception_marks_cancelled():
     mock_run.cancel_requested_at = None
     mock_run.cancel_requested_at = None
 
+    def cancel_from_worker_poll(**kwargs):
+        assert kwargs["cancellation_check"]() is True
+        raise PipelineCancelled("stopped")
+
     with patch("fitcv_cp.worker_job._get_bq", return_value=client), \
          patch("fitcv_cp.worker_job.get_run", return_value=mock_run), \
-         patch("fitcv_cp.worker_job.run_pipeline", side_effect=PipelineCancelled("stopped")), \
+         patch(
+             "fitcv_cp.worker_job.get_run_cancellation_state",
+             return_value={"cancel_requested_at": datetime.datetime.now(datetime.timezone.utc).isoformat()},
+         ) as mock_cancel_state, \
+         patch("fitcv_cp.worker_job.run_pipeline", side_effect=cancel_from_worker_poll), \
          patch("fitcv_cp.worker_job.update_run_status"), \
          patch("fitcv_cp.worker_job.commit_run_lifecycle_transition") as mock_commit_transition, \
          patch("fitcv_cp.worker_job.append_event"):
         execute_pipeline_run(run_id="r1", jobs_path="data/jobs.json", config_path=".env.yaml")
 
     from fitcv_cp.models import RunStatus
+    mock_cancel_state.assert_called_once_with("r1")
     assert mock_commit_transition.call_args.kwargs["status"] is RunStatus.CANCELLED
 
 def test_worker_results_export_includes_deterministic_stage_summary_fields() -> None:

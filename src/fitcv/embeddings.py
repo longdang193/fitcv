@@ -643,8 +643,44 @@ def embed_and_store_jobs(
             )
             conn.commit()
 
-    run_sqlite_io_retry(_write_job_embeddings)
+    if rows:
+        run_sqlite_io_retry(_write_job_embeddings)
     return len(rows)
+
+
+def embed_shadow_evaluation_pool(
+    prepared_jobs: list[dict[str, Any]],
+    evaluation_pool: list[dict[str, Any]],
+    config: dict[str, Any],
+    embed_jobs_fn: Any,
+) -> None:
+    """Reuse prepared metadata for unchanged jobs and embed only shadow-only rows."""
+    prepared_by_url = {
+        str(job.get("job_url") or ""): job
+        for job in prepared_jobs
+        if job.get("job_url")
+    }
+    metadata_fields = (
+        "embedding_input_signature",
+        "embedding_contract_fingerprint",
+        "embedding_reuse_status",
+    )
+    pending: list[dict[str, Any]] = []
+    for job in evaluation_pool:
+        source = prepared_by_url.get(str(job.get("job_url") or ""))
+        signature = build_job_summary_signature_record(job)["signature"]
+        if (
+            source is not None
+            and source.get("embedding_input_signature") == signature
+            and source.get("embedding_contract_fingerprint")
+        ):
+            for field in metadata_fields:
+                if field in source:
+                    job[field] = source[field]
+        else:
+            pending.append(job)
+    if pending:
+        embed_jobs_fn(pending, config)
 
 
 # ── integration: batch embed + store candidate ────────────────────────────────

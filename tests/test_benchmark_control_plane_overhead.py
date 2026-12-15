@@ -283,7 +283,7 @@ def test_cli_preserves_existing_schema_and_adds_extended_sections(
     bench.main()
 
     report = json.loads(out_path.read_text(encoding="utf-8"))
-    assert report["schema_version"] == "control_plane_overhead_baseline_v1"
+    assert report["schema_version"] == "control_plane_overhead_baseline_v2"
     for existing_read_key in (
         "query_run_jobs",
         "get_process_events_limit_50",

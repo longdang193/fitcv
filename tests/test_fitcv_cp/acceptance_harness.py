@@ -7,10 +7,12 @@ import json
 import os
 import threading
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Callable, TypeVar
+from typing import Any, Callable, Iterator, TypeVar
 
 from fitcv_cp import sqlite_store
 
@@ -39,11 +41,25 @@ class ControlledLocalJobExecutor:
         self._active: Future[Any] | None = None
         self._released = False
         self._failure: BaseException | None = None
+        self._admission_callback: ContextVar[Callable[[], object] | None] = ContextVar(
+            "fitcv_acceptance_executor_admission_callback", default=None
+        )
+
+    @contextmanager
+    def admit_after(self, callback: Callable[[], object]) -> Iterator[None]:
+        token = self._admission_callback.set(callback)
+        try:
+            yield
+        finally:
+            self._admission_callback.reset(token)
 
     def submit(self, function: Callable[..., _Result], *args: object) -> Future[_Result]:
         with self._lock:
             if self._active is not None and not self._active.done():
                 raise RuntimeError("acceptance executor already owns active work")
+            callback = self._admission_callback.get()
+            if callback is not None:
+                callback()
             self._submitted.clear()
             self._release.clear()
             self._released = False

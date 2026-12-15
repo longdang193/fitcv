@@ -21,7 +21,6 @@ import threading
 import time
 import types
 import uuid
-from datetime import datetime, timezone
 from typing import Optional
 
 from fitcv_cp.runtime_contracts import (
@@ -56,7 +55,6 @@ sys.modules["rq.scheduler"] = _rq_scheduler_stub
 
 import redis
 from rq import Queue
-from rq.job import Retry
 
 # Remove the stub so reload() can re-import the real module from disk.
 sys.modules.pop("rq.scheduler", None)
@@ -98,10 +96,23 @@ def _enqueue_inline_after_delay(
         from fitcv_cp.local_app import LocalAppBusyError, get_local_job_executor
 
         try:
-            get_local_job_executor().submit(target, queue_job_id, *args)
+            future = get_local_job_executor().submit(target, queue_job_id, *args)
         except LocalAppBusyError:
-            _INLINE_JOB_STATUS[queue_job_id] = "rejected_busy"
+            _INLINE_JOB_STATUS.pop(queue_job_id, None)
             raise
+        if target is _run_inline_job_after_delay and callable(getattr(future, "add_done_callback", None)):
+            def reconcile_after_completion(_future: object) -> None:
+                try:
+                    from fitcv_cp.app import _CP_STORE
+                    from fitcv_cp.reconciler import reconcile_abandoned_attempts
+
+                    if _CP_STORE is not None:
+                        reconcile_abandoned_attempts(_CP_STORE)
+                except Exception:
+                    # The normal reconciliation service/startup pass can retry.
+                    pass
+
+            future.add_done_callback(reconcile_after_completion)
         return queue_job_id
     thread = threading.Thread(
         target=target,
@@ -120,52 +131,22 @@ def _run_inline_job(
     attempt_id: str | None = None,
 ) -> None:
     from fitcv_cp import worker_job  # noqa: F401
-    from fitcv_cp.sqlite_store import append_event, get_run, update_run_status
-    from fitcv_cp.models import RunEvent, RunStatus
-
-    from fitcv_cp.retry_settings import get_run_retry_settings
-
-    try:
-        run = get_run(run_id)
-    except Exception:
-        run = None
-    settings = get_run_retry_settings(run)
     _INLINE_JOB_STATUS[job_id] = "started"
-    for attempt_index in range(settings.maximum_attempts):
-        current_attempt_id = attempt_id if attempt_index == 0 and attempt_id else str(uuid.uuid4())
-        try:
-            worker_job.execute_pipeline_run(
-                run_id=run_id,
-                jobs_path=jobs_path,
-                config_path=config_path,
-                attempt_id=current_attempt_id,
-                queue_job_id=job_id,
-            )
-            _INLINE_JOB_STATUS[job_id] = "finished"
-            return
-        except Exception as exc:
-            if attempt_index + 1 < settings.maximum_attempts:
-                if settings.initial_backoff_seconds > 0:
-                    time.sleep(settings.initial_backoff_seconds)
-                continue
-            _INLINE_JOB_STATUS[job_id] = "failed"
-            update_run_status(
-                run_id,
-                RunStatus.FAILED,
-                finished_at=datetime.now(timezone.utc),
-                error_message=f"Inline execution failed: {exc}",
-                error_stage="inline_execution",
-            )
-            append_event(
-                RunEvent(
-                    run_id=run_id,
-                    event_id=str(uuid.uuid4()),
-                    stage="inline_execution",
-                    level="error",
-                    message=f"Inline execution failed: {exc}",
-                    created_at=datetime.now(timezone.utc),
-                )
-            )
+    current_attempt_id = attempt_id or str(uuid.uuid4())
+    try:
+        worker_job.execute_pipeline_run(
+            run_id=run_id,
+            jobs_path=jobs_path,
+            config_path=config_path,
+            attempt_id=current_attempt_id,
+            queue_job_id=job_id,
+        )
+    except Exception:
+        # The worker persists attempt failure intent. Reconciliation owns any
+        # retry decision after the inline queue job has exited.
+        _INLINE_JOB_STATUS[job_id] = "failed"
+    else:
+        _INLINE_JOB_STATUS[job_id] = "finished"
 
 
 def _run_inline_job_after_delay(
@@ -344,22 +325,6 @@ def enqueue_run_with_job_id(
             queue_job_id=requested_queue_job_id,
         )
         return run_id, job_id
-    retry: Retry | None = None
-
-    from fitcv_cp.retry_settings import get_run_retry_settings
-
-    try:
-        run = get_run(run_id)
-    except Exception:
-        run = None
-    settings = get_run_retry_settings(run)
-    if settings.maximum_attempts > 1:
-        retry = Retry(
-            max=settings.maximum_attempts - 1,
-            interval=settings.initial_backoff_seconds,
-        )
-
-
     from fitcv_cp import worker_job  # noqa: F401
     q = get_queue(redis_url)
     if requested_queue_job_id and q.fetch_job(requested_queue_job_id) is not None:
@@ -370,7 +335,7 @@ def enqueue_run_with_job_id(
         jobs_path=jobs_path,
         config_path=config_path,
         job_timeout=3600,
-        retry=retry,
+        retry=None,
         **({"job_id": requested_queue_job_id} if requested_queue_job_id else {}),
     )
     return run_id, job.id

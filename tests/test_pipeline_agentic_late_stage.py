@@ -5922,3 +5922,375 @@ def test_indexed_cv_reuse_pdf_fast_path_rerender_and_failure_detachment(
     finally:
         for rid in created_runs:
             shutil.rmtree(Path("artifacts") / f"live_run_{rid}", ignore_errors=True)
+
+
+class _OrderedSet(set):
+    def __init__(self, items: list[Any]) -> None:
+        super().__init__(items)
+        self._items = list(items)
+
+    def __iter__(self):
+        return iter(self._items)
+
+
+def test_run_pipeline_cv_generation_propagates_cancellation_and_wakes_scheduler_promptly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, profile, ranked_jobs, checkpoint_payload = _build_streaming_cv_test_fixture(
+        tmp_path, monkeypatch, job_count=2, concurrency=1
+    )
+    cancelled = threading.Event()
+    workflow_entered = threading.Event()
+    saw_cancellation_callback = False
+
+    def _run_workflow(
+        *,
+        job: dict[str, Any],
+        artifact_dir: Path,
+        cancellation_callback: Any = None,
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        nonlocal saw_cancellation_callback
+        saw_cancellation_callback = cancellation_callback is not None
+        workflow_entered.set()
+        while not cancelled.is_set():
+            time.sleep(0.01)
+        if cancellation_callback is not None:
+            cancellation_callback()
+        Path(artifact_dir).mkdir(parents=True, exist_ok=True)
+        return {
+            "outcome": "accepted",
+            "verdict": "PASS",
+            "cv_markdown": f"# Candidate\n## Summary\n{job['job_url']}\n",
+            "check_errors": [],
+            "pdf_status": "not_started",
+            "render_acceptance": {},
+        }
+
+    stored_urls: list[str] = []
+    started = time.monotonic()
+    timer = threading.Timer(0.08, cancelled.set)
+
+    with patch("fitcv.pipeline.load_config", return_value=config), \
+         patch("fitcv.pipeline.load_profile_yaml", return_value=profile), \
+         patch("fitcv.pipeline.load_candidate_profile"), \
+         patch("fitcv.pipeline.retrieve_evidence_bundle", return_value={"selected_evidence": [], "evidence_selection_summary": {}}), \
+         patch("fitcv.pipeline.run_cv_workflow", side_effect=_run_workflow), \
+         patch("fitcv.pipeline.store_cv_version", side_effect=lambda v, _c: stored_urls.append(str(v["job_url"]))):
+        timer.start()
+        try:
+            with pytest.raises(PipelineCancelled):
+                run_pipeline(
+                    str(tmp_path / "jobs.json"),
+                    config_path=".env.yaml",
+                    run_id="run-cancel-wakeup-1",
+                    start_stage="cv_generation",
+                    checkpoint_payload=checkpoint_payload,
+                    cancellation_check=cancelled.is_set,
+                )
+        finally:
+            timer.cancel()
+
+    elapsed = time.monotonic() - started
+    assert workflow_entered.is_set()
+    assert saw_cancellation_callback is True
+    assert stored_urls == []
+    assert elapsed < 1.5
+
+
+def test_run_pipeline_cv_generation_scheduler_poll_does_not_wait_full_heartbeat_interval(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, profile, ranked_jobs, checkpoint_payload = _build_streaming_cv_test_fixture(
+        tmp_path, monkeypatch, job_count=1, concurrency=1
+    )
+    cancelled = threading.Event()
+    workflow_entered = threading.Event()
+    release_workflow = threading.Event()
+
+    def _run_workflow(*, job: dict[str, Any], artifact_dir: Path, **_kwargs: Any) -> dict[str, Any]:
+        workflow_entered.set()
+        assert release_workflow.wait(timeout=3.0)
+        Path(artifact_dir).mkdir(parents=True, exist_ok=True)
+        return {
+            "outcome": "accepted",
+            "verdict": "PASS",
+            "cv_markdown": f"# Candidate\n## Summary\n{job['job_url']}\n",
+            "check_errors": [],
+            "pdf_status": "not_started",
+            "render_acceptance": {},
+        }
+
+    wait_timeouts: list[float | None] = []
+    from fitcv import pipeline as pipeline_module
+
+    real_wait = pipeline_module.wait
+
+    def _recording_wait(fs: Any, timeout: float | None = None, return_when: Any = None):
+        wait_timeouts.append(timeout)
+        return real_wait(fs, timeout=timeout, return_when=return_when)
+
+    def _trigger_cancel_then_release() -> None:
+        assert workflow_entered.wait(timeout=2.0)
+        time.sleep(0.05)
+        cancelled.set()
+        time.sleep(0.25)
+        release_workflow.set()
+
+    trigger = threading.Thread(target=_trigger_cancel_then_release)
+    trigger.start()
+    started = time.monotonic()
+    stored_urls: list[str] = []
+    try:
+        with patch("fitcv.pipeline.load_config", return_value=config), \
+             patch("fitcv.pipeline.load_profile_yaml", return_value=profile), \
+             patch("fitcv.pipeline.load_candidate_profile"), \
+             patch("fitcv.pipeline.retrieve_evidence_bundle", return_value={"selected_evidence": [], "evidence_selection_summary": {}}), \
+             patch("fitcv.pipeline.run_cv_workflow", side_effect=_run_workflow), \
+             patch("fitcv.pipeline.store_cv_version", side_effect=lambda v, _c: stored_urls.append(str(v["job_url"]))), \
+             patch("fitcv.pipeline.wait", side_effect=_recording_wait):
+            with pytest.raises(PipelineCancelled):
+                run_pipeline(
+                    str(tmp_path / "jobs.json"),
+                    config_path=".env.yaml",
+                    run_id="run-cancel-poll-1",
+                    start_stage="cv_generation",
+                    checkpoint_payload=checkpoint_payload,
+                    cancellation_check=cancelled.is_set,
+                )
+    finally:
+        release_workflow.set()
+        trigger.join(timeout=2.0)
+
+    elapsed = time.monotonic() - started
+    assert elapsed < 1.5
+    assert stored_urls == []
+    assert wait_timeouts
+    assert all(t is not None and t <= 0.25 for t in wait_timeouts)
+
+
+def test_run_pipeline_cv_generation_settles_completed_futures_deterministically_on_cancellation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, profile, ranked_jobs, checkpoint_payload = _build_streaming_cv_test_fixture(
+        tmp_path, monkeypatch, job_count=5, concurrency=3
+    )
+    job_1_url, job_2_url, job_3_url, job_4_url, job_5_url = (job["job_url"] for job in ranked_jobs)
+    first_three_entered = threading.Barrier(3, timeout=3.0)
+    all_three_started = threading.Event()
+    entered_count = 0
+    entered_lock = threading.Lock()
+    cancelled = threading.Event()
+    stored_urls: list[str] = []
+    store_lock = threading.Lock()
+
+    def _run_workflow(
+        *,
+        job: dict[str, Any],
+        artifact_dir: Path,
+        cancellation_callback: Any = None,
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        nonlocal entered_count
+        url = str(job["job_url"])
+        with entered_lock:
+            entered_count += 1
+            if entered_count == 3:
+                all_three_started.set()
+        first_three_entered.wait()
+        if url == job_2_url:
+            time.sleep(0.05)
+            cancelled.set()
+            if cancellation_callback is not None:
+                cancellation_callback()
+            raise PipelineCancelled("job 2 cancelled")
+        Path(artifact_dir).mkdir(parents=True, exist_ok=True)
+        return {
+            "outcome": "accepted",
+            "verdict": "PASS",
+            "cv_markdown": f"# Candidate\n## Summary\nSettled {url}\n",
+            "check_errors": [],
+            "pdf_status": "not_started",
+            "render_acceptance": {},
+        }
+
+    from fitcv import pipeline as pipeline_module
+
+    real_wait = pipeline_module.wait
+
+    def _cancelled_first_batch_wait(fs: Any, timeout: float | None = None, return_when: Any = None):
+        done, not_done = real_wait(fs, timeout=timeout, return_when=return_when)
+        completed_generation = False
+        for future in done:
+            if future.cancelled():
+                continue
+            try:
+                outcome = future.result()
+            except PipelineCancelled:
+                completed_generation = True
+                break
+            if isinstance(outcome, dict) and (
+                "should_continue" in outcome or "_compute_exception" in outcome
+            ):
+                completed_generation = True
+                break
+        if completed_generation:
+            assert all_three_started.wait(timeout=3.0)
+            done, not_done = real_wait(fs, timeout=2.0, return_when=pipeline_module.ALL_COMPLETED)
+            ordered = sorted(done, key=lambda f: 0 if f.exception() is not None else 1)
+            return _OrderedSet(ordered), not_done
+        return done, not_done
+
+    def _store_cv(version: dict[str, Any], _cfg: dict[str, Any]) -> None:
+        with store_lock:
+            stored_urls.append(str(version["job_url"]))
+
+    with patch("fitcv.pipeline.load_config", return_value=config), \
+         patch("fitcv.pipeline.load_profile_yaml", return_value=profile), \
+         patch("fitcv.pipeline.load_candidate_profile"), \
+         patch("fitcv.pipeline.retrieve_evidence_bundle", return_value={"selected_evidence": [], "evidence_selection_summary": {}}), \
+         patch("fitcv.pipeline.run_cv_workflow", side_effect=_run_workflow), \
+         patch("fitcv.pipeline.store_cv_version", side_effect=_store_cv), \
+         patch("fitcv.pipeline.wait", side_effect=_cancelled_first_batch_wait):
+        with pytest.raises(PipelineCancelled):
+            run_pipeline(
+                str(tmp_path / "jobs.json"),
+                config_path=".env.yaml",
+                run_id="run-cancel-deterministic-1",
+                start_stage="cv_generation",
+                checkpoint_payload=checkpoint_payload,
+                cancellation_check=cancelled.is_set,
+            )
+
+    assert stored_urls == [job_1_url, job_3_url]
+    assert job_4_url not in stored_urls
+    assert job_5_url not in stored_urls
+
+
+def test_run_pipeline_reused_cv_pdf_rerender_honors_cancellation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import datetime
+    import sqlite3
+    from fitcv.agentic_cv_generation import build_cv_generation_input_fingerprint
+    from fitcv.evidence import build_evidence_projection
+    from fitcv.pipeline import _prepare_stage_reuse_context
+    from fitcv.reuse_law_engine import build_indexed_reuse_envelope
+    from fitcv_cp.models import PipelineRun, RunStatus
+
+    db_path = tmp_path / "cancel_reused_render.sqlite3"
+    profile_path = tmp_path / "candidate.yaml"
+    profile_path.write_text("name: Test Candidate\n", encoding="utf-8")
+    monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(db_path))
+    monkeypatch.setenv("FITCV_CANDIDATE_PROFILE_PATH", str(profile_path))
+    sqlite_store.initialize_control_plane_database(db_path, profile_path)
+
+    config, profile, ranked_jobs, checkpoint_payload = _build_streaming_cv_test_fixture(
+        tmp_path, monkeypatch, job_count=1, concurrency=1
+    )
+    config["reuse"] = {
+        "enrich": {"enabled": False},
+        "ranking": {"enabled": False},
+        "cv_generation": {"enabled": True, "source_scope": "succeeded_or_checkpointed", "match_mode": "exact"},
+    }
+    config["cv"]["workflow"] = {"max_rounds": 1, "regenerate": False}
+    job = ranked_jobs[0]
+    markdown = "# Test Candidate\n## Experience\nBuilt Python pipelines.\n## Skills\nPython\n"
+    now = datetime.datetime(2026, 4, 1, 12, 0, tzinfo=datetime.timezone.utc)
+
+    sqlite_store.insert_run(
+        PipelineRun(
+            run_id="run-src-cancel-rerender",
+            run_name="run-src-cancel-rerender",
+            status=RunStatus.SUCCEEDED,
+            status_detail="succeeded",
+            triggered_by="test",
+            trigger_source="test",
+            created_at=now,
+            started_at=now,
+            finished_at=now,
+            jobs_path="jobs.json",
+            config_path="config.yaml",
+        )
+    )
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """INSERT INTO run_jobs (
+                run_job_id, run_id, source_index, source_fingerprint,
+                source_snapshot_json, source_url, title, current_stage_id
+            ) VALUES ('rj-src-cancel', 'run-src-cancel-rerender', 0, 'src-cancel', '{}', ?, 'Data Engineer 1', 'cv-generation')""",
+            (job["job_url"],),
+        )
+        conn.commit()
+
+    converged = converge_candidate_profile_for_runtime(profile)
+    ev_proj = build_evidence_projection(converged)
+    analysis_ready, _ = _build_direct_cv_generation_inputs([job], profile, config)
+    fp = build_cv_generation_input_fingerprint(analysis_ready[0], config)["fingerprint"]
+    reuse_ctx = _prepare_stage_reuse_context(
+        config,
+        stage="cv_generation",
+        profile=converged,
+        evidence_projection=ev_proj,
+    )
+    reuse_key = reuse_ctx.expected_key(fp, scope="succeeded_or_checkpointed")
+    assert reuse_key is not None
+    sqlite_store.insert_cv_version_row(
+        {
+            "version_id": "cv-src-cancel-rerender",
+            "run_id": "run-src-cancel-rerender",
+            "run_job_id": "rj-src-cancel",
+            "job_url": job["job_url"],
+            "fit_classification": "strong",
+            "generated_at": now.isoformat(),
+            "generation_status": "generated",
+            "submission_clearance": "eligible",
+            "cv_generation_model": "test-model",
+            "cv_prompt_version": "v1",
+            "cv_markdown": markdown,
+            "cv_generation_input_fingerprint": fp,
+            "cv_generation_reuse_status": "fresh_compute",
+            "source_profile_revision": reuse_ctx.candidate_identity,
+            "source_settings_revision": reuse_ctx.config_fingerprint,
+            "input_snapshot_json": {"reuse_identity": build_indexed_reuse_envelope(reuse_key)},
+            "input_checksum": reuse_key.reuse_key,
+            "quality_warnings_json": json.dumps({"warnings": []}),
+            "pdf_status": "pending",
+        }
+    )
+
+    cancelled = False
+    render_calls: list[str] = []
+
+    def _cancel_during_lookup() -> bool:
+        return cancelled
+
+    from fitcv.pipeline import build_markdown_render_proof_identity as real_build_md_identity
+
+    def _build_md_identity_and_cancel(*args: Any, **kwargs: Any):
+        nonlocal cancelled
+        cancelled = True
+        return real_build_md_identity(*args, **kwargs)
+
+    with patch("fitcv.pipeline.load_config", return_value=config), \
+         patch("fitcv.pipeline.load_profile_yaml", return_value=profile), \
+         patch("fitcv.pipeline.load_candidate_profile"), \
+         patch("fitcv.pipeline.retrieve_evidence_bundle", return_value={"selected_evidence": [], "evidence_selection_summary": {}}), \
+         patch("fitcv.pipeline.build_markdown_render_proof_identity", side_effect=_build_md_identity_and_cancel), \
+         patch("fitcv.pipeline.render_cv_native_acceptance", side_effect=lambda md, *_a, **_k: render_calls.append(md) or {}), \
+         patch("fitcv.pipeline.store_cv_version"):
+        with pytest.raises(PipelineCancelled):
+            run_pipeline(
+                str(tmp_path / "jobs.json"),
+                config_path=".env.yaml",
+                run_id="run-cancel-reused-render",
+                start_stage="cv_generation",
+                checkpoint_payload=checkpoint_payload,
+                cancellation_check=_cancel_during_lookup,
+            )
+
+    assert render_calls == []

@@ -5,7 +5,7 @@ import html
 import json
 import re
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
@@ -130,6 +130,7 @@ def _invoke_agent(
     adapter: Any = None,
     checkpointer: Any = None,
     transport_pool: Any = None,
+    cancellation_callback: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     from fitcv.llm_runtime import (
         LlmAdapterResponse,
@@ -139,6 +140,8 @@ def _invoke_agent(
     )
     from fitcv.runtime_routing import resolve_llm_routing
 
+    if cancellation_callback is not None:
+        cancellation_callback()
     rendered = render_prompt(prompt_id, _prompt_values(state, config, prompt_resources))
     request = LlmTaskRequest(
         routing_part="cv_generation_structured_write",
@@ -174,19 +177,23 @@ def _invoke_agent(
             return LlmValidationResult(valid=False, errors=["empty_markdown"], details={})
         return LlmValidationResult(valid=True, errors=[], details={})
 
-    result = execute_llm_task(
-        request,
-        parser=parser,
-        validator=validator,
-        adapter=adapter,
-        resolved_route=resolve_llm_routing(
+    execute_kwargs: dict[str, Any] = {
+        "parser": parser,
+        "validator": validator,
+        "adapter": adapter,
+        "resolved_route": resolve_llm_routing(
             "cv_generation_structured_write",
             model_fallback=str(config.get("cv_generation_model") or ""),
             runtime_config=config,
         ),
-        retry_policy=dict((config.get("runtime_inputs") or {}).get("system_settings_snapshot") or {}),
-        transport_pool=transport_pool,
-    )
+        "retry_policy": dict((config.get("runtime_inputs") or {}).get("system_settings_snapshot") or {}),
+        "transport_pool": transport_pool,
+    }
+    if cancellation_callback is not None:
+        execute_kwargs["cancellation_callback"] = cancellation_callback
+    result = execute_llm_task(request, **execute_kwargs)
+    if cancellation_callback is not None:
+        cancellation_callback()
     if result.status != "succeeded":
         failure = result.failure
         code = str(getattr(failure, "code", "agent_failed") or "agent_failed")
@@ -336,20 +343,31 @@ def build_runtime_workflow(
     config: dict[str, Any], *, adapter: Any = None, artifact_dir: Path | None = None,
     input_fingerprint: str = "", attempt_id: str = "", checkpointer: Any = None,
     transport_pool: Any = None,
+    cancellation_callback: Callable[[], None] | None = None,
 ):
     from fitcv.llm_runtime import get_llm_transport_pool
 
     transport_pool = transport_pool or get_llm_transport_pool()
     prompt_resources = _shared_cv_prompt_resources()
+    invoke_cancel_kwargs = (
+        {"cancellation_callback": cancellation_callback}
+        if cancellation_callback is not None
+        else {}
+    )
 
     def researcher(state: dict[str, Any]) -> dict[str, Any]:
+        if cancellation_callback is not None:
+            cancellation_callback()
         try:
             value = _invoke_agent(
                 "cv_workflow.research.v1", state, config, structured=False,
                 prompt_resources=prompt_resources,
                 adapter=adapter,
                 transport_pool=transport_pool,
+                **invoke_cancel_kwargs,
             )
+            if cancellation_callback is not None:
+                cancellation_callback()
             review = str(value.get("text") or "").strip()
             if not review:
                 raise CvWorkflowTechnicalError("cv_workflow.research.v1:empty_output")
@@ -358,6 +376,8 @@ def build_runtime_workflow(
                 _persist_stage_checkpoint(artifact_dir, input_fingerprint, "researcher", review, {"warnings": warnings}, attempt_id)
             return {"job_review": review, "warnings": warnings}
         except CvWorkflowTechnicalError:
+            if cancellation_callback is not None:
+                cancellation_callback()
             description = str(state.get("job_description") or "").strip()
             if not description:
                 raise
@@ -368,12 +388,17 @@ def build_runtime_workflow(
             return {"job_review": review, "warnings": warnings}
 
     def composer(state: dict[str, Any]) -> str:
+        if cancellation_callback is not None:
+            cancellation_callback()
         value = _invoke_agent(
             "cv_workflow.compose.v1", state, config, structured=False,
             prompt_resources=prompt_resources,
             adapter=adapter,
             transport_pool=transport_pool,
+            **invoke_cancel_kwargs,
         )
+        if cancellation_callback is not None:
+            cancellation_callback()
         markdown = str(value.get("text") or "").strip()
         if artifact_dir is not None and markdown:
             _persist_round_draft(
@@ -388,12 +413,17 @@ def build_runtime_workflow(
         return markdown
 
     def validator(state: dict[str, Any]) -> dict[str, Any]:
+        if cancellation_callback is not None:
+            cancellation_callback()
         result = _invoke_agent(
             "cv_workflow.validate.v1", state, config, structured=True,
             prompt_resources=prompt_resources,
             adapter=adapter,
             transport_pool=transport_pool,
+            **invoke_cancel_kwargs,
         )
+        if cancellation_callback is not None:
+            cancellation_callback()
         if str(result.get("verdict") or "").strip().upper() == "PASS":
             result = {**result, "corrections": []}
         if artifact_dir is not None:
@@ -465,10 +495,29 @@ def run_cv_workflow(
     checkpointer: Any = None,
     force_regenerate: bool = False,
     transport_pool: Any = None,
+    cancellation_callback: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Run isolated workflow, persisting Markdown and PDF outcome beside its manifest."""
     from fitcv.cv_generator import render_cv_native_acceptance
 
+    cancelled_exc: BaseException | None = None
+
+    def _check_cancelled() -> None:
+        nonlocal cancelled_exc
+        if cancellation_callback is None:
+            return
+        try:
+            cancellation_callback()
+        except BaseException as exc:
+            cancelled_exc = exc
+            raise
+
+    def _is_cancellation_error(exc: BaseException) -> bool:
+        return (cancelled_exc is not None and exc is cancelled_exc) or (
+            type(exc).__name__ == "PipelineCancelled"
+        )
+
+    _check_cancelled()
     destination = Path(artifact_dir).resolve()
     destination.mkdir(parents=True, exist_ok=True)
     description = str(
@@ -529,11 +578,14 @@ def run_cv_workflow(
         )
 
     def render_markdown(markdown: str) -> tuple[str, dict[str, Any], str]:
+        _check_cancelled()
         try:
             render = render_cv_native_acceptance(
                 markdown, config, output_dir=destination, artifact_name="cv", markdown_native=True
             )
         except (OSError, ValueError, TypeError) as exc:
+            if _is_cancellation_error(exc):
+                raise
             return "failed", {"render_status": "failed", "error_type": type(exc).__name__}, ""
         pdf_path_value = str(render.get("artifact_pdf_path") or "").strip()
         pdf_path = Path(pdf_path_value) if pdf_path_value else Path()
@@ -569,8 +621,11 @@ def run_cv_workflow(
                     pdf_status, render, pdf_sha256 = render_markdown(markdown)
                     manifest.update({"pdf_status": pdf_status, "pdf_sha256": pdf_sha256, "render_acceptance": render})
                     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+                    _check_cancelled()
                     return {**manifest, "cv_markdown": markdown, "job_review": job_review, "reused": True}
-        except (OSError, ValueError, TypeError):
+        except (OSError, ValueError, TypeError) as exc:
+            if _is_cancellation_error(exc):
+                raise
             pass
     cached_stages = _read_stage_checkpoint(destination, fingerprint)
     attempt_id = "" if force_regenerate else str(cached_stages.get("_attempt_id") or "")
@@ -606,13 +661,22 @@ def run_cv_workflow(
 
     transport_pool = transport_pool or get_llm_transport_pool()
     try:
-        graph = build_runtime_workflow(
-            config, adapter=adapter, artifact_dir=destination,
-            input_fingerprint=fingerprint, attempt_id=attempt_id, checkpointer=checkpointer,
-            transport_pool=transport_pool,
-        )
+        workflow_kwargs: dict[str, Any] = {
+            "adapter": adapter,
+            "artifact_dir": destination,
+            "input_fingerprint": fingerprint,
+            "attempt_id": attempt_id,
+            "checkpointer": checkpointer,
+            "transport_pool": transport_pool,
+        }
+        if cancellation_callback is not None:
+            workflow_kwargs["cancellation_callback"] = _check_cancelled
+        graph = build_runtime_workflow(config, **workflow_kwargs)
         result = graph.invoke(state, config={"configurable": {"thread_id": fingerprint}})
     except (CvWorkflowTechnicalError, ValueError, TypeError) as exc:
+        if _is_cancellation_error(exc):
+            raise
+        _check_cancelled()
         latest_stages = _read_stage_checkpoint(destination, fingerprint)
         markdown = ""
         if previous_manifest.get("input_fingerprint") == fingerprint:
@@ -795,4 +859,5 @@ def run_cv_workflow(
         _write_json_atomic(manifest_path, manifest)
     except OSError:
         pass
+    _check_cancelled()
     return result_payload

@@ -555,6 +555,11 @@ def _summarize_runs(samples: list[dict[str, Any]]) -> dict[str, Any]:
             "min": round(min(latencies), 3),
             "max": round(max(latencies), 3),
         },
+        "writer_lock_ms": {
+            "p50": round(_percentile(locks, 0.50), 3),
+            "p95": round(_percentile(locks, 0.95), 3),
+            "max": round(max(locks), 3),
+        },
         "peak_memory_bytes": {
             "median": int(statistics.median(memories)),
             "max": max(memories),
@@ -2930,6 +2935,447 @@ def _benchmark_llm_transport(*, calls_per_stage: int, warmups: int, iterations: 
     return stage_results
 
 
+def _latency_summary(samples: list[float]) -> dict[str, float]:
+    return {
+        "p50": round(_percentile(samples, 0.50), 3),
+        "p95": round(_percentile(samples, 0.95), 3),
+        "max": round(max(samples), 3),
+    }
+
+
+def _benchmark_operational_hot_paths(
+    sqlite_store: Any,
+    *,
+    db_path: Path,
+    delta_run_id: str,
+    polling_run_id: str,
+    warmups: int,
+    iterations: int,
+) -> dict[str, Any]:
+    """Measure targeted worker/storage workloads with fixed synthetic inputs."""
+    from fitcv_cp.models import PipelineRun
+    from fitcv.embeddings import (
+        build_job_summary_signature_record,
+        embed_shadow_evaluation_pool,
+    )
+    from fitcv_cp import worker_job
+    from fitcv_cp.models import RunStatus
+    from fitcv_cp.synonym_policy_io import compile_global_synonym_map
+
+    results: dict[str, Any] = {}
+
+    # Exercise the worker's own eligibility gate together with its selected
+    # atomic stage-delta persistence path for a fixed 500-row summary.
+    delta_run = sqlite_store.get_run(delta_run_id)
+    if delta_run is None:
+        raise RuntimeError(f"missing worker delta benchmark run: {delta_run_id}")
+    delta_rows = [
+        {
+            "job_url": f"https://jobs.benchmark.test/job/{idx:05d}",
+            "pipeline_status": "passed",
+            "job_outcome": {"job_key": f"input:{idx}", "stage": "screening", "outcome": "passed"},
+        }
+        for idx in range(500)
+    ]
+    delta_summary = {
+        "total_jobs": 500,
+        "completed_stages": ["enrichment", "screening"],
+        "stage_transition_artifacts": {"stages": {"screening": {"status": "completed"}}},
+        "export_results": delta_rows,
+    }
+    delta_latencies: list[float] = []
+    delta_samples: list[dict[str, Any]] = []
+    activated = 0
+    for sample_index in range(warmups + iterations):
+        # Alternate outcome so each measured write applies a real 500-row delta.
+        outcome = "rejected" if sample_index % 2 else "passed"
+        for row in delta_rows:
+            row["pipeline_status"] = outcome
+            row["job_outcome"]["outcome"] = outcome
+        started = time.perf_counter()
+        selected = worker_job._snapshot_stage_delta_is_safe(delta_run, delta_summary)
+        if selected:
+            activated += int(sample_index >= warmups)
+        with _measure_sqlite(sqlite_store) as metrics:
+            if selected:
+                result = sqlite_store.commit_run_lifecycle_transition(
+                    delta_run_id,
+                    status=RunStatus.RUNNING,
+                    snapshot_summary=delta_summary,
+                    snapshot_stage_delta=selected,
+                    snapshot_status=RunStatus.RUNNING,
+                    snapshot_at=datetime.datetime.now(datetime.timezone.utc),
+                )
+                if result.get("persistence_status") != "persisted":
+                    raise RuntimeError(f"worker stage delta write failed: {result}")
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        if sample_index >= warmups:
+            delta_latencies.append(elapsed_ms)
+            delta_samples.append(metrics)
+    results["worker_delta_activation"] = {
+        "workload": {"jobs": 500, "warmups": warmups, "iterations": iterations},
+        "latency_ms": _latency_summary(delta_latencies),
+        "operation_counters": {
+            "eligibility_checks": iterations,
+            "delta_activations": activated,
+            "export_rows_present_per_write": 500,
+            "persisted_writes": sum(int(s["sql_dml_statements"] > 0) for s in delta_samples),
+            "sql_statements_median": int(statistics.median(s["sql_statements_total"] for s in delta_samples)),
+            "writer_lock_ms": _latency_summary([float(s["write_lock_ms_total"]) for s in delta_samples]),
+        },
+    }
+
+    sparse_rows = [
+        {
+            "job_url": f"https://jobs.benchmark.test/job/{idx:05d}",
+            "pipeline_status": "passed",
+            "job_outcome": {"job_key": f"input:{idx}", "stage": "screening", "outcome": "passed"},
+        }
+        for idx in range(10)
+    ]
+    sparse_summary = {
+        "total_jobs": 500,
+        "completed_stages": ["enrichment", "screening"],
+        "stage_transition_artifacts": {"stages": {"screening": {"status": "completed"}}},
+        "export_results": sparse_rows,
+    }
+    sparse_latencies: list[float] = []
+    sparse_samples: list[dict[str, Any]] = []
+    for sample_index in range(warmups + iterations):
+        outcome = "rejected" if sample_index % 2 else "passed"
+        for row in sparse_rows:
+            row["pipeline_status"] = outcome
+            row["job_outcome"]["outcome"] = outcome
+        started = time.perf_counter()
+        with _measure_sqlite(sqlite_store) as metrics:
+            result = sqlite_store.commit_run_lifecycle_transition(
+                delta_run_id,
+                status=RunStatus.RUNNING,
+                snapshot_summary=sparse_summary,
+                snapshot_stage_delta=True,
+                snapshot_status=RunStatus.RUNNING,
+                snapshot_at=datetime.datetime.now(datetime.timezone.utc),
+            )
+        if result.get("persistence_status") != "persisted":
+            raise RuntimeError(f"sparse worker delta write failed: {result}")
+        if sample_index >= warmups:
+            sparse_latencies.append((time.perf_counter() - started) * 1000.0)
+            sparse_samples.append(metrics)
+    results["sparse_worker_delta"] = {
+        "workload": {"total_jobs": 500, "changed_export_rows": 10, "warmups": warmups, "iterations": iterations},
+        "latency_ms": _latency_summary(sparse_latencies),
+        "writer_lock_ms": _latency_summary(
+            [float(sample["write_lock_ms_total"]) for sample in sparse_samples]
+        ),
+        "operation_counters": {
+            "changed_export_rows_per_write": 10,
+            "persisted_writes": sum(int(sample["sql_dml_statements"] > 0) for sample in sparse_samples),
+            "sql_dml_statements_median": int(
+                statistics.median(sample["sql_dml_statements"] for sample in sparse_samples)
+            ),
+        },
+    }
+    lock_samples = [float(s["write_lock_ms_total"]) for s in delta_samples]
+    results["sqlite_export_writer_lock_occupancy"] = {
+        "workload": {"export_rows": 500, "warmups": warmups, "iterations": iterations},
+        "writer_lock_hold_ms": _latency_summary(lock_samples),
+        "operation_counters": {
+            "begin_immediate_locks_median": int(statistics.median(s["begin_immediate_locks"] for s in delta_samples)),
+            "sql_dml_statements_median": int(statistics.median(s["sql_dml_statements"] for s in delta_samples)),
+            "export_rows_present_per_write": 500,
+        },
+    }
+
+    # Measure repeated identical standalone export writes separately from the
+    # full-snapshot writer workload above. Seed once so every measured update
+    # exercises the unchanged projection fast path.
+    unchanged_export = json.dumps(
+        {"results": delta_rows}, ensure_ascii=False, sort_keys=True, default=str
+    )
+    seed_result = sqlite_store.update_run_results_export(delta_run_id, unchanged_export)
+    if seed_result.get("persistence_status") != "persisted":
+        raise RuntimeError(f"export benchmark seed failed: {seed_result}")
+    export_update_latencies: list[float] = []
+    export_update_samples: list[dict[str, Any]] = []
+    for sample_index in range(warmups + iterations):
+        started = time.perf_counter()
+        with _measure_sqlite(sqlite_store) as metrics:
+            result = sqlite_store.update_run_results_export(delta_run_id, unchanged_export)
+        if result.get("persistence_status") != "persisted":
+            raise RuntimeError(f"unchanged export benchmark write failed: {result}")
+        if sample_index >= warmups:
+            export_update_latencies.append((time.perf_counter() - started) * 1000.0)
+            export_update_samples.append(metrics)
+    results["unchanged_export_update"] = {
+        "workload": {"export_rows": 500, "warmups": warmups, "iterations": iterations},
+        "latency_ms": _latency_summary(export_update_latencies),
+        "writer_lock_hold_ms": _latency_summary(
+            [float(sample["write_lock_ms_total"]) for sample in export_update_samples]
+        ),
+        "operation_counters": {
+            "projection_refreshes_per_measured_write": 0,
+            "sql_dml_statements_median": int(
+                statistics.median(sample["sql_dml_statements"] for sample in export_update_samples)
+            ),
+            "begin_immediate_locks_median": int(
+                statistics.median(sample["begin_immediate_locks"] for sample in export_update_samples)
+            ),
+        },
+    }
+
+    # Compare full compatibility hydration with the compact projection used by
+    # the worker cancellation check; this measures reads, not poll cadence.
+    polling_paths: dict[str, dict[str, Any]] = {}
+    for path_name, read_state in (
+        (
+            "full_run_hydration",
+            lambda: sqlite_store.get_run(polling_run_id),
+        ),
+        (
+            "single_field_cancellation_state",
+            lambda: sqlite_store.get_run_cancellation_state(polling_run_id),
+        ),
+    ):
+        poll_samples: list[dict[str, Any]] = []
+        poll_latencies: list[float] = []
+        for sample_index in range(warmups + iterations):
+            started = time.perf_counter()
+            with _measure_sqlite(sqlite_store) as metrics:
+                current = read_state()
+                _ = (
+                    current.get("cancel_requested_at")
+                    if isinstance(current, dict)
+                    else getattr(current, "cancel_requested_at", None) if current else None
+                )
+            if sample_index >= warmups:
+                poll_latencies.append((time.perf_counter() - started) * 1000.0)
+                poll_samples.append(metrics)
+        polling_paths[path_name] = {
+            "latency_ms": _latency_summary(poll_latencies),
+            "operation_counters": {
+                "get_run_calls": iterations if path_name == "full_run_hydration" else 0,
+                "get_run_cancellation_state_calls": iterations if path_name == "single_field_cancellation_state" else 0,
+                "cancel_requested_at_reads": iterations,
+                "sql_select_statements_median": int(statistics.median(s["sql_select_statements"] for s in poll_samples)),
+                "rows_returned_median": int(statistics.median(s["rows_returned"] for s in poll_samples)),
+            },
+        }
+    results["cancellation_control_state_poll"] = {
+        "workload": {"run_state_reads": iterations, "warmups": warmups},
+        "paths": polling_paths,
+    }
+
+    # Hydrate persisted CV artifact diagnostics through the public list API.
+    diagnostics_per_artifact = 4
+    artifact_count = 64
+    diagnostics = [
+        {"code": f"bench_diag_{idx}", "message": f"Synthetic diagnostic {idx} " + ("x" * 96)}
+        for idx in range(diagnostics_per_artifact)
+    ]
+    for idx in range(artifact_count):
+        sqlite_store.insert_cv_generation_artifact(
+            {
+                "artifact_id": f"bench-diag-artifact-{idx}",
+                "run_id": polling_run_id,
+                "attempt_id": f"bench-diag-attempt-{idx}",
+                "attempt_number": 1,
+                "attempt_kind": "initial",
+                "artifact_type": "markdown",
+                "artifact_status": "produced",
+                "artifact_path": f"benchmark/{idx}.md",
+                "idempotency_key": f"bench-diag-key-{idx}",
+                "diagnostics": diagnostics,
+            },
+            database_path=db_path,
+        )
+    diagnostic_samples: list[dict[str, Any]] = []
+    diagnostic_latencies: list[float] = []
+    hydrated_count = hydrated_diagnostic_count = hydrated_bytes = 0
+    for sample_index in range(warmups + iterations):
+        started = time.perf_counter()
+        with _measure_sqlite(sqlite_store) as metrics:
+            artifacts = sqlite_store.list_cv_generation_artifacts(run_id=polling_run_id, database_path=db_path)
+        elapsed = (time.perf_counter() - started) * 1000.0
+        if sample_index >= warmups:
+            diagnostic_latencies.append(elapsed)
+            diagnostic_samples.append(metrics)
+            hydrated_count = len(artifacts)
+            hydrated_diagnostic_count = sum(len(item.get("diagnostics") or []) for item in artifacts)
+            hydrated_bytes = sum(len(json.dumps(item.get("diagnostics") or []).encode("utf-8")) for item in artifacts)
+    results["cv_diagnostics_hydration"] = {
+        "workload": {"artifacts": artifact_count, "diagnostics_per_artifact": diagnostics_per_artifact, "warmups": warmups, "iterations": iterations},
+        "latency_ms": _latency_summary(diagnostic_latencies),
+        "operation_counters": {
+            "artifact_rows_hydrated": hydrated_count,
+            "diagnostics_hydrated": hydrated_diagnostic_count,
+            "diagnostic_json_bytes_hydrated": hydrated_bytes,
+            "sql_select_statements_median": int(statistics.median(s["sql_select_statements"] for s in diagnostic_samples)),
+            "rows_returned_median": int(statistics.median(s["rows_returned"] for s in diagnostic_samples)),
+        },
+    }
+
+    # The overlap workload uses the production signature/reuse selector and a
+    # no-op embed callback, isolating overlap selection from provider inference.
+    embedding_count = 800
+    overlap_count = 600
+    prepared_jobs = _synthetic_jobs(embedding_count)
+    contract_fingerprint = "bench-contract-v1"
+    for job in prepared_jobs:
+        job.update(
+            embedding_input_signature=build_job_summary_signature_record(job)["signature"],
+            embedding_contract_fingerprint=contract_fingerprint,
+            embedding_reuse_status="reused_cached_embedding",
+        )
+    evaluation_jobs = [dict(job) for job in prepared_jobs[:overlap_count]]
+    for job in evaluation_jobs[overlap_count // 2:]:
+        job["title"] = str(job.get("title") or "") + " changed for shadow evaluation"
+    shadow_only_jobs = _synthetic_jobs(80)
+    for idx, job in enumerate(shadow_only_jobs):
+        job["job_url"] = f"https://jobs.benchmark.test/shadow-only/{idx:04d}"
+    evaluation_jobs.extend(shadow_only_jobs)
+    embedding_samples: list[float] = []
+    embedded_rows = 0
+    embed_calls = 0
+    def capture_pending(jobs: list[dict[str, Any]], _config: dict[str, Any]) -> None:
+        nonlocal embedded_rows, embed_calls
+        embed_calls += 1
+        embedded_rows += len(jobs)
+    for sample_index in range(warmups + iterations):
+        pool = [dict(job) for job in evaluation_jobs]
+        started = time.perf_counter()
+        embed_shadow_evaluation_pool(prepared_jobs, pool, {}, capture_pending)
+        if sample_index >= warmups:
+            embedding_samples.append((time.perf_counter() - started) * 1000.0)
+    expected_reuse = overlap_count // 2
+    results["shadow_embedding_overlap"] = {
+        "workload": {"prepared_jobs": embedding_count, "evaluation_pool_jobs": len(evaluation_jobs), "unchanged_overlap_jobs": expected_reuse, "warmups": warmups, "iterations": iterations},
+        "latency_ms": _latency_summary(embedding_samples),
+        "operation_counters": {
+            "signature_calculations": len(evaluation_jobs) * iterations,
+            "metadata_reuse_rows_per_iteration": expected_reuse,
+            "embed_callback_calls_per_iteration": 1,
+            "embed_rows_per_iteration_including_warmups": embedded_rows // (warmups + iterations),
+            "embed_rows_total_including_warmups": embedded_rows,
+            "embed_callback_calls_total_including_warmups": embed_calls,
+        },
+    }
+
+    # Repeat the worker's bounded mapping-copy operation and semantic synonym
+    # compilation on deterministic inputs; no external taxonomy or LLM is used.
+    from fitcv_cp.worker_job import _resolve_worker_reuse_jobs
+    mapping_jobs = _synthetic_jobs(1200)
+    synonym_map = {f"python_alias_{idx}": "python" for idx in range(400)}
+    mapping_samples: list[float] = []
+    copied_rows = synonym_rows = 0
+    for sample_index in range(warmups + iterations):
+        started = time.perf_counter()
+        copied = _resolve_worker_reuse_jobs(
+            run_id="bench-reuse",
+            run_record=None,
+            checkpoint_payload={"shortlist": mapping_jobs},
+            jobs_path=None,
+            ai_top_n=len(mapping_jobs),
+        )
+        compiled = compile_global_synonym_map("skill", synonym_map)
+        if sample_index >= warmups:
+            mapping_samples.append((time.perf_counter() - started) * 1000.0)
+            copied_rows = len(copied)
+            synonym_rows = len(compiled)
+    results["repeated_mapping_synonym_processing"] = {
+        "workload": {"mapping_candidates": len(mapping_jobs), "synonym_aliases": len(synonym_map), "warmups": warmups, "iterations": iterations},
+        "latency_ms": _latency_summary(mapping_samples),
+        "operation_counters": {
+            "mapping_rows_copied_per_iteration": copied_rows,
+            "synonym_entries_compiled_per_iteration": synonym_rows,
+            "mapping_rows_copied_total": copied_rows * iterations,
+            "synonym_entries_compiled_total": synonym_rows * iterations,
+        },
+    }
+
+    # Compare the determinism reader's former full-run hydration with the
+    # narrow persisted CV-debug projection on runs carrying large unrelated
+    # compatibility payloads.
+    history_run_count = 64
+    debug_records = [
+        {
+            "status": "accepted",
+            "job_url": f"https://jobs.benchmark.test/history/{index}",
+            "cv_generation_input_fingerprint": f"input-{index}",
+            "validation_evidence_fingerprint": f"evidence-{index}",
+        }
+        for index in range(16)
+    ]
+    debug_payload = json.dumps({"debug_records": debug_records}, ensure_ascii=False)
+    unrelated_payload = "x" * 8192
+    created_at = datetime.datetime.now(datetime.timezone.utc)
+    for index in range(history_run_count):
+        sqlite_store.insert_run(
+            PipelineRun(
+                run_id=f"bench-determinism-history-{index:03d}",
+                status=RunStatus.SUCCEEDED,
+                triggered_by="benchmark",
+                trigger_source="benchmark",
+                jobs_path="benchmark/jobs.json",
+                config_path="benchmark/config.yaml",
+                created_at=created_at - datetime.timedelta(seconds=index),
+                effective_settings_json=json.dumps({"unused": unrelated_payload}),
+                results_export_json=json.dumps({"unused": unrelated_payload}),
+                cv_generation_debug_json=debug_payload,
+            )
+        )
+    history_reads: dict[str, dict[str, Any]] = {}
+    for path_name, read_history in (
+        (
+            "full_run_hydration",
+            lambda: sqlite_store.list_runs(limit=10000, include_archived=True),
+        ),
+        (
+            "cv_debug_projection",
+            lambda: sqlite_store.list_run_cv_generation_debug_snapshots(
+                exclude_run_id=delta_run_id
+            ),
+        ),
+    ):
+        samples: list[dict[str, Any]] = []
+        latencies: list[float] = []
+        returned_count = returned_payload_bytes = 0
+        for sample_index in range(warmups + iterations):
+            started = time.perf_counter()
+            with _measure_sqlite(sqlite_store) as metrics:
+                rows = read_history()
+            if sample_index >= warmups:
+                latencies.append((time.perf_counter() - started) * 1000.0)
+                samples.append(metrics)
+                returned_count = len(rows)
+                payload_key = "cv_generation_debug_json"
+                returned_payload_bytes = sum(
+                    len(str(row.get(payload_key) or "").encode("utf-8"))
+                    if isinstance(row, dict)
+                    else len(str(getattr(row, payload_key, "") or "").encode("utf-8"))
+                    for row in rows
+                )
+        history_reads[path_name] = {
+            "latency_ms": _latency_summary(latencies),
+            "operation_counters": {
+                "run_or_snapshot_rows_returned": returned_count,
+                "cv_debug_payload_bytes_returned": returned_payload_bytes,
+                "sql_select_statements_median": int(statistics.median(s["sql_select_statements"] for s in samples)),
+                "rows_returned_median": int(statistics.median(s["rows_returned"] for s in samples)),
+            },
+        }
+    results["cv_determinism_history_read"] = {
+        "workload": {
+            "historical_runs_with_debug": history_run_count,
+            "debug_records_per_run": len(debug_records),
+            "unrelated_compatibility_payload_bytes_per_run": len(unrelated_payload.encode("utf-8")) * 2,
+            "warmups": warmups,
+            "iterations": iterations,
+        },
+        "paths": history_reads,
+    }
+    return results
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Control-plane operational overhead baseline benchmark.")
     parser.add_argument("--sizes", default="100,500,2000", help="Comma-separated run job counts (default preserves the recorded workload).")
@@ -2961,7 +3407,7 @@ def main() -> None:
     from fitcv_cp.models import RunStatus
 
     report: dict[str, Any] = {
-        "schema_version": "control_plane_overhead_baseline_v1",
+        "schema_version": "control_plane_overhead_baseline_v2",
         "environment": {
             "python_version": platform.python_version(),
             "sqlite_version": sqlite3.sqlite_version,
@@ -2981,6 +3427,8 @@ def main() -> None:
             "console_journals": args.console_journals,
             "llm_calls_per_stage": args.llm_calls_per_stage,
             "skip_llm_transport": args.skip_llm_transport,
+            "operational_hot_path_iterations": args.iterations,
+            "operational_hot_path_warmups": args.warmups,
         },
         "storage_reads": {},
         "storage_writes": {},
@@ -2994,6 +3442,7 @@ def main() -> None:
             "The sparse snapshot density benchmark directly calls commit_run_lifecycle_transition and constructs changed export_results rows itself. The live pipeline stage-progress summary omits export_results, so worker progress callbacks currently use the full-snapshot path; the sparse figures measure storage handling only, not the production worker boundary or end-to-end worker scheduling.",
             "lookup_reusable_stage_results returns a plain mapping without per-fingerprint hit/miss/unresolved status. Callers must pass a sufficient limit; the post-change fixture completed 1,001- and 2,000-hit requests when the limit matched the requested set, but cap exhaustion is not represented by the API.",
             "fitcv.pipeline now batches CV reuse resolution through _lookup_reusable_cv_versions_batch before bounded generation scheduling. The benchmark's sequential-versus-batched CV figures exercise the storage lookup harness, not run_pipeline scheduling end-to-end.",
+            "Operational hot-path measurements are standalone fixed-workload observations and make no paired before/after improvement claims. Cancellation polling measures repeated durable run-state reads, not the worker's two-second throttle cadence. Shadow embedding overlap uses a no-op callback to exclude provider inference.",
         ],
     }
 
@@ -3200,6 +3649,15 @@ def main() -> None:
             )
             report["storage_writes"]["schema_statements"] = _benchmark_schema_statements(
                 sqlite_store,
+                warmups=args.warmups,
+                iterations=args.iterations,
+            )
+
+            report["operational_hot_paths"] = _benchmark_operational_hot_paths(
+                sqlite_store,
+                db_path=db_path,
+                delta_run_id=seed_info["snapshot_run_id"],
+                polling_run_id=seed_info["snapshot_run_id"],
                 warmups=args.warmups,
                 iterations=args.iterations,
             )

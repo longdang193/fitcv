@@ -94,6 +94,8 @@ from fitcv_cp.sqlite_store import (
     commit_run_lifecycle_transition,
     get_events,
     get_run,
+    get_run_cancellation_state,
+    list_run_cv_generation_debug_snapshots,
     get_run_job,
     get_synonym_automation_checkpoint,
     ingest_synonym_suggestions,
@@ -446,6 +448,14 @@ class _AttemptLeaseController:
                 f"Run attempt {self.attempt_id} lost ownership ({self._ownership_lost_reason or 'unknown'})"
             )
 
+    def lifecycle_fence_kwargs(self) -> dict[str, str]:
+        if not self._claimed_in_sqlite:
+            return {}
+        return {
+            "expected_attempt_id": self.attempt_id,
+            "expected_owner_token": self.owner_token,
+        }
+
     def release(
         self,
         status: str,
@@ -458,8 +468,8 @@ class _AttemptLeaseController:
         with self._lock:
             if self._released:
                 return {"released": True, "ownership_lost": self._ownership_lost.is_set()}
-            self._released = True
             if not self._claimed_in_sqlite or not self._sqlite_available():
+                self._released = True
                 return {"released": True, "ownership_lost": self._ownership_lost.is_set()}
             try:
                 result = release_run_attempt(
@@ -483,7 +493,34 @@ class _AttemptLeaseController:
             if result.get("ownership_lost"):
                 self._ownership_lost_reason = str(result.get("reason") or "ownership_lost")
                 self._ownership_lost.set()
+            if result.get("released") or result.get("ownership_lost"):
+                self._released = True
             return result
+
+
+def _release_attempt_with_retry(
+    lease_controller: _AttemptLeaseController,
+    status: str,
+    *,
+    now: datetime.datetime | None = None,
+    diagnostic_code: str | None = None,
+    diagnostic_message: str | None = None,
+    max_attempts: int = 3,
+) -> dict[str, Any]:
+    """Retry transient attempt-release failures so continuation/reconciliation is not blocked."""
+    result: dict[str, Any] = {"released": False, "ownership_lost": False}
+    for attempt in range(max(1, int(max_attempts))):
+        result = lease_controller.release(
+            status,
+            now=now,
+            diagnostic_code=diagnostic_code,
+            diagnostic_message=diagnostic_message,
+        )
+        if result.get("released") or result.get("ownership_lost"):
+            return result
+        if attempt + 1 < max_attempts:
+            time.sleep(0.05 * (attempt + 1))
+    return result
 
 
 def _load_requirement_resolutions(run: Any, profile: dict[str, Any]) -> list[dict[str, Any]]:
@@ -3456,11 +3493,23 @@ def _persist_shared_progress_snapshot(
     run_status: RunStatus,
     error_message: str | None = None,
     error_stage: str | None = None,
+    persisted_snapshot_fingerprints: dict[str, str] | None = None,
+    expected_attempt_id: str | None = None,
+    expected_owner_token: str | None = None,
 ) -> None:
+    current_run = get_run(run_id, client=client) if isinstance(run_record, PipelineRun) else run_record
+    if run_status is not RunStatus.CANCELLED and _run_cancel_requested(current_run):
+        raise PipelineCancelled("Run cancellation requested before progress persistence")
     transition: dict[str, Any] = {
         "status": run_status,
         "summary": summary,
     }
+    expected_revision = getattr(current_run, "row_revision", None)
+    if isinstance(expected_revision, int):
+        transition["expected_row_revision"] = expected_revision
+    if expected_attempt_id is not None and expected_owner_token is not None:
+        transition["expected_attempt_id"] = expected_attempt_id
+        transition["expected_owner_token"] = expected_owner_token
     if run_status in {RunStatus.FAILED, RunStatus.CANCELLED}:
         transition["checkpoint"] = {
             "checkpoint_status": None,
@@ -3492,23 +3541,37 @@ def _persist_shared_progress_snapshot(
     transition["compatibility_fields"] = {
         "stage_transition_artifacts_json": transition_artifacts_json,
     }
-    commit_run_lifecycle_transition(run_id, **transition)
+    commit_result = commit_run_lifecycle_transition(run_id, **transition)
+    if isinstance(current_run, PipelineRun) and isinstance(commit_result, Mapping) and commit_result.get("persistence_status") != "persisted":
+        latest = get_run(run_id, client=client)
+        if run_status is not RunStatus.CANCELLED and _run_cancel_requested(latest):
+            raise PipelineCancelled("Run cancellation won the progress persistence race")
+        reason = commit_result.get("degradation_reason") if isinstance(commit_result, Mapping) else "invalid_result"
+        raise RuntimeError(f"progress_snapshot_persistence_failed:{reason}")
     if _summary_has_reached_stage(summary, "enrich"):
-        _persist_mapping_suggestions_snapshot(
-            run_id=run_id,
-            summary=summary,
-            created_at=snapshot_at,
-            client=client,
-        )
-    if _synonym_propose_enabled_from_run_record(run_record):
-        _persist_synonym_proposals_snapshot(
+        mapping_fingerprint = _mapping_suggestions_fingerprint(summary)
+        if persisted_snapshot_fingerprints is None or persisted_snapshot_fingerprints.get("mapping") != mapping_fingerprint:
+            _persist_mapping_suggestions_snapshot(
                 run_id=run_id,
-                run_record=run_record,
                 summary=summary,
                 created_at=snapshot_at,
-                run_status=run_status,
             client=client,
         )
+            if persisted_snapshot_fingerprints is not None:
+                persisted_snapshot_fingerprints["mapping"] = mapping_fingerprint
+        if _synonym_propose_enabled_from_run_record(run_record):
+            synonym_fingerprint = _synonym_proposals_input_fingerprint(run_record, summary)
+            if persisted_snapshot_fingerprints is None or persisted_snapshot_fingerprints.get("synonyms") != synonym_fingerprint:
+                _persist_synonym_proposals_snapshot(
+                    run_id=run_id,
+                    run_record=run_record,
+                    summary=summary,
+                    created_at=snapshot_at,
+                    run_status=run_status,
+                    client=client,
+                )
+                if persisted_snapshot_fingerprints is not None:
+                    persisted_snapshot_fingerprints["synonyms"] = synonym_fingerprint
 
 
 def _persist_terminal_pipeline_snapshot(
@@ -3520,8 +3583,19 @@ def _persist_terminal_pipeline_snapshot(
     snapshot_at: datetime.datetime,
     error_message: str | None = None,
     error_stage: str | None = None,
+    expected_attempt_id: str | None = None,
+    expected_owner_token: str | None = None,
 ) -> None:
+    current_run = get_run(run_id) if isinstance(run_record, PipelineRun) else run_record
+    if run_status is not RunStatus.CANCELLED and _run_cancel_requested(current_run):
+        raise PipelineCancelled("Run cancellation requested before terminal persistence")
     transition: dict[str, Any] = {"status": run_status, "summary": summary}
+    expected_revision = getattr(current_run, "row_revision", None)
+    if isinstance(expected_revision, int):
+        transition["expected_row_revision"] = expected_revision
+    if expected_attempt_id is not None and expected_owner_token is not None:
+        transition["expected_attempt_id"] = expected_attempt_id
+        transition["expected_owner_token"] = expected_owner_token
     if run_status in {RunStatus.FAILED, RunStatus.CANCELLED}:
         transition["finished_at"] = snapshot_at
     if error_message is not None:
@@ -3534,7 +3608,10 @@ def _persist_terminal_pipeline_snapshot(
         snapshot_status=run_status,
         snapshot_at=snapshot_at,
     )
-    commit_run_lifecycle_transition(run_id, **transition)
+    commit_result = commit_run_lifecycle_transition(run_id, **transition)
+    if isinstance(current_run, PipelineRun) and isinstance(commit_result, Mapping) and commit_result.get("persistence_status") != "persisted":
+        reason = commit_result.get("degradation_reason") if isinstance(commit_result, Mapping) else "invalid_result"
+        raise RuntimeError(f"terminal_snapshot_persistence_failed:{reason}")
 
 
 def _persist_mapping_suggestions_snapshot(
@@ -3544,7 +3621,7 @@ def _persist_mapping_suggestions_snapshot(
     created_at: datetime.datetime,
     client: Any,
 ) -> None:
-    update_run_mapping_suggestions(
+    result = update_run_mapping_suggestions(
         run_id,
         _build_mapping_suggestions_payload(
             run_id=run_id,
@@ -3553,6 +3630,9 @@ def _persist_mapping_suggestions_snapshot(
         ),
         client=client,
     )
+    if isinstance(result, Mapping) and result.get("persistence_status") != "persisted":
+        reason = result.get("degradation_reason") if isinstance(result, Mapping) else "invalid_result"
+        raise RuntimeError(f"mapping_suggestions_persistence_failed:{reason}")
 
 
 def _persist_synonym_proposals_snapshot(
@@ -3608,7 +3688,47 @@ def _persist_synonym_proposals_snapshot(
         persistence_status=synonym_status,
         client=client,
     )
+    if isinstance(synonym_status, Mapping) and synonym_status.get("persistence_status") != "persisted":
+        reason = synonym_status.get("degradation_reason") if isinstance(synonym_status, Mapping) else "invalid_result"
+        raise RuntimeError(f"synonym_proposals_persistence_failed:{reason}")
+    try:
+        run_record.synonym_proposals_json = synonym_payload_json
+    except Exception:
+        pass
     return str(synonym_status or "")
+
+
+def _mapping_suggestions_fingerprint(summary: dict[str, Any]) -> str:
+    payload = json.dumps(
+        list(summary.get("mapping_suggestions") or []),
+        ensure_ascii=False,
+        sort_keys=True,
+        default=str,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _run_cancel_requested(run: Any) -> bool:
+    status = getattr(run, "status", None)
+    status_value = str(getattr(status, "value", status) or "").strip().lower()
+    if status_value in {RunStatus.CANCELLING.value, RunStatus.CANCELLED.value}:
+        return True
+    requested_at = getattr(run, "cancel_requested_at", None)
+    return isinstance(requested_at, (datetime.datetime, str)) and bool(str(requested_at).strip())
+
+
+def _synonym_proposals_input_fingerprint(run_record: Any, summary: dict[str, Any]) -> str:
+    payload = json.dumps(
+        {
+            "mapping_suggestions": list(summary.get("mapping_suggestions") or []),
+            "global_synonyms": _effective_skill_synonyms_from_run_record(run_record),
+            "mode": _synonym_management_mode_from_run_record(run_record),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        default=str,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 def _resolve_synonym_proposals_seed_payload_json(
     *,
@@ -3664,40 +3784,42 @@ def _publish_deferred_reuse_entries_after_commit(
     expected_scope: str,
     client: Any,
     lease_controller: _AttemptLeaseController | None,
-) -> None:
+) -> str:
     if (
         not isinstance(entries, list)
         or not entries
         or not isinstance(commit_result, Mapping)
         or str(commit_result.get("persistence_status") or "") != "persisted"
     ):
-        return
+        return "not_required" if not isinstance(entries, list) or not entries else "ineligible"
     if any(
         not isinstance(entry, Mapping)
         or str(entry.get("scope") or "").strip().lower() != expected_scope
         for entry in entries
     ):
-        return
+        return "ineligible"
     try:
         if lease_controller is not None:
             lease_controller.assert_owned()
         committed_run = get_run(run_id, client=client)
         committed_status = getattr(committed_run, "status", None)
         if str(getattr(committed_status, "value", committed_status) or "") != expected_status.value:
-            return
+            return "ineligible"
         if expected_scope == "checkpointed" and str(
             getattr(committed_run, "checkpoint_status", "") or ""
         ) != "awaiting_continue":
-            return
+            return "ineligible"
         if lease_controller is not None:
             lease_controller.assert_owned()
         store_reusable_stage_results(entries)
+        return "published"
     except Exception:
         logger.warning(
             "[run_id=%s] Failed to publish committed indexed reuse entries",
             run_id,
             exc_info=True,
         )
+        return "failed"
 
 
 def execute_pipeline_run(
@@ -3987,6 +4109,7 @@ def execute_pipeline_run(
                     summary={},
                     run_status=RunStatus.CANCELLED,
                     snapshot_at=cancelled_at,
+                    **(lease_controller.lifecycle_fence_kwargs() if lease_controller is not None else {}),
                 )
                 append_event(
                     _run_cancelled_event(run_id, "Run cancelled before pipeline execution started"),
@@ -4010,8 +4133,10 @@ def execute_pipeline_run(
                 try:
                     if lease_controller is not None:
                         lease_controller.assert_owned()
-                    current = get_run(run_id, client=client)
-                    _last_cancel_check_result = current is not None and current.cancel_requested_at is not None
+                    current_summary = get_run_cancellation_state(run_id)
+                    _last_cancel_check_result = bool(
+                        current_summary and current_summary.get("cancel_requested_at") is not None
+                    )
                     _maybe_renew_attempt_lease()
                 except AttemptOwnershipLostError:
                     raise
@@ -4023,6 +4148,7 @@ def execute_pipeline_run(
 
             _last_cancel_check_at = 0.0
             _last_cancel_check_result = False
+            persisted_snapshot_fingerprints: dict[str, str] = {}
 
             compatibility_reuse_snapshots = _resolve_compatibility_reuse_snapshots(
                 checkpoint_container=checkpoint_container,
@@ -4044,6 +4170,8 @@ def execute_pipeline_run(
                         snapshot_at=snapshot_time,
                         client=client,
                         run_status=RunStatus.RUNNING,
+                        persisted_snapshot_fingerprints=persisted_snapshot_fingerprints,
+                        **(lease_controller.lifecycle_fence_kwargs() if lease_controller is not None else {}),
                     )
                 except Exception as exc:
                     logger.warning(
@@ -4110,6 +4238,13 @@ def execute_pipeline_run(
             if paused_after_stage is not None:
                 if lease_controller is not None:
                     lease_controller.assert_owned()
+                checkpoint_run = (
+                    get_run(run_id, client=client)
+                    if isinstance(run_record, PipelineRun)
+                    else run_record
+                )
+                if _run_cancel_requested(checkpoint_run):
+                    raise PipelineCancelled("Run cancellation requested before continuation checkpoint")
                 checkpoint_time = datetime.datetime.now(datetime.timezone.utc)
                 checkpoint_payload_json = _build_manual_checkpoint_payload(
                     run_id=run_id,
@@ -4129,6 +4264,11 @@ def execute_pipeline_run(
                             "checkpoint_payload_json": checkpoint_payload_json,
                         },
                     }
+                    checkpoint_revision = getattr(checkpoint_run, "row_revision", None)
+                    if isinstance(checkpoint_revision, int):
+                        transition["expected_row_revision"] = checkpoint_revision
+                    if lease_controller is not None:
+                        transition.update(lease_controller.lifecycle_fence_kwargs())
                     if isinstance(run_record, PipelineRun):
                         transition.update(
                             snapshot_summary=summary,
@@ -4153,7 +4293,13 @@ def execute_pipeline_run(
                         ),
                     }
                     commit_result = commit_run_lifecycle_transition(run_id, **transition)
-                    _publish_deferred_reuse_entries_after_commit(
+                    if isinstance(checkpoint_run, PipelineRun) and isinstance(commit_result, Mapping) and commit_result.get("persistence_status") != "persisted":
+                        latest = get_run(run_id, client=client)
+                        if _run_cancel_requested(latest):
+                            raise PipelineCancelled("Run cancellation won the continuation checkpoint race")
+                        reason = commit_result.get("degradation_reason") if isinstance(commit_result, Mapping) else "invalid_result"
+                        raise RuntimeError(f"checkpoint_persistence_failed:{reason}")
+                    summary["ranking_reuse_publication_status"] = _publish_deferred_reuse_entries_after_commit(
                         run_id=run_id,
                         entries=deferred_reuse_entries,
                         commit_result=commit_result,
@@ -4163,11 +4309,24 @@ def execute_pipeline_run(
                         lease_controller=lease_controller,
                     )
                     if lease_controller is not None:
-                        lease_controller.release("paused", now=checkpoint_time)
+                        release_result = _release_attempt_with_retry(
+                            lease_controller,
+                            "paused",
+                            now=checkpoint_time,
+                        )
+                        if not release_result.get("released") and not release_result.get("ownership_lost"):
+                            logger.warning(
+                                "[run_id=%s] Checkpoint state persisted but attempt release remains retryable",
+                                run_id,
+                            )
                 except AttemptOwnershipLostError:
+                    raise
+                except PipelineCancelled:
                     raise
                 except Exception as exc:
                     failure_code = "checkpoint_persistence_failed"
+                    if deferred_reuse_entries:
+                        summary["ranking_reuse_publication_status"] = "ineligible"
                     logger.exception(
                         "[run_id=%s] Required continuation persistence failed after %s: %s",
                         run_id,
@@ -4190,6 +4349,11 @@ def execute_pipeline_run(
                             "error_message": failure_code,
                             "checkpoint": failed_checkpoint,
                         }
+                        if lease_controller is not None:
+                            failed_transition.update(lease_controller.lifecycle_fence_kwargs())
+                        failed_revision = getattr(checkpoint_run, "row_revision", None)
+                        if isinstance(failed_revision, int):
+                            failed_transition["expected_row_revision"] = failed_revision
                         if isinstance(run_record, PipelineRun):
                             failed_transition.update(
                                 snapshot_summary=summary,
@@ -4322,17 +4486,15 @@ def execute_pipeline_run(
 
                 if current_determinism_index:
                     try:
-                        prior_runs = list_runs(
-                            client=client,
-                            include_archived=True,
+                        prior_runs = list_run_cv_generation_debug_snapshots(
+                            exclude_run_id=run_id,
+                            limit=50,
                         )
                     except Exception:
                         prior_runs = []
                     mismatches: list[dict[str, str]] = []
                     for prior in prior_runs:
-                        if str(getattr(prior, "run_id", "") or "").strip() == run_id:
-                            continue
-                        prior_debug_json = str(getattr(prior, "cv_generation_debug_json", "") or "").strip()
+                        prior_debug_json = str(prior.get("cv_generation_debug_json") or "").strip()
                         if not prior_debug_json:
                             continue
                         try:
@@ -4357,7 +4519,7 @@ def execute_pipeline_run(
                                 continue
                             mismatches.append(
                                 {
-                                    "prior_run_id": str(getattr(prior, "run_id", "") or ""),
+                                    "prior_run_id": str(prior.get("run_id") or ""),
                                     "job_url": current_job_url,
                                     "input_fingerprint": prior_input_fp,
                                     "validation_evidence_fingerprint": prior_evidence_fp,
@@ -4393,6 +4555,17 @@ def execute_pipeline_run(
                         )
                 technical_failure = _stage_technical_failure(summary)
                 terminal_status = RunStatus.FAILED if technical_failure is not None else RunStatus.SUCCEEDED
+                if terminal_status is RunStatus.FAILED and deferred_reuse_entries:
+                    summary["ranking_reuse_publication_status"] = "ineligible"
+                atomic_terminal_artifacts = isinstance(run_record, PipelineRun)
+                terminal_run = (
+                    get_run(run_id, client=client)
+                    if atomic_terminal_artifacts
+                    else run_record
+                )
+                if _run_cancel_requested(terminal_run):
+                    raise PipelineCancelled("Run cancellation requested before terminal persistence")
+                terminal_revision = getattr(terminal_run, "row_revision", None)
                 finished_at = datetime.datetime.now(datetime.timezone.utc)
                 artifact_snapshot_at = finished_at
                 set_span_attributes(
@@ -4529,6 +4702,7 @@ def execute_pipeline_run(
                         getattr(run_record, "completed_stages", None) or []
                     ),
                 )
+                export_results = list(summary.get("export_results") or [])
                 terminal_transition: dict[str, Any] = {
                     "status": terminal_status,
                     "finished_at": finished_at,
@@ -4538,6 +4712,38 @@ def execute_pipeline_run(
                         "stage_transition_artifacts_json": terminal_stage_artifacts_json,
                     },
                 }
+                if atomic_terminal_artifacts:
+                    terminal_transition["compatibility_fields"].update({
+                        "effective_settings_json": json.dumps(effective_config, ensure_ascii=False),
+                        "results_export_json": _build_results_export_payload(
+                            run_id=run_id,
+                            run_record=run_record,
+                            effective_config=effective_config,
+                            summary=summary,
+                            export_results=export_results,
+                            finished_at=artifact_snapshot_at,
+                            replay_context=replay_context,
+                            terminal_status=terminal_status,
+                        ),
+                        "cv_generation_debug_json": _build_cv_generation_debug_payload(
+                            run_id=run_id,
+                            run_record=run_record,
+                            summary=summary,
+                            finished_at=finished_at,
+                            effective_config=effective_config,
+                            terminal_status=terminal_status,
+                        ),
+                        "settings_used_json": _build_settings_used_payload(
+                            run_id=run_id,
+                            run_record=run_record,
+                            effective_config=effective_config,
+                            config_path=config_path,
+                            finished_at=artifact_snapshot_at,
+                            replay_context=replay_context,
+                        ),
+                    })
+                if atomic_terminal_artifacts and isinstance(terminal_revision, int):
+                    terminal_transition["expected_row_revision"] = terminal_revision
                 if technical_failure is not None:
                     terminal_transition.update(
                         error_stage=technical_failure["stage"],
@@ -4549,9 +4755,17 @@ def execute_pipeline_run(
                         snapshot_status=terminal_status,
                         snapshot_at=artifact_snapshot_at,
                     )
+                if lease_controller is not None:
+                    terminal_transition.update(lease_controller.lifecycle_fence_kwargs())
                 commit_result = commit_run_lifecycle_transition(run_id, **terminal_transition)
+                if atomic_terminal_artifacts and isinstance(commit_result, Mapping) and commit_result.get("persistence_status") != "persisted":
+                    latest = get_run(run_id, client=client)
+                    if _run_cancel_requested(latest):
+                        raise PipelineCancelled("Run cancellation won the terminal persistence race")
+                    reason = commit_result.get("degradation_reason") if isinstance(commit_result, Mapping) else "invalid_result"
+                    raise RuntimeError(f"terminal_persistence_failed:{reason}")
                 if terminal_status is RunStatus.SUCCEEDED:
-                    _publish_deferred_reuse_entries_after_commit(
+                    summary["ranking_reuse_publication_status"] = _publish_deferred_reuse_entries_after_commit(
                         run_id=run_id,
                         entries=deferred_reuse_entries,
                         commit_result=commit_result,
@@ -4561,55 +4775,61 @@ def execute_pipeline_run(
                         lease_controller=lease_controller,
                     )
                 if lease_controller is not None:
-                    lease_controller.release(str(terminal_status.value), now=finished_at)
-                export_results = list(summary.get("export_results") or [])
-                try:
-                    update_run_results_export(
-                        run_id,
-                        _build_results_export_payload(
-                            run_id=run_id,
-                            run_record=run_record,
-                            effective_config=effective_config,
-                            summary=summary,
-                            export_results=export_results,
-                            finished_at=artifact_snapshot_at,
-                            replay_context=replay_context,
-                            terminal_status=terminal_status,
-                        ),
-                        client=client,
-                    )
-                except Exception as exc:
-                    logger.warning("[run_id=%s] Failed to persist results export snapshot: %s", run_id, exc)
-                try:
-                    update_run_cv_generation_debug(
-                        run_id,
-                        _build_cv_generation_debug_payload(
-                            run_id=run_id,
-                            run_record=run_record,
-                            summary=summary,
-                            finished_at=finished_at or datetime.datetime.now(datetime.timezone.utc),
-                            effective_config=effective_config,
-                            terminal_status=terminal_status,
-                        ),
-                        client=client,
-                    )
-                except Exception as exc:
-                    logger.warning("[run_id=%s] Failed to persist CV generation debug snapshot: %s", run_id, exc)
-                try:
-                    update_run_settings_used(
-                        run_id,
-                        _build_settings_used_payload(
-                            run_id=run_id,
-                            run_record=run_record,
-                            effective_config=effective_config,
-                            config_path=config_path,
-                            finished_at=artifact_snapshot_at,
-                            replay_context=replay_context,
-                        ),
-                        client=client,
-                    )
-                except Exception as exc:
-                    logger.warning("[run_id=%s] Failed to persist settings-used snapshot: %s", run_id, exc)
+                    release_result = lease_controller.release(str(terminal_status.value), now=finished_at)
+                    if not release_result.get("released") and not release_result.get("ownership_lost"):
+                        logger.warning(
+                            "[run_id=%s] Terminal state persisted but attempt release remains retryable",
+                            run_id,
+                        )
+
+                if not atomic_terminal_artifacts:
+                    try:
+                        update_run_results_export(
+                            run_id,
+                            _build_results_export_payload(
+                                run_id=run_id,
+                                run_record=run_record,
+                                effective_config=effective_config,
+                                summary=summary,
+                                export_results=export_results,
+                                finished_at=artifact_snapshot_at,
+                                replay_context=replay_context,
+                                terminal_status=terminal_status,
+                            ),
+                            client=client,
+                        )
+                    except Exception as exc:
+                        logger.warning("[run_id=%s] Failed to persist results export snapshot: %s", run_id, exc)
+                    try:
+                        update_run_cv_generation_debug(
+                            run_id,
+                            _build_cv_generation_debug_payload(
+                                run_id=run_id,
+                                run_record=run_record,
+                                summary=summary,
+                                finished_at=finished_at,
+                                effective_config=effective_config,
+                                terminal_status=terminal_status,
+                            ),
+                            client=client,
+                        )
+                    except Exception as exc:
+                        logger.warning("[run_id=%s] Failed to persist CV generation debug snapshot: %s", run_id, exc)
+                    try:
+                        update_run_settings_used(
+                            run_id,
+                            _build_settings_used_payload(
+                                run_id=run_id,
+                                run_record=run_record,
+                                effective_config=effective_config,
+                                config_path=config_path,
+                                finished_at=artifact_snapshot_at,
+                                replay_context=replay_context,
+                            ),
+                            client=client,
+                        )
+                    except Exception as exc:
+                        logger.warning("[run_id=%s] Failed to persist settings-used snapshot: %s", run_id, exc)
 
                 accepted_debug_count = sum(
                     1
@@ -4671,83 +4891,94 @@ def execute_pipeline_run(
                         ),
                         client=client,
                     )
-                    if missing_effective:
-                        update_run_effective_settings(
-                            run_id,
-                            json.dumps(effective_config, ensure_ascii=False),
-                            client=client,
-                        )
-                    if missing_debug:
-                        update_run_cv_generation_debug(
-                            run_id,
-                            _build_cv_generation_debug_payload(
-                                run_id=run_id,
-                                run_record=run_record,
-                                summary=summary,
-                                finished_at=artifact_snapshot_at,
-                                effective_config=effective_config,
-                                terminal_status=terminal_status,
-                            ),
-                            client=client,
-                        )
-                    if missing_settings_used:
-                        update_run_settings_used(
-                            run_id,
-                            _build_settings_used_payload(
-                                run_id=run_id,
-                                run_record=run_record,
-                                effective_config=effective_config,
-                                config_path=config_path,
-                                finished_at=artifact_snapshot_at,
-                                replay_context=replay_context,
-                            ),
-                            client=client,
-                        )
+                    logger.error(
+                        "[run_id=%s] Required terminal artifacts were not visible after a persisted transition",
+                        run_id,
+                    )
+                    if not atomic_terminal_artifacts:
+                        if missing_effective:
+                            update_run_effective_settings(
+                                run_id,
+                                json.dumps(effective_config, ensure_ascii=False),
+                                client=client,
+                            )
+                        if missing_debug:
+                            update_run_cv_generation_debug(
+                                run_id,
+                                _build_cv_generation_debug_payload(
+                                    run_id=run_id,
+                                    run_record=run_record,
+                                    summary=summary,
+                                    finished_at=artifact_snapshot_at,
+                                    effective_config=effective_config,
+                                    terminal_status=terminal_status,
+                                ),
+                                client=client,
+                            )
+                        if missing_settings_used:
+                            update_run_settings_used(
+                                run_id,
+                                _build_settings_used_payload(
+                                    run_id=run_id,
+                                    run_record=run_record,
+                                    effective_config=effective_config,
+                                    config_path=config_path,
+                                    finished_at=artifact_snapshot_at,
+                                    replay_context=replay_context,
+                                ),
+                                client=client,
+                            )
                 if _summary_has_reached_stage(summary, "enrich"):
                     snapshot_created_at = finished_at or datetime.datetime.now(datetime.timezone.utc)
-                    try:
-                        _persist_mapping_suggestions_snapshot(
-                            run_id=run_id,
-                            summary=summary,
-                            created_at=snapshot_created_at,
-                            client=client,
-                        )
-                    except Exception as exc:
-                        logger.warning("[run_id=%s] Failed to persist mapping suggestions snapshot: %s", run_id, exc)
+                    mapping_fingerprint = _mapping_suggestions_fingerprint(summary)
+                    if persisted_snapshot_fingerprints.get("mapping") != mapping_fingerprint:
                         try:
-                            append_event(
-                                _snapshot_persist_failed_event(run_id, "mapping_suggestions", str(exc)),
-                                client=client,
-                            )
-                        except Exception as inner:
-                            logger.warning(
-                                "[run_id=%s] Failed to append mapping suggestions persistence warning event: %s",
-                                run_id,
-                                inner,
-                            )
-                    if _synonym_propose_enabled_from_run_record(run_record):
-                        try:
-                            _persist_synonym_proposals_snapshot(
+                            _persist_mapping_suggestions_snapshot(
                                 run_id=run_id,
-                                run_record=run_record,
                                 summary=summary,
                                 created_at=snapshot_created_at,
-                                run_status=terminal_status,
                                 client=client,
                             )
+                            persisted_snapshot_fingerprints["mapping"] = mapping_fingerprint
                         except Exception as exc:
-                            logger.warning("[run_id=%s] Failed to persist synonym proposals snapshot: %s", run_id, exc)
+                            logger.warning("[run_id=%s] Failed to persist mapping suggestions snapshot: %s", run_id, exc)
                             try:
                                 append_event(
-                                    _snapshot_persist_failed_event(run_id, "synonym_proposals", str(exc)),
+                                    _snapshot_persist_failed_event(run_id, "mapping_suggestions", str(exc)),
                                     client=client,
                                 )
                             except Exception as inner:
                                 logger.warning(
-                                    "[run_id=%s] Failed to append synonym proposals persistence warning event: %s",
+                                    "[run_id=%s] Failed to append mapping suggestions persistence warning event: %s",
                                     run_id,
                                     inner,
                                 )
+                    if _synonym_propose_enabled_from_run_record(run_record):
+                        synonym_fingerprint = _synonym_proposals_input_fingerprint(run_record, summary)
+                        if persisted_snapshot_fingerprints.get("synonyms") != synonym_fingerprint:
+                            try:
+                                _persist_synonym_proposals_snapshot(
+                                    run_id=run_id,
+                                    run_record=run_record,
+                                    summary=summary,
+                                    created_at=snapshot_created_at,
+                                    run_status=terminal_status,
+                                    client=client,
+                                )
+                                persisted_snapshot_fingerprints["synonyms"] = synonym_fingerprint
+                            except Exception as exc:
+                                logger.warning("[run_id=%s] Failed to persist synonym proposals snapshot: %s", run_id, exc)
+                                try:
+                                    append_event(
+                                        _snapshot_persist_failed_event(run_id, "synonym_proposals", str(exc)),
+                                        client=client,
+                                    )
+                                except Exception as inner:
+                                    logger.warning(
+                                        "[run_id=%s] Failed to append synonym proposals persistence warning event: %s",
+                                        run_id,
+                                        inner,
+                                    )
                 try:
                     persist_terminal_run_artifact_mirror(run_id=run_id)
                 except Exception as mirror_exc:
@@ -4803,6 +5034,8 @@ def execute_pipeline_run(
 
         except PipelineCancelled as exc:
             # ── Step 5 (alt): Pipeline was cancelled at a checkpoint ──────────────
+            has_pipeline_summary = bool(summary)
+            summary["ranking_reuse_publication_status"] = "ineligible"
             if lease_controller is not None:
                 lease_controller.stop_heartbeat()
                 if not lease_controller.verify_ownership():
@@ -4845,11 +5078,8 @@ def execute_pipeline_run(
                 )
             except Exception as inner:
                 logger.warning("[run_id=%s] Failed to append run attempt cancelled event: %s", run_id, inner)
-            if lease_controller is not None:
-                release_res = lease_controller.release(RunStatus.CANCELLED.value, now=cancelled_at)
-                if release_res.get("ownership_lost"):
-                    return
-            if isinstance(summary, dict) and summary:
+            terminal_persisted = False
+            if has_pipeline_summary:
                 try:
                     _persist_shared_progress_snapshot(
                         run_id=run_id,
@@ -4858,7 +5088,9 @@ def execute_pipeline_run(
                         snapshot_at=cancelled_at,
                         client=client,
                         run_status=RunStatus.CANCELLED,
+                        **(lease_controller.lifecycle_fence_kwargs() if lease_controller is not None else {}),
                     )
+                    terminal_persisted = True
                 except Exception as persist_exc:
                     logger.warning(
                         "[run_id=%s] Failed to persist partial progress snapshot for cancelled run: %s",
@@ -4870,16 +5102,22 @@ def execute_pipeline_run(
                     _persist_terminal_pipeline_snapshot(
                         run_id=run_id,
                         run_record=run_record,
-                        summary={},
+                        summary={"ranking_reuse_publication_status": "ineligible"},
                         run_status=RunStatus.CANCELLED,
                         snapshot_at=cancelled_at,
+                        **(lease_controller.lifecycle_fence_kwargs() if lease_controller is not None else {}),
                     )
+                    terminal_persisted = True
                 except Exception as persist_exc:
                     logger.warning(
                         "[run_id=%s] Failed to terminalize normalized cancelled run: %s",
                         run_id,
                         persist_exc,
                     )
+            if terminal_persisted and lease_controller is not None:
+                release_res = lease_controller.release(RunStatus.CANCELLED.value, now=cancelled_at)
+                if release_res.get("ownership_lost"):
+                    return
             try:
                 append_event(
                     _run_cancelled_event(run_id, f"Run cancelled at pipeline checkpoint: {exc}"),
@@ -4894,6 +5132,8 @@ def execute_pipeline_run(
 
         except Exception as exc:
             # ── Step 7: Unexpected pipeline failure ───────────────────────────────
+            has_pipeline_summary = bool(summary)
+            summary["ranking_reuse_publication_status"] = "ineligible"
             if lease_controller is not None:
                 lease_controller.stop_heartbeat()
                 if not lease_controller.verify_ownership():
@@ -5006,16 +5246,8 @@ def execute_pipeline_run(
                 )
             except Exception as inner:
                 logger.warning("[run_id=%s] Failed to append run attempt failed event: %s", run_id, inner)
-            if lease_controller is not None:
-                release_res = lease_controller.release(
-                    RunStatus.FAILED.value,
-                    now=failed_at,
-                    diagnostic_code=classification.classification,
-                    diagnostic_message=classification.summary,
-                )
-                if release_res.get("ownership_lost"):
-                    return
-            if isinstance(summary, dict) and summary:
+            terminal_persisted = False
+            if has_pipeline_summary:
                 try:
                     _persist_shared_progress_snapshot(
                         run_id=run_id,
@@ -5024,6 +5256,7 @@ def execute_pipeline_run(
                         snapshot_at=failed_at,
                         client=client,
                         run_status=RunStatus.FAILED,
+                        **(lease_controller.lifecycle_fence_kwargs() if lease_controller is not None else {}),
                         error_message=str(exc),
                         error_stage=(
                             "jobs_input_integrity"
@@ -5031,6 +5264,7 @@ def execute_pipeline_run(
                             else None
                         ),
                     )
+                    terminal_persisted = True
                 except Exception as persist_exc:
                     logger.warning(
                         "[run_id=%s] Failed to persist partial progress snapshot for failed run: %s",
@@ -5042,9 +5276,10 @@ def execute_pipeline_run(
                     _persist_terminal_pipeline_snapshot(
                         run_id=run_id,
                         run_record=run_record,
-                        summary={},
+                        summary={"ranking_reuse_publication_status": "ineligible"},
                         run_status=RunStatus.FAILED,
                         snapshot_at=failed_at,
+                        **(lease_controller.lifecycle_fence_kwargs() if lease_controller is not None else {}),
                         error_message=str(exc),
                         error_stage=(
                             "jobs_input_integrity"
@@ -5052,12 +5287,22 @@ def execute_pipeline_run(
                             else None
                         ),
                     )
+                    terminal_persisted = True
                 except Exception as persist_exc:
                     logger.warning(
                         "[run_id=%s] Failed to terminalize normalized failed run: %s",
                         run_id,
                         persist_exc,
                     )
+            if terminal_persisted and lease_controller is not None:
+                release_res = lease_controller.release(
+                    RunStatus.FAILED.value,
+                    now=failed_at,
+                    diagnostic_code=classification.classification,
+                    diagnostic_message=classification.summary,
+                )
+                if release_res.get("ownership_lost"):
+                    return
             try:
                 append_event(
                     RunEvent(

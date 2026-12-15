@@ -40,6 +40,7 @@ from fitcv.evidence import (
 )
 from fitcv.semantic_snapshot import compile_semantic_policy
 from fitcv.pipeline_stages.common import primary_job_identity_key
+from fitcv.embeddings import embed_shadow_evaluation_pool
 from fitcv.rule_filter import (
     SHORTLIST_ELIGIBILITY_POLICY_VERSION,
     shortlist_filter_disposition,
@@ -1002,7 +1003,12 @@ def execute_shortlist_stage(
             shadow_state: dict[str, Any] = {}
             shadow_pool = list(state.get("recall_safe_evaluation_pool") or passed_jobs)
             if effective_strategy != "lexical_v1":
-                pipeline_store.embed_and_store_jobs(shadow_pool, config)
+                embed_shadow_evaluation_pool(
+                    passed_jobs,
+                    shadow_pool,
+                    config,
+                    pipeline_store.embed_and_store_jobs,
+                )
             shadow_legacy_result = run_vector_search(
                 profile,
                 [str(job.get("job_url") or "") for job in shadow_pool],

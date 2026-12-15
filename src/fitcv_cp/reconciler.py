@@ -112,6 +112,12 @@ def _commit_run_queued_state(
     queue_job_id: str,
     error_message: str,
 ) -> bool:
+    db_path = _sqlite_path_for_store(store)
+    if db_path is not None:
+        fresh_run = sqlite_store.get_run(run.run_id, database_path=db_path)
+        if fresh_run is None or getattr(fresh_run, "cancel_requested_at", None) is not None:
+            return False
+        run = fresh_run
     expected_revision = getattr(run, "row_revision", None)
     lifecycle_commit = getattr(store, "commit_run_lifecycle_transition", None)
     if callable(lifecycle_commit) and expected_revision is not None:
@@ -501,6 +507,12 @@ def _requeue_run(
     queue_probe: Callable[..., QueueProbeResult],
     on_deferred: Callable[[datetime.datetime], None] | None = None,
 ) -> str:
+    db_path = _sqlite_path_for_store(store)
+    if db_path is not None:
+        fresh_run = sqlite_store.get_run(run.run_id, database_path=db_path)
+        if fresh_run is None or getattr(fresh_run, "cancel_requested_at", None) is not None:
+            return "rejected"
+        run = fresh_run
     stable_job_id = f"retry-{run.run_id}-{attempt_id}"
     prior = None
     pending_intent = False
@@ -639,6 +651,11 @@ def _requeue_run(
                 record("rejected", str(exc))
                 return "rejected"
             except Exception as exc:
+                from fitcv_cp.local_app import LocalAppBusyError
+
+                if isinstance(exc, LocalAppBusyError):
+                    record("rejected", str(exc))
+                    return "rejected"
                 retry_probe = _invoke_queue_probe(queue_probe, stable_job_id, worker_pid=None)
                 if retry_probe.state in {"active", "terminal"}:
                     accepted = True
@@ -690,6 +707,11 @@ def _requeue_run(
             record("rejected", str(exc))
             return "rejected"
         except Exception as exc:
+            from fitcv_cp.local_app import LocalAppBusyError
+
+            if isinstance(exc, LocalAppBusyError):
+                record("rejected", str(exc))
+                return "rejected"
             probe = _invoke_queue_probe(queue_probe, stable_job_id, worker_pid=None)
             if probe.state in {"active", "terminal"}:
                 accepted = True
@@ -861,6 +883,8 @@ def reconcile_abandoned_attempts(
 
             expected_revision = getattr(run, "row_revision", None)
             error_message = str(failure_intent.get("error_summary") or "worker_failure")
+            classification = str(failure_intent.get("error_classification") or "unknown").strip().lower()
+            retryable = classification in {"transient", "unknown"} and attempt_count < settings.maximum_attempts
             if latest_attempt.get("source") == "sqlite" and latest_attempt.get("owner_token"):
                 db_path = _sqlite_path_for_store(store)
                 if db_path is None:
@@ -873,13 +897,14 @@ def reconcile_abandoned_attempts(
                         finished_at=now,
                         error_message=error_message,
                         expected_row_revision=expected_revision,
+                        terminal_run=not retryable,
                         database_path=db_path,
                     )
                 except (FileNotFoundError, sqlite_store.DatabaseSchemaIncompatibleError):
                     continue
                 if result.get("persistence_status") != "persisted":
                     continue
-            elif callable(getattr(store, "commit_run_lifecycle_transition", None)) and expected_revision is not None:
+            elif not retryable and callable(getattr(store, "commit_run_lifecycle_transition", None)) and expected_revision is not None:
                 result = store.commit_run_lifecycle_transition(
                     run.run_id,
                     status=RunStatus.FAILED,
@@ -889,14 +914,14 @@ def reconcile_abandoned_attempts(
                 )
                 if isinstance(result, dict) and result.get("persistence_status") not in {None, "persisted"}:
                     continue
-            elif getattr(run, "status", None) in {RunStatus.QUEUED, RunStatus.RUNNING}:
+            elif not retryable and getattr(run, "status", None) in {RunStatus.QUEUED, RunStatus.RUNNING}:
                 store.update_run_status(
                     run.run_id,
                     RunStatus.FAILED,
                     finished_at=now,
                     error_message=str(failure_intent.get("error_summary") or "worker_failure"),
                 )
-            else:
+            elif not retryable:
                 continue
 
             store.append_event(
@@ -919,7 +944,33 @@ def reconcile_abandoned_attempts(
                     ),
                 )
             )
-            terminal_failed_runs += 1
+            if retryable:
+                retry_run = run
+                if latest_attempt.get("source") == "sqlite":
+                    retry_run = sqlite_store.get_run(run.run_id, database_path=db_path) or run
+                publication = _requeue_run(
+                    store,
+                    retry_run,
+                    attempt_id=str(latest_attempt["attempt_id"]),
+                    initial_backoff_seconds=settings.initial_backoff_seconds,
+                    now=now,
+                    queue_probe=probe_fn,
+                    on_deferred=lambda not_before, _run_id=run.run_id, _attempt_id=str(latest_attempt["attempt_id"]): _schedule_deferred_retry_wakeup(
+                        store,
+                        run_id=_run_id,
+                        attempt_id=_attempt_id,
+                        delay_seconds=(not_before - now).total_seconds(),
+                        queue_probe=queue_probe,
+                    ),
+                )
+                if publication == "accepted":
+                    _cancel_deferred_retry_wakeup(run.run_id, str(latest_attempt["attempt_id"]))
+                    requeued_attempts += 1
+                elif publication != "deferred":
+                    _cancel_deferred_retry_wakeup(run.run_id, str(latest_attempt["attempt_id"]))
+                    uncertain_attempts += 1
+            else:
+                terminal_failed_runs += 1
             continue
 
         running_attempts = [a for a in attempts if a["status"] == RunStatus.RUNNING.value]
