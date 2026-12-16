@@ -1,5 +1,7 @@
 # Tasks
 
+Sections 1–5 record the initial implementation against the original scope. Their checked boxes do not establish that the subsequent review corrections are complete. Section 6 is required for acceptance of the revised change; the change must remain in progress until those tasks are completed and verified.
+
 ## 1. Characterize active behavior and dependencies
 
 - [x] 1.1 Trace active embedding generation, cache, scoring, settings, and retrieval callers; add characterization checks for current scoring scopes and semantic-unavailable behavior.
@@ -9,48 +11,61 @@
 ## 2. P0: Establish embedding and vector correctness
 
 - [x] 2.1 Resolve the canonical configuration owner, deterministic legacy-alias precedence, and one-time normalization; verify UI/API/policy/runtime consumers resolve the same values without exposing a new settings surface.
-- [x] 2.2 Resolve the vector-space contract and separate it from request/cache identity; include available model revision or stable local identity, task strategy, representation-affecting instructions/pooling, and verify compatible query/document roles while rejecting incompatible vectors.
-- [x] 2.3 Implement model-aware input preparation that preserves qualifiers, reports bounded diagnostics, and keys caches by prepared input; reject unsafe over-limit input to lexical retrieval and verify long and boundary-length fixtures, including an unpreservable constraint outcome.
+- [x] 2.2 Resolve the initial vector-space contract and separate it from request/cache identity; include available model revision or stable local identity, task strategy, representation-affecting instructions/pooling, and characterize configured query/document compatibility. Propagating roles through every active caller remains tracked in Section 6.
+- [x] 2.3 Implement initial model-aware preparation for requirement/evidence inputs, with bounded diagnostics and prepared-input identity. Representation-specific long job-summary prioritization and remote-validation cache behavior remain tracked in Section 6.
 - [x] 2.4 Validate provider and persisted-cache vectors for dimension, finite values, and finite non-zero norm; verify malformed provider items are rejected, corrupted cache entries are discarded and regenerated when possible, and valid zero similarity remains distinct.
 - [x] 2.5 Remove deterministic hash fallback from production semantic consumers while preserving explicit test-only uses; verify unavailable results use lexical retrieval and no hash vector reaches scoring.
 
 ## 3. P1: Establish scoring, failure, and reuse reliability
 
 - [x] 3.1 Implement consistent scoring within competitive selection scopes when semantic comparisons fail; verify hybrid and lexical scores are not mixed in one comparison and a halfway provider failure yields request-order-independent selection.
-- [x] 3.2 Classify input, cache-entry, request, provider, and backend failures; verify empty inputs and isolated item rejections do not consume backend failure budgets and systemic degradation does not disable unrelated work prematurely.
-- [x] 3.3 Add explicit request timeout, retry/failure budgets, retry-delay handling, bounded batch/concurrency, and in-flight duplicate request reuse; verify provider-call counts, latency bounds, and that run cancellation stops queued and retrying calls.
+- [x] 3.2 Add initial input, cache-entry, request, provider, and backend failure classification; verify empty inputs and isolated item rejections do not consume backend failure budgets. Cross-caller taxonomy and candidate-chunk failure behavior remain tracked in Section 6.
+- [x] 3.3 Add initial caller deadlines, retry/failure budgets, retry-delay handling, bounded concurrency, and in-flight duplicate request reuse. Transport-level capacity release and run-wide failure-state integration remain tracked in Section 6.
 - [x] 3.4 Retain requirement/comparison and evidence identity with semantic matches, including the winning identity for maximum or aggregated similarity; verify an incidental match cannot imply coverage of another requirement and no new identifier registry is introduced.
 - [x] 3.5 Keep factual-support assessment authoritative; verify high-similarity unsupported evidence cannot qualify a requirement or add CV claims.
-- [x] 3.6 Recompute evidence bundles with mismatched or unverifiable embedding dependencies, and validate Ranking-result reuse against effective ranking inputs; verify unrelated descriptions/enrichment remain reusable and historical CVs remain preserved.
+- [x] 3.6 Add initial evidence-bundle dependency checks and validate Ranking-result reuse against effective ranking inputs; verify unrelated descriptions/enrichment remain reusable and historical CVs remain preserved. The complete contract/provenance audit remains tracked in Section 6.
 
 ## 4. P2: Expose the unified configuration surface
 
-- [x] 4.1 Add server-side settings validation and runtime degradation semantics after P0/P1 safeguards are in place; verify invalid new settings are rejected while unavailable inherited or valid-but-runtime-unavailable settings degrade lexically without blocking independent processing.
+- [x] 4.1 Add initial server-side settings validation and runtime degradation semantics; verify invalid new settings are rejected while unavailable inherited or valid-but-runtime-unavailable settings degrade lexically without blocking independent processing. Subsequent retrieval safeguards are tracked as Section 6 acceptance work.
 - [x] 4.2 Add configured-versus-verified readiness and explicit local-only model loading; verify missing models cause no download or online request, files-present/loading-unverified is distinct, and UI wording makes clear other pipeline stages may still use remote services.
 - [x] 4.3 Update the shared Evidence & Shortlisting settings UI with online/offline mode, compatible model/dimension choices, readiness state, credential-safe status, and offline scope notice; verify mode switching, persistence, keyboard access, and no secret values in frontend regression checks.
 
 ## 5. P3: Benchmark and integrate
 
-- [x] 5.1 Add deterministic mocked-vector correctness checks and a separate compact real-model retrieval baseline; record strong-fit Recall@K, false matches, German-English/multilingual retrieval, incidental similarity, provider request counts, and execution latency.
+- [x] 5.1 Add initial deterministic mocked-vector correctness checks and a compact real-model retrieval baseline; record strong-fit Recall@K, false matches, multilingual retrieval, incidental similarity, provider request counts, and execution latency. The active Shortlisting and subprocess-progress benchmark remains tracked in Section 6.
 - [x] 5.2 Run focused frontend and backend settings, provider, vector/cache, retrieval, cancellation, and derived-artifact reuse checks; verify the embedding specs against observable behavior.
 - [x] 5.3 Run an offline smoke with a preinstalled model; verify actual backend/model/dimension diagnostics, lexical degradation, privacy boundaries, and absence of implicit model downloads.
 - [x] 5.4 Run one online provider smoke check and verify configured backend/model/dimension diagnostics, credential-safe reporting, bounded requests, and runtime failure degradation.
 - [x] 5.5 Validate the OpenSpec change strictly and inspect the implementation diff for incompatible vector comparisons, unbounded provider work, stale derived reuse, silent truncation, and credential exposure.
 
-## 6. Post-review: Close retrieval validity and latency gaps
+## 6. Post-review acceptance and measured optimization
 
-- [ ] 6.1 Propagate explicit query/document roles through shortlist and evidence embedding callers; verify asymmetric-role requests, request identities, and compatible vector comparisons with focused tests.
-- [ ] 6.2 Check a valid cache entry before remote token counting and prepare uncached input once; verify a cache hit makes zero provider requests and an uncached request is prepared once.
-- [ ] 6.3 Pass one bounded cache/failure context across jobs in a Shortlisting run while keeping job scoring state local; verify repeated texts reuse vectors, systemic failure is shared within the run, and state resets for the next run.
-- [ ] 6.4 Apply the bounded failure policy to remote token preparation, job embeddings, and candidate-chunk embeddings across the whole Shortlisting run; verify timeouts are not input rejections, missing-vector `ValueError` responses stay item-scoped, and later independent items continue until systemic failure is confirmed or the shared budget is exhausted.
-- [ ] 6.5 When plain vector coverage is incomplete, lexically rank the full eligible pool; ensure hybrid vector calls with fallback disabled do not run lexical retrieval and verify effective-strategy and channel diagnostics.
-- [ ] 6.6 Include the complete embedding contract and effective retrieval/degradation mode in every dependent requirement-coverage and CV Analysis fingerprint; verify backend, revision, dimension, task, role/instruction, and mode changes invalidate only dependent results. Keep candidate-query embedding identity separate from retrieval strategy so role/contract changes invalidate incompatible vectors while strategy-only changes reuse them.
-- [ ] 6.7 Preserve the active run configuration in both shadow-evaluation call sites and override only the compared shortlist strategy; verify parent embedding and evidence settings reach both paths.
-- [ ] 6.8 Add throttled flushed progress and a bounded verification benchmark of the active Shortlisting path using labeled, non-sensitive fixtures; report cold/warm latency, time to first assessment, token and embedding calls, cache reuse, strong-fit recall, and factual-support regressions while keeping stdout valid JSON. Treat results as evidence, not a runtime gate or universal threshold.
-- [ ] 6.9 Measure compatible synchronous batching and bounded incremental assessment groups; adopt only supported options that improve latency or request count without losing valid per-item results, increasing unbounded concurrency, or changing admission/tie-breaking semantics. Retain the single-request path.
-- [ ] 6.10 Apply caller deadlines to token counting, generation, and in-flight waiters; configure SDK transport timeouts/cancellation where supported, and verify local model cold start is measured separately rather than claimed to fit within provider-call deadlines.
-- [ ] 6.11 Use a common valid requirement-comparison subset across competing evidence or lexically recompute the affected channel; verify unavailable values are not converted to zero and selection remains comparable.
-- [ ] 6.12 Preserve verified requirement support beyond compact presentation pools and avoid repeating reassessment when candidates are unchanged; verify unresolved requirements can access additional evidence without repeating unchanged embeddings.
-- [ ] 6.13 Prepare long job summaries by representation role, prioritizing title, required skills, seniority, and mandatory qualifications over optional details; verify exact prepared-text identity, safe qualifier handling, lexical fallback when a material constraint cannot fit, and preservation of original text for factual assessment.
-- [ ] 6.14 Remove measured repeated SQLite schema/cleanup work from retrieval hot paths, filter compatible records in SQL where straightforward, keep inference outside database transactions, and profile query normalization, cosine, and Pareto costs. Retain SQLite/exact cosine and optimize only material hotspots without changing masks, dominance, tie-breaking, or admission order.
-- [ ] 6.15 Run focused regression checks, online/offline checks where available, and strict OpenSpec validation; avoid universal score thresholds or one exact ranking across models.
+### P0: Establish request identity and observability
+
+- [x] 6.1 Capture one immutable embedding configuration at run start; verify evidence, shortlist, and shadow consumers keep using it when saved settings change mid-run, and the next run sees the new settings. Propagate explicit query/document roles and verify asymmetric-role identity and compatible vector comparisons.
+- [x] 6.2 Check valid cache entries before remote token counting. Prepare deterministically and once; include the preparation version and exact transformed input in identity. Measure whether short inputs need remote token validation, use a provider-verified local bound only if available, and do not use arbitrary character/token ratios. Verify warm hits issue no provider request on paths whose prepared identity is reproducible before lookup.
+- [x] 6.3 Add throttled progress and a bounded verification benchmark for the active Shortlisting path using labeled, non-sensitive fixtures. Report provider-available and provider-unavailable cases, cold/warm latency, time to first assessment, token-count and embedding calls, cache reuse, strong-fit recall, and factual-support regressions. Keep stdout valid JSON; verify progress is observable before exit through the maintained subprocess harness by streaming or inheriting output. Treat results as evidence, not a runtime gate or universal threshold.
+
+### P1: Isolate failures and preserve compatible reuse
+
+- [x] 6.4 Pass one bounded operational context across jobs in a Shortlisting run; keep scores/annotations job-local, reset failure and cancellation state between runs, and permit compatible validated vectors to use existing bounded caches across runs. Verify cache eviction follows its existing bound and transient failures are never persisted as vectors.
+- [x] 6.5 Apply a small stable failure taxonomy to token preparation, job embeddings, and candidate chunks. Verify explicit non-retryable credential/configuration errors stop further provider work for that run; timeouts, connection errors, rate limits, and unknown request errors use the bounded retry/failure budget; malformed item results stay item-scoped; and later independent items continue until systemic unavailability or budget exhaustion.
+- [x] 6.6 Configure a finite SDK transport timeout for every supported online backend used by interactive Shortlisting; verify an expired remote call eventually releases its existing bounded-executor capacity and shared waiters stop waiting at their deadline. Keep local model cold-start timing separate. Do not rely on `Future.cancel()` to terminate a running thread or add a replacement executor/process manager.
+- [x] 6.7 Separate pre-execution compatibility identity from observed retrieval provenance. Check requested policy, actual assessment inputs, and complete embedding contract without provider calls; record effective mode/degraded channels after execution. Verify unchanged successful assessments reuse without readiness probes, degraded assessments can be refreshed on a later assessment run, and candidate-query vectors invalidate on role/contract changes but not strategy-only changes. Audit CV Analysis and requirement-coverage fingerprints, recomputing only dependent outputs.
+- [x] 6.8 Preserve active run configuration in both shadow-evaluation call sites and override only the compared shortlist strategy; verify parent embedding and evidence settings reach both paths.
+
+### P2: Keep retrieval and historical data correct
+
+- [x] 6.9 Scope full-pool lexical fallback to the optional legacy plain-vector shortlist strategy. Keep requirement-aware retrieval usable when one channel lacks vectors; verify consistent per-channel scoring for competing evidence, effective-mode provenance when channels are merged, truthful hybrid diagnostics, and unchanged factual-support authority.
+- [x] 6.10 Use a common valid requirement-comparison subset across competing evidence or lexically recompute the affected channel; verify unavailable values are not converted to zero and selection remains comparable.
+- [x] 6.11 Preserve verified requirement support beyond compact presentation pools and avoid repeating reassessment when candidates are unchanged; verify unresolved requirements can access additional evidence without repeating unchanged embeddings.
+- [x] 6.12 Validate batch input-to-vector association. Retain results when the response is complete and ordered or identifies each input; isolate malformed results at a known position; when a cardinality mismatch makes association ambiguous, cache/score none of those vectors and retry unresolved inputs individually only within the existing budget.
+- [x] 6.13 Preserve read-only compatibility for historical run snapshots with removed/obsolete embedding settings; verify inspection does not validate them against current settings, rewrite the stored snapshot, or reject it.
+- [x] 6.14 Prepare long job summaries by representation role, prioritizing title, required skills, seniority, and mandatory qualifications over optional details; verify exact prepared-text identity, safe qualifier handling, lexical fallback when a material constraint cannot fit, and preservation of original text for factual assessment.
+
+### P3: Optimize only measured bottlenecks
+
+- [x] 6.15 Measure compatible synchronous batching; adopt it only for supported backends when representative results improve latency or request count without losing valid per-item results. Retain the single-input path and bounded scheduler. Measure incremental assessment separately; keep full-barrier execution valid and defer scheduler transitions to a separate change unless the measured benefit justifies that scope.
+- [x] 6.16 Remove measured repeated SQLite schema/cleanup work from retrieval hot paths, filter compatible records in SQL where straightforward, keep inference outside database transactions, and profile query normalization, cosine, and Pareto costs. Retain SQLite/exact cosine and optimize only material hotspots without changing masks, dominance, tie-breaking, or admission order.
+- [x] 6.17 Run focused regression checks for the revised acceptance criteria, online/offline checks where available, and strict OpenSpec validation; avoid universal score thresholds or one exact ranking across models.

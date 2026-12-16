@@ -3,6 +3,7 @@
 import json
 import sqlite3
 from pathlib import Path
+from typing import Any
 import pytest
 from unittest.mock import patch
 from fitcv.candidate import converge_candidate_profile_for_runtime, load_profile_json_text
@@ -345,6 +346,48 @@ def test_build_candidate_query_embedding_contract_fingerprint_changes_with_model
     assert first["fingerprint"] != second["fingerprint"]
 
 
+def test_candidate_query_contract_includes_role_and_full_representation_contract() -> None:
+    base = {
+        "evidence_retrieval": {
+            "semantic_alignment": {
+                "embedding_backend": "sentence_transformers",
+                "model": "model-a",
+                "embedding_model_revision": "revision-a",
+                "embedding_dimension": 3,
+                "query_instruction": "Represent a candidate",
+            }
+        }
+    }
+    base_fingerprint = build_candidate_query_embedding_contract_fingerprint(base)["fingerprint"]
+
+    assert build_candidate_query_embedding_contract_fingerprint(
+        base, request_role="document"
+    )["fingerprint"] != base_fingerprint
+    for changed in (
+        {"model": "model-b"},
+        {"embedding_model_revision": "revision-b"},
+        {"query_instruction": "Represent a profile"},
+        {"embedding_dimension": 4},
+        {"embedding_preprocessing_version": "normalize_v2"},
+        {"task_strategy": "asymmetric_retrieval_v1"},
+        {"pooling": "mean"},
+        {"normalize_embeddings": True},
+    ):
+        semantic = dict(base["evidence_retrieval"]["semantic_alignment"])
+        semantic.update(changed)
+        candidate = {"evidence_retrieval": {"semantic_alignment": semantic}}
+        assert build_candidate_query_embedding_contract_fingerprint(candidate)["fingerprint"] != base_fingerprint
+
+
+def test_candidate_query_contract_ignores_shortlist_strategy() -> None:
+    vector_config = {"pipeline": {"retrieval_strategy": "vector_cosine_v1"}}
+    hybrid_config = {"pipeline": {"retrieval_strategy": "hybrid_rrf_v1"}}
+
+    assert build_candidate_query_embedding_contract_fingerprint(vector_config)["fingerprint"] == (
+        build_candidate_query_embedding_contract_fingerprint(hybrid_config)["fingerprint"]
+    )
+
+
 
 def test_resolve_candidate_query_embedding_contract_shape_when_cache_missing(
     monkeypatch: pytest.MonkeyPatch,
@@ -404,6 +447,35 @@ def test_default_candidate_query_embedding_reuses_after_first_generation(
     assert second["candidate_query_reuse_status"] == "reused_cached_query_embedding"
     assert generate.call_count == 1
     assert row_count == 1
+
+
+def test_candidate_query_reuses_across_shortlist_strategy_changes_and_propagates_query_role(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(tmp_path / "fitcv.sqlite3"))
+    profile = {"headline": "Data Analyst", "skills": [{"name": "SQL"}]}
+    request_roles: list[str | None] = []
+
+    def generate(_text: str, config: dict[str, Any]) -> dict[str, Any]:
+        request_roles.append(config.get("_embedding_request_role"))
+        return {
+            "embedding": [0.55, 0.66] + [0.0] * 254,
+            "backend_id": "sqlite_deterministic_local",
+        }
+
+    with patch("fitcv.vector_search.generate_embedding_with_metadata", side_effect=generate) as mocked:
+        first = resolve_candidate_query_embedding(
+            profile, {"pipeline": {"retrieval_strategy": "vector_cosine_v1"}}
+        )
+        second = resolve_candidate_query_embedding(
+            profile, {"pipeline": {"retrieval_strategy": "hybrid_rrf_v1"}}
+        )
+
+    assert first["candidate_query_reuse_status"] == "fresh_query_embedding"
+    assert second["candidate_query_reuse_status"] == "reused_cached_query_embedding"
+    mocked.assert_called_once()
+    assert request_roles == ["query"]
 
 
 def test_invalid_cached_candidate_vector_is_regenerated(

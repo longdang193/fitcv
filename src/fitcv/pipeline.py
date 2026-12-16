@@ -183,6 +183,20 @@ from fitcv.pipeline_stage_runner import (
     execute_ranking_stage,
     merge_passed_filter_records,
 )
+
+
+def _requirement_aware_shadow_config(config: dict[str, Any]) -> dict[str, Any]:
+    """Keep the active run settings and change only the shadow shortlist strategy."""
+    shadow_config = deepcopy(config)
+    pipeline_settings = dict(shadow_config.get("pipeline") or {})
+    pipeline_settings["shortlist_strategy"] = "core_pareto_evidence_v1"
+    shadow_config["pipeline"] = pipeline_settings
+    return shadow_config
+
+
+def _capture_run_config(config: dict[str, Any] | None, config_path: str) -> dict[str, Any]:
+    """Return an isolated settings snapshot for one pipeline execution."""
+    return deepcopy(load_config(config_path) if config is None else config)
 from fitcv.semantic_snapshot import compile_semantic_policy
 from fitcv.runtime_routing import resolve_cv_generation_routing_snapshot, resolve_llm_routing
 from fitcv.section_policy import resolve_mycvs_v1_policy
@@ -5165,10 +5179,9 @@ def run_pipeline(
         ranking_reuse_publication_status: publication state for fresh ranking entries
         _deferred_reusable_stage_entries: entries still pending durable eligibility
     """
-    if config is None:
-        config = load_config(config_path)
-    elif cancellation_check is not None:
-        config = dict(config)
+    # Capture the complete settings snapshot at run entry. Control-plane settings
+    # updates then affect a later run instead of changing consumers mid-execution.
+    config = _capture_run_config(config, config_path)
     if cancellation_check is not None:
         config["_embedding_cancellation_event"] = cancellation_check
     pipeline_store = PipelineStore(
@@ -5544,12 +5557,7 @@ def run_pipeline(
                             state=shadow_state,
                             profile=profile,
                             passed_jobs=evaluation_pool,
-                            config={
-                                "pipeline": {
-                                    **dict(config.get("pipeline") or {}),
-                                    "shortlist_strategy": "core_pareto_evidence_v1",
-                                }
-                            },
+                            config=_requirement_aware_shadow_config(config),
                             reporter=None,
                             pipeline_store=SimpleNamespace(store_shortlist=lambda rows, config: None),
                             set_span_attributes=lambda attributes: None,

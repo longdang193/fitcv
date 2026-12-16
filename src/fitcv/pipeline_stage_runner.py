@@ -35,6 +35,7 @@ from fitcv.config import (
 from fitcv.ai_score import build_ranking_input_diagnostics, build_ranking_job_input
 from fitcv.evidence import (
     _cv_analysis_policy_settings,
+    _semantic_runtime_state,
     _semantic_alignment_settings,
     build_evidence_projection,
     resolve_experience_evidence_mode,
@@ -44,6 +45,7 @@ from fitcv.evidence import (
 from fitcv.semantic_snapshot import compile_semantic_policy
 from fitcv.pipeline_stages.common import primary_job_identity_key
 from fitcv.embeddings import embed_shadow_evaluation_pool
+from fitcv.embeddings import build_embedding_contract_fingerprint
 from fitcv.rule_filter import (
     SHORTLIST_ELIGIBILITY_POLICY_VERSION,
     shortlist_filter_disposition,
@@ -190,10 +192,41 @@ def _coverage_fingerprint_components(
             "top_k": 3,
             "experience_evidence_mode": resolve_experience_evidence_mode(dict(config)),
             "semantic_alignment": _semantic_alignment_settings(dict(config)),
+            "embedding_contract": build_embedding_contract_fingerprint(dict(config)),
+            "observed_semantic_provenance": job.get("semantic_retrieval_provenance"),
             "selection_policy": _cv_analysis_policy_settings(dict(config)),
         },
         "support_policy": resolve_shortlist_policy(dict(config), strategy="core_pareto_evidence_v1"),
     }
+
+
+def _semantic_retrieval_provenance(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    alignment = bundle.get("semantic_alignment")
+    if not isinstance(alignment, Mapping):
+        return {"requested_enabled": False, "enabled": False, "status": "not_reported"}
+    backend = alignment.get("embedding_backend")
+    return {
+        "requested_enabled": bool(alignment.get("requested_enabled")),
+        "enabled": bool(alignment.get("enabled")),
+        "disabled_reason": alignment.get("disabled_reason"),
+        "lexical_fallback_channels": sorted(str(value) for value in alignment.get("lexical_fallback_channels", [])),
+        "embedding_backend": {
+            key: backend.get(key)
+            for key in ("backend_id", "configured_model", "dimension", "model_revision", "preprocessing_version", "contract_fingerprint")
+        } if isinstance(backend, Mapping) else {},
+    }
+
+
+def _semantic_provenance_is_degraded(provenance: Any) -> bool:
+    return bool(
+        isinstance(provenance, Mapping)
+        and provenance.get("requested_enabled")
+        and (
+            not provenance.get("enabled")
+            or provenance.get("disabled_reason")
+            or provenance.get("lexical_fallback_channels")
+        )
+    )
 
 
 def _coverage_is_complete(
@@ -306,6 +339,10 @@ def _execute_requirement_aware_shortlist_stage(
     retrieval_config = config
     if cancellation_check is not None:
         retrieval_config = {**config, "_embedding_cancellation_event": cancellation_check}
+    semantic_runtime_state = state.get("_semantic_runtime_state")
+    if not isinstance(semantic_runtime_state, dict):
+        semantic_runtime_state = _semantic_runtime_state()
+        state["_semantic_runtime_state"] = semantic_runtime_state
 
     def assessment_rows(
         items: Iterable[Mapping[str, Any]],
@@ -393,6 +430,11 @@ def _execute_requirement_aware_shortlist_stage(
             if isinstance(working_job.get("coverage"), Mapping)
             else working_job.get("coverage_summary")
         )
+        existing_provenance = working_job.get("semantic_retrieval_provenance")
+        if not isinstance(existing_provenance, Mapping) and isinstance(existing_coverage, Mapping):
+            existing_provenance = existing_coverage.get("semantic_retrieval_provenance")
+        if isinstance(existing_provenance, Mapping):
+            working_job["semantic_retrieval_provenance"] = dict(existing_provenance)
         existing_evidence = [
             item for item in (working_job.get("requirement_coverage") or []) if isinstance(item, Mapping)
         ]
@@ -411,7 +453,9 @@ def _execute_requirement_aware_shortlist_stage(
                 else None
             )
             rejection_reason: str | None = None
-            if not isinstance(fingerprints, Mapping):
+            if _semantic_provenance_is_degraded(existing_provenance):
+                rejection_reason = "prior_semantic_retrieval_degraded_requires_refresh"
+            elif not isinstance(fingerprints, Mapping):
                 rejection_reason = "coverage_fingerprints_missing"
             else:
                 try:
@@ -442,7 +486,9 @@ def _execute_requirement_aware_shortlist_stage(
                 3,
                 config=retrieval_config,
                 evidence_projection=evidence_projection,
+                runtime_state=semantic_runtime_state,
             )
+            working_job["semantic_retrieval_provenance"] = _semantic_retrieval_provenance(bundle)
             if cancellation_check is not None and cancellation_check():
                 raise cancellation_error_cls("Cancelled during evidence retrieval")
             assessment_items = list(
@@ -519,7 +565,9 @@ def _execute_requirement_aware_shortlist_stage(
                 retry_top_k,
                 config=retrieval_config,
                 evidence_projection=evidence_projection,
+                runtime_state=semantic_runtime_state,
             )
+            job["semantic_retrieval_provenance"] = _semantic_retrieval_provenance(bundle)
             if cancellation_check is not None and cancellation_check():
                 raise cancellation_error_cls("Cancelled during evidence retrieval")
             retry_items = list(

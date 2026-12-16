@@ -252,6 +252,74 @@ def test_requirement_aware_shortlist_assesses_full_pool_before_compact_selection
     assert state["shortlist_diagnostics"]["assessment_fingerprint"]
 
 
+def test_requirement_aware_shortlist_shares_semantic_runtime_state_across_jobs(monkeypatch) -> None:
+    seen_runtime_states: list[dict] = []
+    monkeypatch.setattr(
+        pipeline_stage_runner,
+        "build_evidence_projection",
+        lambda profile: {"items": [{"evidence_id": "profile-item"}], "fingerprint": "projection-1"},
+    )
+
+    def retrieve(*_args, runtime_state, **_kwargs):
+        seen_runtime_states.append(runtime_state)
+        return {"assessment_candidates": [], "selected_evidence": [], "unselected_top_candidates": []}
+
+    monkeypatch.setattr(pipeline_stage_runner, "retrieve_evidence_bundle", retrieve)
+    state: dict = {}
+    pipeline_stage_runner._execute_requirement_aware_shortlist_stage(
+        run_id="run-shared-semantic-context",
+        state=state,
+        profile={"revision": "profile-1"},
+        passed_jobs=[
+            {"job_url": "https://example.test/one", "required_skills": ["Python"]},
+            {"job_url": "https://example.test/two", "required_skills": ["Python"]},
+        ],
+        config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}},
+        reporter=None,
+        pipeline_store=object(),
+        set_span_attributes=lambda _attributes: None,
+        persist=False,
+    )
+
+    assert len(seen_runtime_states) == 2
+    assert seen_runtime_states[0] is seen_runtime_states[1]
+    assert state["_semantic_runtime_state"] is seen_runtime_states[0]
+
+
+def test_coverage_reuse_fingerprint_tracks_complete_embedding_contract() -> None:
+    common = {
+        "pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"},
+        "evidence_retrieval": {
+            "semantic_alignment": {
+                "enabled": True,
+                "embedding_backend": "google_gemini",
+                "model": "gemini-embedding-001",
+                "embedding_dimension": 768,
+                "document_instruction": "Represent candidate evidence",
+            }
+        },
+    }
+    changed = {
+        **common,
+        "evidence_retrieval": {
+            "semantic_alignment": {
+                **common["evidence_retrieval"]["semantic_alignment"],
+                "document_instruction": "Represent job requirements",
+            }
+        },
+    }
+    common_components = pipeline_stage_runner._coverage_fingerprint_components(
+        {"required_skills": ["Python"]}, "job-1", {"revision": "p1"}, {"fingerprint": "e1"}, common, []
+    )
+    changed_components = pipeline_stage_runner._coverage_fingerprint_components(
+        {"required_skills": ["Python"]}, "job-1", {"revision": "p1"}, {"fingerprint": "e1"}, changed, []
+    )
+
+    assert common_components["retrieval_policy"]["embedding_contract"]["fingerprint"] != (
+        changed_components["retrieval_policy"]["embedding_contract"]["fingerprint"]
+    )
+
+
 def test_requirement_aware_shortlist_consumes_verified_responsibility_support(monkeypatch) -> None:
     monkeypatch.setattr(
         pipeline_stage_runner,
@@ -446,7 +514,7 @@ def test_rejected_stale_coverage_fields_are_shadowed_and_recomputed_preserving_h
         lambda profile: {"items": [{"evidence_id": "ev-current"}], "fingerprint": "projection-current"},
     )
 
-    def fake_retrieve(profile, job, top_k, *, config=None, evidence_projection=None):
+    def fake_retrieve(profile, job, top_k, *, config=None, evidence_projection=None, runtime_state=None):
         if job["job_url"] == "https://example.test/fresh-winner":
             return {
                 "assessment_candidates": [
@@ -652,12 +720,85 @@ def test_valid_current_fingerprints_and_complete_coverage_remain_reusable(monkey
     assert admitted[0]["coverage"]["required"]["supported"] == 1
 
 
+def test_degraded_coverage_is_reassessed_on_later_run(monkeypatch) -> None:
+    calls = 0
+    monkeypatch.setattr(
+        pipeline_stage_runner,
+        "build_evidence_projection",
+        lambda _profile: {"items": [{"evidence_id": "ev-current"}], "fingerprint": "projection-refresh"},
+    )
+
+    def retrieve(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        return {
+            "assessment_candidates": [{
+                "evidence_id": "ev-current",
+                "requirement_assessments": {
+                    "req-1": {
+                        "qualified_support": True,
+                        "canonical_match": True,
+                        "qualifier_status": "verified",
+                    }
+                },
+            }],
+            "semantic_alignment": {
+                "requested_enabled": True,
+                "enabled": True,
+                "disabled_reason": None,
+                "lexical_fallback_channels": [],
+                "embedding_backend": {"backend_id": "sentence_transformers", "configured_model": "model-a"},
+            },
+        }
+
+    monkeypatch.setattr(pipeline_stage_runner, "retrieve_evidence_bundle", retrieve)
+    degraded = {
+        "requested_enabled": True,
+        "enabled": False,
+        "disabled_reason": "embedding_backend_unavailable",
+        "lexical_fallback_channels": ["role_alignment"],
+    }
+    job = {
+        "job_url": "https://example.test/degraded-refresh",
+        "requirement_occurrences": [{"occurrence_id": "req-1", "category": "required", "source_wording": "Python"}],
+        "semantic_retrieval_provenance": degraded,
+        "coverage_fingerprints": {"legacy": True},
+        "coverage": {
+            "states": [{"occurrence_id": "req-1", "category": "required", "state": "U", "assessment_complete": True}],
+            "required": {"supported": 0, "partial": 0, "not_evidenced": 0, "unknown": 1, "total": 1, "ratio": 0.0, "active": True},
+            "duties": {"supported": 0, "partial": 0, "not_evidenced": 0, "unknown": 0, "total": 0, "ratio": None, "active": False},
+            "preferred": {"supported": 0, "partial": 0, "not_evidenced": 0, "unknown": 0, "total": 0, "ratio": None, "active": False},
+            "active_core_mask": {"required": True, "duties": False},
+            "assessment_complete": True,
+            "failure_derived": False,
+        },
+    }
+    state: dict = {}
+
+    admitted, *_ = pipeline_stage_runner._execute_requirement_aware_shortlist_stage(
+        run_id="run-degraded-refresh",
+        state=state,
+        profile={"revision": "profile-1"},
+        passed_jobs=[job],
+        config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}},
+        reporter=None,
+        pipeline_store=_stage5_store(),
+        set_span_attributes=lambda _attrs: None,
+    )
+
+    assert calls == 1
+    assert state["shortlist_diagnostics"]["coverage_reuse_rejections"][job["job_url"]] == (
+        "prior_semantic_retrieval_degraded_requires_refresh"
+    )
+    assert admitted[0]["semantic_retrieval_provenance"]["enabled"] is True
+
+
 def test_pre_migration_coverage_snapshot_without_retrieval_identity_is_recomputed(monkeypatch) -> None:
     from fitcv.contracts import build_coverage_fingerprints
 
     retrieval_calls: list[int] = []
 
-    def retrieve(_profile, _job, top_k, *, config=None, evidence_projection=None):
+    def retrieve(_profile, _job, top_k, *, config=None, evidence_projection=None, runtime_state=None):
         retrieval_calls.append(top_k)
         return {
             "assessment_candidates": [
@@ -783,7 +924,7 @@ def test_current_fingerprint_does_not_reuse_coverage_missing_a_current_occurrenc
     )
     retrieval_calls: list[int] = []
 
-    def retrieve(_profile, _job, top_k, *, config=None, evidence_projection=None):
+    def retrieve(_profile, _job, top_k, *, config=None, evidence_projection=None, runtime_state=None):
         retrieval_calls.append(top_k)
         return {
             "assessment_candidates": [
@@ -878,7 +1019,7 @@ def test_active_shortlist_runner_bounded_reassessment_resolves_before_capacity(m
 
     retrieval_calls: list[str] = []
 
-    def fake_retrieve(profile, job, top_k, *, config=None, evidence_projection=None):
+    def fake_retrieve(profile, job, top_k, *, config=None, evidence_projection=None, runtime_state=None):
         retrieval_calls.append(job["job_url"])
         if job["job_url"] == "https://example.test/retryable":
             raise TimeoutError("transient timeout")
@@ -958,7 +1099,7 @@ def test_active_shortlist_runner_exhausted_and_structural_failures_remain_u(monk
 
     retrieval_calls: list[str] = []
 
-    def fake_retrieve(profile, job, top_k, *, config=None, evidence_projection=None):
+    def fake_retrieve(profile, job, top_k, *, config=None, evidence_projection=None, runtime_state=None):
         retrieval_calls.append(job["job_url"])
         if job["job_url"] == "https://example.test/structural":
             raise ValueError("malformed_requirement")
@@ -1040,7 +1181,7 @@ def test_production_shortlist_reassesses_only_retryable_occurrences_with_larger_
     )
     retrieval_top_ks: list[int] = []
 
-    def retrieve(_profile, _job, top_k, *, config=None, evidence_projection=None):
+    def retrieve(_profile, _job, top_k, *, config=None, evidence_projection=None, runtime_state=None):
         retrieval_top_ks.append(top_k)
         if len(retrieval_top_ks) == 1:
             raise TimeoutError("transient retrieval failure")

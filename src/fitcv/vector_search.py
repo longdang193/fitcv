@@ -504,17 +504,16 @@ def build_candidate_query_embedding_contract_fingerprint(
     config: dict[str, Any],
     *,
     embedding_backend: str | None = None,
+    request_role: str = "query",
 ) -> dict[str, Any]:
-    """Fingerprint shortlist candidate-query embedding behavior to invalidate reuse."""
+    """Fingerprint candidate-query request behavior to invalidate unsafe reuse."""
     payload = {
         "embedding_contract_fingerprint": build_embedding_contract_fingerprint(
             config,
             configured_model="hash-v1" if embedding_backend == "sqlite_deterministic_local" else None,
             backend=embedding_backend,
         )["fingerprint"],
-        "retrieval_strategy": str(
-            (config.get("pipeline") or {}).get("retrieval_strategy") or VECTOR_RETRIEVAL_STRATEGY
-        ),
+        "request_role": request_role,
         "candidate_query_schema_version": CANDIDATE_QUERY_SCHEMA_VERSION,
     }
     fingerprint = build_contract_fingerprint(payload)
@@ -562,6 +561,7 @@ def resolve_candidate_query_embedding(
     contract_record = build_candidate_query_embedding_contract_fingerprint(
         config,
         embedding_backend=configured_backend_id,
+        request_role="query",
     )
     with sqlite_connection(sqlite_path(), timeout=30) as conn:
         configure_sqlite_connection(conn)
@@ -601,7 +601,8 @@ def resolve_candidate_query_embedding(
                 "AND candidate_query_contract_fingerprint=?",
                 (signature_record["signature"], contract_record["fingerprint"]),
             )
-        embedding_result = generate_embedding_with_metadata(query_text, config)
+        request_config = {**config, "_embedding_request_role": "query"}
+        embedding_result = generate_embedding_with_metadata(query_text, request_config)
         actual_backend_id = str(embedding_result.get("backend_id") or configured_backend_id)
         embedding_backend_metadata = {
             key: embedding_result.get(key)
@@ -635,6 +636,7 @@ def resolve_candidate_query_embedding(
         actual_contract_record = build_candidate_query_embedding_contract_fingerprint(
             config,
             embedding_backend=actual_backend_id,
+            request_role="query",
         )
         now = datetime.now(tz=timezone.utc).isoformat()
         conn.execute(

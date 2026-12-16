@@ -427,6 +427,9 @@ def test_item_vector_failure_recomputes_competing_channel_lexically_independent_
 
     assert first["selected_evidence_ids"] == second["selected_evidence_ids"]
     assert "required_skill_support" in first["semantic_alignment"]["lexical_fallback_channels"]
+    assert first["semantic_alignment"]["semantic_methods"]["required_skill_support"] == (
+        evidence_module.SEMANTIC_METHOD_LEXICAL
+    )
     scores = [item["channel_scores"]["required_skill_support"] for item in first["assessment_candidates"]]
     assert scores == [1.0, 1.0]
 
@@ -1969,6 +1972,66 @@ def test_semantic_backend_failure_recomputes_all_channel_pools_as_lexical(monkey
 
 def test_candidate_embedding_cache_reuses_across_runtime_calls(monkeypatch) -> None:
     evidence_module._CANDIDATE_EMBEDDING_CACHE.clear()
+
+
+def test_candidate_embedding_cache_hit_does_not_repeat_input_preparation(monkeypatch) -> None:
+    evidence_module._CANDIDATE_EMBEDDING_CACHE.clear()
+
+
+def test_semantic_runtime_embedding_cache_evicts_oldest_entry(monkeypatch) -> None:
+    config = {"embedding_backend": "sentence_transformers", "embedding_dimension": 1}
+    state = evidence_module._semantic_runtime_state()
+
+    def generate(_text: str, runtime_config: dict[str, object], model_name: str | None = None) -> dict[str, object]:
+        return {
+            "embedding": [1.0],
+            "backend_id": "sentence_transformers",
+            "contract_fingerprint": evidence_module.build_embedding_contract_fingerprint(
+                runtime_config, configured_model=model_name
+            )["fingerprint"],
+        }
+
+    monkeypatch.setattr(evidence_module, "generate_embedding_with_metadata", generate)
+    first_key = evidence_module.build_embedding_request_identity(
+        config, "job summary 0", role="query", model_name="test-model"
+    )
+    for index in range(evidence_module._SEMANTIC_RUNTIME_EMBEDDING_CACHE_MAX + 1):
+        evidence_module._embed_text_cached(
+            f"job summary {index}", config=config, model_name="test-model",
+            runtime_state=state, cache_namespace="job",
+        )
+
+    assert len(state["embedding_cache"]) == evidence_module._SEMANTIC_RUNTIME_EMBEDDING_CACHE_MAX
+    assert first_key not in state["embedding_cache"]
+    config = {
+        "embedding_backend": "google_gemini",
+        "embedding_model": "gemini-embedding-001",
+        "embedding_dimension": 768,
+    }
+    result = {
+        "embedding": [0.25] * 768,
+        "backend_id": "google_gemini",
+        "contract_fingerprint": evidence_module.build_embedding_contract_fingerprint(
+            config, configured_model="gemini-embedding-001"
+        )["fingerprint"],
+    }
+    with patch("fitcv.evidence.generate_embedding_with_metadata", return_value=result) as generate:
+        evidence_module._embed_text_cached(
+            "Candidate text", config=config, model_name="gemini-embedding-001",
+            runtime_state=evidence_module._semantic_runtime_state(), cache_namespace="candidate",
+        )
+        with patch(
+            "fitcv.embeddings.prepare_embedding_input",
+            side_effect=AssertionError("cache hit must precede provider token counting"),
+        ):
+            cached = evidence_module._embed_text_cached(
+                "Candidate text", config=config, model_name="gemini-embedding-001",
+                runtime_state=evidence_module._semantic_runtime_state(), cache_namespace="candidate",
+            )
+
+    assert cached == result["embedding"]
+    generate.assert_called_once()
+    evidence_module._CANDIDATE_EMBEDDING_CACHE.clear()
     calls = 0
     config = {"embedding_backend": "sentence_transformers", "embedding_dimension": 1}
 
@@ -2051,6 +2114,54 @@ def test_concurrent_duplicate_embedding_requests_share_in_flight_provider_call(m
     assert calls == 1
     assert results == [[1.0, 0.0], [1.0, 0.0]]
     evidence_module._CANDIDATE_EMBEDDING_CACHE.clear()
+
+
+def test_shared_embedding_waiter_observes_its_request_deadline(monkeypatch) -> None:
+    import threading
+    import time
+
+    started = threading.Event()
+    release = threading.Event()
+    config = {
+        "embedding_backend": "sentence_transformers",
+        "embedding_dimension": 1,
+        "evidence_retrieval": {"semantic_alignment": {"request_timeout_seconds": 0.1}},
+    }
+
+    def blocked_generate(_text: str, runtime_config: dict[str, object], model_name: str | None = None) -> dict[str, object]:
+        started.set()
+        release.wait(1.0)
+        return {
+            "embedding": [1.0],
+            "backend_id": "sentence_transformers",
+            "contract_fingerprint": evidence_module.build_embedding_contract_fingerprint(
+                runtime_config, configured_model=model_name
+            )["fingerprint"],
+        }
+
+    monkeypatch.setattr(evidence_module, "generate_embedding_with_metadata", blocked_generate)
+    owner_result: list[list[float]] = []
+    owner = threading.Thread(target=lambda: owner_result.append(evidence_module._embed_text_cached(
+        "shared job input", config=config, model_name="test-model",
+        runtime_state=evidence_module._semantic_runtime_state(), cache_namespace="job",
+    )))
+    owner.start()
+    assert started.wait(1.0)
+    waiter_state = evidence_module._semantic_runtime_state()
+    before = time.monotonic()
+    waiter_result = evidence_module._embed_text_cached(
+        "shared job input", config=config, model_name="test-model",
+        runtime_state=waiter_state, cache_namespace="job",
+    )
+    elapsed = time.monotonic() - before
+    release.set()
+    owner.join(timeout=1.0)
+
+    assert not owner.is_alive()
+    assert owner_result == [[1.0]]
+    assert waiter_result == []
+    assert waiter_state["semantic_waiter_timeout_count"] == 1
+    assert elapsed < 0.5
 
 
 def test_retrieve_evidence_bundle_uses_semantic_alignment_for_required_skill_support(monkeypatch) -> None:
@@ -3024,6 +3135,32 @@ def test_cv_analysis_contract_ignores_synonym_data_changes() -> None:
     )
 
     assert baseline == changed
+
+
+def test_cv_analysis_contract_tracks_full_embedding_representation_contract() -> None:
+    base = {
+        "evidence_retrieval": {
+            "semantic_alignment": {
+                "enabled": True,
+                "embedding_backend": "google_gemini",
+                "model": "gemini-embedding-001",
+                "embedding_dimension": 768,
+                "query_instruction": "Represent job requirements",
+            }
+        }
+    }
+    changed = {
+        "evidence_retrieval": {
+            "semantic_alignment": {
+                **base["evidence_retrieval"]["semantic_alignment"],
+                "query_instruction": "Represent candidate evidence",
+            }
+        }
+    }
+
+    assert evidence_module.build_cv_analysis_contract_fingerprint(base)["fingerprint"] != (
+        evidence_module.build_cv_analysis_contract_fingerprint(changed)["fingerprint"]
+    )
 
 
 def test_cv_analysis_contract_rejects_v2_requirement_support_policy_fingerprint() -> None:

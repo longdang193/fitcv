@@ -27,7 +27,7 @@ store_evidence_selection : persist selected evidence to local sqlite store
 """
 
 import copy
-from concurrent.futures import Future
+from concurrent.futures import Future, TimeoutError as FutureTimeoutError
 import hashlib
 import json
 import math
@@ -70,7 +70,6 @@ from fitcv.embeddings import (
     generate_embedding_with_metadata,
     get_embedding_backend,
     get_embedding_dimension,
-    prepare_embedding_input,
     validate_embedding_vector,
 )
 from fitcv.ranking import _normalize_text, _role_family_neighbors, infer_role_family
@@ -161,6 +160,7 @@ DEFAULT_DOMAIN_LEXICAL_WEIGHT = 0.40
 DEFAULT_DOMAIN_SEMANTIC_WEIGHT = 0.60
 SEMANTIC_METHOD_DISABLED = "disabled"
 SEMANTIC_METHOD_EMBEDDING = "embedding_similarity"
+SEMANTIC_METHOD_LEXICAL = "lexical_similarity"
 ROLE_ALIGNMENT_NEIGHBOR_SCORE = 0.75
 
 _UUID_NAMESPACE = uuid.NAMESPACE_OID
@@ -171,6 +171,7 @@ DEFAULT_BULLETS_PER_EXPERIENCE = 2
 DEFAULT_HIGHLIGHTS_PER_PROJECT = 2
 DEFAULT_STACK_LINES_PER_PROJECT = 2
 _CANDIDATE_EMBEDDING_CACHE_MAX = 512
+_SEMANTIC_RUNTIME_EMBEDDING_CACHE_MAX = 512
 _CANDIDATE_EMBEDDING_CACHE: OrderedDict[str, list[float]] = OrderedDict()
 _CANDIDATE_EMBEDDING_CACHE_LOCK = threading.Lock()
 _INFLIGHT_EMBEDDINGS: dict[str, Future[dict[str, Any]]] = {}
@@ -877,19 +878,22 @@ def _cv_analysis_profile_payload(profile: dict[str, Any]) -> dict[str, Any]:
 
 
 def build_cv_analysis_contract_fingerprint(config: dict[str, Any]) -> dict[str, Any]:
+    semantic_settings = _semantic_alignment_settings(config)
     payload = {
         "schema_version": CV_ANALYSIS_REUSE_SCHEMA_VERSION,
         "requirement_support_policy_version": REQUIREMENT_SUPPORT_POLICY_VERSION,
         "experience_evidence_policy_version": EXPERIENCE_EVIDENCE_POLICY_VERSION,
         "experience_evidence_mode": resolve_experience_evidence_mode(config),
         "evidence_top_k": int(config.get("pipeline", {}).get("evidence_top_k", 0) or 0),
-        "semantic_alignment": _semantic_alignment_settings(config),
+        "semantic_alignment": semantic_settings,
         "selection_policy": _cv_analysis_policy_settings(config),
         "fit_label_thresholds": dict(
             (config.get("ranking_policy") or {}).get("fit_label_thresholds") or {}
         ),
         "role_taxonomy": dict(config.get("role_taxonomy") or {}),
     }
+    if semantic_settings.get("enabled"):
+        payload["embedding_contract"] = build_embedding_contract_fingerprint(config)
     return {
         "payload": payload,
         "fingerprint": _stable_json_fingerprint(payload),
@@ -1022,7 +1026,7 @@ def build_cv_analysis_input_fingerprint(
 
 def _semantic_runtime_state() -> dict[str, Any]:
     return {
-        "embedding_cache": {},
+        "embedding_cache": OrderedDict(),
         "semantic_backend_id": None,
         "semantic_backend_metadata": {},
         "semantic_backend_failed": False,
@@ -1070,13 +1074,20 @@ def _semantic_embedding_counts(runtime_state: dict[str, Any]) -> dict[str, dict[
     }
 
 
-def _semantic_methods(enabled: bool) -> dict[str, str]:
-    method = SEMANTIC_METHOD_EMBEDDING if enabled else SEMANTIC_METHOD_DISABLED
+def _semantic_methods(enabled: bool, lexical_fallback_channels: set[str] | None = None) -> dict[str, str]:
+    unavailable = lexical_fallback_channels or set()
     return {
-        REQUIRED_SKILL_SUPPORT_CHANNEL: method,
-        ROLE_ALIGNMENT_CHANNEL: method,
-        RESPONSIBILITY_ALIGNMENT_CHANNEL: method,
-        DOMAIN_ALIGNMENT_CHANNEL: method,
+        channel: (
+            SEMANTIC_METHOD_DISABLED if not enabled
+            else SEMANTIC_METHOD_LEXICAL if channel in unavailable
+            else SEMANTIC_METHOD_EMBEDDING
+        )
+        for channel in (
+            REQUIRED_SKILL_SUPPORT_CHANNEL,
+            ROLE_ALIGNMENT_CHANNEL,
+            RESPONSIBILITY_ALIGNMENT_CHANNEL,
+            DOMAIN_ALIGNMENT_CHANNEL,
+        )
     }
 
 
@@ -1100,20 +1111,11 @@ def _embed_text_cached(
     instruction_key = "document_instruction" if role == "document" else "query_instruction"
     instruction = " ".join(str(semantic.get(instruction_key) or "").split()).strip()
     requested_text = f"{instruction}\n{normalized_text}" if instruction else normalized_text
-    preparation = prepare_embedding_input(requested_text, config)
-    prepared_text = preparation.get("text")
-    if not prepared_text:
-        runtime_state["semantic_input_rejection_count"] = int(
-            runtime_state.get("semantic_input_rejection_count") or 0
-        ) + 1
-        input_diagnostics = runtime_state.setdefault("semantic_input_diagnostics", [])
-        input_diagnostics.append({
-            "cache_namespace": cache_namespace,
-            "failure_reason": preparation.get("failure_reason"),
-            "original_chars": preparation.get("original_chars"),
-        })
-        del input_diagnostics[:-20]
-        return []
+    # Input normalization and role instructions are deterministic before provider
+    # validation. This lets a compatible cached vector short-circuit remote token
+    # counting; cache misses still pass through prepare_embedding_input inside
+    # generate_embedding_with_metadata before any provider embedding request.
+    prepared_text = requested_text
     contract = build_embedding_contract_fingerprint(config, configured_model=model_name)
     contract_fingerprint = str(contract["fingerprint"])
     cache_key = build_embedding_request_identity(config, prepared_text, role=role, model_name=model_name)
@@ -1132,6 +1134,8 @@ def _embed_text_cached(
         and str(cached.get("contract_fingerprint") or "") == contract_fingerprint
         and validated_cached is not None
     ):
+        if isinstance(embedding_cache, OrderedDict):
+            embedding_cache.move_to_end(cache_key)
         if cache_namespace == "candidate":
             runtime_state["candidate_embedding_reused_count"] = int(
                 runtime_state.get("candidate_embedding_reused_count") or 0
@@ -1176,8 +1180,6 @@ def _embed_text_cached(
         try:
             request_config = {**config, "_embedding_request_role": role}
             embedding_result = generate_embedding_with_metadata(prepared_text, request_config, model_name=model_name)
-            if preparation.get("truncated"):
-                embedding_result = {**embedding_result, "input_diagnostics": preparation}
             in_flight.set_result(dict(embedding_result))
         except BaseException as exc:
             in_flight.set_exception(exc)
@@ -1186,7 +1188,31 @@ def _embed_text_cached(
             with _INFLIGHT_EMBEDDINGS_LOCK:
                 _INFLIGHT_EMBEDDINGS.pop(cache_key, None)
     else:
-        embedding_result = in_flight.result()
+        try:
+            wait_timeout = max(0.1, min(float(semantic.get("request_timeout_seconds", 20.0)), 120.0))
+        except (TypeError, ValueError):
+            wait_timeout = 20.0
+        wait_deadline = time.monotonic() + wait_timeout
+        cancellation_signal = config.get("_embedding_cancellation_event")
+        while True:
+            if cancellation_signal is not None and bool(
+                cancellation_signal() if callable(cancellation_signal) else cancellation_signal.is_set()
+            ):
+                runtime_state["semantic_waiter_cancelled_count"] = int(
+                    runtime_state.get("semantic_waiter_cancelled_count") or 0
+                ) + 1
+                return []
+            remaining = wait_deadline - time.monotonic()
+            if remaining <= 0:
+                runtime_state["semantic_waiter_timeout_count"] = int(
+                    runtime_state.get("semantic_waiter_timeout_count") or 0
+                ) + 1
+                return []
+            try:
+                embedding_result = in_flight.result(timeout=min(0.1, remaining))
+                break
+            except FutureTimeoutError:
+                continue
     actual_backend_id = str(embedding_result.get("backend_id") or "")
     runtime_state["semantic_backend_id"] = actual_backend_id
     runtime_state["semantic_backend_metadata"] = {
@@ -1219,7 +1245,7 @@ def _embed_text_cached(
                 failure_budget = max(1, min(int(semantic.get("failure_budget", 3)), 20))
             except (TypeError, ValueError):
                 failure_budget = 3
-            if (
+            if failure_scope == "backend" or (
                 failure_scope == "request"
                 and embedding_result.get("failure_reason") == "cancelled"
             ) or int(runtime_state["semantic_backend_failure_count"]) >= failure_budget:
@@ -1245,6 +1271,10 @@ def _embed_text_cached(
         "contract_fingerprint": str(embedding_result.get("contract_fingerprint") or ""),
     }
     embedding_cache[cache_key] = cache_record
+    if isinstance(embedding_cache, OrderedDict):
+        embedding_cache.move_to_end(cache_key)
+        while len(embedding_cache) > _SEMANTIC_RUNTIME_EMBEDDING_CACHE_MAX:
+            embedding_cache.popitem(last=False)
     if cache_namespace == "candidate":
         with _CANDIDATE_EMBEDDING_CACHE_LOCK:
             _CANDIDATE_EMBEDDING_CACHE[cache_key] = dict(cache_record)
@@ -4226,6 +4256,7 @@ def retrieve_evidence_bundle(
     *,
     config: dict[str, Any] | None = None,
     evidence_projection: dict[str, Any] | None = None,
+    runtime_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Retrieve evidence via separate channels, then merge/dedupe/select."""
     started_at = time.perf_counter()
@@ -4258,7 +4289,7 @@ def retrieve_evidence_bundle(
     if semantic_requested and get_embedding_backend(config or {}) not in SEMANTIC_EMBEDDING_BACKENDS:
         semantic_settings["enabled"] = False
         semantic_disabled_reason = "non_semantic_embedding_backend"
-    runtime_state = _semantic_runtime_state()
+    runtime_state = runtime_state if runtime_state is not None else _semantic_runtime_state()
     def _build_channel_pools() -> dict[str, list[dict[str, Any]]]:
         return {
             channel: _select_channel_candidates(
@@ -4372,7 +4403,10 @@ def retrieve_evidence_bundle(
         "requested_enabled": semantic_requested,
         "disabled_reason": semantic_disabled_reason
         or ("embedding_backend_unavailable" if runtime_state.get("semantic_backend_failed") else None),
-        "semantic_methods": _semantic_methods(bool(semantic_settings["enabled"])),
+        "semantic_methods": _semantic_methods(
+            bool(semantic_settings["enabled"]),
+            set(runtime_state.get("semantic_unavailable_channels") or []),
+        ),
         "reuse_state": _semantic_reuse_state(runtime_state),
         "embedding_counts": _semantic_embedding_counts(runtime_state),
         "match_provenance": [

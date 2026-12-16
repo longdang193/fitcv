@@ -46,6 +46,8 @@ from fitcv.late_stage_contract import (
     pipeline_outcome_surface,
 )
 from fitcv.pipeline import (
+    _capture_run_config,
+    _requirement_aware_shadow_config,
     _checkpoint_payload_from_state,
     _build_analysis_evidence_selection_summary,
     _build_export_results,
@@ -63,6 +65,37 @@ from fitcv.pipeline import (
     create_run_id,
     run_pipeline,
 )
+
+
+def test_requirement_aware_shadow_config_preserves_run_settings_and_overrides_only_strategy() -> None:
+    config = {
+        "pipeline": {"shortlist_strategy": "legacy", "other": "kept"},
+        "evidence_retrieval": {"semantic_alignment": {"enabled": True, "model": "model-a"}},
+        "cv_analysis": {"semantic_alignment": {"enabled": True}},
+    }
+
+    shadow = _requirement_aware_shadow_config(config)
+
+    assert shadow["pipeline"] == {
+        "shortlist_strategy": "core_pareto_evidence_v1",
+        "other": "kept",
+    }
+    assert shadow["evidence_retrieval"] == config["evidence_retrieval"]
+    assert shadow["cv_analysis"] == config["cv_analysis"]
+    assert config["pipeline"]["shortlist_strategy"] == "legacy"
+
+
+def test_pipeline_run_config_is_a_stable_deep_snapshot() -> None:
+    configured = {
+        "pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"},
+        "evidence_retrieval": {"semantic_alignment": {"enabled": True, "model": "model-before"}},
+    }
+
+    snapshot = _capture_run_config(configured, ".env.yaml")
+    configured["evidence_retrieval"]["semantic_alignment"]["model"] = "model-after"
+
+    assert snapshot["evidence_retrieval"]["semantic_alignment"]["model"] == "model-before"
+    assert snapshot["evidence_retrieval"] is not configured["evidence_retrieval"]
 
 
 def test_cv_generation_failure_diagnostic_keeps_cause_and_unique_occurrence() -> None:

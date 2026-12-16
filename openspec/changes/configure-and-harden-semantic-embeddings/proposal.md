@@ -8,6 +8,8 @@ A source review pinned to commit `1f3fb395887a9f2ac3ebfad0b6d966cc8ea998a4` foun
 
 A second review of the same revision confirmed that evidence retrieval creates a fresh cache and failure state for each job, and that requirement-coverage reuse omits backend and other embedding-contract inputs. It also identified risks around provider work surviving caller timeouts, compact evidence pools omitting qualification support, repeated reassessment work, and benchmarks that do not exercise the active Shortlisting path. Independent review of this change found the fingerprint summary overstated the current CV Analysis contract, and that candidate-chunk failure classification, candidate-query cache invalidation, representation-specific preparation, and repeated SQLite work need explicit coverage. These findings call for run-scoped reuse, provenance-aware assessment, and representative measurements before concurrency or CPU-algorithm changes.
 
+Follow-up OpenSpec reviews found additional ambiguities in incremental-assessment scope, partial batch-result association, provider-capacity behavior after a timeout, assessment-reuse provenance, cross-run vector reuse, and historical completion checkboxes. They also called for a small stable failure taxonomy, an immutable run configuration snapshot, and subprocess-visible benchmark progress. These revisions clarify those contracts while keeping incremental scheduling and batching optional, measurement-led optimizations.
+
 ## What Changes
 
 - Provide one shared online/offline embedding configuration with server-side validation, clear configured-versus-ready status, and explicit local-only behavior for offline embeddings.
@@ -18,12 +20,12 @@ A second review of the same revision confirmed that evidence retrieval creates a
 - Preserve factual qualification checks and use a compact baseline retrieval evaluation when introducing or promoting configurations; user selection of a supported configuration is not blocked by a lower benchmark score.
 - Close the post-review gaps with role-aware request handling, cache-first preparation, recall-safe shortlisting degradation, consistent failure budgets, and truthful hybrid diagnostics.
 - Keep optional shortlist shadow comparisons on the active configuration except for the strategy being compared, and expose flushed benchmark progress without corrupting JSON output.
-- Share a bounded embedding cache and systemic failure budget across jobs within one Shortlisting run, while keeping job-specific scoring and support state isolated.
-- Bind reusable requirement assessments and other embedding-dependent fingerprints to the actual embedding contract and effective retrieval mode; keep compact presentation pools from dropping verified requirement support and avoid reassessing unchanged retrieval inputs.
+- Share operational failure state across jobs within one Shortlisting run, reuse compatible vectors through existing bounded caches where safe, and keep job-specific scoring and support state isolated.
+- Bind reusable requirement assessments to requested policy and the actual embedding contract; record effective retrieval mode as execution provenance. Keep compact presentation pools from dropping verified requirement support and avoid reassessing unchanged retrieval inputs.
 - Bound provider transport and shared-wait duration, classify candidate-chunk item failures, and consider compatible synchronous batching only when the backend supports it and measurements justify it.
 - Prepare long job summaries according to their semantic role, and reduce repeated SQLite hot-path work without adding a vector database or general worker pool.
 - Measure the actual Shortlisting path under cold, warm, and provider-unavailable conditions; expose progress and time-to-first-assessment before considering concurrency or CPU-algorithm changes.
-- Keep this change focused on embedding configuration and retrieval integrity. CV Analysis execution removal, scheduler transitions, and historical-run compatibility are planned independently.
+- Keep this change focused on embedding configuration and retrieval integrity. CV Analysis execution removal and scheduler transitions are planned independently; the existing read-only compatibility contract for historical run snapshots remains in scope.
 
 ## Capabilities
 

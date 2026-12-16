@@ -21730,6 +21730,8 @@ def test_historical_ranking_diagnostics_and_legacy_snapshot_remain_readable(
 ) -> None:
     app = _app()
     historical_effective_settings = {
+        "embedding_max_batch_size": 16,
+        "embedding_max_input_chars": 12000,
         "cv_analysis": {
             "experience_evidence_mode": "strict",
             "semantic_alignment": {"enabled": True, "model": "text-embedding-005", "channel_pool_size": 4},
@@ -21788,6 +21790,9 @@ def test_historical_ranking_diagnostics_and_legacy_snapshot_remain_readable(
     used_json = settings_used_resp.json()
     assert used_json["ranking_policy"]["declared_preference_component_weights"]["domain"] == 0.5
     assert used_json["ranking_policy"]["structured_factor_weights"]["must_have_match"] == 0.3
+    stored_snapshot = sqlite_store.get_run("hist-diag-1")
+    assert stored_snapshot is not None
+    assert stored_snapshot.effective_settings_json == json.dumps(historical_effective_settings)
 
     artifacts_resp = client.get("/admin/runs/hist-diag-1/stage-artifacts.json")
     assert artifacts_resp.status_code == 200

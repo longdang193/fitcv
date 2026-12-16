@@ -35,6 +35,7 @@ from fitcv.embeddings import (
     build_job_summary_signature_payload,
     build_job_summary_signature_record,
     build_job_summary_text,
+    _get_gemini_client,
     generate_embedding,
     generate_embedding_with_metadata,
     get_embedding_failure_policy,
@@ -47,7 +48,7 @@ from fitcv.embeddings import (
 
 @pytest.fixture(autouse=True)
 def _stub_model_token_counting(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("fitcv.embeddings._count_gemini_input_tokens", lambda text, _model: len(text.split()))
+    monkeypatch.setattr("fitcv.embeddings._count_gemini_input_tokens", lambda text, _model, **_kwargs: len(text.split()))
     monkeypatch.setattr("fitcv.embeddings._local_model_token_info", lambda text, _model, _revision: (len(text.split()), 128))
 
 
@@ -105,6 +106,33 @@ class TestBuildJobSummaryText:
         text = build_job_summary_text(jd)
         assert "Responsibilities: Build pipelines, Write tests" in text
         assert "Technology: OpenAI, Python" in text
+
+    def test_long_summary_prioritizes_core_qualifications_and_keeps_material_qualifiers(self, monkeypatch) -> None:
+        mandatory = "At least five years of commercial experience, including regulated finance, without exceptions"
+        jd = {
+            "title": "Senior Data Engineer",
+            "required_skills": ["SQL", "Python"],
+            "seniority": "senior",
+            "years_experience_min": 5,
+            "qualifications": [mandatory],
+            "preferred_skills": ["NiceToHaveTool"],
+            "tech_stack": ["OptionalStack"],
+        }
+
+        text = build_job_summary_text(jd)
+
+        assert text.index("Title:") < text.index("Required skills:") < text.index("Seniority:")
+        assert text.index("Mandatory qualifications:") < text.index("Preferred skills:")
+        assert mandatory in text
+        assert jd["qualifications"] == [mandatory]
+
+        monkeypatch.setattr("fitcv.embeddings._local_model_token_info", lambda *_args: (129, 128))
+        prepared = prepare_embedding_input(
+            text,
+            {"embedding_backend": SENTENCE_TRANSFORMERS_BACKEND, "embedding_model": "test-model"},
+        )
+        assert prepared["text"] is None
+        assert prepared["failure_reason"] == "input_exceeds_token_limit"
 
 
 class TestBuildJobSummarySignaturePayload:
@@ -227,7 +255,7 @@ def test_embedding_vector_validation_rejects_bad_shapes_and_keeps_valid_zero_sim
 
 
 def test_gemini_input_preparation_uses_model_token_count_and_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("fitcv.embeddings._count_gemini_input_tokens", lambda text, _model: len(text.split()))
+    monkeypatch.setattr("fitcv.embeddings._count_gemini_input_tokens", lambda text, _model, **_kwargs: len(text.split()))
     config = {"embedding_backend": GEMINI_EMBEDDING_BACKEND, "embedding_model": GEMINI_EMBEDDING_MODEL}
 
     below = "word " * 2047
@@ -261,7 +289,7 @@ def test_gemini_token_count_uses_embedding_request_timeout(monkeypatch: pytest.M
     started = Event()
     release = Event()
 
-    def blocked_count(_text: str, _model: str) -> int:
+    def blocked_count(_text: str, _model: str, **_kwargs: object) -> int:
         started.set()
         release.wait(1.0)
         return 1
@@ -296,7 +324,7 @@ def test_gemini_token_count_observes_embedding_cancellation(monkeypatch: pytest.
     release = Event()
     cancelled = Event()
 
-    def blocked_count(_text: str, _model: str) -> int:
+    def blocked_count(_text: str, _model: str, **_kwargs: object) -> int:
         started.set()
         release.wait(1.0)
         return 1
@@ -329,7 +357,7 @@ def test_gemini_token_count_observes_embedding_cancellation(monkeypatch: pytest.
 
 
 def test_over_limit_input_returns_typed_unavailable_without_provider_call(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("fitcv.embeddings._count_gemini_input_tokens", lambda _text, _model: 2049)
+    monkeypatch.setattr("fitcv.embeddings._count_gemini_input_tokens", lambda _text, _model, **_kwargs: 2049)
     monkeypatch.setattr(
         "fitcv.embeddings._gemini_embedding",
         lambda *_args, **_kwargs: pytest.fail("over-limit input reached provider"),
@@ -442,7 +470,7 @@ def test_gemini_asymmetric_task_strategy_assigns_query_task_type(monkeypatch: py
         calls.append(kwargs) or SimpleNamespace(embeddings=[SimpleNamespace(values=[1.0, 0.0])])
     )))
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-    monkeypatch.setattr("fitcv.embeddings._get_gemini_client", lambda _key: client)
+    monkeypatch.setattr("fitcv.embeddings._get_gemini_client", lambda _key, _timeout_ms=20_000: client)
     config = {
         "embedding_backend": GEMINI_EMBEDDING_BACKEND,
         "embedding_model": GEMINI_EMBEDDING_MODEL,
@@ -455,6 +483,210 @@ def test_gemini_asymmetric_task_strategy_assigns_query_task_type(monkeypatch: py
 
     assert result["embedding"] == [1.0, 0.0]
     assert calls[0]["config"]["task_type"] == "RETRIEVAL_QUERY"
+
+
+def test_job_and_candidate_chunk_callers_propagate_document_role(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    from fitcv.embeddings import embed_and_store_candidate, embed_and_store_jobs
+
+    monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(tmp_path / "fitcv.sqlite3"))
+    monkeypatch.setattr(
+        "fitcv.embeddings.build_candidate_chunks",
+        lambda _profile: [{
+            "evidence_id": "ev-1",
+            "source_ref_id": "src-1",
+            "evidence_type": "experience",
+            "chunk_text": "Python services",
+        }],
+    )
+    roles: list[str | None] = []
+
+    def generate(_text: str, config: dict[str, object]) -> dict[str, object]:
+        roles.append(config.get("_embedding_request_role"))
+        return {
+            "embedding": [1.0, 0.0],
+            **build_embedding_backend_metadata(config, configured_model="test-model"),
+        }
+
+    monkeypatch.setattr("fitcv.embeddings.generate_embedding_with_metadata", generate)
+    config = {
+        "embedding_backend": SENTENCE_TRANSFORMERS_BACKEND,
+        "embedding_model": "test-model",
+        "embedding_dimension": 2,
+    }
+
+    assert embed_and_store_jobs(
+        [{"job_url": "https://example.test/role", "title": "Engineer", "required_skills": ["Python"]}],
+        config,
+    ) == 1
+    assert embed_and_store_candidate({"experiences": [{"role": "Engineer"}]}, config) == 1
+    assert roles == ["document", "document"]
+
+
+def test_single_input_provider_rejects_ambiguous_vector_cardinality(monkeypatch: pytest.MonkeyPatch) -> None:
+    model = SimpleNamespace(
+        tokenizer=SimpleNamespace(encode=lambda *_args, **_kwargs: [1]),
+        max_seq_length=128,
+        encode=lambda *_args, **_kwargs: [[1.0, 0.0], [0.0, 1.0]],
+    )
+    monkeypatch.setattr("fitcv.embeddings._load_sentence_transformer_model", lambda *_args: model)
+    sentence_result = generate_embedding_with_metadata(
+        "input",
+        {
+            "embedding_backend": SENTENCE_TRANSFORMERS_BACKEND,
+            "embedding_model": "test-model",
+            "embedding_dimension": 2,
+        },
+    )
+    assert sentence_result["failure_reason"] == "ambiguous_embedding_response"
+    assert sentence_result["failure_scope"] == "item"
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    client = SimpleNamespace(models=SimpleNamespace(embed_content=lambda **_kwargs: SimpleNamespace(
+        embeddings=[SimpleNamespace(values=[1.0, 0.0]), SimpleNamespace(values=[0.0, 1.0])]
+    )))
+    monkeypatch.setattr("fitcv.embeddings._get_gemini_client", lambda *_args: client)
+    gemini_result = generate_embedding_with_metadata(
+        "input",
+        {
+            "embedding_backend": GEMINI_EMBEDDING_BACKEND,
+            "embedding_model": GEMINI_EMBEDDING_MODEL,
+            "embedding_dimension": 2,
+        },
+    )
+    assert gemini_result["failure_reason"] == "ambiguous_embedding_response"
+    assert gemini_result["failure_scope"] == "item"
+
+
+def test_gemini_client_uses_finite_transport_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    from google import genai
+
+    calls: list[dict[str, object]] = []
+    monkeypatch.setattr(genai, "Client", lambda **kwargs: calls.append(kwargs) or object())
+    _get_gemini_client.cache_clear()
+    try:
+        _get_gemini_client("test-key", 3750)
+    finally:
+        _get_gemini_client.cache_clear()
+
+    assert calls[0]["http_options"].timeout == 3750
+
+
+def test_timed_out_provider_releases_bounded_executor_capacity(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from fitcv import embeddings as embeddings_module
+
+    executor = ThreadPoolExecutor(max_workers=1)
+    monkeypatch.setattr(embeddings_module, "_EMBEDDING_EXECUTOR", executor)
+    monkeypatch.setattr(embeddings_module, "_EMBEDDING_CAPACITY", threading.BoundedSemaphore(1))
+
+    def timed_out_transport() -> None:
+        time.sleep(0.02)
+        raise TimeoutError("transport timeout")
+
+    try:
+        with pytest.raises(TimeoutError):
+            embeddings_module._run_bounded_embedding_call(
+                timed_out_transport,
+                deadline=time.monotonic() + 1.0,
+                cancellation_signal=None,
+            )
+        assert embeddings_module._run_bounded_embedding_call(
+            lambda: "capacity-restored",
+            deadline=time.monotonic() + 1.0,
+            cancellation_signal=None,
+        ) == "capacity-restored"
+    finally:
+        executor.shutdown(wait=True)
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (RuntimeError("GEMINI_API_KEY is required"), ("credential_error", "backend")),
+        (RuntimeError("model not found"), ("configuration_error", "backend")),
+        (TimeoutError("request timeout"), ("timeout", "request")),
+        (ConnectionError("connection reset"), ("connection_error", "request")),
+        (RuntimeError("rate limit exceeded"), ("rate_limited", "request")),
+        (RuntimeError("unknown provider response"), ("provider_failure", "request")),
+    ],
+)
+def test_embedding_failure_taxonomy(error: Exception, expected: tuple[str, str]) -> None:
+    from fitcv.embeddings import _classify_embedding_error
+
+    assert _classify_embedding_error(error) == expected
+
+
+def test_job_embedding_continues_after_one_transient_request_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    from fitcv.embeddings import embed_and_store_jobs
+
+    monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(tmp_path / "fitcv.sqlite3"))
+    calls = 0
+    config = {
+        "embedding_backend": SENTENCE_TRANSFORMERS_BACKEND,
+        "embedding_model": "test-model",
+        "embedding_dimension": 2,
+        "evidence_retrieval": {"semantic_alignment": {"failure_budget": 3}},
+    }
+
+    def generate(_text: str, runtime_config: dict[str, object]) -> dict[str, object]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {"embedding": None, "failure_scope": "request", "failure_reason": "connection_error"}
+        return {"embedding": [1.0, 0.0], **build_embedding_backend_metadata(runtime_config, configured_model="test-model")}
+
+    monkeypatch.setattr("fitcv.embeddings.generate_embedding_with_metadata", generate)
+    count = embed_and_store_jobs(
+        [
+            {"job_url": "https://example.test/first", "title": "Engineer"},
+            {"job_url": "https://example.test/second", "title": "Analyst"},
+        ],
+        config,
+    )
+
+    assert calls == 2
+    assert count == 1
+
+
+def test_candidate_chunk_stops_after_permanent_credential_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    from fitcv.embeddings import embed_and_store_candidate
+
+    monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(tmp_path / "fitcv.sqlite3"))
+    monkeypatch.setattr(
+        "fitcv.embeddings.build_candidate_chunks",
+        lambda _profile: [
+            {"evidence_id": "ev-1", "source_ref_id": "src-1", "evidence_type": "experience", "chunk_text": "one"},
+            {"evidence_id": "ev-2", "source_ref_id": "src-2", "evidence_type": "experience", "chunk_text": "two"},
+        ],
+    )
+    calls = 0
+
+    def generate(_text: str, _config: dict[str, object]) -> dict[str, object]:
+        nonlocal calls
+        calls += 1
+        return {"embedding": None, "failure_scope": "backend", "failure_reason": "credential_error"}
+
+    monkeypatch.setattr("fitcv.embeddings.generate_embedding_with_metadata", generate)
+    count = embed_and_store_candidate(
+        {"experiences": [{"role": "Engineer"}]},
+        {
+            "embedding_backend": SENTENCE_TRANSFORMERS_BACKEND,
+            "embedding_model": "test-model",
+            "embedding_dimension": 2,
+        },
+    )
+
+    assert count == 0
+    assert calls == 1
 
 
 def test_sentence_transformer_model_token_limit_is_reported_as_input_failure(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -636,7 +868,7 @@ class TestGeminiEmbedding:
         unavailable = generate_embedding_with_metadata("text", config)
         assert unavailable["backend_id"] == GEMINI_EMBEDDING_BACKEND
         assert unavailable["embedding"] is None
-        assert unavailable["failure_reason"] == "provider_failure"
+        assert unavailable["failure_reason"] == "credential_error"
 
         with pytest.raises(RuntimeError, match="embedding unavailable"):
             generate_embedding(
@@ -705,6 +937,31 @@ def test_deterministic_job_embedding_is_reused_on_unchanged_rerun(
     assert embed_and_store_jobs([second_job], {}) == 0
     assert first_job["embedding_reuse_status"] == FRESH_EMBEDDING_STATUS
     assert second_job["embedding_reuse_status"] == REUSED_CACHED_EMBEDDING_STATUS
+
+
+def test_job_embedding_batch_initializes_sqlite_schema_once(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    import fitcv.embeddings as embeddings_module
+
+    monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(tmp_path / "fitcv.sqlite3"))
+    original_ensure = embeddings_module._ensure_sqlite_embedding_tables
+    ensure_calls = 0
+
+    def count_ensure(connection) -> None:
+        nonlocal ensure_calls
+        ensure_calls += 1
+        original_ensure(connection)
+
+    monkeypatch.setattr(embeddings_module, "_ensure_sqlite_embedding_tables", count_ensure)
+    inserted = embeddings_module.embed_and_store_jobs(
+        [{"job_url": "https://example.com/schema-once", "title": "Data Engineer", "required_skills": ["SQL"]}],
+        {},
+    )
+
+    assert inserted == 1
+    assert ensure_calls == 1
 
 
 def test_corrupt_persisted_embedding_is_regenerated(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
@@ -952,3 +1209,169 @@ def test_embed_and_store_jobs_integration(config: dict) -> None:
     jobs = [{"job_url": "http://test.url", "title": "DE", "required_skills": ["SQL"], "responsibilities": [], "seniority": "mid", "job_family": "data_engineering"}]
     count = embed_and_store_jobs(jobs, config)
     assert count == 1
+
+
+def _load_semantic_benchmark_module():
+    import importlib.util
+    from pathlib import Path
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "benchmarks" / "benchmark_semantic_embedding_retrieval.py"
+    spec = importlib.util.spec_from_file_location("benchmark_semantic_embedding_retrieval", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_benchmark_progress_reporter_throttles_and_flushes() -> None:
+    import io
+
+    bench = _load_semantic_benchmark_module()
+    now = 100.0
+
+    class TrackingBuffer(io.StringIO):
+        def __init__(self) -> None:
+            super().__init__()
+            self.flush_calls = 0
+
+        def flush(self) -> None:
+            self.flush_calls += 1
+            super().flush()
+
+    buffer = TrackingBuffer()
+    reporter = bench.ProgressReporter(buffer, min_interval_seconds=0.5, clock=lambda: now)
+
+    assert reporter.emit("phase_a", "forced start", force=True) is True
+    assert reporter.emit("phase_a", "suppressed", force=False) is False
+    now += 0.2
+    assert reporter.emit("phase_a", "still throttled", force=False) is False
+    now += 0.4
+    assert reporter.emit("phase_a", "after interval", force=False) is True
+
+    lines = buffer.getvalue().splitlines()
+    assert len(lines) == 2
+    assert buffer.flush_calls == 2
+    assert "forced start" in lines[0]
+    assert "after interval" in lines[1]
+
+
+def test_benchmark_active_shortlisting_reports_cold_warm_and_unavailable_metrics() -> None:
+    bench = _load_semantic_benchmark_module()
+    report = bench.run_benchmark(
+        mode="shortlist",
+        provider_mode="controlled",
+        progress_interval_seconds=0.0,
+    )
+
+    assert report["schema_version"] == "semantic_embedding_retrieval_benchmark_v2"
+    assert "synthetic_model_smoke" not in report
+    shortlist = report["shortlisting_active_path"]
+    assert shortlist["label"] == "bounded_active_shortlisting_verification"
+    assert shortlist["fixture"]["non_sensitive"] is True
+    assert shortlist["provider_source"] == "controlled_deterministic_semantic"
+
+    cold = shortlist["conditions"]["provider_available_cold"]
+    warm = shortlist["conditions"]["provider_available_warm"]
+    unavailable = shortlist["conditions"]["provider_unavailable"]
+
+    for condition in (cold, warm, unavailable):
+        assert condition["end_to_end_latency_ms"] >= 0.0
+        assert condition["cold_start_ms"] >= 0.0
+        assert condition["time_to_first_job_retrieval_ms"] is not None
+        assert condition["time_to_first_assessment_ms"] is not None
+        assert condition["token_count_calls"]["total"] >= 1
+        assert condition["embedding_calls"]["generate_with_metadata"] >= 1
+        assert condition["retrieval_and_admission"]["strong_fit_recall"] == 1.0
+        assert condition["factual_support_regressions"]["regression_count"] == 0
+        assert condition["factual_support_regressions"]["checked_requirements"] > 0
+
+    assert warm["cache_reuse"]["candidate_embedding_reused"] > 0
+    assert warm["embedding_calls"]["provider_encode_or_api"] < cold["embedding_calls"]["provider_encode_or_api"]
+    assert unavailable["semantic_alignment_summary"]["backend_failed"] is True
+    assert unavailable["semantic_alignment_summary"]["disabled_jobs"] == shortlist["fixture"]["job_count"]
+    assert "embedding_backend_unavailable" in unavailable["semantic_alignment_summary"]["disabled_reasons"]
+    batching = shortlist["synchronous_batching_measurement"]
+    assert batching["available"] is True
+    assert batching["fixture_input_count"] == shortlist["fixture"]["job_count"]
+    assert batching["response_cardinality_valid"] is True
+    assert batching["adopted"] is False
+    incremental = shortlist["incremental_assessment_measurement"]
+    assert incremental["first_assessment_latency_ms"] is not None
+    assert incremental["full_shortlisting_latency_ms"] >= incremental["first_assessment_latency_ms"]
+    assert incremental["scheduler_transition_experiment"] == "not_run"
+    profile = shortlist["retrieval_hot_path_profile"]
+    assert profile["normalization"]["calls"] > 0
+    assert profile["exact_cosine"]["calls"] > 0
+    assert profile["pareto_admission"]["pool_size"] > 0
+    assert profile["sqlite_schema_and_cleanup"]["repeat_call_count"] > 0
+    assert profile["representative_database_profile_available"] is False
+    # Descriptive evidence only: no runtime pass/fail gates.
+    assert "gates" not in report
+    assert "passed" not in report
+
+
+def test_benchmark_auto_mode_reports_unavailable_real_model_and_runs_shortlisting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    from fitcv import embeddings as embeddings_module
+
+    bench = _load_semantic_benchmark_module()
+
+    def missing_model(_model: str, _revision: str | None) -> object:
+        raise ModuleNotFoundError("No module named 'torch'")
+
+    monkeypatch.setattr(embeddings_module, "_load_sentence_transformer_model", missing_model)
+    stderr_buf = io.StringIO()
+    report = bench.run_benchmark(
+        mode="all",
+        provider_mode="auto",
+        progress_interval_seconds=0.0,
+        progress_stream=stderr_buf,
+    )
+
+    smoke = report["synthetic_model_smoke"]
+    assert smoke["label"] == "synthetic_model_smoke_test"
+    assert smoke["available"] is False
+    assert smoke["failure_reason"] == "local_model_unavailable"
+    assert "cold_start_ms" in smoke
+
+    shortlist = report["shortlisting_active_path"]
+    assert shortlist["provider_source"] == "controlled_deterministic_semantic"
+    assert shortlist["conditions"]["provider_available_cold"]["retrieval_and_admission"]["strong_fit_recall"] == 1.0
+    assert "[benchmark-progress]" in stderr_buf.getvalue()
+
+
+def test_benchmark_subprocess_streams_progress_before_exit_with_valid_json_stdout(tmp_path) -> None:
+    import json
+
+    bench = _load_semantic_benchmark_module()
+    output_file = tmp_path / "benchmark-report.json"
+    observed_while_running: list[str] = []
+
+    result = bench.run_benchmark_subprocess(
+        [
+            "--mode",
+            "shortlist",
+            "--provider-mode",
+            "controlled",
+            "--progress-interval-seconds",
+            "0.02",
+            "--simulated-step-delay-ms",
+            "12",
+            "--output",
+            str(output_file),
+        ],
+        on_progress=observed_while_running.append,
+        timeout_seconds=30.0,
+    )
+
+    assert result["returncode"] == 0
+    assert result["progress_lines_observed_before_exit"] >= 1
+    assert any("[benchmark-progress]" in line for line in observed_while_running)
+    report = result["report"]
+    assert isinstance(report, dict)
+    assert report["schema_version"] == "semantic_embedding_retrieval_benchmark_v2"
+    assert report["shortlisting_active_path"]["conditions"]["provider_available_warm"]["cache_reuse"]["candidate_embedding_reused"] > 0
+    assert output_file.exists()
+    assert json.loads(output_file.read_text(encoding="utf-8"))["schema_version"] == report["schema_version"]
