@@ -7218,6 +7218,57 @@ def test_pipeline_settings_rejects_invalid_max_rounds() -> None:
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "validation_failed"
 
+
+def test_pipeline_settings_rejects_incompatible_embedding_before_persisting() -> None:
+    client = TestClient(_app())
+    response = client.patch(
+        "/settings/pipeline",
+        json={
+            "changes": {
+                "evidence_retrieval.semantic_alignment.embedding_backend": "google_gemini",
+                "evidence_retrieval.semantic_alignment.model": "gemini-embedding-001",
+                "evidence_retrieval.semantic_alignment.embedding_dimension": 384,
+            }
+        },
+    )
+
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "validation_failed"
+    assert "embedding mode/backend/model/dimension" in response.json()["error"]["message"]
+    persisted = client.get("/settings/pipeline").json()["data"]["values"]
+    assert persisted["evidence_retrieval.semantic_alignment.embedding_dimension"] == 768
+
+
+def test_pipeline_settings_can_save_canonical_embedding_model() -> None:
+    response = TestClient(_app()).patch(
+        "/settings/pipeline",
+        json={
+            "changes": {
+                "evidence_retrieval.semantic_alignment.embedding_backend": "sentence_transformers",
+                "evidence_retrieval.semantic_alignment.model": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+                "evidence_retrieval.semantic_alignment.embedding_dimension": 384,
+            }
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["data"]["values"]["evidence_retrieval.semantic_alignment.model"] == (
+        "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+    )
+
+
+def test_pipeline_settings_includes_credential_safe_embedding_readiness(monkeypatch) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "configured-secret-value")
+    response = TestClient(_app()).get("/settings/pipeline")
+
+    assert response.status_code == 200
+    payload = response.json()["data"]["embedding_readiness"]
+    assert payload["mode"] == "online"
+    assert payload["credential_configured"] is True
+    assert payload["credential_verified"] is False
+    assert payload["ready"] is False
+    assert "configured-secret-value" not in response.text
+
 def test_patch_pipeline_settings_rejects_excluded_key() -> None:
     resp = TestClient(_app()).patch(
         "/settings/pipeline",

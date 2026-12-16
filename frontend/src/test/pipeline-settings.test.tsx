@@ -13,6 +13,19 @@ import {
   validatePipelineSettingField,
 } from "../features/pipeline-settings/pipeline-settings-dialog";
 import { buildFallbackDefaults } from "../features/pipeline-settings/sections-def";
+import {
+  SEMANTIC_ALIGNMENT_BACKEND_KEY,
+  SEMANTIC_ALIGNMENT_DIMENSION_KEY,
+  SEMANTIC_ALIGNMENT_ENABLED_KEY,
+  SEMANTIC_ALIGNMENT_MODEL_KEY,
+  applyEmbeddingModeChange,
+  applyEmbeddingModelChange,
+  deriveSemanticReadinessView,
+  extractSemanticSchemaCapabilities,
+  getCompatibleDimensionsForModel,
+  getCompatibleModelsForMode,
+  validateSemanticEmbeddingCombination,
+} from "../features/pipeline-settings/semantic-embedding";
 import { PipelineSettingsPage } from "../features/pipeline-settings/route";
 import { OverviewPage } from "../app/overview-route";
 import { discoverFeatureRoutes, matchRoute } from "../app/route-registry";
@@ -939,6 +952,266 @@ describe("Pipeline Settings Dialog & Feature Suite", () => {
       expect(disabledDraft["evidence_retrieval.semantic_alignment.channel_pool_size"]).toBe(4);
       expect(disabledDraft["evidence_retrieval.semantic_alignment.required_skill_lexical_weight"]).toBe(0.7);
       expect(disabledDraft["evidence_retrieval.semantic_alignment.model"]).toBe("gemini-embedding-001");
+    });
+
+    it("renders Embedding Contract & Readiness panel and keeps readonly model safe under current backend schema", () => {
+      const currentBackendSchema = {
+        pages: [
+          {
+            id: "shortlisting",
+            sections: [
+              {
+                title: "Semantic Alignment",
+                rows: [
+                  { key: SEMANTIC_ALIGNMENT_ENABLED_KEY, kind: "direct", type: "bool" },
+                  {
+                    key: SEMANTIC_ALIGNMENT_MODEL_KEY,
+                    kind: "readonly",
+                    type: "str",
+                    options: ["gemini-embedding-001"],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      };
+
+      const capabilities = extractSemanticSchemaCapabilities(currentBackendSchema);
+      expect(capabilities.modeEditable).toBe(false);
+      expect(capabilities.modelEditable).toBe(false);
+      expect(capabilities.dimensionEditable).toBe(false);
+      expect(capabilities.editableKeys).toEqual([]);
+
+      const markup = renderToStaticMarkup(
+        React.createElement(PipelineSettingsDialog, {
+          open: true,
+          onClose: () => {},
+          initialSection: "shortlisting",
+        })
+      );
+
+      expect(markup).toContain("Embedding Contract &amp; Readiness");
+      expect(markup).toContain("Online (Google Gemini)");
+      expect(markup).toContain("google_gemini");
+      expect(markup).toContain("gemini-embedding-001");
+      expect(markup).toContain("768");
+      expect(markup).toContain("Online · Readiness Unverified");
+      expect(markup).toContain("secret API key values are never fetched or rendered");
+      expect(markup).toContain("lexical retrieval without blocking independent jobs");
+      expect(markup).toContain("currently read-only in the pipeline settings API schema");
+      // Secret safety: no API key input or credential value rendered
+      expect(markup).not.toContain('type="password"');
+      expect(markup).not.toContain("GEMINI_API_KEY");
+    });
+
+    it("unlocks compatible online/offline mode, model, and dimension choices when schema marks them editable", () => {
+      const editableBackendSchema = {
+        pages: [
+          {
+            id: "shortlisting",
+            sections: [
+              {
+                title: "Semantic Alignment",
+                rows: [
+                  {
+                    key: SEMANTIC_ALIGNMENT_BACKEND_KEY,
+                    kind: "direct",
+                    type: "str",
+                    options: ["google_gemini", "sentence_transformers"],
+                  },
+                  {
+                    key: SEMANTIC_ALIGNMENT_MODEL_KEY,
+                    kind: "direct",
+                    type: "str",
+                    options: [
+                      "gemini-embedding-001",
+                      "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+                    ],
+                  },
+                  {
+                    key: SEMANTIC_ALIGNMENT_DIMENSION_KEY,
+                    kind: "direct",
+                    type: "int",
+                    options: [768, 384],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      };
+
+      const capabilities = extractSemanticSchemaCapabilities(editableBackendSchema);
+      expect(capabilities.modeEditable).toBe(true);
+      expect(capabilities.modelEditable).toBe(true);
+      expect(capabilities.dimensionEditable).toBe(true);
+      expect(capabilities.editableKeys).toEqual([
+        SEMANTIC_ALIGNMENT_BACKEND_KEY,
+        SEMANTIC_ALIGNMENT_MODEL_KEY,
+        SEMANTIC_ALIGNMENT_DIMENSION_KEY,
+      ]);
+
+      expect(getCompatibleModelsForMode("online", capabilities.modelOptions).map((m) => m.model)).toEqual([
+        "gemini-embedding-001",
+      ]);
+      expect(getCompatibleModelsForMode("offline", capabilities.modelOptions).map((m) => m.model)).toEqual([
+        "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+      ]);
+      expect(getCompatibleDimensionsForModel("gemini-embedding-001", capabilities.dimensionOptions)).toEqual([
+        768,
+      ]);
+      expect(
+        getCompatibleDimensionsForModel(
+          "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+          capabilities.dimensionOptions
+        )
+      ).toEqual([384]);
+
+      const base = {
+        ...buildFallbackDefaults(),
+        [SEMANTIC_ALIGNMENT_BACKEND_KEY]: "google_gemini",
+        [SEMANTIC_ALIGNMENT_MODEL_KEY]: "gemini-embedding-001",
+        [SEMANTIC_ALIGNMENT_DIMENSION_KEY]: 768,
+      };
+      const offlineDraft = applyEmbeddingModeChange(base, "offline", capabilities);
+      expect(offlineDraft[SEMANTIC_ALIGNMENT_BACKEND_KEY]).toBe("sentence_transformers");
+      expect(offlineDraft[SEMANTIC_ALIGNMENT_MODEL_KEY]).toBe(
+        "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+      );
+      expect(offlineDraft[SEMANTIC_ALIGNMENT_DIMENSION_KEY]).toBe(384);
+      expect(validateSemanticEmbeddingCombination(offlineDraft, capabilities)).toBeNull();
+
+      const dirty = getDirtyChanges(base, offlineDraft, capabilities.editableKeys);
+      expect(dirty).toEqual({
+        [SEMANTIC_ALIGNMENT_BACKEND_KEY]: "sentence_transformers",
+        [SEMANTIC_ALIGNMENT_MODEL_KEY]: "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+        [SEMANTIC_ALIGNMENT_DIMENSION_KEY]: 384,
+      });
+      expect(Object.keys(dirty).every((key) => key.startsWith("evidence_retrieval.semantic_alignment."))).toBe(true);
+
+      const switchedBack = applyEmbeddingModelChange(offlineDraft, "gemini-embedding-001", capabilities);
+      expect(switchedBack[SEMANTIC_ALIGNMENT_BACKEND_KEY]).toBe("google_gemini");
+      expect(switchedBack[SEMANTIC_ALIGNMENT_DIMENSION_KEY]).toBe(768);
+
+      const badCombo = {
+        ...base,
+        [SEMANTIC_ALIGNMENT_BACKEND_KEY]: "google_gemini",
+        [SEMANTIC_ALIGNMENT_MODEL_KEY]: "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+        [SEMANTIC_ALIGNMENT_DIMENSION_KEY]: 768,
+      };
+      expect(validateSemanticEmbeddingCombination(badCombo, capabilities)).toContain("incompatible");
+
+      const badDim = {
+        ...base,
+        [SEMANTIC_ALIGNMENT_DIMENSION_KEY]: 384,
+      };
+      expect(validateSemanticEmbeddingCombination(badDim, capabilities)).toContain("unsupported");
+    });
+
+    it("distinguishes configured vs verified readiness, offline local-only scope, and lexical degradation without exposing secrets", () => {
+      const capabilities = extractSemanticSchemaCapabilities(undefined);
+      const base = buildFallbackDefaults();
+
+      const disabledView = deriveSemanticReadinessView({
+        values: { ...base, [SEMANTIC_ALIGNMENT_ENABLED_KEY]: false },
+        capabilities,
+      });
+      expect(disabledView.badgeStatus).toBe("neutral");
+      expect(disabledView.badgeLabel).toBe("Disabled · Lexical Only");
+      expect(disabledView.readinessSummary).toContain("not required");
+
+      const configuredUnverified = deriveSemanticReadinessView({
+        values: base,
+        serverData: {
+          embedding_readiness: {
+            credential_configured: true,
+            credential_verified: false,
+            api_key_secret_should_never_appear: "super-secret-token-123",
+          },
+        },
+        capabilities,
+      });
+      expect(configuredUnverified.badgeStatus).toBe("info");
+      expect(configuredUnverified.badgeLabel).toBe("Online · Configured (Unverified)");
+      expect(configuredUnverified.credentialSummary).toContain("configured");
+      expect(JSON.stringify(configuredUnverified)).not.toContain("super-secret-token-123");
+
+      const missingCred = deriveSemanticReadinessView({
+        values: base,
+        serverData: {
+          embedding_readiness: {
+            credential_configured: false,
+            credential_verified: false,
+          },
+        },
+        capabilities,
+      });
+      expect(missingCred.badgeStatus).toBe("warn");
+      expect(missingCred.badgeLabel).toBe("Online · Credential Not Configured");
+      expect(missingCred.readinessSummary).toContain("lexical retrieval");
+
+      const offlineValues = {
+        ...base,
+        [SEMANTIC_ALIGNMENT_BACKEND_KEY]: "sentence_transformers",
+        [SEMANTIC_ALIGNMENT_MODEL_KEY]: "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+        [SEMANTIC_ALIGNMENT_DIMENSION_KEY]: 384,
+      };
+      const offlineMissingFiles = deriveSemanticReadinessView({
+        values: offlineValues,
+        serverData: {
+          embedding_readiness: {
+            local_files_available: false,
+            model_loading_verified: false,
+          },
+        },
+        capabilities,
+      });
+      expect(offlineMissingFiles.badgeStatus).toBe("warn");
+      expect(offlineMissingFiles.badgeLabel).toBe("Offline · Local Files Missing");
+      expect(offlineMissingFiles.readinessSummary).toContain("will not download models");
+      expect(offlineMissingFiles.offlineScopeNotice).toContain("Applies to semantic embeddings only");
+      expect(offlineMissingFiles.offlineScopeNotice).toContain("Other pipeline stages");
+
+      const offlinePresentUnverified = deriveSemanticReadinessView({
+        values: offlineValues,
+        serverData: {
+          embedding_readiness: {
+            local_files_available: true,
+            model_loading_verified: false,
+          },
+        },
+        capabilities,
+      });
+      expect(offlinePresentUnverified.badgeStatus).toBe("info");
+      expect(offlinePresentUnverified.badgeLabel).toBe("Offline · Files Present (Loading Unverified)");
+
+      const inheritedInvalid = deriveSemanticReadinessView({
+        values: base,
+        serverData: {
+          validation_errors: ["Legacy embedding dimension 512 is unsupported."],
+        },
+        capabilities,
+      });
+      expect(inheritedInvalid.badgeStatus).toBe("warn");
+      expect(inheritedInvalid.badgeLabel).toBe("Incompatible · Lexical Fallback");
+      expect(inheritedInvalid.inheritedValidationErrors).toEqual([
+        "Legacy embedding dimension 512 is unsupported.",
+      ]);
+
+      // Under current readonly backend schema, changing channel_pool_size never submits readonly/unowned keys
+      const poolEdited = {
+        ...base,
+        "evidence_retrieval.semantic_alignment.channel_pool_size": 8,
+        [SEMANTIC_ALIGNMENT_MODEL_KEY]: "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+        [SEMANTIC_ALIGNMENT_BACKEND_KEY]: "sentence_transformers",
+        [SEMANTIC_ALIGNMENT_DIMENSION_KEY]: 384,
+      };
+      const readonlyDirty = getDirtyChanges(base, poolEdited, capabilities.editableKeys);
+      expect(readonlyDirty).toEqual({
+        "evidence_retrieval.semantic_alignment.channel_pool_size": 8,
+      });
+      expect(readonlyDirty).not.toHaveProperty("cv_analysis.semantic_alignment.channel_pool_size");
     });
   });
 

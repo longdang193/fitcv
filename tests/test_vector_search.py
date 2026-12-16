@@ -20,6 +20,12 @@ from fitcv.vector_search import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _stub_embedding_token_counting(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("fitcv.embeddings._count_gemini_input_tokens", lambda text, _model: len(text.split()))
+    monkeypatch.setattr("fitcv.embeddings._local_model_token_info", lambda text, _model, _revision: (len(text.split()), 128))
+
+
 _CANDIDATE_QUERY_RECORD_KEYS = {
     "text",
     "components",
@@ -458,7 +464,9 @@ def test_fallback_candidate_query_is_not_reused_after_backend_recovery(
         second = resolve_candidate_query_embedding(profile, config)
 
     requested_contract = build_candidate_query_embedding_contract_fingerprint(config)["fingerprint"]
-    assert first["candidate_query_contract_fingerprint"] != requested_contract
+    assert first["candidate_query_contract_fingerprint"] == requested_contract
+    assert first["embedding"] == []
+    assert first["candidate_query_reuse_status"] == "embedding_unavailable"
     assert second["candidate_query_contract_fingerprint"] == requested_contract
     assert second["candidate_query_reuse_status"] == "fresh_query_embedding"
     assert second["embedding_backend_id"] == "sentence_transformers"

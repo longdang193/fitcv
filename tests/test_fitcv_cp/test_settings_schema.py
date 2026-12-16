@@ -279,6 +279,8 @@ def test_schema_tracks_editable_keys_separately_from_metadata_only() -> None:
     assert "cv_generation_model" in editable_keys
     assert "cv_preset" not in editable_keys
     assert "evidence_retrieval.semantic_alignment.model" not in editable_keys
+    assert "evidence_retrieval.semantic_alignment.embedding_backend" in editable_keys
+    assert "evidence_retrieval.semantic_alignment.embedding_dimension" in editable_keys
     assert "ranking_policy.structured_factor_weights.must_have_match" not in editable_keys
     assert "ranking_policy.declared_preference_component_weights.domain" not in editable_keys
 
@@ -425,7 +427,6 @@ def test_agentic_settings_section_ownership_is_explicit() -> None:
         "synonym_management.auto_accept_ai_action_enabled",
     ]
     assert AGENTIC_SETTINGS_SECTIONS["agentic-advanced"] == [
-        "evidence_retrieval.semantic_alignment.model",
         "evidence_retrieval.semantic_alignment.required_skill_lexical_weight",
         "evidence_retrieval.semantic_alignment.required_skill_semantic_weight",
         "evidence_retrieval.semantic_alignment.role_lexical_weight",
@@ -679,7 +680,9 @@ def test_pipeline_projection_marks_editable_readonly_and_hidden_rows() -> None:
     assert rows["evidence_retrieval.semantic_alignment.enabled"]["kind"] == "direct"
     assert rows["evidence_retrieval.experience_evidence_mode"]["kind"] == "direct"
     assert rows["evidence_retrieval.experience_evidence_mode"]["default"] == "full"
-    assert rows["evidence_retrieval.semantic_alignment.model"]["kind"] == "readonly"
+    assert rows["evidence_retrieval.semantic_alignment.model"]["kind"] == "direct"
+    assert rows["evidence_retrieval.semantic_alignment.embedding_backend"]["kind"] == "direct"
+    assert rows["evidence_retrieval.semantic_alignment.embedding_dimension"]["kind"] == "direct"
     assert rows["evidence_retrieval.semantic_alignment.channel_pool_size"]["kind"] == "direct"
     assert rows["pipeline.ranking_request_max_chars"]["default"] == 25_000
     assert "cv_generation_model" not in rows
@@ -1943,7 +1946,9 @@ def test_evidence_retrieval_canonical_keys_and_shared_shortlisting_projection() 
     canonical_keys = {
         "evidence_retrieval.experience_evidence_mode",
         "evidence_retrieval.semantic_alignment.enabled",
+        "evidence_retrieval.semantic_alignment.embedding_backend",
         "evidence_retrieval.semantic_alignment.model",
+        "evidence_retrieval.semantic_alignment.embedding_dimension",
         "evidence_retrieval.semantic_alignment.channel_pool_size",
         "evidence_retrieval.semantic_alignment.required_skill_lexical_weight",
         "evidence_retrieval.semantic_alignment.required_skill_semantic_weight",
@@ -1971,7 +1976,7 @@ def test_evidence_retrieval_canonical_keys_and_shared_shortlisting_projection() 
     }
     assert canonical_keys <= shortlisting_keys
     model_row = next(row for row in shortlisting_rows if row.get("key") == "evidence_retrieval.semantic_alignment.model")
-    assert model_row["kind"] == "readonly"
+    assert model_row["kind"] == "direct"
     assert any(row.get("key") == "evidence_retrieval.semantic_alignment.channel_pool_size" for row in shortlisting_rows)
 
     cv_gen_keys = {
@@ -1981,6 +1986,104 @@ def test_evidence_retrieval_canonical_keys_and_shared_shortlisting_projection() 
         for key in ([row["key"]] if row.get("key") else row.get("keys", []))
     }
     assert not any(key.startswith("evidence_retrieval.") or key.startswith("cv_analysis.") for key in cv_gen_keys)
+
+
+@pytest.mark.parametrize(
+    ("backend", "model", "dimension"),
+    [
+        ("google_gemini", "gemini-embedding-001", 768),
+        (
+            "sentence_transformers",
+            "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+            384,
+        ),
+    ],
+)
+def test_pipeline_settings_accept_supported_embedding_combinations(
+    backend: str, model: str, dimension: int
+) -> None:
+    effective = merge_and_validate_settings(
+        {
+            "evidence_retrieval.semantic_alignment.embedding_backend": backend,
+            "evidence_retrieval.semantic_alignment.model": model,
+            "evidence_retrieval.semantic_alignment.embedding_dimension": dimension,
+        }
+    )
+
+    assert effective["evidence_retrieval.semantic_alignment.embedding_backend"] == backend
+    assert effective["evidence_retrieval.semantic_alignment.model"] == model
+    assert effective["evidence_retrieval.semantic_alignment.embedding_dimension"] == dimension
+
+
+@pytest.mark.parametrize(
+    ("backend", "model", "dimension"),
+    [
+        ("google_gemini", "gemini-embedding-001", 384),
+        (
+            "google_gemini",
+            "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+            384,
+        ),
+        ("sentence_transformers", "gemini-embedding-001", 768),
+        ("unknown_backend", "gemini-embedding-001", 768),
+    ],
+)
+def test_pipeline_settings_reject_incompatible_embedding_combinations(
+    backend: str, model: str, dimension: int
+) -> None:
+    with pytest.raises(
+        ValidationError,
+        match="embedding_backend must be one of|Unsupported embedding mode/backend/model/dimension",
+    ):
+        merge_and_validate_settings(
+            {
+                "evidence_retrieval.semantic_alignment.embedding_backend": backend,
+                "evidence_retrieval.semantic_alignment.model": model,
+                "evidence_retrieval.semantic_alignment.embedding_dimension": dimension,
+            }
+        )
+
+
+def test_pipeline_settings_keep_legacy_model_alias_and_canonical_precedence() -> None:
+    effective = merge_and_validate_settings(
+        {
+            "evidence_retrieval.semantic_alignment.embedding_backend": "sentence_transformers",
+            "evidence_retrieval.semantic_alignment.model": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+            "cv_analysis.semantic_alignment.model": "gemini-embedding-001",
+            "evidence_retrieval.semantic_alignment.embedding_dimension": 384,
+        }
+    )
+    assert effective["evidence_retrieval.semantic_alignment.model"] == (
+        "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+    )
+
+
+def test_inherited_incompatible_embedding_settings_do_not_block_independent_settings() -> None:
+    effective = merge_and_validate_settings(
+        {"pipeline.final_top_n": 9},
+        current_settings={
+            "evidence_retrieval.semantic_alignment.embedding_backend": "google_gemini",
+            "evidence_retrieval.semantic_alignment.model": "gemini-embedding-001",
+            "evidence_retrieval.semantic_alignment.embedding_dimension": 384,
+        },
+    )
+
+    assert effective["pipeline.final_top_n"] == 9
+    assert effective["evidence_retrieval.semantic_alignment.embedding_dimension"] == 384
+
+
+def test_inherited_legacy_embedding_model_remains_readable_while_other_settings_change() -> None:
+    effective = merge_and_validate_settings(
+        {"pipeline.final_top_n": 9},
+        current_settings={
+            "evidence_retrieval.semantic_alignment.embedding_backend": "google_gemini",
+            "evidence_retrieval.semantic_alignment.model": "retired-embedding-model",
+            "evidence_retrieval.semantic_alignment.embedding_dimension": 768,
+        },
+    )
+
+    assert effective["pipeline.final_top_n"] == 9
+    assert effective["evidence_retrieval.semantic_alignment.model"] == "retired-embedding-model"
 
 
 def test_ranking_projection_hides_preference_fit_and_keeps_factor_weights_readonly() -> None:

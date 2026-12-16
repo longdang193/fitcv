@@ -1,0 +1,348 @@
+{
+  "schema_version": "fitcv_live_semantic_embedding_probe_v1",
+  "created_at": "2026-12-16T13:48:09.558597+00:00",
+  "runtime": {
+    "control_plane_config": "config/runtime/control_plane.yaml",
+    "sqlite_mode_enabled": true,
+    "data_backend": "sqlite",
+    "embedding_backend": "google_gemini",
+    "embedding_model": "gemini-embedding-001",
+    "embedding_dimension": 768,
+    "semantic_alignment_enabled": true,
+    "api_key_value_recorded": false
+  },
+  "inputs": {
+    "candidate_profile_file": "data/candidate_profile.private.2026-11-06.v5.yaml",
+    "job_data_file": "data/jobs.2026-11-28-21.test.json",
+    "available_job_entries": 55,
+    "job_entries_processed": 30,
+    "candidate_or_job_text_persisted": false
+  },
+  "provider_requests": {
+    "gemini_token_count_requests": 31,
+    "gemini_embedding_requests": 31,
+    "total": 62
+  },
+  "summary": {
+    "profile_embedding_available": true,
+    "profile_failure_reason": null,
+    "semantic_jobs": 30,
+    "lexical_fallback_jobs": 0,
+    "input_limit_fallback_jobs": 0,
+    "top_5_job_entry_indices": [
+      26,
+      1,
+      28,
+      14,
+      15
+    ],
+    "mean_similarity_top_5": 0.568868,
+    "latency_ms": {
+      "total": 12358.604,
+      "mean_request": 398.433,
+      "p95_request": 348.033
+    }
+  },
+  "jobs": [
+    {
+      "index": 1,
+      "status": "semantic",
+      "embedding_available": true,
+      "token_count": 398,
+      "model_token_limit": 2048,
+      "failure_reason": null,
+      "similarity": 0.563742,
+      "latency_ms": 298.884
+    },
+    {
+      "index": 2,
+      "status": "semantic",
+      "embedding_available": true,
+      "token_count": 433,
+      "model_token_limit": 2048,
+      "failure_reason": null,
+      "similarity": 0.461768,
+      "latency_ms": 343.269
+    },
+    {
+      "index": 3,
+      "status": "semantic",
+      "embedding_available": true,
+      "token_count": 1056,
+      "model_token_limit": 2048,
+      "failure_reason": null,
+      "similarity": 0.496811,
+      "latency_ms": 346.551
+    },
+    {
+      "index": 4,
+      "status": "semantic",
+      "embedding_available": true,
+      "token_count": 702,
+      "model_token_limit": 2048,
+      "failure_reason": null,
+      "similarity": 0.48552,
+      "latency_ms": 324.264
+    },
+    {
+      "index": 5,
+      "status": "semantic",
+      "embedding_available": true,
+      "token_count": 723,
+      "model_token_limit": 2048,
+      "failure_reason": null,
+      "similarity": 0.503479,
+      "latency_ms": 303.483
+    },
+    {
+      "index": 6,
+      "status": "semantic",
+      "embedding_available": true,
+      "token_count": 626,
+      "model_token_limit": 2048,
+      "failure_reason": null,
+      "similarity": 0.532125,
+      "latency_ms": 318.393
+    },
+    {
+      "index": 7,
+      "status": "semantic",
+      "embedding_available": true,
+      "token_count": 719,
+      "model_token_limit": 2048,
+      "failure_reason": null,
+      "similarity": 0.540486,
+      "latency_ms": 307.843
+    },
+    {
+      "index": 8,
+      "status": "semantic",
+      "embedding_available": true,
+      "token_count": 924,
+      "model_token_limit": 2048,
+      "failure_reason": null,
+      "similarity": 0.522198,
+      "latency_ms": 316.753
+    },
+    {
+      "index": 9,
+      "status": "semantic",
+      "embedding_available": true,
+      "token_count": 777,
+      "model_token_limit": 2048,
+      "failure_reason": null,
+      "similarity": 0.496067,
+      "latency_ms": 348.033
+    },
+    {
+      "index": 10,
+      "status": "semantic",
+      "embedding_available": true,
+      "token_count": 946,
+      "model_token_limit": 2048,
+      "failure_reason": null,
+      "similarity": 0.545035,
+      "latency_ms": 308.15
+    },
+    {
+      "index": 11,
+      "status": "semantic",
+      "embedding_available": true,
+      "token_count": 1171,
+      "model_token_limit": 2048,
+      "failure_reason": null,
+      "similarity": 0.524811,
+      "latency_ms": 336.73
+    },
+    {
+      "index": 12,
+      "status": "semantic",
+      "embedding_available": true,
+      "token_count": 927,
+      "model_token_limit": 2048,
+      "failure_reason": null,
+      "similarity": 0.522469,
+      "latency_ms": 324.511
+    },
+    {
+      "index": 13,
+      "status": "semantic",
+      "embedding_available": true,
+      "token_count": 104,
+      "model_token_limit": 2048,
+      "failure_reason": null,
+      "similarity": 0.481512,
+      "latency_ms": 257.057
+    },
+    {
+      "index": 14,
+      "status": "semantic",
+      "embedding_available": true,
+      "token_count": 594,
+      "model_token_limit": 2048,
+      "failure_reason": null,
+      "similarity": 0.559459,
+      "latency_ms": 305.045
+    },
+    {
+      "index": 15,
+      "status": "semantic",
+      "embedding_available": true,
+      "token_count": 712,
+      "model_token_limit": 2048,
+      "failure_reason": null,
+      "similarity": 0.556309,
+      "latency_ms": 297.059
+    },
+    {
+      "index": 16,
+      "status": "semantic",
+      "embedding_available": true,
+      "token_count": 874,
+      "model_token_limit": 2048,
+      "failure_reason": null,
+      "similarity": 0.552617,
+      "latency_ms": 329.864
+    },
+    {
+      "index": 17,
+      "status": "semantic",
+      "embedding_available": true,
+      "token_count": 558,
+      "model_token_limit": 2048,
+      "failure_reason": null,
+      "similarity": 0.552034,
+      "latency_ms": 266.063
+    },
+    {
+      "index": 18,
+      "status": "semantic",
+      "embedding_available": true,
+      "token_count": 539,
+      "model_token_limit": 2048,
+      "failure_reason": null,
+      "similarity": 0.529096,
+      "latency_ms": 305.421
+    },
+    {
+      "index": 19,
+      "status": "semantic",
+      "embedding_available": true,
+      "token_count": 580,
+      "model_token_limit": 2048,
+      "failure_reason": null,
+      "similarity": 0.545085,
+      "latency_ms": 287.166
+    },
+    {
+      "index": 20,
+      "status": "semantic",
+      "embedding_available": true,
+      "token_count": 976,
+      "model_token_limit": 2048,
+      "failure_reason": null,
+      "similarity": 0.553231,
+      "latency_ms": 335.429
+    },
+    {
+      "index": 21,
+      "status": "semantic",
+      "embedding_available": true,
+      "token_count": 471,
+      "model_token_limit": 2048,
+      "failure_reason": null,
+      "similarity": 0.506161,
+      "latency_ms": 300.691
+    },
+    {
+      "index": 22,
+      "status": "semantic",
+      "embedding_available": true,
+      "token_count": 619,
+      "model_token_limit": 2048,
+      "failure_reason": null,
+      "similarity": 0.551927,
+      "latency_ms": 304.66
+    },
+    {
+      "index": 23,
+      "status": "semantic",
+      "embedding_available": true,
+      "token_count": 479,
+      "model_token_limit": 2048,
+      "failure_reason": null,
+      "similarity": 0.533716,
+      "latency_ms": 294.728
+    },
+    {
+      "index": 24,
+      "status": "semantic",
+      "embedding_available": true,
+      "token_count": 545,
+      "model_token_limit": 2048,
+      "failure_reason": null,
+      "similarity": 0.542548,
+      "latency_ms": 300.076
+    },
+    {
+      "index": 25,
+      "status": "semantic",
+      "embedding_available": true,
+      "token_count": 370,
+      "model_token_limit": 2048,
+      "failure_reason": null,
+      "similarity": 0.537076,
+      "latency_ms": 294.441
+    },
+    {
+      "index": 26,
+      "status": "semantic",
+      "embedding_available": true,
+      "token_count": 1046,
+      "model_token_limit": 2048,
+      "failure_reason": null,
+      "similarity": 0.605019,
+      "latency_ms": 316.939
+    },
+    {
+      "index": 27,
+      "status": "semantic",
+      "embedding_available": true,
+      "token_count": 553,
+      "model_token_limit": 2048,
+      "failure_reason": null,
+      "similarity": 0.537027,
+      "latency_ms": 304.593
+    },
+    {
+      "index": 28,
+      "status": "semantic",
+      "embedding_available": true,
+      "token_count": 422,
+      "model_token_limit": 2048,
+      "failure_reason": null,
+      "similarity": 0.559812,
+      "latency_ms": 295.749
+    },
+    {
+      "index": 29,
+      "status": "semantic",
+      "embedding_available": true,
+      "token_count": 228,
+      "model_token_limit": 2048,
+      "failure_reason": null,
+      "similarity": 0.509867,
+      "latency_ms": 297.163
+    },
+    {
+      "index": 30,
+      "status": "semantic",
+      "embedding_available": true,
+      "token_count": 531,
+      "model_token_limit": 2048,
+      "failure_reason": null,
+      "similarity": 0.535166,
+      "latency_ms": 364.713
+    }
+  ]
+}

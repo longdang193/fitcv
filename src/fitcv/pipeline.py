@@ -5167,6 +5167,10 @@ def run_pipeline(
     """
     if config is None:
         config = load_config(config_path)
+    elif cancellation_check is not None:
+        config = dict(config)
+    if cancellation_check is not None:
+        config["_embedding_cancellation_event"] = cancellation_check
     pipeline_store = PipelineStore(
         load_raw_jobs_fn=load_raw_jobs,
         load_candidate_profile_fn=load_candidate_profile,
@@ -5479,6 +5483,8 @@ def run_pipeline(
 
         if PIPELINE_STAGE_SEQUENCE.index(start_stage) <= PIPELINE_STAGE_SEQUENCE.index("shortlist"):
             with observe_span("pipeline.shortlist", attributes={"run_id": run_id, "vector_top_n": vector_top_n}):
+                if cancellation_check is not None and cancellation_check():
+                    raise PipelineCancelled("Cancelled before shortlist retrieval")
                 if resolve_shortlist_strategy(config) == "core_pareto_evidence_v1":
                     raw_shortlist, _, _, _ = _execute_requirement_aware_shortlist_stage(
                         run_id=run_id,
@@ -5489,6 +5495,8 @@ def run_pipeline(
                         reporter=reporter,
                         pipeline_store=pipeline_store,
                         set_span_attributes=set_span_attributes,
+                        cancellation_check=cancellation_check,
+                        cancellation_error_cls=PipelineCancelled,
                     )
                     pipeline_store.store_shortlist(raw_shortlist, config)
                     shortlist = list(state.get("shortlist") or raw_shortlist)
@@ -5499,6 +5507,8 @@ def run_pipeline(
                     effective_strategy = resolve_retrieval_strategy(config)
                     if effective_strategy != "lexical_v1":
                         pipeline_store.embed_and_store_jobs(passed_jobs, config)
+                        if cancellation_check is not None and cancellation_check():
+                            raise PipelineCancelled("Cancelled during shortlist embedding")
                     raw_shortlist_result = run_vector_search(
                         profile,
                         [str(job.get("job_url") or "") for job in passed_jobs],
@@ -5543,6 +5553,8 @@ def run_pipeline(
                             reporter=None,
                             pipeline_store=SimpleNamespace(store_shortlist=lambda rows, config: None),
                             set_span_attributes=lambda attributes: None,
+                            cancellation_check=cancellation_check,
+                            cancellation_error_cls=PipelineCancelled,
                             persist=False,
                         )
                         shadow_manifest = dict(shadow_state.get("shortlist_admission_manifest") or {})

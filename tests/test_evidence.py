@@ -23,6 +23,12 @@ import yaml
 
 import fitcv.ai_score as ai_score_module
 from fitcv import evidence as evidence_module
+
+
+@pytest.fixture(autouse=True)
+def _stub_embedding_token_counting(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("fitcv.embeddings._count_gemini_input_tokens", lambda text, _model: len(text.split()))
+    monkeypatch.setattr("fitcv.embeddings._local_model_token_info", lambda text, _model, _revision: (len(text.split()), 128))
 from fitcv.candidate import canonical_candidate_checksum
 from fitcv.config import apply_runtime_synonym_overlay
 from fitcv.evidence import (
@@ -323,6 +329,7 @@ def test_gemini_embedding_uses_semantic_evidence_cache() -> None:
     }
     runtime_state = evidence_module._semantic_runtime_state()
     config = {"embedding_backend": "google_gemini", "embedding_model": "gemini-embedding-001"}
+    result["contract_fingerprint"] = evidence_module.build_embedding_contract_fingerprint(config)["fingerprint"]
 
     with patch("fitcv.evidence.generate_embedding_with_metadata", return_value=result) as generate:
         first = evidence_module._embed_text_cached(
@@ -352,7 +359,76 @@ def test_semantic_alignment_disables_hash_backend_instead_of_scoring_hash_vector
     assert bundle["semantic_alignment"]["enabled"] is False
     assert bundle["semantic_alignment"]["disabled_reason"] == "non_semantic_embedding_backend"
     assert bundle["semantic_alignment"]["embedding_backend"]["backend_id"] == "sqlite_deterministic_local"
-    assert bundle["selected_evidence"][0]["channel_subscores"]["required_skill_support"]["semantic"] == 0.0
+    assert bundle["selected_evidence"][0]["channel_subscores"]["required_skill_support"]["semantic"] is None
+
+
+def test_unavailable_semantic_score_is_distinct_from_valid_zero() -> None:
+    unavailable = evidence_module._score_components(
+        0.8, None, lexical_weight=0.7, semantic_weight=0.3
+    )
+    zero = evidence_module._score_components(
+        0.8, 0.0, lexical_weight=0.7, semantic_weight=0.3
+    )
+
+    assert unavailable["semantic"] is None
+    assert unavailable["combined"] == 0.8
+    assert zero["semantic"] == 0.0
+    assert zero["combined"] == 0.56
+
+
+def test_malformed_provider_vector_is_item_scoped_and_does_not_spend_backend_budget(monkeypatch) -> None:
+    config = {"embedding_backend": "sentence_transformers", "embedding_dimension": 2}
+    monkeypatch.setattr(evidence_module, "generate_embedding_with_metadata", lambda *_args, **_kwargs: {
+        "embedding": [0.0, 0.0],
+        "backend_id": "sentence_transformers",
+        "contract_fingerprint": evidence_module.build_embedding_contract_fingerprint(config)["fingerprint"],
+        "failure_scope": "item",
+    })
+    state = evidence_module._semantic_runtime_state()
+
+    assert evidence_module._embed_text_cached(
+        "malformed item", config=config, model_name="test-model",
+        runtime_state=state, cache_namespace="candidate",
+    ) == []
+    assert state["semantic_backend_failure_count"] == 0
+    assert state["semantic_item_rejection_count"] == 1
+
+
+def test_item_vector_failure_recomputes_competing_channel_lexically_independent_of_order(monkeypatch) -> None:
+    config = {
+        "embedding_backend": "sentence_transformers",
+        "embedding_dimension": 2,
+        "evidence_retrieval": {
+            "semantic_alignment": {"enabled": True, "model": "test-model", "channel_pool_size": 4}
+        },
+    }
+    expected_contract = evidence_module.build_embedding_contract_fingerprint(
+        config, configured_model="test-model"
+    )["fingerprint"]
+
+    def generate(text: str, _config: dict[str, object], model_name: str | None = None) -> dict[str, object]:
+        del model_name
+        malformed = "sql systems delivery" in text.casefold()
+        return {
+            "embedding": [0.0, 0.0] if malformed else [1.0, 0.0],
+            "backend_id": "sentence_transformers",
+            "dimension": 2,
+            "contract_fingerprint": expected_contract,
+            "failure_scope": "item",
+        }
+
+    monkeypatch.setattr(evidence_module, "generate_embedding_with_metadata", generate)
+    items = [
+        _cached_evidence_item("ev-a", ["SQL"], "SQL systems delivery"),
+        _cached_evidence_item("ev-b", ["SQL"], "SQL reporting delivery"),
+    ]
+    first = retrieve_evidence_bundle(_cached_evidence_profile(*items), {"required_skills": ["SQL"]}, 2, config=config)
+    second = retrieve_evidence_bundle(_cached_evidence_profile(*reversed(items)), {"required_skills": ["SQL"]}, 2, config=config)
+
+    assert first["selected_evidence_ids"] == second["selected_evidence_ids"]
+    assert "required_skill_support" in first["semantic_alignment"]["lexical_fallback_channels"]
+    scores = [item["channel_scores"]["required_skill_support"] for item in first["assessment_candidates"]]
+    assert scores == [1.0, 1.0]
 
 
 def test_disabled_semantic_alignment_reports_no_embedding_backend() -> None:
@@ -1784,6 +1860,7 @@ def test_retrieve_evidence_bundle_uses_semantic_alignment_for_paraphrased_matche
     }
     config = {
         "embedding_backend": "sentence_transformers",
+        "embedding_dimension": 3,
         "cv_analysis": {
             "semantic_alignment": {
                 "enabled": True,
@@ -1809,7 +1886,7 @@ def test_retrieve_evidence_bundle_uses_semantic_alignment_for_paraphrased_matche
     }
 
     def fake_generate_embedding(text: str, runtime_config: dict[str, object], model_name: str | None = None) -> dict[str, object]:
-        del runtime_config, model_name
+        del model_name
         normalized = " ".join(str(text).lower().split())
         return {
             "embedding": vector_by_text.get(normalized, [0.0, 0.0, 1.0]),
@@ -1818,7 +1895,7 @@ def test_retrieve_evidence_bundle_uses_semantic_alignment_for_paraphrased_matche
             "dimension": 3,
             "model_revision": None,
             "preprocessing_version": "test",
-            "contract_fingerprint": "test-sentence-transformers",
+            "contract_fingerprint": evidence_module.build_embedding_contract_fingerprint(runtime_config)["fingerprint"],
         }
 
     monkeypatch.setattr(evidence_module, "generate_embedding_with_metadata", fake_generate_embedding)
@@ -1893,8 +1970,9 @@ def test_semantic_backend_failure_recomputes_all_channel_pools_as_lexical(monkey
 def test_candidate_embedding_cache_reuses_across_runtime_calls(monkeypatch) -> None:
     evidence_module._CANDIDATE_EMBEDDING_CACHE.clear()
     calls = 0
+    config = {"embedding_backend": "sentence_transformers", "embedding_dimension": 1}
 
-    def fake_generate_embedding(text: str, runtime_config: dict[str, object], model_name: str | None = None) -> list[float]:
+    def fake_generate_embedding(text: str, runtime_config: dict[str, object], model_name: str | None = None) -> dict[str, object]:
         nonlocal calls
         del text, runtime_config, model_name
         calls += 1
@@ -1905,7 +1983,9 @@ def test_candidate_embedding_cache_reuses_across_runtime_calls(monkeypatch) -> N
             "dimension": 1,
             "model_revision": None,
             "preprocessing_version": "test",
-            "contract_fingerprint": "test-sentence-transformers",
+            "contract_fingerprint": evidence_module.build_embedding_contract_fingerprint(
+                config, configured_model="text-embedding-005"
+            )["fingerprint"],
         }
 
     monkeypatch.setattr(evidence_module, "generate_embedding_with_metadata", fake_generate_embedding)
@@ -1913,23 +1993,63 @@ def test_candidate_embedding_cache_reuses_across_runtime_calls(monkeypatch) -> N
     second_state = evidence_module._semantic_runtime_state()
 
     evidence_module._embed_text_cached(
-        "Candidate text",
-        config={"embedding_backend": "sentence_transformers"},
-        model_name="text-embedding-005",
-        runtime_state=first_state,
-        cache_namespace="candidate",
+        "Candidate text", config=config, model_name="text-embedding-005",
+        runtime_state=first_state, cache_namespace="candidate",
     )
     evidence_module._embed_text_cached(
-        "Candidate text",
-        config={"embedding_backend": "sentence_transformers"},
-        model_name="text-embedding-005",
-        runtime_state=second_state,
-        cache_namespace="candidate",
+        "Candidate text", config=config, model_name="text-embedding-005",
+        runtime_state=second_state, cache_namespace="candidate",
     )
 
     assert calls == 1
     assert first_state["candidate_embedding_fresh_count"] == 1
     assert second_state["candidate_embedding_reused_count"] == 1
+    evidence_module._CANDIDATE_EMBEDDING_CACHE.clear()
+
+
+def test_concurrent_duplicate_embedding_requests_share_in_flight_provider_call(monkeypatch) -> None:
+    import threading
+    import time
+
+    evidence_module._CANDIDATE_EMBEDDING_CACHE.clear()
+    calls = 0
+    config = {"embedding_backend": "sentence_transformers", "embedding_dimension": 2}
+
+    def generate(_text: str, runtime_config: dict[str, object], model_name: str | None = None) -> dict[str, object]:
+        nonlocal calls
+        calls += 1
+        time.sleep(0.05)
+        return {
+            "embedding": [1.0, 0.0],
+            "backend_id": "sentence_transformers",
+            "configured_model": "test-model",
+            "dimension": 2,
+            "contract_fingerprint": evidence_module.build_embedding_contract_fingerprint(
+                runtime_config, configured_model=model_name
+            )["fingerprint"],
+        }
+
+    monkeypatch.setattr(evidence_module, "generate_embedding_with_metadata", generate)
+    results: list[list[float]] = []
+    barrier = threading.Barrier(3)
+
+    def request() -> None:
+        state = evidence_module._semantic_runtime_state()
+        barrier.wait()
+        results.append(evidence_module._embed_text_cached(
+            "same evidence", config=config, model_name="test-model",
+            runtime_state=state, cache_namespace="candidate",
+        ))
+
+    threads = [threading.Thread(target=request) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    barrier.wait()
+    for thread in threads:
+        thread.join(timeout=2)
+
+    assert calls == 1
+    assert results == [[1.0, 0.0], [1.0, 0.0]]
     evidence_module._CANDIDATE_EMBEDDING_CACHE.clear()
 
 
@@ -1957,6 +2077,7 @@ def test_retrieve_evidence_bundle_uses_semantic_alignment_for_required_skill_sup
     }
     config = {
         "embedding_backend": "sentence_transformers",
+        "embedding_dimension": 3,
         "cv_analysis": {
             "semantic_alignment": {
                 "enabled": True,
@@ -1975,7 +2096,7 @@ def test_retrieve_evidence_bundle_uses_semantic_alignment_for_required_skill_sup
     }
 
     def fake_generate_embedding(text: str, runtime_config: dict[str, object], model_name: str | None = None) -> dict[str, object]:
-        del runtime_config, model_name
+        del model_name
         normalized = " ".join(str(text).lower().split())
         if normalized == "data modeling":
             vector = [1.0, 0.0, 0.0]
@@ -1990,7 +2111,7 @@ def test_retrieve_evidence_bundle_uses_semantic_alignment_for_required_skill_sup
             "dimension": 3,
             "model_revision": None,
             "preprocessing_version": "test",
-            "contract_fingerprint": "test-sentence-transformers",
+            "contract_fingerprint": evidence_module.build_embedding_contract_fingerprint(runtime_config)["fingerprint"],
         }
 
     monkeypatch.setattr(evidence_module, "generate_embedding_with_metadata", fake_generate_embedding)
@@ -2002,6 +2123,13 @@ def test_retrieve_evidence_bundle_uses_semantic_alignment_for_required_skill_sup
 
     assert required_subscores["lexical"] == 0.0
     assert required_subscores["semantic"] > 0.9
+    provenance = bundle["semantic_alignment"]["match_provenance"]
+    assert any(
+        record["evidence_id"] == selected["evidence_id"]
+        and record["comparison_id"] == "required_skill_support"
+        and record["requirement_ids"]
+        for record in provenance
+    )
     assert required_subscores["combined"] > 0.25
     assert selected["semantic_alignment"]["semantic_methods"]["required_skill_support"] == "embedding_similarity"
 
@@ -2030,6 +2158,7 @@ def test_retrieve_evidence_bundle_uses_semantic_alignment_for_role_alignment(mon
     }
     config = {
         "embedding_backend": "sentence_transformers",
+        "embedding_dimension": 3,
         "cv_analysis": {
             "semantic_alignment": {
                 "enabled": True,
@@ -2048,7 +2177,7 @@ def test_retrieve_evidence_bundle_uses_semantic_alignment_for_role_alignment(mon
     }
 
     def fake_generate_embedding(text: str, runtime_config: dict[str, object], model_name: str | None = None) -> dict[str, object]:
-        del runtime_config, model_name
+        del model_name
         normalized = " ".join(str(text).lower().split())
         if normalized == "business intelligence strategist":
             vector = [0.0, 1.0, 0.0]
@@ -2063,7 +2192,7 @@ def test_retrieve_evidence_bundle_uses_semantic_alignment_for_role_alignment(mon
             "dimension": 3,
             "model_revision": None,
             "preprocessing_version": "test",
-            "contract_fingerprint": "test-sentence-transformers",
+            "contract_fingerprint": evidence_module.build_embedding_contract_fingerprint(runtime_config)["fingerprint"],
         }
 
     monkeypatch.setattr(evidence_module, "generate_embedding_with_metadata", fake_generate_embedding)
@@ -2119,7 +2248,7 @@ def test_retrieve_evidence_bundle_role_alignment_honors_configured_role_family_n
     selected = bundle["selected_evidence"][0]
     role_subscores = selected["channel_subscores"]["role_alignment"]
 
-    assert role_subscores["semantic"] == 0.0
+    assert role_subscores["semantic"] is None
     assert role_subscores["lexical"] == evidence_module.ROLE_ALIGNMENT_NEIGHBOR_SCORE
     assert role_subscores["combined"] == evidence_module.ROLE_ALIGNMENT_NEIGHBOR_SCORE
 
@@ -2179,7 +2308,7 @@ def test_runtime_overlay_role_family_neighbors_drive_ranking_and_evidence(monkey
     selected = bundle["selected_evidence"][0]
     role_subscores = selected["channel_subscores"]["role_alignment"]
 
-    assert role_subscores["semantic"] == 0.0
+    assert role_subscores["semantic"] is None
     assert role_subscores["lexical"] == evidence_module.ROLE_ALIGNMENT_NEIGHBOR_SCORE
     assert role_subscores["combined"] == evidence_module.ROLE_ALIGNMENT_NEIGHBOR_SCORE
 def test_retrieve_evidence_bundle_uses_global_relevance_without_section_reservations() -> None:
@@ -2334,7 +2463,7 @@ def test_retrieve_evidence_bundle_contract_is_deterministic_across_repeated_runs
         assert semantic_alignment["reuse_state"]["candidate_evidence"] == "not_requested"
         assert semantic_alignment["reuse_state"]["job_context"] == "not_requested"
         for components in dict(item.get("channel_subscores") or {}).values():
-            assert components["semantic"] == 0.0
+            assert components["semantic"] is None
             assert components["combined"] == components["lexical"]
 
     assert first["hybrid_alignment"]["required_skill_support"] == {
@@ -3154,6 +3283,19 @@ def test_lexical_ranking_relevance_does_not_upgrade_authoritative_support(
     assert scored["support_state"] == support_state
     assert selected[0]["relevance_state"] == "relevant"
     assert selected[0]["support_state"] == support_state
+
+
+def test_high_semantic_similarity_does_not_qualify_unsupported_evidence() -> None:
+    descriptor = build_required_skill_descriptors({
+        "required_skills": ["at least five years of production SQL experience"]
+    })[0]
+    item = _cached_evidence_item("ev-short-sql", ["SQL"], "Used SQL briefly for a toy class project")
+    item["channel_subscores"] = {"required_skill_support": {"semantic": 1.0, "combined": 1.0}}
+
+    assessment = evidence_module._assess_requirement_support(item, descriptor, None)
+
+    assert assessment["qualified_support"] is False
+    assert assessment["qualifier_status"] in {"unverified", "contradicted"}
 
 
 def test_residual_evidence_preserves_document_locator_provenance() -> None:

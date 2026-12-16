@@ -1,0 +1,110 @@
+{
+  "schema_version": "semantic_embedding_retrieval_baseline_v1",
+  "created_at": "2026-12-16T13:13:26.568868+00:00",
+  "runtime": {
+    "python": "3.13.5",
+    "platform": "Windows-10-10.0.19045-SP0",
+    "hf_hub_offline": "1"
+  },
+  "configuration": {
+    "backend": "sentence_transformers",
+    "model": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+    "model_revision": "e8f8c211226b894fcb81acc59f3b34ba3efd5f42",
+    "dimension": 384,
+    "local_embedding_requests": 15,
+    "online_provider_requests": 0
+  },
+  "metrics": {
+    "query_count": 3,
+    "recall_at_1": 1.0,
+    "recall_at_3": 1.0,
+    "false_top_1_matches": 0,
+    "german_to_english_expected_rank": 1,
+    "embedding_latency_ms": {
+      "mean": 601.194,
+      "p95": 8823.483,
+      "total": 9017.91
+    }
+  },
+  "cases": [
+    {
+      "id": "python_api",
+      "language": "en",
+      "expected_candidate": "fastapi_postgres",
+      "expected_rank": 1,
+      "top_k": [
+        {
+          "candidate_id": "fastapi_postgres",
+          "similarity": 0.819646
+        },
+        {
+          "candidate_id": "java_api",
+          "similarity": 0.541626
+        },
+        {
+          "candidate_id": "python_reporting",
+          "similarity": 0.458963
+        },
+        {
+          "candidate_id": "brand_design",
+          "similarity": 0.122982
+        }
+      ],
+      "incidental_candidate_scores": {}
+    },
+    {
+      "id": "german_to_english_ml",
+      "language": "de-en",
+      "expected_candidate": "english_pytorch_ml",
+      "expected_rank": 1,
+      "top_k": [
+        {
+          "candidate_id": "english_pytorch_ml",
+          "similarity": 0.959595
+        },
+        {
+          "candidate_id": "r_tensorflow",
+          "similarity": 0.468328
+        },
+        {
+          "candidate_id": "python_reporting_2",
+          "similarity": 0.401425
+        },
+        {
+          "candidate_id": "german_web",
+          "similarity": 0.263362
+        }
+      ],
+      "incidental_candidate_scores": {}
+    },
+    {
+      "id": "qualified_kubernetes",
+      "language": "en-qualified",
+      "expected_candidate": "six_years_production_kubernetes",
+      "expected_rank": 1,
+      "top_k": [
+        {
+          "candidate_id": "six_years_production_kubernetes",
+          "similarity": 0.661677
+        },
+        {
+          "candidate_id": "internship_kubernetes",
+          "similarity": 0.515577
+        },
+        {
+          "candidate_id": "production_ec2_no_kubernetes",
+          "similarity": 0.496443
+        },
+        {
+          "candidate_id": "one_month_kubernetes",
+          "similarity": 0.39034
+        }
+      ],
+      "incidental_candidate_scores": {
+        "one_month_kubernetes": 0.39034,
+        "production_ec2_no_kubernetes": 0.496443
+      }
+    }
+  ],
+  "interpretation": "Synthetic retrieval baseline only. Similarity prioritizes evidence; it does not prove duration, production context, qualification, or factual support."
+}

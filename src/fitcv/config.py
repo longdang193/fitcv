@@ -223,6 +223,55 @@ def normalize_evidence_retrieval_config(
         else:
             normalized.pop("cv_analysis", None)
     return normalized
+
+
+def normalize_embedding_config(config: dict[str, Any] | None) -> dict[str, Any]:
+    """Resolve embedding aliases into the canonical retrieval settings once.
+
+    ``evidence_retrieval.semantic_alignment`` owns runtime embedding settings.
+    Legacy top-level keys remain accepted as lowest-precedence aliases so old
+    run snapshots continue to resolve without overriding canonical values.
+    """
+    normalized = normalize_evidence_retrieval_config(config)
+    retrieval = dict(normalized.get("evidence_retrieval") or {})
+    semantic = dict(retrieval.get("semantic_alignment") or {})
+    aliases = {
+        "embedding_backend": ("embedding_backend",),
+        "model": ("shortlist_embedding_model", "embedding_model"),
+        "embedding_model_revision": ("embedding_model_revision",),
+        "local_model_identity": ("embedding_local_model_identity",),
+        "embedding_dimension": ("embedding_dimension",),
+        "embedding_preprocessing_version": ("embedding_preprocessing_version",),
+        "task_strategy": ("embedding_task_strategy",),
+        "query_instruction": ("embedding_query_instruction",),
+        "document_instruction": ("embedding_document_instruction",),
+        "pooling": ("embedding_pooling",),
+        "normalize_embeddings": ("normalize_embeddings",),
+        "request_timeout_seconds": ("embedding_request_timeout_seconds",),
+        "max_retries": ("embedding_max_retries",),
+        "failure_budget": ("embedding_failure_budget",),
+        "max_batch_size": ("embedding_max_batch_size",),
+        "max_input_chars": ("embedding_max_input_chars",),
+        "max_retry_delay_seconds": ("embedding_max_retry_delay_seconds",),
+    }
+    has_embedding_alias = any(
+        normalized.get(alias) is not None
+        for aliases_for_field in aliases.values()
+        for alias in aliases_for_field
+    )
+    if "evidence_retrieval" not in normalized and not has_embedding_alias:
+        return normalized
+    for canonical_key, legacy_keys in aliases.items():
+        if canonical_key in semantic and semantic[canonical_key] is not None:
+            continue
+        for alias in legacy_keys:
+            value = normalized.get(alias)
+            if value is not None:
+                semantic[canonical_key] = value
+                break
+    retrieval["semantic_alignment"] = semantic
+    normalized["evidence_retrieval"] = retrieval
+    return normalized
 SUPPORTED_PROVIDER_TYPES = frozenset({"openai", "openai_compatible"})
 SUPPORTED_AUTH_MODES = frozenset({"required", "optional", "none"})
 SUPPORTED_WIRE_APIS = frozenset({"responses", "chat_completions"})
@@ -1674,6 +1723,7 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
     cfg = _normalize_cv_acceptance_policy_config(cfg)
     _validate_nested_cv_config(cfg)
     cfg = apply_cv_compatibility_projection(cfg)
+    cfg = normalize_embedding_config(cfg)
     local_candidate_profile = str(
         os.environ.get("FITCV_LOCAL_CANDIDATE_PROFILE_PATH") or ""
     ).strip()
@@ -2007,8 +2057,8 @@ def _normalize_cv_acceptance_policy(raw: Any) -> dict[str, Any]:
 
 
 def get_embedding_model(config: dict[str, Any]) -> str:
-    semantic_model = ((normalize_evidence_retrieval_config(config).get("evidence_retrieval") or {}).get("semantic_alignment") or {}).get("model")
-    return str(semantic_model or config.get("embedding_model") or "gemini-embedding-001")
+    semantic_model = ((normalize_embedding_config(config).get("evidence_retrieval") or {}).get("semantic_alignment") or {}).get("model")
+    return str(semantic_model or "gemini-embedding-001")
 
 
 def get_ranking_prompt_id(config: dict[str, Any]) -> str:

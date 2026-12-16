@@ -171,7 +171,8 @@ def _validated_vector(value: Any, *, expected_dimension: int | None = None) -> l
         vector.append(number)
     if expected_dimension is not None and len(vector) != expected_dimension:
         return None
-    if not any(number != 0.0 for number in vector):
+    norm_squared = sum(number * number for number in vector)
+    if not math.isfinite(norm_squared) or norm_squared <= 0.0 or not math.isfinite(math.sqrt(norm_squared)):
         return None
     return vector
 
@@ -595,6 +596,11 @@ def resolve_candidate_query_embedding(
                     candidate_query_reuse_status=REUSED_CACHED_QUERY_EMBEDDING_STATUS,
                     embedding_backend_id=configured_backend_id,
                 )
+            conn.execute(
+                "DELETE FROM candidate_query_embeddings WHERE candidate_query_signature=? "
+                "AND candidate_query_contract_fingerprint=?",
+                (signature_record["signature"], contract_record["fingerprint"]),
+            )
         embedding_result = generate_embedding_with_metadata(query_text, config)
         actual_backend_id = str(embedding_result.get("backend_id") or configured_backend_id)
         embedding_backend_metadata = {
@@ -609,7 +615,7 @@ def resolve_candidate_query_embedding(
             )
         }
         embedding_vector = _validated_vector(
-            list(embedding_result["embedding"]),
+            embedding_result.get("embedding"),
             expected_dimension=(
                 int(embedding_backend_metadata["dimension"])
                 if embedding_backend_metadata.get("dimension") is not None
@@ -617,7 +623,15 @@ def resolve_candidate_query_embedding(
             ),
         )
         if embedding_vector is None:
-            raise ValueError("embedding backend returned an invalid candidate query vector")
+            return _build_candidate_query_embedding_record(
+                text=query_text,
+                components=components,
+                embedding=[],
+                candidate_query_signature=signature_record["signature"],
+                candidate_query_contract_fingerprint=contract_record["fingerprint"],
+                candidate_query_reuse_status="embedding_unavailable",
+                embedding_backend_id=actual_backend_id,
+            )
         actual_contract_record = build_candidate_query_embedding_contract_fingerprint(
             config,
             embedding_backend=actual_backend_id,

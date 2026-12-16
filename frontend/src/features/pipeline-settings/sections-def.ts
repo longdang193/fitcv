@@ -250,10 +250,9 @@ export const PIPELINE_SECTIONS: PipelineSectionDef[] = [
           {
             key: "evidence_retrieval.semantic_alignment.model",
             label: "Embedding Model",
-            description: "Read-only model used to compare meaning when Semantic Alignment is on.",
+            description: "Embedding model used to compare meaning when Semantic Alignment is on.",
             type: "readonly",
             defaultValue: "gemini-embedding-001",
-            readonlyValue: "gemini-embedding-001",
           },
           {
             key: "evidence_retrieval.semantic_alignment.channel_pool_size",

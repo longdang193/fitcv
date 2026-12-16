@@ -21,6 +21,7 @@ from typing import Any
 from fitcv.config import DEFAULT_RANKING_REQUEST_MAX_CHARS, load_config
 from fitcv.cv_presets import SUPPORTED_PRESETS
 from fitcv.rule_filter import DEFAULT_SELECTED_RULE_FILTERS, RULE_FILTER_SIGNALS
+from fitcv_cp.semantic_embedding_readiness import SUPPORTED_SEMANTIC_EMBEDDING_CONFIGURATIONS
 
 
 class ValidationError(ValueError):
@@ -309,17 +310,37 @@ SETTINGS_SCHEMA: list[dict[str, Any]] = [
         "agentic_section": _AGENTIC_SECTION_CORE,
     },
     {
+        "key": "evidence_retrieval.semantic_alignment.embedding_backend",
+        "type": "str",
+        "default": "google_gemini",
+        "options": ["google_gemini", "sentence_transformers"],
+        "label": "Embedding Backend",
+        "description": "Select the online Gemini provider, a local-only Sentence Transformers model, or the deterministic test-only backend.",
+        "group": "retrieval",
+        "config_path": ["evidence_retrieval", "semantic_alignment", "embedding_backend"],
+    },
+    {
         "key": "evidence_retrieval.semantic_alignment.model",
         "type": "str",
         "default": "gemini-embedding-001",
         "label": "Semantic Alignment Model",
-        "description": "Read-only embedding model used for shared semantic skill, role, domain, and responsibility similarity.",
-        "options": ["gemini-embedding-001"],
+        "description": "Embedding model used for shared semantic skill, role, domain, and responsibility similarity.",
+        "options": ["gemini-embedding-001", "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"],
         "ui_surface": _UI_SURFACE_METADATA_ONLY,
         "group": "retrieval",
         "config_path": ["evidence_retrieval", "semantic_alignment", "model"],
         "legacy_config_path": ["cv_analysis", "semantic_alignment", "model"],
         "agentic_section": _AGENTIC_SECTION_ADVANCED,
+    },
+    {
+        "key": "evidence_retrieval.semantic_alignment.embedding_dimension",
+        "type": "int",
+        "default": 768,
+        "options": [768, 384],
+        "label": "Embedding Dimension",
+        "description": "Output vector dimension for the selected embedding model.",
+        "group": "retrieval",
+        "config_path": ["evidence_retrieval", "semantic_alignment", "embedding_dimension"],
     },
     {
         "key": "evidence_retrieval.semantic_alignment.required_skill_lexical_weight",
@@ -699,6 +720,27 @@ def settings_schema_with_runtime_defaults(
                 baseline_default = resolved_default
         entry["baseline_default"] = _copy_default_value(baseline_default)
         entry["default"] = _copy_default_value(baseline_default)
+
+    semantic = dict(
+        ((baseline_config or {}).get("evidence_retrieval") or {}).get("semantic_alignment") or {}
+    )
+    if semantic.get("embedding_dimension") is None:
+        backend = semantic.get("embedding_backend") or "google_gemini"
+        model = semantic.get("model") or "gemini-embedding-001"
+        native_dimension = {
+            ("google_gemini", "gemini-embedding-001"): 768,
+            (
+                "sentence_transformers",
+                "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+            ): 384,
+            ("sqlite_deterministic_local", "hash-v1"): 256,
+        }.get((backend, model))
+        if native_dimension is not None:
+            for entry in schema:
+                if entry.get("key") == "evidence_retrieval.semantic_alignment.embedding_dimension":
+                    entry["baseline_default"] = native_dimension
+                    entry["default"] = native_dimension
+                    break
     return schema
 
 def _ordered_schema_keys(predicate: Any) -> list[str]:
@@ -799,7 +841,6 @@ def _derive_agentic_settings_sections() -> dict[str, list[str]]:
             "synonym_management.auto_accept_ai_action_enabled",
         ]),
         "agentic-advanced": _ordered_key_projection([
-            "evidence_retrieval.semantic_alignment.model",
             "evidence_retrieval.semantic_alignment.required_skill_lexical_weight",
             "evidence_retrieval.semantic_alignment.required_skill_semantic_weight",
             "evidence_retrieval.semantic_alignment.role_lexical_weight",
@@ -1886,6 +1927,21 @@ def validate_settings(settings: dict[str, Any]) -> None:
                     f"{label} must sum to 1.0 (± 0.01), got {total:.4f}"
                 )
 
+    embedding_keys = (
+        "evidence_retrieval.semantic_alignment.embedding_backend",
+        "evidence_retrieval.semantic_alignment.model",
+        "evidence_retrieval.semantic_alignment.embedding_dimension",
+    )
+    if set(embedding_keys) <= set(normalized):
+        combination = tuple(normalized[key] for key in embedding_keys)
+        if combination not in SUPPORTED_SEMANTIC_EMBEDDING_CONFIGURATIONS:
+            raise ValidationError(
+                "Unsupported embedding mode/backend/model/dimension combination: "
+                f"backend={combination[0]!r}, model={combination[1]!r}, dimension={combination[2]!r}. "
+                "Supported combinations are google_gemini/gemini-embedding-001/768, "
+                "and sentence_transformers/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2/384."
+            )
+
 
 def merge_and_validate_settings(
     changes: dict[str, Any],
@@ -1908,6 +1964,18 @@ def merge_and_validate_settings(
             try:
                 effective[key] = coerce_value(key, raw_value)
             except (TypeError, ValueError) as exc:
+                if index == 0 and key in {
+                    "evidence_retrieval.semantic_alignment.embedding_backend",
+                    "evidence_retrieval.semantic_alignment.model",
+                    "evidence_retrieval.semantic_alignment.embedding_dimension",
+                }:
+                    entry = _ALL_SCHEMA_BY_KEY[key]
+                    if entry["type"] == "str" and isinstance(raw_value, str):
+                        effective[key] = raw_value
+                        continue
+                    if entry["type"] == "int" and isinstance(raw_value, int) and not isinstance(raw_value, bool):
+                        effective[key] = raw_value
+                        continue
                 raise ValidationError(str(exc)) from exc
 
     changed_keys = {canonical_settings_key(key) for key in changes}
@@ -1916,7 +1984,17 @@ def merge_and_validate_settings(
     ]:
         raise ValidationError("Turn on Semantic Alignment before changing semantic match weights.")
 
-    validate_settings(effective)
+    embedding_keys = {
+        "evidence_retrieval.semantic_alignment.embedding_backend",
+        "evidence_retrieval.semantic_alignment.model",
+        "evidence_retrieval.semantic_alignment.embedding_dimension",
+    }
+    if changed_keys & embedding_keys:
+        validate_settings(effective)
+    else:
+        # Preserve inherited unsupported settings so unrelated settings remain writable;
+        # the settings resource reports the incompatibility and embedding runtime degrades lexically.
+        validate_settings({key: value for key, value in effective.items() if key not in embedding_keys})
 
     if not effective["cv_education_enabled"] and not effective["cv_experience_enabled"]:
         raise ValidationError("Select Education or Experience. Every CV must include at least one.")
@@ -2088,7 +2166,9 @@ def pipeline_settings_projection(
                     "description": "Shared semantic matching and candidate-pool bounds for Shortlisting and CV Generation.",
                     "rows": [
                         row("evidence_retrieval.semantic_alignment.enabled", label="Semantic Alignment"),
-                        row("evidence_retrieval.semantic_alignment.model", kind="readonly", label="Embedding Model"),
+                        row("evidence_retrieval.semantic_alignment.embedding_backend", label="Embedding Mode / Backend"),
+                        row("evidence_retrieval.semantic_alignment.model", kind="direct", label="Embedding Model"),
+                        row("evidence_retrieval.semantic_alignment.embedding_dimension", label="Embedding Dimension"),
                         row("evidence_retrieval.semantic_alignment.channel_pool_size", label="Semantic Channel Pool Size"),
                     ],
                 },

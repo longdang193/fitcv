@@ -242,6 +242,7 @@ from fitcv_cp.settings_schema import (
     timing_compatibility_runtime_alias_keys,
     validate_settings,
 )
+from fitcv_cp.semantic_embedding_readiness import build_semantic_embedding_readiness
 
 # Back-compat module-level store symbols (tests + patch surfaces).
 insert_run = sqlite_store_module.insert_run
@@ -8450,6 +8451,7 @@ def create_app(
             effective = merge_and_validate_settings(
                 {}, current_settings=active, baseline_config=baseline_config
             )
+            validate_settings(effective)
         except ValidationError as exc:
             validation_errors.append(str(exc))
             effective = {
@@ -8467,6 +8469,12 @@ def create_app(
                     effective[key] = coerce_value(key, raw_value)
                 except (TypeError, ValueError) as value_error:
                     validation_errors.append(str(value_error))
+                    if key in {
+                        "evidence_retrieval.semantic_alignment.embedding_backend",
+                        "evidence_retrieval.semantic_alignment.model",
+                        "evidence_retrieval.semantic_alignment.embedding_dimension",
+                    }:
+                        effective[key] = raw_value
         defaults = {
             str(entry["key"]): entry["default"]
             for entry in runtime_settings_schema
@@ -8483,6 +8491,7 @@ def create_app(
                 for key in pipeline_owned_keys
             },
             "effective_cv_workflow": "langgraph",
+            "embedding_readiness": build_semantic_embedding_readiness(effective),
             "disabled_reasons": settings_disabled_reasons(effective),
             "warnings": derive_settings_warnings(effective),
             "validation_errors": validation_errors,
@@ -8513,7 +8522,8 @@ def create_app(
                 ],
                 action="Remove unsupported fields and retry.",
             )
-        read_only = sorted(set(canonical) & metadata_only_keys)
+        pipeline_editable_metadata_keys = {"evidence_retrieval.semantic_alignment.model"}
+        read_only = sorted((set(canonical) & metadata_only_keys) - pipeline_editable_metadata_keys)
         if read_only:
             raise ApiError(
                 422,
@@ -14444,7 +14454,8 @@ def create_app(
                 ],
                 action="Remove unsupported fields and retry.",
             )
-        read_only = sorted(set(reset_keys) & metadata_only_keys)
+        pipeline_editable_metadata_keys = {"evidence_retrieval.semantic_alignment.model"}
+        read_only = sorted((set(reset_keys) & metadata_only_keys) - pipeline_editable_metadata_keys)
         if read_only:
             raise ApiError(
                 422,

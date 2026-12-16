@@ -18,12 +18,16 @@ lifecycle:
 import hashlib
 import json
 import logging
+import math
 import sqlite3
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from datetime import datetime, timezone
 from functools import lru_cache
 from typing import Any
 
-from fitcv.config import get_embedding_model, normalize_evidence_retrieval_config
+from fitcv.config import get_embedding_model, normalize_embedding_config
 from fitcv.shortlist_runtime import (
     build_contract_fingerprint,
     configure_sqlite_connection,
@@ -46,7 +50,7 @@ GEMINI_EMBEDDING_DIMENSION = 768
 REUSED_CACHED_EMBEDDING_STATUS = "reused_cached_embedding"
 FRESH_EMBEDDING_STATUS = "fresh_embedding"
 SQLITE_EMBED_DIM = 256
-EMBEDDING_FAILURE_POLICY_DEFAULT = "deterministic_fallback"
+EMBEDDING_FAILURE_POLICY_DEFAULT = "lexical_fallback"
 EMBEDDING_FAILURE_POLICY_RAISE = "raise"
 SENTENCE_TRANSFORMERS_BACKEND = "sentence_transformers"
 SEMANTIC_EMBEDDING_BACKENDS = frozenset({SENTENCE_TRANSFORMERS_BACKEND, GEMINI_EMBEDDING_BACKEND})
@@ -56,8 +60,15 @@ DEFAULT_SENTENCE_TRANSFORMERS_REVISION = "e8f8c211226b894fcb81acc59f3b34ba3efd5f
 DEFAULT_EMBEDDING_PREPROCESSING_VERSION = "normalize_whitespace_v1"
 SENTENCE_TRANSFORMERS_DEFAULT_DIM = 384
 EMBEDDING_CACHE_LOOKUP_CHUNK_SIZE = 500
+GEMINI_EMBEDDING_MAX_INPUT_TOKENS = 2048
+
+
+class EmbeddingInputError(ValueError):
+    """The request cannot be represented within the active model input bound."""
 
 logger = logging.getLogger(__name__)
+_EMBEDDING_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="fitcv-embedding")
+_EMBEDDING_CAPACITY = threading.BoundedSemaphore(4)
 
 
 
@@ -152,14 +163,13 @@ def build_job_summary_signature_record(structured_jd: dict[str, Any]) -> dict[st
 
 
 def _semantic_alignment_config(config: dict[str, Any]) -> dict[str, Any]:
-    normalized = normalize_evidence_retrieval_config(config)
+    normalized = normalize_embedding_config(config)
     return dict((normalized.get("evidence_retrieval") or {}).get("semantic_alignment") or {})
 
 
 def get_embedding_backend(config: dict[str, Any]) -> str:
     backend = str(
-        config.get("embedding_backend")
-        or _semantic_alignment_config(config).get("embedding_backend")
+        _semantic_alignment_config(config).get("embedding_backend")
         or "sqlite_deterministic_local"
     ).strip().lower()
     return backend if backend == "sqlite_deterministic_local" or backend in SEMANTIC_EMBEDDING_BACKENDS else "sqlite_deterministic_local"
@@ -168,9 +178,7 @@ def get_embedding_backend(config: dict[str, Any]) -> str:
 def get_shortlist_embedding_model(config: dict[str, Any]) -> str:
     """Return the embedding model identifier used for shortlist job summaries."""
     return str(
-        config.get("shortlist_embedding_model")
-        or _semantic_alignment_config(config).get("model")
-        or config.get("embedding_model")
+        _semantic_alignment_config(config).get("model")
         or get_embedding_model(config)
         or SHORTLIST_DEFAULT_EMBEDDING_MODEL
     )
@@ -178,7 +186,7 @@ def get_shortlist_embedding_model(config: dict[str, Any]) -> str:
 
 def get_embedding_model_revision(config: dict[str, Any], model_name: str | None = None) -> str | None:
     configured_model = str(model_name or get_shortlist_embedding_model(config))
-    revision = config.get("embedding_model_revision") or _semantic_alignment_config(config).get("embedding_model_revision")
+    revision = _semantic_alignment_config(config).get("embedding_model_revision")
     if revision:
         return str(revision)
     if configured_model == DEFAULT_SENTENCE_TRANSFORMERS_MODEL:
@@ -188,8 +196,7 @@ def get_embedding_model_revision(config: dict[str, Any], model_name: str | None 
 
 def get_embedding_preprocessing_version(config: dict[str, Any]) -> str:
     return str(
-        config.get("embedding_preprocessing_version")
-        or _semantic_alignment_config(config).get("embedding_preprocessing_version")
+        _semantic_alignment_config(config).get("embedding_preprocessing_version")
         or DEFAULT_EMBEDDING_PREPROCESSING_VERSION
     )
 
@@ -197,9 +204,9 @@ def get_embedding_preprocessing_version(config: dict[str, Any]) -> str:
 def get_embedding_dimension(config: dict[str, Any], backend: str | None = None) -> int:
     selected_backend = backend or get_embedding_backend(config)
     if selected_backend == SENTENCE_TRANSFORMERS_BACKEND:
-        return int(config.get("embedding_dimension") or _semantic_alignment_config(config).get("embedding_dimension") or SENTENCE_TRANSFORMERS_DEFAULT_DIM)
+        return int(_semantic_alignment_config(config).get("embedding_dimension") or SENTENCE_TRANSFORMERS_DEFAULT_DIM)
     if selected_backend == GEMINI_EMBEDDING_BACKEND:
-        return int(config.get("embedding_dimension") or _semantic_alignment_config(config).get("embedding_dimension") or GEMINI_EMBEDDING_DIMENSION)
+        return int(_semantic_alignment_config(config).get("embedding_dimension") or GEMINI_EMBEDDING_DIMENSION)
     return SQLITE_EMBED_DIM
 
 
@@ -221,7 +228,17 @@ def build_embedding_contract_fingerprint(
         "embedding_dimension": get_embedding_dimension(config, selected_backend),
         "embedding_model": model_name,
         "embedding_model_revision": get_embedding_model_revision(config, model_name),
+        "local_model_identity": (
+            _semantic_alignment_config(config).get("local_model_identity")
+            if selected_backend == SENTENCE_TRANSFORMERS_BACKEND
+            else None
+        ),
         "embedding_preprocessing_version": get_embedding_preprocessing_version(config),
+        "task_strategy": _semantic_alignment_config(config).get("task_strategy") or "symmetric_v1",
+        "query_instruction": _semantic_alignment_config(config).get("query_instruction") or "",
+        "document_instruction": _semantic_alignment_config(config).get("document_instruction") or "",
+        "pooling": _semantic_alignment_config(config).get("pooling") or "model_default",
+        "normalize_embeddings": bool(_semantic_alignment_config(config).get("normalize_embeddings", False)),
         "summary_schema_version": SHORTLIST_SUMMARY_SCHEMA_VERSION,
     }
     fingerprint = build_contract_fingerprint(payload)
@@ -229,6 +246,223 @@ def build_embedding_contract_fingerprint(
         "payload": payload,
         "fingerprint": fingerprint,
     }
+
+
+def build_embedding_request_identity(
+    config: dict[str, Any],
+    prepared_text: str,
+    *,
+    role: str,
+    model_name: str | None = None,
+) -> str:
+    """Return the cache identity for one exact prepared embedding request."""
+    contract = build_embedding_contract_fingerprint(config, configured_model=model_name)
+    semantic = _semantic_alignment_config(config)
+    role_key = "query_instruction" if role == "query" else "document_instruction"
+    payload = {
+        "vector_space_fingerprint": contract["fingerprint"],
+        "role": role,
+        "instruction": str(semantic.get(role_key) or ""),
+        "prepared_text": " ".join(str(prepared_text).split()).strip(),
+    }
+    return hash_payload(payload)
+
+
+def validate_embedding_vector(value: Any, *, expected_dimension: int | None = None) -> list[float] | None:
+    """Validate numeric shape and usable norm at provider and cache boundaries."""
+    if not isinstance(value, (list, tuple)) or not value:
+        return None
+    vector: list[float] = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            return None
+        number = float(item)
+        if not math.isfinite(number):
+            return None
+        vector.append(number)
+    if expected_dimension is not None and len(vector) != expected_dimension:
+        return None
+    norm_squared = sum(item * item for item in vector)
+    if not math.isfinite(norm_squared) or norm_squared <= 0.0 or not math.isfinite(math.sqrt(norm_squared)):
+        return None
+    return vector
+
+
+def prepare_embedding_input(
+    text: str,
+    config: dict[str, Any],
+    *,
+    model_name: str | None = None,
+    request_deadline: float | None = None,
+) -> dict[str, Any]:
+    """Normalize text and verify it against the selected model's token limit."""
+    normalized = " ".join(str(text).split()).strip()
+    if not normalized:
+        return {"text": "", "truncated": False, "failure_reason": "empty_input"}
+    backend = get_embedding_backend(config)
+    selected_model = str(model_name or get_shortlist_embedding_model(config))
+    try:
+        if backend == GEMINI_EMBEDDING_BACKEND:
+            semantic = _semantic_alignment_config(config)
+            timeout = max(0.1, min(float(semantic.get("request_timeout_seconds", 20.0)), 120.0))
+            deadline = request_deadline or time.monotonic() + timeout
+            count = _run_bounded_embedding_call(
+                lambda: _count_gemini_input_tokens(normalized, selected_model),
+                deadline=deadline,
+                cancellation_signal=config.get("_embedding_cancellation_event"),
+            )
+            maximum = GEMINI_EMBEDDING_MAX_INPUT_TOKENS
+        elif backend == SENTENCE_TRANSFORMERS_BACKEND:
+            count, maximum = _local_model_token_info(
+                normalized,
+                selected_model,
+                get_embedding_model_revision(config, selected_model),
+            )
+        else:
+            return {"text": normalized, "truncated": False, "original_chars": len(normalized), "prepared_chars": len(normalized)}
+    except Exception as exc:
+        failure_reason = (
+            "cancelled" if isinstance(exc, InterruptedError)
+            else "timeout" if isinstance(exc, TimeoutError)
+            else "token_count_unavailable"
+        )
+        return {
+            "text": None,
+            "truncated": False,
+            "original_chars": len(normalized),
+            "prepared_chars": 0,
+            "failure_reason": failure_reason,
+            "failure_scope": "request" if failure_reason in {"cancelled", "timeout"} else "input",
+            "failure_type": type(exc).__name__,
+        }
+    if count > maximum:
+        return {
+            "text": None,
+            "truncated": False,
+            "original_chars": len(normalized),
+            "prepared_chars": 0,
+            "token_count": count,
+            "max_tokens": maximum,
+            "failure_reason": "input_exceeds_token_limit",
+            "diagnostic": "lexical_fallback_input_preserved",
+        }
+    return {
+        "text": normalized,
+        "truncated": False,
+        "original_chars": len(normalized),
+        "prepared_chars": len(normalized),
+        "token_count": count,
+        "max_tokens": maximum,
+        "diagnostic": "model_token_limit_verified",
+    }
+
+
+def _local_model_token_info(text: str, model_name: str, revision: str | None) -> tuple[int, int]:
+    model = _load_sentence_transformer_model(model_name, revision)
+    tokenizer = getattr(model, "tokenizer", None)
+    maximum = int(getattr(model, "max_seq_length", 0) or 0)
+    if tokenizer is None or maximum <= 0:
+        raise EmbeddingInputError("model tokenizer or token limit unavailable")
+    return len(tokenizer.encode(text, add_special_tokens=True)), maximum
+
+
+def _count_gemini_input_tokens(text: str, model_name: str) -> int:
+    """Use Gemini's model tokenizer so preparation matches provider tokenization."""
+    import os
+
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        raise EmbeddingInputError("GEMINI_API_KEY is required for token counting")
+    response = _get_gemini_client(api_key).models.count_tokens(model=model_name, contents=text)
+    count = getattr(response, "total_tokens", None)
+    if not isinstance(count, int) or count < 0:
+        raise EmbeddingInputError("Gemini token count unavailable")
+    return count
+
+
+def _is_retryable_embedding_error(error: Exception) -> bool:
+    status = getattr(error, "status_code", None) or getattr(error, "code", None)
+    if status in {408, 425, 429, 500, 502, 503, 504}:
+        return True
+    name = type(error).__name__.casefold()
+    message = str(error).casefold()
+    return isinstance(error, (TimeoutError, ConnectionError)) or any(
+        marker in name or marker in message
+        for marker in ("timeout", "temporarily unavailable", "rate limit", "resource exhausted", "connection reset")
+    )
+
+
+def _embedding_retry_delay(error: Exception, attempt: int, maximum: float) -> float:
+    retry_after = getattr(error, "retry_after", None)
+    response = getattr(error, "response", None)
+    headers = getattr(response, "headers", {}) or {}
+    if retry_after is None and hasattr(headers, "get"):
+        retry_after = headers.get("Retry-After")
+    try:
+        delay = float(retry_after) if retry_after is not None else min(0.25 * (2 ** attempt), maximum)
+    except (TypeError, ValueError):
+        delay = min(0.25 * (2 ** attempt), maximum)
+    return max(0.0, min(delay, maximum))
+
+
+def _embedding_cancelled(signal: Any) -> bool:
+    if signal is None:
+        return False
+    return bool(signal() if callable(signal) else signal.is_set())
+
+
+def _wait_for_embedding_retry(delay: float, signal: Any, deadline: float) -> None:
+    end = min(deadline, time.monotonic() + max(0.0, delay))
+    while True:
+        if _embedding_cancelled(signal):
+            raise InterruptedError("embedding request cancelled")
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            return
+        if signal is not None and not callable(signal) and hasattr(signal, "wait"):
+            if signal.wait(remaining):
+                raise InterruptedError("embedding request cancelled")
+            return
+        time.sleep(min(0.1, remaining))
+
+
+def _run_bounded_embedding_call(
+    provider_call: Any,
+    *,
+    deadline: float,
+    cancellation_signal: Any,
+) -> Any:
+    """Run provider/token-count work under the request deadline and capacity budget."""
+    while True:
+        if _embedding_cancelled(cancellation_signal):
+            raise InterruptedError("embedding request cancelled")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("embedding request timed out")
+        if _EMBEDDING_CAPACITY.acquire(timeout=min(0.1, remaining)):
+            break
+
+    try:
+        future = _EMBEDDING_EXECUTOR.submit(provider_call)
+    except Exception:
+        _EMBEDDING_CAPACITY.release()
+        raise
+    future.add_done_callback(lambda _future: _EMBEDDING_CAPACITY.release())
+    while True:
+        if _embedding_cancelled(cancellation_signal):
+            future.cancel()
+            raise InterruptedError("embedding request cancelled")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            future.cancel()
+            raise TimeoutError("embedding request timed out")
+        try:
+            result = future.result(timeout=min(0.1, remaining))
+        except FutureTimeoutError:
+            continue
+        if _embedding_cancelled(cancellation_signal):
+            raise InterruptedError("embedding request cancelled")
+        return result
 
 
 def build_embedding_backend_metadata(
@@ -409,8 +643,8 @@ def _deterministic_local_embedding(text: str) -> list[float]:
 
 def get_embedding_failure_policy(config: dict[str, Any]) -> str:
     policy = str(config.get("embedding_failure_policy") or EMBEDDING_FAILURE_POLICY_DEFAULT).strip().lower()
-    if policy in {EMBEDDING_FAILURE_POLICY_DEFAULT, EMBEDDING_FAILURE_POLICY_RAISE}:
-        return policy
+    if policy == EMBEDDING_FAILURE_POLICY_RAISE:
+        return EMBEDDING_FAILURE_POLICY_RAISE
     return EMBEDDING_FAILURE_POLICY_DEFAULT
 
 
@@ -423,11 +657,18 @@ def _load_sentence_transformer_model(model_name: str, revision: str | None) -> A
         revision=revision,
         device="cpu",
         trust_remote_code=False,
+        local_files_only=True,
     )
 
 
 def _sentence_transformer_embedding(text: str, model_name: str, revision: str | None) -> list[float]:
     model = _load_sentence_transformer_model(model_name, revision)
+    tokenizer = getattr(model, "tokenizer", None)
+    maximum_tokens = getattr(model, "max_seq_length", None)
+    if tokenizer is not None and maximum_tokens is not None:
+        token_ids = tokenizer.encode(" ".join(text.split()).strip(), add_special_tokens=True)
+        if len(token_ids) > int(maximum_tokens):
+            raise EmbeddingInputError("input exceeds model token limit")
     encoded = model.encode(
         [" ".join(text.split()).strip()],
         convert_to_numpy=True,
@@ -447,16 +688,25 @@ def _get_gemini_client(api_key: str) -> Any:
     return genai.Client(api_key=api_key)
 
 
-def _gemini_embedding(text: str, model_name: str, dimension: int) -> list[float]:
+def _gemini_embedding(
+    text: str,
+    model_name: str,
+    dimension: int,
+    *,
+    task_type: str | None = None,
+) -> list[float]:
     import os
 
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY is required for the Google Gemini embedding backend")
+    request_config: dict[str, Any] = {"output_dimensionality": dimension}
+    if task_type:
+        request_config["task_type"] = task_type
     response = _get_gemini_client(api_key).models.embed_content(
         model=model_name,
         contents=" ".join(text.split()).strip(),
-        config={"output_dimensionality": dimension},
+        config=request_config,
     )
     embeddings = getattr(response, "embeddings", None) or []
     if not embeddings:
@@ -473,7 +723,11 @@ def generate_embedding(
     *,
     model_name: str | None = None,
 ) -> list[float]:
-    return list(generate_embedding_with_metadata(text, config, model_name=model_name)["embedding"])
+    result = generate_embedding_with_metadata(text, config, model_name=model_name)
+    vector = result.get("embedding")
+    if not isinstance(vector, list):
+        raise RuntimeError(f"embedding unavailable: {result.get('failure_reason') or 'provider_failure'}")
+    return list(vector)
 
 
 def generate_embedding_with_metadata(
@@ -483,39 +737,120 @@ def generate_embedding_with_metadata(
     model_name: str | None = None,
 ) -> dict[str, Any]:
     backend = get_embedding_backend(config)
-    if backend not in SEMANTIC_EMBEDDING_BACKENDS:
-        return _deterministic_embedding_result(text, config, backend=backend)
     selected_model = str(model_name or get_shortlist_embedding_model(config))
+    cancellation_signal = config.get("_embedding_cancellation_event")
+    if _embedding_cancelled(cancellation_signal):
+        return {
+            "embedding": None,
+            **build_embedding_backend_metadata(config, configured_model=selected_model, backend=backend),
+            "available": False,
+            "failure_reason": "cancelled",
+            "failure_scope": "request",
+            "input_diagnostics": {"text": None, "failure_reason": "cancelled_before_preparation"},
+        }
+    semantic = _semantic_alignment_config(config)
+    try:
+        timeout = max(0.1, min(float(semantic.get("request_timeout_seconds", 20.0)), 120.0))
+    except (TypeError, ValueError):
+        timeout = 20.0
+    deadline = time.monotonic() + timeout
+    preparation = prepare_embedding_input(
+        text,
+        config,
+        model_name=selected_model,
+        request_deadline=deadline,
+    )
+    normalized_text = preparation.get("text")
+    if backend not in SEMANTIC_EMBEDDING_BACKENDS:
+        return _deterministic_embedding_result(str(normalized_text or ""), config, backend=backend)
+    if not normalized_text:
+        return {
+            "embedding": None,
+            **build_embedding_backend_metadata(config, backend=backend),
+            "available": False,
+            "failure_reason": str(preparation.get("failure_reason") or "empty_input"),
+            "failure_scope": str(preparation.get("failure_scope") or "input"),
+            "input_diagnostics": preparation,
+        }
     revision = get_embedding_model_revision(config, selected_model)
     try:
+        retry_limit = max(0, min(int(semantic.get("max_retries", 1)), 4))
+        retry_delay_max = max(0.0, min(float(semantic.get("max_retry_delay_seconds", 2.0)), 10.0))
+        cancellation_event = config.get("_embedding_cancellation_event")
         if backend == GEMINI_EMBEDDING_BACKEND:
-            vector = _gemini_embedding(text, selected_model, get_embedding_dimension(config, backend))
-        else:
-            vector = _sentence_transformer_embedding(text, selected_model, revision)
-        expected_dimension = get_embedding_dimension(config, backend)
-        if len(vector) != expected_dimension:
-            raise ValueError(
-                f"embedding dimension mismatch: expected {expected_dimension}, got {len(vector)}"
+            task_type = None
+            if str(semantic.get("task_strategy") or "") == "asymmetric_retrieval_v1":
+                task_type = "RETRIEVAL_QUERY" if config.get("_embedding_request_role") == "query" else "RETRIEVAL_DOCUMENT"
+            provider_call = lambda: _gemini_embedding(
+                normalized_text,
+                selected_model,
+                get_embedding_dimension(config, backend),
+                task_type=task_type,
             )
+        else:
+            provider_call = lambda: _sentence_transformer_embedding(normalized_text, selected_model, revision)
+        attempt = 0
+        while True:
+            try:
+                vector = _run_bounded_embedding_call(
+                    provider_call,
+                    deadline=deadline,
+                    cancellation_signal=cancellation_event,
+                )
+                break
+            except Exception as request_error:
+                if attempt >= retry_limit or not _is_retryable_embedding_error(request_error):
+                    raise
+                delay = _embedding_retry_delay(request_error, attempt, retry_delay_max)
+                _wait_for_embedding_retry(delay, cancellation_event, deadline)
+                attempt += 1
+        expected_dimension = get_embedding_dimension(config, backend)
+        validated = validate_embedding_vector(vector, expected_dimension=expected_dimension)
+        if validated is None:
+            return {
+                "embedding": None,
+                **build_embedding_backend_metadata(config, configured_model=selected_model, backend=backend),
+                "available": False,
+                "failure_reason": "invalid_provider_vector",
+                "failure_scope": "item",
+            }
+        if bool(semantic.get("normalize_embeddings", False)):
+            norm = math.sqrt(sum(value * value for value in validated))
+            validated = [value / norm for value in validated]
         return {
-            "embedding": vector,
+            "embedding": validated,
+            "available": True,
+            "input_diagnostics": preparation,
             **build_embedding_backend_metadata(
                 config,
                 configured_model=selected_model,
                 backend=backend,
             ),
         }
+    except EmbeddingInputError as exc:
+        return {
+            "embedding": None,
+            **build_embedding_backend_metadata(config, configured_model=selected_model, backend=backend),
+            "available": False,
+            "failure_reason": "model_input_limit",
+            "failure_scope": "input",
+            "input_diagnostics": {**preparation, "failure_detail": str(exc)},
+        }
     except Exception as exc:
-        if get_embedding_failure_policy(config) == EMBEDDING_FAILURE_POLICY_RAISE:
-            if backend == GEMINI_EMBEDDING_BACKEND:
-                raise RuntimeError(
-                    f"Google Gemini embedding backend unavailable: {selected_model}; check GEMINI_API_KEY and API access"
-                ) from exc
-            raise RuntimeError(
-                f"sentence-transformers embedding backend unavailable: {selected_model}@{revision or 'default'}"
-            ) from exc
-        logger.warning("%s embedding backend unavailable; using deterministic fallback", backend, exc_info=True)
-        return _deterministic_embedding_result(text, config, backend="sqlite_deterministic_local")
+        logger.warning(
+            "%s embedding backend unavailable; semantic retrieval is unavailable (failure_type=%s)",
+            backend,
+            type(exc).__name__,
+        )
+        failure_reason = "cancelled" if isinstance(exc, InterruptedError) else "timeout" if isinstance(exc, TimeoutError) else "provider_failure"
+        return {
+            "embedding": None,
+            **build_embedding_backend_metadata(config, configured_model=selected_model, backend=backend),
+            "available": False,
+            "failure_reason": failure_reason,
+            "failure_scope": "request" if failure_reason in {"cancelled", "timeout"} else "backend",
+            "input_diagnostics": preparation,
+        }
 
 
 def _deterministic_embedding_result(
@@ -618,29 +953,42 @@ def embed_and_store_jobs(
         existing: set[tuple[str, str, str, str]] = set()
         for start in range(0, len(current_keys), EMBEDDING_CACHE_LOOKUP_CHUNK_SIZE):
             key_chunk = current_keys[start : start + EMBEDDING_CACHE_LOOKUP_CHUNK_SIZE]
-            existing.update(
-                (str(row[0]), str(row[1]), str(row[2]), str(row[3]))
-                for row in conn.execute(
-                    "SELECT job_url, chunk_type, embedding_input_signature, embedding_contract_fingerprint "
-                    "FROM job_embeddings WHERE (job_url, chunk_type, embedding_input_signature, embedding_contract_fingerprint) "
-                    f"IN ({','.join(['(?, ?, ?, ?)'] * len(key_chunk))})",
-                    [value for key in key_chunk for value in key],
-                )
-            )
+            for row in conn.execute(
+                "SELECT job_url, chunk_type, embedding_input_signature, embedding_contract_fingerprint, embedding_json "
+                "FROM job_embeddings WHERE (job_url, chunk_type, embedding_input_signature, embedding_contract_fingerprint) "
+                f"IN ({','.join(['(?, ?, ?, ?)'] * len(key_chunk))})",
+                [value for key in key_chunk for value in key],
+            ):
+                key = (str(row[0]), str(row[1]), str(row[2]), str(row[3]))
+                try:
+                    cached_vector = json.loads(row[4])
+                except (TypeError, ValueError):
+                    cached_vector = None
+                if validate_embedding_vector(
+                    cached_vector,
+                    expected_dimension=get_embedding_dimension(config),
+                ) is not None:
+                    existing.add(key)
+                else:
+                    conn.execute(
+                        "DELETE FROM job_embeddings WHERE job_url=? AND chunk_type=? "
+                        "AND embedding_input_signature=? AND embedding_contract_fingerprint=?",
+                        key,
+                    )
     for job, signature_record, chunk in prepared_jobs:
+        if _embedding_cancelled(config.get("_embedding_cancellation_event")):
+            break
         key = (str(job.get("job_url") or ""), chunk["chunk_type"], signature_record["signature"], contract_fingerprint)
         if key in existing:
             job["embedding_reuse_status"] = REUSED_CACHED_EMBEDDING_STATUS
             continue
         if backend_failed and configured_backend in SEMANTIC_EMBEDDING_BACKENDS:
-            embedding_result = _deterministic_embedding_result(chunk["chunk_text"], config)
-        else:
-            embedding_result = generate_embedding_with_metadata(chunk["chunk_text"], config)
-            if (
-                configured_backend in SEMANTIC_EMBEDDING_BACKENDS
-                and str(embedding_result.get("backend_id") or "") != configured_backend
-            ):
+            continue
+        embedding_result = generate_embedding_with_metadata(chunk["chunk_text"], config)
+        if not isinstance(embedding_result.get("embedding"), list):
+            if embedding_result.get("failure_scope") in {"backend", "request"}:
                 backend_failed = True
+            continue
         vector = list(embedding_result["embedding"])
         actual_contract_fingerprint = str(embedding_result["contract_fingerprint"])
         job["embedding_contract_fingerprint"] = actual_contract_fingerprint
@@ -740,14 +1088,12 @@ def embed_and_store_candidate(
     backend_failed = False
     for chunk in candidate_chunks:
         if backend_failed and configured_backend in SEMANTIC_EMBEDDING_BACKENDS:
-            embedding_result = _deterministic_embedding_result(chunk["chunk_text"], config)
-        else:
-            embedding_result = generate_embedding_with_metadata(chunk["chunk_text"], config)
-            if (
-                configured_backend in SEMANTIC_EMBEDDING_BACKENDS
-                and str(embedding_result.get("backend_id") or "") != configured_backend
-            ):
+            continue
+        embedding_result = generate_embedding_with_metadata(chunk["chunk_text"], config)
+        if not isinstance(embedding_result.get("embedding"), list):
+            if embedding_result.get("failure_scope") in {"backend", "request"}:
                 backend_failed = True
+            continue
         vector = list(embedding_result["embedding"])
         rows.append(
             (

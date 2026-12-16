@@ -27,6 +27,7 @@ store_evidence_selection : persist selected evidence to local sqlite store
 """
 
 import copy
+from concurrent.futures import Future
 import hashlib
 import json
 import math
@@ -47,7 +48,7 @@ from fitcv.candidate import (
     flatten_skills,
     managed_candidate_profile_provenance,
 )
-from fitcv.config import get_embedding_model, normalize_evidence_retrieval_config
+from fitcv.config import get_embedding_model, normalize_embedding_config, normalize_evidence_retrieval_config
 from fitcv.semantic_snapshot import (
     build_semantic_snapshot,
     compile_semantic_policy,
@@ -65,8 +66,12 @@ from fitcv.embeddings import (
     SEMANTIC_EMBEDDING_BACKENDS,
     build_embedding_backend_metadata,
     build_embedding_contract_fingerprint,
+    build_embedding_request_identity,
     generate_embedding_with_metadata,
     get_embedding_backend,
+    get_embedding_dimension,
+    prepare_embedding_input,
+    validate_embedding_vector,
 )
 from fitcv.ranking import _normalize_text, _role_family_neighbors, infer_role_family
 from fitcv.rule_filter import canonicalize_skill
@@ -168,6 +173,8 @@ DEFAULT_STACK_LINES_PER_PROJECT = 2
 _CANDIDATE_EMBEDDING_CACHE_MAX = 512
 _CANDIDATE_EMBEDDING_CACHE: OrderedDict[str, list[float]] = OrderedDict()
 _CANDIDATE_EMBEDDING_CACHE_LOCK = threading.Lock()
+_INFLIGHT_EMBEDDINGS: dict[str, Future[dict[str, Any]]] = {}
+_INFLIGHT_EMBEDDINGS_LOCK = threading.Lock()
 _STOPWORDS = {
     "a",
     "an",
@@ -1019,6 +1026,9 @@ def _semantic_runtime_state() -> dict[str, Any]:
         "semantic_backend_id": None,
         "semantic_backend_metadata": {},
         "semantic_backend_failed": False,
+        "semantic_unavailable_channels": set(),
+        "semantic_item_rejection_count": 0,
+        "semantic_backend_failure_count": 0,
         "candidate_embedding_fresh_count": 0,
         "candidate_embedding_reused_count": 0,
         "job_embedding_fresh_count": 0,
@@ -1085,11 +1095,29 @@ def _embed_text_cached(
         return []
     if runtime_state.get("semantic_backend_failed"):
         return []
-    contract_fingerprint = build_embedding_contract_fingerprint(
-        config,
-        configured_model=model_name,
-    )["fingerprint"]
-    cache_key = f"{cache_namespace}:{contract_fingerprint}:{normalized_text.casefold()}"
+    semantic = (normalize_embedding_config(config).get("evidence_retrieval") or {}).get("semantic_alignment") or {}
+    role = "document" if cache_namespace == "candidate" else "query"
+    instruction_key = "document_instruction" if role == "document" else "query_instruction"
+    instruction = " ".join(str(semantic.get(instruction_key) or "").split()).strip()
+    requested_text = f"{instruction}\n{normalized_text}" if instruction else normalized_text
+    preparation = prepare_embedding_input(requested_text, config)
+    prepared_text = preparation.get("text")
+    if not prepared_text:
+        runtime_state["semantic_input_rejection_count"] = int(
+            runtime_state.get("semantic_input_rejection_count") or 0
+        ) + 1
+        input_diagnostics = runtime_state.setdefault("semantic_input_diagnostics", [])
+        input_diagnostics.append({
+            "cache_namespace": cache_namespace,
+            "failure_reason": preparation.get("failure_reason"),
+            "original_chars": preparation.get("original_chars"),
+        })
+        del input_diagnostics[:-20]
+        return []
+    contract = build_embedding_contract_fingerprint(config, configured_model=model_name)
+    contract_fingerprint = str(contract["fingerprint"])
+    cache_key = build_embedding_request_identity(config, prepared_text, role=role, model_name=model_name)
+    expected_dimension = get_embedding_dimension(config)
     embedding_cache = runtime_state["embedding_cache"]
     cached = embedding_cache.get(cache_key)
     if isinstance(cached, dict):
@@ -1098,7 +1126,12 @@ def _embed_text_cached(
     else:
         cached_backend_id = ""
         cached_vector = None
-    if cached_backend_id in SEMANTIC_EMBEDDING_BACKENDS and isinstance(cached_vector, list):
+    validated_cached = validate_embedding_vector(cached_vector, expected_dimension=expected_dimension)
+    if (
+        cached_backend_id in SEMANTIC_EMBEDDING_BACKENDS
+        and str(cached.get("contract_fingerprint") or "") == contract_fingerprint
+        and validated_cached is not None
+    ):
         if cache_namespace == "candidate":
             runtime_state["candidate_embedding_reused_count"] = int(
                 runtime_state.get("candidate_embedding_reused_count") or 0
@@ -1107,25 +1140,53 @@ def _embed_text_cached(
             runtime_state["job_embedding_reused_count"] = int(
                 runtime_state.get("job_embedding_reused_count") or 0
             ) + 1
-        return list(cached_vector)
+        return validated_cached
+    if cached is not None:
+        embedding_cache.pop(cache_key, None)
     if cache_namespace == "candidate":
         with _CANDIDATE_EMBEDDING_CACHE_LOCK:
             cached = _CANDIDATE_EMBEDDING_CACHE.get(cache_key)
             if cached is not None:
                 _CANDIDATE_EMBEDDING_CACHE.move_to_end(cache_key)
-        if isinstance(cached, dict) and str(cached.get("backend_id") or "") in SEMANTIC_EMBEDDING_BACKENDS:
-            cached_vector = cached.get("embedding")
-            if not isinstance(cached_vector, list):
-                cached_vector = None
-        else:
-            cached_vector = None
+        cached_vector = (
+            validate_embedding_vector(cached.get("embedding"), expected_dimension=expected_dimension)
+            if isinstance(cached, dict)
+            and str(cached.get("backend_id") or "") in SEMANTIC_EMBEDDING_BACKENDS
+            and str(cached.get("contract_fingerprint") or "") == contract_fingerprint
+            else None
+        )
         if cached_vector is not None:
             embedding_cache[cache_key] = dict(cached)
             runtime_state["candidate_embedding_reused_count"] = int(
                 runtime_state.get("candidate_embedding_reused_count") or 0
             ) + 1
             return list(cached_vector)
-    embedding_result = generate_embedding_with_metadata(normalized_text, config, model_name=model_name)
+        if isinstance(cached, dict):
+            with _CANDIDATE_EMBEDDING_CACHE_LOCK:
+                _CANDIDATE_EMBEDDING_CACHE.pop(cache_key, None)
+
+    owner = False
+    with _INFLIGHT_EMBEDDINGS_LOCK:
+        in_flight = _INFLIGHT_EMBEDDINGS.get(cache_key)
+        if in_flight is None:
+            in_flight = Future()
+            _INFLIGHT_EMBEDDINGS[cache_key] = in_flight
+            owner = True
+    if owner:
+        try:
+            request_config = {**config, "_embedding_request_role": role}
+            embedding_result = generate_embedding_with_metadata(prepared_text, request_config, model_name=model_name)
+            if preparation.get("truncated"):
+                embedding_result = {**embedding_result, "input_diagnostics": preparation}
+            in_flight.set_result(dict(embedding_result))
+        except BaseException as exc:
+            in_flight.set_exception(exc)
+            raise
+        finally:
+            with _INFLIGHT_EMBEDDINGS_LOCK:
+                _INFLIGHT_EMBEDDINGS.pop(cache_key, None)
+    else:
+        embedding_result = in_flight.result()
     actual_backend_id = str(embedding_result.get("backend_id") or "")
     runtime_state["semantic_backend_id"] = actual_backend_id
     runtime_state["semantic_backend_metadata"] = {
@@ -1139,10 +1200,45 @@ def _embed_text_cached(
             "contract_fingerprint",
         )
     }
+    input_diagnostics = embedding_result.get("input_diagnostics")
+    if isinstance(input_diagnostics, dict) and input_diagnostics.get("truncated"):
+        diagnostics = runtime_state.setdefault("semantic_input_diagnostics", [])
+        diagnostics.append(dict(input_diagnostics))
+        del diagnostics[:-20]
+    vector = validate_embedding_vector(
+        embedding_result.get("embedding"),
+        expected_dimension=expected_dimension,
+    )
+    if vector is None:
+        failure_scope = str(embedding_result.get("failure_scope") or "item")
+        if failure_scope in {"backend", "request"}:
+            runtime_state["semantic_backend_failure_count"] = int(
+                runtime_state.get("semantic_backend_failure_count") or 0
+            ) + 1
+            try:
+                failure_budget = max(1, min(int(semantic.get("failure_budget", 3)), 20))
+            except (TypeError, ValueError):
+                failure_budget = 3
+            if (
+                failure_scope == "request"
+                and embedding_result.get("failure_reason") == "cancelled"
+            ) or int(runtime_state["semantic_backend_failure_count"]) >= failure_budget:
+                runtime_state["semantic_backend_failed"] = True
+        elif failure_scope == "input":
+            runtime_state["semantic_input_rejection_count"] = int(
+                runtime_state.get("semantic_input_rejection_count") or 0
+            ) + 1
+            input_diagnostics = runtime_state.setdefault("semantic_input_diagnostics", [])
+            input_diagnostics.append(dict(embedding_result.get("input_diagnostics") or {}))
+            del input_diagnostics[:-20]
+        else:
+            runtime_state["semantic_item_rejection_count"] = int(
+                runtime_state.get("semantic_item_rejection_count") or 0
+            ) + 1
+        return []
     if actual_backend_id not in SEMANTIC_EMBEDDING_BACKENDS:
         runtime_state["semantic_backend_failed"] = True
         return []
-    vector = list(embedding_result["embedding"])
     cache_record = {
         "embedding": vector,
         "backend_id": actual_backend_id,
@@ -1325,9 +1421,10 @@ def _semantic_similarity(
     config: dict[str, Any],
     model_name: str,
     runtime_state: dict[str, Any],
-) -> float:
+    match_detail: dict[str, Any] | None = None,
+) -> float | None:
     if not item_text or not job_texts:
-        return 0.0
+        return None
     item_vector = _embed_text_cached(
         item_text,
         config=config,
@@ -1336,8 +1433,8 @@ def _semantic_similarity(
         cache_namespace="candidate",
     )
     if not item_vector:
-        return 0.0
-    best_score = 0.0
+        return None
+    best_score: float | None = None
     for job_text in job_texts:
         if not job_text:
             continue
@@ -1349,9 +1446,13 @@ def _semantic_similarity(
             cache_namespace="job",
         )
         if not job_vector:
-            continue
-        best_score = max(best_score, _cosine_similarity(item_vector, job_vector))
-    return _clamp_score(best_score)
+            return None
+        score = _cosine_similarity(item_vector, job_vector)
+        if best_score is None or score > best_score:
+            best_score = score
+            if match_detail is not None:
+                match_detail["matched_query_text"] = job_text
+    return _clamp_score(best_score) if best_score is not None else None
 
 
 def normalise_evidence_item(
@@ -2677,20 +2778,17 @@ def _hybrid_score(lexical_score: float, semantic_score: float, lexical_weight: f
 
 def _score_components(
     lexical_score: float,
-    semantic_score: float,
+    semantic_score: float | None,
     *,
     lexical_weight: float,
     semantic_weight: float,
-) -> dict[str, float]:
+) -> dict[str, Any]:
     return {
         "lexical": round(lexical_score, 6),
-        "semantic": round(semantic_score, 6),
+        "semantic": round(semantic_score, 6) if semantic_score is not None else None,
         "combined": round(
-            _hybrid_score(
-                lexical_score,
-                semantic_score,
-                lexical_weight,
-                semantic_weight,
+            lexical_score if semantic_score is None else _hybrid_score(
+                lexical_score, semantic_score, lexical_weight, semantic_weight
             ),
             6,
         ),
@@ -2723,24 +2821,63 @@ def _score_channel_components(
     semantic_item_text_fn: Any,
     lexical_weight_key: str,
     semantic_weight_key: str,
-) -> dict[str, float]:
+) -> dict[str, Any]:
     lexical_score = float(lexical_score_fn(item, job_context))
-    semantic_score = 0.0
+    semantic_score: float | None = None
     lexical_weight, semantic_weight = _effective_channel_weights(
         semantic_settings,
         lexical_weight_key=lexical_weight_key,
         semantic_weight_key=semantic_weight_key,
     )
     if semantic_settings["enabled"] and config is not None:
+        match_detail: dict[str, Any] = {}
         semantic_score = _semantic_similarity(
             job_texts=[str(value) for value in semantic_job_texts_fn(job_context) if value],
             item_text=str(semantic_item_text_fn(item)),
             config=config,
             model_name=str(semantic_settings["model"]),
             runtime_state=runtime_state,
+            match_detail=match_detail,
         )
         if runtime_state.get("semantic_backend_failed"):
             semantic_settings["enabled"] = False
+            lexical_weight, semantic_weight = (1.0, 0.0)
+        if semantic_score is not None:
+            channel_key = {
+                "required_skill_lexical_weight": REQUIRED_SKILL_SUPPORT_CHANNEL,
+                "role_lexical_weight": ROLE_ALIGNMENT_CHANNEL,
+                "responsibility_lexical_weight": RESPONSIBILITY_ALIGNMENT_CHANNEL,
+                "domain_lexical_weight": DOMAIN_ALIGNMENT_CHANNEL,
+            }.get(lexical_weight_key)
+            query_text = str(match_detail.get("matched_query_text") or "")
+            matching_requirement_ids = [
+                str(
+                    descriptor.get("source_requirement_id")
+                    or descriptor.get("requirement_instance_id")
+                    or descriptor.get("requirement_id")
+                    or ""
+                )
+                for descriptor in list(job_context.get("requirement_descriptors") or [])
+                if query_text and query_text.casefold() == str(descriptor.get("requirement") or "").casefold()
+            ]
+            match_detail.update({
+                "evidence_id": str(item.get("evidence_id") or "") or None,
+                "comparison_id": channel_key,
+                "requirement_ids": sorted(value for value in matching_requirement_ids if value),
+                "similarity": round(float(semantic_score), 6),
+            })
+            semantic_matches = runtime_state.setdefault("semantic_matches", [])
+            semantic_matches.append(match_detail)
+            del semantic_matches[:-100]
+        elif semantic_score is None:
+            channel_key = {
+                "required_skill_lexical_weight": REQUIRED_SKILL_SUPPORT_CHANNEL,
+                "role_lexical_weight": ROLE_ALIGNMENT_CHANNEL,
+                "responsibility_lexical_weight": RESPONSIBILITY_ALIGNMENT_CHANNEL,
+                "domain_lexical_weight": DOMAIN_ALIGNMENT_CHANNEL,
+            }.get(lexical_weight_key)
+            if channel_key:
+                runtime_state.setdefault("semantic_unavailable_channels", set()).add(channel_key)
             lexical_weight, semantic_weight = (1.0, 0.0)
     return _score_components(
         lexical_score,
@@ -2881,15 +3018,19 @@ def _select_channel_candidates(
     config: dict[str, Any] | None,
     semantic_settings: dict[str, Any],
     runtime_state: dict[str, Any],
+    force_lexical: bool = False,
 ) -> list[dict[str, Any]]:
     candidates: list[dict[str, Any]] = []
+    scoring_settings = dict(semantic_settings)
+    if force_lexical:
+        scoring_settings["enabled"] = False
     for item in items:
         channel_subscore = _channel_score_components(
             item,
             channel,
             job_context,
             config=config,
-            semantic_settings=semantic_settings,
+            semantic_settings=scoring_settings,
             runtime_state=runtime_state,
         )
         channel_score = float(channel_subscore["combined"])
@@ -4136,6 +4277,18 @@ def retrieve_evidence_bundle(
     if runtime_state.get("semantic_backend_failed"):
         semantic_settings["enabled"] = False
         channel_pools = _build_channel_pools()
+    elif runtime_state.get("semantic_unavailable_channels"):
+        for channel in sorted(runtime_state["semantic_unavailable_channels"]):
+            channel_pools[channel] = _select_channel_candidates(
+                items=base_items,
+                channel=channel,
+                job_context=coerced_job_context,
+                pool_size=int(semantic_settings["channel_pool_size"]),
+                config=config,
+                semantic_settings=semantic_settings,
+                runtime_state=runtime_state,
+                force_lexical=True,
+            )
     if resolve_experience_evidence_mode(config) == "loose":
         loose_candidates = [
             {
@@ -4222,6 +4375,19 @@ def retrieve_evidence_bundle(
         "semantic_methods": _semantic_methods(bool(semantic_settings["enabled"])),
         "reuse_state": _semantic_reuse_state(runtime_state),
         "embedding_counts": _semantic_embedding_counts(runtime_state),
+        "match_provenance": [
+            {
+                "evidence_id": match.get("evidence_id"),
+                "comparison_id": match.get("comparison_id"),
+                "requirement_ids": list(match.get("requirement_ids") or []),
+                "similarity": match.get("similarity"),
+            }
+            for match in list(runtime_state.get("semantic_matches") or [])[-100:]
+        ],
+        "item_rejection_count": int(runtime_state.get("semantic_item_rejection_count") or 0),
+        "input_rejection_count": int(runtime_state.get("semantic_input_rejection_count") or 0),
+        "input_diagnostics": list(runtime_state.get("semantic_input_diagnostics") or [])[-20:],
+        "lexical_fallback_channels": sorted(runtime_state.get("semantic_unavailable_channels") or []),
         "embedding_backend": dict(
             runtime_state.get("semantic_backend_metadata")
             or (

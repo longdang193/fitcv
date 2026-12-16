@@ -2398,7 +2398,7 @@ def test_build_cv_analysis_input_fingerprint_changes_when_semantic_alignment_cha
         job,
         {
             **config,
-            "cv_analysis": {
+            "evidence_retrieval": {
                 "semantic_alignment": {
                     "enabled": True,
                     "responsibility_lexical_weight": 0.10,

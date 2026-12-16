@@ -290,6 +290,8 @@ def _execute_requirement_aware_shortlist_stage(
     reporter: Any | None,
     pipeline_store: Any,
     set_span_attributes: Callable[[dict[str, Any]], None],
+    cancellation_check: Callable[[], bool] | None = None,
+    cancellation_error_cls: type[Exception] = RuntimeError,
     persist: bool = True,
     reassess_fn: Callable[[dict[str, Any], list[dict[str, Any]], int], Any] | None = None,
     max_attempts: int = DEFAULT_MAX_ASSESSMENT_ATTEMPTS,
@@ -300,6 +302,10 @@ def _execute_requirement_aware_shortlist_stage(
         select_requirement_aware_jobs,
         shadow_rejected_derived_coverage,
     )
+
+    retrieval_config = config
+    if cancellation_check is not None:
+        retrieval_config = {**config, "_embedding_cancellation_event": cancellation_check}
 
     def assessment_rows(
         items: Iterable[Mapping[str, Any]],
@@ -378,6 +384,8 @@ def _execute_requirement_aware_shortlist_stage(
     historical_coverage_by_job: dict[str, dict[str, Any]] = {}
     working_jobs: list[dict[str, Any]] = []
     for job in passed_jobs:
+        if cancellation_check is not None and cancellation_check():
+            raise cancellation_error_cls("Cancelled during evidence retrieval")
         working_job = dict(job)
         identity = str(working_job.get("canonical_job_identity") or working_job.get("job_url") or "").strip()
         existing_coverage = (
@@ -432,9 +440,11 @@ def _execute_requirement_aware_shortlist_stage(
                 profile,
                 working_job,
                 3,
-                config=config,
+                config=retrieval_config,
                 evidence_projection=evidence_projection,
             )
+            if cancellation_check is not None and cancellation_check():
+                raise cancellation_error_cls("Cancelled during evidence retrieval")
             assessment_items = list(
                 bundle.get("assessment_candidates")
                 or bundle.get("merged_pool")
@@ -471,6 +481,8 @@ def _execute_requirement_aware_shortlist_stage(
                 ),
             )
         except Exception as exc:
+            if cancellation_check is not None and cancellation_check():
+                raise cancellation_error_cls("Cancelled during evidence retrieval") from exc
             is_structural, is_unsupported, failure_reason = _classify_assessment_exception(exc)
             assessment_failures += 1
             assessment_failures_by_job[identity] = failure_reason
@@ -505,9 +517,11 @@ def _execute_requirement_aware_shortlist_stage(
                 profile,
                 job,
                 retry_top_k,
-                config=config,
+                config=retrieval_config,
                 evidence_projection=evidence_projection,
             )
+            if cancellation_check is not None and cancellation_check():
+                raise cancellation_error_cls("Cancelled during evidence retrieval")
             retry_items = list(
                 bundle.get("assessment_candidates")
                 or bundle.get("merged_pool")

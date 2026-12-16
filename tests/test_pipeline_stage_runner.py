@@ -1,3 +1,5 @@
+import pytest
+
 from fitcv.contracts import build_stage_6_to_7_handoff, deserialize_stage_6_to_7_handoff
 from fitcv import pipeline_stage_runner
 
@@ -153,6 +155,41 @@ def test_requirement_aware_shortlist_does_not_use_vector_shortlist_store(monkeyp
     )
 
     assert admitted
+
+
+def test_requirement_aware_retrieval_passes_and_honors_run_cancellation(monkeypatch) -> None:
+    cancelled = False
+    observed_config: dict = {}
+    monkeypatch.setattr(
+        pipeline_stage_runner,
+        "build_evidence_projection",
+        lambda profile: {"items": [], "fingerprint": "projection-cancel"},
+    )
+
+    def retrieve(*args, **kwargs):
+        nonlocal cancelled
+        observed_config.update(kwargs["config"])
+        assert observed_config["_embedding_cancellation_event"] is cancellation_check
+        cancelled = True
+        return {"assessment_candidates": []}
+
+    def cancellation_check() -> bool:
+        return cancelled
+
+    monkeypatch.setattr(pipeline_stage_runner, "retrieve_evidence_bundle", retrieve)
+    with pytest.raises(RuntimeError, match="Cancelled during evidence retrieval"):
+        pipeline_stage_runner._execute_requirement_aware_shortlist_stage(
+            run_id="run-cancel",
+            state={},
+            profile={"revision": "profile-cancel"},
+            passed_jobs=[{"job_url": "https://example.test/cancel"}],
+            config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}},
+            reporter=None,
+            pipeline_store=type("Store", (), {"store_shortlist_admission_ledger": lambda *args: None})(),
+            set_span_attributes=lambda attributes: None,
+            cancellation_check=cancellation_check,
+            cancellation_error_cls=RuntimeError,
+        )
 
 
 def test_requirement_aware_shortlist_assesses_full_pool_before_compact_selection(monkeypatch) -> None:

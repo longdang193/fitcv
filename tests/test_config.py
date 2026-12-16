@@ -2287,3 +2287,23 @@ def test_load_control_plane_config_and_routing_part_carry_provider_max_in_flight
     cp_path.write_text(cp_path.read_text(encoding="utf-8").replace("max_in_flight: 3", "max_in_flight: 0"), encoding="utf-8")
     with pytest.raises(ValueError, match="max_in_flight"):
         load_control_plane_config(cp_path)
+
+
+def test_embedding_aliases_normalize_once_with_canonical_precedence() -> None:
+    normalized = config_module.normalize_embedding_config({
+        "embedding_backend": "sentence_transformers",
+        "embedding_model": "legacy-model",
+        "evidence_retrieval": {
+            "semantic_alignment": {
+                "embedding_backend": "google_gemini",
+                "model": "canonical-model",
+            }
+        },
+    })
+
+    semantic = normalized["evidence_retrieval"]["semantic_alignment"]
+    assert semantic["embedding_backend"] == "google_gemini"
+    assert semantic["model"] == "canonical-model"
+
+    legacy_only = config_module.normalize_embedding_config({"embedding_model": "legacy-model"})
+    assert legacy_only["evidence_retrieval"]["semantic_alignment"]["model"] == "legacy-model"

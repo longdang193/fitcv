@@ -1,10 +1,26 @@
 export { PIPELINE_SECTIONS } from "./sections-def";
 import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
-import { Button, LoadingState, ErrorState } from "../../components";
-import { apiClient } from "../../lib/api-client";
+import { Button, LoadingState, ErrorState, Notice, StatusBadge } from "../../components";
+import { apiClient, getApiErrorMessage } from "../../lib/api-client";
 import { notificationStore } from "../../lib/notifications";
 import { PipelineFieldDef, PipelineSectionId } from "./types";
 import { PIPELINE_SECTIONS, buildFallbackDefaults } from "./sections-def";
+import {
+  EmbeddingMode,
+  SEMANTIC_ALIGNMENT_DIMENSION_KEY,
+  SEMANTIC_ALIGNMENT_ENABLED_KEY,
+  SEMANTIC_ALIGNMENT_MODEL_KEY,
+  SemanticSchemaCapabilities,
+  applyEmbeddingModeChange,
+  applyEmbeddingModelChange,
+  deriveSemanticReadinessView,
+  extractSemanticSchemaCapabilities,
+  getCompatibleDimensionsForModel,
+  getCompatibleModelsForMode,
+  inferEmbeddingMode,
+  resolveEffectiveEmbeddingDimension,
+  validateSemanticEmbeddingCombination,
+} from "./semantic-embedding";
 
 export function normalizePipelineSectionId(sectionId?: PipelineSectionId): PipelineSectionId {
   if (sectionId === "cv-analysis") return "cv-generation";
@@ -69,15 +85,24 @@ function valuesEqual(left: unknown, right: unknown): boolean {
   return Array.isArray(left) || Array.isArray(right) ? JSON.stringify(left) === JSON.stringify(right) : left === right;
 }
 
-export function getDirtyChanges(baseValues: Record<string, any>, draftValues: Record<string, any>): Record<string, any> {
+export function getDirtyChanges(
+  baseValues: Record<string, any>,
+  draftValues: Record<string, any>,
+  extraOwnedKeys: readonly string[] = []
+): Record<string, any> {
   const changes: Record<string, any> = {};
-  for (const section of PIPELINE_SECTIONS) {
-    for (const key of section.ownedKeys) {
-      const equal = key === "rule_filter.selected_filters"
-        ? JSON.stringify([...(baseValues[key] || [])].sort()) === JSON.stringify([...(draftValues[key] || [])].sort())
-        : valuesEqual(baseValues[key], draftValues[key]);
-      if (!equal) changes[key] = draftValues[key];
-    }
+  const seenKeys = new Set<string>();
+  const allKeys = [
+    ...PIPELINE_SECTIONS.flatMap((section) => section.ownedKeys),
+    ...extraOwnedKeys,
+  ];
+  for (const key of allKeys) {
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    const equal = key === "rule_filter.selected_filters"
+      ? JSON.stringify([...(baseValues[key] || [])].sort()) === JSON.stringify([...(draftValues[key] || [])].sort())
+      : valuesEqual(baseValues[key], draftValues[key]);
+    if (!equal) changes[key] = draftValues[key];
   }
   return changes;
 }
@@ -169,6 +194,12 @@ export const PipelineSettingsDialog: React.FC<PipelineSettingsDialogProps> = ({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [conflictNotice, setConflictNotice] = useState<string | null>(null);
+  const [semanticCapabilities, setSemanticCapabilities] = useState<SemanticSchemaCapabilities>(() =>
+    extractSemanticSchemaCapabilities(undefined)
+  );
+  const [serverSemanticContext, setServerSemanticContext] = useState<Record<string, any> | null>(null);
+  const [serverValidationErrors, setServerValidationErrors] = useState<string[]>([]);
+  const [serverWarnings, setServerWarnings] = useState<Array<{ code?: string; message: string }>>([]);
   const dialogRef = useRef<HTMLDialogElement>(null);
   const triggerRef = useRef<HTMLElement | null>(null);
   const wasOpenRef = useRef(false);
@@ -178,12 +209,14 @@ export const PipelineSettingsDialog: React.FC<PipelineSettingsDialogProps> = ({
   const draftValuesRef = useRef<Record<string, any>>({});
   const revisionRef = useRef("");
   const managedGroupsRef = useRef<string[][]>([[...INCLUDED_SECTIONS_MANAGED_GROUP_KEYS]]);
+  const semanticCapabilitiesRef = useRef<SemanticSchemaCapabilities>(semanticCapabilities);
   const loadedRef = useRef(false);
   const loadRef = useRef({ id: 0, controller: null as AbortController | null });
 
   baseValuesRef.current = baseValues;
   draftValuesRef.current = draftValues;
   revisionRef.current = revision;
+  semanticCapabilitiesRef.current = semanticCapabilities;
 
   const handleNavKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
     const isNext = e.key === "ArrowDown" || e.key === "ArrowRight";
@@ -327,6 +360,22 @@ export const PipelineSettingsDialog: React.FC<PipelineSettingsDialogProps> = ({
       const defs = data.defaults || {};
       const rev = data.revision || "";
       managedGroupsRef.current = extractManagedGroupsFromSchema(data.schema);
+      const nextCapabilities = extractSemanticSchemaCapabilities(data.schema);
+      setSemanticCapabilities(nextCapabilities);
+      semanticCapabilitiesRef.current = nextCapabilities;
+      const nextValidationErrors = Array.isArray(data.validation_errors)
+        ? data.validation_errors.map((item: unknown) => String(item)).filter(Boolean)
+        : [];
+      const nextWarnings = Array.isArray(data.warnings)
+        ? data.warnings.filter((w: any) => w && typeof w.message === "string" && w.message.trim())
+        : [];
+      setServerValidationErrors(nextValidationErrors);
+      setServerWarnings(nextWarnings);
+      setServerSemanticContext({
+        embedding_readiness: data.embedding_readiness ?? null,
+        readiness: data.readiness ?? null,
+        validation_errors: nextValidationErrors,
+      });
 
       const mergedDefaults = { ...buildFallbackDefaults(), ...defs };
       const effectiveWorkflowLabel = resolveEffectiveCvWorkflowLabel(data);
@@ -338,7 +387,10 @@ export const PipelineSettingsDialog: React.FC<PipelineSettingsDialogProps> = ({
           : {}),
       };
 
-      const isDirty = Object.keys(getDirtyChanges(baseValuesRef.current, draftValuesRef.current)).length > 0;
+      const isDirty =
+        Object.keys(
+          getDirtyChanges(baseValuesRef.current, draftValuesRef.current, nextCapabilities.editableKeys)
+        ).length > 0;
       const remoteChanged =
         rev !== revisionRef.current || JSON.stringify(initialValues) !== JSON.stringify(baseValuesRef.current);
       if (resolveDraft || !isDirty || !loadedRef.current) {
@@ -356,7 +408,13 @@ export const PipelineSettingsDialog: React.FC<PipelineSettingsDialogProps> = ({
       if (request.id !== requestId || err?.name === "AbortError") return;
       if (isExplicitOfflineOrMock(allowOfflineFallback)) {
         const fallback = buildFallbackDefaults();
+        const fallbackCapabilities = extractSemanticSchemaCapabilities(undefined);
         managedGroupsRef.current = [[...INCLUDED_SECTIONS_MANAGED_GROUP_KEYS]];
+        setSemanticCapabilities(fallbackCapabilities);
+        semanticCapabilitiesRef.current = fallbackCapabilities;
+        setServerValidationErrors([]);
+        setServerWarnings([]);
+        setServerSemanticContext(null);
         setBaseValues(fallback);
         setDraftValues(fallback);
         setLatestServerValues(fallback);
@@ -384,9 +442,22 @@ export const PipelineSettingsDialog: React.FC<PipelineSettingsDialogProps> = ({
     };
   }, [open, loadSettings, initialSection]);
 
-  const dirtyChanges = useMemo(() => getDirtyChanges(baseValues, draftValues), [baseValues, draftValues]);
+  const dirtyChanges = useMemo(
+    () => getDirtyChanges(baseValues, draftValues, semanticCapabilities.editableKeys),
+    [baseValues, draftValues, semanticCapabilities.editableKeys]
+  );
 
   const dirtyCount = Object.keys(dirtyChanges).length;
+
+  const semanticReadinessView = useMemo(
+    () =>
+      deriveSemanticReadinessView({
+        values: draftValues,
+        serverData: serverSemanticContext,
+        capabilities: semanticCapabilities,
+      }),
+    [draftValues, serverSemanticContext, semanticCapabilities]
+  );
 
   const handleFieldChange = (key: string, value: any) => {
     setDraftValues((prev) => ({ ...prev, [key]: value }));
@@ -409,9 +480,13 @@ export const PipelineSettingsDialog: React.FC<PipelineSettingsDialogProps> = ({
     if (typeof window !== "undefined" && typeof window.confirm === "function") {
       if (!window.confirm(`Restore defaults for ${activeSection.title}?`)) return;
     }
+    const keysToRestore =
+      activeSection.id === "shortlisting"
+        ? [...activeSection.ownedKeys, ...semanticCapabilities.editableKeys]
+        : activeSection.ownedKeys;
     setDraftValues((prev) => {
       const next = { ...prev };
-      for (const key of activeSection.ownedKeys) {
+      for (const key of keysToRestore) {
         if (key === "rule_filter.selected_filters") {
           next[key] = canonicalDefaults[key] || [
             "seniority_mismatch",
@@ -434,19 +509,21 @@ export const PipelineSettingsDialog: React.FC<PipelineSettingsDialogProps> = ({
     }
     setDraftValues((prev) => {
       const next = { ...prev };
-      for (const section of PIPELINE_SECTIONS) {
-        for (const key of section.ownedKeys) {
-          if (key === "rule_filter.selected_filters") {
-            next[key] = canonicalDefaults[key] || [
-              "seniority_mismatch",
-              "missing_fit_context",
-              "location_type_excluded",
-              "contract_type_excluded",
-              "experience_level_excluded",
-            ];
-          } else if (canonicalDefaults[key] !== undefined) {
-            next[key] = canonicalDefaults[key];
-          }
+      const allKeys = [
+        ...PIPELINE_SECTIONS.flatMap((section) => section.ownedKeys),
+        ...semanticCapabilities.editableKeys,
+      ];
+      for (const key of allKeys) {
+        if (key === "rule_filter.selected_filters") {
+          next[key] = canonicalDefaults[key] || [
+            "seniority_mismatch",
+            "missing_fit_context",
+            "location_type_excluded",
+            "contract_type_excluded",
+            "experience_level_excluded",
+          ];
+        } else if (canonicalDefaults[key] !== undefined) {
+          next[key] = canonicalDefaults[key];
         }
       }
       return next;
@@ -474,6 +551,27 @@ export const PipelineSettingsDialog: React.FC<PipelineSettingsDialogProps> = ({
       }
     }
 
+    if (semanticCapabilitiesRef.current.editableKeys.some((key) => key in dirtyChanges)) {
+      const semanticComboError = validateSemanticEmbeddingCombination(
+        draftValuesRef.current,
+        semanticCapabilitiesRef.current
+      );
+      if (semanticComboError) {
+        setError(semanticComboError);
+        setActiveSectionId("shortlisting");
+        return;
+      }
+    }
+
+    const changedSemanticWeight = Object.keys(dirtyChanges).some(
+      (key) => key.startsWith("evidence_retrieval.semantic_alignment.") && key.endsWith("_weight")
+    );
+    if (changedSemanticWeight && draftValuesRef.current[SEMANTIC_ALIGNMENT_ENABLED_KEY] === false) {
+      setError("Turn on Semantic Alignment before changing semantic match weights.");
+      setActiveSectionId("shortlisting");
+      return;
+    }
+
     setSaving(true);
     setError(null);
     setConflictNotice(null);
@@ -493,7 +591,29 @@ export const PipelineSettingsDialog: React.FC<PipelineSettingsDialogProps> = ({
       const data = res.data?.data || res.data || {};
       const newValues = data.values || saveDraft;
       const newRevision = data.revision || saveRevision;
+      const nextCapabilities = data.schema
+        ? extractSemanticSchemaCapabilities(data.schema)
+        : semanticCapabilitiesRef.current;
+      const nextValidationErrors = Array.isArray(data.validation_errors)
+        ? data.validation_errors.map((item: unknown) => String(item)).filter(Boolean)
+        : [];
+      const nextWarnings = Array.isArray(data.warnings)
+        ? data.warnings.filter((w: any) => w && typeof w.message === "string" && w.message.trim())
+        : [];
 
+      setSemanticCapabilities(nextCapabilities);
+      semanticCapabilitiesRef.current = nextCapabilities;
+      setServerValidationErrors(nextValidationErrors);
+      setServerWarnings(nextWarnings);
+      setServerSemanticContext(
+        data.embedding_readiness || data.readiness || nextValidationErrors.length > 0
+          ? {
+              embedding_readiness: data.embedding_readiness ?? null,
+              readiness: data.readiness ?? null,
+              validation_errors: nextValidationErrors,
+            }
+          : null
+      );
       setBaseValues(newValues);
       setDraftValues(newValues);
       setLatestServerValues(newValues);
@@ -518,7 +638,11 @@ export const PipelineSettingsDialog: React.FC<PipelineSettingsDialogProps> = ({
           err.message || "Pipeline settings changed since last read. Reload to view updated settings."
         );
       } else {
-        setError(err.message || "Failed to save pipeline settings.");
+        const baseMsg = getApiErrorMessage(err, "Failed to save pipeline settings.");
+        const fieldMessages = Array.isArray(err?.fieldErrors)
+          ? err.fieldErrors.map((fe: any) => fe?.message).filter(Boolean)
+          : [];
+        setError(fieldMessages.length > 0 ? `${baseMsg} ${fieldMessages.join(" ")}` : baseMsg);
       }
     } finally {
       setSaving(false);
@@ -646,6 +770,30 @@ export const PipelineSettingsDialog: React.FC<PipelineSettingsDialogProps> = ({
                 </div>
               )}
 
+              {serverValidationErrors.length > 0 && (
+                <Notice variant="warn" role="alert">
+                  <div>
+                    <strong>Saved settings require attention</strong>
+                    <p style={{ margin: "4px 0 0" }}>
+                      {serverValidationErrors.join(" ")} Affected semantic comparisons degrade to lexical retrieval without blocking independent job processing.
+                    </p>
+                  </div>
+                </Notice>
+              )}
+
+              {serverWarnings.length > 0 && (
+                <Notice variant="warn">
+                  <div>
+                    <strong>Pipeline Settings Warnings</strong>
+                    <ul style={{ margin: "4px 0 0", paddingLeft: 18 }}>
+                      {serverWarnings.map((warning, index) => (
+                        <li key={warning.code || index}>{warning.message}</li>
+                      ))}
+                    </ul>
+                  </div>
+                </Notice>
+              )}
+
               <div className="pipeline-groups-stack">
                 {activeSection.groups.map((grp) => {
                   const groupIsDisabled =
@@ -683,14 +831,40 @@ export const PipelineSettingsDialog: React.FC<PipelineSettingsDialogProps> = ({
                           </div>
                         )}
                         {grp.fields.map((field) => {
+                          const isSemanticModelField =
+                            activeSection.id === "shortlisting" &&
+                            field.key === SEMANTIC_ALIGNMENT_MODEL_KEY;
+                          const effectiveModelEditable =
+                            isSemanticModelField && semanticCapabilities.modelEditable;
+                          const effectiveMode = inferEmbeddingMode(draftValues);
+                          const selectableMode: EmbeddingMode =
+                            effectiveMode === "offline" ? "offline" : "online";
+                          const compatibleModels = effectiveModelEditable
+                            ? getCompatibleModelsForMode(
+                                selectableMode,
+                                semanticCapabilities.modelOptions
+                              )
+                            : [];
+                          const currentModelValue = String(
+                            draftValues[SEMANTIC_ALIGNMENT_MODEL_KEY] ?? field.defaultValue ?? ""
+                          );
+                          const compatibleDimensions =
+                            isSemanticModelField && semanticCapabilities.dimensionEditable
+                              ? getCompatibleDimensionsForModel(
+                                  currentModelValue,
+                                  semanticCapabilities.dimensionOptions
+                                )
+                              : [];
+                          const currentDimensionValue = resolveEffectiveEmbeddingDimension(draftValues);
+
                           const controlId = "pipeline-setting-" + field.key.replace(/\./g, "-") + (field.member ? "-" + field.member : "");
                           const labelId = `${controlId}-label`;
                           const descId = `${controlId}-desc`;
                           const isMembership = field.type === "membership";
-                          const isReadonly = field.type === "readonly";
+                          const isReadonly = field.type === "readonly" && !effectiveModelEditable;
                           const isBoolean = field.type === "boolean";
                           const isNumber = field.type === "number";
-                          const isSelect = field.type === "select";
+                          const isSelect = field.type === "select" || effectiveModelEditable;
 
                           const isChecked = isMembership
                             ? (draftValues[field.key] || []).includes(field.member!)
@@ -711,113 +885,262 @@ export const PipelineSettingsDialog: React.FC<PipelineSettingsDialogProps> = ({
                               ? `${disabledBannerId} ${descId}`
                               : descId;
 
+                          const modeControlId = "pipeline-setting-evidence_retrieval-semantic_alignment-mode";
+                          const dimensionControlId =
+                            "pipeline-setting-evidence_retrieval-semantic_alignment-embedding_dimension";
+
                           return (
-                            <div key={controlId} className={"setting-row" + (isFieldDisabled ? " is-disabled" : "")}>
-                              <div>
-                                {isReadonly ? (
-                                  <span id={labelId}>
-                                    <strong>{field.label}</strong>
-                                  </span>
-                                ) : (
-                                  <label htmlFor={controlId}>
-                                    <strong>{field.label}</strong>
-                                  </label>
-                                )}
-                                <p id={descId}>{field.description}</p>
-                              </div>
-                              <div className="control">
-                                {isMembership && (
-                                  <label className="switch">
-                                    <input
-                                      id={controlId}
-                                      type="checkbox"
-                                      checked={isChecked}
-                                      disabled={isFieldDisabled}
+                            <React.Fragment key={controlId}>
+                              {isSemanticModelField && semanticCapabilities.modeEditable && (
+                                <div className="setting-row has-wide-control">
+                                  <div>
+                                    <label htmlFor={modeControlId}>
+                                      <strong>Embedding Mode</strong>
+                                    </label>
+                                    <p id={`${modeControlId}-desc`}>
+                                      Choose online Google Gemini embeddings or local-only offline Sentence Transformers without remote fallback.
+                                    </p>
+                                  </div>
+                                  <div className="control">
+                                    <select
+                                      id={modeControlId}
+                                      className="field"
+                                      value={selectableMode}
                                       onChange={(e) =>
-                                        handleMembershipToggle(field.key, field.member!, e.target.checked)
+                                        setDraftValues((prev) =>
+                                          applyEmbeddingModeChange(
+                                            prev,
+                                            e.target.value as EmbeddingMode,
+                                            semanticCapabilities
+                                          )
+                                        )
                                       }
-                                      aria-label={field.label}
-                                      aria-describedby={controlDescribedBy}
-                                    />
-                                    <span className="track" aria-hidden="true" />
-                                  </label>
-                                )}
+                                      aria-label="Embedding Mode"
+                                      aria-describedby={`${modeControlId}-desc`}
+                                    >
+                                      <option value="online">Online (Google Gemini)</option>
+                                      <option value="offline">Offline (Local-Only)</option>
+                                    </select>
+                                  </div>
+                                </div>
+                              )}
 
-                                {isBoolean && (
-                                  <label className="switch">
+                              <div
+                                className={
+                                  "setting-row" +
+                                  (isFieldDisabled ? " is-disabled" : "") +
+                                  (effectiveModelEditable ? " has-wide-control" : "")
+                                }
+                              >
+                                <div>
+                                  {isReadonly ? (
+                                    <span id={labelId}>
+                                      <strong>{field.label}</strong>
+                                    </span>
+                                  ) : (
+                                    <label htmlFor={controlId}>
+                                      <strong>{field.label}</strong>
+                                    </label>
+                                  )}
+                                  <p id={descId}>
+                                    {effectiveModelEditable
+                                      ? "Compatible embedding model for the selected execution mode."
+                                      : field.description}
+                                  </p>
+                                </div>
+                                <div className="control">
+                                  {isMembership && (
+                                    <label className="switch">
+                                      <input
+                                        id={controlId}
+                                        type="checkbox"
+                                        checked={isChecked}
+                                        disabled={isFieldDisabled}
+                                        onChange={(e) =>
+                                          handleMembershipToggle(field.key, field.member!, e.target.checked)
+                                        }
+                                        aria-label={field.label}
+                                        aria-describedby={controlDescribedBy}
+                                      />
+                                      <span className="track" aria-hidden="true" />
+                                    </label>
+                                  )}
+
+                                  {isBoolean && (
+                                    <label className="switch">
+                                      <input
+                                        id={controlId}
+                                        type="checkbox"
+                                        checked={isChecked}
+                                        disabled={isFieldDisabled}
+                                        onChange={(e) => handleFieldChange(field.key, e.target.checked)}
+                                        aria-label={field.label}
+                                        aria-describedby={controlDescribedBy}
+                                      />
+                                      <span className="track" aria-hidden="true" />
+                                    </label>
+                                  )}
+
+                                  {isNumber && (
                                     <input
                                       id={controlId}
-                                      type="checkbox"
-                                      checked={isChecked}
+                                      type="number"
+                                      className="field"
+                                      min={field.min}
+                                      max={field.max}
+                                      step={field.step}
+                                      value={numVal}
                                       disabled={isFieldDisabled}
-                                      onChange={(e) => handleFieldChange(field.key, e.target.checked)}
+                                      aria-invalid={validatePipelineSettingField(field, numVal) ? "true" : undefined}
+                                      onChange={(e) => {
+                                        const raw = e.target.value;
+                                        if (raw === "") {
+                                          handleFieldChange(field.key, "");
+                                          return;
+                                        }
+                                        const v = Number(raw);
+                                        handleFieldChange(field.key, Number.isFinite(v) ? v : raw);
+                                      }}
                                       aria-label={field.label}
                                       aria-describedby={controlDescribedBy}
                                     />
-                                    <span className="track" aria-hidden="true" />
-                                  </label>
-                                )}
+                                  )}
 
-                                {isNumber && (
-                                  <input
-                                    id={controlId}
-                                    type="number"
-                                    className="field"
-                                    min={field.min}
-                                    max={field.max}
-                                    step={field.step}
-                                    value={numVal}
-                                    disabled={isFieldDisabled}
-                                    aria-invalid={validatePipelineSettingField(field, numVal) ? "true" : undefined}
-                                    onChange={(e) => {
-                                      const raw = e.target.value;
-                                      if (raw === "") {
-                                        handleFieldChange(field.key, "");
-                                        return;
-                                      }
-                                      const v = Number(raw);
-                                      handleFieldChange(field.key, Number.isFinite(v) ? v : raw);
-                                    }}
-                                    aria-label={field.label}
-                                    aria-describedby={controlDescribedBy}
-                                  />
-                                )}
+                                  {isSelect && (
+                                    <select
+                                      id={controlId}
+                                      className="field"
+                                      value={selectVal}
+                                      disabled={isFieldDisabled}
+                                      onChange={(e) => {
+                                        if (effectiveModelEditable) {
+                                          const nextModel = e.target.value;
+                                          setDraftValues((prev) =>
+                                            applyEmbeddingModelChange(prev, nextModel, semanticCapabilities)
+                                          );
+                                          return;
+                                        }
+                                        handleFieldChange(field.key, e.target.value);
+                                      }}
+                                      aria-label={field.label}
+                                      aria-describedby={controlDescribedBy}
+                                    >
+                                      {(effectiveModelEditable
+                                        ? compatibleModels.map((entry) => ({
+                                            value: entry.model,
+                                            label: entry.label,
+                                          }))
+                                        : field.options || []
+                                      ).map((option) => (
+                                        <option key={option.value} value={option.value}>
+                                          {option.label}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  )}
 
-                                {isSelect && (
-                                  <select
-                                    id={controlId}
-                                    className="field"
-                                    value={selectVal}
-                                    disabled={isFieldDisabled}
-                                    onChange={(e) => handleFieldChange(field.key, e.target.value)}
-                                    aria-label={field.label}
-                                    aria-describedby={controlDescribedBy}
-                                  >
-                                    {(field.options || []).map((option) => (
-                                      <option key={option.value} value={option.value}>
-                                        {option.label}
-                                      </option>
-                                    ))}
-                                  </select>
-                                )}
-
-                                {isReadonly && (
-                                  <span
-                                    className="mirror-value"
-                                    id={controlId}
-                                    role="textbox"
-                                    aria-readonly="true"
-                                    tabIndex={0}
-                                    aria-labelledby={labelId}
-                                    aria-describedby={descId}
-                                  >
-                                    {field.readonlyValue ?? draftValues[field.key] ?? field.defaultValue}
-                                  </span>
-                                )}
+                                  {isReadonly && (
+                                    <span
+                                      className="mirror-value"
+                                      id={controlId}
+                                      role="textbox"
+                                      aria-readonly="true"
+                                      tabIndex={0}
+                                      aria-labelledby={labelId}
+                                      aria-describedby={descId}
+                                    >
+                                      {draftValues[field.key] ?? field.readonlyValue ?? field.defaultValue}
+                                    </span>
+                                  )}
+                                </div>
                               </div>
-                            </div>
+
+                              {isSemanticModelField && semanticCapabilities.dimensionEditable && (
+                                <div className="setting-row">
+                                  <div>
+                                    <label htmlFor={dimensionControlId}>
+                                      <strong>Embedding Dimension</strong>
+                                    </label>
+                                    <p id={`${dimensionControlId}-desc`}>
+                                      Vector output dimension compatible with the selected embedding model.
+                                    </p>
+                                  </div>
+                                  <div className="control">
+                                    <select
+                                      id={dimensionControlId}
+                                      className="field"
+                                      value={currentDimensionValue ?? ""}
+                                      onChange={(e) =>
+                                        handleFieldChange(
+                                          SEMANTIC_ALIGNMENT_DIMENSION_KEY,
+                                          Number(e.target.value)
+                                        )
+                                      }
+                                      aria-label="Embedding Dimension"
+                                      aria-describedby={`${dimensionControlId}-desc`}
+                                    >
+                                      {compatibleDimensions.map((dim) => (
+                                        <option key={dim} value={dim}>
+                                          {dim}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </div>
+                                </div>
+                              )}
+                            </React.Fragment>
                           );
                         })}
+
+                        {activeSection.id === "shortlisting" && grp.title === "Semantic Alignment" && (
+                          <div
+                            className="semantic-readiness-panel"
+                            aria-labelledby="semantic-readiness-title"
+                          >
+                            <div className="semantic-readiness-header">
+                              <strong id="semantic-readiness-title">
+                                Embedding Contract &amp; Readiness
+                              </strong>
+                              <StatusBadge
+                                status={semanticReadinessView.badgeStatus}
+                                label={semanticReadinessView.badgeLabel}
+                              />
+                            </div>
+                            <dl className="semantic-contract-grid">
+                              <div>
+                                <dt>Execution Mode</dt>
+                                <dd>{semanticReadinessView.modeLabel}</dd>
+                              </div>
+                              <div>
+                                <dt>Canonical Backend</dt>
+                                <dd>{semanticReadinessView.backend}</dd>
+                              </div>
+                              <div>
+                                <dt>Embedding Model</dt>
+                                <dd>{semanticReadinessView.model}</dd>
+                              </div>
+                              <div>
+                                <dt>Vector Dimension</dt>
+                                <dd>{semanticReadinessView.dimension ?? "Not specified"}</dd>
+                              </div>
+                            </dl>
+                            <div className="semantic-readiness-details">
+                              <p>{semanticReadinessView.readinessSummary}</p>
+                              <p>{semanticReadinessView.credentialSummary}</p>
+                              <p>{semanticReadinessView.degradationNotice}</p>
+                            </div>
+                            {semanticReadinessView.offlineScopeNotice && (
+                              <Notice variant="info">
+                                <span>{semanticReadinessView.offlineScopeNotice}</span>
+                              </Notice>
+                            )}
+                            {semanticReadinessView.schemaLockNotice && (
+                              <p className="semantic-schema-note">
+                                {semanticReadinessView.schemaLockNotice}
+                              </p>
+                            )}
+                          </div>
+                        )}
                       </div>
                     </details>
                   );

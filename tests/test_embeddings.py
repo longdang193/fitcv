@@ -29,6 +29,7 @@ from fitcv.embeddings import (
     SQLITE_EMBED_DIM,
     build_embedding_backend_metadata,
     build_embedding_contract_fingerprint,
+    build_embedding_request_identity,
     build_candidate_chunks,
     build_job_summary_chunk,
     build_job_summary_signature_payload,
@@ -39,7 +40,15 @@ from fitcv.embeddings import (
     get_embedding_failure_policy,
     get_embedding_backend,
     get_shortlist_embedding_model,
+    prepare_embedding_input,
+    validate_embedding_vector,
 )
+
+
+@pytest.fixture(autouse=True)
+def _stub_model_token_counting(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("fitcv.embeddings._count_gemini_input_tokens", lambda text, _model: len(text.split()))
+    monkeypatch.setattr("fitcv.embeddings._local_model_token_info", lambda text, _model, _revision: (len(text.split()), 128))
 
 
 # ── unit tests (no cloud calls) ───────────────────────────────────────────────
@@ -193,6 +202,274 @@ class TestBuildEmbeddingContractFingerprint:
 
         assert first["fingerprint"] != second["fingerprint"]
 
+    def test_request_identity_separates_roles_and_representation_instructions(self) -> None:
+        config = {
+            "embedding_backend": SENTENCE_TRANSFORMERS_BACKEND,
+            "embedding_dimension": 3,
+            "embedding_query_instruction": "query: ",
+            "embedding_document_instruction": "passage: ",
+        }
+
+        assert build_embedding_contract_fingerprint(config)["fingerprint"] != build_embedding_contract_fingerprint(
+            {**config, "embedding_query_instruction": "find: "}
+        )["fingerprint"]
+        assert build_embedding_request_identity(config, "text", role="query") != build_embedding_request_identity(
+            config, "text", role="document"
+        )
+
+
+def test_embedding_vector_validation_rejects_bad_shapes_and_keeps_valid_zero_similarity_inputs() -> None:
+    assert validate_embedding_vector([1.0, 0.0], expected_dimension=2) == [1.0, 0.0]
+    assert validate_embedding_vector([0.0, 0.0]) is None
+    assert validate_embedding_vector([float("nan")]) is None
+    assert validate_embedding_vector([float("inf")]) is None
+    assert validate_embedding_vector([1.0], expected_dimension=2) is None
+
+
+def test_gemini_input_preparation_uses_model_token_count_and_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("fitcv.embeddings._count_gemini_input_tokens", lambda text, _model: len(text.split()))
+    config = {"embedding_backend": GEMINI_EMBEDDING_BACKEND, "embedding_model": GEMINI_EMBEDDING_MODEL}
+
+    below = "word " * 2047
+    at_limit = "word " * 2048
+    above_with_late_qualifier = "word " * 2048 + " at least 5 years"
+
+    assert prepare_embedding_input(below, config)["token_count"] == 2047
+    assert prepare_embedding_input(at_limit, config)["text"] == at_limit.strip()
+    rejected = prepare_embedding_input(above_with_late_qualifier, config)
+    assert rejected["text"] is None
+    assert rejected["failure_reason"] == "input_exceeds_token_limit"
+    assert rejected["diagnostic"] == "lexical_fallback_input_preserved"
+
+
+def test_gemini_input_preparation_reports_tokenizer_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_tokenizer(_text: str, _model: str) -> int:
+        raise RuntimeError("tokenizer unavailable")
+
+    monkeypatch.setattr("fitcv.embeddings._count_gemini_input_tokens", no_tokenizer)
+    result = prepare_embedding_input(
+        "Python engineering work with at least 5 years experience",
+        {"embedding_backend": GEMINI_EMBEDDING_BACKEND, "embedding_model": GEMINI_EMBEDDING_MODEL},
+    )
+    assert result["text"] is None
+    assert result["failure_reason"] == "token_count_unavailable"
+
+
+def test_gemini_token_count_uses_embedding_request_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    from threading import Event
+
+    started = Event()
+    release = Event()
+
+    def blocked_count(_text: str, _model: str) -> int:
+        started.set()
+        release.wait(1.0)
+        return 1
+
+    monkeypatch.setattr("fitcv.embeddings._count_gemini_input_tokens", blocked_count)
+    monkeypatch.setattr(
+        "fitcv.embeddings._gemini_embedding",
+        lambda *_args, **_kwargs: pytest.fail("timed-out token count must stop embedding dispatch"),
+    )
+    config = {
+        "embedding_backend": GEMINI_EMBEDDING_BACKEND,
+        "embedding_model": GEMINI_EMBEDDING_MODEL,
+        "evidence_retrieval": {"semantic_alignment": {"request_timeout_seconds": 0.1}},
+    }
+
+    try:
+        result = generate_embedding_with_metadata("embedding request", config)
+    finally:
+        release.set()
+
+    assert started.is_set()
+    assert result["available"] is False
+    assert result["failure_reason"] == "timeout"
+    assert result["failure_scope"] == "request"
+    assert result["input_diagnostics"]["failure_reason"] == "timeout"
+
+
+def test_gemini_token_count_observes_embedding_cancellation(monkeypatch: pytest.MonkeyPatch) -> None:
+    from threading import Event, Timer
+
+    started = Event()
+    release = Event()
+    cancelled = Event()
+
+    def blocked_count(_text: str, _model: str) -> int:
+        started.set()
+        release.wait(1.0)
+        return 1
+
+    monkeypatch.setattr("fitcv.embeddings._count_gemini_input_tokens", blocked_count)
+    monkeypatch.setattr(
+        "fitcv.embeddings._gemini_embedding",
+        lambda *_args, **_kwargs: pytest.fail("cancelled token count must stop embedding dispatch"),
+    )
+    timer = Timer(0.05, cancelled.set)
+    timer.start()
+    config = {
+        "embedding_backend": GEMINI_EMBEDDING_BACKEND,
+        "embedding_model": GEMINI_EMBEDDING_MODEL,
+        "_embedding_cancellation_event": cancelled,
+        "evidence_retrieval": {"semantic_alignment": {"request_timeout_seconds": 2.0}},
+    }
+
+    try:
+        result = generate_embedding_with_metadata("embedding request", config)
+    finally:
+        timer.cancel()
+        release.set()
+
+    assert started.is_set()
+    assert result["available"] is False
+    assert result["failure_reason"] == "cancelled"
+    assert result["failure_scope"] == "request"
+    assert result["input_diagnostics"]["failure_reason"] == "cancelled"
+
+
+def test_over_limit_input_returns_typed_unavailable_without_provider_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("fitcv.embeddings._count_gemini_input_tokens", lambda _text, _model: 2049)
+    monkeypatch.setattr(
+        "fitcv.embeddings._gemini_embedding",
+        lambda *_args, **_kwargs: pytest.fail("over-limit input reached provider"),
+    )
+    result = generate_embedding_with_metadata(
+        "must have at least 5 years of experience",
+        {"embedding_backend": GEMINI_EMBEDDING_BACKEND, "embedding_model": GEMINI_EMBEDDING_MODEL},
+    )
+    assert result["available"] is False
+    assert result["failure_scope"] == "input"
+    assert result["failure_reason"] == "input_exceeds_token_limit"
+    assert result["input_diagnostics"]["diagnostic"] == "lexical_fallback_input_preserved"
+
+
+def test_local_input_preparation_uses_cached_model_tokenizer_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Tokenizer:
+        def encode(self, text: str, *, add_special_tokens: bool) -> list[int]:
+            assert add_special_tokens is True
+            return text.split()
+
+    model = SimpleNamespace(tokenizer=Tokenizer(), max_seq_length=128)
+    monkeypatch.setattr(
+        "fitcv.embeddings._local_model_token_info",
+        lambda text, _name, _revision: (len(model.tokenizer.encode(text, add_special_tokens=True)), model.max_seq_length),
+    )
+    config = {
+        "embedding_backend": SENTENCE_TRANSFORMERS_BACKEND,
+        "shortlist_embedding_model": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+    }
+    at_limit = prepare_embedding_input("word " * 128, config)
+    over_limit = prepare_embedding_input("word " * 129, config)
+    assert at_limit["token_count"] == 128
+    assert at_limit["max_tokens"] == 128
+    assert over_limit["text"] is None
+    assert over_limit["failure_reason"] == "input_exceeds_token_limit"
+
+
+def test_embedding_request_retries_transient_provider_error_within_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = 0
+    config = {
+        "embedding_backend": GEMINI_EMBEDDING_BACKEND,
+        "embedding_model": GEMINI_EMBEDDING_MODEL,
+        "embedding_dimension": 2,
+        "evidence_retrieval": {
+            "semantic_alignment": {
+                "max_retries": 1,
+                "request_timeout_seconds": 2,
+                "max_retry_delay_seconds": 0,
+            }
+        },
+    }
+
+    def transient_once(*_args: object, **_kwargs: object) -> list[float]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise ConnectionError("temporarily unavailable")
+        return [1.0, 0.0]
+
+    monkeypatch.setattr("fitcv.embeddings._gemini_embedding", transient_once)
+    result = generate_embedding_with_metadata("text", config)
+
+    assert calls == 2
+    assert result["embedding"] == [1.0, 0.0]
+
+
+def test_cancelled_embedding_request_is_not_dispatched(monkeypatch: pytest.MonkeyPatch) -> None:
+    from threading import Event
+
+    cancelled = Event()
+    cancelled.set()
+    config = {
+        "embedding_backend": GEMINI_EMBEDDING_BACKEND,
+        "embedding_model": GEMINI_EMBEDDING_MODEL,
+        "embedding_dimension": 2,
+        "_embedding_cancellation_event": cancelled,
+    }
+    provider = patch("fitcv.embeddings._gemini_embedding")
+    with provider as call:
+        result = generate_embedding_with_metadata("text", config)
+
+    call.assert_not_called()
+    assert result["failure_reason"] == "cancelled"
+
+
+def test_local_model_loader_never_downloads_missing_model_files(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    calls: list[dict[str, object]] = []
+
+    def fake_sentence_transformer(*args: object, **kwargs: object) -> object:
+        calls.append({"args": args, **kwargs})
+        return object()
+
+    monkeypatch.setitem(sys.modules, "sentence_transformers", SimpleNamespace(SentenceTransformer=fake_sentence_transformer))
+    from fitcv import embeddings as embeddings_module
+
+    embeddings_module._load_sentence_transformer_model.cache_clear()
+    try:
+        embeddings_module._load_sentence_transformer_model("local-model", None)
+    finally:
+        embeddings_module._load_sentence_transformer_model.cache_clear()
+
+    assert calls[0]["local_files_only"] is True
+
+
+def test_gemini_asymmetric_task_strategy_assigns_query_task_type(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[dict[str, object]] = []
+    client = SimpleNamespace(models=SimpleNamespace(embed_content=lambda **kwargs: (
+        calls.append(kwargs) or SimpleNamespace(embeddings=[SimpleNamespace(values=[1.0, 0.0])])
+    )))
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr("fitcv.embeddings._get_gemini_client", lambda _key: client)
+    config = {
+        "embedding_backend": GEMINI_EMBEDDING_BACKEND,
+        "embedding_model": GEMINI_EMBEDDING_MODEL,
+        "embedding_dimension": 2,
+        "embedding_task_strategy": "asymmetric_retrieval_v1",
+        "_embedding_request_role": "query",
+    }
+
+    result = generate_embedding_with_metadata("query text", config)
+
+    assert result["embedding"] == [1.0, 0.0]
+    assert calls[0]["config"]["task_type"] == "RETRIEVAL_QUERY"
+
+
+def test_sentence_transformer_model_token_limit_is_reported_as_input_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fitcv.embeddings import EmbeddingInputError, _sentence_transformer_embedding
+
+    fake_model = SimpleNamespace(
+        tokenizer=SimpleNamespace(encode=lambda *_args, **_kwargs: [1, 2, 3, 4]),
+        max_seq_length=3,
+        encode=lambda *_args, **_kwargs: pytest.fail("over-limit input must not reach encode"),
+    )
+    monkeypatch.setattr("fitcv.embeddings._load_sentence_transformer_model", lambda *_args: fake_model)
+
+    with pytest.raises(EmbeddingInputError, match="model token limit"):
+        _sentence_transformer_embedding("long text", "local-model", None)
+
     def test_backend_metadata_reports_local_backend_and_contract(self) -> None:
         metadata = build_embedding_backend_metadata({}, configured_model="text-embedding-005")
 
@@ -268,16 +545,20 @@ class TestSentenceTransformersEmbedding:
             "fitcv.embeddings._load_sentence_transformer_model",
             side_effect=RuntimeError("backend unavailable"),
         ):
-            with pytest.raises(RuntimeError, match="backend unavailable"):
+            with pytest.raises(RuntimeError, match="embedding unavailable"):
                 generate_embedding("text", config)
 
         with patch(
             "fitcv.embeddings._load_sentence_transformer_model",
             side_effect=RuntimeError("backend unavailable"),
         ):
-            vector = generate_embedding("text", {**config, "embedding_failure_policy": "deterministic_fallback"})
+            result = generate_embedding_with_metadata(
+                "text", {**config, "embedding_failure_policy": "lexical_fallback"}
+            )
 
-        assert len(vector) == SQLITE_EMBED_DIM
+        assert result["embedding"] is None
+        assert result["available"] is False
+        assert result["failure_scope"] == "backend"
 
     def test_fallback_reports_deterministic_backend_identity(self) -> None:
         config = {
@@ -293,8 +574,9 @@ class TestSentenceTransformersEmbedding:
         ):
             result = generate_embedding_with_metadata("text", config)
 
-        assert result["backend_id"] == "sqlite_deterministic_local"
-        assert result["contract_fingerprint"] != build_embedding_contract_fingerprint(config)["fingerprint"]
+        assert result["backend_id"] == SENTENCE_TRANSFORMERS_BACKEND
+        assert result["embedding"] is None
+        assert result["contract_fingerprint"] == build_embedding_contract_fingerprint(config)["fingerprint"]
 
 
 class TestGeminiEmbedding:
@@ -351,12 +633,13 @@ class TestGeminiEmbedding:
         monkeypatch.delenv("GEMINI_API_KEY", raising=False)
         config = {"embedding_backend": GEMINI_EMBEDDING_BACKEND, "embedding_model": GEMINI_EMBEDDING_MODEL}
 
-        fallback = generate_embedding_with_metadata("text", config)
-        assert fallback["backend_id"] == "sqlite_deterministic_local"
-        assert len(fallback["embedding"]) == SQLITE_EMBED_DIM
+        unavailable = generate_embedding_with_metadata("text", config)
+        assert unavailable["backend_id"] == GEMINI_EMBEDDING_BACKEND
+        assert unavailable["embedding"] is None
+        assert unavailable["failure_reason"] == "provider_failure"
 
-        with pytest.raises(RuntimeError, match="GEMINI_API_KEY"):
-            generate_embedding_with_metadata(
+        with pytest.raises(RuntimeError, match="embedding unavailable"):
+            generate_embedding(
                 "text", {**config, "embedding_failure_policy": EMBEDDING_FAILURE_POLICY_RAISE}
             )
 
@@ -394,7 +677,7 @@ def test_fallback_job_embedding_is_not_reused_after_backend_recovery(
         side_effect=RuntimeError("backend unavailable"),
     ):
         first_job = dict(job)
-        assert embed_and_store_jobs([first_job], config) == 1
+        assert embed_and_store_jobs([first_job], config) == 0
 
     with patch(
         "fitcv.embeddings._load_sentence_transformer_model",
@@ -403,7 +686,7 @@ def test_fallback_job_embedding_is_not_reused_after_backend_recovery(
         second_job = dict(job)
         assert embed_and_store_jobs([second_job], config) == 1
 
-    assert first_job["embedding_contract_fingerprint"] != second_job["embedding_contract_fingerprint"]
+    assert first_job["embedding_contract_fingerprint"] == build_embedding_contract_fingerprint(config)["fingerprint"]
     assert second_job["embedding_reuse_status"] == FRESH_EMBEDDING_STATUS
 
 
@@ -422,6 +705,24 @@ def test_deterministic_job_embedding_is_reused_on_unchanged_rerun(
     assert embed_and_store_jobs([second_job], {}) == 0
     assert first_job["embedding_reuse_status"] == FRESH_EMBEDDING_STATUS
     assert second_job["embedding_reuse_status"] == REUSED_CACHED_EMBEDDING_STATUS
+
+
+def test_corrupt_persisted_embedding_is_regenerated(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    import sqlite3
+
+    from fitcv.embeddings import embed_and_store_jobs
+
+    database_path = tmp_path / "fitcv.sqlite3"
+    monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(database_path))
+    job = {"job_url": "https://example.com/corrupt-vector", "title": "Data Engineer", "required_skills": ["SQL"]}
+    assert embed_and_store_jobs([dict(job)], {}) == 1
+    with sqlite3.connect(database_path) as connection:
+        connection.execute("UPDATE job_embeddings SET embedding_json='[0, 0]' WHERE job_url=?", (job["job_url"],))
+        connection.commit()
+
+    regenerated = dict(job)
+    assert embed_and_store_jobs([regenerated], {}) == 1
+    assert regenerated["embedding_reuse_status"] == FRESH_EMBEDDING_STATUS
 
 
 def test_cached_job_batch_skips_empty_sqlite_write(
@@ -469,9 +770,9 @@ def test_embedding_batch_stops_retrying_failed_backend_after_first_row(
         {"job_url": "https://example.com/job-2", "title": "Data Analyst", "required_skills": ["Python"]},
     ]
 
-    assert embed_and_store_jobs(jobs, config) == 2
+    assert embed_and_store_jobs(jobs, config) == 0
     assert load_calls == 1
-    assert all(job["embedding_contract_fingerprint"] != build_embedding_contract_fingerprint(config)["fingerprint"] for job in jobs)
+    assert all(job["embedding_contract_fingerprint"] == build_embedding_contract_fingerprint(config)["fingerprint"] for job in jobs)
 
 
 def test_embedding_cache_lookup_chunks_large_batches(
@@ -489,7 +790,7 @@ def test_embedding_cache_lookup_chunks_large_batches(
     monkeypatch.setattr(
         "fitcv.embeddings.generate_embedding_with_metadata",
         lambda *_args, **_kwargs: {
-            "embedding": [0.0],
+            "embedding": [1.0] + [0.0] * (SQLITE_EMBED_DIM - 1),
             "backend_id": "sqlite_deterministic_local",
             "contract_fingerprint": "test-contract",
         },
@@ -501,11 +802,11 @@ def test_embedding_cache_lookup_chunks_large_batches(
 
 
 class TestEmbeddingFailurePolicy:
-    def test_defaults_to_deterministic_fallback(self) -> None:
-        assert get_embedding_failure_policy({}) == "deterministic_fallback"
+    def test_defaults_to_lexical_fallback(self) -> None:
+        assert get_embedding_failure_policy({}) == "lexical_fallback"
 
     def test_unknown_policy_falls_back_to_default(self) -> None:
-        assert get_embedding_failure_policy({"embedding_failure_policy": "unknown"}) == "deterministic_fallback"
+        assert get_embedding_failure_policy({"embedding_failure_policy": "unknown"}) == "lexical_fallback"
 
 
 class TestBuildJobSummaryChunk:
