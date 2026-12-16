@@ -10,6 +10,8 @@ A second review of the same revision confirmed that evidence retrieval creates a
 
 Follow-up OpenSpec reviews found additional ambiguities in incremental-assessment scope, partial batch-result association, provider-capacity behavior after a timeout, assessment-reuse provenance, cross-run vector reuse, and historical completion checkboxes. They also called for a small stable failure taxonomy, an immutable run configuration snapshot, and subprocess-visible benchmark progress. These revisions clarify those contracts while keeping incremental scheduling and batching optional, measurement-led optimizations.
 
+A review pinned to `8bed2b4adbbd716db7d28ded6404a466a2c1cb3e` then found that several post-review tasks were marked complete before their acceptance behavior was covered. Source inspection confirms remaining gaps in per-job degradation isolation, canonical support outside the merged candidate pool, reassessment that changes only presentation `top_k`, incomplete-vector plain shortlist fallback, deterministic degradation reuse, cached-vector use after backend failure, and long-summary and role-instruction preparation. It also identifies deterministic rejected-input work and ambiguous HTTP 400 classification as bounded-work and failure-isolation gaps. Follow-up acceptance work remains focused on current retrieval paths and existing state/cache mechanisms; no new runtime framework or strict global vector-coverage invariant is introduced.
+
 ## What Changes
 
 - Provide one shared online/offline embedding configuration with server-side validation, clear configured-versus-ready status, and explicit local-only behavior for offline embeddings.
@@ -24,6 +26,7 @@ Follow-up OpenSpec reviews found additional ambiguities in incremental-assessmen
 - Bind reusable requirement assessments to requested policy and the actual embedding contract; record effective retrieval mode as execution provenance. Keep compact presentation pools from dropping verified requirement support and avoid reassessing unchanged retrieval inputs.
 - Bound provider transport and shared-wait duration, classify candidate-chunk item failures, and consider compatible synchronous batching only when the backend supports it and measurements justify it.
 - Prepare long job summaries according to their semantic role, and reduce repeated SQLite hot-path work without adding a vector database or general worker pool.
+- Keep run-level provider controls separate from job-level scoring/provenance, preserve verified support and avoid unchanged reassessment, and correct bounded degradation and representation edge cases identified by the latest source review.
 - Measure the actual Shortlisting path under cold, warm, and provider-unavailable conditions; expose progress and time-to-first-assessment before considering concurrency or CPU-algorithm changes.
 - Keep this change focused on embedding configuration and retrieval integrity. CV Analysis execution removal and scheduler transitions are planned independently; the existing read-only compatibility contract for historical run snapshots remains in scope.
 

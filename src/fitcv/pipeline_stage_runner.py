@@ -209,6 +209,7 @@ def _semantic_retrieval_provenance(bundle: Mapping[str, Any]) -> dict[str, Any]:
         "requested_enabled": bool(alignment.get("requested_enabled")),
         "enabled": bool(alignment.get("enabled")),
         "disabled_reason": alignment.get("disabled_reason"),
+        "refreshable_degradation": bool(alignment.get("refreshable_degradation")),
         "lexical_fallback_channels": sorted(str(value) for value in alignment.get("lexical_fallback_channels", [])),
         "embedding_backend": {
             key: backend.get(key)
@@ -218,14 +219,15 @@ def _semantic_retrieval_provenance(bundle: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _semantic_provenance_is_degraded(provenance: Any) -> bool:
+    if not isinstance(provenance, Mapping) or not provenance.get("requested_enabled"):
+        return False
+    if "refreshable_degradation" in provenance:
+        return bool(provenance.get("refreshable_degradation"))
+    # Older persisted provenance predates the transient/deterministic distinction.
     return bool(
-        isinstance(provenance, Mapping)
-        and provenance.get("requested_enabled")
-        and (
-            not provenance.get("enabled")
-            or provenance.get("disabled_reason")
-            or provenance.get("lexical_fallback_channels")
-        )
+        not provenance.get("enabled")
+        or provenance.get("disabled_reason")
+        or provenance.get("lexical_fallback_channels")
     )
 
 
@@ -548,9 +550,12 @@ def _execute_requirement_aware_shortlist_stage(
         working_jobs.append(working_job)
 
     if reassess_fn is None and persist:
-        def reassess_from_retrieval(
+        def retry_transient_retrieval_failure(
             job: dict[str, Any], retryable_states: list[dict[str, Any]], attempt: int
         ) -> list[dict[str, Any]]:
+            del attempt
+            if not job.get("_failure_derived"):
+                return []
             allowed_occurrence_ids = {
                 str(item.get("occurrence_id") or "").strip()
                 for item in retryable_states
@@ -558,11 +563,10 @@ def _execute_requirement_aware_shortlist_stage(
             }
             if not allowed_occurrence_ids:
                 return []
-            retry_top_k = max(3, 3 * (attempt + 1))
             bundle = retrieve_evidence_bundle(
                 profile,
                 job,
-                retry_top_k,
+                3,
                 config=retrieval_config,
                 evidence_projection=evidence_projection,
                 runtime_state=semantic_runtime_state,
@@ -573,36 +577,11 @@ def _execute_requirement_aware_shortlist_stage(
             retry_items = list(
                 bundle.get("assessment_candidates")
                 or bundle.get("merged_pool")
-                or [
-                    *(bundle.get("selected_evidence") or []),
-                    *(bundle.get("unselected_top_candidates") or []),
-                ]
+                or [*(bundle.get("selected_evidence") or []), *(bundle.get("unselected_top_candidates") or [])]
             )
-            retry_rows = assessment_rows(
-                retry_items,
-                allowed_occurrence_ids=allowed_occurrence_ids,
-            )
-            responsibility_support = dict(bundle.get("responsibility_support") or {})
-            for occurrence_id, evidence_ids in dict(responsibility_support.get("pool") or {}).items():
-                if str(occurrence_id) not in allowed_occurrence_ids:
-                    continue
-                retry_rows.extend(
-                    {
-                        "occurrence_id": str(occurrence_id),
-                        "requirement_id": str(occurrence_id),
-                        "source_requirement_id": str(occurrence_id),
-                        "support_status": "supported",
-                        "qualifier_status": "verified",
-                        "evidence_id": str(evidence_id),
-                        "evidence_role": "responsibility",
-                        "reviewed": True,
-                        "provenance_grade": 2,
-                    }
-                    for evidence_id in evidence_ids
-                )
-            return retry_rows
+            return assessment_rows(retry_items, allowed_occurrence_ids=allowed_occurrence_ids)
 
-        reassess_fn = reassess_from_retrieval
+        reassess_fn = retry_transient_retrieval_failure
 
     rows = build_requirement_aware_rows(
         working_jobs,

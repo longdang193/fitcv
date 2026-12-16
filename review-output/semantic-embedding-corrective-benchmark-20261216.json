@@ -1,0 +1,250 @@
+{
+  "schema_version": "semantic_embedding_retrieval_benchmark_v2",
+  "created_at": "2026-12-16T16:54:06.451903+00:00",
+  "runtime": {
+    "python": "3.13.5",
+    "platform": "Windows-10-10.0.19045-SP0",
+    "hf_hub_offline": "1",
+    "mode": "shortlist",
+    "provider_mode": "controlled"
+  },
+  "progress_emitted_lines": 29,
+  "interpretation": "Descriptive change-verification evidence only. Results inform optimization and configuration decisions and do not establish a runtime gate or universal score threshold.",
+  "shortlisting_active_path": {
+    "label": "bounded_active_shortlisting_verification",
+    "fixture": {
+      "fixture_id": "semantic_shortlisting_verification_v1",
+      "non_sensitive": true,
+      "job_count": 6,
+      "strong_fit_count": 3,
+      "trap_count": 2,
+      "negative_control_count": 1,
+      "admission_capacity": 3
+    },
+    "provider_source": "controlled_deterministic_semantic",
+    "real_model_unavailable_reason": "skipped_in_controlled_mode",
+    "conditions": {
+      "provider_available_cold": {
+        "condition": "provider_available_cold",
+        "end_to_end_latency_ms": 145.703,
+        "cold_start_ms": 0.042,
+        "inference_latency_ms": 6.22,
+        "time_to_first_job_retrieval_ms": 33.612,
+        "time_to_first_assessment_ms": 140.023,
+        "token_count_calls": {
+          "local": 50,
+          "remote": 0,
+          "total": 50,
+          "prepare_input_calls": 50
+        },
+        "embedding_calls": {
+          "generate_with_metadata": 50,
+          "provider_encode_or_api": 50,
+          "model_load": 100
+        },
+        "cache_reuse": {
+          "candidate_embedding_fresh": 9,
+          "candidate_embedding_reused": 63,
+          "candidate_cache_hit_rate": 0.875,
+          "job_embedding_fresh": 41,
+          "job_embedding_reused": 109,
+          "job_cache_hit_rate": 0.7267
+        },
+        "retrieval_and_admission": {
+          "evaluation_pool_size": 6,
+          "admission_capacity": 3,
+          "admitted_count": 3,
+          "admitted_job_ids": [
+            "fixture-job-strong-data-platform",
+            "fixture-job-strong-de-multilingual",
+            "fixture-job-strong-python-api"
+          ],
+          "strong_fit_total": 3,
+          "strong_fit_admitted_count": 3,
+          "strong_fit_recall": 1.0
+        },
+        "factual_support_regressions": {
+          "regression_count": 0,
+          "checked_requirements": 4,
+          "regressions": []
+        },
+        "semantic_alignment_summary": {
+          "enabled_jobs": 6,
+          "disabled_jobs": 0,
+          "disabled_reasons": [],
+          "backend_failed": false,
+          "backend_failure_count": 0,
+          "item_rejection_count": 0,
+          "input_rejection_count": 0
+        }
+      },
+      "provider_available_warm": {
+        "condition": "provider_available_warm",
+        "end_to_end_latency_ms": 136.154,
+        "cold_start_ms": 0.038,
+        "inference_latency_ms": 4.942,
+        "time_to_first_job_retrieval_ms": 24.954,
+        "time_to_first_assessment_ms": 130.372,
+        "token_count_calls": {
+          "local": 41,
+          "remote": 0,
+          "total": 41,
+          "prepare_input_calls": 41
+        },
+        "embedding_calls": {
+          "generate_with_metadata": 41,
+          "provider_encode_or_api": 41,
+          "model_load": 82
+        },
+        "cache_reuse": {
+          "candidate_embedding_fresh": 0,
+          "candidate_embedding_reused": 72,
+          "candidate_cache_hit_rate": 1.0,
+          "job_embedding_fresh": 41,
+          "job_embedding_reused": 109,
+          "job_cache_hit_rate": 0.7267
+        },
+        "retrieval_and_admission": {
+          "evaluation_pool_size": 6,
+          "admission_capacity": 3,
+          "admitted_count": 3,
+          "admitted_job_ids": [
+            "fixture-job-strong-data-platform",
+            "fixture-job-strong-de-multilingual",
+            "fixture-job-strong-python-api"
+          ],
+          "strong_fit_total": 3,
+          "strong_fit_admitted_count": 3,
+          "strong_fit_recall": 1.0
+        },
+        "factual_support_regressions": {
+          "regression_count": 0,
+          "checked_requirements": 4,
+          "regressions": []
+        },
+        "semantic_alignment_summary": {
+          "enabled_jobs": 6,
+          "disabled_jobs": 0,
+          "disabled_reasons": [],
+          "backend_failed": false,
+          "backend_failure_count": 0,
+          "item_rejection_count": 0,
+          "input_rejection_count": 0
+        }
+      },
+      "provider_unavailable": {
+        "condition": "provider_unavailable",
+        "end_to_end_latency_ms": 49.934,
+        "cold_start_ms": 0.002,
+        "inference_latency_ms": 0.005,
+        "time_to_first_job_retrieval_ms": 10.219,
+        "time_to_first_assessment_ms": 45.004,
+        "token_count_calls": {
+          "local": 3,
+          "remote": 0,
+          "total": 3,
+          "prepare_input_calls": 3
+        },
+        "embedding_calls": {
+          "generate_with_metadata": 3,
+          "provider_encode_or_api": 3,
+          "model_load": 3
+        },
+        "cache_reuse": {
+          "candidate_embedding_fresh": 0,
+          "candidate_embedding_reused": 0,
+          "candidate_cache_hit_rate": null,
+          "job_embedding_fresh": 0,
+          "job_embedding_reused": 0,
+          "job_cache_hit_rate": null
+        },
+        "retrieval_and_admission": {
+          "evaluation_pool_size": 6,
+          "admission_capacity": 3,
+          "admitted_count": 3,
+          "admitted_job_ids": [
+            "fixture-job-strong-data-platform",
+            "fixture-job-strong-de-multilingual",
+            "fixture-job-strong-python-api"
+          ],
+          "strong_fit_total": 3,
+          "strong_fit_admitted_count": 3,
+          "strong_fit_recall": 1.0
+        },
+        "factual_support_regressions": {
+          "regression_count": 0,
+          "checked_requirements": 4,
+          "regressions": []
+        },
+        "semantic_alignment_summary": {
+          "enabled_jobs": 0,
+          "disabled_jobs": 6,
+          "disabled_reasons": [
+            "embedding_backend_unavailable"
+          ],
+          "backend_failed": true,
+          "backend_failure_count": 3,
+          "item_rejection_count": 0,
+          "input_rejection_count": 0
+        }
+      }
+    },
+    "cold_vs_warm_summary": {
+      "end_to_end_latency_delta_ms": -9.549,
+      "provider_embedding_call_delta": -9,
+      "token_count_call_delta": -9,
+      "warm_candidate_cache_reused": 72
+    },
+    "synchronous_batching_measurement": {
+      "available": true,
+      "provider_source": "controlled_deterministic_semantic",
+      "fixture_input_count": 6,
+      "single_input": {
+        "encode_calls": 6,
+        "latency_ms": 0.619
+      },
+      "batched": {
+        "encode_calls": 1,
+        "latency_ms": 0.495
+      },
+      "response_cardinality_valid": true,
+      "vectors_match_single_input": true,
+      "adopted": false,
+      "adoption_basis": "measurement only; no representative real-backend comparison was available"
+    },
+    "incremental_assessment_measurement": {
+      "first_assessment_latency_ms": 140.023,
+      "full_shortlisting_latency_ms": 145.703,
+      "scheduler_transition_experiment": "not_run",
+      "execution_policy": "full_barrier_retained; controlled fixture does not establish a representative benefit for incremental scheduling"
+    },
+    "retrieval_hot_path_profile": {
+      "label": "controlled_microprofile_descriptive_only",
+      "iterations": 20,
+      "normalization": {
+        "calls": 2000,
+        "elapsed_ms": 13.055
+      },
+      "exact_cosine": {
+        "calls": 2000,
+        "dimension": 384,
+        "elapsed_ms": 111.641
+      },
+      "pareto_admission": {
+        "calls": 20,
+        "pool_size": 40,
+        "elapsed_ms": 46.239
+      },
+      "sqlite_schema_and_cleanup": {
+        "connection": "in_memory_controlled",
+        "cold_call_count": 1,
+        "cold_elapsed_ms": 0.534,
+        "repeat_call_count": 20,
+        "repeat_elapsed_ms": 0.407
+      },
+      "representative_database_profile_available": false,
+      "production_algorithm_changes": "none; controlled timings do not justify changing exact cosine, SQLite, or admission semantics",
+      "fixture_job_count": 6
+    }
+  }
+}

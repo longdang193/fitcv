@@ -134,6 +134,35 @@ class TestBuildJobSummaryText:
         assert prepared["text"] is None
         assert prepared["failure_reason"] == "input_exceeds_token_limit"
 
+    def test_minimum_and_maximum_years_are_labelled_separately(self) -> None:
+        text = build_job_summary_text({"years_experience_min": 3, "years_experience_max": 3})
+        assert "Minimum years of experience: 3" in text
+        assert "Maximum years of experience: 3" in text
+
+
+def test_job_summary_optional_sections_are_removed_before_over_limit_fallback(monkeypatch) -> None:
+    seen: list[str] = []
+
+    def count_tokens(text: str, _model: str, **_kwargs) -> int:
+        seen.append(text)
+        return 3000 if "Technology:" in text or "Preferred skills:" in text else 100
+
+    monkeypatch.setattr("fitcv.embeddings._count_gemini_input_tokens", count_tokens)
+    text = build_job_summary_text({
+        "title": "Data Engineer",
+        "required_skills": ["SQL"],
+        "years_experience_min": 3,
+        "years_experience_max": 5,
+        "qualifications": ["Degree required"],
+        "preferred_skills": ["Optional tool"],
+        "tech_stack": ["Optional stack"],
+    })
+    prepared = prepare_embedding_input(text, {"embedding_backend": GEMINI_EMBEDDING_BACKEND})
+    assert prepared["text"] is not None
+    assert prepared["truncated"] is True
+    assert prepared["removed_summary_sections"] == ["Preferred skills", "Technology"]
+    assert "Mandatory qualifications: Degree required" in prepared["text"]
+
 
 class TestBuildJobSummarySignaturePayload:
     def test_prefers_bounded_canonical_responsibilities_and_technology(self) -> None:
@@ -268,6 +297,30 @@ def test_gemini_input_preparation_uses_model_token_count_and_fails_closed(monkey
     assert rejected["text"] is None
     assert rejected["failure_reason"] == "input_exceeds_token_limit"
     assert rejected["diagnostic"] == "lexical_fallback_input_preserved"
+
+
+def test_role_instruction_is_applied_once_by_shared_embedding_preparation(monkeypatch) -> None:
+    counted: list[str] = []
+    embedded: list[str] = []
+    monkeypatch.setattr(
+        "fitcv.embeddings._count_gemini_input_tokens",
+        lambda text, _model, **_kwargs: counted.append(text) or 1,
+    )
+    monkeypatch.setattr(
+        "fitcv.embeddings._gemini_embedding",
+        lambda text, *_args, **_kwargs: embedded.append(text) or [1.0, 0.0],
+    )
+    config = {
+        "embedding_backend": GEMINI_EMBEDDING_BACKEND,
+        "embedding_model": GEMINI_EMBEDDING_MODEL,
+        "embedding_dimension": 2,
+        "embedding_query_instruction": "Represent a candidate",
+        "_embedding_request_role": "query",
+    }
+    result = generate_embedding_with_metadata("Candidate profile", config)
+    assert result["available"] is True
+    assert counted == ["Represent a candidate Candidate profile"]
+    assert embedded == counted
 
 
 def test_gemini_input_preparation_reports_tokenizer_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -609,6 +662,8 @@ def test_timed_out_provider_releases_bounded_executor_capacity(monkeypatch: pyte
     [
         (RuntimeError("GEMINI_API_KEY is required"), ("credential_error", "backend")),
         (RuntimeError("model not found"), ("configuration_error", "backend")),
+        (type("BadRequest", (RuntimeError,), {"status_code": 400})("invalid input for this request"), ("provider_failure", "request")),
+        (type("MissingResource", (RuntimeError,), {"status_code": 404})("resource not found"), ("provider_failure", "request")),
         (TimeoutError("request timeout"), ("timeout", "request")),
         (ConnectionError("connection reset"), ("connection_error", "request")),
         (RuntimeError("rate limit exceeded"), ("rate_limited", "request")),

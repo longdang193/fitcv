@@ -1,6 +1,6 @@
 # Tasks
 
-Sections 1–5 record the initial implementation against the original scope. Their checked boxes do not establish that the subsequent review corrections are complete. Section 6 is required for acceptance of the revised change; the change must remain in progress until those tasks are completed and verified.
+Sections 1–6 record the initial implementation and prior review acceptance work. Their checked boxes do not establish that the latest source-review corrections are complete. Section 7 is required for acceptance of the revised change; the change must remain in progress until those tasks are completed and verified.
 
 ## 1. Characterize active behavior and dependencies
 
@@ -69,3 +69,28 @@ Sections 1–5 record the initial implementation against the original scope. The
 - [x] 6.15 Measure compatible synchronous batching; adopt it only for supported backends when representative results improve latency or request count without losing valid per-item results. Retain the single-input path and bounded scheduler. Measure incremental assessment separately; keep full-barrier execution valid and defer scheduler transitions to a separate change unless the measured benefit justifies that scope.
 - [x] 6.16 Remove measured repeated SQLite schema/cleanup work from retrieval hot paths, filter compatible records in SQL where straightforward, keep inference outside database transactions, and profile query normalization, cosine, and Pareto costs. Retain SQLite/exact cosine and optimize only material hotspots without changing masks, dominance, tie-breaking, or admission order.
 - [x] 6.17 Run focused regression checks for the revised acceptance criteria, online/offline checks where available, and strict OpenSpec validation; avoid universal score thresholds or one exact ranking across models.
+
+## 7. Corrective acceptance from the 8bed2b4 source review
+
+These tasks address review findings confirmed against the reviewed source. They are intentionally unchecked: OpenSpec updates specify required work and do not claim implementation or verification.
+
+### P0: Isolate assessments and preserve complete support
+
+- [x] 7.1 Separate job-local unavailable channels, effective scoring methods, diagnostics, and provenance from the shared run-level cache/failure budget. Add an order-reversal regression with one degraded job and one valid job; verify scores, evidence selection, and provenance for the valid job do not change.
+- [x] 7.2 Preserve verified requirement-specific annotations from canonical evidence beyond the merged compact candidate pool. Reassess unresolved requirements only when additional or changed evidence can affect them; verify increasing presentation `top_k` alone does not repeat retrieval/scoring and that targeted expansion reuses unchanged vectors.
+
+### P1: Correct fallback, cache, and degradation behavior
+
+- [x] 7.3 For the optional legacy plain-vector strategy, route incomplete compatible-vector coverage to lexical ranking over the full eligible pool for production admission; retain vector matches as diagnostics. Add a regression where vector top-N is full and a missing-vector job with stronger lexical relevance remains eligible. Keep hybrid and requirement-aware policies unchanged.
+- [x] 7.4 Refine failure/reuse scope: ambiguous HTTP 400 stays request-scoped unless explicit backend/configuration evidence exists; reuse exact deterministic input-limit rejections only within the run; allow compatible validated cached vectors after provider degradation; refresh prior assessments for transient degradation but reuse unchanged deterministic lexical outcomes. Cover each behavior without readiness polling or new cache layers.
+
+### P2: Align actual embedding representations
+
+- [x] 7.5 Apply role-specific instructions exactly once through the shared preparation path used by evidence, legacy query, and job-summary callers; ensure request identity reflects actual prepared text. Label minimum and maximum experience separately and deterministically shed optional job-summary fields before rejecting a long input when mandatory information can be retained. Preserve original data for factual assessment and lexical fallback when material constraints cannot fit.
+
+### P3: Verify the user-visible performance claim
+
+- [x] 7.6 Run a representative active-path Shortlisting benchmark and report end-to-end latency separately from direct embedding probes, with cold/warm conditions, provider request counts, cache reuse, time to first assessment, recall, and factual-support checks. Treat measurements as evidence, not runtime gates; leave batching deferred unless measured benefit justifies it.
+- [x] 7.7 Run focused regressions for Section 7, available online/offline checks, and strict OpenSpec validation. Keep unsupported model/runtime checks explicitly reported as unavailable rather than marking them complete.
+
+Execution note: The controlled active-path benchmark and focused tests passed; a live Gemini embedding smoke returned 768 finite dimensions. MiniLM execution remains unavailable because PyTorch is not installed. Two optional GCP integration tests were skipped because `FITCV_LLM_API_KEY` was not present in the test process.

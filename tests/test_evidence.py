@@ -293,6 +293,32 @@ def test_requirement_support_annotations_reach_channel_selection() -> None:
     assert bundle["selected_evidence_ids"] == ["ev-z-target"]
 
 
+def test_verified_canonical_support_outside_merged_pool_remains_assessable(monkeypatch) -> None:
+    profile = _cached_evidence_profile(
+        _cached_evidence_item("ev-in-pool", ["Java"], "Java project"),
+        _cached_evidence_item("ev-verified-outside", ["Python"], "Python project"),
+    )
+
+    def select_only_pool_item(*, items, channel, **_kwargs):
+        return [
+            {**item, "channel": channel, "channel_score": 1.0, "channel_subscore": {"combined": 1.0}}
+            for item in items
+            if item.get("evidence_id") == "ev-in-pool"
+        ]
+
+    monkeypatch.setattr(evidence_module, "_select_channel_candidates", select_only_pool_item)
+    bundle = retrieve_evidence_bundle(
+        profile,
+        {"required_skills": ["Python"]},
+        1,
+        config={"cv_analysis": {"semantic_alignment": {"enabled": False, "channel_pool_size": 1}}},
+    )
+    candidates = {item["evidence_id"]: item for item in bundle["assessment_candidates"]}
+    assert set(bundle["retrieved_evidence_ids"]) == {"ev-in-pool"}
+    assert "ev-verified-outside" in candidates
+    assert candidates["ev-verified-outside"]["supported_requirement_ids"]
+
+
 def test_semantic_alignment_reports_actual_embedding_backend() -> None:
     profile = _cached_evidence_profile(_cached_evidence_item("ev-sql", ["SQL"], "Built SQL reports"))
     bundle = retrieve_evidence_bundle(
@@ -1925,7 +1951,7 @@ def test_retrieve_evidence_bundle_uses_semantic_alignment_for_paraphrased_matche
     assert isinstance(bundle["unselected_top_candidates"], list)
 
 
-def test_semantic_backend_failure_recomputes_all_channel_pools_as_lexical(monkeypatch) -> None:
+def test_job_local_channel_degradation_does_not_contaminate_other_jobs(monkeypatch) -> None:
     profile = _cached_evidence_profile(
         _cached_evidence_item("ev-one", ["SQL"], "Built SQL reporting pipelines"),
         _cached_evidence_item("ev-two", ["SQL"], "Built SQL analytics dashboards"),
@@ -1941,37 +1967,114 @@ def test_semantic_backend_failure_recomputes_all_channel_pools_as_lexical(monkey
             }
         },
     }
-    calls = 0
-    required_skill_pools: list[list[dict]] = []
 
-    def fail_after_first_semantic_call(*_args, runtime_state, **_kwargs) -> float:
-        nonlocal calls
-        calls += 1
-        if calls == 2:
-            runtime_state["semantic_backend_failed"] = True
-        return 0.0
+    def semantic_similarity(*, job_texts, item_text, match_detail, runtime_state, **_kwargs):
+        if any("broken" in text.casefold() for text in job_texts):
+            runtime_state["_run_state"]["semantic_backend_failed"] = True
+            runtime_state["_run_state"]["semantic_refreshable_failure"] = True
+            return None
+        if not job_texts or not item_text:
+            return 0.0
+        match_detail["matched_query_text"] = job_texts[0]
+        return 0.8 if item_text else 0.0
 
-    original_select_channel_candidates = evidence_module._select_channel_candidates
+    monkeypatch.setattr(evidence_module, "_semantic_similarity", semantic_similarity)
 
-    def record_channel_pool(**kwargs):
-        result = original_select_channel_candidates(**kwargs)
-        if kwargs["channel"] == evidence_module.REQUIRED_SKILL_SUPPORT_CHANNEL:
-            required_skill_pools.append(result)
-        return result
+    def run(order: list[str]) -> dict[str, dict]:
+        run_state = evidence_module._semantic_runtime_state()
+        output = {}
+        for skill in order:
+            output[skill] = retrieve_evidence_bundle(
+                profile,
+                {"required_skills": [skill]},
+                top_k=2,
+                config=config,
+                runtime_state=run_state,
+            )
+        return output
 
-    monkeypatch.setattr(evidence_module, "_semantic_similarity", fail_after_first_semantic_call)
-    monkeypatch.setattr(evidence_module, "_select_channel_candidates", record_channel_pool)
+    broken_then_valid = run(["Broken", "SQL"])
+    valid_then_broken = run(["SQL", "Broken"])
 
-    bundle = retrieve_evidence_bundle(profile, {"required_skills": ["SQL"]}, top_k=2, config=config)
-
-    assert len(required_skill_pools) == 2
-    assert len(required_skill_pools[-1]) == 2
-    assert all(item["channel_subscore"]["combined"] == 1.0 for item in required_skill_pools[-1])
-    assert bundle["semantic_alignment"]["enabled"] is False
+    for results in (broken_then_valid, valid_then_broken):
+        assert "required_skill_support" in results["Broken"]["semantic_alignment"]["lexical_fallback_channels"]
+        assert results["SQL"]["semantic_alignment"]["lexical_fallback_channels"] == []
+        assert results["SQL"]["semantic_alignment"]["semantic_methods"]["required_skill_support"] == (
+            evidence_module.SEMANTIC_METHOD_EMBEDDING
+        )
+        assert results["SQL"]["semantic_alignment"]["refreshable_degradation"] is False
+    assert broken_then_valid["SQL"]["selected_evidence_ids"] == valid_then_broken["SQL"]["selected_evidence_ids"]
+    assert [
+        row["channel_scores"]["required_skill_support"]
+        for row in broken_then_valid["SQL"]["assessment_candidates"]
+    ] == [
+        row["channel_scores"]["required_skill_support"]
+        for row in valid_then_broken["SQL"]["assessment_candidates"]
+    ]
 
 
 def test_candidate_embedding_cache_reuses_across_runtime_calls(monkeypatch) -> None:
     evidence_module._CANDIDATE_EMBEDDING_CACHE.clear()
+
+
+def test_compatible_cached_vector_remains_usable_after_backend_failure(monkeypatch) -> None:
+    config = {
+        "embedding_backend": "sentence_transformers",
+        "embedding_dimension": 2,
+        "shortlist_embedding_model": "test-model",
+    }
+    contract = evidence_module.build_embedding_contract_fingerprint(config, configured_model="test-model")["fingerprint"]
+    calls: list[str] = []
+
+    def generate(text: str, *_args, **_kwargs) -> dict:
+        calls.append(text)
+        if text == "provider-fails":
+            return {"embedding": None, "failure_scope": "backend", "failure_reason": "credential_error"}
+        return {"embedding": [1.0, 0.0], "backend_id": "sentence_transformers", "contract_fingerprint": contract}
+
+    monkeypatch.setattr(evidence_module, "generate_embedding_with_metadata", generate)
+    run_state = evidence_module._semantic_runtime_state()
+    job_state = evidence_module._semantic_job_runtime_state(run_state)
+    assert evidence_module._embed_text_cached(
+        "cached-vector", config=config, model_name="test-model", runtime_state=job_state, cache_namespace="job"
+    ) == [1.0, 0.0]
+    assert evidence_module._embed_text_cached(
+        "provider-fails", config=config, model_name="test-model", runtime_state=job_state, cache_namespace="job"
+    ) == []
+    assert run_state["semantic_backend_failed"] is True
+    assert evidence_module._embed_text_cached(
+        "cached-vector", config=config, model_name="test-model", runtime_state=job_state, cache_namespace="job"
+    ) == [1.0, 0.0]
+    assert calls == ["cached-vector", "provider-fails"]
+
+
+def test_deterministic_input_rejection_is_reused_within_run(monkeypatch) -> None:
+    config = {
+        "embedding_backend": "sentence_transformers",
+        "embedding_dimension": 2,
+        "shortlist_embedding_model": "test-model",
+    }
+    calls = 0
+
+    def reject(*_args, **_kwargs) -> dict:
+        nonlocal calls
+        calls += 1
+        return {
+            "embedding": None,
+            "failure_scope": "input",
+            "failure_reason": "input_exceeds_token_limit",
+            "input_diagnostics": {"failure_reason": "input_exceeds_token_limit"},
+        }
+
+    monkeypatch.setattr(evidence_module, "generate_embedding_with_metadata", reject)
+    run_state = evidence_module._semantic_runtime_state()
+    job_state = evidence_module._semantic_job_runtime_state(run_state)
+    for _ in range(2):
+        assert evidence_module._embed_text_cached(
+            "over-limit-input", config=config, model_name="test-model", runtime_state=job_state, cache_namespace="job"
+        ) == []
+    assert calls == 1
+    assert run_state["semantic_input_rejection_count"] == 2
 
 
 def test_candidate_embedding_cache_hit_does_not_repeat_input_preparation(monkeypatch) -> None:

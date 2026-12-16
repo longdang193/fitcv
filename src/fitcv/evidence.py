@@ -70,6 +70,7 @@ from fitcv.embeddings import (
     generate_embedding_with_metadata,
     get_embedding_backend,
     get_embedding_dimension,
+    prepare_embedding_request_text,
     validate_embedding_vector,
 )
 from fitcv.ranking import _normalize_text, _role_family_neighbors, infer_role_family
@@ -1027,17 +1028,56 @@ def build_cv_analysis_input_fingerprint(
 def _semantic_runtime_state() -> dict[str, Any]:
     return {
         "embedding_cache": OrderedDict(),
+        "deterministic_input_rejections": OrderedDict(),
         "semantic_backend_id": None,
         "semantic_backend_metadata": {},
         "semantic_backend_failed": False,
-        "semantic_unavailable_channels": set(),
-        "semantic_item_rejection_count": 0,
         "semantic_backend_failure_count": 0,
+        "semantic_refreshable_failure": False,
+        "semantic_item_rejection_count": 0,
+        "semantic_input_rejection_count": 0,
         "candidate_embedding_fresh_count": 0,
         "candidate_embedding_reused_count": 0,
         "job_embedding_fresh_count": 0,
         "job_embedding_reused_count": 0,
     }
+
+
+def _semantic_job_runtime_state(run_state: dict[str, Any]) -> dict[str, Any]:
+    """Share run operations and caches while isolating one job's scoring provenance."""
+    return {
+        "_run_state": run_state,
+        "embedding_cache": run_state["embedding_cache"],
+        "semantic_backend_id": None,
+        "semantic_backend_metadata": {},
+        "semantic_backend_failed": bool(run_state.get("semantic_backend_failed")),
+        "semantic_refreshable_failure": False,
+        "semantic_unavailable_channels": set(),
+        "semantic_matches": [],
+        "semantic_item_rejection_count": 0,
+        "semantic_input_rejection_count": 0,
+        "semantic_input_diagnostics": [],
+        "candidate_embedding_fresh_count": 0,
+        "candidate_embedding_reused_count": 0,
+        "job_embedding_fresh_count": 0,
+        "job_embedding_reused_count": 0,
+    }
+
+
+def _semantic_run_state(runtime_state: dict[str, Any]) -> dict[str, Any]:
+    run_state = runtime_state.get("_run_state")
+    return run_state if isinstance(run_state, dict) else runtime_state
+
+
+def _semantic_backend_failed(runtime_state: dict[str, Any]) -> bool:
+    return bool(_semantic_run_state(runtime_state).get("semantic_backend_failed"))
+
+
+def _increment_semantic_count(runtime_state: dict[str, Any], key: str) -> None:
+    runtime_state[key] = int(runtime_state.get(key) or 0) + 1
+    run_state = _semantic_run_state(runtime_state)
+    if run_state is not runtime_state:
+        run_state[key] = int(run_state.get(key) or 0) + 1
 
 
 def _semantic_reuse_state(runtime_state: dict[str, Any]) -> dict[str, str]:
@@ -1104,23 +1144,21 @@ def _embed_text_cached(
         return []
     if get_embedding_backend(config) not in SEMANTIC_EMBEDDING_BACKENDS:
         return []
-    if runtime_state.get("semantic_backend_failed"):
-        return []
-    semantic = (normalize_embedding_config(config).get("evidence_retrieval") or {}).get("semantic_alignment") or {}
+    run_state = _semantic_run_state(runtime_state)
     role = "document" if cache_namespace == "candidate" else "query"
-    instruction_key = "document_instruction" if role == "document" else "query_instruction"
-    instruction = " ".join(str(semantic.get(instruction_key) or "").split()).strip()
-    requested_text = f"{instruction}\n{normalized_text}" if instruction else normalized_text
+    request_config = {**config, "_embedding_request_role": role}
+    requested_text = prepare_embedding_request_text(normalized_text, request_config)
     # Input normalization and role instructions are deterministic before provider
     # validation. This lets a compatible cached vector short-circuit remote token
     # counting; cache misses still pass through prepare_embedding_input inside
     # generate_embedding_with_metadata before any provider embedding request.
     prepared_text = requested_text
+    semantic = (normalize_embedding_config(config).get("evidence_retrieval") or {}).get("semantic_alignment") or {}
     contract = build_embedding_contract_fingerprint(config, configured_model=model_name)
     contract_fingerprint = str(contract["fingerprint"])
     cache_key = build_embedding_request_identity(config, prepared_text, role=role, model_name=model_name)
     expected_dimension = get_embedding_dimension(config)
-    embedding_cache = runtime_state["embedding_cache"]
+    embedding_cache = run_state["embedding_cache"]
     cached = embedding_cache.get(cache_key)
     if isinstance(cached, dict):
         cached_backend_id = str(cached.get("backend_id") or "")
@@ -1137,13 +1175,9 @@ def _embed_text_cached(
         if isinstance(embedding_cache, OrderedDict):
             embedding_cache.move_to_end(cache_key)
         if cache_namespace == "candidate":
-            runtime_state["candidate_embedding_reused_count"] = int(
-                runtime_state.get("candidate_embedding_reused_count") or 0
-            ) + 1
+            _increment_semantic_count(runtime_state, "candidate_embedding_reused_count")
         elif cache_namespace == "job":
-            runtime_state["job_embedding_reused_count"] = int(
-                runtime_state.get("job_embedding_reused_count") or 0
-            ) + 1
+            _increment_semantic_count(runtime_state, "job_embedding_reused_count")
         return validated_cached
     if cached is not None:
         embedding_cache.pop(cache_key, None)
@@ -1161,13 +1195,25 @@ def _embed_text_cached(
         )
         if cached_vector is not None:
             embedding_cache[cache_key] = dict(cached)
-            runtime_state["candidate_embedding_reused_count"] = int(
-                runtime_state.get("candidate_embedding_reused_count") or 0
-            ) + 1
+            _increment_semantic_count(runtime_state, "candidate_embedding_reused_count")
             return list(cached_vector)
         if isinstance(cached, dict):
             with _CANDIDATE_EMBEDDING_CACHE_LOCK:
                 _CANDIDATE_EMBEDDING_CACHE.pop(cache_key, None)
+
+    rejected = run_state.get("deterministic_input_rejections", {}).get(cache_key)
+    if isinstance(rejected, dict):
+        rejections = run_state["deterministic_input_rejections"]
+        if isinstance(rejections, OrderedDict):
+            rejections.move_to_end(cache_key)
+        _increment_semantic_count(runtime_state, "semantic_input_rejection_count")
+        diagnostics = runtime_state.setdefault("semantic_input_diagnostics", [])
+        diagnostics.append(dict(rejected.get("input_diagnostics") or {}))
+        del diagnostics[:-20]
+        return []
+    if run_state.get("semantic_backend_failed"):
+        runtime_state["semantic_refreshable_failure"] = bool(run_state.get("semantic_refreshable_failure"))
+        return []
 
     owner = False
     with _INFLIGHT_EMBEDDINGS_LOCK:
@@ -1178,7 +1224,11 @@ def _embed_text_cached(
             owner = True
     if owner:
         try:
-            request_config = {**config, "_embedding_request_role": role}
+            request_config = {
+                **config,
+                "_embedding_request_role": role,
+                "_embedding_instruction_applied": True,
+            }
             embedding_result = generate_embedding_with_metadata(prepared_text, request_config, model_name=model_name)
             in_flight.set_result(dict(embedding_result))
         except BaseException as exc:
@@ -1215,7 +1265,7 @@ def _embed_text_cached(
                 continue
     actual_backend_id = str(embedding_result.get("backend_id") or "")
     runtime_state["semantic_backend_id"] = actual_backend_id
-    runtime_state["semantic_backend_metadata"] = {
+    metadata = {
         key: embedding_result.get(key)
         for key in (
             "backend_id",
@@ -1226,6 +1276,9 @@ def _embed_text_cached(
             "contract_fingerprint",
         )
     }
+    runtime_state["semantic_backend_metadata"] = metadata
+    run_state["semantic_backend_id"] = actual_backend_id
+    run_state["semantic_backend_metadata"] = metadata
     input_diagnostics = embedding_result.get("input_diagnostics")
     if isinstance(input_diagnostics, dict) and input_diagnostics.get("truncated"):
         diagnostics = runtime_state.setdefault("semantic_input_diagnostics", [])
@@ -1238,9 +1291,12 @@ def _embed_text_cached(
     if vector is None:
         failure_scope = str(embedding_result.get("failure_scope") or "item")
         if failure_scope in {"backend", "request"}:
-            runtime_state["semantic_backend_failure_count"] = int(
-                runtime_state.get("semantic_backend_failure_count") or 0
+            run_state["semantic_backend_failure_count"] = int(
+                run_state.get("semantic_backend_failure_count") or 0
             ) + 1
+            if embedding_result.get("failure_reason") != "cancelled":
+                run_state["semantic_refreshable_failure"] = True
+                runtime_state["semantic_refreshable_failure"] = True
             try:
                 failure_budget = max(1, min(int(semantic.get("failure_budget", 3)), 20))
             except (TypeError, ValueError):
@@ -1248,21 +1304,29 @@ def _embed_text_cached(
             if failure_scope == "backend" or (
                 failure_scope == "request"
                 and embedding_result.get("failure_reason") == "cancelled"
-            ) or int(runtime_state["semantic_backend_failure_count"]) >= failure_budget:
+            ) or int(run_state["semantic_backend_failure_count"]) >= failure_budget:
+                run_state["semantic_backend_failed"] = True
                 runtime_state["semantic_backend_failed"] = True
         elif failure_scope == "input":
-            runtime_state["semantic_input_rejection_count"] = int(
-                runtime_state.get("semantic_input_rejection_count") or 0
-            ) + 1
+            _increment_semantic_count(runtime_state, "semantic_input_rejection_count")
             input_diagnostics = runtime_state.setdefault("semantic_input_diagnostics", [])
             input_diagnostics.append(dict(embedding_result.get("input_diagnostics") or {}))
             del input_diagnostics[:-20]
+            if embedding_result.get("failure_reason") == "input_exceeds_token_limit":
+                rejections = run_state.setdefault("deterministic_input_rejections", OrderedDict())
+                rejections[cache_key] = {
+                    "failure_reason": "input_exceeds_token_limit",
+                    "input_diagnostics": dict(embedding_result.get("input_diagnostics") or {}),
+                }
+                if isinstance(rejections, OrderedDict):
+                    rejections.move_to_end(cache_key)
+                    while len(rejections) > _SEMANTIC_RUNTIME_EMBEDDING_CACHE_MAX:
+                        rejections.popitem(last=False)
         else:
-            runtime_state["semantic_item_rejection_count"] = int(
-                runtime_state.get("semantic_item_rejection_count") or 0
-            ) + 1
+            _increment_semantic_count(runtime_state, "semantic_item_rejection_count")
         return []
     if actual_backend_id not in SEMANTIC_EMBEDDING_BACKENDS:
+        run_state["semantic_backend_failed"] = True
         runtime_state["semantic_backend_failed"] = True
         return []
     cache_record = {
@@ -1281,13 +1345,9 @@ def _embed_text_cached(
             _CANDIDATE_EMBEDDING_CACHE.move_to_end(cache_key)
             while len(_CANDIDATE_EMBEDDING_CACHE) > _CANDIDATE_EMBEDDING_CACHE_MAX:
                 _CANDIDATE_EMBEDDING_CACHE.popitem(last=False)
-        runtime_state["candidate_embedding_fresh_count"] = int(
-            runtime_state.get("candidate_embedding_fresh_count") or 0
-        ) + 1
+        _increment_semantic_count(runtime_state, "candidate_embedding_fresh_count")
     elif cache_namespace == "job":
-        runtime_state["job_embedding_fresh_count"] = int(
-            runtime_state.get("job_embedding_fresh_count") or 0
-        ) + 1
+        _increment_semantic_count(runtime_state, "job_embedding_fresh_count")
     return list(vector)
 
 
@@ -2869,9 +2929,6 @@ def _score_channel_components(
             runtime_state=runtime_state,
             match_detail=match_detail,
         )
-        if runtime_state.get("semantic_backend_failed"):
-            semantic_settings["enabled"] = False
-            lexical_weight, semantic_weight = (1.0, 0.0)
         if semantic_score is not None:
             channel_key = {
                 "required_skill_lexical_weight": REQUIRED_SKILL_SUPPORT_CHANNEL,
@@ -3932,6 +3989,7 @@ def _select_final_evidence(
 def _recover_verified_supporters(
     selected: list[dict[str, Any]],
     merged_pool: list[dict[str, Any]],
+    canonical_items: list[dict[str, Any]],
     descriptors: list[dict[str, Any]],
     *,
     top_k: int,
@@ -3954,8 +4012,13 @@ def _recover_verified_supporters(
     for requirement_id in dict.fromkeys(value for value in requirement_ids if value):
         if any(requirement_id in list(item.get("supported_requirement_ids") or []) for item in selected):
             continue
+        candidate_items = {
+            str(item.get("evidence_id") or ""): item
+            for item in [*merged_pool, *canonical_items]
+            if str(item.get("evidence_id") or "")
+        }
         candidates = [
-            item for item in merged_pool
+            item for item in candidate_items.values()
             if str(item.get("evidence_id") or "") not in selected_ids
             and requirement_id in list(item.get("supported_requirement_ids") or [])
         ]
@@ -4044,7 +4107,12 @@ class _EvidenceSelectionEngine:
     policy: dict[str, Any]
     top_k: int
 
-    def run(self, channel_pools: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
+    def run(
+        self,
+        channel_pools: dict[str, list[dict[str, Any]]],
+        *,
+        canonical_items: list[dict[str, Any]],
+    ) -> dict[str, Any]:
         merged_pool = _merge_channel_pools(channel_pools)
         selected_evidence = _select_final_evidence(
             merged_pool,
@@ -4055,6 +4123,7 @@ class _EvidenceSelectionEngine:
         selected_evidence, recovered_ids = _recover_verified_supporters(
             selected_evidence,
             merged_pool,
+            canonical_items,
             list(self.job_context.get("requirement_descriptors") or []),
             top_k=self.top_k,
             job_context=self.job_context,
@@ -4289,7 +4358,8 @@ def retrieve_evidence_bundle(
     if semantic_requested and get_embedding_backend(config or {}) not in SEMANTIC_EMBEDDING_BACKENDS:
         semantic_settings["enabled"] = False
         semantic_disabled_reason = "non_semantic_embedding_backend"
-    runtime_state = runtime_state if runtime_state is not None else _semantic_runtime_state()
+    run_state = runtime_state if runtime_state is not None else _semantic_runtime_state()
+    runtime_state = _semantic_job_runtime_state(run_state)
     def _build_channel_pools() -> dict[str, list[dict[str, Any]]]:
         return {
             channel: _select_channel_candidates(
@@ -4305,10 +4375,7 @@ def retrieve_evidence_bundle(
         }
 
     channel_pools = _build_channel_pools()
-    if runtime_state.get("semantic_backend_failed"):
-        semantic_settings["enabled"] = False
-        channel_pools = _build_channel_pools()
-    elif runtime_state.get("semantic_unavailable_channels"):
+    if runtime_state.get("semantic_unavailable_channels"):
         for channel in sorted(runtime_state["semantic_unavailable_channels"]):
             channel_pools[channel] = _select_channel_candidates(
                 items=base_items,
@@ -4384,7 +4451,7 @@ def retrieve_evidence_bundle(
         policy=selection_policy,
         top_k=top_k,
     )
-    selection_result = selection_engine.run(channel_pools)
+    selection_result = selection_engine.run(channel_pools, canonical_items=canonical_items)
     merged_pool = list(selection_result["merged_pool"])
     selected_evidence = list(selection_result["selected_evidence"])
     responsibility_support = {
@@ -4398,13 +4465,18 @@ def retrieve_evidence_bundle(
             and str(entity.get("source_requirement_id") or entity.get("requirement_instance_id") or entity.get("id") or "").strip()
         ),
     }
+    effective_semantic_enabled = bool(
+        semantic_settings["enabled"] and runtime_state.get("semantic_matches")
+    )
     semantic_alignment = {
-        "enabled": bool(semantic_settings["enabled"]),
+        "enabled": effective_semantic_enabled,
         "requested_enabled": semantic_requested,
         "disabled_reason": semantic_disabled_reason
-        or ("embedding_backend_unavailable" if runtime_state.get("semantic_backend_failed") else None),
+        or ("embedding_backend_unavailable" if _semantic_backend_failed(runtime_state) and not effective_semantic_enabled else None)
+        or ("no_semantic_comparisons_available" if semantic_requested and not effective_semantic_enabled else None),
+        "refreshable_degradation": bool(runtime_state.get("semantic_refreshable_failure")),
         "semantic_methods": _semantic_methods(
-            bool(semantic_settings["enabled"]),
+            effective_semantic_enabled,
             set(runtime_state.get("semantic_unavailable_channels") or []),
         ),
         "reuse_state": _semantic_reuse_state(runtime_state),
@@ -4441,6 +4513,20 @@ def retrieve_evidence_bundle(
     }
     for item in selected_evidence:
         item["semantic_alignment"] = dict(semantic_alignment)
+    merged_ids = {str(item.get("evidence_id") or "") for item in merged_pool}
+    verified_support_candidates = [
+        dict(item)
+        for item in canonical_items
+        if str(item.get("evidence_id") or "") not in merged_ids
+        and (
+            item.get("supported_requirement_ids")
+            or item.get("responsibility_requirement_ids")
+        )
+    ]
+    assessment_candidates = [
+        *(dict(item) for item in merged_pool),
+        *verified_support_candidates,
+    ]
     payload = _build_retrieve_evidence_bundle_payload(
         channel_pools=channel_pools,
         semantic_settings=semantic_settings,
@@ -4458,6 +4544,7 @@ def retrieve_evidence_bundle(
             ((config or {}).get("cv_analysis") or {}).get("diagnostics", {}).get("full_stage_traces", False)
         ),
     )
+    payload["assessment_candidates"] = assessment_candidates
     def _pair_count(mapping: dict[str, list[str]]) -> int:
         return sum(len(list(values or [])) for values in mapping.values())
 

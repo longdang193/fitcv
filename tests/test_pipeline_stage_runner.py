@@ -793,6 +793,118 @@ def test_degraded_coverage_is_reassessed_on_later_run(monkeypatch) -> None:
     assert admitted[0]["semantic_retrieval_provenance"]["enabled"] is True
 
 
+def test_deterministic_lexical_provenance_does_not_force_coverage_refresh() -> None:
+    deterministic = {
+        "requested_enabled": True,
+        "enabled": True,
+        "disabled_reason": None,
+        "lexical_fallback_channels": ["role_alignment"],
+        "refreshable_degradation": False,
+    }
+    transient = {**deterministic, "refreshable_degradation": True}
+    assert pipeline_stage_runner._semantic_provenance_is_degraded(deterministic) is False
+    assert pipeline_stage_runner._semantic_provenance_is_degraded(transient) is True
+
+
+def test_unchanged_deterministic_lexical_coverage_is_reused(monkeypatch) -> None:
+    monkeypatch.setattr(
+        pipeline_stage_runner,
+        "build_evidence_projection",
+        lambda _profile: {"items": [], "fingerprint": "projection-deterministic-coverage"},
+    )
+    monkeypatch.setattr(pipeline_stage_runner, "validate_coverage_fingerprints", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(pipeline_stage_runner, "_coverage_is_complete", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(
+        pipeline_stage_runner,
+        "retrieve_evidence_bundle",
+        lambda *_args, **_kwargs: pytest.fail("unchanged deterministic lexical assessment should be reused"),
+    )
+    job_url = "https://example.test/deterministic-lexical-reuse"
+    job = {
+        "job_url": job_url,
+        "requirement_occurrences": [{"occurrence_id": "req-1", "category": "required", "source_wording": "Python"}],
+        "semantic_retrieval_provenance": {
+            "requested_enabled": True,
+            "enabled": True,
+            "disabled_reason": None,
+            "lexical_fallback_channels": ["role_alignment"],
+            "refreshable_degradation": False,
+        },
+        "coverage_fingerprints": {"legacy": True},
+        "requirement_coverage": [{
+            "occurrence_id": "req-1",
+            "requirement_id": "req-1",
+            "support_status": "supported",
+            "evidence_id": "ev-supported",
+            "reviewed": True,
+        }],
+        "coverage": {
+            "states": [{"occurrence_id": "req-1", "category": "required", "state": "S", "assessment_complete": True, "evidence_ids": ["ev-supported"]}],
+            "required": {"supported": 1, "partial": 0, "not_evidenced": 0, "unknown": 0, "total": 1, "ratio": 1.0, "active": True},
+            "duties": {"supported": 0, "partial": 0, "not_evidenced": 0, "unknown": 0, "total": 0, "ratio": None, "active": False},
+            "preferred": {"supported": 0, "partial": 0, "not_evidenced": 0, "unknown": 0, "total": 0, "ratio": None, "active": False},
+            "active_core_mask": {"required": True, "duties": False},
+            "assessment_complete": True,
+            "failure_derived": False,
+        },
+    }
+    state: dict = {}
+    pipeline_stage_runner._execute_requirement_aware_shortlist_stage(
+        run_id="run-deterministic-lexical-reuse",
+        state=state,
+        profile={"revision": "profile-1"},
+        passed_jobs=[job],
+        config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}},
+        reporter=None,
+        pipeline_store=_stage5_store(),
+        set_span_attributes=lambda _attributes: None,
+    )
+    assert job_url not in state["shortlist_diagnostics"]["coverage_reuse_rejections"]
+
+
+def test_unresolved_requirement_does_not_repeat_unchanged_retrieval(monkeypatch) -> None:
+    monkeypatch.setattr(
+        pipeline_stage_runner,
+        "build_evidence_projection",
+        lambda _profile: {"items": [], "fingerprint": "projection-top-k-no-op"},
+    )
+    calls = 0
+
+    def retrieve(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        return {
+            "assessment_candidates": [{
+                "evidence_id": "ev-unverified",
+                "requirement_assessments": {
+                    "req-1": {
+                        "qualified_support": False,
+                        "canonical_match": False,
+                        "qualifier_status": "unverified",
+                        "retryable": True,
+                    }
+                },
+            }]
+        }
+
+    monkeypatch.setattr(pipeline_stage_runner, "retrieve_evidence_bundle", retrieve)
+    pipeline_stage_runner._execute_requirement_aware_shortlist_stage(
+        run_id="run-top-k-only",
+        state={},
+        profile={"revision": "profile-1"},
+        passed_jobs=[{
+            "job_url": "https://example.test/top-k-only",
+            "requirement_occurrences": [{"occurrence_id": "req-1", "category": "required", "source_wording": "Python"}],
+        }],
+        config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}},
+        reporter=None,
+        pipeline_store=_stage5_store(),
+        set_span_attributes=lambda _attributes: None,
+        max_attempts=3,
+    )
+    assert calls == 1
+
+
 def test_pre_migration_coverage_snapshot_without_retrieval_identity_is_recomputed(monkeypatch) -> None:
     from fitcv.contracts import build_coverage_fingerprints
 
@@ -1173,7 +1285,7 @@ def test_active_shortlist_runner_exhausted_and_structural_failures_remain_u(monk
     assert no_cb_row["coverage"]["assessment_complete"] is False
 
 
-def test_production_shortlist_reassesses_only_retryable_occurrences_with_larger_retrieval(monkeypatch) -> None:
+def test_production_shortlist_retries_transient_failure_without_expanding_presentation_top_k(monkeypatch) -> None:
     monkeypatch.setattr(
         pipeline_stage_runner,
         "build_evidence_projection",
@@ -1226,7 +1338,7 @@ def test_production_shortlist_reassesses_only_retryable_occurrences_with_larger_
         set_span_attributes=lambda _attributes: None,
     )
 
-    assert retrieval_top_ks == [3, 9]
+    assert retrieval_top_ks == [3, 3]
     assert admitted[0]["coverage"]["states"][0]["state"] == "S"
     assert admitted[0]["coverage"]["states"][0]["evidence_ids"] == ["ev-python-verified"]
     assert admitted[0]["coverage"]["states"][1]["evidence_ids"] == ["ev-python-verified"]

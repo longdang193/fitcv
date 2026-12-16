@@ -36,6 +36,10 @@ The system SHALL reuse a cached vector only when the exact prepared input and co
 - **WHEN** shortlist or evidence retrieval creates query and document embeddings under an asymmetric task strategy
 - **THEN** each caller supplies the intended role to the embedding request and uses that role in request identity
 
+#### Scenario: Role instructions are applied consistently
+- **WHEN** a caller creates a query or document embedding with a configured role instruction
+- **THEN** the shared preparation path applies that instruction exactly once before provider validation and generation, and the request identity describes the actual prepared input
+
 #### Scenario: A valid request is already cached
 - **WHEN** normalized request text, role, and embedding contract identify a valid cached vector
 - **THEN** the vector is returned without provider token counting or another embedding request
@@ -79,6 +83,14 @@ The system SHALL prepare text within model-specific input limits while preservin
 - **WHEN** a job summary exceeds the selected model's input limit
 - **THEN** bounded preparation prioritizes title, required skills, seniority, and mandatory qualifications before optional details, records the exact prepared representation, and preserves the original job text for factual assessment
 
+#### Scenario: Minimum and maximum experience are both present
+- **WHEN** a job summary contains minimum and maximum years of experience
+- **THEN** the prepared representation labels the bounds separately so a range cannot be confused with one exact value
+
+#### Scenario: Optional summary fields exceed the input budget
+- **WHEN** a deterministically prepared long job summary exceeds the model limit
+- **THEN** optional sections may be removed in a stable order before semantic comparison is rejected, while title and material mandatory qualifications are retained where feasible and original job data remains available for factual assessment
+
 #### Scenario: A material job qualifier cannot fit
 - **WHEN** a long job summary cannot retain a material qualification within the model limit
 - **THEN** the incomplete summary is not used as a valid semantic comparison and lexical retrieval remains available
@@ -115,7 +127,7 @@ The system SHALL use comparable scoring semantics within each competitive eviden
 
 #### Scenario: Vector coverage is incomplete for a plain vector shortlist
 - **WHEN** the optional legacy plain-vector shortlist strategy has one or more eligible jobs without a valid vector compatible with the candidate query
-- **THEN** the full eligible job pool is ranked lexically for the production shortlist instead of allowing a full vector top-N to exclude every missing-vector job, while valid vector results remain available as diagnostics
+- **THEN** the full eligible job pool is ranked lexically for the production shortlist instead of allowing a full vector top-N to exclude every missing-vector job, while valid vector results remain available as diagnostics and the vector-only top-N does not consume shortlist capacity first
 
 #### Scenario: Requirement-aware retrieval has a missing vector in one channel
 - **WHEN** a candidate or evidence vector is unavailable in one requirement-aware channel
@@ -162,6 +174,14 @@ The system SHALL isolate input-level and individual vector failures from unrelat
 #### Scenario: A transient provider error occurs
 - **WHEN** a timeout, connection error, rate limit, or unclassified request error occurs without explicit permanent configuration evidence
 - **THEN** it consumes only the existing bounded request/run retry policy and does not establish backend-wide failure by itself
+
+#### Scenario: An ambiguous HTTP 400 response occurs
+- **WHEN** a provider returns HTTP 400 without an explicit credential, model, or backend-configuration diagnosis
+- **THEN** the failure remains request-scoped and follows the existing bounded failure budget rather than immediately disabling the backend for the run
+
+#### Scenario: A deterministic input rejection repeats within a run
+- **WHEN** the same prepared input and embedding contract deterministically exceed a provider input limit
+- **THEN** the run may reuse that input-scoped rejection without repeating remote preparation, while transient provider failures are never cached as deterministic outcomes
 
 #### Scenario: A provider preparation request fails
 - **WHEN** model-aware input preparation fails because a remote token-count request times out or the provider is unavailable
@@ -229,6 +249,14 @@ The system SHALL share provider failure state within a Shortlisting run, isolate
 - **WHEN** an embedding request fails transiently during a run
 - **THEN** the failure affects only run-scoped availability and is not stored as a permanent cached vector result
 
+#### Scenario: Independent jobs are processed in either order
+- **WHEN** one job has an unavailable semantic comparison and another has valid comparisons in the same channel
+- **THEN** processing order does not change the valid job's channel scores, selected evidence, or job-local provenance
+
+#### Scenario: Provider degradation follows successful cached vectors
+- **WHEN** the provider becomes unavailable after a compatible validated vector has been cached
+- **THEN** the cached vector remains usable without a provider request, and only missing vectors cause the affected competitive scope to apply its consistent fallback policy
+
 #### Scenario: The existing bounded vector cache reaches capacity
 - **WHEN** a valid vector is added while the existing bounded cache is at capacity
 - **THEN** the cache follows its existing eviction behavior, keeps its configured bound, and does not require a new cache service or cache policy surface
@@ -289,6 +317,10 @@ The system SHALL prevent reuse of derived artifacts whose effective embedding-de
 - **WHEN** a previous assessment records temporary provider degradation and the pipeline later runs that assessment again
 - **THEN** the result is eligible for targeted refresh, but provider availability is checked only as part of that assessment run and does not force work solely for a reuse check
 
+#### Scenario: An unchanged deterministic lexical assessment is reusable
+- **WHEN** an assessment degraded only because of unchanged deterministic input limitations or an empty optional semantic channel
+- **THEN** it remains eligible for reuse under a compatible input and embedding contract, without repeating retrieval solely because provenance includes lexical fallback
+
 #### Scenario: A CV Analysis fingerprint contains only semantic-alignment settings
 - **WHEN** an embedding-dependent CV Analysis input fingerprint captures semantic-alignment settings but not the complete effective embedding contract
 - **THEN** the missing backend/model/revision/dimension/task/role dependency is included where the output depends on embeddings, while independent CV Analysis inputs remain reusable
@@ -305,7 +337,7 @@ The system SHALL prevent reuse of derived artifacts whose effective embedding-de
 The system SHALL preserve existing verified, provenance-bearing requirement support when selecting a smaller evidence pool for presentation.
 
 #### Scenario: Verified support is outside a channel's presentation pool
-- **WHEN** a canonical evidence item has verified support for a requirement but is outside the channel's compact top pool
+- **WHEN** a canonical evidence item has verified, provenance-bearing support for a requirement but is outside the merged compact retrieval pool
 - **THEN** that support remains available to requirement assessment with its evidence and requirement identity, even if the item is not selected for presentation
 
 ### Requirement: Reassessment only repeats retrieval when it can add evidence
@@ -317,7 +349,7 @@ The system SHALL avoid repeating unchanged retrieval work when reassessing unres
 
 #### Scenario: A retry can add evidence for unresolved requirements
 - **WHEN** additional relevant evidence is available for explicitly unresolved requirements
-- **THEN** the system may retrieve or score that evidence for those requirements while reusing unchanged vectors and assessments
+- **THEN** the system may retrieve or score canonical annotated evidence for those requirements while reusing unchanged vectors and assessments
 
 ### Requirement: Retrieval quality evaluation is representative and bounded
 The system SHALL evaluate a compact representative baseline when a configuration is introduced or promoted and SHALL not require exhaustive evaluation of every user-selected supported combination.
@@ -344,7 +376,7 @@ The system SHALL evaluate a compact representative baseline when a configuration
 
 #### Scenario: Shortlisting performance is evaluated
 - **WHEN** the representative Shortlisting benchmark runs with labeled, non-sensitive fixtures in normal and provider-unavailable conditions
-- **THEN** it exercises the active retrieval and assessment path and reports end-to-end latency, time to first assessment, token-count and embedding calls, cache reuse, strong-fit recall, and factual-support regressions
+- **THEN** it exercises the active retrieval and assessment path and reports end-to-end latency, time to first assessment, token-count and embedding calls, cache reuse, strong-fit recall, and factual-support regressions; isolated embedding probes are reported separately and are not represented as end-to-end Shortlisting latency evidence
 
 #### Scenario: An optional shadow comparison evaluates another shortlist strategy
 - **WHEN** shadow evaluation compares a second shortlist strategy during a run

@@ -1175,13 +1175,15 @@ def run_vector_search(
             }
         )
     fallback_reason = None
+    scored_urls = {str(row.get("job_url") or "") for row in scored}
+    uncovered_urls = set(eligible_job_urls) - scored_urls
     if candidate_embedding is None:
         fallback_reason = "candidate_embedding_unavailable"
-    elif incompatible_contract_urls:
+    elif uncovered_urls & set(incompatible_contract_urls):
         fallback_reason = "incompatible_embedding_contract"
-    elif missing_urls:
+    elif uncovered_urls & set(missing_urls):
         fallback_reason = "missing_job_embeddings"
-    elif invalid_urls:
+    elif uncovered_urls & set(invalid_urls):
         fallback_reason = "invalid_job_embeddings"
     elif eligible_job_urls and not scored:
         fallback_reason = "no_compatible_vectors"
@@ -1210,26 +1212,25 @@ def run_vector_search(
             fallback_reason=fallback_reason,
             embedding_backend_id=embedding_backend_id,
         )
-        admitted_urls = {str(row.get("job_url") or "") for row in production_rows}
+        vector_rank_by_url = {str(row.get("job_url") or ""): row.get("vector_rank") for row in ranked_rows}
         fallback_rows = [
             {
                 **row,
                 "shortlist_origin": "lexical_fallback",
                 "retrieval_strategy": LEXICAL_RETRIEVAL_STRATEGY,
-                "fallback_source_rank": row.get("vector_rank"),
+                "fallback_source_rank": vector_rank_by_url.get(str(row.get("job_url") or "")),
             }
             for row in lexical_result.get("production_rows") or []
-            if str(row.get("job_url") or "") not in admitted_urls
-        ][: max(0, effective_top_n - len(production_rows))]
-        production_rows = [*production_rows, *fallback_rows]
+        ][:effective_top_n]
+        production_rows = list(fallback_rows)
         fallback_diagnostics = dict(lexical_result.get("diagnostics") or {})
-        fallback_urls = {str(row.get("job_url") or "") for row in fallback_rows}
         seen_audit_urls = {
             str(row.get("job_url") or "")
             for row in [*production_rows, *audit_candidates]
             if str(row.get("job_url") or "")
         }
         for row in [
+            *ranked_rows,
             *(lexical_result.get("production_rows") or []),
             *(lexical_result.get("audit_rows") or []),
         ]:
@@ -1276,13 +1277,7 @@ def run_vector_search(
         "diagnostics": {
             "retrieval_strategy": VECTOR_RETRIEVAL_STRATEGY,
             "requested_strategy": requested_strategy,
-            "effective_strategy": (
-                MIXED_FALLBACK_RETRIEVAL_STRATEGY
-                if fallback_reason and production_rows and ranked_rows
-                else LEXICAL_RETRIEVAL_STRATEGY
-                if fallback_reason
-                else VECTOR_RETRIEVAL_STRATEGY
-            ),
+            "effective_strategy": LEXICAL_RETRIEVAL_STRATEGY if fallback_reason else VECTOR_RETRIEVAL_STRATEGY,
             "fallback_used": fallback_reason is not None,
             "fallback_reason": fallback_reason,
             "backend_id": embedding_metadata["backend_id"],
@@ -1300,13 +1295,16 @@ def run_vector_search(
                 fallback_diagnostics.get("scored_jobs_total") or len(fallback_rows)
             ),
             "fallback_admitted_total": len(fallback_rows),
-            "vector_admitted_total": min(len(ranked_rows), effective_top_n),
+            "vector_admitted_total": 0 if fallback_reason else min(len(ranked_rows), effective_top_n),
             "missing_job_embedding_total": len(missing_urls),
             "invalid_job_embedding_total": len(invalid_urls),
             "candidate_embedding_available": candidate_embedding is not None,
             "embedding_coverage_rate": len(ranked_rows) / eligible_total if eligible_total else 0.0,
             "production_shortlist_total": len(production_rows),
-            "production_cutoff_rank": production_cutoff.get("vector_rank") if production_cutoff else None,
+            "production_cutoff_rank": (
+                (production_cutoff.get("lexical_rank") if fallback_reason else production_cutoff.get("vector_rank"))
+                if production_cutoff else None
+            ),
             "production_cutoff_similarity": production_cutoff.get("vector_similarity") if production_cutoff else None,
             "audit_candidate_total": len(audit_candidates),
             "audit_sample_total": len(audit_rows),

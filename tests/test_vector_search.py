@@ -1317,7 +1317,7 @@ def test_run_vector_search_falls_back_for_invalid_job_embeddings(
     assert result["diagnostics"]["effective_strategy"] == "lexical_v1"
 
 
-def test_run_vector_search_keeps_valid_vectors_and_fills_remaining_slots_lexically(
+def test_run_vector_search_ranks_full_eligible_pool_lexically_when_vector_coverage_is_incomplete(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1336,12 +1336,12 @@ def test_run_vector_search_keeps_valid_vectors_and_fills_remaining_slots_lexical
     jobs = [
         {
             "job_url": "https://example.com/vector",
-            "title": "Data Engineer",
-            "required_skills_canonical": ["python"],
+            "title": "Data Analyst",
+            "required_skills_canonical": ["java"],
         },
         {
             "job_url": "https://example.com/fallback",
-            "title": "Data Engineer",
+            "title": "Data Engineer Python",
             "required_skills_canonical": ["python"],
         },
         {
@@ -1367,15 +1367,15 @@ def test_run_vector_search_keeps_valid_vectors_and_fills_remaining_slots_lexical
         structured_jobs=jobs,
     )
 
-    assert [row["job_url"] for row in result["production_rows"]] == [
-        "https://example.com/vector",
+    assert {row["job_url"] for row in result["production_rows"]} == {
         "https://example.com/fallback",
-    ]
-    assert result["production_rows"][0]["shortlist_origin"] == "vector_search"
-    assert result["production_rows"][1]["shortlist_origin"] == "lexical_fallback"
-    assert result["diagnostics"]["effective_strategy"] == "vector_cosine_v1_with_lexical_fallback"
-    assert result["diagnostics"]["fallback_admitted_total"] == 1
-    assert result["diagnostics"]["vector_admitted_total"] == 1
+        "https://example.com/other",
+    }
+    assert result["production_rows"][0]["job_url"] == "https://example.com/fallback"
+    assert all(row["shortlist_origin"] == "lexical_fallback" for row in result["production_rows"])
+    assert result["diagnostics"]["effective_strategy"] == "lexical_v1"
+    assert result["diagnostics"]["fallback_admitted_total"] == 2
+    assert result["diagnostics"]["vector_admitted_total"] == 0
 
 
 def test_fixed_recall_fixture_reports_vector_lexical_and_merged_recall_at_50(

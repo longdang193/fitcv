@@ -19,6 +19,7 @@ import hashlib
 import json
 import logging
 import math
+import re
 import sqlite3
 import threading
 import time
@@ -57,7 +58,7 @@ SEMANTIC_EMBEDDING_BACKENDS = frozenset({SENTENCE_TRANSFORMERS_BACKEND, GEMINI_E
 DETERMINISTIC_EMBEDDING_MODEL = "hash-v1"
 DEFAULT_SENTENCE_TRANSFORMERS_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 DEFAULT_SENTENCE_TRANSFORMERS_REVISION = "e8f8c211226b894fcb81acc59f3b34ba3efd5f42"
-DEFAULT_EMBEDDING_PREPROCESSING_VERSION = "normalize_whitespace_v1"
+DEFAULT_EMBEDDING_PREPROCESSING_VERSION = "role_instruction_and_summary_trim_v2"
 SENTENCE_TRANSFORMERS_DEFAULT_DIM = 384
 EMBEDDING_CACHE_LOOKUP_CHUNK_SIZE = 500
 GEMINI_EMBEDDING_MAX_INPUT_TOKENS = 2048
@@ -323,7 +324,8 @@ def prepare_embedding_input(
     request_deadline: float | None = None,
 ) -> dict[str, Any]:
     """Normalize text and verify it against the selected model's token limit."""
-    normalized = " ".join(str(text).split()).strip()
+    normalized = prepare_embedding_request_text(text, config)
+    original_normalized = " ".join(str(text).split()).strip()
     if not normalized:
         return {"text": "", "truncated": False, "failure_reason": "empty_input"}
     backend = get_embedding_backend(config)
@@ -347,6 +349,27 @@ def prepare_embedding_input(
             )
         else:
             return {"text": normalized, "truncated": False, "original_chars": len(normalized), "prepared_chars": len(normalized)}
+        removed_sections: list[str] = []
+        if count > maximum:
+            trimmed_source, removed_sections = _trim_optional_job_summary_sections(original_normalized)
+            if removed_sections:
+                normalized = (
+                    trimmed_source
+                    if config.get("_embedding_instruction_applied")
+                    else prepare_embedding_request_text(trimmed_source, config)
+                )
+                if backend == GEMINI_EMBEDDING_BACKEND:
+                    count = _run_bounded_embedding_call(
+                        lambda: _count_gemini_input_tokens(normalized, selected_model, timeout_ms=int(timeout * 1000)),
+                        deadline=deadline,
+                        cancellation_signal=config.get("_embedding_cancellation_event"),
+                    )
+                else:
+                    count, maximum = _local_model_token_info(
+                        normalized,
+                        selected_model,
+                        get_embedding_model_revision(config, selected_model),
+                    )
     except Exception as exc:
         failure_reason, failure_scope = _classify_embedding_error(exc)
         if isinstance(exc, InterruptedError):
@@ -365,23 +388,64 @@ def prepare_embedding_input(
     if count > maximum:
         return {
             "text": None,
-            "truncated": False,
-            "original_chars": len(normalized),
-            "prepared_chars": 0,
+            "truncated": bool(removed_sections),
+            "original_chars": len(original_normalized),
+            "prepared_chars": len(normalized),
             "token_count": count,
             "max_tokens": maximum,
+            "removed_summary_sections": removed_sections,
             "failure_reason": "input_exceeds_token_limit",
             "diagnostic": "lexical_fallback_input_preserved",
         }
     return {
         "text": normalized,
-        "truncated": False,
-        "original_chars": len(normalized),
+        "truncated": bool(removed_sections),
+        "original_chars": len(original_normalized),
         "prepared_chars": len(normalized),
         "token_count": count,
         "max_tokens": maximum,
+        "removed_summary_sections": removed_sections,
         "diagnostic": "model_token_limit_verified",
     }
+
+
+def prepare_embedding_request_text(text: str, config: dict[str, Any]) -> str:
+    """Normalize text and apply its configured role instruction once."""
+    normalized = " ".join(str(text).split()).strip()
+    if not normalized or config.get("_embedding_instruction_applied"):
+        return normalized
+    role = str(config.get("_embedding_request_role") or "").strip().casefold()
+    if role not in {"query", "document"}:
+        return normalized
+    instruction_key = "query_instruction" if role == "query" else "document_instruction"
+    instruction = " ".join(str(_semantic_alignment_config(config).get(instruction_key) or "").split()).strip()
+    return f"{instruction} {normalized}".strip() if instruction else normalized
+
+
+def _trim_optional_job_summary_sections(text: str) -> tuple[str, list[str]]:
+    labels = (
+        "Title", "Required skills", "Seniority", "Minimum years of experience",
+        "Maximum years of experience", "Mandatory qualifications", "Responsibilities",
+        "Preferred skills", "Location type", "Job family", "Technology",
+    )
+    matches = list(re.finditer(r"(?=(?:" + "|".join(re.escape(label) for label in labels) + r"):\s)", text))
+    if not matches:
+        return text, []
+    sections: list[tuple[str, str]] = []
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+        section = text[match.start():end].strip()
+        label = next((name for name in labels if section.startswith(f"{name}:")), "")
+        if label:
+            sections.append((label, section))
+    if not any(label == "Title" for label, _ in sections):
+        return text, []
+    optional = {"Technology", "Preferred skills", "Location type", "Job family"}
+    removed = [label for label, _ in sections if label in optional]
+    if not removed:
+        return text, []
+    retained = [section for label, section in sections if label not in optional]
+    return " ".join(retained), removed
 
 
 def _local_model_token_info(text: str, model_name: str, revision: str | None) -> tuple[int, int]:
@@ -432,7 +496,7 @@ def _classify_embedding_error(error: Exception) -> tuple[str, str]:
         )
     ):
         return "credential_error", "backend"
-    if status in {400, 404} or any(
+    if any(
         marker in name or marker in message
         for marker in (
             "invalid model", "model not found", "unknown model", "invalid configuration",
@@ -585,10 +649,10 @@ def build_job_summary_text(structured_jd: dict[str, Any]) -> str:
         ", ".join(payload.get("required_skills", []) or []),
     )
     _append("Seniority", str(payload.get("seniority") or ""))
-    experience_bounds = "-".join(
-        value for value in (payload.get("years_experience_min"), payload.get("years_experience_max")) if value
-    )
-    _append("Years of experience", experience_bounds)
+    minimum_years = payload.get("years_experience_min")
+    maximum_years = payload.get("years_experience_max")
+    _append("Minimum years of experience", "" if minimum_years is None else str(minimum_years))
+    _append("Maximum years of experience", "" if maximum_years is None else str(maximum_years))
     _append("Mandatory qualifications", "; ".join(payload.get("mandatory_qualifications", []) or []))
     _append("Responsibilities", ", ".join(payload.get("responsibilities", []) or []))
     _append(
