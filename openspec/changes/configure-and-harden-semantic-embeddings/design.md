@@ -28,9 +28,11 @@ See proposal.md for motivation and specs for observable contracts. The current p
 
 Normalize legacy aliases once from one canonical configuration owner using deterministic precedence, then resolve one run snapshot containing backend, model, provider revision or stable local model identity when available, dimension, preprocessing version, task strategy, normalization policy, representation-affecting model instructions or pooling where applicable, and contract version. Do not invent a revision for managed models whose provider exposes none. Treat the vector-space contract as the compatibility identity for comparing vectors; treat the embedding request identity as the cache identity for the exact prepared input and request role. Query and document task roles belong in request identity, while explicitly compatible asymmetric roles may share a vector-space contract.
 
+For current whitespace normalization, compute the deterministic request identity before provider token counting so a valid cache hit does not depend on remote preparation. On a miss, prepare once and pass the prepared request through generation; retain the exact prepared text in identity if a future preparation step transforms content. Keep retrieval-strategy identity separate so changing vector-only versus hybrid consumption does not invalidate an otherwise identical query vector.
+
 ### Model-aware input preparation
 
-Prepare requirement-level or evidence-level text before embedding. Apply provider/model limits and preserve qualifications and experience constraints. If bounded truncation is needed, expose a diagnostic and make the cache key from the exact prepared text. Do not add a generic chunking subsystem unless measurements show requirement-level inputs are insufficient.
+Prepare requirement-level or evidence-level text before embedding. For a long job summary, prioritize its title, required skills, seniority, and mandatory qualifications before optional details; do not rely on sorted-field order as a relevance signal. Apply provider/model limits and preserve qualifications and experience constraints. If bounded truncation is needed, expose a diagnostic and make the cache key from the exact prepared text. If a material qualifier cannot be preserved, leave semantic comparison unavailable and use lexical retrieval for that comparison. Preserve the original text for factual-support assessment. Do not add a generic chunking subsystem unless measurements show requirement-level inputs are insufficient.
 
 ### Vector validation and score semantics
 
@@ -38,7 +40,21 @@ Validate dimensions, finite numeric values, and finite non-zero norm at provider
 
 ### Failure scope and bounded provider work
 
-Classify empty/overlong input, corrupted cache entries, malformed item results, transient request errors, rate limits, credential/configuration failures, and repeated systemic failures separately. Retry transient request failures within explicit per-request timeout/retry and run/provider failure budgets; honor provider retry delays and cancellation. Cancellation prevents queued work from dispatching, cancels active calls where supported, and prevents new retries. Empty inputs and isolated item rejections do not consume backend-wide failure budgets. Reuse existing pacing/concurrency controls and deduplicate concurrent identical uncached inputs in flight. Backend-wide lexical degradation is reserved for confirmed systemic failure or exhausted bounded budgets; one bad item must not disable unrelated work.
+Classify empty/overlong input, corrupted cache entries, malformed item results (including a provider response missing one vector), transient request errors, rate limits, credential/configuration failures, and repeated systemic failures separately. Apply the same bounded request/run policy to remote token-count preparation, job embeddings, and candidate-chunk embeddings; a provider timeout during preparation is not an invalid input. A failed item or request must not suppress all later independent chunks unless the shared run budget is exhausted or failure is confirmed systemic. Retry transient request failures within explicit per-request timeout/retry and run/provider failure budgets; honor provider retry delays and cancellation. Cancellation prevents queued work from dispatching, cancels active calls where supported, and prevents new retries. Empty inputs and isolated item rejections do not consume backend-wide failure budgets. Reuse existing pacing/concurrency controls and deduplicate concurrent identical uncached inputs in flight. Backend-wide lexical degradation is reserved for confirmed systemic failure or exhausted bounded budgets; one bad item must not disable unrelated work.
+
+Use one shortlisting-run context to carry the bounded vector cache, provider availability/failure budget, cancellation signal, and request counters across the jobs assessed by that run. Pass it into each evidence retrieval call. Keep scores, annotations, and selected evidence local to each job. Reset the context between runs; do not introduce a process-wide failure breaker or external cache.
+
+### Shortlist fallback, hybrid semantics, and shadow isolation
+
+For plain vector shortlisting, incomplete compatible-vector coverage makes the semantic and lexical candidate pools incomparable. In that case rank the full eligible job pool lexically for production, retain successful vector rows only as diagnostics, and avoid using the lexical list solely to fill vacancies after a full vector top-N. For hybrid retrieval, a vector-channel call made with lexical substitution disabled returns vectors or an unavailable channel; the outer fusion step runs lexical retrieval once and reports the effective channels and fallback reason accurately. Do not combine raw cosine and lexical scores or count lexical rows as vector results.
+
+Optional shadow evaluation is a comparison of shortlist strategies under the same run inputs. Forward the complete active run configuration and override only the strategy under test, so model, evidence, and semantic settings remain constant between the two paths.
+
+### Backend-specific hot-path work
+
+Remove repeated preparation and provider token-count calls from valid cache hits, and keep SQLite transactions out of model inference. Move schema readiness and duplicate cleanup out of per-query work where lifecycle boundaries allow, filter for the active embedding contract in SQL when straightforward, and normalize a query once per retrieval. Keep SQLite and exact cosine retrieval; profile before adding matrix/vectorization work or new indexes.
+
+Batching is an optimization, not a new operational requirement. Prefer local model batching when the available workload benefits. For online providers, use synchronous multi-input requests only when supported and when the representative Shortlisting measurements show a useful latency or request-count improvement without losing valid per-item results. Keep the existing single-request path, failure policy, and bounded scheduler; do not add unrestricted concurrency, a general worker pool, or fixed batch-size settings.
 
 ### Reuse and provenance
 
@@ -49,11 +65,27 @@ The initial caller audit found these current dependency paths:
 | Artifact | Observed identity path | Reuse decision |
 |---|---|---|
 | Evidence bundle | `retrieve_evidence_bundle` returns projection fingerprint, selected evidence IDs, and semantic diagnostics, but no bundle-level semantic dependency fingerprint | Recompute or add verifiable embedding provenance before reusing a bundle whose selection depends on embeddings |
-| CV analysis input | `build_cv_analysis_input_fingerprint` covers the semantic-alignment contract, evidence projection, and requirement inputs | Invalidate when its effective contract or evidence inputs change |
+| CV analysis input | `build_cv_analysis_input_fingerprint` includes semantic-policy snapshots, evidence projection, requirement inputs, and `build_cv_analysis_contract_fingerprint`; that contract includes semantic-alignment settings but not the complete embedding backend/model-revision/dimension/task/instruction identity | Treat this as a partial semantic dependency fingerprint. Audit which CV Analysis outputs actually depend on embeddings and include the canonical embedding-contract identity only for those dependencies; do not claim the existing fingerprint already provides it |
 | Ranking result | `build_ai_score_input_fingerprint` covers the bounded ranking request, prompt, evidence inputs, route, and ranking contract, but no direct embedding contract field | Reuse only when effective ranking inputs still match; selection changes are captured through changed evidence inputs, while an embedding-only change with identical ranking inputs needs no blanket invalidation |
 | CV generation input | `build_cv_generation_input_fingerprint` includes `analysis_input_fingerprint` plus writer, template, route, and validation contracts | Recompute transitively when the analysis input is incompatible; preserve historical CV output |
 
 Legacy analysis fingerprints and manually supplied ranking handoffs without auditable embedding provenance remain compatibility boundaries; verify them conservatively in implementation before reuse.
+
+Requirement-coverage fingerprints must include the canonical embedding-contract fingerprint and the effective semantic retrieval/degradation mode, not only semantic-alignment weights and model label. Audit CV Analysis input and contract fingerprints against their actual embedding dependencies as well; the current semantic-alignment projection is not a substitute for the full backend/model/revision/dimension/role contract. Recompute only assessments and outputs whose actual embedding dependencies or effective retrieval mode changed. Preserve independent descriptions, enrichment, and historical outputs.
+
+Candidate-query vector identity follows the embedding request and vector-space contract, including role and representation-affecting instructions. Keep the consuming retrieval strategy in separate retrieval provenance so switching vector-only versus hybrid consumption alone does not invalidate the same query vector; changing role or embedding contract still does.
+
+### Synchronous batching and bounded waiting
+
+After cache-first deduplication, a bounded batch may be used for uncached inputs only when they share backend, model, dimension, and task role, the backend exposes a synchronous multi-input operation, and representative measurements justify it. Validate response cardinality and each vector separately; a malformed row does not invalidate other valid rows. Keep single-input execution for unsupported or unmeasured online paths and retain the existing bounded executor. Choose any batch size from the local Shortlisting workload; do not expose tuning controls or impose one magic batch size. Do not use an asynchronous provider Batch API for interactive runs.
+
+Apply the configured request deadline to token counting, generation, and waits on shared in-flight work. Configure SDK transport timeouts or cancellation where supported; do not claim that cancelling a Python future terminates an already-running provider call or that unsupported transports release capacity by the caller deadline. Keep such calls within the existing bounded executor and expose model cold-start/readiness duration separately from provider request and inference deadlines. Do not add thread killing or subprocess supervision for ordinary provider calls.
+
+### Requirement coverage and reassessment
+
+Keep verified, provenance-bearing requirement support available independently of the small ranked evidence pool used for presentation. Reuse the canonical annotations already computed over profile evidence; do not promote similarity alone to verified support. A retry should target unresolved requirement identities and expand or change assessment candidates before repeating retrieval. Increasing presentation `top_k` without changing the assessment pool is not new work and should reuse prior results. When independent job groups are ready, allow assessment to begin without a barrier that waits for every eligible job embedding; preserve existing admission/tie-breaking semantics and bounded memory, and do not require a new concurrent execution system.
+
+If one requirement comparison is unavailable, preserve valid comparisons only when all competing evidence uses the same valid comparison subset. Otherwise recompute the affected channel lexically. Never impute unavailable comparisons as zero or compare candidates using different query subsets.
 
 ### Configuration and readiness
 
@@ -61,7 +93,9 @@ Reject invalid newly saved settings. When inherited or legacy settings cannot ex
 
 ### Evaluation scope
 
-Use deterministic mocked vectors for correctness tests and real model output for retrieval-quality evaluation. Maintain a compact real-model baseline for configurations introduced or promoted, recording retrieval quality, provider request counts, and execution latency. Evaluate alternatives when changing retrieval strategy; do not require exhaustive tests for every user-selected combination and do not reject a supported user choice solely for lower benchmark performance.
+Use deterministic mocked vectors for correctness tests and real model output for retrieval-quality evaluation. Keep the existing synthetic benchmark labeled as a model-level smoke test. Add one bounded verification benchmark around the active Shortlisting retrieval and assessment path using labeled, non-sensitive fixtures; report cold/warm wall time, time to first assessment, token-count and embedding calls separately, cache reuse, strong-fit recall, and factual-support regressions. Treat benchmark output as evidence for this change and future optimization decisions, not as a runtime gate or a universal score threshold. The exact stopped live-probe harness was not located, so this targets the maintained benchmark and makes no claim about a particular subprocess as the source of buffering. Emit throttled phase/job progress through the existing reporter or flushed standard error while preserving JSON on standard output. Report model-load cold start separately from subsequent inference. Evaluate alternatives when changing retrieval strategy; do not require exhaustive tests for every user-selected combination or one exact ranking for every model, and do not reject a supported user choice solely for lower benchmark performance.
+
+Profile database work, local cosine, and Pareto selection after redundant provider work is removed. Optimize SQL retrieval or feature extraction/vectorize scoring only if the representative workload shows material cost; keep SQLite and exact cosine as the baseline, and preserve masks, dominance semantics, stable tie-breaking, and admission order. Do not add FAISS, HNSW, or another vector store for the expected personal-use workload without measured evidence that the existing path is insufficient.
 
 ## Risks / Trade-offs
 
@@ -73,13 +107,21 @@ Use deterministic mocked vectors for correctness tests and real model output for
 | Contract identity can prevent useful reuse | Separate vector-space compatibility from request identity and encode supported query/document compatibility explicitly |
 | Downstream dependencies may be unclear | Audit real fingerprints; invalidate only artifacts proven to depend on changed semantics |
 | Offline prerequisites may be unavailable | Show configured and verified readiness separately and degrade locally without remote fallback |
+| Full-pool lexical degradation costs more than a complete vector pass | Restrict it to incomplete vector coverage, execute it once, and report the effective strategy |
+| Local batching increases peak memory or obscures item failures | Bound batch size, validate each returned row, and retain per-item diagnostics and cancellation |
+| Shared run cache retains too much text/vector data | Bound it to one Shortlisting run, cap entries, and clear it when the run ends |
+| Batching enlarges the failure scope | Group only compatible requests, keep per-row validation, and apply the existing bounded failure policy to a failed request |
+| A benchmark fixture overstates general retrieval quality | Label its scope, preserve synthetic smoke results separately, and avoid universal rank thresholds |
 
 ## Migration Plan
 
-1. Trace active embedding callers, input lengths, cache fingerprints, scoring scopes, and downstream artifact dependencies; record current behavior with focused characterization checks.
-2. Establish canonical configuration resolution, contract/request identities, model-aware input preparation, vector validation, and production hash-fallback removal before exposing model switching.
-3. Implement comparable selection scoring, item/request/backend failure scopes, bounded cancellable provider work, provenance, and embedding-dependent reuse validation.
-4. After correctness and reliability safeguards are in place, expose save-time validation, configured-versus-verified readiness, and local-only online/offline settings UI behavior.
-5. Add separate deterministic correctness checks and representative real-model baselines, then run frontend/backend regressions and online/offline smoke checks.
+1. Establish flushed progress and a bounded active-path baseline, including time-to-first-assessment, cold/warm timing, provider calls, and cache reuse.
+2. Correct request identity, candidate-query invalidation, cache-first preparation, and query/document roles; then add the bounded Shortlisting-run context shared only across jobs in that run.
+3. Apply failure classification and budgets across token preparation, job embeddings, and candidate chunks; make incomplete-vector and hybrid degradation consistent.
+4. Audit coverage and CV Analysis fingerprints against the complete contract and effective retrieval mode, without invalidating artifacts independent of embeddings.
+5. Improve representation-specific long-summary preparation and preserve verified requirement support outside presentation limits; avoid repeating reassessment unless candidates can expand.
+6. Measure local and online synchronous batching and incremental assessment groups; adopt only bounded options that improve the measured workload without changing admission semantics.
+7. Keep SQLite transactions short and remove repeated schema/cleanup work from retrieval hot paths; profile CPU/Pareto work before optimizing.
+8. Apply supported transport timeouts, verify per-vector validation and cancellation, then run focused backend regressions, online/offline checks where available, and strict OpenSpec verification. Do not impose model-independent exact ranking thresholds.
 
 Rollback restores the prior supported configuration while retaining vector safety, comparable degraded scoring, and independent job processing. It must not reintroduce incompatible cache reuse or online fallback from offline embedding mode.

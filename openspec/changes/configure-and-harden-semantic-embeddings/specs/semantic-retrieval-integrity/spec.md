@@ -32,9 +32,29 @@ The system SHALL reuse a cached vector only when the exact prepared input and co
 - **WHEN** query and document task roles differ and the configured retrieval strategy declares their vector spaces compatible
 - **THEN** each request uses its own cache identity and their vectors may be compared for the intended retrieval operation
 
+#### Scenario: Query and document roles are preserved by every retrieval caller
+- **WHEN** shortlist or evidence retrieval creates query and document embeddings under an asymmetric task strategy
+- **THEN** each caller supplies the intended role to the embedding request and uses that role in request identity
+
+#### Scenario: A valid request is already cached
+- **WHEN** normalized request text, role, and embedding contract identify a valid cached vector
+- **THEN** the vector is returned without provider token counting or another embedding request
+
+#### Scenario: An uncached request is prepared
+- **WHEN** no valid vector exists for a request identity
+- **THEN** the input is prepared once and the exact prepared request is used for embedding and cache identity
+
 #### Scenario: Prepared input differs
 - **WHEN** the actual prepared text supplied to an embedding provider differs from the text used to create a cached vector key
 - **THEN** the vector is not reused for that input
+
+#### Scenario: Only the consuming retrieval strategy changes
+- **WHEN** a candidate query has the same prepared text, request role, and embedding contract but is consumed by vector-only instead of hybrid retrieval, or vice versa
+- **THEN** the compatible query vector remains reusable while retrieval-strategy provenance is evaluated separately
+
+#### Scenario: Candidate query role or embedding contract changes
+- **WHEN** the candidate-query role, role instruction, or vector-space contract changes
+- **THEN** an incompatible cached candidate-query vector is not reused
 
 ### Requirement: Embedding input preparation preserves qualification information
 The system SHALL prepare text within model-specific input limits while preserving material qualification and experience constraints and SHALL diagnose any necessary truncation.
@@ -50,6 +70,14 @@ The system SHALL prepare text within model-specific input limits while preservin
 #### Scenario: Requirement qualifiers fit within model limits
 - **WHEN** requirement-level text fits within the selected model's supported input length
 - **THEN** the system embeds that requirement-level text without truncating its qualification constraints
+
+#### Scenario: A long job summary is prepared
+- **WHEN** a job summary exceeds the selected model's input limit
+- **THEN** bounded preparation prioritizes title, required skills, seniority, and mandatory qualifications before optional details, records the exact prepared representation, and preserves the original job text for factual assessment
+
+#### Scenario: A material job qualifier cannot fit
+- **WHEN** a long job summary cannot retain a material qualification within the model limit
+- **THEN** the incomplete summary is not used as a valid semantic comparison and lexical retrieval remains available
 
 ### Requirement: Unavailable semantic scores remain distinct from valid scores
 The system SHALL distinguish unavailable semantic similarity from a valid low or zero similarity and SHALL preserve the applicable lexical score when semantic comparison is unavailable.
@@ -73,12 +101,35 @@ The system SHALL use comparable scoring semantics within each competitive eviden
 - **WHEN** semantic comparisons become unavailable for some competing evidence in a selection scope
 - **THEN** hybrid and lexical-only scores are not mixed in the same competitive selection comparison unless semantic weight is zero, the affected scope is the competing evidence pool or channel comparison, selection order is independent of request processing order, independent scopes retain valid semantic results, and semantic scores remain available as diagnostics
 
+#### Scenario: A requirement comparison is unavailable for some evidence
+- **WHEN** one requirement embedding is unavailable while other comparisons remain valid
+- **THEN** the system uses the same valid comparison subset for every item in that channel, or recomputes the full affected channel lexically if a common subset cannot be maintained; it never treats unavailable as zero
+
+#### Scenario: Vector coverage is incomplete for a plain vector shortlist
+- **WHEN** one or more eligible jobs lack a valid vector compatible with the candidate query
+- **THEN** the full eligible job pool is ranked lexically for the production shortlist instead of allowing a full vector top-N to exclude every missing-vector job, while valid vector results remain available as diagnostics
+
+### Requirement: Effective retrieval diagnostics describe the channels that produced results
+The system SHALL report the effective retrieval behavior and avoid substituting one channel for another when the caller requests channel-specific results.
+
+#### Scenario: A hybrid vector channel is unavailable
+- **WHEN** hybrid retrieval cannot produce compatible vector results
+- **THEN** lexical retrieval runs once as the available channel, the result reports lexical-only effective behavior and its fallback reason, and no lexical rows are counted as vector results
+
+#### Scenario: A caller disables lexical substitution for the vector channel
+- **WHEN** a hybrid caller requests vector-channel results with lexical fallback disabled
+- **THEN** the vector-channel call returns vector results or an unavailable channel without performing lexical retrieval itself
+
 ### Requirement: Item failures do not disable unrelated semantic comparisons
 The system SHALL isolate input-level and individual vector failures from unrelated inputs and SHALL reserve run or backend degradation for confirmed systemic failures or exhausted bounded failure budgets.
 
 #### Scenario: One provider vector is malformed
 - **WHEN** a provider returns a malformed vector for one input in a batch
 - **THEN** the affected result is rejected while valid results for other batch items remain usable and isolated item rejection does not consume the run-scoped backend failure budget
+
+#### Scenario: A provider omits one vector in a multi-input response
+- **WHEN** a provider response has fewer vectors than submitted inputs or one item has no vector value
+- **THEN** the missing item is classified as an item-level malformed result, valid associated vectors remain usable, and the isolated omission does not mark the backend unavailable
 
 #### Scenario: An empty input is skipped
 - **WHEN** an input is empty or otherwise invalid before a provider request is made
@@ -87,6 +138,18 @@ The system SHALL isolate input-level and individual vector failures from unrelat
 #### Scenario: A systemic provider failure is confirmed
 - **WHEN** backend-wide failure is confirmed or its bounded retry/failure budget is exhausted
 - **THEN** the system records run-scoped degradation and stops unnecessary provider requests while independent processing continues lexically
+
+#### Scenario: A provider preparation request fails
+- **WHEN** model-aware input preparation fails because a remote token-count request times out or the provider is unavailable
+- **THEN** the failure is classified as request or backend unavailability, contributes to the existing bounded failure policy, and is not reported as an invalid or overlong input
+
+#### Scenario: One transient job embedding request fails
+- **WHEN** a job embedding exhausts its per-request retry but the run-level failure budget is not exhausted
+- **THEN** that job is marked unavailable and later independent jobs are still attempted
+
+#### Scenario: One candidate-chunk request fails
+- **WHEN** embedding a candidate evidence chunk fails while later chunks remain and the run-level failure budget is not exhausted
+- **THEN** the failed chunk is unavailable and later independent chunks remain eligible for embedding
 
 ### Requirement: Provider work and duplicate requests are bounded
 The system SHALL bound embedding request duration, retries, provider failure budgets, and batch size, honor provider retry delays, and deduplicate concurrent identical uncached requests.
@@ -106,6 +169,33 @@ The system SHALL bound embedding request duration, retries, provider failure bud
 #### Scenario: A run is cancelled
 - **WHEN** a run is cancelled while embedding requests are queued or retrying
 - **THEN** queued requests are not dispatched, active requests are cancelled where supported, and no further retries are started
+
+#### Scenario: A synchronous multi-input operation is supported
+- **WHEN** several unique uncached requests share the same backend, model, dimension, and task role, and that backend supports synchronous multi-input embedding
+- **THEN** the system may submit a bounded batch, validates response cardinality and each vector independently, and preserves each input-to-vector association
+
+#### Scenario: A provider request reaches its deadline
+- **WHEN** a provider call or shared in-flight wait reaches the configured request deadline
+- **THEN** the caller stops waiting within that deadline and any supported SDK transport timeout or cancellation bounds the underlying request; the system does not claim that cancelling a Python future terminates an already-running call
+
+#### Scenario: A local model is cold
+- **WHEN** a local model must be loaded before its first embedding
+- **THEN** readiness or model-load time is reported separately from the provider request deadline and subsequent inference latency
+
+### Requirement: Embedding cache and systemic availability are shared within a Shortlisting run
+The system SHALL reuse compatible vectors and systemic failure state across jobs in one run while keeping job-specific assessment state isolated and resetting run state for later runs.
+
+#### Scenario: Jobs request the same embedding
+- **WHEN** multiple jobs in one Shortlisting run request the same valid embedding identity
+- **THEN** the run reuses the bounded cached or in-flight vector rather than repeating provider preparation and generation
+
+#### Scenario: A systemic provider outage affects several jobs
+- **WHEN** provider failures across jobs exhaust the configured run budget
+- **THEN** further provider work is stopped for that run and independent jobs continue with lexical retrieval
+
+#### Scenario: A later Shortlisting run begins
+- **WHEN** a new run starts after a prior run used cached vectors or entered backend degradation
+- **THEN** run-scoped cache and failure state do not leak into the new run
 
 ### Requirement: Deterministic test vectors are not semantic production evidence
 The system SHALL NOT treat deterministic hash vectors as semantic representations in production retrieval, matching, or ranking evidence.
@@ -151,6 +241,36 @@ The system SHALL prevent reuse of derived artifacts whose effective embedding-de
 - **WHEN** an embedding contract changes after a CV has been generated
 - **THEN** the historical CV remains preserved and is not regenerated solely because of the embedding change
 
+#### Scenario: Retrieval mode affects a reusable assessment
+- **WHEN** a stored requirement assessment was produced with lexical degradation or a different effective embedding contract
+- **THEN** reuse requires provenance for that effective mode and contract, and an assessment with missing or mismatched provenance is recomputed without invalidating unrelated artifacts
+
+#### Scenario: A CV Analysis fingerprint contains only semantic-alignment settings
+- **WHEN** an embedding-dependent CV Analysis input fingerprint captures semantic-alignment settings but not the complete effective embedding contract
+- **THEN** the missing backend/model/revision/dimension/task/role dependency is included where the output depends on embeddings, while independent CV Analysis inputs remain reusable
+
+#### Scenario: An embedding dependency changes
+- **WHEN** the backend, model revision, dimension, task strategy, role instruction, or effective retrieval/degradation mode changes
+- **THEN** embedding-dependent coverage fingerprints change and unrelated job data and derived artifacts remain eligible for reuse
+
+### Requirement: Verified requirement support is independent of compact presentation limits
+The system SHALL preserve existing verified, provenance-bearing requirement support when selecting a smaller evidence pool for presentation.
+
+#### Scenario: Verified support is outside a channel's presentation pool
+- **WHEN** a canonical evidence item has verified support for a requirement but is outside the channel's compact top pool
+- **THEN** that support remains available to requirement assessment with its evidence and requirement identity, even if the item is not selected for presentation
+
+### Requirement: Reassessment only repeats retrieval when it can add evidence
+The system SHALL avoid repeating unchanged retrieval work when reassessing unresolved requirements and SHALL distinguish assessment candidates from presentation limits.
+
+#### Scenario: A retry increases presentation top-k only
+- **WHEN** a retry changes only the number of items presented without expanding or changing assessment candidates
+- **THEN** the system reuses the existing assessment result rather than repeating identical embedding and scoring work
+
+#### Scenario: A retry can add evidence for unresolved requirements
+- **WHEN** additional relevant evidence is available for explicitly unresolved requirements
+- **THEN** the system may retrieve or score that evidence for those requirements while reusing unchanged vectors and assessments
+
 ### Requirement: Retrieval quality evaluation is representative and bounded
 The system SHALL evaluate a compact representative baseline when a configuration is introduced or promoted and SHALL not require exhaustive evaluation of every user-selected supported combination.
 
@@ -161,3 +281,26 @@ The system SHALL evaluate a compact representative baseline when a configuration
 #### Scenario: A user selects another supported configuration
 - **WHEN** a supported configuration has a lower benchmark score than the baseline
 - **THEN** the system may inform model selection but does not block user selection or execution of any supported configuration
+
+#### Scenario: A benchmark is running
+- **WHEN** the semantic retrieval benchmark is performing model loading, embedding, or ranking work
+- **THEN** it emits throttled, flushed progress to standard error, keeps standard output valid JSON, and reports cold-start separately from subsequent embedding latency
+
+#### Scenario: Benchmark results are lower than a baseline
+- **WHEN** a bounded change-verification benchmark reports a lower score or slower result for a supported configuration
+- **THEN** the result informs optimization and follow-up decisions but does not become a runtime gate or block user selection of that supported configuration
+
+#### Scenario: Shortlisting performance is evaluated
+- **WHEN** the representative Shortlisting benchmark runs with labeled, non-sensitive fixtures
+- **THEN** it exercises the active retrieval and assessment path and reports end-to-end latency, time to first assessment, token-count and embedding calls, cache reuse, strong-fit recall, and factual-support regressions
+
+### Requirement: Independent Shortlisting groups can be assessed without a global embedding barrier
+When Shortlisting prepares eligible jobs independently, the system SHALL begin assessment for a bounded group when that group's required evidence is ready, without waiting for embeddings for every eligible job, provided existing admission and tie-breaking semantics are preserved.
+
+#### Scenario: One independent group is ready before the rest
+- **WHEN** a bounded group has all inputs needed for its assessment while other jobs are still being prepared or embedded
+- **THEN** its assessment may begin and report progress without waiting for the unrelated jobs, while final shortlist admission remains deterministic
+
+#### Scenario: An optional shadow comparison evaluates another shortlist strategy
+- **WHEN** shadow evaluation compares a second shortlist strategy during a run
+- **THEN** it uses the active run configuration and changes only the strategy under comparison
