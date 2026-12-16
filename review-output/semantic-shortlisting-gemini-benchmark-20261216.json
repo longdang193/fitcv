@@ -1,0 +1,125 @@
+{
+  "api_key_configured": true,
+  "conditions": {
+    "provider_available_cold": {
+      "cache_reuse": {
+        "candidate_cache_hit_rate": 0.875,
+        "candidate_embedding_fresh": 9,
+        "candidate_embedding_reused": 63,
+        "job_cache_hit_rate": 0.7267,
+        "job_embedding_fresh": 41,
+        "job_embedding_reused": 109
+      },
+      "cold_start_ms": 0.0,
+      "condition": "provider_available_cold",
+      "embedding_calls": {
+        "generate_with_metadata": 50,
+        "model_load": 0,
+        "provider_encode_or_api": 50
+      },
+      "end_to_end_latency_ms": 23894.194,
+      "factual_support_regressions": {
+        "checked_requirements": 4,
+        "regression_count": 0,
+        "regressions": []
+      },
+      "inference_latency_ms": 12991.84,
+      "retrieval_and_admission": {
+        "admission_capacity": 3,
+        "admitted_count": 3,
+        "admitted_job_ids": [
+          "fixture-job-strong-data-platform",
+          "fixture-job-strong-de-multilingual",
+          "fixture-job-strong-python-api"
+        ],
+        "evaluation_pool_size": 6,
+        "strong_fit_admitted_count": 3,
+        "strong_fit_recall": 1.0,
+        "strong_fit_total": 3
+      },
+      "semantic_alignment_summary": {
+        "backend_failed": false,
+        "backend_failure_count": 0,
+        "disabled_jobs": 0,
+        "disabled_reasons": [],
+        "enabled_jobs": 6,
+        "input_rejection_count": 0,
+        "item_rejection_count": 0
+      },
+      "time_to_first_assessment_ms": 23879.851,
+      "time_to_first_job_retrieval_ms": 13325.169,
+      "token_count_calls": {
+        "local": 0,
+        "prepare_input_calls": 50,
+        "remote": 50,
+        "total": 50
+      }
+    },
+    "provider_available_warm": {
+      "cache_reuse": {
+        "candidate_cache_hit_rate": 1.0,
+        "candidate_embedding_fresh": 0,
+        "candidate_embedding_reused": 72,
+        "job_cache_hit_rate": 0.7267,
+        "job_embedding_fresh": 41,
+        "job_embedding_reused": 109
+      },
+      "cold_start_ms": 0.0,
+      "condition": "provider_available_warm",
+      "embedding_calls": {
+        "generate_with_metadata": 41,
+        "model_load": 0,
+        "provider_encode_or_api": 41
+      },
+      "end_to_end_latency_ms": 13095.588,
+      "factual_support_regressions": {
+        "checked_requirements": 4,
+        "regression_count": 0,
+        "regressions": []
+      },
+      "inference_latency_ms": 10310.644,
+      "retrieval_and_admission": {
+        "admission_capacity": 3,
+        "admitted_count": 3,
+        "admitted_job_ids": [
+          "fixture-job-strong-data-platform",
+          "fixture-job-strong-de-multilingual",
+          "fixture-job-strong-python-api"
+        ],
+        "evaluation_pool_size": 6,
+        "strong_fit_admitted_count": 3,
+        "strong_fit_recall": 1.0,
+        "strong_fit_total": 3
+      },
+      "semantic_alignment_summary": {
+        "backend_failed": false,
+        "backend_failure_count": 0,
+        "disabled_jobs": 0,
+        "disabled_reasons": [],
+        "enabled_jobs": 6,
+        "input_rejection_count": 0,
+        "item_rejection_count": 0
+      },
+      "time_to_first_assessment_ms": 13081.589,
+      "time_to_first_job_retrieval_ms": 2848.772,
+      "token_count_calls": {
+        "local": 0,
+        "prepare_input_calls": 41,
+        "remote": 41,
+        "total": 41
+      }
+    }
+  },
+  "embedding_dimension": 768,
+  "fixture": {
+    "admission_capacity": 3,
+    "id": "semantic_shortlisting_verification_v1",
+    "job_count": 6,
+    "non_sensitive": true,
+    "strong_fit_count": 3
+  },
+  "interpretation": "Descriptive active-path evidence from the bounded fixture; not a runtime threshold or universal performance claim. The run exercises requirement-aware Shortlisting with real Gemini embedding and token-count requests.",
+  "model": "gemini-embedding-001",
+  "provider_source": "google_gemini",
+  "schema_version": "gemini_active_shortlisting_benchmark_v1"
+}\n

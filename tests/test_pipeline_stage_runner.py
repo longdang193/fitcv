@@ -1345,6 +1345,81 @@ def test_production_shortlist_retries_transient_failure_without_expanding_presen
     assert state["shortlist_diagnostics"]["reassessment_callback_supported"] is True
 
 
+def test_transient_retry_preserves_verified_responsibility_support(monkeypatch) -> None:
+    monkeypatch.setattr(
+        pipeline_stage_runner,
+        "build_evidence_projection",
+        lambda profile: {"items": [{"evidence_id": "ev-responsibility"}], "fingerprint": "projection-1"},
+    )
+    successful_bundle = {
+        "assessment_candidates": [{"evidence_id": "ev-responsibility"}],
+        "responsibility_support": {"pool": {"resp-1": ["ev-responsibility"]}},
+    }
+    job = {
+        "job_url": "https://example.test/responsibility-retry",
+        "requirement_occurrences": [
+            {
+                "occurrence_id": "duties-1",
+                "source_requirement_id": "resp-1",
+                "category": "duties",
+                "source_wording": "Coordinate project stakeholders",
+            }
+        ],
+    }
+
+    monkeypatch.setattr(
+        pipeline_stage_runner,
+        "retrieve_evidence_bundle",
+        lambda *_args, **_kwargs: successful_bundle,
+    )
+    first_pass, *_ = pipeline_stage_runner._execute_requirement_aware_shortlist_stage(
+        run_id="run-responsibility-first-pass",
+        state={},
+        profile={"revision": "profile-1"},
+        passed_jobs=[job],
+        config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}},
+        reporter=None,
+        pipeline_store=_stage5_store(),
+        set_span_attributes=lambda _attributes: None,
+    )
+
+    retry_calls = 0
+
+    def retrieve_with_transient_failure(*_args, **_kwargs):
+        nonlocal retry_calls
+        retry_calls += 1
+        if retry_calls == 1:
+            raise TimeoutError("transient retrieval failure")
+        return successful_bundle
+
+    monkeypatch.setattr(pipeline_stage_runner, "retrieve_evidence_bundle", retrieve_with_transient_failure)
+    retried, *_ = pipeline_stage_runner._execute_requirement_aware_shortlist_stage(
+        run_id="run-responsibility-retried",
+        state={},
+        profile={"revision": "profile-1"},
+        passed_jobs=[job],
+        config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}},
+        reporter=None,
+        pipeline_store=_stage5_store(),
+        set_span_attributes=lambda _attributes: None,
+    )
+
+    first_coverage = first_pass[0]["coverage"]
+    retry_coverage = retried[0]["coverage"]
+    assert retry_calls == 2
+    assert retry_coverage["duties"] == first_coverage["duties"]
+    first_state = first_coverage["states"][0]
+    retry_state = retry_coverage["states"][0]
+    assert {
+        key: first_state[key]
+        for key in ("occurrence_id", "state", "evidence_ids", "provenance")
+    } == {
+        key: retry_state[key]
+        for key in ("occurrence_id", "state", "evidence_ids", "provenance")
+    }
+    assert retry_state["evidence_ids"] == ["ev-responsibility"]
+
+
 def test_recall_safe_evaluation_pool_protects_student_role_from_uncertain_seniority_only() -> None:
     student_seniority_only = {
         "job_url": "https://example.test/working-student",

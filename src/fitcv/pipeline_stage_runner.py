@@ -415,6 +415,43 @@ def _execute_requirement_aware_shortlist_stage(
                 rows.append(row)
         return rows
 
+    def assessment_rows_from_bundle(
+        bundle: Mapping[str, Any],
+        *,
+        allowed_occurrence_ids: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        items = list(
+            bundle.get("assessment_candidates")
+            or bundle.get("merged_pool")
+            or [*(bundle.get("selected_evidence") or []), *(bundle.get("unselected_top_candidates") or [])]
+        )
+        rows = assessment_rows(items, allowed_occurrence_ids=allowed_occurrence_ids)
+        responsibility_support = bundle.get("responsibility_support")
+        if not isinstance(responsibility_support, Mapping):
+            return rows
+        for requirement_id, evidence_ids in dict(responsibility_support.get("pool") or {}).items():
+            normalized_requirement_id = str(requirement_id or "").strip()
+            if not normalized_requirement_id or (
+                allowed_occurrence_ids is not None
+                and normalized_requirement_id not in allowed_occurrence_ids
+            ):
+                continue
+            for evidence_id in evidence_ids:
+                rows.append(
+                    {
+                        "occurrence_id": normalized_requirement_id,
+                        "requirement_id": normalized_requirement_id,
+                        "source_requirement_id": normalized_requirement_id,
+                        "support_status": "supported",
+                        "qualifier_status": "verified",
+                        "evidence_id": str(evidence_id),
+                        "evidence_role": "responsibility",
+                        "reviewed": True,
+                        "provenance_grade": 2,
+                    }
+                )
+        return rows
+
     evidence_by_job: dict[str, list[dict[str, Any]]] = {}
     evidence_projection = build_evidence_projection(profile)
     assessment_failures = 0
@@ -493,31 +530,7 @@ def _execute_requirement_aware_shortlist_stage(
             working_job["semantic_retrieval_provenance"] = _semantic_retrieval_provenance(bundle)
             if cancellation_check is not None and cancellation_check():
                 raise cancellation_error_cls("Cancelled during evidence retrieval")
-            assessment_items = list(
-                bundle.get("assessment_candidates")
-                or bundle.get("merged_pool")
-                or [
-                    *(bundle.get("selected_evidence") or []),
-                    *(bundle.get("unselected_top_candidates") or []),
-                ]
-            )
-            rows = assessment_rows(assessment_items)
-            responsibility_support = dict(bundle.get("responsibility_support") or {})
-            for requirement_id, evidence_ids in dict(responsibility_support.get("pool") or {}).items():
-                for evidence_id in evidence_ids:
-                    rows.append(
-                        {
-                            "occurrence_id": str(requirement_id),
-                            "requirement_id": str(requirement_id),
-                            "source_requirement_id": str(requirement_id),
-                            "support_status": "supported",
-                            "qualifier_status": "verified",
-                            "evidence_id": str(evidence_id),
-                            "evidence_role": "responsibility",
-                            "reviewed": True,
-                            "provenance_grade": 2,
-                        }
-                    )
+            rows = assessment_rows_from_bundle(bundle)
             evidence_by_job[identity] = rows
             working_job["_assessment_complete"] = True
             working_job["_failure_derived"] = False
@@ -557,9 +570,10 @@ def _execute_requirement_aware_shortlist_stage(
             if not job.get("_failure_derived"):
                 return []
             allowed_occurrence_ids = {
-                str(item.get("occurrence_id") or "").strip()
+                str(item.get(field) or "").strip()
                 for item in retryable_states
-                if str(item.get("occurrence_id") or "").strip()
+                for field in ("occurrence_id", "source_requirement_id", "requirement_id")
+                if str(item.get(field) or "").strip()
             }
             if not allowed_occurrence_ids:
                 return []
@@ -574,12 +588,7 @@ def _execute_requirement_aware_shortlist_stage(
             job["semantic_retrieval_provenance"] = _semantic_retrieval_provenance(bundle)
             if cancellation_check is not None and cancellation_check():
                 raise cancellation_error_cls("Cancelled during evidence retrieval")
-            retry_items = list(
-                bundle.get("assessment_candidates")
-                or bundle.get("merged_pool")
-                or [*(bundle.get("selected_evidence") or []), *(bundle.get("unselected_top_candidates") or [])]
-            )
-            return assessment_rows(retry_items, allowed_occurrence_ids=allowed_occurrence_ids)
+            return assessment_rows_from_bundle(bundle, allowed_occurrence_ids=allowed_occurrence_ids)
 
         reassess_fn = retry_transient_retrieval_failure
 

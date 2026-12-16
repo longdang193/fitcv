@@ -129,7 +129,11 @@ class TestBuildJobSummaryText:
         monkeypatch.setattr("fitcv.embeddings._local_model_token_info", lambda *_args: (129, 128))
         prepared = prepare_embedding_input(
             text,
-            {"embedding_backend": SENTENCE_TRANSFORMERS_BACKEND, "embedding_model": "test-model"},
+            {
+                "embedding_backend": SENTENCE_TRANSFORMERS_BACKEND,
+                "embedding_model": "test-model",
+                "_embedding_input_kind": "job_summary",
+            },
         )
         assert prepared["text"] is None
         assert prepared["failure_reason"] == "input_exceeds_token_limit"
@@ -157,11 +161,36 @@ def test_job_summary_optional_sections_are_removed_before_over_limit_fallback(mo
         "preferred_skills": ["Optional tool"],
         "tech_stack": ["Optional stack"],
     })
-    prepared = prepare_embedding_input(text, {"embedding_backend": GEMINI_EMBEDDING_BACKEND})
+    prepared = prepare_embedding_input(
+        text,
+        {"embedding_backend": GEMINI_EMBEDDING_BACKEND, "_embedding_input_kind": "job_summary"},
+    )
     assert prepared["text"] is not None
     assert prepared["truncated"] is True
     assert prepared["removed_summary_sections"] == ["Preferred skills", "Technology"]
     assert "Mandatory qualifications: Degree required" in prepared["text"]
+
+
+def test_ordinary_evidence_with_summary_labels_is_not_trimmed(monkeypatch: pytest.MonkeyPatch) -> None:
+    text = "Title: Mandatory qualifications: Technology: SAP production experience required"
+    token_calls: list[str] = []
+
+    def count_tokens(value: str, _model: str, **_kwargs: object) -> int:
+        token_calls.append(value)
+        return 3000 if "Technology:" in value else 100
+
+    monkeypatch.setattr("fitcv.embeddings._count_gemini_input_tokens", count_tokens)
+    monkeypatch.setattr(
+        "fitcv.embeddings._trim_optional_job_summary_sections",
+        lambda *_args: pytest.fail("ordinary evidence must not use job-summary trimming"),
+    )
+
+    prepared = prepare_embedding_input(text, {"embedding_backend": GEMINI_EMBEDDING_BACKEND})
+
+    assert prepared["text"] is None
+    assert prepared["failure_reason"] == "input_exceeds_token_limit"
+    assert prepared["removed_summary_sections"] == []
+    assert token_calls == [text]
 
 
 class TestBuildJobSummarySignaturePayload:

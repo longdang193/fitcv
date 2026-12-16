@@ -420,6 +420,73 @@ def test_malformed_provider_vector_is_item_scoped_and_does_not_spend_backend_bud
     assert state["semantic_item_rejection_count"] == 1
 
 
+def test_definitively_degraded_channel_skips_later_embedding_requests(monkeypatch) -> None:
+    calls: list[str] = []
+    monkeypatch.setattr(
+        evidence_module,
+        "_semantic_similarity",
+        lambda **kwargs: calls.append(str(kwargs.get("item_text") or "")),
+    )
+    runtime_state = {"semantic_unavailable_channels": {evidence_module.REQUIRED_SKILL_SUPPORT_CHANNEL}}
+    result = evidence_module._score_channel_components(
+        {"evidence_id": "ev-python"},
+        {},
+        config={"embedding_backend": "sentence_transformers"},
+        semantic_settings={
+            "enabled": True,
+            "required_skill_lexical_weight": 0.7,
+            "required_skill_semantic_weight": 0.3,
+        },
+        runtime_state=runtime_state,
+        lexical_score_fn=lambda *_args: 0.8,
+        semantic_job_texts_fn=lambda _context: ["Python"],
+        semantic_item_text_fn=lambda _item: "Python delivery",
+        lexical_weight_key="required_skill_lexical_weight",
+        semantic_weight_key="required_skill_semantic_weight",
+    )
+
+    assert calls == []
+    assert result["semantic"] is None
+    assert result["combined"] == 0.8
+
+
+def test_semantic_methods_report_unavailable_channel_as_lexical_even_if_all_semantics_degraded() -> None:
+    methods = evidence_module._semantic_methods(
+        False,
+        {evidence_module.REQUIRED_SKILL_SUPPORT_CHANNEL},
+    )
+
+    assert methods[evidence_module.REQUIRED_SKILL_SUPPORT_CHANNEL] == evidence_module.SEMANTIC_METHOD_LEXICAL
+    assert methods[evidence_module.ROLE_ALIGNMENT_CHANNEL] == evidence_module.SEMANTIC_METHOD_DISABLED
+
+
+def test_verified_support_recovery_prefers_scored_representation() -> None:
+    policy = {
+        "requirement_gain_weight": 1.0,
+        "channel_weights": {evidence_module.REQUIRED_SKILL_SUPPORT_CHANNEL: 1.0},
+    }
+    canonical = {"evidence_id": "ev-python", "supported_requirement_ids": ["req-python"]}
+    scored = {
+        **canonical,
+        "channel_scores": {evidence_module.REQUIRED_SKILL_SUPPORT_CHANNEL: 0.85},
+        "channel_rationales": {evidence_module.REQUIRED_SKILL_SUPPORT_CHANNEL: ["Python delivery"]},
+    }
+
+    recovered, recovered_ids = evidence_module._recover_verified_supporters(
+        [],
+        [scored],
+        [canonical],
+        [{"requirement_id": "req-python"}],
+        top_k=1,
+        job_context={},
+        policy=policy,
+    )
+
+    assert recovered_ids == ["ev-python"]
+    assert recovered[0]["channel_scores"] == scored["channel_scores"]
+    assert recovered[0]["channel_rationales"] == scored["channel_rationales"]
+
+
 def test_item_vector_failure_recomputes_competing_channel_lexically_independent_of_order(monkeypatch) -> None:
     config = {
         "embedding_backend": "sentence_transformers",
@@ -458,6 +525,43 @@ def test_item_vector_failure_recomputes_competing_channel_lexically_independent_
     )
     scores = [item["channel_scores"]["required_skill_support"] for item in first["assessment_candidates"]]
     assert scores == [1.0, 1.0]
+
+
+def test_prior_semantic_match_does_not_keep_alignment_enabled_after_channel_fallback(monkeypatch) -> None:
+    profile = _cached_evidence_profile(
+        _cached_evidence_item("ev-sql-a", ["SQL"], "Built SQL reporting pipelines"),
+        _cached_evidence_item("ev-sql-b", ["SQL"], "Built SQL analytics dashboards"),
+    )
+    config = {
+        "embedding_backend": "sentence_transformers",
+        "cv_analysis": {
+            "semantic_alignment": {
+                "enabled": True,
+                "required_skill_lexical_weight": 0.7,
+                "required_skill_semantic_weight": 0.3,
+                "channel_pool_size": 2,
+            }
+        },
+    }
+    calls = 0
+
+    def semantic_similarity(*, job_texts, match_detail, **_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            match_detail["matched_query_text"] = job_texts[0]
+            return 0.8
+        return None
+
+    monkeypatch.setattr(evidence_module, "_semantic_similarity", semantic_similarity)
+    bundle = retrieve_evidence_bundle(profile, {"required_skills": ["SQL"]}, top_k=2, config=config)
+
+    assert calls >= 2
+    assert bundle["semantic_alignment"]["enabled"] is False
+    assert bundle["semantic_alignment"]["semantic_methods"]["required_skill_support"] == (
+        evidence_module.SEMANTIC_METHOD_LEXICAL
+    )
+    assert bundle["semantic_alignment"]["match_provenance"]
 
 
 def test_disabled_semantic_alignment_reports_no_embedding_backend() -> None:

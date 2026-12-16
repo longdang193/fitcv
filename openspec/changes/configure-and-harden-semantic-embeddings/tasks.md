@@ -72,7 +72,7 @@ Sections 1–6 record the initial implementation and prior review acceptance wor
 
 ## 7. Corrective acceptance from the 8bed2b4 source review
 
-These tasks address review findings confirmed against the reviewed source. They are intentionally unchecked: OpenSpec updates specify required work and do not claim implementation or verification.
+Tasks 7.1–7.7 were completed and verified for commit `12747afcf85221643a261c375962231f98867734`. A subsequent read-only review found additional bounded follow-ups; these are tracked separately in Section 8 and are not represented as implemented.
 
 ### P0: Isolate assessments and preserve complete support
 
@@ -94,3 +94,25 @@ These tasks address review findings confirmed against the reviewed source. They 
 - [x] 7.7 Run focused regressions for Section 7, available online/offline checks, and strict OpenSpec validation. Keep unsupported model/runtime checks explicitly reported as unavailable rather than marking them complete.
 
 Execution note: The controlled active-path benchmark and focused tests passed; a live Gemini embedding smoke returned 768 finite dimensions. MiniLM execution remains unavailable because PyTorch is not installed. Two optional GCP integration tests were skipped because `FITCV_LLM_API_KEY` was not present in the test process.
+
+## 8. Corrective acceptance from the 12747afc review
+
+### P0: Preserve verified support and representation
+
+- [x] 8.1 Share evidence-bundle conversion across first assessment and successful transient retry; add a regression proving verified responsibility support, occurrence filtering, and resulting coverage are equivalent for identical evidence.
+- [x] 8.2 Preserve scored evidence when canonical and scored items share an evidence identity; add a regression verifying recovery selects with the scored channel data and does not lose its relevance rationale.
+- [x] 8.3 Restrict optional-section trimming to structured job summaries; add regressions showing ordinary evidence and mandatory qualification text containing section-like labels are preserved, with lexical fallback when the unchanged required input cannot fit.
+
+### P1: Keep fallback work and provenance consistent
+
+- [x] 8.4 Stop new embedding requests for a channel after it is definitively committed to lexical fallback, while continuing independent channels; verify provider-call counts and final channel scores.
+- [x] 8.5 Derive effective semantic diagnostics from final contributing scores; cover successful comparisons later discarded by whole-channel fallback.
+- [x] 8.6 After lexical fallback determines production admission, remove production URLs from audit candidates using existing normalization and deduplication; verify collections are disjoint.
+- [x] 8.7 Report requested and effective hybrid retrieval separately; verify lexical-only execution is reported when vectors contribute nothing, and lexical substitution is not reported when fallback is disabled.
+
+### P2: Measure representative online behavior without a runtime gate
+
+- [x] 8.8 Run a bounded active Shortlisting measurement with fixed, labeled non-sensitive inputs and Gemini when available; record cold/warm latency, request counts, strong-fit recall, and factual-support comparison. Treat results as descriptive evidence and leave batching or cross-run job caching deferred unless measurements justify them.
+- [x] 8.9 Run the focused regression set and strict OpenSpec validation after the corrections; report unavailable backend checks explicitly and do not add a universal ranking or latency threshold.
+
+Execution note for Section 8: The focused regression set passed (294 passed, 2 skipped). Live Gemini active-path results are recorded in `review-output/semantic-shortlisting-gemini-benchmark-20261216.json`: six labeled non-sensitive jobs, cold/warm latency 23,894/13,096 ms, 50/41 embedding and remote token-count requests, strong-fit recall 1.0 in both conditions, and zero factual-support regressions. These fixture measurements are descriptive and do not establish production latency. MiniLM execution remains unavailable because PyTorch is not installed; two optional GCP integration tests were skipped because `FITCV_LLM_API_KEY` was absent from the test process.

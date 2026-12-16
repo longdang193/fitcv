@@ -1118,9 +1118,9 @@ def _semantic_methods(enabled: bool, lexical_fallback_channels: set[str] | None 
     unavailable = lexical_fallback_channels or set()
     return {
         channel: (
-            SEMANTIC_METHOD_DISABLED if not enabled
-            else SEMANTIC_METHOD_LEXICAL if channel in unavailable
-            else SEMANTIC_METHOD_EMBEDDING
+            SEMANTIC_METHOD_LEXICAL if channel in unavailable
+            else SEMANTIC_METHOD_EMBEDDING if enabled
+            else SEMANTIC_METHOD_DISABLED
         )
         for channel in (
             REQUIRED_SKILL_SUPPORT_CHANNEL,
@@ -2914,12 +2914,19 @@ def _score_channel_components(
 ) -> dict[str, Any]:
     lexical_score = float(lexical_score_fn(item, job_context))
     semantic_score: float | None = None
+    channel_key = {
+        "required_skill_lexical_weight": REQUIRED_SKILL_SUPPORT_CHANNEL,
+        "role_lexical_weight": ROLE_ALIGNMENT_CHANNEL,
+        "responsibility_lexical_weight": RESPONSIBILITY_ALIGNMENT_CHANNEL,
+        "domain_lexical_weight": DOMAIN_ALIGNMENT_CHANNEL,
+    }.get(lexical_weight_key)
+    unavailable_channels = runtime_state.get("semantic_unavailable_channels") or set()
     lexical_weight, semantic_weight = _effective_channel_weights(
         semantic_settings,
         lexical_weight_key=lexical_weight_key,
         semantic_weight_key=semantic_weight_key,
     )
-    if semantic_settings["enabled"] and config is not None:
+    if semantic_settings["enabled"] and config is not None and channel_key not in unavailable_channels:
         match_detail: dict[str, Any] = {}
         semantic_score = _semantic_similarity(
             job_texts=[str(value) for value in semantic_job_texts_fn(job_context) if value],
@@ -2930,12 +2937,6 @@ def _score_channel_components(
             match_detail=match_detail,
         )
         if semantic_score is not None:
-            channel_key = {
-                "required_skill_lexical_weight": REQUIRED_SKILL_SUPPORT_CHANNEL,
-                "role_lexical_weight": ROLE_ALIGNMENT_CHANNEL,
-                "responsibility_lexical_weight": RESPONSIBILITY_ALIGNMENT_CHANNEL,
-                "domain_lexical_weight": DOMAIN_ALIGNMENT_CHANNEL,
-            }.get(lexical_weight_key)
             query_text = str(match_detail.get("matched_query_text") or "")
             matching_requirement_ids = [
                 str(
@@ -2957,12 +2958,6 @@ def _score_channel_components(
             semantic_matches.append(match_detail)
             del semantic_matches[:-100]
         elif semantic_score is None:
-            channel_key = {
-                "required_skill_lexical_weight": REQUIRED_SKILL_SUPPORT_CHANNEL,
-                "role_lexical_weight": ROLE_ALIGNMENT_CHANNEL,
-                "responsibility_lexical_weight": RESPONSIBILITY_ALIGNMENT_CHANNEL,
-                "domain_lexical_weight": DOMAIN_ALIGNMENT_CHANNEL,
-            }.get(lexical_weight_key)
             if channel_key:
                 runtime_state.setdefault("semantic_unavailable_channels", set()).add(channel_key)
             lexical_weight, semantic_weight = (1.0, 0.0)
@@ -4009,14 +4004,14 @@ def _recover_verified_supporters(
         for entity in list(job_context.get("responsibility_entities") or [])
         if isinstance(entity, dict)
     )
+    candidate_items = {
+        str(item.get("evidence_id") or ""): item
+        for item in [*canonical_items, *merged_pool]
+        if str(item.get("evidence_id") or "")
+    }
     for requirement_id in dict.fromkeys(value for value in requirement_ids if value):
         if any(requirement_id in list(item.get("supported_requirement_ids") or []) for item in selected):
             continue
-        candidate_items = {
-            str(item.get("evidence_id") or ""): item
-            for item in [*merged_pool, *canonical_items]
-            if str(item.get("evidence_id") or "")
-        }
         candidates = [
             item for item in candidate_items.values()
             if str(item.get("evidence_id") or "") not in selected_ids
@@ -4465,9 +4460,13 @@ def retrieve_evidence_bundle(
             and str(entity.get("source_requirement_id") or entity.get("requirement_instance_id") or entity.get("id") or "").strip()
         ),
     }
-    effective_semantic_enabled = bool(
-        semantic_settings["enabled"] and runtime_state.get("semantic_matches")
-    )
+    unavailable_channels = set(runtime_state.get("semantic_unavailable_channels") or [])
+    effective_semantic_channels = {
+        str(match.get("comparison_id") or "")
+        for match in list(runtime_state.get("semantic_matches") or [])
+        if str(match.get("comparison_id") or "") not in unavailable_channels
+    }
+    effective_semantic_enabled = bool(semantic_settings["enabled"] and effective_semantic_channels)
     semantic_alignment = {
         "enabled": effective_semantic_enabled,
         "requested_enabled": semantic_requested,
@@ -4477,7 +4476,7 @@ def retrieve_evidence_bundle(
         "refreshable_degradation": bool(runtime_state.get("semantic_refreshable_failure")),
         "semantic_methods": _semantic_methods(
             effective_semantic_enabled,
-            set(runtime_state.get("semantic_unavailable_channels") or []),
+            unavailable_channels,
         ),
         "reuse_state": _semantic_reuse_state(runtime_state),
         "embedding_counts": _semantic_embedding_counts(runtime_state),

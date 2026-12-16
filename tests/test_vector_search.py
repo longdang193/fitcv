@@ -1219,6 +1219,96 @@ def test_run_vector_search_fallback_preserves_lexical_audit_rows(
     assert [row["job_url"] for row in result["audit_rows"]] == ["https://example.com/lexical-audit"]
 
 
+def test_run_vector_search_fallback_keeps_production_out_of_audit_candidates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = tmp_path / "fitcv.sqlite3"
+    monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(db_path))
+    _create_job_embedding_table(db_path)
+    with sqlite3.connect(db_path) as conn:
+        conn.executemany(
+            "INSERT INTO job_embeddings(job_url, chunk_type, chunk_text, embedding_json, created_at) VALUES (?, 'job_summary', '', ?, ?)",
+            [
+                ("https://example.com/vector-winner", json.dumps([1.0, 0.0]), "2026-01-01T00:00:00Z"),
+                ("https://example.com/fallback-winner", json.dumps([0.8, 0.6]), "2026-01-01T00:00:00Z"),
+            ],
+        )
+    monkeypatch.setattr(
+        "fitcv.vector_search.resolve_candidate_query_embedding",
+        lambda *_args, **_kwargs: _candidate_query_record([1.0, 0.0]),
+    )
+    monkeypatch.setattr(
+        "fitcv.vector_search._lexical_search_result",
+        lambda *_args, **_kwargs: {
+            "production_rows": [{"job_url": "https://example.com/fallback-winner", "retrieval_score": 2.0}],
+            "audit_rows": [],
+            "diagnostics": {"scored_jobs_total": 1},
+        },
+    )
+    urls = [
+        "https://example.com/vector-winner",
+        "https://example.com/fallback-winner",
+        "https://example.com/missing-vector",
+    ]
+    jobs = [{"job_url": url, "title": "Data Engineer"} for url in urls]
+
+    result = run_vector_search(
+        {"skills": [{"name": "Python"}]},
+        urls,
+        {"pipeline": {"vector_search_top_n": 1, "shortlist_audit_sample_n": 5}},
+        structured_jobs=jobs,
+    )
+
+    production_urls = {row["job_url"] for row in result["production_rows"]}
+    audit_urls = {row["job_url"] for row in result["audit_rows"]}
+    assert production_urls == {"https://example.com/fallback-winner"}
+    assert production_urls.isdisjoint(audit_urls)
+    assert "https://example.com/vector-winner" in audit_urls
+
+
+def test_hybrid_diagnostics_report_effective_lexical_only_execution() -> None:
+    result = _hybrid_search_result(
+        vector_result={"production_rows": [], "diagnostics": {"fallback_reason": "no_compatible_vectors"}},
+        lexical_result={
+            "production_rows": [{"job_url": "https://example.com/lexical-only", "lexical_rank": 1}],
+            "diagnostics": {},
+        },
+        eligible_job_urls=["https://example.com/lexical-only"],
+        top_n=1,
+        channel_depth=1,
+    )
+
+    assert result["diagnostics"]["requested_strategy"] == "hybrid_rrf_v1"
+    assert result["diagnostics"]["effective_strategy"] == "lexical_v1"
+    assert result["diagnostics"]["fallback_used"] is True
+    assert result["diagnostics"]["fallback_reason"] == "no_compatible_vectors"
+
+
+def test_vector_diagnostics_do_not_claim_disabled_lexical_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(tmp_path / "empty.sqlite3"))
+    monkeypatch.setattr(
+        "fitcv.vector_search.resolve_candidate_query_embedding",
+        lambda *_args, **_kwargs: _candidate_query_record([]),
+    )
+    job = {"job_url": "https://example.com/a", "title": "Data Engineer"}
+
+    result = run_vector_search(
+        {},
+        [job["job_url"]],
+        {},
+        structured_jobs=[job],
+        _allow_lexical_fallback=False,
+    )
+
+    assert result["diagnostics"]["fallback_reason"] == "candidate_embedding_unavailable"
+    assert result["diagnostics"]["effective_strategy"] == "unavailable"
+    assert result["diagnostics"]["fallback_used"] is False
+
+
 def test_hybrid_fusion_allows_rank_51_candidate_into_fixed_top_50() -> None:
     candidate_url = "https://example.com/rank-51-both"
     vector_result = {

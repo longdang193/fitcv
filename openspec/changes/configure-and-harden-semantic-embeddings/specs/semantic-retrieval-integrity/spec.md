@@ -381,3 +381,60 @@ The system SHALL evaluate a compact representative baseline when a configuration
 #### Scenario: An optional shadow comparison evaluates another shortlist strategy
 - **WHEN** shadow evaluation compares a second shortlist strategy during a run
 - **THEN** it uses the active run configuration and changes only the strategy under comparison
+
+### Requirement: Transient reassessment preserves verified factual support
+The system SHALL produce equivalent requirement support from the same evidence whether retrieval succeeds on the first attempt or after a transient retrieval retry, including verified responsibility evidence and occurrence filters.
+
+#### Scenario: A transient retrieval failure is followed by successful retrieval
+- **WHEN** a job's first evidence retrieval fails transiently and a retry succeeds with verified responsibility support
+- **THEN** the resulting factual assessment includes that support under the same occurrence policy as a successful first attempt
+
+### Requirement: Long-input trimming applies only to structured job summaries
+The system SHALL remove optional summary fields only when preparing a structured job summary and SHALL preserve ordinary evidence and mandatory qualification text during embedding preparation.
+
+#### Scenario: Ordinary evidence contains a summary-like label
+- **WHEN** candidate evidence or a requirement contains text such as `Technology:` or `Preferred skills:`
+- **THEN** the text is not parsed as an optional job-summary section or removed from the embedding representation
+
+#### Scenario: A structured job summary exceeds the model limit
+- **WHEN** a structured job summary exceeds the supported input limit
+- **THEN** optional fields may be removed deterministically while mandatory fields remain intact; if the mandatory content still cannot fit, semantic embedding is unavailable and the existing lexical fallback applies
+
+### Requirement: Verified-support recovery retains scored relevance
+The system SHALL retain available retrieval scores and rationales when reconciling duplicate canonical evidence with its scored retrieval representation.
+
+#### Scenario: Canonical and scored evidence share an identity
+- **WHEN** verified-support recovery sees the same evidence identity in canonical evidence and the scored retrieval pool
+- **THEN** it uses the scored representation for relevance-based selection while preserving canonical factual support and provenance
+
+### Requirement: Definitively degraded channels do not perform discarded provider work
+The system SHALL stop initiating semantic requests for a channel once that channel is committed to lexical fallback under the active scoring policy, while allowing independent channels to continue.
+
+#### Scenario: A channel degrades during evidence comparison
+- **WHEN** a comparison definitively makes the channel use whole-channel lexical fallback
+- **THEN** later evidence items do not trigger additional embedding requests for that channel and independent channels remain eligible for semantic scoring
+
+### Requirement: Effective retrieval diagnostics describe final contributing channels
+The system SHALL report effective semantic methods from the final scores that contributed to retrieval or selection, separately from discarded attempts and the requested retrieval policy.
+
+#### Scenario: Successful comparisons are later discarded by fallback
+- **WHEN** some semantic comparisons succeed before a channel is replaced by lexical scoring
+- **THEN** those discarded comparisons may remain diagnostic data but do not cause the final method to be reported as semantic
+
+### Requirement: Production and audit retrieval collections are disjoint
+The system SHALL exclude finally admitted production jobs from audit-only candidate collections after any fallback changes production admission.
+
+#### Scenario: Lexical fallback changes production admission
+- **WHEN** incomplete vector coverage causes lexical ranking to replace the vector shortlist
+- **THEN** no normalized job URL appears in both the final production collection and audit candidates
+
+### Requirement: Hybrid retrieval diagnostics reflect actual execution
+The system SHALL distinguish requested hybrid policy from the effective channels contributing results and SHALL report fallback only when a fallback actually supplies results.
+
+#### Scenario: Hybrid retrieval contributes only lexical results
+- **WHEN** the vector channel contributes no results and lexical results supply production candidates
+- **THEN** diagnostics identify lexical-only effective execution and the unavailable vector channel
+
+#### Scenario: Lexical substitution is disabled
+- **WHEN** the vector channel is unavailable and lexical substitution is disabled
+- **THEN** diagnostics do not claim lexical fallback or hybrid results that did not contribute

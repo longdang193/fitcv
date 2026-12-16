@@ -135,3 +135,12 @@ Profile database work, local cosine, and Pareto selection after redundant provid
 8. Apply supported transport timeouts, verify per-vector validation and cancellation, then run focused backend regressions, online/offline checks where available, and strict OpenSpec verification. Do not impose model-independent exact ranking thresholds.
 
 Rollback restores the prior supported configuration while retaining vector safety, comparable degraded scoring, and independent job processing. It must not reintroduce incompatible cache reuse or online fallback from offline embedding mode.
+
+## Follow-up decisions for the 12747afc review
+
+- Share one evidence-bundle-to-assessment conversion between first-pass and transient retry paths so verified responsibility support and occurrence filtering remain equivalent. Do not duplicate responsibility-row construction in the retry callback.
+- Limit optional-section trimming to the structured job-summary builder, where mandatory and optional fields are already distinct. Ordinary requirements and candidate evidence keep their original text and use the existing bounded lexical fallback when they cannot fit.
+- In verified-support recovery, construct the candidate map once with canonical evidence first and scored merged-pool evidence second, so the scored representation wins on duplicate identity and retains its channel scores and rationales.
+- Once a job-local channel has definitively switched to lexical fallback under the existing whole-channel policy, do not initiate further provider requests for that channel. Continue independent channels and derive effective-method diagnostics from the channels that produced final scores, not attempted matches.
+- After production admission is final, remove its normalized URLs from audit candidates. For hybrid retrieval, report requested policy separately from effective contributing channels; do not report lexical substitution when disabled or hybrid execution when only lexical results contributed.
+- Validate with targeted regressions. Treat representative Gemini Shortlisting measurements as descriptive evidence; do not add latency thresholds, new cache layers, batch-only execution, or a pipeline readiness gate.

@@ -915,6 +915,32 @@ def _hybrid_search_result(
     ][:audit_sample_n]
     vector_diagnostics = dict(vector_result.get("diagnostics") or {})
     lexical_diagnostics = dict(lexical_result.get("diagnostics") or {})
+    vector_contributed = bool(vector_rows)
+    lexical_contributed = bool(lexical_rows)
+    if vector_contributed and lexical_contributed:
+        effective_strategy = HYBRID_RETRIEVAL_STRATEGY
+        fallback_used = False
+        fallback_reason = None
+    elif vector_contributed:
+        effective_strategy = VECTOR_RETRIEVAL_STRATEGY
+        fallback_used = True
+        fallback_reason = "lexical_channel_unavailable"
+    elif lexical_contributed:
+        effective_strategy = LEXICAL_RETRIEVAL_STRATEGY
+        fallback_used = True
+        fallback_reason = (
+            vector_diagnostics.get("fallback_reason")
+            or vector_diagnostics.get("failure_reason")
+            or "vector_channel_unavailable"
+        )
+    else:
+        effective_strategy = "unavailable"
+        fallback_used = False
+        fallback_reason = (
+            vector_diagnostics.get("fallback_reason")
+            or vector_diagnostics.get("failure_reason")
+            or "no_retrieval_channels_available"
+        )
     candidate_query = dict(vector_result.get("candidate_query") or lexical_result.get("candidate_query") or {})
     candidate_query["candidate_query_contract_fingerprint"] = build_contract_fingerprint(
         {
@@ -929,9 +955,9 @@ def _hybrid_search_result(
         "diagnostics": {
             "retrieval_strategy": HYBRID_RETRIEVAL_STRATEGY,
             "requested_strategy": HYBRID_RETRIEVAL_STRATEGY,
-            "effective_strategy": HYBRID_RETRIEVAL_STRATEGY,
-            "fallback_used": False,
-            "fallback_reason": None,
+            "effective_strategy": effective_strategy,
+            "fallback_used": fallback_used,
+            "fallback_reason": fallback_reason,
             "fusion_contract": {
                 "version": HYBRID_RETRIEVAL_STRATEGY,
                 "vector_depth": effective_channel_depth,
@@ -1239,6 +1265,17 @@ def run_vector_search(
                 continue
             audit_candidates.append(row)
             seen_audit_urls.add(job_url)
+    production_urls = {
+        str(row.get("job_url") or "").strip()
+        for row in production_rows
+        if str(row.get("job_url") or "").strip()
+    }
+    audit_candidates = _dedupe_shortlist_rows(
+        [
+            row for row in audit_candidates
+            if str(row.get("job_url") or "").strip() not in production_urls
+        ]
+    )
     candidate_query_signature = str(candidate_query.get("candidate_query_signature") or "")
     audit_ranked = [
         {
@@ -1277,8 +1314,12 @@ def run_vector_search(
         "diagnostics": {
             "retrieval_strategy": VECTOR_RETRIEVAL_STRATEGY,
             "requested_strategy": requested_strategy,
-            "effective_strategy": LEXICAL_RETRIEVAL_STRATEGY if fallback_reason else VECTOR_RETRIEVAL_STRATEGY,
-            "fallback_used": fallback_reason is not None,
+            "effective_strategy": (
+                LEXICAL_RETRIEVAL_STRATEGY
+                if fallback_reason and _allow_lexical_fallback and structured_jobs is not None
+                else VECTOR_RETRIEVAL_STRATEGY if ranked_rows else "unavailable"
+            ),
+            "fallback_used": bool(fallback_reason and _allow_lexical_fallback and structured_jobs is not None),
             "fallback_reason": fallback_reason,
             "backend_id": embedding_metadata["backend_id"],
             "embedding_backend_id": embedding_backend_id,

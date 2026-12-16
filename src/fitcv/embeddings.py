@@ -58,7 +58,7 @@ SEMANTIC_EMBEDDING_BACKENDS = frozenset({SENTENCE_TRANSFORMERS_BACKEND, GEMINI_E
 DETERMINISTIC_EMBEDDING_MODEL = "hash-v1"
 DEFAULT_SENTENCE_TRANSFORMERS_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 DEFAULT_SENTENCE_TRANSFORMERS_REVISION = "e8f8c211226b894fcb81acc59f3b34ba3efd5f42"
-DEFAULT_EMBEDDING_PREPROCESSING_VERSION = "role_instruction_and_summary_trim_v2"
+DEFAULT_EMBEDDING_PREPROCESSING_VERSION = "role_instruction_structured_summary_trim_v3"
 SENTENCE_TRANSFORMERS_DEFAULT_DIM = 384
 EMBEDDING_CACHE_LOOKUP_CHUNK_SIZE = 500
 GEMINI_EMBEDDING_MAX_INPUT_TOKENS = 2048
@@ -350,7 +350,7 @@ def prepare_embedding_input(
         else:
             return {"text": normalized, "truncated": False, "original_chars": len(normalized), "prepared_chars": len(normalized)}
         removed_sections: list[str] = []
-        if count > maximum:
+        if count > maximum and str(config.get("_embedding_input_kind") or "") == "job_summary":
             trimmed_source, removed_sections = _trim_optional_job_summary_sections(original_normalized)
             if removed_sections:
                 normalized = (
@@ -1138,7 +1138,11 @@ def embed_and_store_jobs(
             continue
         if backend_failed and configured_backend in SEMANTIC_EMBEDDING_BACKENDS:
             continue
-        document_config = {**config, "_embedding_request_role": "document"}
+        document_config = {
+            **config,
+            "_embedding_request_role": "document",
+            "_embedding_input_kind": "job_summary" if chunk.get("chunk_type") == JOB_SUMMARY_CHUNK_TYPE else "evidence",
+        }
         embedding_result = generate_embedding_with_metadata(chunk["chunk_text"], document_config)
         if not isinstance(embedding_result.get("embedding"), list):
             failure_scope = str(embedding_result.get("failure_scope") or "item")
