@@ -1,0 +1,260 @@
+{
+  "schema_version": "semantic_retrieval_batch_probe_v1",
+  "created_at": "2026-12-16T18:17:07.399823+00:00",
+  "model": "gemini-embedding-001",
+  "dimension": 768,
+  "fixture": {
+    "id": "semantic_shortlisting_verification_v1",
+    "non_sensitive": true,
+    "job_count": 6,
+    "strong_fit_count": 3,
+    "input_count": 16,
+    "input_basis": "job summaries, required skills, and responsibilities from the fixed fixture"
+  },
+  "request_counts": {
+    "single_input": 16,
+    "batch_8": 4,
+    "batch_16": 2
+  },
+  "provider_batches": {
+    "single_input": {
+      "requests": 16,
+      "latency_ms": 4323.139,
+      "all_vectors_valid": true
+    },
+    "batch_8": {
+      "requests": 4,
+      "response_cardinality_valid": true,
+      "validated_vector_count": 16,
+      "all_vectors_valid": true,
+      "positional_association_check": "response order compared by cosine against corresponding singleton request",
+      "min_positionwise_cosine": 1.0,
+      "vectors_agree_with_singletons": true,
+      "timed_pass_requests": 2,
+      "untimed_comparison_pass_requests": 2,
+      "timing_pass_latency_ms": 579.066,
+      "timing_requests_additional": 2
+    },
+    "batch_16": {
+      "requests": 2,
+      "response_cardinality_valid": true,
+      "validated_vector_count": 16,
+      "all_vectors_valid": true,
+      "positional_association_check": "response order compared by cosine against corresponding singleton request",
+      "min_positionwise_cosine": 1.0,
+      "vectors_agree_with_singletons": true,
+      "timed_pass_requests": 1,
+      "untimed_comparison_pass_requests": 1,
+      "timing_pass_latency_ms": 310.973,
+      "timing_requests_additional": 1
+    }
+  },
+  "partial_failure": {
+    "provider_partial_response_observed": false,
+    "provider_api_behavior": "single response object contained vectors without per-input status metadata",
+    "injected_validation_probe": {
+      "validity_by_position": [
+        true,
+        false,
+        true
+      ],
+      "invalid_item_isolated": true
+    },
+    "operational_note": "A production batch adapter would need explicit per-item validation and retry/fallback behavior; this probe adds no batch adapter."
+  },
+  "active_shortlisting": {
+    "path": "existing active Shortlisting with production single-input Gemini embedding adapter",
+    "end_to_end_latency_ms": 16564.198,
+    "embedding_requests": 50,
+    "token_count_calls": {
+      "local": 0,
+      "remote": 50,
+      "total": 50,
+      "prepare_input_calls": 50
+    },
+    "retrieval_and_admission": {
+      "evaluation_pool_size": 6,
+      "admission_capacity": 3,
+      "admitted_count": 3,
+      "admitted_job_ids": [
+        "fixture-job-strong-data-platform",
+        "fixture-job-strong-de-multilingual",
+        "fixture-job-strong-python-api"
+      ],
+      "strong_fit_total": 3,
+      "strong_fit_admitted_count": 3,
+      "strong_fit_recall": 1.0
+    },
+    "semantic_alignment_summary": {
+      "enabled_jobs": 6,
+      "disabled_jobs": 0,
+      "disabled_reasons": [],
+      "backend_failed": false,
+      "backend_failure_count": 0,
+      "item_rejection_count": 0,
+      "input_rejection_count": 0
+    },
+    "factual_support_regressions": {
+      "regression_count": 0,
+      "checked_requirements": 4,
+      "regressions": []
+    }
+  },
+  "decision": {
+    "production_batching_adopted": false,
+    "reason": "The benchmark-only fixture replay showed lower end-to-end latency than the warm single-input control while preserving exact positional vector matches and the same strong-fit admission. The replay collected all observed fixture inputs before inference and did not exercise incremental grouping or network partial-failure recovery. Those operational requirements are not implemented in the current flow; keep production on the single-input path in this change, and treat safe incremental batching as a separate follow-up."
+  },
+  "provider_sdk_version": "google-genai 2.29.0",
+  "end_to_end_shortlisting_comparison": {
+    "single_input": {
+      "latency_ms": 16564.198,
+      "provider_embedding_requests": 50,
+      "strong_fit_recall": 1.0
+    },
+    "batch_8": {
+      "measured": false,
+      "reason": "No production or benchmark Shortlisting batch adapter; low-level API timing cannot be represented as end-to-end latency."
+    },
+    "batch_16": {
+      "measured": false,
+      "reason": "No production or benchmark Shortlisting batch adapter; low-level API timing cannot be represented as end-to-end latency."
+    }
+  },
+  "active_shortlisting_batch_comparison": {
+    "created_at": "2026-12-16T18:21:38.294303+00:00",
+    "fixture_id": "semantic_shortlisting_verification_v1",
+    "job_count": 6,
+    "embedding_input_count": 50,
+    "baseline": {
+      "embedding_provider_calls": 50,
+      "token_count_calls": 50,
+      "end_to_end_latency_ms": 20927.515,
+      "admitted_job_ids": [
+        "fixture-job-strong-data-platform",
+        "fixture-job-strong-de-multilingual",
+        "fixture-job-strong-python-api"
+      ],
+      "strong_fit_recall": 1.0,
+      "semantic_alignment_summary": {
+        "enabled_jobs": 6,
+        "disabled_jobs": 0,
+        "disabled_reasons": [],
+        "backend_failed": false,
+        "backend_failure_count": 0,
+        "item_rejection_count": 0,
+        "input_rejection_count": 0
+      },
+      "factual_support_regressions": {
+        "regression_count": 0,
+        "checked_requirements": 4,
+        "regressions": []
+      }
+    },
+    "batch_modes": {
+      "8": {
+        "input_count": 50,
+        "provider_batch_calls": 7,
+        "provider_latency_ms": 2246.125,
+        "replay_shortlisting_latency_ms": 2756.464,
+        "total_batch_plus_shortlisting_latency_ms": 5002.589,
+        "response_cardinality_valid": true,
+        "all_vectors_valid": true,
+        "min_positionwise_cosine_to_singleton": 1.0,
+        "input_order_verified_during_replay": true,
+        "provider_calls_replayed": 50,
+        "admitted_job_ids": [
+          "fixture-job-strong-data-platform",
+          "fixture-job-strong-de-multilingual",
+          "fixture-job-strong-python-api"
+        ],
+        "strong_fit_recall": 1.0,
+        "admission_matches_single_input": true,
+        "semantic_alignment_summary": {
+          "enabled_jobs": 6,
+          "disabled_jobs": 0,
+          "disabled_reasons": [],
+          "backend_failed": false,
+          "backend_failure_count": 0,
+          "item_rejection_count": 0,
+          "input_rejection_count": 0
+        },
+        "factual_support_regressions": {
+          "regression_count": 0,
+          "checked_requirements": 4,
+          "regressions": []
+        },
+        "token_count_calls": 50,
+        "descriptive_latency_reduction_vs_warm_singleton_percent": 77.02,
+        "comparison_repetitions": 1
+      },
+      "16": {
+        "input_count": 50,
+        "provider_batch_calls": 4,
+        "provider_latency_ms": 1588.263,
+        "replay_shortlisting_latency_ms": 2518.727,
+        "total_batch_plus_shortlisting_latency_ms": 4106.99,
+        "response_cardinality_valid": true,
+        "all_vectors_valid": true,
+        "min_positionwise_cosine_to_singleton": 1.0,
+        "input_order_verified_during_replay": true,
+        "provider_calls_replayed": 50,
+        "admitted_job_ids": [
+          "fixture-job-strong-data-platform",
+          "fixture-job-strong-de-multilingual",
+          "fixture-job-strong-python-api"
+        ],
+        "strong_fit_recall": 1.0,
+        "admission_matches_single_input": true,
+        "semantic_alignment_summary": {
+          "enabled_jobs": 6,
+          "disabled_jobs": 0,
+          "disabled_reasons": [],
+          "backend_failed": false,
+          "backend_failure_count": 0,
+          "item_rejection_count": 0,
+          "input_rejection_count": 0
+        },
+        "factual_support_regressions": {
+          "regression_count": 0,
+          "checked_requirements": 4,
+          "regressions": []
+        },
+        "token_count_calls": 50,
+        "descriptive_latency_reduction_vs_warm_singleton_percent": 81.13,
+        "comparison_repetitions": 1
+      }
+    },
+    "measurement_method": "Capture singleton provider inputs on the active fixed fixture; issue synchronous Gemini batches over that exact ordered input set; then replay the full Shortlisting stage with each vector returned by input position while retaining the real token-count/input-preparation path. Report batch provider time plus replay stage time. The replay is benchmark-only and does not add a production pre-embedding path. A warm single-input active-path run followed the batched trials to reduce first-run/cache-order bias.",
+    "limitations": [
+      "Batch provider calls happen before the replayed Shortlisting stage because a batch needs a known input set; total latency is the sum of those phases.",
+      "No network partial-batch failure was injected; item-scoped invalid-vector behavior is recorded in the accompanying low-level probe.",
+      "This is a fixed six-job fixture, not a universal ranking or performance threshold."
+    ],
+    "warm_single_input_control": {
+      "embedding_provider_calls": 50,
+      "token_count_calls": 50,
+      "end_to_end_latency_ms": 21765.125,
+      "admitted_job_ids": [
+        "fixture-job-strong-data-platform",
+        "fixture-job-strong-de-multilingual",
+        "fixture-job-strong-python-api"
+      ],
+      "strong_fit_recall": 1.0,
+      "semantic_alignment_summary": {
+        "enabled_jobs": 6,
+        "disabled_jobs": 0,
+        "disabled_reasons": [],
+        "backend_failed": false,
+        "backend_failure_count": 0,
+        "item_rejection_count": 0,
+        "input_rejection_count": 0
+      },
+      "factual_support_regressions": {
+        "regression_count": 0,
+        "checked_requirements": 4,
+        "regressions": []
+      },
+      "comparison_repetitions": 1
+    }
+  }
+}

@@ -19,7 +19,6 @@ import hashlib
 import json
 import logging
 import math
-import re
 import sqlite3
 import threading
 import time
@@ -351,7 +350,9 @@ def prepare_embedding_input(
             return {"text": normalized, "truncated": False, "original_chars": len(normalized), "prepared_chars": len(normalized)}
         removed_sections: list[str] = []
         if count > maximum and str(config.get("_embedding_input_kind") or "") == "job_summary":
-            trimmed_source, removed_sections = _trim_optional_job_summary_sections(original_normalized)
+            summary_payload = config.get("_job_summary_payload")
+            if isinstance(summary_payload, dict):
+                trimmed_source, removed_sections = _trim_optional_job_summary_sections(summary_payload)
             if removed_sections:
                 normalized = (
                     trimmed_source
@@ -422,30 +423,18 @@ def prepare_embedding_request_text(text: str, config: dict[str, Any]) -> str:
     return f"{instruction} {normalized}".strip() if instruction else normalized
 
 
-def _trim_optional_job_summary_sections(text: str) -> tuple[str, list[str]]:
-    labels = (
-        "Title", "Required skills", "Seniority", "Minimum years of experience",
-        "Maximum years of experience", "Mandatory qualifications", "Responsibilities",
-        "Preferred skills", "Location type", "Job family", "Technology",
+def _trim_optional_job_summary_sections(
+    payload: dict[str, Any],
+) -> tuple[str, list[str]]:
+    optional_fields = (
+        ("responsibilities", "Responsibilities"),
+        ("preferred_skills", "Preferred skills"),
+        ("location_type", "Location type"),
+        ("job_family", "Job family"),
+        ("tech_stack", "Technology"),
     )
-    matches = list(re.finditer(r"(?=(?:" + "|".join(re.escape(label) for label in labels) + r"):\s)", text))
-    if not matches:
-        return text, []
-    sections: list[tuple[str, str]] = []
-    for index, match in enumerate(matches):
-        end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
-        section = text[match.start():end].strip()
-        label = next((name for name in labels if section.startswith(f"{name}:")), "")
-        if label:
-            sections.append((label, section))
-    if not any(label == "Title" for label, _ in sections):
-        return text, []
-    optional = {"Technology", "Preferred skills", "Location type", "Job family"}
-    removed = [label for label, _ in sections if label in optional]
-    if not removed:
-        return text, []
-    retained = [section for label, section in sections if label not in optional]
-    return " ".join(retained), removed
+    removed = [label for key, label in optional_fields if payload.get(key)]
+    return _render_job_summary_text(payload, required_only=True), removed
 
 
 def _local_model_token_info(text: str, model_name: str, revision: str | None) -> tuple[int, int]:
@@ -622,6 +611,29 @@ def build_embedding_backend_metadata(
 
 # ── job summary text ──────────────────────────────────────────────────────────
 
+def _render_job_summary_text(payload: dict[str, Any], *, required_only: bool = False) -> str:
+    parts: list[str] = []
+
+    def _append(label: str, value: str, *, required: bool = True) -> None:
+        if value and (not required_only or required):
+            parts.append(f"{label}: {value}")
+
+    _append("Title", str(payload.get("title") or ""))
+    _append("Required skills", ", ".join(payload.get("required_skills", []) or []))
+    _append("Seniority", str(payload.get("seniority") or ""))
+    minimum_years = payload.get("years_experience_min")
+    maximum_years = payload.get("years_experience_max")
+    _append("Minimum years of experience", "" if minimum_years is None else str(minimum_years))
+    _append("Maximum years of experience", "" if maximum_years is None else str(maximum_years))
+    _append("Mandatory qualifications", "; ".join(payload.get("mandatory_qualifications", []) or []))
+    _append("Responsibilities", ", ".join(payload.get("responsibilities", []) or []), required=False)
+    _append("Preferred skills", ", ".join(payload.get("preferred_skills", []) or []), required=False)
+    _append("Location type", str(payload.get("location_type") or ""), required=False)
+    _append("Job family", str(payload.get("job_family") or ""), required=False)
+    _append("Technology", ", ".join(payload.get("tech_stack", []) or []), required=False)
+    return "\n".join(parts)
+
+
 def build_job_summary_text(structured_jd: dict[str, Any]) -> str:
     """Build a deterministic labelled-section string for embedding.
 
@@ -637,33 +649,7 @@ def build_job_summary_text(structured_jd: dict[str, Any]) -> str:
     All fields are optional; missing/empty fields are omitted from the output.
     """
     payload = build_job_summary_signature_payload(structured_jd)
-    parts: list[str] = []
-
-    def _append(label: str, value: str) -> None:
-        if value:
-            parts.append(f"{label}: {value}")
-
-    _append("Title", str(payload.get("title") or ""))
-    _append(
-        "Required skills",
-        ", ".join(payload.get("required_skills", []) or []),
-    )
-    _append("Seniority", str(payload.get("seniority") or ""))
-    minimum_years = payload.get("years_experience_min")
-    maximum_years = payload.get("years_experience_max")
-    _append("Minimum years of experience", "" if minimum_years is None else str(minimum_years))
-    _append("Maximum years of experience", "" if maximum_years is None else str(maximum_years))
-    _append("Mandatory qualifications", "; ".join(payload.get("mandatory_qualifications", []) or []))
-    _append("Responsibilities", ", ".join(payload.get("responsibilities", []) or []))
-    _append(
-        "Preferred skills",
-        ", ".join(payload.get("preferred_skills", []) or []),
-    )
-    _append("Location type", str(payload.get("location_type") or ""))
-    _append("Job family", str(payload.get("job_family") or ""))
-    _append("Technology", ", ".join(payload.get("tech_stack", []) or []))
-
-    return "\n".join(parts)
+    return _render_job_summary_text(payload)
 
 
 # ── job summary chunk ─────────────────────────────────────────────────────────
@@ -1142,6 +1128,7 @@ def embed_and_store_jobs(
             **config,
             "_embedding_request_role": "document",
             "_embedding_input_kind": "job_summary" if chunk.get("chunk_type") == JOB_SUMMARY_CHUNK_TYPE else "evidence",
+            "_job_summary_payload": signature_record["payload"] if chunk.get("chunk_type") == JOB_SUMMARY_CHUNK_TYPE else None,
         }
         embedding_result = generate_embedding_with_metadata(chunk["chunk_text"], document_config)
         if not isinstance(embedding_result.get("embedding"), list):

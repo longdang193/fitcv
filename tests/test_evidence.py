@@ -564,6 +564,75 @@ def test_prior_semantic_match_does_not_keep_alignment_enabled_after_channel_fall
     assert bundle["semantic_alignment"]["match_provenance"]
 
 
+def test_effective_semantic_methods_ignore_match_sample_eviction_and_degraded_channel_provenance(
+    monkeypatch,
+) -> None:
+    items = [
+        _cached_evidence_item(
+            f"ev-{index:03d}",
+            ["SQL"],
+            f"Built SQL pipeline {index:03d}",
+        )
+        for index in range(102)
+    ]
+    for item in items[:-1]:
+        item["role"] = "Data Engineer"
+    items[-1]["role"] = "Broken Role"
+
+    config = {
+        "embedding_backend": "sentence_transformers",
+        "embedding_dimension": 2,
+        "evidence_retrieval": {
+            "semantic_alignment": {
+                "enabled": True,
+                "model": "test-model",
+                "channel_pool_size": 4,
+            }
+        },
+    }
+    expected_contract = evidence_module.build_embedding_contract_fingerprint(
+        config, configured_model="test-model"
+    )["fingerprint"]
+
+    def generate(text: str, _config: dict[str, object], model_name: str | None = None) -> dict[str, object]:
+        del model_name
+        malformed = "broken role" in text.casefold()
+        return {
+            "embedding": [0.0, 0.0] if malformed else [1.0, 0.0],
+            "backend_id": "sentence_transformers",
+            "dimension": 2,
+            "contract_fingerprint": expected_contract,
+            "failure_scope": "item",
+        }
+
+    monkeypatch.setattr(evidence_module, "generate_embedding_with_metadata", generate)
+
+    bundle = retrieve_evidence_bundle(
+        _cached_evidence_profile(*items),
+        {"required_skills": ["SQL"], "job_title": "Data Engineer"},
+        top_k=2,
+        config=config,
+    )
+
+    alignment = bundle["semantic_alignment"]
+    provenance = alignment["match_provenance"]
+    assert len(provenance) == 100
+    assert {row["comparison_id"] for row in provenance} == {evidence_module.ROLE_ALIGNMENT_CHANNEL}
+    assert alignment["enabled"] is True
+    assert alignment["disabled_reason"] is None
+    assert alignment["semantic_methods"][evidence_module.REQUIRED_SKILL_SUPPORT_CHANNEL] == (
+        evidence_module.SEMANTIC_METHOD_EMBEDDING
+    )
+    assert alignment["semantic_methods"][evidence_module.ROLE_ALIGNMENT_CHANNEL] == (
+        evidence_module.SEMANTIC_METHOD_LEXICAL
+    )
+    assert evidence_module.ROLE_ALIGNMENT_CHANNEL in alignment["lexical_fallback_channels"]
+    assert evidence_module.REQUIRED_SKILL_SUPPORT_CHANNEL not in alignment["lexical_fallback_channels"]
+    selected = bundle["selected_evidence"][0]
+    assert selected["channel_subscores"][evidence_module.REQUIRED_SKILL_SUPPORT_CHANNEL]["semantic"] is not None
+    assert selected["channel_subscores"][evidence_module.ROLE_ALIGNMENT_CHANNEL]["semantic"] is None
+
+
 def test_disabled_semantic_alignment_reports_no_embedding_backend() -> None:
     profile = _cached_evidence_profile(_cached_evidence_item("ev-sql", ["SQL"], "Built SQL reports"))
     bundle = retrieve_evidence_bundle(

@@ -1053,6 +1053,7 @@ def _semantic_job_runtime_state(run_state: dict[str, Any]) -> dict[str, Any]:
         "semantic_backend_failed": bool(run_state.get("semantic_backend_failed")),
         "semantic_refreshable_failure": False,
         "semantic_unavailable_channels": set(),
+        "semantic_successful_channels": set(),
         "semantic_matches": [],
         "semantic_item_rejection_count": 0,
         "semantic_input_rejection_count": 0,
@@ -1114,12 +1115,18 @@ def _semantic_embedding_counts(runtime_state: dict[str, Any]) -> dict[str, dict[
     }
 
 
-def _semantic_methods(enabled: bool, lexical_fallback_channels: set[str] | None = None) -> dict[str, str]:
+def _semantic_methods(
+    enabled: bool,
+    lexical_fallback_channels: set[str] | None = None,
+    effective_semantic_channels: set[str] | None = None,
+) -> dict[str, str]:
     unavailable = lexical_fallback_channels or set()
     return {
         channel: (
-            SEMANTIC_METHOD_LEXICAL if channel in unavailable
-            else SEMANTIC_METHOD_EMBEDDING if enabled
+            SEMANTIC_METHOD_LEXICAL
+            if channel in unavailable
+            else SEMANTIC_METHOD_EMBEDDING
+            if enabled and (effective_semantic_channels is None or channel in effective_semantic_channels)
             else SEMANTIC_METHOD_DISABLED
         )
         for channel in (
@@ -2937,6 +2944,8 @@ def _score_channel_components(
             match_detail=match_detail,
         )
         if semantic_score is not None:
+            if channel_key in RETRIEVAL_CHANNELS:
+                runtime_state.setdefault("semantic_successful_channels", set()).add(channel_key)
             query_text = str(match_detail.get("matched_query_text") or "")
             matching_requirement_ids = [
                 str(
@@ -4461,11 +4470,12 @@ def retrieve_evidence_bundle(
         ),
     }
     unavailable_channels = set(runtime_state.get("semantic_unavailable_channels") or [])
-    effective_semantic_channels = {
-        str(match.get("comparison_id") or "")
-        for match in list(runtime_state.get("semantic_matches") or [])
-        if str(match.get("comparison_id") or "") not in unavailable_channels
+    successful_channels = {
+        str(channel)
+        for channel in (runtime_state.get("semantic_successful_channels") or set())
+        if str(channel) in RETRIEVAL_CHANNELS
     }
+    effective_semantic_channels = successful_channels - unavailable_channels
     effective_semantic_enabled = bool(semantic_settings["enabled"] and effective_semantic_channels)
     semantic_alignment = {
         "enabled": effective_semantic_enabled,
@@ -4477,6 +4487,7 @@ def retrieve_evidence_bundle(
         "semantic_methods": _semantic_methods(
             effective_semantic_enabled,
             unavailable_channels,
+            effective_semantic_channels=effective_semantic_channels,
         ),
         "reuse_state": _semantic_reuse_state(runtime_state),
         "embedding_counts": _semantic_embedding_counts(runtime_state),

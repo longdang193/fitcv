@@ -1309,6 +1309,68 @@ def test_vector_diagnostics_do_not_claim_disabled_lexical_fallback(
     assert result["diagnostics"]["fallback_used"] is False
 
 
+def test_nonsemantic_backend_returns_unavailable_when_lexical_fallback_is_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    record = _candidate_query_record([])
+    record["embedding_backend_id"] = "sqlite_deterministic_local"
+    monkeypatch.setattr("fitcv.vector_search.resolve_candidate_query_embedding", lambda *_args, **_kwargs: record)
+    monkeypatch.setattr(
+        "fitcv.vector_search._lexical_search_result",
+        lambda *_args, **_kwargs: pytest.fail("disabled vector fallback must not run lexical retrieval"),
+    )
+    job = {"job_url": "https://example.com/a", "title": "Data Engineer"}
+
+    result = run_vector_search(
+        {},
+        [job["job_url"]],
+        {},
+        structured_jobs=[job],
+        _allow_lexical_fallback=False,
+    )
+
+    assert result["production_rows"] == []
+    assert result["audit_rows"] == []
+    assert result["diagnostics"]["effective_strategy"] == "unavailable"
+    assert result["diagnostics"]["fallback_used"] is False
+    assert result["diagnostics"]["fallback_reason"] == "non_semantic_embedding_backend"
+    assert result["diagnostics"]["embedding_backend_id"] == "sqlite_deterministic_local"
+
+
+def test_hybrid_nonsemantic_vector_channel_runs_lexical_channel_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    record = _candidate_query_record([])
+    record["embedding_backend_id"] = "sqlite_deterministic_local"
+    monkeypatch.setattr("fitcv.vector_search.resolve_candidate_query_embedding", lambda *_args, **_kwargs: record)
+    lexical_result = {
+        "production_rows": [{"job_url": "https://example.com/a", "lexical_rank": 1}],
+        "audit_rows": [],
+        "diagnostics": {"scored_jobs_total": 1},
+    }
+    calls = 0
+
+    def run_lexical(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return lexical_result
+
+    monkeypatch.setattr("fitcv.vector_search._lexical_search_result", run_lexical)
+    job = {"job_url": "https://example.com/a", "title": "Data Engineer"}
+
+    result = run_vector_search(
+        {},
+        [job["job_url"]],
+        {"pipeline": {"retrieval_strategy": "hybrid_rrf_v1"}},
+        structured_jobs=[job],
+        requested_strategy="hybrid_rrf_v1",
+    )
+
+    assert calls == 1
+    assert [row["job_url"] for row in result["production_rows"]] == [job["job_url"]]
+    assert result["diagnostics"]["lexical_candidate_total"] == 1
+
+
 def test_hybrid_fusion_allows_rank_51_candidate_into_fixed_top_50() -> None:
     candidate_url = "https://example.com/rank-51-both"
     vector_result = {

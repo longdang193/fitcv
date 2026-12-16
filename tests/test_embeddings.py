@@ -133,6 +133,7 @@ class TestBuildJobSummaryText:
                 "embedding_backend": SENTENCE_TRANSFORMERS_BACKEND,
                 "embedding_model": "test-model",
                 "_embedding_input_kind": "job_summary",
+                "_job_summary_payload": build_job_summary_signature_payload(jd),
             },
         )
         assert prepared["text"] is None
@@ -144,31 +145,75 @@ class TestBuildJobSummaryText:
         assert "Maximum years of experience: 3" in text
 
 
-def test_job_summary_optional_sections_are_removed_before_over_limit_fallback(monkeypatch) -> None:
+def test_job_summary_required_only_rendering_preserves_label_text_in_mandatory_values(monkeypatch) -> None:
     seen: list[str] = []
 
     def count_tokens(text: str, _model: str, **_kwargs) -> int:
         seen.append(text)
-        return 3000 if "Technology:" in text or "Preferred skills:" in text else 100
+        return 3000 if "Technology: Optional stack" in text or "Preferred skills:" in text else 100
 
     monkeypatch.setattr("fitcv.embeddings._count_gemini_input_tokens", count_tokens)
-    text = build_job_summary_text({
+    structured_jd = {
         "title": "Data Engineer",
         "required_skills": ["SQL"],
         "years_experience_min": 3,
         "years_experience_max": 5,
-        "qualifications": ["Degree required"],
+        "qualifications": ["Degree required; Technology: SAP production experience"],
+        "responsibilities": ["Build reliable pipelines"],
         "preferred_skills": ["Optional tool"],
         "tech_stack": ["Optional stack"],
-    })
+    }
+    text = build_job_summary_text(structured_jd)
     prepared = prepare_embedding_input(
         text,
-        {"embedding_backend": GEMINI_EMBEDDING_BACKEND, "_embedding_input_kind": "job_summary"},
+        {
+            "embedding_backend": GEMINI_EMBEDDING_BACKEND,
+            "_embedding_input_kind": "job_summary",
+            "_job_summary_payload": build_job_summary_signature_payload(structured_jd),
+        },
     )
     assert prepared["text"] is not None
     assert prepared["truncated"] is True
+    assert prepared["removed_summary_sections"] == ["Responsibilities", "Preferred skills", "Technology"]
+    assert "Mandatory qualifications: Degree required; Technology: SAP production experience" in prepared["text"]
+    assert "Responsibilities:" not in prepared["text"]
+    assert "Preferred skills:" not in prepared["text"]
+    assert "Technology: Optional stack" not in prepared["text"]
+    assert len(seen) == 2
+    assert "Technology: SAP production experience" in seen[1]
+
+
+def test_over_limit_required_only_job_summary_preserves_lexical_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[str] = []
+
+    def count_tokens(text: str, _model: str, **_kwargs: object) -> int:
+        seen.append(text)
+        return 3000
+
+    monkeypatch.setattr("fitcv.embeddings._count_gemini_input_tokens", count_tokens)
+    structured_jd = {
+        "title": "Data Engineer",
+        "required_skills": ["SQL"],
+        "qualifications": ["Technology: SAP production experience"],
+        "preferred_skills": ["Optional tool"],
+        "tech_stack": ["Optional stack"],
+    }
+    text = build_job_summary_text(structured_jd)
+    prepared = prepare_embedding_input(
+        text,
+        {
+            "embedding_backend": GEMINI_EMBEDDING_BACKEND,
+            "_embedding_input_kind": "job_summary",
+            "_job_summary_payload": build_job_summary_signature_payload(structured_jd),
+        },
+    )
+
+    assert prepared["text"] is None
+    assert prepared["failure_reason"] == "input_exceeds_token_limit"
+    assert prepared["diagnostic"] == "lexical_fallback_input_preserved"
     assert prepared["removed_summary_sections"] == ["Preferred skills", "Technology"]
-    assert "Mandatory qualifications: Degree required" in prepared["text"]
+    assert len(seen) == 2
+    assert "Mandatory qualifications: Technology: SAP production experience" in seen[1]
 
 
 def test_ordinary_evidence_with_summary_labels_is_not_trimmed(monkeypatch: pytest.MonkeyPatch) -> None:

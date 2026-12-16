@@ -1066,6 +1066,17 @@ def run_vector_search(
     candidate_query_record = resolve_candidate_query_embedding(profile, config)
     embedding_backend_id = str(candidate_query_record.get("embedding_backend_id") or "").strip()
     if embedding_backend_id and embedding_backend_id not in SEMANTIC_EMBEDDING_BACKENDS:
+        if not _allow_lexical_fallback:
+            embedding_metadata = build_embedding_backend_metadata(config)
+            unavailable_result = _unavailable_search_result(
+                eligible_job_urls,
+                requested_strategy=requested_strategy,
+                reason="non_semantic_embedding_backend",
+                config=config,
+            )
+            unavailable_result["diagnostics"]["embedding_backend_id"] = embedding_backend_id
+            unavailable_result["diagnostics"]["requested_embedding_backend_id"] = embedding_metadata["backend_id"]
+            return unavailable_result
         if structured_jobs is None:
             return _unavailable_search_result(
                 eligible_job_urls,
