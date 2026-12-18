@@ -774,17 +774,39 @@ def assess_requirement_occurrences(
         wording = _norm(occurrence.source_wording)
         if wording:
             wording_counts[wording] += 1
-    results: dict[str, dict[str, Any]] = {}
+    results: dict[tuple[str, tuple[str, ...]], dict[str, Any]] = {}
+    diagnostics: dict[str, dict[str, Any]] = {}
     bounded_max_attempts = max(1, int(max_attempts))
 
-    def assess(occurrence: RequirementOccurrence, stack: tuple[str, ...] = ()) -> dict[str, Any]:
-        if occurrence.occurrence_id in results:
-            return results[occurrence.occurrence_id]
+    def remember(
+        key: tuple[str, tuple[str, ...]], result: dict[str, Any]
+    ) -> dict[str, Any]:
+        results[key] = result
+        # Parent verdicts use their own scope. The legacy, leaf-only ranking
+        # diagnostic displays the strongest proof for the leaf, not proof for
+        # a separate parent that carries stricter constraints.
+        prior = diagnostics.get(key[0])
+        fidelity = {"E": 0, "U": 1, "P": 2, "S": 3}
+        if prior is None or fidelity[result["state"]] > fidelity[prior["state"]]:
+            diagnostics[key[0]] = result
+        return result
+
+    def assess(
+        occurrence: RequirementOccurrence,
+        stack: tuple[str, ...] = (),
+        scopes: tuple[str, ...] = (),
+    ) -> dict[str, Any]:
+        key = (occurrence.occurrence_id, scopes)
+        if key in results:
+            return results[key]
         if occurrence.occurrence_id in stack:
             raise ValueError(f"compound requirement cycle at {occurrence.occurrence_id}")
         children = [by_id[child_id] for child_id in occurrence.child_occurrence_ids if child_id in by_id]
         if children:
-            child_results = [assess(child, (*stack, occurrence.occurrence_id)) for child in children]
+            child_scopes = (*scopes, occurrence.occurrence_id) if occurrence.qualifiers else scopes
+            child_results = [
+                assess(child, (*stack, occurrence.occurrence_id), child_scopes) for child in children
+            ]
             state = _combine([str(result["state"]) for result in child_results], occurrence.compound_operator)
             if occurrence.compound_operator == "OR":
                 best_rank = max({"S": 3, "P": 2, "E": 1, "U": 1}.get(str(result["state"]), 1) for result in child_results)
@@ -797,6 +819,12 @@ def assess_requirement_occurrences(
                 satisfying_paths = child_results
             evidence_ids = sorted({evidence_id for result in satisfying_paths for evidence_id in result["evidence_ids"]})
             contradiction = any(result["contradiction"] for result in satisfying_paths)
+            qualifier_failure = any(result["qualifier_failure"] for result in satisfying_paths)
+            if occurrence.compound_operator == "OR" and state != "S":
+                # A deficient alternative is not a group-wide disqualifier
+                # when another alternative is unresolved or only lacks proof.
+                contradiction = all(result["contradiction"] for result in child_results)
+                qualifier_failure = all(result["qualifier_failure"] for result in child_results)
             provenance = min((int(result["provenance"]) for result in satisfying_paths), default=0)
             # A supported OR branch is authoritative; unused failed branches do not
             # downgrade the compound. If no supported branch qualifies, preserve
@@ -842,7 +870,7 @@ def assess_requirement_occurrences(
                 "state": state,
                 "evidence_ids": evidence_ids,
                 "contradiction": contradiction,
-                "qualifier_failure": any(result["qualifier_failure"] for result in satisfying_paths),
+                "qualifier_failure": qualifier_failure,
                 "unmet_qualifiers": unmet_qualifiers,
                 "unmet_child_ids": unmet_child_ids,
                 "provenance": provenance,
@@ -857,8 +885,7 @@ def assess_requirement_occurrences(
                 "unknown_classification": unknown_classification,
                 "attempts_used": max((int(result.get("attempts_used") or 0) for result in failure_results), default=0),
             }
-            results[occurrence.occurrence_id] = result
-            return result
+            return remember(key, result)
 
         matches = [
             item
@@ -873,7 +900,37 @@ def assess_requirement_occurrences(
                 all_occurrence_ids=all_occurrence_ids,
             )
         ]
-        assessed_items = [_assess_evidence_item(item, occurrence) for item in matches]
+        assessed_items = []
+        for item in matches:
+            item_state, unmet, qualifier_conflict = _assess_evidence_item(item, occurrence)
+            if scopes and item_state in {"S", "P"}:
+                # A verification stamp for the leaf does not verify its
+                # ancestor's requirements. Require attributable evidence
+                # facts for each shared qualifier; never sum evidence durations.
+                scoped_item = {
+                    k: v for k, v in item.items() if k not in {"qualifier_status", "supporting_qualifiers"}
+                }
+                for scope in scopes:
+                    scope_occurrence = by_id[scope]
+                    scoped_assessments = item.get("group_qualifier_assessments")
+                    verified = scoped_assessments.get(scope) if isinstance(scoped_assessments, Mapping) else None
+                    if isinstance(verified, Mapping):
+                        met = verified.get("qualified_support") is True
+                        conflict = verified.get("qualifier_status") == "contradicted"
+                        missing = [] if met else list(
+                            verified.get("contradicting_qualifiers") or scope_occurrence.qualifiers
+                        )
+                    else:
+                        met, missing, conflict = _evaluate_qualifiers(scoped_item, scope_occurrence)
+                    shared_parts = _required_clause_parts(scope_occurrence, [])
+                    if shared_parts - _supported_clause_parts([item], [item_state]):
+                        met = False
+                        missing.append("required_parts")
+                    if not met:
+                        item_state = "P"
+                        unmet = sorted(set(unmet) | set(missing))
+                        qualifier_conflict |= conflict
+            assessed_items.append((item_state, unmet, qualifier_conflict))
         states = [entry[0] for entry in assessed_items]
         item_failure = failure_derived or any(
             bool(
@@ -1010,10 +1067,14 @@ def assess_requirement_occurrences(
             "unknown_classification": unknown_classification,
             "attempts_used": effective_attempts,
         }
-        results[occurrence.occurrence_id] = result
-        return result
+        return remember(key, result)
 
-    return [assess(occurrence) for occurrence in occurrence_list]
+    for occurrence in top_level_occurrences:
+        assess(occurrence)
+    for occurrence in occurrence_list:
+        if occurrence.occurrence_id not in diagnostics:
+            assess(occurrence)  # Keep the cycle guard even for rootless graphs.
+    return [diagnostics[occurrence.occurrence_id] for occurrence in occurrence_list]
 
 
 def build_evidence_manifest(
@@ -1253,26 +1314,36 @@ def dominates(lhs: Mapping[str, Any], rhs: Mapping[str, Any]) -> bool:
 
 def build_pareto_fronts(rows: Iterable[Mapping[str, Any]]) -> list[list[dict[str, Any]]]:
     copied = [dict(row) for row in rows]
-    inputs = [_dominance_inputs(row) for row in copied]
+    # Actual masks are tiny boolean maps. Group by equality (as dominates
+    # does), so equal vectors need to participate in depth calculation once.
+    groups: list[tuple[Any, dict[tuple[tuple[float, float] | None, ...], list[int]]]] = []
+    for index, row in enumerate(copied):
+        mask, metrics = _dominance_inputs(row)
+        for group_mask, vectors in groups:
+            if mask == group_mask:
+                break
+        else:
+            vectors = {}
+            groups.append((mask, vectors))
+        vectors.setdefault(metrics, []).append(index)
 
-    def descending_scores(index: int) -> tuple[tuple[float, float], ...]:
-        return tuple(metric or (float("-inf"), float("-inf")) for metric in inputs[index][1])
-
-    # Strict dominators precede the dominated row in descending lexicographic
-    # order. Its front is one past the deepest dominator's, so peeling the
-    # remaining rows repeatedly is unnecessary.
-    order = sorted(range(len(copied)), key=descending_scores, reverse=True)
     depths = [0] * len(copied)
-    prior: list[int] = []
-    for index in order:
-        mask, metrics = inputs[index]
-        depth = 0
-        for other in prior:
-            other_mask, other_metrics = inputs[other]
-            if depths[other] >= depth and mask == other_mask and _dominates_metrics(other_metrics, metrics):
-                depth = depths[other] + 1
-        depths[index] = depth
-        prior.append(index)
+    for _, vectors in groups:
+        order = sorted(
+            vectors,
+            key=lambda metrics: tuple(metric or (float("-inf"), float("-inf")) for metric in metrics),
+            reverse=True,
+        )
+        # All strict dominators precede the vector in descending order.
+        prior: list[tuple[tuple[tuple[float, float] | None, ...], int]] = []
+        for metrics in order:
+            depth = 0
+            for other, other_depth in prior:
+                if other_depth >= depth and _dominates_metrics(other, metrics):
+                    depth = other_depth + 1
+            prior.append((metrics, depth))
+            for index in vectors[metrics]:
+                depths[index] = depth
 
     fronts: list[list[dict[str, Any]]] = [[] for _ in range(max(depths, default=-1) + 1)]
     for row, depth in zip(copied, depths, strict=True):
@@ -1495,6 +1566,14 @@ def _stamp_extraction_confidence(
     reasons = []
     if row.get("enrich_reuse_status") == "enrichment_fallback":
         reasons.append("enrichment_fallback")
+    if any(
+        isinstance(clause, Mapping)
+        and clause.get("required") is True
+        and clause.get("compound_operator") in ("AND", "OR")
+        and clause.get("source_grounding") == "unverified"
+        for clause in row.get("mandatory_clauses") or []
+    ):
+        reasons.append("unverified_compound_requirement")
     snippets: list[str] = []
     if all(_category_metrics(coverage, category) is None for category in ("required", "duties")):
         reasons.append("no_extracted_core_clauses")
@@ -1657,6 +1736,7 @@ def _apply_bounded_reassessment_to_row(
     reassess_fn: Callable[[dict[str, Any], list[dict[str, Any]], int], Any],
     *,
     max_attempts: int,
+    raise_if_cancelled: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Run bounded reassessment on a single row without expanding capacity or looping."""
     current = dict(row)
@@ -1683,10 +1763,14 @@ def _apply_bounded_reassessment_to_row(
         ]
         if not retryable_states and not bool(coverage.get("retry_eligible")):
             break
+        if raise_if_cancelled is not None:
+            raise_if_cancelled()
         attempts += 1
         try:
             outcome = reassess_fn(current, retryable_states, attempts)
         except Exception as exc:
+            if raise_if_cancelled is not None:
+                raise_if_cancelled()
             is_structural, is_unsupported, reason = _is_reassessment_structural_exception(exc)
             occurrences = build_requirement_occurrences(current, job_identity=identity)
             assessments = assess_requirement_occurrences(
@@ -1706,6 +1790,8 @@ def _apply_bounded_reassessment_to_row(
             if is_structural or is_unsupported:
                 break
             continue
+        if raise_if_cancelled is not None:
+            raise_if_cancelled()
         if outcome is None:
             continue
         if isinstance(outcome, Mapping) and isinstance(outcome.get("coverage"), Mapping):
@@ -1748,6 +1834,7 @@ def select_requirement_aware_jobs(
     raw_descriptions_by_url: Mapping[str, str] | None = None,
     reassess_fn: Callable[[dict[str, Any], list[dict[str, Any]], int], Any] | None = None,
     max_attempts: int = DEFAULT_MAX_ASSESSMENT_ATTEMPTS,
+    raise_if_cancelled: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     if capacity < 0:
         raise ValueError("capacity must be non-negative")
@@ -1764,7 +1851,9 @@ def select_requirement_aware_jobs(
 
     if reassess_fn is not None:
         eligible_rows = [
-            _apply_bounded_reassessment_to_row(row, reassess_fn, max_attempts=max_attempts)
+            _apply_bounded_reassessment_to_row(
+                row, reassess_fn, max_attempts=max_attempts, raise_if_cancelled=raise_if_cancelled
+            )
             for row in eligible_rows
         ]
     else:

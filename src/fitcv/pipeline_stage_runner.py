@@ -34,10 +34,12 @@ from fitcv.config import (
 )
 from fitcv.ai_score import build_ranking_input_diagnostics, build_ranking_job_input
 from fitcv.evidence import (
+    _assess_requirement_support,
     _cv_analysis_policy_settings,
     _semantic_runtime_state,
     _semantic_alignment_settings,
     build_evidence_projection,
+    build_required_skill_descriptors,
     resolve_experience_evidence_mode,
     retrieve_evidence_bundle,
 )
@@ -229,7 +231,7 @@ def _coverage_fingerprint_components(
             if isinstance(item, Mapping)
         ],
         "retrieval_policy": {
-            "assessment_version": "per_evidence_v2",
+            "assessment_version": "per_evidence_v3",
             "strategy": resolve_retrieval_strategy(dict(config)),
             "top_k": 3,
             "experience_evidence_mode": resolve_experience_evidence_mode(dict(config)),
@@ -424,6 +426,10 @@ def _execute_requirement_aware_shortlist_stage(
         shadow_rejected_derived_coverage,
     )
 
+    def raise_if_cancelled() -> None:
+        if cancellation_check is not None and cancellation_check():
+            raise cancellation_error_cls("Cancelled during evidence retrieval")
+
     retrieval_config = dict(config)
     if cancellation_check is not None:
         retrieval_config["_embedding_cancellation_event"] = cancellation_check
@@ -441,10 +447,44 @@ def _execute_requirement_aware_shortlist_stage(
         if progress is not None and isinstance(alignment, Mapping) and alignment.get("lexical_fallback_channels"):
             progress.lexical_fallback()
 
+    def scoped_skill_descriptors(job: dict[str, Any]) -> dict[str, dict[str, dict[str, Any]]]:
+        # Only grounded groups can request a qualifier check. Reuse the
+        # existing skill-specific fragment assessor rather than treating a
+        # role's total duration, or a leaf's generic status, as scoped proof.
+        if not any(
+            row.get("compound_operator") and row.get("qualifiers")
+            for row in job.get("mandatory_clauses") or [] if isinstance(row, Mapping)
+        ):
+            return {}
+        occurrences = {row.occurrence_id: row for row in build_requirement_occurrences(job)}
+        leaves = {
+            str(row["source_requirement_id"]): row
+            for row in build_required_skill_descriptors(job, config)
+            if row.get("source_requirement_id")
+        }
+        descriptors: dict[str, dict[str, dict[str, Any]]] = {}
+        for group in occurrences.values():
+            if not group.child_occurrence_ids or not group.qualifiers:
+                continue
+            remaining = list(group.child_occurrence_ids)
+            seen = set()
+            while remaining:
+                child_id = remaining.pop()
+                if child_id in seen or child_id not in occurrences:
+                    continue
+                seen.add(child_id)
+                remaining.extend(occurrences[child_id].child_occurrence_ids)
+                if child_id in leaves and not occurrences[child_id].child_occurrence_ids:
+                    descriptors.setdefault(child_id, {})[group.occurrence_id] = {
+                        **leaves[child_id], "qualifiers": dict(group.qualifiers)
+                    }
+        return descriptors
+
     def assessment_rows(
         items: Iterable[Mapping[str, Any]],
         *,
         allowed_occurrence_ids: set[str] | None = None,
+        scoped_descriptors: dict[str, dict[str, dict[str, Any]]] | None = None,
     ) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
         for item in items:
@@ -494,6 +534,12 @@ def _execute_requirement_aware_shortlist_stage(
                     "contradiction": qualifier_status == "contradicted",
                     "provenance_grade": 2,
                 }
+                scoped = (scoped_descriptors or {}).get(occurrence_id)
+                if scoped and (qualified_support or attributable_partial):
+                    row["group_qualifier_assessments"] = {
+                        group_id: _assess_requirement_support(item, descriptor, config)
+                        for group_id, descriptor in scoped.items()
+                    }
                 row.update(
                     {
                         key: item.get(key)
@@ -513,6 +559,7 @@ def _execute_requirement_aware_shortlist_stage(
     def assessment_rows_from_bundle(
         bundle: Mapping[str, Any],
         *,
+        job: dict[str, Any],
         allowed_occurrence_ids: set[str] | None = None,
     ) -> list[dict[str, Any]]:
         items = list(
@@ -520,7 +567,9 @@ def _execute_requirement_aware_shortlist_stage(
             or bundle.get("merged_pool")
             or [*(bundle.get("selected_evidence") or []), *(bundle.get("unselected_top_candidates") or [])]
         )
-        rows = assessment_rows(items, allowed_occurrence_ids=allowed_occurrence_ids)
+        rows = assessment_rows(
+            items, allowed_occurrence_ids=allowed_occurrence_ids, scoped_descriptors=scoped_skill_descriptors(job)
+        )
         responsibility_support = bundle.get("responsibility_support")
         if not isinstance(responsibility_support, Mapping):
             return rows
@@ -633,7 +682,7 @@ def _execute_requirement_aware_shortlist_stage(
             working_job["semantic_retrieval_provenance"] = _semantic_retrieval_provenance(bundle)
             if cancellation_check is not None and cancellation_check():
                 raise cancellation_error_cls("Cancelled during evidence retrieval")
-            rows = assessment_rows_from_bundle(bundle)
+            rows = assessment_rows_from_bundle(bundle, job=working_job)
             evidence_by_job[identity] = rows
             working_job["_assessment_complete"] = True
             working_job["_failure_derived"] = False
@@ -693,9 +742,7 @@ def _execute_requirement_aware_shortlist_stage(
             )
             report_fallback(bundle)
             job["semantic_retrieval_provenance"] = _semantic_retrieval_provenance(bundle)
-            if cancellation_check is not None and cancellation_check():
-                raise cancellation_error_cls("Cancelled during evidence retrieval")
-            return assessment_rows_from_bundle(bundle, allowed_occurrence_ids=allowed_occurrence_ids)
+            return assessment_rows_from_bundle(bundle, job=job, allowed_occurrence_ids=allowed_occurrence_ids)
 
         reassess_fn = retry_transient_retrieval_failure
 
@@ -718,6 +765,7 @@ def _execute_requirement_aware_shortlist_stage(
         rows,
         raw_descriptions_by_url=raw_descriptions_by_url,
         reassess_fn=reassess_fn,
+        raise_if_cancelled=raise_if_cancelled,
         max_attempts=max_attempts,
         ai_capacity=int(ai_capacity) if ai_capacity is not None else None,
         candidate_profile_terms=flatten_rankable_skills(profile),
@@ -832,6 +880,7 @@ def _execute_requirement_aware_shortlist_stage(
         "reassessment_callback_supported": reassess_fn is not None,
         "assessment_scope": "job_and_occurrence",
     }
+    raise_if_cancelled()
     persist_ledger = getattr(pipeline_store, "store_shortlist_admission_ledger", None)
     if persist and persist_ledger is not None:
         persist_ledger(ledger_rows, diagnostics, run_id, config)

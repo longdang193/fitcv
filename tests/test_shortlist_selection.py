@@ -1561,3 +1561,122 @@ def test_cutoff_recognizes_license_number_and_spelling_without_false_omissions(w
     clause = f"- Valid electrician {word}."
     assert _unrepresented_required_bullets("Requirements:\n" + clause, ["SQL"]) == [clause[2:]]
     assert _unrepresented_required_bullets("Requirements:\n" + clause, ["Valid electrician license"]) == []
+
+
+@pytest.mark.parametrize(
+    ("sql_months", "python_months", "expected", "proof_branch"),
+    [
+        ([3], [], "P", "sql"),
+        ([None], [], "P", "sql"),
+        ([13, 12], [], "P", "sql"),  # Unrelated evidence durations are not summed.
+        ([3], [24], "S", "python"),
+        ([24], [], "S", "sql"),
+    ],
+)
+def test_grounded_or_group_requires_shared_duration(sql_months, python_months, expected, proof_branch) -> None:
+    occurrences = build_requirement_occurrences({
+        "job_url": "group-duration",
+        "requirement_occurrences": [
+            {
+                "occurrence_id": "group", "category": "required",
+                "source_wording": "Two years with SQL or Python",
+                "compound_operator": "OR", "child_occurrence_ids": ["sql", "python"],
+                "qualifiers": {"duration": {"months": 24, "comparator": "gte"}},
+            },
+            {"occurrence_id": "sql", "category": "required", "source_wording": "SQL"},
+            {"occurrence_id": "python", "category": "required", "source_wording": "Python"},
+        ],
+    })
+    evidence = [
+        {
+            "occurrence_id": skill, "evidence_id": f"{skill}-{index}",
+            "support_status": "supported", "duration_months": months,
+            "qualifier_status": "verified", "supporting_qualifiers": ["duration"],
+        }
+        for skill, durations in (("sql", sql_months), ("python", python_months))
+        for index, months in enumerate(durations)
+    ]
+    coverage = build_coverage_summary(assess_requirement_occurrences(occurrences, evidence))
+    parent = coverage["states"][0]
+    assert parent["state"] == expected
+    assert parent["satisfying_child_ids"] == [proof_branch]
+    assert parent["unmet_qualifiers"] == ([] if expected == "S" else ["duration"])
+    if sql_months == [None]:
+        assert parent["qualifier_failure"] is False
+    assert coverage["required"]["ratio"] == (1.0 if expected == "S" else 0.0)
+
+
+def test_pareto_duplicate_vectors_keep_each_row_and_compare_once_per_mask(monkeypatch) -> None:
+    from fitcv import shortlist_selection
+
+    real_compare = shortlist_selection._dominates_metrics
+    comparisons = 0
+
+    def counted(left, right):
+        nonlocal comparisons
+        comparisons += 1
+        return real_compare(left, right)
+
+    monkeypatch.setattr(shortlist_selection, "_dominates_metrics", counted)
+
+    def row(url, ratio, required_active=True):
+        return {
+            "job_url": url,
+            "coverage": {
+                "active_core_mask": {"required": required_active, "duties": False},
+                "required": {"ratio": ratio},
+            },
+        }
+
+    rows = [row(f"winner-{idx:03}", 1.0) for idx in reversed(range(100))]
+    rows += [row("lower", 0.5), row("other-mask", 0.5, required_active=False)]
+    fronts = build_pareto_fronts(rows)
+    assert [item["job_url"] for item in fronts[0]] == [
+        "other-mask", *(f"winner-{idx:03}" for idx in range(100))
+    ]
+    assert [item["job_url"] for item in fronts[1]] == ["lower"]
+    assert comparisons == 1
+
+
+def test_shared_child_proof_does_not_inherit_the_stricter_parent_globally() -> None:
+    def clause(occurrence_id, **kwargs):
+        return {"occurrence_id": occurrence_id, "category": "required", "source_wording": occurrence_id, **kwargs}
+
+    occurrences = build_requirement_occurrences({
+        "job_url": "two-parents",
+        "requirement_occurrences": [
+            clause("strict", compound_operator="OR", child_occurrence_ids=["SQL", "Python"],
+                   qualifiers={"duration": {"months": 24, "comparator": "gte"}}),
+            clause("plain", compound_operator="OR", child_occurrence_ids=["SQL", "R"]),
+            clause("SQL"), clause("Python"), clause("R"),
+        ],
+    })
+    coverage = build_coverage_summary(assess_requirement_occurrences(occurrences, [{
+        "occurrence_id": "SQL", "evidence_id": "sql", "support_status": "supported", "duration_months": 3,
+    }]))
+    by_id = {row["occurrence_id"]: row for row in coverage["states"]}
+    assert by_id["strict"]["state"] == "P"
+    assert by_id["strict"]["unmet_qualifiers"] == ["duration"]
+    assert by_id["plain"]["state"] == "S"
+    sql = next(row for row in coverage["compound_diagnostics"] if row["occurrence_id"] == "SQL")
+    assert sql["state"] == "S"
+    assert sql["evidence_findings"][0]["unmet_qualifiers"] == []
+
+
+def test_unverified_required_group_marks_extraction_uncertain_without_raw_bullets() -> None:
+    row = {
+        "job_url": "group-uncertain",
+        "description": "Use PostgreSQL or MySQL in addition to reporting.",
+        "mandatory_clauses": [{
+            "required": True, "compound_operator": "OR", "source_grounding": "unverified",
+        }],
+        "coverage": build_coverage_summary([{
+            "occurrence_id": "reporting", "category": "required", "state": "S",
+            "source_wording": "Reporting",
+        }]),
+    }
+    result = select_requirement_aware_jobs([row], capacity=1)
+    admitted = result["admitted"][0]
+    assert admitted["shortlist_extraction_confidence"] == "uncertain"
+    assert admitted["shortlist_uncertainty_reasons"] == ["unverified_compound_requirement"]
+    assert admitted["coverage"]["required"]["ratio"] == 1.0
