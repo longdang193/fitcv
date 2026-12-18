@@ -5462,6 +5462,8 @@ def run_pipeline(
                             cancellation_error_cls=PipelineCancelled,
                             progress=progress,
                         )
+                    if cancellation_check is not None and cancellation_check():
+                        raise PipelineCancelled("Cancelled before storing shortlist")
                     pipeline_store.store_shortlist(raw_shortlist, config)
                     shortlist = list(state.get("shortlist") or raw_shortlist)
                     shortlist_audit_rows = []

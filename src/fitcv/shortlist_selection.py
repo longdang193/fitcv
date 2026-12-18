@@ -740,6 +740,33 @@ def _supported_clause_parts(matches: list[Mapping[str, Any]], item_states: list[
     return covered
 
 
+def _is_direct_named_part_donor(item: Mapping[str, Any], state: str) -> bool:
+    # P is also produced by transferable, qualifier-only and unverified
+    # evidence. Only direct partial evidence with an attributable named part
+    # can supply part of an AND path in place of full leaf support.
+    statuses = {
+        _norm(item.get(key))
+        for key in (
+            "support_status", "support_state", "coverage_state", "shortlist_state",
+            "status", "selected_support",
+        )
+    }
+    original_statuses = item.get("part_support_statuses")
+    if isinstance(original_statuses, (list, tuple, set)):
+        statuses.update(_norm(value) for value in original_statuses)
+    return (
+        state in {"S", "P"}
+        and bool(item.get("evidence_id"))
+        and bool(item.get("supports_parts") or item.get("covered_parts"))
+        and (state == "S" or bool(statuses & {"p", "partial", "partial_support", "technical_partial"}))
+        and not statuses & {
+            "transferable", "transferable_support", "transferable_evidence",
+            "qualifier_only", "qualifier_only_support", "unverified", "relevant_unverified",
+            "lexical_match", "lexical_only", "relevance_only", "unknown", "u",
+        }
+        and not (item.get("lexical_only") or item.get("relevance_only"))
+    )
+
 def assess_requirement_occurrences(
     occurrences: Iterable[RequirementOccurrence],
     evidence: Iterable[Mapping[str, Any]],
@@ -774,29 +801,97 @@ def assess_requirement_occurrences(
         wording = _norm(occurrence.source_wording)
         if wording:
             wording_counts[wording] += 1
-    results: dict[str, dict[str, Any]] = {}
+    results: dict[tuple[str, tuple[str, ...]], dict[str, Any]] = {}
     bounded_max_attempts = max(1, int(max_attempts))
+    parts_by_scope = {
+        row.occurrence_id: frozenset((row.occurrence_id, part) for part in _required_clause_parts(row, []))
+        for row in occurrence_list if row.child_occurrence_ids
+    }
 
-    def assess(occurrence: RequirementOccurrence, stack: tuple[str, ...] = ()) -> dict[str, Any]:
-        if occurrence.occurrence_id in results:
-            return results[occurrence.occurrence_id]
+    def remember(
+        key: tuple[str, tuple[str, ...]], result: dict[str, Any]
+    ) -> dict[str, Any]:
+        results[key] = result
+        return result
+
+    def combine_part_paths(
+        children: list[dict[str, Any]],
+        operator: str | None,
+        shared_parts: frozenset[tuple[str, str]],
+    ) -> tuple[set[frozenset[tuple[str, str]]], bool]:
+        # Keep distinct alternatives independent. Bound synthetic path growth:
+        # dropping options may miss proof, but cannot create unsupported proof.
+        limit = 128
+        truncated = any(child.get("part_path_search_truncated") for child in children)
+        if operator != "AND":
+            # An OR path either completes this scope by itself or it cannot
+            # proceed. Check every retained child path before limiting the
+            # options passed to ancestors; their extra parts cannot substitute.
+            options = {
+                parts - shared_parts
+                for child in children
+                for parts in child["_part_paths"]
+                if shared_parts <= parts
+            }
+            truncated |= len(options) > limit
+            return set(sorted(options, key=lambda parts: (-len(parts), sorted(parts)))[:limit]), truncated
+        options: set[frozenset[tuple[str, str]]] = {frozenset()}
+        for child in children:
+            merged = {left | right for left in options for right in child["_part_paths"]}
+            truncated |= len(merged) > limit
+            options = set(sorted(merged, key=lambda parts: (-len(parts), sorted(parts)))[:limit])
+            if not options:
+                break
+        return {parts - shared_parts for parts in options if shared_parts <= parts}, truncated
+
+    def assess(
+        occurrence: RequirementOccurrence,
+        stack: tuple[str, ...] = (),
+        scopes: tuple[str, ...] = (),
+    ) -> dict[str, Any]:
+        key = (occurrence.occurrence_id, scopes)
+        if key in results:
+            return results[key]
         if occurrence.occurrence_id in stack:
             raise ValueError(f"compound requirement cycle at {occurrence.occurrence_id}")
         children = [by_id[child_id] for child_id in occurrence.child_occurrence_ids if child_id in by_id]
         if children:
-            child_results = [assess(child, (*stack, occurrence.occurrence_id)) for child in children]
+            child_scopes = (*scopes, occurrence.occurrence_id) if occurrence.qualifiers else scopes
+            child_results = [
+                assess(child, (*stack, occurrence.occurrence_id), child_scopes) for child in children
+            ]
             state = _combine([str(result["state"]) for result in child_results], occurrence.compound_operator)
+            shared_parts = parts_by_scope[occurrence.occurrence_id]
+            viable, part_path_search_truncated = combine_part_paths(
+                child_results, occurrence.compound_operator, shared_parts
+            )
+            if shared_parts and viable:
+                state = "S"
+            elif shared_parts and state in {"S", "P"}:
+                state = "P"
             if occurrence.compound_operator == "OR":
-                best_rank = max({"S": 3, "P": 2, "E": 1, "U": 1}.get(str(result["state"]), 1) for result in child_results)
-                satisfying_paths = [
-                    result
-                    for result in child_results
-                    if {"S": 3, "P": 2, "E": 1, "U": 1}.get(str(result["state"]), 1) == best_rank
-                ]
+                if shared_parts and viable:
+                    satisfying_paths = [
+                        result for result in child_results
+                        if any(shared_parts <= parts for parts in result["_part_paths"])
+                    ]
+                else:
+                    best_rank = max({"S": 3, "P": 2, "E": 1, "U": 1}.get(str(result["state"]), 1) for result in child_results)
+                    satisfying_paths = [
+                        result
+                        for result in child_results
+                        if {"S": 3, "P": 2, "E": 1, "U": 1}.get(str(result["state"]), 1) == best_rank
+                    ]
             else:
                 satisfying_paths = child_results
             evidence_ids = sorted({evidence_id for result in satisfying_paths for evidence_id in result["evidence_ids"]})
             contradiction = any(result["contradiction"] for result in satisfying_paths)
+            qualifier_failure = any(result["qualifier_failure"] for result in satisfying_paths)
+            if occurrence.compound_operator == "OR" and state != "S":
+                # A deficient alternative is not a group-wide disqualifier
+                # when another alternative is unresolved or only lacks proof.
+                contradiction = all(result["contradiction"] for result in child_results)
+                qualifier_failure = all(result["qualifier_failure"] for result in child_results)
             provenance = min((int(result["provenance"]) for result in satisfying_paths), default=0)
             # A supported OR branch is authoritative; unused failed branches do not
             # downgrade the compound. If no supported branch qualifies, preserve
@@ -805,7 +900,7 @@ def assess_requirement_occurrences(
             child_failure = any(bool(result.get("failure_derived")) for result in failure_results)
             unmet_child_ids = (
                 sorted(result["occurrence_id"] for result in child_results if result["state"] != "S")
-                if occurrence.compound_operator == "AND"
+                if occurrence.compound_operator == "AND" and state != "S"
                 else []
             )
             unmet_qualifiers = sorted(
@@ -815,6 +910,8 @@ def assess_requirement_occurrences(
                     for q in (result.get("unmet_qualifiers") or [])
                 }
             )
+            if shared_parts and not viable and state == "P" and not part_path_search_truncated:
+                unmet_qualifiers = sorted({*unmet_qualifiers, "required_parts"})
             compound_retry_eligible = (
                 any(bool(result.get("retry_eligible")) for result in failure_results)
                 if state == "U" or child_failure
@@ -842,12 +939,14 @@ def assess_requirement_occurrences(
                 "state": state,
                 "evidence_ids": evidence_ids,
                 "contradiction": contradiction,
-                "qualifier_failure": any(result["qualifier_failure"] for result in satisfying_paths),
+                "qualifier_failure": qualifier_failure,
                 "unmet_qualifiers": unmet_qualifiers,
                 "unmet_child_ids": unmet_child_ids,
                 "provenance": provenance,
                 "compound_child": occurrence.occurrence_id in compound_child_ids,
                 "compound_operator": occurrence.compound_operator,
+                "_part_paths": viable,
+                "part_path_search_truncated": part_path_search_truncated,
                 "satisfying_child_ids": sorted(result["occurrence_id"] for result in satisfying_paths),
                 "display_representative_occurrence_id": min((result["occurrence_id"] for result in satisfying_paths), default=occurrence.occurrence_id),
                 "failure_derived": child_failure,
@@ -857,8 +956,7 @@ def assess_requirement_occurrences(
                 "unknown_classification": unknown_classification,
                 "attempts_used": max((int(result.get("attempts_used") or 0) for result in failure_results), default=0),
             }
-            results[occurrence.occurrence_id] = result
-            return result
+            return remember(key, result)
 
         matches = [
             item
@@ -873,7 +971,33 @@ def assess_requirement_occurrences(
                 all_occurrence_ids=all_occurrence_ids,
             )
         ]
-        assessed_items = [_assess_evidence_item(item, occurrence) for item in matches]
+        assessed_items = []
+        for item in matches:
+            item_state, unmet, qualifier_conflict = _assess_evidence_item(item, occurrence)
+            if scopes and item_state in {"S", "P"}:
+                # A verification stamp for the leaf does not verify its
+                # ancestor's requirements. Require attributable evidence
+                # facts for each shared qualifier; never sum evidence durations.
+                scoped_item = {
+                    k: v for k, v in item.items() if k not in {"qualifier_status", "supporting_qualifiers"}
+                }
+                for scope in scopes:
+                    scope_occurrence = by_id[scope]
+                    scoped_assessments = item.get("group_qualifier_assessments")
+                    verified = scoped_assessments.get(scope) if isinstance(scoped_assessments, Mapping) else None
+                    if isinstance(verified, Mapping):
+                        met = verified.get("qualified_support") is True
+                        conflict = verified.get("qualifier_status") == "contradicted"
+                        missing = [] if met else list(
+                            verified.get("contradicting_qualifiers") or scope_occurrence.qualifiers
+                        )
+                    else:
+                        met, missing, conflict = _evaluate_qualifiers(scoped_item, scope_occurrence)
+                    if not met:
+                        item_state = "P"
+                        unmet = sorted(set(unmet) | set(missing))
+                        qualifier_conflict |= conflict
+            assessed_items.append((item_state, unmet, qualifier_conflict))
         states = [entry[0] for entry in assessed_items]
         item_failure = failure_derived or any(
             bool(
@@ -899,6 +1023,26 @@ def assess_requirement_occurrences(
                 state = "S"
             elif covered_parts:
                 state = "P"
+
+        wanted_parts = set().union(*(parts_by_scope[scope] for scope in scopes))
+        part_paths: set[frozenset[tuple[str, str]]] = set()
+        if not item_failure and state in {"S", "P"}:
+            if wanted_parts or required_parts:
+                qualified_states = [
+                    "U" if (
+                        unmet or conflict or _is_contradiction(item)
+                        or not _is_direct_named_part_donor(item, item_state)
+                    ) else item_state
+                    for item, (item_state, unmet, conflict) in zip(matches, assessed_items)
+                ]
+                qualified_parts = _supported_clause_parts(matches, qualified_states)
+                supplied_parts = frozenset(key for key in wanted_parts if key[1] in qualified_parts)
+                # A direct named part can combine with another qualified
+                # AND leaf, but the standalone leaf still reports P.
+                if required_parts <= qualified_parts and (state == "S" or supplied_parts):
+                    part_paths.add(supplied_parts)
+            elif state == "S":
+                part_paths.add(frozenset())
 
         if state == "S":
             unmet_qualifiers: list[str] = []
@@ -1001,6 +1145,7 @@ def assess_requirement_occurrences(
             ),
             "unmet_qualifiers": unmet_qualifiers,
             "unmet_parts": unmet_parts,
+            "_part_paths": part_paths,
             "provenance": min((_provenance(item) for item in provenance_items), default=0),
             "compound_child": occurrence.occurrence_id in compound_child_ids,
             "failure_derived": item_failure,
@@ -1010,10 +1155,15 @@ def assess_requirement_occurrences(
             "unknown_classification": unknown_classification,
             "attempts_used": effective_attempts,
         }
-        results[occurrence.occurrence_id] = result
-        return result
+        return remember(key, result)
 
-    return [assess(occurrence) for occurrence in occurrence_list]
+    # Diagnostics describe the occurrence itself, never a constraint
+    # inherited from a particular parent path. Parent verdicts still use
+    # contextual assessments keyed by their exact ancestor scope.
+    return [
+        {key: value for key, value in assess(occurrence).items() if key != "_part_paths"}
+        for occurrence in occurrence_list
+    ]
 
 
 def build_evidence_manifest(
@@ -1253,26 +1403,36 @@ def dominates(lhs: Mapping[str, Any], rhs: Mapping[str, Any]) -> bool:
 
 def build_pareto_fronts(rows: Iterable[Mapping[str, Any]]) -> list[list[dict[str, Any]]]:
     copied = [dict(row) for row in rows]
-    inputs = [_dominance_inputs(row) for row in copied]
+    # Actual masks are tiny boolean maps. Group by equality (as dominates
+    # does), so equal vectors need to participate in depth calculation once.
+    groups: list[tuple[Any, dict[tuple[tuple[float, float] | None, ...], list[int]]]] = []
+    for index, row in enumerate(copied):
+        mask, metrics = _dominance_inputs(row)
+        for group_mask, vectors in groups:
+            if mask == group_mask:
+                break
+        else:
+            vectors = {}
+            groups.append((mask, vectors))
+        vectors.setdefault(metrics, []).append(index)
 
-    def descending_scores(index: int) -> tuple[tuple[float, float], ...]:
-        return tuple(metric or (float("-inf"), float("-inf")) for metric in inputs[index][1])
-
-    # Strict dominators precede the dominated row in descending lexicographic
-    # order. Its front is one past the deepest dominator's, so peeling the
-    # remaining rows repeatedly is unnecessary.
-    order = sorted(range(len(copied)), key=descending_scores, reverse=True)
     depths = [0] * len(copied)
-    prior: list[int] = []
-    for index in order:
-        mask, metrics = inputs[index]
-        depth = 0
-        for other in prior:
-            other_mask, other_metrics = inputs[other]
-            if depths[other] >= depth and mask == other_mask and _dominates_metrics(other_metrics, metrics):
-                depth = depths[other] + 1
-        depths[index] = depth
-        prior.append(index)
+    for _, vectors in groups:
+        order = sorted(
+            vectors,
+            key=lambda metrics: tuple(metric or (float("-inf"), float("-inf")) for metric in metrics),
+            reverse=True,
+        )
+        # All strict dominators precede the vector in descending order.
+        prior: list[tuple[tuple[tuple[float, float] | None, ...], int]] = []
+        for metrics in order:
+            depth = 0
+            for other, other_depth in prior:
+                if other_depth >= depth and _dominates_metrics(other, metrics):
+                    depth = other_depth + 1
+            prior.append((metrics, depth))
+            for index in vectors[metrics]:
+                depths[index] = depth
 
     fronts: list[list[dict[str, Any]]] = [[] for _ in range(max(depths, default=-1) + 1)]
     for row, depth in zip(copied, depths, strict=True):
@@ -1495,6 +1655,14 @@ def _stamp_extraction_confidence(
     reasons = []
     if row.get("enrich_reuse_status") == "enrichment_fallback":
         reasons.append("enrichment_fallback")
+    if any(
+        isinstance(clause, Mapping)
+        and clause.get("required") is True
+        and clause.get("compound_operator") in ("AND", "OR")
+        and clause.get("source_grounding") == "unverified"
+        for clause in row.get("mandatory_clauses") or []
+    ):
+        reasons.append("unverified_compound_requirement")
     snippets: list[str] = []
     if all(_category_metrics(coverage, category) is None for category in ("required", "duties")):
         reasons.append("no_extracted_core_clauses")
@@ -1657,6 +1825,7 @@ def _apply_bounded_reassessment_to_row(
     reassess_fn: Callable[[dict[str, Any], list[dict[str, Any]], int], Any],
     *,
     max_attempts: int,
+    raise_if_cancelled: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Run bounded reassessment on a single row without expanding capacity or looping."""
     current = dict(row)
@@ -1683,10 +1852,14 @@ def _apply_bounded_reassessment_to_row(
         ]
         if not retryable_states and not bool(coverage.get("retry_eligible")):
             break
+        if raise_if_cancelled is not None:
+            raise_if_cancelled()
         attempts += 1
         try:
             outcome = reassess_fn(current, retryable_states, attempts)
         except Exception as exc:
+            if raise_if_cancelled is not None:
+                raise_if_cancelled()
             is_structural, is_unsupported, reason = _is_reassessment_structural_exception(exc)
             occurrences = build_requirement_occurrences(current, job_identity=identity)
             assessments = assess_requirement_occurrences(
@@ -1706,6 +1879,8 @@ def _apply_bounded_reassessment_to_row(
             if is_structural or is_unsupported:
                 break
             continue
+        if raise_if_cancelled is not None:
+            raise_if_cancelled()
         if outcome is None:
             continue
         if isinstance(outcome, Mapping) and isinstance(outcome.get("coverage"), Mapping):
@@ -1748,6 +1923,7 @@ def select_requirement_aware_jobs(
     raw_descriptions_by_url: Mapping[str, str] | None = None,
     reassess_fn: Callable[[dict[str, Any], list[dict[str, Any]], int], Any] | None = None,
     max_attempts: int = DEFAULT_MAX_ASSESSMENT_ATTEMPTS,
+    raise_if_cancelled: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     if capacity < 0:
         raise ValueError("capacity must be non-negative")
@@ -1764,7 +1940,9 @@ def select_requirement_aware_jobs(
 
     if reassess_fn is not None:
         eligible_rows = [
-            _apply_bounded_reassessment_to_row(row, reassess_fn, max_attempts=max_attempts)
+            _apply_bounded_reassessment_to_row(
+                row, reassess_fn, max_attempts=max_attempts, raise_if_cancelled=raise_if_cancelled
+            )
             for row in eligible_rows
         ]
     else:

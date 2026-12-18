@@ -1497,3 +1497,187 @@ def test_shortlist_confidence_uses_original_raw_layout_after_normalization(monke
     )
     assert admitted[0]["shortlist_uncertainty_reasons"] == ["raw_required_bullet_not_represented"]
     assert [clause["source_wording"] for clause in admitted[0]["coverage"]["states"]] == ["SQL"]
+
+
+@pytest.mark.parametrize("retry_raises", [False, True])
+def test_requirement_aware_cancellation_in_reassessment_does_not_publish(monkeypatch, retry_raises) -> None:
+    cancelled = False
+    calls: list[str] = []
+    writes: list[object] = []
+    state: dict = {}
+    monkeypatch.setattr(
+        pipeline_stage_runner,
+        "build_evidence_projection",
+        lambda profile: {"items": [], "fingerprint": "projection-cancel-retry"},
+    )
+
+    def retrieve(_profile, job, *_args, **_kwargs):
+        nonlocal cancelled
+        calls.append(job["job_url"])
+        if len(calls) <= 2:
+            raise TimeoutError("retryable initial retrieval")
+        cancelled = True
+        if retry_raises:
+            raise TimeoutError("retrieval errored as cancellation arrived")
+        return {"assessment_candidates": []}
+
+    monkeypatch.setattr(pipeline_stage_runner, "retrieve_evidence_bundle", retrieve)
+    with pytest.raises(RuntimeError, match="Cancelled during evidence retrieval"):
+        pipeline_stage_runner._execute_requirement_aware_shortlist_stage(
+            run_id="run-cancel-retry",
+            state=state,
+            profile={"revision": "profile"},
+            passed_jobs=[
+                {"job_url": f"https://example.test/{n}", "required_skills": ["Python"]}
+                for n in (1, 2)
+            ],
+            config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}},
+            reporter=None,
+            pipeline_store=type("Store", (), {"store_shortlist_admission_ledger": lambda *args: writes.append(args)})(),
+            set_span_attributes=lambda attributes: None,
+            cancellation_check=lambda: cancelled,
+        )
+
+    assert calls == ["https://example.test/1", "https://example.test/2", "https://example.test/1"]
+    assert writes == []
+    assert "shortlist" not in state
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Used SQL for 3 years", "S"),
+        ("Used SQL for 3 months", "P"),
+        ("Used SQL for reporting. Managed projects for 3 years.", "P"),
+    ],
+)
+def test_stage_shortlist_assesses_group_duration_against_attributable_fragments(monkeypatch, text, expected) -> None:
+    def clause(occurrence_id, **attrs):
+        return {
+            "clause_id": occurrence_id, "occurrence_id": occurrence_id, "value": occurrence_id,
+            "clause_type": "required_skill", "required": True, "source_grounding": "verified",
+            "source_spans": [{"source_field": "description", "text": occurrence_id}], **attrs,
+        }
+
+    job = {
+        "job_url": "https://example.test/qualified-group",
+        "mandatory_clauses": [
+            clause("SQL or Python", compound_operator="OR", child_occurrence_ids=["SQL", "Python"],
+                   qualifiers={"duration": {"months": 24, "comparator": "gte"}}),
+            clause("SQL", compound_child=True), clause("Python", compound_child=True),
+        ],
+    }
+    evidence = {
+        "evidence_id": "sql-evidence", "text": text, "skills": ["SQL"], "source_section": "experience",
+        "requirement_assessments": {"SQL": {
+            "canonical_match": True, "qualified_support": True, "qualifier_status": "verified",
+        }},
+    }
+    monkeypatch.setattr(pipeline_stage_runner, "retrieve_evidence_bundle",
+                        lambda *args, **kwargs: {"assessment_candidates": [evidence]})
+    admitted, *_ = pipeline_stage_runner._execute_requirement_aware_shortlist_stage(
+        run_id="run-group",
+        state={},
+        profile={"revision": "profile"},
+        passed_jobs=[job],
+        config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}},
+        reporter=None,
+        pipeline_store=object(),
+        set_span_attributes=lambda attributes: None,
+    )
+    parent = admitted[0]["coverage"]["states"][0]
+    assert parent["occurrence_id"] == "SQL or Python"
+    assert parent["state"] == expected
+
+
+def test_stage_shortlist_combines_parts_from_distinct_attributable_records(monkeypatch) -> None:
+    def clause(occurrence_id, **attrs):
+        return {
+            "clause_id": occurrence_id, "occurrence_id": occurrence_id, "value": occurrence_id,
+            "clause_type": "required_skill", "required": True, "source_grounding": "verified",
+            "source_spans": [{"source_field": "description", "text": occurrence_id}], **attrs,
+        }
+
+    job = {
+        "job_url": "https://example.test/parts-group",
+        "mandatory_clauses": [
+            clause("SQL or Python", compound_operator="OR", child_occurrence_ids=["SQL", "Python"],
+                   qualifiers={"duration": {"months": 24, "comparator": "gte"},
+                               "required_parts": ["ingestion", "testing"]}),
+            clause("SQL", compound_child=True), clause("Python", compound_child=True),
+        ],
+    }
+    evidence = [
+        {
+            "evidence_id": part, "text": f"Used SQL for 3 years on {part}.", "skills": ["SQL"],
+            "source_section": "experience", "requirement_assessments": {"SQL": {
+                "canonical_match": True, "qualified_support": True, "qualifier_status": "verified",
+                "supports_parts": [part],
+            }},
+        }
+        for part in ("ingestion", "testing")
+    ]
+    monkeypatch.setattr(pipeline_stage_runner, "retrieve_evidence_bundle",
+                        lambda *args, **kwargs: {"assessment_candidates": evidence})
+    admitted, *_ = pipeline_stage_runner._execute_requirement_aware_shortlist_stage(
+        run_id="run-group-parts", state={}, profile={"revision": "profile"},
+        passed_jobs=[job], config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}},
+        reporter=None, pipeline_store=object(), set_span_attributes=lambda attributes: None,
+    )
+    parent = admitted[0]["coverage"]["states"][0]
+    assert parent["state"] == "S"
+    assert parent["evidence_ids"] == ["ingestion", "testing"]
+
+
+@pytest.mark.parametrize(
+    ("operator", "qualified_support", "sql_support", "expected"),
+    [
+        ("AND", True, "supported", "S"), ("OR", True, "supported", "P"),
+        ("AND", False, "partial", "S"), ("OR", False, "partial", "P"),
+        ("AND", False, "transferable", "P"), ("AND", False, "unverified", "P"),
+        ("AND", False, "mixed_transferable", "P"),
+    ],
+)
+def test_stage_shortlist_combines_parts_across_qualified_and_leaves_only(
+    monkeypatch, operator, qualified_support, sql_support, expected,
+) -> None:
+    def clause(occurrence_id, **attrs):
+        return {
+            "clause_id": occurrence_id, "occurrence_id": occurrence_id, "value": occurrence_id,
+            "clause_type": "required_skill", "required": True, "source_grounding": "verified",
+            "source_spans": [{"source_field": "description", "text": occurrence_id}], **attrs,
+        }
+
+    job = {
+        "job_url": "https://example.test/parts-multiple-leaves",
+        "mandatory_clauses": [
+            clause("group", compound_operator=operator, child_occurrence_ids=["SQL", "Python"],
+                   qualifiers={"duration": {"months": 24, "comparator": "gte"},
+                               "required_parts": ["ingestion", "testing"]}),
+            clause("SQL", compound_child=True), clause("Python", compound_child=True),
+        ],
+    }
+
+    def retrieve(*args, **kwargs):
+        return {"assessment_candidates": [
+            {
+                "evidence_id": part, "text": f"Used {skill} for 3 years on {part}.", "skills": [skill],
+                "source_section": "experience", "requirement_assessments": {skill: {
+                    "canonical_match": True, "qualified_support": qualified_support, "qualifier_status": "verified",
+                    "support_status": sql_support if skill == "SQL" and sql_support != "mixed_transferable" else "partial",
+                    "selected_support": "transferable" if skill == "SQL" and sql_support == "mixed_transferable" else "",
+                    "supports_parts": [part],
+                }},
+            }
+            for skill, part in (("SQL", "ingestion"), ("Python", "testing"))
+        ]}
+
+    monkeypatch.setattr(pipeline_stage_runner, "retrieve_evidence_bundle", retrieve)
+    admitted, *_ = pipeline_stage_runner._execute_requirement_aware_shortlist_stage(
+        run_id="run-parts-branches", state={}, profile={"revision": "profile"},
+        passed_jobs=[job], config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}},
+        reporter=None, pipeline_store=object(), set_span_attributes=lambda attributes: None,
+    )
+    coverage = admitted[0]["coverage"]
+    assert coverage["states"][0]["state"] == expected
+    assert {row["state"] for row in coverage["compound_diagnostics"]} == {"S" if qualified_support else "P"}
