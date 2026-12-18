@@ -1504,3 +1504,17 @@ def test_benchmark_subprocess_streams_progress_before_exit_with_valid_json_stdou
     assert report["shortlisting_active_path"]["conditions"]["provider_available_warm"]["cache_reuse"]["candidate_embedding_reused"] > 0
     assert output_file.exists()
     assert json.loads(output_file.read_text(encoding="utf-8"))["schema_version"] == report["schema_version"]
+
+
+def test_missing_embedding_sdk_is_classified_as_backend_configuration_failure(monkeypatch):
+    def missing_sdk(*args, **kwargs):
+        raise ImportError("Gemini SDK is unavailable")
+
+    monkeypatch.setattr("fitcv.embeddings._count_gemini_input_tokens", missing_sdk)
+    result = generate_embedding_with_metadata(
+        "requirement evidence",
+        {"evidence_retrieval": {"semantic_alignment": {"embedding_backend": "google_gemini"}}},
+    )
+    assert result["available"] is False
+    assert result["failure_reason"] == "configuration_error"
+    assert result["failure_scope"] == "backend"
