@@ -4096,3 +4096,146 @@ def test_missing_job_query_does_not_report_embedding_fallback(monkeypatch):
     assert alignment["semantic_methods"][evidence_module.REQUIRED_SKILL_SUPPORT_CHANNEL] == (
         evidence_module.SEMANTIC_METHOD_DISABLED
     )
+
+
+def test_embedding_cache_promotion_respects_run_limit_and_returns_an_isolated_vector(monkeypatch):
+    cfg = {"embedding_backend": "sentence_transformers", "embedding_dimension": 1}
+    contract = evidence_module.build_embedding_contract_fingerprint(cfg, configured_model="fake")["fingerprint"]
+    monkeypatch.setattr(evidence_module, "_CANDIDATE_EMBEDDING_CACHE", evidence_module.OrderedDict())
+    monkeypatch.setattr(evidence_module, "_SEMANTIC_RUNTIME_EMBEDDING_CACHE_MAX", 2)
+    calls = []
+
+    def provider(text, _config, model_name=None):
+        calls.append(text)
+        return {"embedding": [1.0], "backend_id": "sentence_transformers", "contract_fingerprint": contract}
+
+    monkeypatch.setattr(evidence_module, "generate_embedding_with_metadata", provider)
+    original_run = evidence_module._semantic_runtime_state()
+    new_run = evidence_module._semantic_runtime_state()
+
+    def lookup(text, run):
+        return evidence_module._embed_text_cached(
+            text, config=cfg, model_name="fake", runtime_state=run, cache_namespace="candidate",
+        )
+
+    for text in ("one", "two", "three"):
+        lookup(text, original_run)[0] = 9.0
+    for text in ("one", "two", "three"):
+        vector = lookup(text, new_run)
+        assert vector == [1.0]
+        vector[0] = 8.0
+    assert lookup("three", new_run) == [1.0]
+    assert len(new_run["embedding_cache"]) == 2
+    assert new_run["candidate_embedding_reused_count"] == 4
+    assert calls == ["one", "two", "three"]
+
+
+def test_retrieval_memoizes_prepared_embedding_requests_without_leaking_query_instructions(monkeypatch):
+    monkeypatch.setattr(evidence_module, "_CANDIDATE_EMBEDDING_CACHE", evidence_module.OrderedDict())
+    profile = _cached_evidence_profile(*[
+        _cached_evidence_item(f"ev-{idx}", ["SQL"], f"SQL reporting {idx}")
+        for idx in range(3)
+    ])
+    contract_inputs = []
+    original = evidence_module._prepare_evidence_embedding_request
+
+    def prepare(text, config, model_name, role):
+        if role == "query":
+            contract_inputs.append(text)
+        return original(text, config, model_name, role)
+
+    def embed(text, config, model_name=None):
+        contract = evidence_module.build_embedding_contract_fingerprint(config, configured_model=model_name)
+        return {
+            "embedding": [1.0],
+            "backend_id": "sentence_transformers",
+            "contract_fingerprint": contract["fingerprint"],
+        }
+
+    monkeypatch.setattr(evidence_module, "_prepare_evidence_embedding_request", prepare)
+    monkeypatch.setattr(evidence_module, "generate_embedding_with_metadata", embed)
+    runtime = evidence_module._semantic_runtime_state()
+    for instruction in ("first", "second"):
+        cfg = {"evidence_retrieval": {"semantic_alignment": {
+            "enabled": True, "embedding_backend": "sentence_transformers",
+            "embedding_dimension": 1, "query_instruction": instruction, "model": "fake",
+        }}}
+        b = retrieve_evidence_bundle(
+            profile, {"required_skills": ["SQL"]}, top_k=2, config=cfg, runtime_state=runtime,
+        )
+        assert b["semantic_alignment"]["enabled"]
+    assert contract_inputs == ["sql", "sql"]
+    assert runtime["job_embedding_fresh_count"] == 2
+    assert runtime["job_embedding_reused_count"] >= 4
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_shared_embedding_validates_once_and_preserves_each_callers_result(monkeypatch, valid):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    started = Event()
+    waiting = Event()
+    release = Event()
+    provider_calls = []
+    validations = []
+    config = {"embedding_backend": "sentence_transformers", "embedding_dimension": 2}
+    contract = evidence_module.build_embedding_contract_fingerprint(config, configured_model="fake")["fingerprint"]
+    validate = evidence_module.validate_embedding_vector
+
+    class ObservedFuture(evidence_module.Future):
+        def result(self, *args, **kwargs):
+            waiting.set()
+            return super().result(*args, **kwargs)
+
+    def fake_provider(text, _config, model_name=None):
+        provider_calls.append(text)
+        started.set()
+        assert release.wait(5)
+        return {
+            "embedding": [1.0, 0.0] if valid else None,
+            "backend_id": "sentence_transformers",
+            "contract_fingerprint": contract,
+            "failure_scope": "input",
+            "failure_reason": "input_exceeds_token_limit",
+            "input_diagnostics": {"removed_summary_sections": ["tools"]},
+        }
+
+    def count_validation(vector, **kwargs):
+        validations.append(vector)
+        return validate(vector, **kwargs)
+
+    monkeypatch.setattr(evidence_module, "Future", ObservedFuture)
+    monkeypatch.setattr(evidence_module, "generate_embedding_with_metadata", fake_provider)
+    monkeypatch.setattr(evidence_module, "validate_embedding_vector", count_validation)
+    states = [evidence_module._semantic_runtime_state(), evidence_module._semantic_runtime_state()]
+
+    def request(state):
+        return evidence_module._embed_text_cached(
+            "shared job", config=config, model_name="fake", runtime_state=state, cache_namespace="job",
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(request, states[0])
+        try:
+            assert started.wait(5)
+            second = pool.submit(request, states[1])
+            assert waiting.wait(5)
+        finally:
+            release.set()
+        first_result, second_result = first.result(timeout=5), second.result(timeout=5)
+
+    assert len(provider_calls) == len(validations) == 1
+    assert first_result == second_result == ([1.0, 0.0] if valid else [])
+    if valid:
+        first_result[0] = 9.0
+        assert second_result == [1.0, 0.0]
+        assert request(states[0]) == [1.0, 0.0]
+    else:
+        for state in states:
+            assert state["semantic_input_rejection_count"] == 1
+            assert state["semantic_input_diagnostics"] == [{"removed_summary_sections": ["tools"]}]
+            assert request(state) == []
+        states[0]["semantic_input_diagnostics"][0]["removed_summary_sections"].append("local")
+        assert states[1]["semantic_input_diagnostics"][0] == {"removed_summary_sections": ["tools"]}
+        assert len(provider_calls) == 1

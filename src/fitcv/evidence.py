@@ -41,7 +41,8 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from types import MappingProxyType
+from typing import Any, Callable, Mapping
 
 from fitcv.candidate import (
     converge_candidate_profile_for_runtime,
@@ -70,7 +71,6 @@ from fitcv.embeddings import (
     build_embedding_request_identity,
     generate_embedding_with_metadata,
     get_embedding_backend,
-    get_embedding_dimension,
     prepare_embedding_request_text,
     validate_embedding_vector,
 )
@@ -174,9 +174,9 @@ DEFAULT_HIGHLIGHTS_PER_PROJECT = 2
 DEFAULT_STACK_LINES_PER_PROJECT = 2
 _CANDIDATE_EMBEDDING_CACHE_MAX = 512
 _SEMANTIC_RUNTIME_EMBEDDING_CACHE_MAX = 512
-_CANDIDATE_EMBEDDING_CACHE: OrderedDict[str, list[float]] = OrderedDict()
+_CANDIDATE_EMBEDDING_CACHE: OrderedDict[str, "_CachedEvidenceEmbedding"] = OrderedDict()
 _CANDIDATE_EMBEDDING_CACHE_LOCK = threading.Lock()
-_INFLIGHT_EMBEDDINGS: dict[str, Future[dict[str, Any]]] = {}
+_INFLIGHT_EMBEDDINGS: dict[str, Future["_EvidenceEmbeddingOutcome"]] = {}
 _INFLIGHT_EMBEDDINGS_LOCK = threading.Lock()
 _STOPWORDS = {
     "a",
@@ -1157,6 +1157,61 @@ def _semantic_methods(
     }
 
 
+@dataclass(frozen=True, slots=True)
+class _CachedEvidenceEmbedding:
+    vector: tuple[float, ...]
+    contract_fingerprint: str
+
+
+@dataclass(frozen=True, slots=True)
+class _EvidenceEmbeddingOutcome:
+    vector: tuple[float, ...] | None
+    metadata: Mapping[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class _EvidenceEmbeddingRequest:
+    key: str
+    prepared_text: str
+    contract_fingerprint: str
+    expected_dimension: int
+
+
+def _remember_lru(cache: OrderedDict[Any, Any], key: Any, value: Any, limit: int) -> None:
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > limit:
+        cache.popitem(last=False)
+
+
+def _prepare_evidence_embedding_request(
+    text: str, config: dict[str, Any], model_name: str, role: str
+) -> _EvidenceEmbeddingRequest | None:
+    backend = get_embedding_backend(config)
+    if backend not in SEMANTIC_EMBEDDING_BACKENDS:
+        return None
+    prepared_text = prepare_embedding_request_text(text, {**config, "_embedding_request_role": role})
+    contract = build_embedding_contract_fingerprint(config, configured_model=model_name, backend=backend)
+    return _EvidenceEmbeddingRequest(
+        key=build_embedding_request_identity(config, prepared_text, role=role, model_name=model_name),
+        prepared_text=prepared_text,
+        contract_fingerprint=str(contract["fingerprint"]),
+        expected_dimension=int(contract["payload"]["embedding_dimension"]),
+    )
+
+
+def _compatible_evidence_embedding(
+    cached: Any, request: _EvidenceEmbeddingRequest,
+) -> _CachedEvidenceEmbedding | None:
+    if (
+        isinstance(cached, _CachedEvidenceEmbedding)
+        and cached.contract_fingerprint == request.contract_fingerprint
+        and len(cached.vector) == request.expected_dimension
+    ):
+        return cached
+    return None
+
+
 def _embed_text_cached(
     text: str,
     *,
@@ -1168,64 +1223,36 @@ def _embed_text_cached(
     normalized_text = " ".join(str(text).split()).strip()
     if not normalized_text:
         return []
-    if get_embedding_backend(config) not in SEMANTIC_EMBEDDING_BACKENDS:
-        return []
     run_state = _semantic_run_state(runtime_state)
     role = "document" if cache_namespace == "candidate" else "query"
-    request_config = {**config, "_embedding_request_role": role}
-    requested_text = prepare_embedding_request_text(normalized_text, request_config)
-    # Input normalization and role instructions are deterministic before provider
-    # validation. This lets a compatible cached vector short-circuit remote token
-    # counting; cache misses still pass through prepare_embedding_input inside
-    # generate_embedding_with_metadata before any provider embedding request.
-    prepared_text = requested_text
-    semantic = (normalize_embedding_config(config).get("evidence_retrieval") or {}).get("semantic_alignment") or {}
-    contract = build_embedding_contract_fingerprint(config, configured_model=model_name)
-    contract_fingerprint = str(contract["fingerprint"])
-    cache_key = build_embedding_request_identity(config, prepared_text, role=role, model_name=model_name)
-    expected_dimension = get_embedding_dimension(config)
-    embedding_cache = run_state["embedding_cache"]
-    cached = embedding_cache.get(cache_key)
-    if isinstance(cached, dict):
-        cached_backend_id = str(cached.get("backend_id") or "")
-        cached_vector = cached.get("embedding")
+    # This identity cache exists only within one retrieval call, whose config
+    # is fixed; the vector caches still use the full cross-run request identity.
+    requests = runtime_state.get("_embedding_requests")
+    request_key = (role, model_name, normalized_text)
+    request = requests.get(request_key) if requests is not None else None
+    if request is None:
+        request = _prepare_evidence_embedding_request(normalized_text, config, model_name, role)
+        if request is None:
+            return []
+        if requests is not None:
+            _remember_lru(requests, request_key, request, _SEMANTIC_RUNTIME_EMBEDDING_CACHE_MAX)
     else:
-        cached_backend_id = ""
-        cached_vector = None
-    validated_cached = validate_embedding_vector(cached_vector, expected_dimension=expected_dimension)
-    if (
-        cached_backend_id in SEMANTIC_EMBEDDING_BACKENDS
-        and str(cached.get("contract_fingerprint") or "") == contract_fingerprint
-        and validated_cached is not None
-    ):
-        if isinstance(embedding_cache, OrderedDict):
-            embedding_cache.move_to_end(cache_key)
-        if cache_namespace == "candidate":
-            _increment_semantic_count(runtime_state, "candidate_embedding_reused_count")
-        elif cache_namespace == "job":
-            _increment_semantic_count(runtime_state, "job_embedding_reused_count")
-        return validated_cached
+        requests.move_to_end(request_key)
+    cache_key = request.key
+    embedding_cache = run_state["embedding_cache"]
+    cached = _compatible_evidence_embedding(embedding_cache.get(cache_key), request)
     if cached is not None:
-        embedding_cache.pop(cache_key, None)
-    if cache_namespace == "candidate":
+        embedding_cache.move_to_end(cache_key)
+    elif cache_namespace == "candidate":
         with _CANDIDATE_EMBEDDING_CACHE_LOCK:
-            cached = _CANDIDATE_EMBEDDING_CACHE.get(cache_key)
+            cached = _compatible_evidence_embedding(_CANDIDATE_EMBEDDING_CACHE.get(cache_key), request)
             if cached is not None:
                 _CANDIDATE_EMBEDDING_CACHE.move_to_end(cache_key)
-        cached_vector = (
-            validate_embedding_vector(cached.get("embedding"), expected_dimension=expected_dimension)
-            if isinstance(cached, dict)
-            and str(cached.get("backend_id") or "") in SEMANTIC_EMBEDDING_BACKENDS
-            and str(cached.get("contract_fingerprint") or "") == contract_fingerprint
-            else None
-        )
-        if cached_vector is not None:
-            embedding_cache[cache_key] = dict(cached)
-            _increment_semantic_count(runtime_state, "candidate_embedding_reused_count")
-            return list(cached_vector)
-        if isinstance(cached, dict):
-            with _CANDIDATE_EMBEDDING_CACHE_LOCK:
-                _CANDIDATE_EMBEDDING_CACHE.pop(cache_key, None)
+        if cached is not None:
+            _remember_lru(embedding_cache, cache_key, cached, _SEMANTIC_RUNTIME_EMBEDDING_CACHE_MAX)
+    if cached is not None:
+        _increment_semantic_count(runtime_state, f"{cache_namespace}_embedding_reused_count")
+        return list(cached.vector)
 
     rejected = run_state.get("deterministic_input_rejections", {}).get(cache_key)
     if isinstance(rejected, dict):
@@ -1234,13 +1261,14 @@ def _embed_text_cached(
             rejections.move_to_end(cache_key)
         _increment_semantic_count(runtime_state, "semantic_input_rejection_count")
         diagnostics = runtime_state.setdefault("semantic_input_diagnostics", [])
-        diagnostics.append(dict(rejected.get("input_diagnostics") or {}))
+        diagnostics.append(copy.deepcopy(rejected.get("input_diagnostics") or {}))
         del diagnostics[:-20]
         return []
     if run_state.get("semantic_backend_failed"):
         runtime_state["semantic_refreshable_failure"] = bool(run_state.get("semantic_refreshable_failure"))
         return []
 
+    semantic = (normalize_embedding_config(config).get("evidence_retrieval") or {}).get("semantic_alignment") or {}
     owner = False
     with _INFLIGHT_EMBEDDINGS_LOCK:
         in_flight = _INFLIGHT_EMBEDDINGS.get(cache_key)
@@ -1256,8 +1284,15 @@ def _embed_text_cached(
                 "_embedding_instruction_applied": True,
             }
             with shortlist_embedding_activity(request_config):
-                embedding_result = generate_embedding_with_metadata(prepared_text, request_config, model_name=model_name)
-            in_flight.set_result(dict(embedding_result))
+                embedding_result = generate_embedding_with_metadata(request.prepared_text, request_config, model_name=model_name)
+            diagnostics = dict(embedding_result)
+            vector = validate_embedding_vector(
+                diagnostics.pop("embedding", None), expected_dimension=request.expected_dimension,
+            )
+            outcome = _EvidenceEmbeddingOutcome(
+                tuple(vector) if vector is not None else None, MappingProxyType(diagnostics),
+            )
+            in_flight.set_result(outcome)
         except BaseException as exc:
             in_flight.set_exception(exc)
             raise
@@ -1286,10 +1321,11 @@ def _embed_text_cached(
                 ) + 1
                 return []
             try:
-                embedding_result = in_flight.result(timeout=min(0.1, remaining))
+                outcome = in_flight.result(timeout=min(0.1, remaining))
                 break
             except FutureTimeoutError:
                 continue
+    embedding_result = outcome.metadata
     actual_backend_id = str(embedding_result.get("backend_id") or "")
     runtime_state["semantic_backend_id"] = actual_backend_id
     metadata = {
@@ -1309,12 +1345,9 @@ def _embed_text_cached(
     input_diagnostics = embedding_result.get("input_diagnostics")
     if isinstance(input_diagnostics, dict) and input_diagnostics.get("truncated"):
         diagnostics = runtime_state.setdefault("semantic_input_diagnostics", [])
-        diagnostics.append(dict(input_diagnostics))
+        diagnostics.append(copy.deepcopy(input_diagnostics))
         del diagnostics[:-20]
-    vector = validate_embedding_vector(
-        embedding_result.get("embedding"),
-        expected_dimension=expected_dimension,
-    )
+    vector = outcome.vector
     if vector is None:
         failure_scope = str(embedding_result.get("failure_scope") or "item")
         if failure_scope in {"backend", "request"}:
@@ -1337,13 +1370,13 @@ def _embed_text_cached(
         elif failure_scope == "input":
             _increment_semantic_count(runtime_state, "semantic_input_rejection_count")
             input_diagnostics = runtime_state.setdefault("semantic_input_diagnostics", [])
-            input_diagnostics.append(dict(embedding_result.get("input_diagnostics") or {}))
+            input_diagnostics.append(copy.deepcopy(embedding_result.get("input_diagnostics") or {}))
             del input_diagnostics[:-20]
             if embedding_result.get("failure_reason") == "input_exceeds_token_limit":
                 rejections = run_state.setdefault("deterministic_input_rejections", OrderedDict())
                 rejections[cache_key] = {
                     "failure_reason": "input_exceeds_token_limit",
-                    "input_diagnostics": dict(embedding_result.get("input_diagnostics") or {}),
+                    "input_diagnostics": copy.deepcopy(embedding_result.get("input_diagnostics") or {}),
                 }
                 if isinstance(rejections, OrderedDict):
                     rejections.move_to_end(cache_key)
@@ -1356,25 +1389,16 @@ def _embed_text_cached(
         run_state["semantic_backend_failed"] = True
         runtime_state["semantic_backend_failed"] = True
         return []
-    cache_record = {
-        "embedding": vector,
-        "backend_id": actual_backend_id,
-        "contract_fingerprint": str(embedding_result.get("contract_fingerprint") or ""),
-    }
-    embedding_cache[cache_key] = cache_record
-    if isinstance(embedding_cache, OrderedDict):
-        embedding_cache.move_to_end(cache_key)
-        while len(embedding_cache) > _SEMANTIC_RUNTIME_EMBEDDING_CACHE_MAX:
-            embedding_cache.popitem(last=False)
-    if cache_namespace == "candidate":
-        with _CANDIDATE_EMBEDDING_CACHE_LOCK:
-            _CANDIDATE_EMBEDDING_CACHE[cache_key] = dict(cache_record)
-            _CANDIDATE_EMBEDDING_CACHE.move_to_end(cache_key)
-            while len(_CANDIDATE_EMBEDDING_CACHE) > _CANDIDATE_EMBEDDING_CACHE_MAX:
-                _CANDIDATE_EMBEDDING_CACHE.popitem(last=False)
-        _increment_semantic_count(runtime_state, "candidate_embedding_fresh_count")
-    elif cache_namespace == "job":
-        _increment_semantic_count(runtime_state, "job_embedding_fresh_count")
+    response_contract = str(embedding_result.get("contract_fingerprint") or "")
+    if response_contract == request.contract_fingerprint:
+        # Validate once at the provider boundary. Both process-local caches
+        # share immutable storage; callers continue to receive their own list.
+        record = _CachedEvidenceEmbedding(vector, response_contract)
+        _remember_lru(embedding_cache, cache_key, record, _SEMANTIC_RUNTIME_EMBEDDING_CACHE_MAX)
+        if cache_namespace == "candidate":
+            with _CANDIDATE_EMBEDDING_CACHE_LOCK:
+                _remember_lru(_CANDIDATE_EMBEDDING_CACHE, cache_key, record, _CANDIDATE_EMBEDDING_CACHE_MAX)
+    _increment_semantic_count(runtime_state, f"{cache_namespace}_embedding_fresh_count")
     return list(vector)
 
 
@@ -4436,6 +4460,8 @@ def retrieve_evidence_bundle(
         semantic_disabled_reason = "non_semantic_embedding_backend"
     run_state = runtime_state if runtime_state is not None else _semantic_runtime_state()
     runtime_state = _semantic_job_runtime_state(run_state)
+    runtime_state["_embedding_requests"] = OrderedDict()
+
     def _build_channel_pools() -> dict[str, list[dict[str, Any]]]:
         return {
             channel: _select_channel_candidates(
