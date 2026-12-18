@@ -35,6 +35,7 @@ from fitcv.embeddings import (
     build_job_summary_signature_payload,
     build_job_summary_signature_record,
     build_job_summary_text,
+    _count_gemini_input_tokens,
     _get_gemini_client,
     generate_embedding,
     generate_embedding_with_metadata,
@@ -522,7 +523,10 @@ def test_local_input_preparation_uses_cached_model_tokenizer_limit(monkeypatch: 
     assert over_limit["failure_reason"] == "input_exceeds_token_limit"
 
 
-def test_embedding_request_retries_transient_provider_error_within_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("error", [ConnectionError("temporarily unavailable"), TimeoutError("transport timeout")])
+def test_embedding_request_retries_transient_provider_error_within_budget(
+    monkeypatch: pytest.MonkeyPatch, error: Exception,
+) -> None:
     calls = 0
     config = {
         "embedding_backend": GEMINI_EMBEDDING_BACKEND,
@@ -541,7 +545,7 @@ def test_embedding_request_retries_transient_provider_error_within_budget(monkey
         nonlocal calls
         calls += 1
         if calls == 1:
-            raise ConnectionError("temporarily unavailable")
+            raise error
         return [1.0, 0.0]
 
     monkeypatch.setattr("fitcv.embeddings._gemini_embedding", transient_once)
@@ -693,11 +697,11 @@ def test_gemini_client_uses_finite_transport_timeout(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(genai, "Client", lambda **kwargs: calls.append(kwargs) or object())
     _get_gemini_client.cache_clear()
     try:
-        _get_gemini_client("test-key", 3750)
+        _get_gemini_client("test-key")
     finally:
         _get_gemini_client.cache_clear()
 
-    assert calls[0]["http_options"].timeout == 3750
+    assert calls[0]["http_options"].timeout == 20_000
 
 
 def test_timed_out_provider_releases_bounded_executor_capacity(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -984,11 +988,11 @@ class TestGeminiEmbedding:
 
         assert result["backend_id"] == GEMINI_EMBEDDING_BACKEND
         assert len(result["embedding"]) == GEMINI_EMBEDDING_DIMENSION
-        assert calls == [{
-            "model": GEMINI_EMBEDDING_MODEL,
-            "contents": "semantic text",
-            "config": {"output_dimensionality": GEMINI_EMBEDDING_DIMENSION},
-        }]
+        assert len(calls) == 1
+        assert calls[0]["model"] == GEMINI_EMBEDDING_MODEL
+        assert calls[0]["contents"] == "semantic text"
+        assert calls[0]["config"]["output_dimensionality"] == GEMINI_EMBEDDING_DIMENSION
+        assert 0 < calls[0]["config"]["http_options"]["timeout"] <= 20_000
 
     def test_missing_api_key_falls_back_or_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv("GEMINI_API_KEY", raising=False)
@@ -1518,3 +1522,92 @@ def test_missing_embedding_sdk_is_classified_as_backend_configuration_failure(mo
     assert result["available"] is False
     assert result["failure_reason"] == "configuration_error"
     assert result["failure_scope"] == "backend"
+
+
+def test_transport_timeout_is_propagated_without_spinning():
+    import time
+    from fitcv import embeddings
+
+    error = TimeoutError("provider transport timeout")
+
+    def provider():
+        raise error
+
+    before = time.monotonic()
+    with pytest.raises(TimeoutError) as caught:
+        embeddings._run_bounded_embedding_call(provider, deadline=before + 0.3, cancellation_signal=None)
+    assert caught.value is error
+
+
+def test_gemini_transport_budget_shrinks_after_token_count(monkeypatch):
+    import time
+    from fitcv import embeddings
+
+    budgets = []
+
+    def count(_text, _model, *, timeout_ms):
+        budgets.append(timeout_ms)
+        time.sleep(0.06)
+        return 2
+
+    def embed(_text, _model, _dimension, *, task_type, timeout_ms):
+        budgets.append(timeout_ms)
+        return [1.0, 0.0]
+
+    monkeypatch.setattr(embeddings, "_count_gemini_input_tokens", count)
+    monkeypatch.setattr(embeddings, "_gemini_embedding", embed)
+    result = embeddings.generate_embedding_with_metadata("SQL", {
+        "embedding_backend": "google_gemini",
+        "embedding_dimension": 2,
+        "evidence_retrieval": {"semantic_alignment": {"request_timeout_seconds": 2}},
+    })
+    assert result["available"]
+    assert len(budgets) == 2
+    assert 0 < budgets[1] < budgets[0] <= 2000
+
+
+def test_gemini_request_timeouts_reach_sdk_transport(monkeypatch):
+    import httpx
+    from google import genai
+    from google.genai import types
+    from fitcv import embeddings
+
+    budgets = []
+
+    def fixture_response(request):
+        budgets.append(request.extensions["timeout"]["read"])
+        if request.url.path.endswith(":countTokens"):
+            return httpx.Response(200, json={"totalTokens": 3})
+        return httpx.Response(200, json={"embeddings": [{"values": [1.0, 0.0]}]})
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    with httpx.Client(transport=httpx.MockTransport(fixture_response)) as transport:
+        with genai.Client(api_key="test-key", http_options=types.HttpOptions(httpx_client=transport)) as sdk:
+            monkeypatch.setattr(embeddings, "_get_gemini_client", lambda _key: sdk)
+            assert _count_gemini_input_tokens("fixture", GEMINI_EMBEDDING_MODEL, timeout_ms=1700) == 3
+            assert embeddings._gemini_embedding("fixture", GEMINI_EMBEDDING_MODEL, 2, timeout_ms=900) == [1.0, 0.0]
+    assert budgets == [1.7, 0.9]
+
+
+def test_cancelled_request_does_not_dispatch_after_claiming_capacity(monkeypatch):
+    import time
+    from threading import Event
+    from fitcv import embeddings
+
+    cancelled = Event()
+    released = []
+
+    def acquire(*, timeout):
+        cancelled.set()
+        return True
+
+    monkeypatch.setattr(embeddings, "_EMBEDDING_CAPACITY", SimpleNamespace(
+        acquire=acquire, release=lambda: released.append(True),
+    ))
+    with pytest.raises(InterruptedError):
+        embeddings._run_bounded_embedding_call(
+            lambda: pytest.fail("cancelled request dispatched"),
+            deadline=time.monotonic() + 1,
+            cancellation_signal=cancelled,
+        )
+    assert released == [True]
