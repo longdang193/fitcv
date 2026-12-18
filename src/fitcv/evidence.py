@@ -41,7 +41,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from fitcv.candidate import (
     converge_candidate_profile_for_runtime,
@@ -1802,6 +1802,7 @@ def select_ranking_evidence(
     limit: int | None = None,
     max_characters: int | None = None,
     semantic_policy: dict[str, Any] | None = None,
+    character_cost: Callable[[dict[str, Any]], int] | None = None,
 ) -> list[dict[str, Any]]:
     """Select bounded, deterministic, job-relevant complementary evidence from projected pool."""
     if (limit is not None and limit <= 0) or not evidence_pool:
@@ -1825,6 +1826,7 @@ def select_ranking_evidence(
     item_residual_scores: list[float] = []
     item_coverage_pairs: list[tuple[tuple[str, str], ...]] = []
     item_coverage_gains: list[float] = []
+    item_reviewed_pairs: list[frozenset[tuple[str, str]]] = []
     term_to_item_weights: dict[tuple[str, str], list[tuple[int, float]]] = {}
 
     for index, item in enumerate(evidence_pool):
@@ -1865,8 +1867,17 @@ def select_ranking_evidence(
             item_text = _evidence_search_text(item)
         item_tokens.append(frozenset(_tokenize(item_text)))
         item_character_costs.append(
-            max(240, len(item_text) + len(str(item.get("evidence_id") or "")) + 180)
+            character_cost(scored_item) if character_cost is not None
+            else max(240, len(item_text) + len(str(item.get("evidence_id") or "")) + 180)
         )
+        assessments = item.get("requirement_assessments") or {}
+        item_reviewed_pairs.append(frozenset(
+            (str(occurrence), "conflict" if assessment.get("contradiction") else "support")
+            for occurrence, assessment in assessments.items()
+            if isinstance(assessment, dict)
+            and assessment.get("category") in {"required", "mandatory"}
+            and (assessment.get("coverage_state") == "S" or assessment.get("contradiction"))
+        ) if isinstance(assessments, dict) else frozenset())
 
         item_section = str(scored_item.get("source_section") or "")
         item_sections.append(item_section)
@@ -1897,6 +1908,7 @@ def select_ranking_evidence(
     first_idx = min(
         eligible,
         key=lambda idx: (
+            -len(item_reviewed_pairs[idx]),
             -len(list((scored[idx].get("channel_coverage") or {}).get("required") or [])),
             -len(list((scored[idx].get("channel_coverage") or {}).get("technology") or [])),
             -float(scored[idx].get("score") or 0.0),
@@ -1909,6 +1921,7 @@ def select_ranking_evidence(
     last_selected_idx = first_idx
 
     covered: set[tuple[str, str]] = set()
+    covered_reviewed: set[tuple[str, str]] = set()
     selected_parents: set[tuple[str, str]] = set()
     selected_sections: set[str] = set()
     max_overlaps = [0.0] * len(scored)
@@ -1921,6 +1934,7 @@ def select_ranking_evidence(
                 covered.add(pair)
                 for rem_idx, weight in term_to_item_weights.get(pair, ()):
                     item_coverage_gains[rem_idx] -= weight
+        covered_reviewed.update(item_reviewed_pairs[last_selected_idx])
         chosen_parent = item_parents[last_selected_idx]
         if chosen_parent[1].strip():
             selected_parents.add(chosen_parent)
@@ -1944,7 +1958,7 @@ def select_ranking_evidence(
                         max_overlaps[rem_idx] = overlap
 
         best_pos = 0
-        best_key: tuple[float, str] | None = None
+        best_key: tuple[int, float, str] | None = None
         for pos, rem_idx in enumerate(remaining):
             if budget is not None and selected_characters + item_character_costs[rem_idx] > budget:
                 continue
@@ -1960,7 +1974,11 @@ def select_ranking_evidence(
                 - 2.0 * max_overlaps[rem_idx]
                 + item_residual_scores[rem_idx]
             )
-            candidate_key = (-total_gain, item_evidence_ids[rem_idx])
+            candidate_key = (
+                -len(item_reviewed_pairs[rem_idx] - covered_reviewed),
+                -total_gain,
+                item_evidence_ids[rem_idx],
+            )
             if best_key is None or candidate_key < best_key:
                 best_key = candidate_key
                 best_pos = pos
@@ -3614,6 +3632,26 @@ def _duration_satisfies(required: dict[str, Any], evidence: dict[str, Any]) -> b
     return True
 
 
+def _explicit_shared_skill_duration(
+    text: str, skills: set[str], target: str,
+) -> str:
+    """Recover a duration only from the explicit "both X and Y ... for N years" form."""
+    if len(skills) != 2 or target not in skills:
+        return ""
+    left, right = sorted(re.escape(value) for value in skills)
+    match = re.search(
+        rf"\bboth\s+(?:{left}\s+and\s+{right}|{right}\s+and\s+{left})(?!\w)"
+        r"(?P<scope>[^,;.!?]*?\bfor\s+\d+(?:\.\d+)?\s*(?:\+\s*)?(?:years?|yrs?|months?)\b)",
+        text,
+        re.IGNORECASE,
+    )
+    if match is None or _parse_duration_qualifier(text[:match.start("scope")]):
+        return ""
+    if re.search(r"\b(?:only|whereas|while|but|respectively|and)\b", match["scope"], re.IGNORECASE):
+        return ""
+    return match.group(0)
+
+
 def _assess_requirement_support(
     item: dict[str, Any],
     descriptor: dict[str, Any],
@@ -3639,15 +3677,20 @@ def _assess_requirement_support(
     qualifiers = dict(descriptor.get("qualifiers") or {})
     fragments = _support_fragments(item, config)
     if qualifiers:
-        fragments = [
-            fragment
-            for fragment in fragments
-            if canonical_skill in {
-                canonicalize_skill(str(skill), config)
-                for skill in list(fragment.get("skills") or [])
-            }
-            and len(set(str(skill) for skill in list(fragment.get("skills") or []))) == 1
-        ]
+        scoped = []
+        for fragment in fragments:
+            skills = {canonicalize_skill(str(skill), config) for skill in fragment.get("skills") or []}
+            if canonical_skill not in skills:
+                continue
+            if len(skills) == 1:
+                scoped.append(fragment)
+            elif "duration" in qualifiers:
+                shared_text = _explicit_shared_skill_duration(
+                    str(fragment.get("text") or ""), skills, canonical_skill,
+                )
+                if shared_text and not _is_negated_term(str(fragment.get("text") or ""), canonical_skill):
+                    scoped.append({"text": shared_text, "skills": [canonical_skill]})
+        fragments = scoped
         if not fragments:
             return assessment
     else:

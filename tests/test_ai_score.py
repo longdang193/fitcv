@@ -492,7 +492,7 @@ def test_ranking_input_preserves_complementary_evidence_for_request_budgeting(mo
 
     monkeypatch.setattr(ai_score_module, "project_candidate_evidence", lambda _profile: pool)
 
-    def select(evidence_pool, _job, *, limit, max_characters=None, semantic_policy=None):
+    def select(evidence_pool, _job, *, limit, max_characters=None, semantic_policy=None, character_cost=None):
         observed["pool_count"] = len(evidence_pool)
         observed["limit"] = limit
         observed["max_characters"] = max_characters
