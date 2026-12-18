@@ -402,10 +402,10 @@ Examples:
   (or a job-specific request budget rejection) leave the configured final list short, ranking
   can score one additional wave of already-admitted jobs in shortlist order. That wave is
   bounded by the shortfall, the number of replaceable failures, 10% of the initial prefix
-  rounded up, and three jobs total. Normally, at least half the initial fresh attempts must
-  produce valid scores. If the sole fresh attempt is rejected locally for exceeding that
-  job's input budget or missing mandatory enrichment input, at most one replacement is
-  allowed, even with no reusable scores. Invalid provider output (including
+  rounded up, and three jobs total. Normally, at least half the initial provider attempts must
+  produce valid scores. Local rejections for request size or missing mandatory input do not
+  count against provider health. If every fresh job is rejected before contacting the
+  provider, at most one replacement is allowed as a probe, even with no reusable scores. Invalid provider output (including
   malformed JSON or a missing score) and provider failures cannot prove that the issue is
   isolated, so they do not qualify for this exception. Bundled shortlist and scoring caps are
   both 50, so there is no replacement pool with those caps. Valid replacement scores use
