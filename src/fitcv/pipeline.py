@@ -182,6 +182,8 @@ from fitcv.pipeline_stage_runner import (
     build_recall_safe_evaluation_pool,
     execute_ranking_stage,
     merge_passed_filter_records,
+    requirement_shortlist_progress,
+    run_tracked_vector_shortlist,
 )
 
 
@@ -5499,18 +5501,21 @@ def run_pipeline(
                 if cancellation_check is not None and cancellation_check():
                     raise PipelineCancelled("Cancelled before shortlist retrieval")
                 if resolve_shortlist_strategy(config) == "core_pareto_evidence_v1":
-                    raw_shortlist, _, _, _ = _execute_requirement_aware_shortlist_stage(
-                        run_id=run_id,
-                        state=state,
-                        profile=profile,
-                        passed_jobs=list(state.get("recall_safe_evaluation_pool") or passed_jobs),
-                        config=config,
-                        reporter=reporter,
-                        pipeline_store=pipeline_store,
-                        set_span_attributes=set_span_attributes,
-                        cancellation_check=cancellation_check,
-                        cancellation_error_cls=PipelineCancelled,
-                    )
+                    evaluation_pool = list(state.get("recall_safe_evaluation_pool") or passed_jobs)
+                    with requirement_shortlist_progress(reporter, config, evaluation_pool) as progress:
+                        raw_shortlist, _, _, _ = _execute_requirement_aware_shortlist_stage(
+                            run_id=run_id,
+                            state=state,
+                            profile=profile,
+                            passed_jobs=evaluation_pool,
+                            config=config,
+                            reporter=reporter,
+                            pipeline_store=pipeline_store,
+                            set_span_attributes=set_span_attributes,
+                            cancellation_check=cancellation_check,
+                            cancellation_error_cls=PipelineCancelled,
+                            progress=progress,
+                        )
                     pipeline_store.store_shortlist(raw_shortlist, config)
                     shortlist = list(state.get("shortlist") or raw_shortlist)
                     shortlist_audit_rows = []
@@ -5518,17 +5523,11 @@ def run_pipeline(
                     candidate_query_record = {}
                 else:
                     effective_strategy = resolve_retrieval_strategy(config)
-                    if effective_strategy != "lexical_v1":
-                        pipeline_store.embed_and_store_jobs(passed_jobs, config)
-                        if cancellation_check is not None and cancellation_check():
-                            raise PipelineCancelled("Cancelled during shortlist embedding")
-                    raw_shortlist_result = run_vector_search(
-                        profile,
-                        [str(job.get("job_url") or "") for job in passed_jobs],
-                        config,
-                        top_n=vector_top_n,
-                        structured_jobs=passed_jobs,
-                        requested_strategy=effective_strategy,
+                    raw_shortlist_result = run_tracked_vector_shortlist(
+                        profile, passed_jobs, config, strategy=effective_strategy, top_n=vector_top_n,
+                        reporter=reporter, embed_jobs=pipeline_store.embed_and_store_jobs,
+                        run_vector_search=run_vector_search, cancellation_check=cancellation_check,
+                        cancellation_error_cls=PipelineCancelled,
                     )
                     raw_shortlist = list(raw_shortlist_result.get("production_rows") or [])
                     shortlist_audit_rows = list(raw_shortlist_result.get("audit_rows") or [])

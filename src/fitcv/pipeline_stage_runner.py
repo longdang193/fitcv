@@ -45,7 +45,8 @@ from fitcv.evidence import (
 from fitcv.semantic_snapshot import compile_semantic_policy
 from fitcv.pipeline_stages.common import primary_job_identity_key
 from fitcv.embeddings import embed_shadow_evaluation_pool
-from fitcv.embeddings import build_embedding_contract_fingerprint
+from fitcv.embeddings import build_embedding_contract_fingerprint, get_embedding_backend
+from fitcv.shortlist_progress import ShortlistProgress
 from fitcv.rule_filter import (
     SHORTLIST_ELIGIBILITY_POLICY_VERSION,
     shortlist_filter_disposition,
@@ -315,6 +316,49 @@ def _classify_assessment_exception(exc: Exception) -> tuple[bool, bool, str]:
     return is_structural, is_unsupported, reason
 
 
+def requirement_shortlist_progress(
+    reporter: Any | None, config: dict[str, Any], jobs: list[dict[str, Any]]
+) -> ShortlistProgress:
+    backend = get_embedding_backend(config) if _semantic_alignment_settings(config)["enabled"] else "lexical"
+    return ShortlistProgress(reporter, len(jobs), backend)
+
+
+def run_tracked_vector_shortlist(
+    profile: dict[str, Any],
+    passed_jobs: list[dict[str, Any]],
+    config: dict[str, Any],
+    *,
+    strategy: str,
+    top_n: int,
+    reporter: Any | None,
+    embed_jobs: Callable[..., Any],
+    run_vector_search: Callable[..., Any],
+    cancellation_check: Callable[[], bool] | None = None,
+    cancellation_error_cls: type[Exception] = RuntimeError,
+) -> dict[str, Any]:
+    uses_vectors = strategy != "lexical_v1"
+    backend = get_embedding_backend(config) if uses_vectors else "lexical"
+    with ShortlistProgress(reporter, len(passed_jobs), backend) as progress:
+        retrieval_config = {**config, "_shortlist_progress": progress} if reporter is not None else config
+        if uses_vectors:
+            embed_jobs(passed_jobs, retrieval_config)
+            if cancellation_check is not None and cancellation_check():
+                raise cancellation_error_cls("Cancelled during shortlist embedding")
+        result = run_vector_search(
+            profile,
+            [str(job.get("job_url") or "") for job in passed_jobs],
+            retrieval_config,
+            top_n=top_n,
+            structured_jobs=passed_jobs,
+            requested_strategy=strategy,
+        )
+        progress.processed = len(passed_jobs)
+        diagnostics = result.get("diagnostics") or {}
+        if uses_vectors and diagnostics.get("fallback_used") and diagnostics.get("effective_strategy") == "lexical_v1":
+            progress.lexical_fallback()
+        return result
+
+
 def _execute_requirement_aware_shortlist_stage(
     *,
     run_id: str,
@@ -331,6 +375,7 @@ def _execute_requirement_aware_shortlist_stage(
     reassess_fn: Callable[[dict[str, Any], list[dict[str, Any]], int], Any] | None = None,
     max_attempts: int = DEFAULT_MAX_ASSESSMENT_ATTEMPTS,
     capacity: int | None = None,
+    progress: ShortlistProgress | None = None,
 ) -> tuple[list[dict[str, Any]], str, dict[str, Any], dict[str, Any]]:
     from fitcv.shortlist_selection import (
         build_requirement_aware_rows,
@@ -338,13 +383,22 @@ def _execute_requirement_aware_shortlist_stage(
         shadow_rejected_derived_coverage,
     )
 
-    retrieval_config = config
+    retrieval_config = dict(config)
     if cancellation_check is not None:
-        retrieval_config = {**config, "_embedding_cancellation_event": cancellation_check}
+        retrieval_config["_embedding_cancellation_event"] = cancellation_check
+    if progress is not None and progress.reporter is not None:
+        retrieval_config["_shortlist_progress"] = progress
     semantic_runtime_state = state.get("_semantic_runtime_state")
     if not isinstance(semantic_runtime_state, dict):
         semantic_runtime_state = _semantic_runtime_state()
         state["_semantic_runtime_state"] = semantic_runtime_state
+    if progress is not None:
+        progress.bind_embedding_counts(semantic_runtime_state)
+
+    def report_fallback(bundle: Mapping[str, Any]) -> None:
+        alignment = bundle.get("semantic_alignment")
+        if progress is not None and isinstance(alignment, Mapping) and alignment.get("lexical_fallback_channels"):
+            progress.lexical_fallback()
 
     def assessment_rows(
         items: Iterable[Mapping[str, Any]],
@@ -459,7 +513,9 @@ def _execute_requirement_aware_shortlist_stage(
     coverage_reuse_rejections: dict[str, str] = {}
     historical_coverage_by_job: dict[str, dict[str, Any]] = {}
     working_jobs: list[dict[str, Any]] = []
-    for job in passed_jobs:
+    for processed, job in enumerate(passed_jobs):
+        if progress is not None:
+            progress.processed = processed
         if cancellation_check is not None and cancellation_check():
             raise cancellation_error_cls("Cancelled during evidence retrieval")
         working_job = dict(job)
@@ -527,6 +583,7 @@ def _execute_requirement_aware_shortlist_stage(
                 evidence_projection=evidence_projection,
                 runtime_state=semantic_runtime_state,
             )
+            report_fallback(bundle)
             working_job["semantic_retrieval_provenance"] = _semantic_retrieval_provenance(bundle)
             if cancellation_check is not None and cancellation_check():
                 raise cancellation_error_cls("Cancelled during evidence retrieval")
@@ -562,6 +619,9 @@ def _execute_requirement_aware_shortlist_stage(
             )
         working_jobs.append(working_job)
 
+    if progress is not None:
+        progress.processed = len(working_jobs)
+
     if reassess_fn is None and persist:
         def retry_transient_retrieval_failure(
             job: dict[str, Any], retryable_states: list[dict[str, Any]], attempt: int
@@ -585,6 +645,7 @@ def _execute_requirement_aware_shortlist_stage(
                 evidence_projection=evidence_projection,
                 runtime_state=semantic_runtime_state,
             )
+            report_fallback(bundle)
             job["semantic_retrieval_provenance"] = _semantic_retrieval_provenance(bundle)
             if cancellation_check is not None and cancellation_check():
                 raise cancellation_error_cls("Cancelled during evidence retrieval")
@@ -1026,32 +1087,29 @@ def execute_shortlist_stage(
     evaluation_pool = list(state.get("recall_safe_evaluation_pool") or passed_jobs)
     if resolve_shortlist_strategy(config) == "core_pareto_evidence_v1":
         with observe_span("pipeline.shortlist", attributes={"run_id": run_id, "strategy": "core_pareto_evidence_v1"}):
-            result = _execute_requirement_aware_shortlist_stage(
-                run_id=run_id,
-                state=state,
-                profile=profile,
-                passed_jobs=evaluation_pool,
-                config=config,
-                reporter=reporter,
-                pipeline_store=pipeline_store,
-                set_span_attributes=set_span_attributes,
-                reassess_fn=reassess_fn,
-                max_attempts=max_attempts,
-                capacity=capacity,
-            )
+            with requirement_shortlist_progress(reporter, config, evaluation_pool) as progress:
+                result = _execute_requirement_aware_shortlist_stage(
+                    run_id=run_id,
+                    state=state,
+                    profile=profile,
+                    passed_jobs=evaluation_pool,
+                    config=config,
+                    reporter=reporter,
+                    pipeline_store=pipeline_store,
+                    set_span_attributes=set_span_attributes,
+                    reassess_fn=reassess_fn,
+                    max_attempts=max_attempts,
+                    capacity=capacity,
+                    progress=progress,
+                )
             pipeline_store.store_shortlist(result[0], config)
             return result
     with observe_span("pipeline.shortlist", attributes={"run_id": run_id, "vector_top_n": vector_top_n}):
         effective_strategy = resolve_retrieval_strategy(config)
-        if effective_strategy != "lexical_v1":
-            pipeline_store.embed_and_store_jobs(passed_jobs, config)
-        raw_shortlist_result = run_vector_search(
-            profile,
-            [str(job.get("job_url") or "") for job in passed_jobs],
-            config,
-            top_n=vector_top_n,
-            structured_jobs=passed_jobs,
-            requested_strategy=effective_strategy,
+        raw_shortlist_result = run_tracked_vector_shortlist(
+            profile, passed_jobs, config, strategy=effective_strategy, top_n=vector_top_n,
+            reporter=reporter, embed_jobs=pipeline_store.embed_and_store_jobs,
+            run_vector_search=run_vector_search,
         )
         raw_shortlist = list(raw_shortlist_result.get("production_rows") or [])
         audit_rows = list(raw_shortlist_result.get("audit_rows") or [])
