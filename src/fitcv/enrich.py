@@ -826,9 +826,40 @@ def _invalid_array_diagnostics(raw: Mapping[str, Any]) -> list[str]:
     ]
 
 
+def _has_description_backed_location(value: Any, description: str) -> bool:
+    """Count only extracted components with a matching description witness."""
+    fact = _fact_mapping(value)
+    if not fact:
+        return False
+    components = [
+        " ".join(component.casefold().split())
+        for field in ("city", "region", "country", "remote_scope_value")
+        if (component := _fact_text(fact.get(field)))
+    ]
+    if not components:
+        return False
+    witnesses = [
+        item["text"] for item in _canonical_evidence(fact.get("evidence"))
+        if item["source_field"] == "description"
+    ]
+    if not witnesses:
+        return False
+    source = " ".join(description.casefold().split())
+    for witness in witnesses:
+        quote = " ".join(witness.casefold().split())
+        if quote and quote in source and any(
+            re.search(rf"(?<!\w){re.escape(component)}(?!\w)", quote)
+            for component in components
+        ):
+            return True
+    return False
+
+
 def _is_semantically_blank_enrichment_row(row: dict[str, Any]) -> bool:
     # Sparse does not mean empty: a valid license, work constraint, education or
     # language fact can be the only useful structured result for a short listing.
+    if row.get("actual_location_description_backed") is True:
+        return False
     if any(_text_fact_list(row.get(field)) for field in _ARRAY_FIELDS):
         return False
     for field in ("required_skill_entities", "preferred_skill_entities"):
@@ -1270,6 +1301,16 @@ def _canonical_mandatory_clause_records(
     return records
 
 
+def _source_quote_pattern(text: str) -> re.Pattern[str]:
+    """Do not anchor a standalone requirement such as R inside another word."""
+    pattern = re.escape(text)
+    if re.match(r"\w", text[0]):
+        pattern = r"(?<!\w)" + pattern
+    if re.match(r"\w", text[-1]):
+        pattern += r"(?!\w)"
+    return re.compile(pattern, re.IGNORECASE)
+
+
 def _attach_mandatory_clause_spans(
     description: str,
     clauses: list[dict[str, Any]],
@@ -1290,15 +1331,20 @@ def _attach_mandatory_clause_spans(
             text = str(span_record.get("text") or record.get("value") or "").strip()
             supplied_start = span_record.get("start")
             supplied_end = span_record.get("end")
-            supplied_matches = (
-                text and type(supplied_start) is int and type(supplied_end) is int
-                and 0 <= supplied_start <= supplied_end <= len(source)
-                and source[supplied_start:supplied_end].strip().casefold() == text.casefold()
-            )
+            supplied_matches = False
+            pattern = _source_quote_pattern(text) if text else None
+            if pattern is not None and type(supplied_start) is int and type(supplied_end) is int and (
+                0 <= supplied_start <= supplied_end <= len(source)
+            ):
+                candidate = source[supplied_start:supplied_end]
+                left = supplied_start + len(candidate) - len(candidate.lstrip())
+                right = supplied_start + len(candidate.rstrip())
+                anchor = pattern.match(source, left)
+                supplied_matches = anchor is not None and anchor.end() == right
             if supplied_matches:
                 start, end = supplied_start, supplied_end
             else:
-                located = re.search(re.escape(text), source, flags=re.IGNORECASE) if text else None
+                located = pattern.search(source) if pattern is not None else None
                 start, end = located.span() if located is not None else (None, None)
             attached_span = {**span_record, "source_field": "description", "start": start, "end": end}
             spans.append(attached_span)
@@ -1309,6 +1355,27 @@ def _attach_mandatory_clause_spans(
         attached.append(record)
     _validate_grounded_clause_graph(attached, source, supplied_span_ids)
     return attached
+
+
+_COMPOUND_CONNECTOR_GAP = re.compile(
+    r"[\s,;()\[\]{}]*(?:(and|und|or|oder)[\s,;()\[\]{}]*)?", re.IGNORECASE,
+)
+
+
+def _source_compound_operator(source: str, spans: list[tuple[int, int]]) -> str | None:
+    """Recognize only a consistent explicit connector between quoted children."""
+    ordered = sorted(spans)
+    operators: set[str] = set()
+    for (_, previous_end), (start, _) in zip(ordered, ordered[1:]):
+        if previous_end > start:
+            return None
+        gap = _COMPOUND_CONNECTOR_GAP.fullmatch(source[previous_end:start])
+        if gap is None:
+            return None
+        connector = gap.group(1)
+        if connector:
+            operators.add("AND" if connector.casefold() in {"and", "und"} else "OR")
+    return next(iter(operators)) if len(operators) == 1 else None
 
 
 def _validate_grounded_clause_graph(
@@ -1399,7 +1466,7 @@ def _validate_grounded_clause_graph(
             quote = str(span.get("text") or "").strip()
             if not quote:
                 continue
-            pattern = re.compile(re.escape(quote), re.IGNORECASE)
+            pattern = _source_quote_pattern(quote)
             recovered = None
             for left, right in parent_scopes[0]:
                 cursor = left
@@ -1418,6 +1485,31 @@ def _validate_grounded_clause_graph(
             span["start"], span["end"] = recovered
             grounded = True
         if not grounded:
+            invalid.add(node)
+
+    for node, child_ids in edges.items():
+        if node in invalid or any(child in invalid for child in child_ids):
+            continue
+        parent = grouped[node][0]
+        observed: set[str | None] = set()
+        for parent_span in parent["source_spans"]:
+            parent_bounds = bounds(parent_span)
+            if parent_bounds is None:
+                continue
+            left, right = parent_bounds
+            child_spans = [
+                {
+                    offsets
+                    for span in grouped[child][0]["source_spans"]
+                    if (offsets := bounds(span)) is not None and left <= offsets[0] < offsets[1] <= right
+                }
+                for child in child_ids
+            ]
+            if all(len(matches) == 1 for matches in child_spans):
+                observed.add(_source_compound_operator(source, [next(iter(matches)) for matches in child_spans]))
+            elif all(child_spans):
+                observed.add(None)
+        if observed != {parent["compound_operator"]}:
             invalid.add(node)
 
     pending = list(invalid & linked)
@@ -2081,6 +2173,11 @@ def merge_scraped_and_enriched(
         else []
     )
     source_description = get_enrichment_source_description(scraped)
+    # Check the model's extracted components before filling gaps from the scraper.
+    # A cached negative provenance decision cannot be upgraded by the merged echo.
+    location_description_backed = enriched.get("actual_location_description_backed") is not False and (
+        _has_description_backed_location(enriched.get("actual_location"), source_description)
+    )
     mandatory_clauses = _attach_mandatory_clause_spans(
         source_description,
         _canonical_mandatory_clause_records(
@@ -2115,6 +2212,7 @@ def merge_scraped_and_enriched(
         "description_cleaned": source_description,
         # ── LLM-enriched fields ───────────────────────────────────────
         "actual_location":     actual_location,
+        "actual_location_description_backed": location_description_backed,
         "language_requirements": language_requirements,
         "qualifications": _text_fact_list(enriched.get("qualifications")),
         "education": _text_fact_list(enriched.get("education")),
@@ -2276,6 +2374,17 @@ def _enrichment_description_lines(description: str) -> tuple[str, ...]:
     return tuple(" ".join(line.split()) for line in description.splitlines() if line.strip())
 
 
+def _verified_clause_identities(row: Mapping[str, Any]) -> set[str]:
+    clauses = row.get("mandatory_clauses")
+    if not isinstance(clauses, list):
+        return set()
+    return {
+        str(clause.get("occurrence_id") or clause.get("clause_id") or index)
+        for index, clause in enumerate(clauses)
+        if isinstance(clause, Mapping) and clause.get("source_grounding") == "verified"
+    }
+
+
 def lookup_reusable_structured_jobs(
     normalized_jobs: list[dict[str, Any]],
     config: dict[str, Any],
@@ -2332,9 +2441,13 @@ def lookup_reusable_structured_jobs(
             if not isinstance(cached_payload, dict):
                 continue
             cached_description = cached_payload.get("description_cleaned")
+            current_description = get_enrichment_source_description(normalized_job)
+            grounded = _verified_clause_identities(cached_payload)
+            if grounded and cached_description != current_description:
+                # The reuse key normalizes whitespace; authoritative offsets do not.
+                continue
             if isinstance(cached_description, str) and cached_description.strip() and (
-                _enrichment_description_lines(cached_description)
-                != _enrichment_description_lines(get_enrichment_source_description(normalized_job))
+                _enrichment_description_lines(cached_description) != _enrichment_description_lines(current_description)
             ):
                 continue
             merged_row = merge_scraped_and_enriched(
@@ -2347,6 +2460,9 @@ def lookup_reusable_structured_jobs(
                 },
                 config,
             )
+            if not grounded.issubset(_verified_clause_identities(merged_row)):
+                # Older caches may have grounded the text but not checked its operator.
+                continue
             if _is_semantically_blank_enrichment_row(merged_row):
                 continue
             reusable_rows[job_url] = merged_row

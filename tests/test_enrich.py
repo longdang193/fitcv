@@ -2789,3 +2789,62 @@ def test_load_run_structured_jobs_persists_semantic_snapshot(
     assert payload["semantic_snapshot"] == merged["semantic_snapshot"]
     assert payload["semantic_snapshot"]["semantic_value_fingerprint"]
     assert payload["semantic_snapshot"]["semantic_derivation_fingerprint"]
+
+
+def test_enrichment_accepts_source_backed_location_only_and_can_reuse_it(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from fitcv import enrich
+
+    monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(tmp_path / "jobs.sqlite3"))
+    job = {
+        "job_url": "https://example.test/location-only",
+        "title": "Field worker",
+        "description": "Office address: Berlin, Germany.",
+    }
+    extracted = json.dumps({
+        "actual_location": {
+            "city": "Berlin", "country": "Germany",
+            "evidence": [{"source_field": "description", "text": "Berlin, Germany"}],
+        },
+    })
+    parsed = enrich.parse_extraction_response(extracted)
+    assert not parsed["errors"]
+
+    def fake_runtime(*_args, **_kwargs):
+        return SimpleNamespace(
+            status="succeeded", parsed_value=parsed, validation=None,
+            provenance=SimpleNamespace(routing_part="enrich_extraction"),
+        )
+
+    monkeypatch.setattr(enrich, "_execute_enrich_runtime", fake_runtime)
+    row = enrich.enrich_job(job, _config_fixture())
+    assert row["actual_location"]["city"] == "Berlin"
+    assert row["actual_location_description_backed"]
+    fingerprint = enrich.build_raw_job_fingerprint(job)["fingerprint"]
+    row.update(raw_job_fingerprint=fingerprint, enrich_contract_fingerprint="probe-v1")
+    assert enrich.load_structured_jobs([row], {}) == 1
+    reused = enrich.lookup_reusable_structured_jobs(
+        [job], {}, raw_job_fingerprints={job["job_url"]: fingerprint},
+        enrich_contract_fingerprint="probe-v1",
+    )
+    assert reused[job["job_url"]]["actual_location"]["city"] == "Berlin"
+
+
+@pytest.mark.parametrize("actual_location", [
+    {},
+    {"city": "Berlin", "evidence": [{"source_field": "provider_component", "text": "Berlin"}]},
+    {"evidence": [{"source_field": "description", "text": "Berlin"}]},
+    {"city": "Hamburg", "evidence": [{"source_field": "description", "text": "Berlin"}]},
+    {"city": "Berlin", "evidence": [{"source_field": "description", "text": "Hamburg"}]},
+])
+def test_location_only_scraper_echo_or_unmatched_quote_is_not_enrichment(actual_location):
+    from fitcv.enrich import _is_semantically_blank_enrichment_row
+
+    job = {
+        "job_url": "https://example.test/location-echo",
+        "description": "Office address: Berlin, Germany.",
+        "source_location": {"city_raw": "Berlin", "raw_text": "Berlin"},
+    }
+    row = merge_scraped_and_enriched(job, {"actual_location": actual_location}, {})
+    assert not row["actual_location_description_backed"]
+    assert _is_semantically_blank_enrichment_row(row)
