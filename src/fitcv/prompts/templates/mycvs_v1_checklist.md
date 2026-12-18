@@ -66,14 +66,14 @@ Each project should communicate WHY → WHAT/HOW → PROOF → VALUE. Begin with
 
 - Target 550–600 words, around 580, subject to one-page fit; this is an editorial target, not a rejection gate.
 - Keep Summary at or below 50 words.
-- Use concise accomplishment-oriented bullets, no more than four per entry, and keep bullets compact where clarity permits.
+- Use concise accomplishment-oriented bullets, subject to the supplied template’s entry limits, and keep bullets compact where clarity permits.
 - Use precise verbs and natural job-aligned terminology. Avoid generic soft skills, buzzwords, robotic wording, repetition, and unsupported claims.
 - Every sentence should contribute relevance, evidence, scope, or impact. Never sacrifice accuracy or strong evidence to meet a word target.
 
 ## 8. Markdown and myCVs presentation
 
 - Follow the exact supplied presentation reference, section order, and heading hierarchy.
-- Begin with two standalone `---` frontmatter delimiters; use `#` only for candidate name and `##` for main sections.
+- Follow the reference’s opening exactly, including frontmatter only if shown. Use `#` only for the candidate name and `##` for main sections.
 - Preserve definition-list metadata, indentation, blank lines, Iconify contact/project syntax, and machine-readable text.
 - Use genuine verified GitHub/portfolio and certificate URLs when available; otherwise use plain text.
 - Use configured language-display labels (for example, Fluent, Intermediate, Native) only when supported by recorded proficiency; never infer or change proficiency during formatting.

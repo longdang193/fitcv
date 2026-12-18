@@ -822,11 +822,11 @@ def test_mycvs_strategy_selects_bundled_renderer_without_opt_in(
     )
 
     assert external["enabled"] == "1"
-    assert external["converter_path"].endswith(
-        "scripts\\renderers\\mycvs_v1\\build_refined_converter_generic.py"
+    assert Path(external["converter_path"]).parts[-4:] == (
+        "scripts", "renderers", "mycvs_v1", "build_refined_converter_generic.py",
     )
-    assert external["stylesheet_path"].endswith(
-        "scripts\\renderers\\mycvs_v1\\long-dang-template.css"
+    assert Path(external["stylesheet_path"]).parts[-4:] == (
+        "scripts", "renderers", "mycvs_v1", "long-dang-template.css",
     )
 
 

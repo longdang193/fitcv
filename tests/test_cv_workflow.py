@@ -1140,13 +1140,8 @@ def test_mycvs_workflow_derives_required_sections_from_profile(tmp_path, monkeyp
             return {"text": "# Job Review\n\n- Python required."}
         if "compose" in prompt_id:
             seen_required.append(list(state.get("required_sections") or []))
-            return {
-                "text": (
-                    "---\n---\n\n# Candidate\n\n"
-                    "## Summary\nData professional using Python.\n\n"
-                    "## Skills\n**Programming:** Python\n"
-                )
-            }
+            assert prompt_id == "cv_workflow.compose.v2"
+            return {"summary": "Data professional using Python.", "skills": {"programming": ["Python"]}}
         return {"verdict": "PASS", "corrections": [], "warnings": []}
 
     monkeypatch.setattr(runtime, "_invoke_agent", invoke)
@@ -1215,12 +1210,10 @@ def test_mycvs_render_proof_resolves_template_sha256_outside_repository_cwd(tmp_
         if "research" in prompt_id:
             return {"text": "# Job Review\n\n- Python required."}
         if "compose" in prompt_id:
+            assert prompt_id == "cv_workflow.compose.v2"
             return {
-                "text": (
-                    "---\n---\n\n# Candidate Name\n\n"
-                    "## Summary\nData professional using Python and SQL.\n\n"
-                    "## Skills\n**Programming:** Python, SQL\n"
-                )
+                "summary": "Data professional using Python and SQL.",
+                "skills": {"programming": ["Python", "SQL"]},
             }
         return {"verdict": "PASS", "corrections": [], "warnings": []}
 

@@ -77,6 +77,7 @@ def build_cv_workflow(
     validator: Agent,
     *,
     checkpointer: Any | None = None,
+    markdown_check: Callable[[str, list[str] | None], list[str]] | None = None,
 ):
     """Compile the deterministic Researcher -> Composer -> Validator graph."""
 
@@ -104,7 +105,8 @@ def build_cv_workflow(
     def checks_node(state: CvWorkflowState) -> dict[str, Any]:
         from fitcv.cv_workflow.checks import check_markdown
 
-        return {"check_errors": check_markdown(str(state.get("cv_markdown") or ""), list(state.get("required_sections") or []))}
+        checker = markdown_check or check_markdown
+        return {"check_errors": checker(str(state.get("cv_markdown") or ""), list(state.get("required_sections") or []))}
 
     def validate_node(state: CvWorkflowState) -> dict[str, Any]:
         raw = validator(dict(state))
