@@ -106,6 +106,7 @@ Shortlist ownership:
 - production shortlist rows contain real cosine evidence only; missing or invalid embeddings reduce coverage instead of creating synthetic rows.
 - below-cutoff audit rows exist only in the versioned shortlist stage artifact. They never enter checkpoints, shortlist persistence, AI scoring, ranking, exports, or fit labels.
 - full-run and continuation paths share the same production row contract; continuation preserves prior completed stage artifacts without persisting audit rows in checkpoint state.
+- Requirement-aware Shortlist keeps standalone diagnostics for display and passes item-level findings from selected compound branches to Ranking after applying parent qualifiers. Older checkpoints without scoped findings do not promote standalone diagnostics to proof.
 
 ## Prototype Control-Plane Contract
 

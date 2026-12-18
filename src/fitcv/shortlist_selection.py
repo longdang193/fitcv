@@ -946,6 +946,7 @@ def assess_requirement_occurrences(
                 "compound_child": occurrence.occurrence_id in compound_child_ids,
                 "compound_operator": occurrence.compound_operator,
                 "_part_paths": viable,
+                "_selected_children": satisfying_paths,
                 "part_path_search_truncated": part_path_search_truncated,
                 "satisfying_child_ids": sorted(result["occurrence_id"] for result in satisfying_paths),
                 "display_representative_occurrence_id": min((result["occurrence_id"] for result in satisfying_paths), default=occurrence.occurrence_id),
@@ -1157,13 +1158,34 @@ def assess_requirement_occurrences(
         }
         return remember(key, result)
 
-    # Diagnostics describe the occurrence itself, never a constraint
-    # inherited from a particular parent path. Parent verdicts still use
-    # contextual assessments keyed by their exact ancestor scope.
-    return [
-        {key: value for key, value in assess(occurrence).items() if key != "_part_paths"}
-        for occurrence in occurrence_list
-    ]
+    def selected_leaf_findings(root: dict[str, Any]) -> list[dict[str, Any]]:
+        pending = list(reversed(root["_selected_children"]))
+        visited: set[int] = set()
+        findings: list[dict[str, Any]] = []
+        while pending:
+            row = pending.pop()
+            if id(row) in visited:
+                continue
+            visited.add(id(row))
+            if "_selected_children" in row:
+                pending.extend(reversed(row["_selected_children"]))
+            elif row.get("evidence_findings"):
+                findings.append({
+                    key: row[key]
+                    for key in ("occurrence_id", "source_wording", "category", "evidence_findings")
+                })
+        return findings
+
+    # Display diagnostics remain unscoped. Only the findings from the actual
+    # selected branches, with their inherited qualifiers, may go to Ranking.
+    output = []
+    for occurrence in occurrence_list:
+        result = assess(occurrence)
+        row = {key: value for key, value in result.items() if not key.startswith("_")}
+        if "_selected_children" in result and occurrence.occurrence_id not in compound_child_ids:
+            row["scoped_evidence_findings"] = selected_leaf_findings(result)
+        output.append(row)
+    return output
 
 
 def build_evidence_manifest(

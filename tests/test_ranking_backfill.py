@@ -8,8 +8,11 @@ from fitcv.pipeline_stage_context import PipelineState
 from fitcv.ranking import rank_jobs
 
 
-def _stage(monkeypatch, *, initial=3, target=None, total=9, overrides=None, reuse=None, duplicate=False):
-    monkeypatch.setattr(pipeline_stage_runner, "prepare_ranking_job_input", lambda *a, **k: {})
+def _stage(
+    monkeypatch, *, initial=3, target=None, total=9, overrides=None, reuse=None, duplicate=False,
+    prepare=None,
+):
+    monkeypatch.setattr(pipeline_stage_runner, "prepare_ranking_job_input", prepare or (lambda *a, **k: {}))
     monkeypatch.setattr(pipeline_stage_runner, "build_ranking_input_diagnostics", lambda *a, **k: {})
     monkeypatch.setattr(pipeline_stage_runner, "build_stage_6_to_7_handoff", lambda job, **kw: {"job_url": job["job_url"]})
     shortlist = [
@@ -233,3 +236,33 @@ def test_local_rejection_does_not_excuse_a_provider_timeout(monkeypatch):
     calls, state = _stage(monkeypatch, initial=10, total=13, overrides={8: local, 9: _TEMPORARY}, reuse=_valid_exact_hits(8))
     assert calls == [[8, 9]]
     assert state["ranking_admission_manifest"]["backfill"]["outcome"] == "initial_scoring_unhealthy"
+
+
+def test_ranking_reuses_candidate_facts_fingerprint_across_initial_and_backfill(monkeypatch):
+    from fitcv import ai_score
+
+    checksum = ai_score.ranking_candidate_facts_fingerprint
+    expected = checksum({})
+    stage_hashes, fallback_hashes, dispatched = [], [], []
+    prepare_ranking_job_input = pipeline_stage_runner.prepare_ranking_job_input
+
+    def counted(profile):
+        stage_hashes.append(profile)
+        return checksum(profile)
+
+    def counted_fallback(profile):
+        fallback_hashes.append(profile)
+        return checksum(profile)
+
+    def prepare(job, *args, **kwargs):
+        result = prepare_ranking_job_input(job, *args, **kwargs)
+        dispatched.append(result["contract_metadata"]["canonical_checksums"]["candidate_facts_complete"])
+        return result
+
+    monkeypatch.setattr(pipeline_stage_runner, "ranking_candidate_facts_fingerprint", counted)
+    monkeypatch.setattr(ai_score, "ranking_candidate_facts_fingerprint", counted_fallback)
+    calls, _ = _stage(monkeypatch, overrides={1: _INVALID}, prepare=prepare)
+    assert calls == [[0, 1, 2], [3]]
+    assert len(stage_hashes) == 1
+    assert not fallback_hashes
+    assert dispatched == [expected] * 4
