@@ -249,25 +249,59 @@ def _invoke_agent(
     return result.parsed_value
 
 
-def _read_stage_checkpoint(destination: Path, fingerprint: str) -> dict[str, Any]:
+def _read_checkpoint_metadata(path: Path) -> dict[str, Any]:
     try:
-        checkpoint = json.loads((destination / "workflow_stages.json").read_text(encoding="utf-8"))
-        if checkpoint.get("input_fingerprint") != fingerprint:
-            return {}
-        outputs: dict[str, Any] = {}
-        for stage, filename in (("researcher", "job_review.md"), ("composer", "cv.md")):
-            record = checkpoint.get(stage) or {}
-            content = (destination / filename).read_text(encoding="utf-8")
-            if stage == "composer" and "\n\n<!--\nFITCV VALIDATION REPORT\n" in content:
-                content = content.rsplit("\n\n<!--\nFITCV VALIDATION REPORT\n", 1)[0].rstrip()
-            if not content.strip() or hashlib.sha256(content.encode("utf-8")).hexdigest() != record.get("sha256"):
-                break
-            outputs[stage] = {"content": content, **record}
-        outputs["validator"] = checkpoint.get("validator") or {}
-        outputs["_attempt_id"] = str(checkpoint.get("attempt_id") or "")
-        return outputs
-    except (OSError, ValueError, TypeError):
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
         return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _read_stage_checkpoint(destination: Path, fingerprint: str) -> dict[str, Any]:
+    checkpoint = _read_checkpoint_metadata(destination / "workflow_stages.json")
+    if checkpoint.get("input_fingerprint") != fingerprint:
+        return {}
+
+    outputs: dict[str, Any] = {}
+    for stage, filename in (("researcher", "job_review.md"), ("composer", "cv.md")):
+        record = checkpoint.get(stage)
+        if not isinstance(record, dict):
+            break
+        try:
+            content = (destination / filename).read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            break
+        if stage == "composer":
+            if "\n\n<!--\nFITCV VALIDATION REPORT\n" in content:
+                content = content.rsplit("\n\n<!--\nFITCV VALIDATION REPORT\n", 1)[0].rstrip()
+            elif content.endswith("\n"):
+                # The structured myCVs final artifact adds one newline to the draft.
+                content = content.removesuffix("\n")
+            rounds = record.get("revision_count")
+            if type(rounds) is not int or rounds < 1:
+                break
+        if not content.strip() or hashlib.sha256(content.encode("utf-8")).hexdigest() != record.get("sha256"):
+            break
+        outputs[stage] = {**record, "content": content}
+    outputs["validator"] = checkpoint.get("validator") or {}
+    outputs["_attempt_id"] = str(checkpoint.get("attempt_id") or "")
+    return outputs
+
+
+def _matching_validator_result(
+    checkpoint: Any, markdown: str, revision_count: int,
+) -> dict[str, Any] | None:
+    if (
+        not isinstance(checkpoint, dict)
+        or checkpoint.get("draft_sha256") != hashlib.sha256(markdown.encode("utf-8")).hexdigest()
+        or type(checkpoint.get("revision_count")) is not int
+        or checkpoint["revision_count"] != revision_count
+    ):
+        return None
+    try:
+        return ValidationVerdict.model_validate(checkpoint.get("result")).model_dump()
+    except ValidationError:
+        return None
 
 
 def _persist_stage_checkpoint(
@@ -280,10 +314,7 @@ def _persist_stage_checkpoint(
     temporary.write_text(content, encoding="utf-8", newline="\n")
     temporary.replace(path)
     checkpoint_path = destination / "workflow_stages.json"
-    try:
-        checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
-        checkpoint = {}
+    checkpoint = _read_checkpoint_metadata(checkpoint_path)
     if checkpoint.get("input_fingerprint") != fingerprint:
         checkpoint = {"input_fingerprint": fingerprint}
     checkpoint[stage] = {
@@ -291,21 +322,14 @@ def _persist_stage_checkpoint(
         **metadata,
     }
     checkpoint["attempt_id"] = attempt_id
-    temporary_checkpoint = checkpoint_path.with_suffix(".json.tmp")
-    temporary_checkpoint.write_text(
-        json.dumps(checkpoint, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    temporary_checkpoint.replace(checkpoint_path)
+    _write_json_atomic(checkpoint_path, checkpoint)
 
 
 def _persist_validator_checkpoint(
     destination: Path, fingerprint: str, markdown: str, revision_count: int, result: dict[str, Any]
 ) -> None:
     checkpoint_path = destination / "workflow_stages.json"
-    try:
-        checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
-        checkpoint = {}
+    checkpoint = _read_checkpoint_metadata(checkpoint_path)
     if checkpoint.get("input_fingerprint") != fingerprint:
         return
     checkpoint["validator"] = {
@@ -388,6 +412,7 @@ def build_runtime_workflow(
     input_fingerprint: str = "", attempt_id: str = "", checkpointer: Any = None,
     transport_pool: Any = None,
     cancellation_callback: Callable[[], None] | None = None,
+    validator_checkpoint: dict[str, Any] | None = None,
 ):
     from fitcv.llm_runtime import get_llm_transport_pool
 
@@ -470,6 +495,12 @@ def build_runtime_workflow(
     def validator(state: dict[str, Any]) -> dict[str, Any]:
         if cancellation_callback is not None:
             cancellation_callback()
+        if validator_checkpoint is not None:
+            cached = _matching_validator_result(
+                validator_checkpoint, str(state.get("cv_markdown") or ""), int(state.get("revision_count") or 0)
+            )
+            if cached is not None:
+                return cached
         result = _invoke_agent(
             "cv_workflow.validate.v1", state, config, structured=True,
             prompt_resources=prompt_resources,
@@ -491,6 +522,7 @@ def build_runtime_workflow(
     return build_cv_workflow(
         researcher, composer, validator, checkpointer=checkpointer,
         markdown_check=check_template_markdown if use_template else None,
+        require_clean_markdown_for_validator=use_template,
     )
 
 
@@ -733,6 +765,8 @@ def run_cv_workflow(
         }
         if cancellation_callback is not None:
             workflow_kwargs["cancellation_callback"] = _check_cancelled
+        if state["resume_from"] == "validator" and cached_stages.get("validator"):
+            workflow_kwargs["validator_checkpoint"] = cached_stages["validator"]
         graph = build_runtime_workflow(config, **workflow_kwargs)
         result = graph.invoke(state, config={"configurable": {"thread_id": fingerprint}})
     except (CvWorkflowTechnicalError, ValueError, TypeError) as exc:
@@ -779,13 +813,8 @@ def run_cv_workflow(
         if checksum:
             stages = latest_stages.get("composer") or {}
             revision_count = int(stages.get("revision_count") or 0)
-            validator_checkpoint = latest_stages.get("validator") or {}
-            validator_result = validator_checkpoint.get("result") if isinstance(validator_checkpoint, dict) else None
-            if (
-                isinstance(validator_result, dict)
-                and validator_checkpoint.get("draft_sha256") == hashlib.sha256(markdown.encode("utf-8")).hexdigest()
-                and int(validator_checkpoint.get("revision_count") or 0) == revision_count
-            ):
+            validator_result = _matching_validator_result(latest_stages.get("validator"), markdown, revision_count)
+            if validator_result is not None:
                 checker = check_template_markdown if use_template else check_markdown
                 check_errors = checker(markdown, required_sections)
                 verdict = str(validator_result.get("verdict") or "").strip().upper()
