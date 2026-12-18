@@ -28,7 +28,10 @@ FIELD DEFINITIONS:
 - mandatory_clauses: emit one record for every mandatory fact, including required
   skills, qualifications, education, certifications, language requirements, and
   employment constraints. Copy a short exact source_text quote; never invent a
-  fact or quote.
+  fact or quote. For an explicit AND/OR group, quote the complete group in its parent
+  record and quote each alternative or conjunct in a separate child record. Use
+  unique occurrence IDs and link the children from the parent. Do not copy those
+  grouped children into the flat required lists. Omit the operator and child IDs on leaves.
 
 Return ONLY a valid JSON object matching this schema. No markdown, no explanation.
 Every schema key must be present in the response.

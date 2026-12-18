@@ -208,6 +208,7 @@ def _coverage_fingerprint_components(
             "responsibilities": job.get("responsibilities") or [],
             "preferred_skills": job.get("preferred_skills") or [],
             "requirement_occurrences": job.get("requirement_occurrences") or [],
+            **({"mandatory_clauses": job["mandatory_clauses"]} if job.get("mandatory_clauses") else {}),
             "candidate_profile_revision": str(profile.get("revision") or ""),
             "evidence_projection_fingerprint": str(evidence_projection.get("fingerprint") or ""),
         },

@@ -59,6 +59,12 @@ from fitcv.evidence import (
     select_ranking_evidence,
 )
 from fitcv.candidate import flatten_rankable_skills
+from fitcv.contracts import (
+    is_preferred_job_language,
+    is_suppressed_mandatory_alias,
+    job_language_requirements,
+    suppressed_mandatory_clause_aliases,
+)
 from fitcv.semantic_snapshot import compile_semantic_policy, resolve_semantic_value
 from fitcv.prompts import render_prompt
 from fitcv.pipeline_contracts import normalize_diagnostic
@@ -1012,6 +1018,17 @@ def build_ranking_job_input(
 ) -> dict[str, Any]:
     """Build bounded ranking-only input; retrieval projection stays separate."""
     policy = _semantic_policy(config)
+    suppressed_aliases = suppressed_mandatory_clause_aliases(job.get("mandatory_clauses"))
+    if suppressed_aliases:
+        job = dict(job)
+        for field in (
+            "required_skills", "required_skills_canonical", "qualifications", "education_requirements",
+            "education", "certification_requirements", "certifications", "employment_constraints",
+        ):
+            values = job.get(field)
+            if isinstance(values, list):
+                job[field] = [value for value in values if not is_suppressed_mandatory_alias(value, suppressed_aliases)]
+
 
     def bounded(values: Any, limit: int = 8) -> list[str]:
         return _bounded_values(values, limit=limit)
@@ -1046,6 +1063,8 @@ def build_ranking_job_input(
 
         def add_record(raw: Any, clause_type: str | None = None) -> None:
             if isinstance(raw, dict):
+                if raw.get("source_grounding") == "unverified" or raw.get("required") is False:
+                    return
                 value = raw.get("value") or raw.get("text") or raw.get("requirement") or raw.get("name")
                 current_type = raw.get("clause_type") or raw.get("type") or clause_type or "mandatory"
                 normalized = raw.get("normalized_value") or _canonical_skill(value, policy)
@@ -1088,6 +1107,10 @@ def build_ranking_job_input(
             }
             if bounded_span:
                 record["source_span"] = bounded_span
+            if isinstance(raw, dict):
+                for key in ("occurrence_id", "compound_operator", "child_occurrence_ids", "compound_child", "qualifiers"):
+                    if raw.get(key):
+                        record[key] = raw[key]
             records.append(record)
 
         for value in list(values or []):
@@ -1215,7 +1238,11 @@ def build_ranking_job_input(
         _canonical_skill(skill, policy)
         for skill in candidate_skills
     }
-    job_language_values = list(job.get("language_requirements") or job.get("languages") or [])
+    job_language_values = [
+        value for value in job_language_requirements(job)
+        if not is_suppressed_mandatory_alias(value, suppressed_aliases, language=True)
+    ]
+
     mandatory_candidate_skill_keys = {
         _canonical_skill(skill, policy)
         for skill in all_candidate_skills
@@ -1227,7 +1254,9 @@ def build_ranking_job_input(
             ("qualification", job.get("qualifications")),
             ("education", job.get("education_requirements") or job.get("education")),
             ("certification", job.get("certification_requirements") or job.get("certifications")),
-            ("language", job_language_values),
+            ("language", [
+                value for value in job_language_values if not is_preferred_job_language(value)
+            ]),
             ("employment_constraint", job.get("employment_constraints")),
         ),
     )
@@ -1359,7 +1388,7 @@ def build_ranking_job_input(
         "technology_requirements": technology_requirements,
         "language_requirements": [
             str(value).strip()
-            for value in list(job.get("language_requirements") or job.get("languages") or [])
+            for value in job_language_values
             if str(value).strip()
         ],
         "location": {"location_type": str(job.get("location_type") or ""), "actual_location": job.get("actual_location") or job.get("location") or None},
@@ -1539,7 +1568,7 @@ def build_ranking_job_input(
                 for key in (
                     "title", "required_skills", "required_skills_canonical",
                     "preferred_skills", "preferred_skills_canonical", "tech_stack",
-                    "tech_stack_canonical", "language_requirements", "languages",
+                    "tech_stack_canonical", "language_requirements", "required_languages", "languages",
                     "location", "actual_location", "location_type", "years_experience_min",
                     "years_experience_max", "seniority", "job_family", "domain",
                     "responsibilities",
