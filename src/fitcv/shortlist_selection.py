@@ -1413,18 +1413,22 @@ _RAW_STOP_WORDS = frozenset({
     "und", "oder", "mit", "in", "von", "eine", "einen", "ein", "sind", "erforderlich", "kenntnisse",
 })
 _MANDATORY_DETAIL = re.compile(
-    r"\b(?:licen[cs]e|permits?|clearances?|authori[sz]ation|visa|führerschein|"
+    r"\b(?:licen[cs]es?|permits?|clearances?|authori[sz]ation|visa|führerschein|"
     r"arbeitserlaubnis|sicherheitsüberprüfung)\b"
 )
 
 
 def _raw_words(text: str) -> set[str]:
-    return set(_RAW_WORD.findall(text.casefold())) - _RAW_STOP_WORDS
+    return {
+        "license" if token in {"license", "licenses", "licence", "licences"} else token
+        for token in _RAW_WORD.findall(text.casefold())
+    } - _RAW_STOP_WORDS
 
 
 def _mandatory_details(text: str) -> set[str]:
     return {
-        detail.replace("licence", "license").replace("authorisation", "authorization")
+        "license" if detail in {"license", "licenses", "licence", "licences"} else
+        detail.replace("authorisation", "authorization")
         for detail in _MANDATORY_DETAIL.findall(text.casefold())
     }
 
@@ -1521,9 +1525,23 @@ def _reserve_uncertain_slot(ordered: list[dict[str, Any]], ai_cutoff: int) -> di
     ]
     if not plausible or plausible[0][0] < ai_cutoff:
         return None
+    def has_clean_verified_support(row: Mapping[str, Any]) -> bool:
+        if row["shortlist_extraction_confidence"] == "uncertain":
+            return False
+        coverage = row.get("coverage") or row.get("coverage_summary") or {}
+        return any((_ratio(coverage, category) or 0.0) > 0.0 for category in ("required", "duties"))
+
+    replacement_index = next(
+        (index for index in range(ai_cutoff - 1, 0, -1) if not has_clean_verified_support(ordered[index])),
+        None,
+    )
+    if replacement_index is None:
+        return None
     index, _ = max(plausible, key=lambda pair: pair[1]["shortlist_raw_profile_match_count"])
     rescued = ordered.pop(index)
-    ordered.insert(ai_cutoff - 1, rescued)
+    displaced = ordered[replacement_index]
+    ordered[replacement_index] = rescued
+    ordered.insert(ai_cutoff, displaced)
     return rescued
 
 

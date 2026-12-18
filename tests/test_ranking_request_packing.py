@@ -167,3 +167,31 @@ def test_ranker_sees_uncertain_coverage_and_original_excerpt_without_new_mandato
     assert requirements["unverified_source_clauses"] == [clause]
     assert all(clause not in item["value"] for item in requirements["mandatory_clauses"])
     assert clause in record["request"].prompt
+
+
+def test_unselected_oversized_proof_does_not_spend_the_full_context_budget():
+    profile = {
+        "skills": ["Python"],
+        "experiences": [{"role": "Data Engineer", "company": "Fictional employer " * 8,
+                         "bullets": ["Full optional context " * 18]} for _ in range(5)],
+        "projects": [{"name": "Original optional project", "description": "Python reporting"}],
+    }
+    _, reference = _request(_JOB, {**profile, "_projected_evidence_pool": [_PROOF]}, 25_000)
+    budget = len(json.dumps(reference["request_payload"], ensure_ascii=False)) + 35
+    oversized = {
+        **_PROOF,
+        "evidence_id": "unfit-proof",
+        "requirement_assessments": {
+            f"req-{i}": {**_PROOF["requirement_assessments"]["python-req"],
+                        "requirement": f"Required corroboration {i} " + ("source context " * 8)}
+            for i in range(100)
+        },
+    }
+    noise = [{"evidence_id": f"weak-{i}", "text": "Python background " * 10} for i in range(30)]
+    source, record = _request(_JOB, {**profile, "_projected_evidence_pool": [oversized, *noise, _PROOF]}, budget)
+    assert [row["evidence_id"] for row in source["candidate_evidence"]] == ["late-qualified-proof"]
+    manifest = record["visibility_manifest"]
+    assert manifest["candidate"]["omitted_record_counts"] == {}
+    assert manifest["evidence"]["selected_ids"] == ["late-qualified-proof"]
+    assert "Original optional project" in record["request"].prompt
+    assert len(json.dumps(record["request_payload"], ensure_ascii=False)) <= budget

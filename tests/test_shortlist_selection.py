@@ -1498,7 +1498,7 @@ def test_admission_respects_confirmed_eligibility_but_not_aggregate_clause_flags
     assert {row["exclusion_reason"] for row in result["non_admitted"]} == {"hard_screening_exclusion"}
 
 
-def test_cutoff_protects_clean_short_and_broad_fit_but_reserves_plausible_uncertain_job():
+def test_cutoff_rescue_never_displaces_clean_verified_support():
     def row(name, states, **extra):
         wording = ["SQL", "forecasting", "dashboard", "reporting", "analysis"][:len(states)]
         coverage = build_coverage_summary(
@@ -1524,9 +1524,18 @@ def test_cutoff_protects_clean_short_and_broad_fit_but_reserves_plausible_uncert
     result = select_requirement_aware_jobs(
         [blocked, fallback, weak_fallback, omitted, clean_broad, clean_last, clean_short], **args
     )
-    assert [item["job_url"] for item in result["admitted"]] == ["clean-short", "clean-broad", "fallback", "clean-last"]
-    assert result["uncertain_rescue_count"] == 1
-    assert result["admitted"][2]["admission_reason"] == "uncertain_raw_profile_match_reserve"
+    assert [item["job_url"] for item in result["admitted"][:3]] == ["clean-short", "clean-broad", "clean-last"]
+    assert result["uncertain_rescue_count"] == 0
+
+    replaceable = row("clean-partial-only", ["P"])
+    rescue_result = select_requirement_aware_jobs(
+        [blocked, fallback, weak_fallback, omitted, clean_broad, replaceable, clean_short], **args
+    )
+    assert [item["job_url"] for item in rescue_result["admitted"]] == [
+        "clean-short", "clean-broad", "fallback", "clean-partial-only"
+    ]
+    assert rescue_result["uncertain_rescue_count"] == 1
+    assert rescue_result["admitted"][2]["admission_reason"] == "uncertain_raw_profile_match_reserve"
     by_name = {item["job_url"]: item for item in result["rows"]}
     assert by_name["clean-short"]["shortlist_uncertainty_reasons"] == []
     assert by_name["omitted"]["shortlist_uncertainty_reasons"] == ["raw_required_bullet_not_represented"]
@@ -1540,3 +1549,12 @@ def test_cutoff_protects_clean_short_and_broad_fit_but_reserves_plausible_uncert
     clean_result = select_requirement_aware_jobs([clean_broad, clean_last, clean_short], **args)
     assert [item["job_url"] for item in clean_result["admitted"]] == ["clean-short", "clean-broad", "clean-last"]
     assert clean_result["uncertain_rescue_count"] == 0
+
+
+@pytest.mark.parametrize("word", ["license", "licenses", "licence", "licences"])
+def test_cutoff_recognizes_license_number_and_spelling_without_false_omissions(word):
+    from fitcv.shortlist_selection import _unrepresented_required_bullets
+
+    clause = f"- Valid electrician {word}."
+    assert _unrepresented_required_bullets("Requirements:\n" + clause, ["SQL"]) == [clause[2:]]
+    assert _unrepresented_required_bullets("Requirements:\n" + clause, ["Valid electrician license"]) == []

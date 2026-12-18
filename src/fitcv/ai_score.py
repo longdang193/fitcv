@@ -404,6 +404,135 @@ def _ranking_context_terms(payload: dict[str, Any]) -> set[str]:
     }
 
 
+def _structured_payload(value: Any) -> dict[str, Any] | None:
+    try:
+        parsed = json.loads(str(value or ""))
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+def _serialize_payload(payload: dict[str, Any]) -> str:
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True)
+
+def _bound_job_summary(value: Any) -> tuple[str, bool, dict[str, Any], list[dict[str, Any]]]:
+    raw = str(value or "")
+    payload = _structured_payload(raw)
+    if payload is None:
+        metadata = {
+            "raw_fields": ["job_requirements"],
+            "selected_fields": ["job_requirements"],
+            "rendered_fields": ["job_requirements"],
+            "model_visible_fields": ["job_requirements"],
+            "omitted_fields": [],
+            "truncated_fields": [],
+        }
+        return raw, False, metadata, [{"job_requirements": raw}]
+    bounded_payload = dict(payload)
+    for key in ("required_skills", "technology_requirements", "preferred_skills", "language_requirements", "responsibilities"):
+        values = bounded_payload.get(key)
+        if isinstance(values, list):
+            bounded_payload[key] = [
+                str(item).strip()
+                if not isinstance(item, dict)
+                else {
+                    field: str(field_value).strip()
+                    for field, field_value in item.items()
+                    if str(field_value or "").strip()
+                }
+                for item in values
+                if isinstance(item, (dict, str, int, float))
+            ]
+    for key in ("title", "seniority", "job_family", "domain", "experience_level", "contract_type", "company_name"):
+        if key in bounded_payload:
+            bounded_payload[key] = _bounded_text(bounded_payload[key], RANKING_TERM_MAX_CHARS)
+    if isinstance(bounded_payload.get("location"), dict):
+        bounded_payload["location"] = {
+            key: _bounded_text(value, RANKING_TERM_MAX_CHARS)
+            for key, value in bounded_payload["location"].items()
+            if value not in (None, "")
+        }
+    selected_fields = [key for key in bounded_payload if key in payload]
+    metadata = {
+        "raw_fields": sorted(str(key) for key in payload),
+        "selected_fields": selected_fields,
+        "rendered_fields": selected_fields,
+        "model_visible_fields": selected_fields,
+        "omitted_fields": [],
+        "truncated_fields": [
+            key for key in selected_fields if bounded_payload.get(key) != payload.get(key)
+        ],
+    }
+    return _serialize_payload(bounded_payload), _serialize_payload(bounded_payload) != raw, metadata, [dict(bounded_payload)]
+
+def _bound_candidate_summary(value: Any) -> tuple[str, bool, dict[str, Any], list[dict[str, Any]]]:
+    raw = str(value or "")
+    payload = _structured_payload(raw)
+    if payload is None:
+        metadata = {
+            "raw_fields": ["candidate_summary"],
+            "selected_fields": ["candidate_summary"],
+            "rendered_fields": ["candidate_summary"],
+            "model_visible_fields": ["candidate_summary"],
+            "omitted_fields": [],
+            "truncated_fields": [],
+        }
+        return raw, False, metadata, [{"candidate_summary": raw}]
+    ordered_keys = (
+        "skills",
+        "languages",
+        "employment",
+        "projects",
+        "achievements",
+        "mandatory_facts",
+        "mandatory_clauses",
+        "education",
+        "certifications",
+        "years_experience",
+        "target_role",
+    )
+    bounded_payload = {
+        key: payload[key]
+        for key in ordered_keys
+        if key in payload
+    }
+    for key in ("skills", "languages", "employment", "projects", "achievements", "education", "certifications"):
+        values = bounded_payload.get(key)
+        if not isinstance(values, list):
+            continue
+        bounded_payload[key] = [
+            {
+                field: (
+                    [str(entry).strip() for entry in field_value if str(entry or "").strip()]
+                    if isinstance(field_value, list)
+                    else str(field_value).strip()
+                )
+                for field, field_value in value.items()
+                if field_value not in (None, "", [])
+            }
+            if isinstance(value, dict)
+            else str(value).strip()
+            for value in values
+            if isinstance(value, (dict, str, int, float))
+        ]
+
+    def serialize(candidate_obj: dict[str, Any] | None = None) -> str:
+        return _serialize_payload(bounded_payload if candidate_obj is None else candidate_obj)
+
+    changed = bounded_payload != payload
+    selected_fields = [key for key in bounded_payload if key in payload]
+    metadata = {
+        "raw_fields": sorted(str(key) for key in payload),
+        "selected_fields": selected_fields,
+        "rendered_fields": selected_fields,
+        "model_visible_fields": selected_fields,
+        "omitted_fields": [key for key in payload if key not in bounded_payload],
+        "truncated_fields": [
+            key for key in selected_fields if bounded_payload.get(key) != payload.get(key)
+        ],
+    }
+    return serialize(), changed, metadata, [json.loads(serialize())]
+
+
 def build_ranking_request(
     job: dict[str, Any],
     candidate_summary: str,
@@ -417,133 +546,6 @@ def build_ranking_request(
 
     source = ranking_input or {}
     request_max_chars = _ranking_request_max_chars(config)
-    def _structured_payload(value: Any) -> dict[str, Any] | None:
-        try:
-            parsed = json.loads(str(value or ""))
-        except (TypeError, ValueError, json.JSONDecodeError):
-            return None
-        return parsed if isinstance(parsed, dict) else None
-
-    def _serialize_payload(payload: dict[str, Any]) -> str:
-        return json.dumps(payload, ensure_ascii=False, sort_keys=True)
-
-    def bound_job_summary(value: Any) -> tuple[str, bool, dict[str, Any], list[dict[str, Any]]]:
-        raw = str(value or "")
-        payload = _structured_payload(raw)
-        if payload is None:
-            metadata = {
-                "raw_fields": ["job_requirements"],
-                "selected_fields": ["job_requirements"],
-                "rendered_fields": ["job_requirements"],
-                "model_visible_fields": ["job_requirements"],
-                "omitted_fields": [],
-                "truncated_fields": [],
-            }
-            return raw, False, metadata, [{"job_requirements": raw}]
-        bounded_payload = dict(payload)
-        for key in ("required_skills", "technology_requirements", "preferred_skills", "language_requirements", "responsibilities"):
-            values = bounded_payload.get(key)
-            if isinstance(values, list):
-                bounded_payload[key] = [
-                    str(item).strip()
-                    if not isinstance(item, dict)
-                    else {
-                        field: str(field_value).strip()
-                        for field, field_value in item.items()
-                        if str(field_value or "").strip()
-                    }
-                    for item in values
-                    if isinstance(item, (dict, str, int, float))
-                ]
-        for key in ("title", "seniority", "job_family", "domain", "experience_level", "contract_type", "company_name"):
-            if key in bounded_payload:
-                bounded_payload[key] = _bounded_text(bounded_payload[key], RANKING_TERM_MAX_CHARS)
-        if isinstance(bounded_payload.get("location"), dict):
-            bounded_payload["location"] = {
-                key: _bounded_text(value, RANKING_TERM_MAX_CHARS)
-                for key, value in bounded_payload["location"].items()
-                if value not in (None, "")
-            }
-        selected_fields = [key for key in bounded_payload if key in payload]
-        metadata = {
-            "raw_fields": sorted(str(key) for key in payload),
-            "selected_fields": selected_fields,
-            "rendered_fields": selected_fields,
-            "model_visible_fields": selected_fields,
-            "omitted_fields": [],
-            "truncated_fields": [
-                key for key in selected_fields if bounded_payload.get(key) != payload.get(key)
-            ],
-        }
-        return _serialize_payload(bounded_payload), _serialize_payload(bounded_payload) != raw, metadata, [dict(bounded_payload)]
-
-    def bound_candidate_summary(value: Any) -> tuple[str, bool, dict[str, Any], list[dict[str, Any]]]:
-        raw = str(value or "")
-        payload = _structured_payload(raw)
-        if payload is None:
-            metadata = {
-                "raw_fields": ["candidate_summary"],
-                "selected_fields": ["candidate_summary"],
-                "rendered_fields": ["candidate_summary"],
-                "model_visible_fields": ["candidate_summary"],
-                "omitted_fields": [],
-                "truncated_fields": [],
-            }
-            return raw, False, metadata, [{"candidate_summary": raw}]
-        ordered_keys = (
-            "skills",
-            "languages",
-            "employment",
-            "projects",
-            "achievements",
-            "mandatory_facts",
-            "mandatory_clauses",
-            "education",
-            "certifications",
-            "years_experience",
-            "target_role",
-        )
-        bounded_payload = {
-            key: payload[key]
-            for key in ordered_keys
-            if key in payload
-        }
-        for key in ("skills", "languages", "employment", "projects", "achievements", "education", "certifications"):
-            values = bounded_payload.get(key)
-            if not isinstance(values, list):
-                continue
-            bounded_payload[key] = [
-                {
-                    field: (
-                        [str(entry).strip() for entry in field_value if str(entry or "").strip()]
-                        if isinstance(field_value, list)
-                        else str(field_value).strip()
-                    )
-                    for field, field_value in value.items()
-                    if field_value not in (None, "", [])
-                }
-                if isinstance(value, dict)
-                else str(value).strip()
-                for value in values
-                if isinstance(value, (dict, str, int, float))
-            ]
-
-        def serialize(candidate_obj: dict[str, Any] | None = None) -> str:
-            return _serialize_payload(bounded_payload if candidate_obj is None else candidate_obj)
-
-        changed = bounded_payload != payload
-        selected_fields = [key for key in bounded_payload if key in payload]
-        metadata = {
-            "raw_fields": sorted(str(key) for key in payload),
-            "selected_fields": selected_fields,
-            "rendered_fields": selected_fields,
-            "model_visible_fields": selected_fields,
-            "omitted_fields": [key for key in payload if key not in bounded_payload],
-            "truncated_fields": [
-                key for key in selected_fields if bounded_payload.get(key) != payload.get(key)
-            ],
-        }
-        return serialize(), changed, metadata, [json.loads(serialize())]
 
     fallback_omissions: dict[str, int] = {}
     if source.get("job_requirements"):
@@ -562,9 +564,9 @@ def build_ranking_request(
             jd_raw = _serialize_payload(_build_fallback_requirements_payload(job, raw_source_jd))
     else:
         jd_raw = build_job_summary_text(job)
-    jd_summary, jd_summary_truncated, job_visibility, _job_variants = bound_job_summary(jd_raw)
+    jd_summary, jd_summary_truncated, job_visibility, _job_variants = _bound_job_summary(jd_raw)
 
-    candidate_text, candidate_summary_truncated, candidate_visibility, _candidate_variants = bound_candidate_summary(
+    candidate_text, candidate_summary_truncated, candidate_visibility, _candidate_variants = _bound_candidate_summary(
         source.get("candidate_summary") or candidate_summary
     )
     mandatory_omissions = {
@@ -1408,7 +1410,7 @@ def build_ranking_job_input(
         return len(json.dumps({
             "routing_part": "ranking_ai_score",
             "prompt": build_scoring_prompt(
-                job_text, candidate_text, [], config=config,
+                _bound_job_summary(job_text)[0], _bound_candidate_summary(candidate_text)[0], [], config=config,
                 _resolved_prompt_id=resolved_prompt_id,
                 _resolved_replacement_text=resolved_replacement_text,
             ),
@@ -1474,9 +1476,10 @@ def build_ranking_job_input(
         return len(json.dumps(rendered, ensure_ascii=False)) - 2
 
     def evidence_cost(item: dict[str, Any]) -> int:
-        packed = project_evidence(item)
-        packed_by_id[id(item)] = packed
-        return packed_evidence_cost(packed)
+        key = id(item)
+        if key not in packed_by_id:
+            packed_by_id[key] = project_evidence(item)
+        return packed_evidence_cost(packed_by_id[key])
 
     # Keep normal-size requests on the original evidence budget. Borrow room from
     # optional context when shortlisted proof cannot fit against the original budget.
@@ -1486,21 +1489,40 @@ def build_ranking_job_input(
     if base_request_size <= request_budget:
         for row in canonical_evidence_pool:
             if _ranking_priority_proof(row):
-                proof_size += packed_evidence_cost(project_evidence(row))
+                proof_size += evidence_cost(row)
                 if proof_size > available_for_evidence:
                     break
-    if base_request_size > request_budget or proof_size > available_for_evidence:
-        base_request_size = empty_request_size(
+    full_context_fits = base_request_size <= request_budget
+    using_compact_trial = not full_context_fits or proof_size > available_for_evidence
+    trial_budget = available_for_evidence
+    if using_compact_trial:
+        compact_size = empty_request_size(
             json.dumps(_ranking_required_payload(requirements, _RANKING_OPTIONAL_JOB_FIELDS), ensure_ascii=False, sort_keys=True),
             json.dumps(_ranking_required_payload(candidate, _RANKING_OPTIONAL_CANDIDATE_FIELDS), ensure_ascii=False, sort_keys=True),
         )
+        trial_budget = max(0, request_budget - compact_size - heading_cost)
 
-    evidence_character_budget = max(0, request_budget - base_request_size - heading_cost)
     projected_evidence = select_ranking_evidence(
         canonical_evidence_pool, job, limit=None,
-        max_characters=evidence_character_budget, semantic_policy=policy,
+        max_characters=trial_budget, semantic_policy=policy,
         character_cost=evidence_cost,
     )
+    if using_compact_trial and full_context_fits:
+        # The pool sum only probes for pressure. Use the proof the selector
+        # actually picked to decide whether compact context is needed.
+        proof_indices = {
+            index for index, row in enumerate(projected_evidence) if _ranking_priority_proof(row)
+        }
+        remaining = available_for_evidence - sum(evidence_cost(projected_evidence[i]) for i in proof_indices)
+        if remaining >= 0:
+            kept = []
+            for index, row in enumerate(projected_evidence):
+                if index in proof_indices:
+                    kept.append(row)
+                elif (cost := evidence_cost(row)) <= remaining:
+                    kept.append(row)
+                    remaining -= cost
+            projected_evidence = kept
     evidence = [
         packed_by_id.get(id(item)) or project_evidence(item)
         for item in projected_evidence
