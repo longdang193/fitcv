@@ -5271,10 +5271,12 @@ def test_process_event_retry_runs_on_subsequent_append_and_startup(
     first = build_process_event(
         process_type="pipeline", process_id="append-recovery", operation="step",
         state="progress", level="info", message="journaled", event_id="journaled-event",
+        recorded_at=datetime.datetime(2026, 1, 1, 0, 0, 0, tzinfo=datetime.timezone.utc),
     )
     second = build_process_event(
         process_type="pipeline", process_id="append-recovery", operation="step",
         state="progress", level="info", message="appended", event_id="appended-event",
+        recorded_at=datetime.datetime(2026, 1, 1, 0, 0, 1, tzinfo=datetime.timezone.utc),
     )
     original_insert = sqlite_store._insert_process_event
     monkeypatch.setattr(
