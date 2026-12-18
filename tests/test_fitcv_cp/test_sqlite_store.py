@@ -4446,6 +4446,8 @@ def test_cv_generation_start_event_marks_active_stage_running() -> None:
 
 
 def test_enrichment_progress_event_marks_active_stage_running() -> None:
+    from dataclasses import replace
+
     run_id = "run-enrichment-stage-progress"
     _create_normalized_run_with_jobs(
         run_id,
@@ -4469,10 +4471,19 @@ def test_enrichment_progress_event_marks_active_stage_running() -> None:
         message="Enrich in progress",
         created_at=datetime.datetime.now(datetime.timezone.utc),
         payload_json=json.dumps(
-            {"phase": "work_progress", "fresh_jobs_total": 30}
+            {"phase": "work_progress", "fresh_jobs_total": 30, "fresh_jobs_completed": 10}
         ),
     )
     sqlite_store.append_event(event)
+    for event_id, payload in (
+        ("older-progress", {"fresh_jobs_completed": 5}),
+        ("invalid-progress", {"fresh_jobs_completed": 31}),
+        ("legacy-progress", {}),
+    ):
+        sqlite_store.append_event(replace(
+            event, event_id=event_id,
+            payload_json=json.dumps({"phase": "work_progress", "fresh_jobs_total": 30, **payload}),
+        ))
 
     with sqlite_store._sqlite_connection(
         Path(sqlite_store._local_sqlite_path()), read_only=True
@@ -4483,14 +4494,14 @@ def test_enrichment_progress_event_marks_active_stage_running() -> None:
             (run_id,),
         ).fetchone()
 
-    stored_event = sqlite_store.get_events(run_id)[0]
-    assert tuple(stage[:3]) == ("running", 0, 30)
-    assert stage[3] == stored_event.created_at.isoformat()
+    assert tuple(stage[:3]) == ("running", 10, 30)
+    assert stage[3] == event.created_at.isoformat()
     assert stage[4] is None
     detail = sqlite_store.get_run_detail(run_id)
     enrichment = next(item for item in detail["stages"] if item["stage_id"] == "enrichment")
     assert enrichment["status"] == "running"
     assert enrichment["progress_total"] == 30
+    assert enrichment["progress_completed"] == 10
 
 
 def test_cv_generation_start_event_does_not_reopen_terminal_stage() -> None:

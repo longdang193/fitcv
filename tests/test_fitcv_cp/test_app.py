@@ -2952,6 +2952,7 @@ def test_timeline_stage_summary_message_includes_concurrency_for_applicable_stag
             {
                 "phase": "batch_progress",
                 "fresh_jobs_total": 9,
+                "fresh_jobs_completed": 4,
                 "reused_jobs_total": 7,
                 "elapsed_secs": 15,
                 "heartbeat_count": 3,
@@ -2997,6 +2998,7 @@ def test_timeline_stage_summary_message_includes_concurrency_for_applicable_stag
         payload_json=json.dumps({"output_snapshot": {"cv_generation_concurrency_effective": 2}}),
     )
     assert "concurrency 2" in _timeline_stage_summary_message(enrich_event, {})
+    assert "completed 4/9" in _timeline_stage_summary_message(enrich_event, {})
     assert "concurrency 4" in _timeline_stage_summary_message(ranking_event, {})
     assert "concurrency 3" in _timeline_stage_summary_message(cv_analysis_event, {})
     assert "concurrency 2" in _timeline_stage_summary_message(cv_gen_event, {})

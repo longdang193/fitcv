@@ -3183,6 +3183,35 @@ def test_enrich_jobs_with_reuse_uses_one_parallel_scheduler_in_debug_and_normal_
     assert [row["job_url"] for row in fresh] == [job["job_url"] for job in jobs]
 
 
+def test_enrich_heartbeat_counts_settled_rows_before_persistence(monkeypatch) -> None:
+    from threading import Event
+
+    jobs = [{"job_url": f"https://example.com/{i}"} for i in range(2)]
+    release = Event()
+    progress = []
+    store = MagicMock()
+    store.lookup_reusable_structured_jobs.return_value = {}
+
+    def fake_enrich_batch(rows, config, *, on_item_complete, **_kwargs):
+        on_item_complete(rows[0])
+        assert release.wait(10)
+        on_item_complete(rows[1])
+        return rows
+
+    def heartbeat(payload):
+        progress.append(payload)
+        if payload["phase"] == "work_progress":
+            release.set()
+
+    monkeypatch.setenv("FITCV_ENRICH_HEARTBEAT_SECS", "5")
+    monkeypatch.setattr("fitcv.pipeline.enrich_batch", fake_enrich_batch)
+    _enrich_jobs_with_reuse(jobs, {}, pipeline_store=store, heartbeat_callback=heartbeat)
+
+    assert [(p["phase"], p.get("fresh_jobs_completed")) for p in progress] == [
+        ("work_start", 0), ("work_progress", 1), ("work_done", 2),
+    ]
+
+
 def test_enrich_jobs_with_reuse_flushes_completed_rows_in_tens_plus_remainder(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

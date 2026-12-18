@@ -587,7 +587,12 @@ def _enrich_jobs_with_reuse(
                 if job_url:
                     incrementally_saved_fresh_urls.add(job_url)
 
+        # Only the completion collector increments this counter. The heartbeat
+        # thread reads it independently of the persistence buffer and batch size.
+        fresh_jobs_completed = 0
+
         def _on_item_complete(row: dict[str, Any]) -> None:
+            nonlocal fresh_jobs_completed
             finalized_row = _finalize_fresh_enriched_rows(
                 [row],
                 raw_job_fingerprints=raw_job_fingerprints,
@@ -595,6 +600,7 @@ def _enrich_jobs_with_reuse(
             )[0]
             if str(finalized_row.get("enrich_reuse_status") or "") != ENRICHMENT_FALLBACK_STATUS:
                 persistence_buffer.append(finalized_row)
+            fresh_jobs_completed += 1
             if len(persistence_buffer) >= _ENRICH_PERSISTENCE_BUFFER_SIZE:
                 _flush_persistence_buffer()
 
@@ -628,6 +634,7 @@ def _enrich_jobs_with_reuse(
                 {
                     "phase": "work_start",
                     "fresh_jobs_total": len(fresh_jobs),
+                    "fresh_jobs_completed": 0,
                     "reused_jobs_total": len(reused_rows_by_url),
                     "heartbeat_interval_secs": heartbeat_interval_secs,
                 }
@@ -650,6 +657,7 @@ def _enrich_jobs_with_reuse(
                         {
                             "phase": "work_progress",
                             "fresh_jobs_total": len(fresh_jobs),
+                            "fresh_jobs_completed": fresh_jobs_completed,
                             "reused_jobs_total": len(reused_rows_by_url),
                             "heartbeat_count": heartbeat_count,
                             "elapsed_secs": int(elapsed_secs),
@@ -667,6 +675,7 @@ def _enrich_jobs_with_reuse(
                 {
                     "phase": "work_done",
                     "fresh_jobs_total": len(fresh_jobs),
+                    "fresh_jobs_completed": len(fresh_rows),
                     "reused_jobs_total": len(reused_rows_by_url),
                     "fresh_rows_total": len(fresh_rows),
                 }
