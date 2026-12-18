@@ -28,6 +28,7 @@ from functools import lru_cache
 from typing import Any
 
 from fitcv.config import get_embedding_model, normalize_embedding_config
+from fitcv.shortlist_progress import ShortlistProgress, shortlist_embedding_activity
 from fitcv.shortlist_runtime import (
     build_contract_fingerprint,
     configure_sqlite_connection,
@@ -1115,12 +1116,17 @@ def embed_and_store_jobs(
                         "AND embedding_input_signature=? AND embedding_contract_fingerprint=?",
                         key,
                     )
-    for job, signature_record, chunk in prepared_jobs:
+    progress = config.get("_shortlist_progress")
+    for processed, (job, signature_record, chunk) in enumerate(prepared_jobs):
+        if isinstance(progress, ShortlistProgress):
+            progress.processed = processed
         if _embedding_cancelled(config.get("_embedding_cancellation_event")):
             break
         key = (str(job.get("job_url") or ""), chunk["chunk_type"], signature_record["signature"], contract_fingerprint)
         if key in existing:
             job["embedding_reuse_status"] = REUSED_CACHED_EMBEDDING_STATUS
+            if isinstance(progress, ShortlistProgress):
+                progress.reused += 1
             continue
         if backend_failed and configured_backend in SEMANTIC_EMBEDDING_BACKENDS:
             continue
@@ -1130,7 +1136,8 @@ def embed_and_store_jobs(
             "_embedding_input_kind": "job_summary" if chunk.get("chunk_type") == JOB_SUMMARY_CHUNK_TYPE else "evidence",
             "_job_summary_payload": signature_record["payload"] if chunk.get("chunk_type") == JOB_SUMMARY_CHUNK_TYPE else None,
         }
-        embedding_result = generate_embedding_with_metadata(chunk["chunk_text"], document_config)
+        with shortlist_embedding_activity(document_config):
+            embedding_result = generate_embedding_with_metadata(chunk["chunk_text"], document_config)
         if not isinstance(embedding_result.get("embedding"), list):
             failure_scope = str(embedding_result.get("failure_scope") or "item")
             if failure_scope == "backend":
@@ -1147,6 +1154,8 @@ def embed_and_store_jobs(
         actual_contract_fingerprint = str(embedding_result["contract_fingerprint"])
         job["embedding_contract_fingerprint"] = actual_contract_fingerprint
         job["embedding_reuse_status"] = FRESH_EMBEDDING_STATUS
+        if isinstance(progress, ShortlistProgress):
+            progress.fresh += 1
         rows.append(
             {
                 "job_url": str(job.get("job_url") or ""),
@@ -1159,6 +1168,10 @@ def embed_and_store_jobs(
                 "embedding_input_signature_payload_json": signature_record["payload_json"],
             }
         )
+
+    else:
+        if isinstance(progress, ShortlistProgress):
+            progress.processed = len(prepared_jobs)
 
     def _write_job_embeddings() -> None:
         with sqlite_connection(sqlite_path(), timeout=30) as conn:

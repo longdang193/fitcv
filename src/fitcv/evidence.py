@@ -49,6 +49,7 @@ from fitcv.candidate import (
     managed_candidate_profile_provenance,
 )
 from fitcv.config import get_embedding_model, normalize_embedding_config, normalize_evidence_retrieval_config
+from fitcv.shortlist_progress import shortlist_embedding_activity
 from fitcv.semantic_snapshot import (
     build_semantic_snapshot,
     compile_semantic_policy,
@@ -1236,7 +1237,8 @@ def _embed_text_cached(
                 "_embedding_request_role": role,
                 "_embedding_instruction_applied": True,
             }
-            embedding_result = generate_embedding_with_metadata(prepared_text, request_config, model_name=model_name)
+            with shortlist_embedding_activity(request_config):
+                embedding_result = generate_embedding_with_metadata(prepared_text, request_config, model_name=model_name)
             in_flight.set_result(dict(embedding_result))
         except BaseException as exc:
             in_flight.set_exception(exc)

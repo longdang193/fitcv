@@ -20,6 +20,7 @@ import {
   shouldLoadRunJobs,
   shouldRefreshActivePollJobs,
 } from "./run-detail-page";
+import { EventConsole } from "./components/EventConsole";
 import { parsePipelineResultTitleFilters } from "./title-filters";
 import { isRunPollingActive, PipelineRunResource, RunEventRecord, RunJobItem } from "../runs/types";
 import { apiClient, ApiClientError } from "../../lib/api-client";
@@ -306,6 +307,18 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
       { event_id: "enrich", time: "2", stage_id: "enrich_heartbeat", level: "info", operation: "heartbeat", state: "running", message: "Enrich in progress" },
     ])).toBe("Enrichment");
   });
+  it("renders Gemini progress and labels Shortlisting before the stage completes", () => {
+    const message = "Gemini evidence retrieval · 0/2 jobs processed · waiting on Gemini";
+    const events: RunEventRecord[] = [
+      { event_id: "screen", time: "1", stage_id: "screening", level: "info", operation: "screening", state: "recorded", message: "Screened" },
+      { event_id: "shortlist-start", time: "2", stage_id: "shortlist_started", level: "info", operation: "shortlist_started", state: "recorded", message: "Shortlisting started" },
+      { event_id: "shortlist-wait", time: "3", stage_id: "shortlist_progress", level: "info", operation: "shortlist_progress", state: "recorded", message },
+    ];
+    expect(resolveActivePipelineStageLabel(events.slice(0, 2))).toBe("Shortlisting");
+    expect(resolveActivePipelineStageLabel(events)).toBe("Shortlisting");
+    expect(renderToStaticMarkup(<EventConsole events={events} isLive onRefresh={() => {}} />)).toContain(message);
+  });
+
   beforeEach(() => {
     vi.restoreAllMocks();
   });

@@ -34,6 +34,7 @@ from fitcv.embeddings import (
     generate_embedding_with_metadata,
     get_shortlist_embedding_model,
 )
+from fitcv.shortlist_progress import shortlist_embedding_activity
 from fitcv.shortlist_runtime import (
     build_contract_fingerprint,
     configure_sqlite_connection,
@@ -602,7 +603,8 @@ def resolve_candidate_query_embedding(
                 (signature_record["signature"], contract_record["fingerprint"]),
             )
         request_config = {**config, "_embedding_request_role": "query"}
-        embedding_result = generate_embedding_with_metadata(query_text, request_config)
+        with shortlist_embedding_activity(request_config):
+            embedding_result = generate_embedding_with_metadata(query_text, request_config)
         actual_backend_id = str(embedding_result.get("backend_id") or configured_backend_id)
         embedding_backend_metadata = {
             key: embedding_result.get(key)
