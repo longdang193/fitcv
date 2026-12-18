@@ -544,3 +544,30 @@ def test_newline_rebase_rejects_legacy_offset_inside_a_different_word():
         "source_spans": [{"source_field": "description", "text": "R", "start": 0, "end": 1}],
     }]}
     assert enrich._rebase_grounded_cache_newlines(legacy, source, source.replace("\n", "\r\n")) is None
+
+
+@pytest.mark.parametrize(("gaps", "operator", "verified"), [
+    ((" and ", ", "), "AND", False),
+    ((" or ", ", "), "OR", False),
+    ((", ", " and "), "AND", True),
+    ((", ", ", and "), "AND", True),
+    ((", ", ", or "), "OR", True),
+    ((" und ", " und "), "AND", True),
+    ((" ", " and "), "AND", False),
+    ((", ", ", "), "AND", False),
+])
+def test_three_child_connector_list_grounding(gaps, operator, verified):
+    children = ("a driving licence", "a field qualification", "a safety certificate")
+    quote = f"Must hold {children[0]}{gaps[0]}{children[1]}{gaps[1]}{children[2]}."
+    job = _parsed_job(quote, [
+        {"occurrence_id": "group", "value": quote, "source_text": quote,
+         "compound_operator": operator, "child_occurrence_ids": ["one", "two", "three"]},
+        *[
+            {"occurrence_id": identity, "value": child, "source_text": child}
+            for identity, child in zip(("one", "two", "three"), children, strict=True)
+        ],
+    ], qualifications=list(children))
+    assert {row["source_grounding"] for row in job["mandatory_clauses"]} == {
+        "verified" if verified else "unverified"
+    }
+    assert any(row.required for row in build_requirement_occurrences(job)) is verified

@@ -1370,17 +1370,27 @@ _COMPOUND_CONNECTOR_GAP = re.compile(
 def _source_compound_operator(source: str, spans: list[tuple[int, int]]) -> str | None:
     """Recognize only a consistent explicit connector between quoted children."""
     ordered = sorted(spans)
-    operators: set[str] = set()
+    operator: str | None = None
     for (_, previous_end), (start, _) in zip(ordered, ordered[1:]):
         if previous_end > start:
             return None
-        gap = _COMPOUND_CONNECTOR_GAP.fullmatch(source[previous_end:start])
+        separator = source[previous_end:start]
+        gap = _COMPOUND_CONNECTOR_GAP.fullmatch(separator)
         if gap is None:
             return None
         connector = gap.group(1)
-        if connector:
-            operators.add("AND" if connector.casefold() in {"and", "und"} else "OR")
-    return next(iter(operators)) if len(operators) == 1 else None
+        if not connector:
+            # Leading commas may belong to a conventional list (A, B and C).
+            # A bare separator after a conjunction (A and B, C) does not
+            # establish whether the next child belongs to the same group.
+            if operator is not None or separator.strip() != ",":
+                return None
+            continue
+        found = "AND" if connector.casefold() in {"and", "und"} else "OR"
+        if operator is not None and found != operator:
+            return None
+        operator = found
+    return operator
 
 
 def _validate_grounded_clause_graph(
