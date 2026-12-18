@@ -18,7 +18,7 @@ lifecycle:
 
 import hashlib
 import re
-from typing import Any
+from typing import Any, Mapping
 
 from fitcv.ingest import build_source_location, snake_case_keys
 
@@ -30,6 +30,17 @@ _WHITESPACE_RE = re.compile(r"\s+")
 def normalize_whitespace(text: str) -> str:
     """Collapse runs of whitespace (including newlines) to single spaces and strip."""
     return _WHITESPACE_RE.sub(" ", text).strip()
+
+
+def get_enrichment_source_description(job: Mapping[str, Any]) -> str:
+    """Use original scraper layout only when its text matches the normalized description."""
+    description = job.get("description")
+    if not isinstance(description, str):
+        return str(description or "")
+    original = job.get("_enrichment_source_description")
+    if isinstance(original, str) and normalize_whitespace(original) == normalize_whitespace(description):
+        return original
+    return description
 
 
 # ── exact deduplication ───────────────────────────────────────────────────────
@@ -321,7 +332,17 @@ def normalize_job(job: dict[str, Any]) -> dict[str, Any]:
 
     # Whitespace-clean the description (main text field)
     if "description" in result:
+        extracted_description = result["description"]
+        original = get_enrichment_source_description({
+            "description": extracted_description,
+            "_enrichment_source_description": job.get("_enrichment_source_description"),
+        })
         result["description"] = normalize_whitespace(str(result["description"]))
+        # Keep layout available to enrichment without changing the existing
+        # normalized description, near-duplicate decisions or raw fingerprint.
+        result.pop("_enrichment_source_description", None)
+        if isinstance(extracted_description, str) and original != result["description"]:
+            result["_enrichment_source_description"] = original
 
     # Parse numeric fields
     result["applications_count_int"] = parse_applications_count(

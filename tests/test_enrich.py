@@ -1310,7 +1310,7 @@ def test_merge_scraped_and_enriched_keeps_technology_mentions_separate_from_requ
     assert result["tech_stack"] == ["Excel", "Sheets", "SQL", "BI-Tools"]
 
 
-def test_merge_scraped_and_enriched_splits_malformed_pipe_separators_in_requirements() -> None:
+def test_merge_scraped_and_enriched_keeps_ambiguous_pipe_list_as_hints() -> None:
     result = merge_scraped_and_enriched(
         scraped={"job_url": "https://example.com/jobs/malformed", "description": "Kenntnisse: Excel | Power BI und SQL"},
         enriched={
@@ -1320,9 +1320,10 @@ def test_merge_scraped_and_enriched_splits_malformed_pipe_separators_in_requirem
         },
         config={},
     )
-    assert result["required_skills"] == ["Excel", "Power BI", "SQL"]
+    assert result["required_skills"] == []
+    assert result["preferred_skills"] == ["Excel", "Power BI", "SQL"]
 
-def test_merge_scraped_and_enriched_supplements_sparse_generic_required_skills_from_description() -> None:
+def test_merge_keeps_disjunctive_experience_mentions_nonmandatory() -> None:
     result = merge_scraped_and_enriched(
         scraped={
             "job_url": "https://example.com/jobs/account-manager",
@@ -1363,13 +1364,9 @@ def test_merge_scraped_and_enriched_supplements_sparse_generic_required_skills_f
         config={},
     )
 
-    assert result["required_skills"] == ["CRM", "Account Management", "Customer Success", "B2B-Vertrieb"]
-    assert result["required_skills_canonical"] == [
-        "account management",
-        "b2b-vertrieb",
-        "crm",
-        "customer success",
-    ]
+    assert result["required_skills"] == ["CRM"]
+    assert result["required_skills_canonical"] == ["crm"]
+    assert result["preferred_skills"] == ["Account Management", "Customer Success", "B2B-Vertrieb"]
     assert result["required_skill_entities"] == []
 
 
@@ -1528,7 +1525,7 @@ def test_lookup_reusable_structured_jobs_skips_semantically_blank_cached_row(
     assert reusable == {}
 
 
-def test_lookup_reusable_structured_jobs_repairs_sparse_generic_required_skills_from_description(
+def test_lookup_reusable_structured_jobs_keeps_disjunctive_terms_nonmandatory(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -1608,18 +1605,10 @@ def test_lookup_reusable_structured_jobs_repairs_sparse_generic_required_skills_
         enrich_contract_fingerprint="contract-1",
     )
 
-    assert reusable["https://example.com/jobs/reused-account-manager"]["required_skills"] == [
-        "CRM",
-        "Account Management",
-        "Customer Success",
-        "B2B-Vertrieb",
-    ]
-    assert reusable["https://example.com/jobs/reused-account-manager"]["required_skills_canonical"] == [
-        "account management",
-        "b2b-vertrieb",
-        "crm",
-        "customer success",
-    ]
+    result = reusable["https://example.com/jobs/reused-account-manager"]
+    assert result["required_skills"] == ["CRM"]
+    assert result["required_skills_canonical"] == ["crm"]
+    assert result["preferred_skills"] == ["Account Management", "Customer Success", "B2B-Vertrieb"]
 
 
 def test_apply_structured_normalization_preserves_fractional_years_in_dict_payload() -> None:
