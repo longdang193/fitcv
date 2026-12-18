@@ -1475,23 +1475,6 @@ def _validate_pipeline_stage_name(stage_name: str | None) -> str | None:
     return normalized
 
 
-def next_pipeline_stage(stage_name: str | None) -> str | None:
-    normalized = _validate_pipeline_stage_name(stage_name)
-    if normalized is None:
-        return PIPELINE_STAGE_SEQUENCE[0]
-    stage_index = PIPELINE_STAGE_SEQUENCE.index(normalized)
-    if stage_index + 1 >= len(PIPELINE_STAGE_SEQUENCE):
-        return None
-    return PIPELINE_STAGE_SEQUENCE[stage_index + 1]
-
-
-def completed_pipeline_stages_through(stage_name: str | None) -> list[str]:
-    normalized = _validate_pipeline_stage_name(stage_name)
-    if normalized is None:
-        return []
-    stage_index = PIPELINE_STAGE_SEQUENCE.index(normalized)
-    return list(PIPELINE_STAGE_SEQUENCE[: stage_index + 1])
-
 def _normalize_late_stage_reuse_snapshots(reuse_snapshots: dict[str, Any] | None) -> dict[str, list[dict[str, Any]]]:
     payload = dict(reuse_snapshots or {})
     ranking_rows: list[dict[str, Any]] = []
@@ -3539,13 +3522,21 @@ def _build_single_direct_cv_generation_input(
                 config=config,
                 evidence_projection=resolved_evidence_projection,
             )
+        except PipelineCancelled:
+            raise
         except Exception:
             if not profile_evidence_ids:
                 raise ValueError("candidate_profile_evidence_unavailable")
+            policy = config.get("semantic_policy")
+            if not isinstance(policy, dict):
+                from fitcv.semantic_snapshot import compile_semantic_policy as compile_fallback_policy
+
+                policy = compile_fallback_policy(config)
             selected_evidence = select_ranking_evidence(
                 list(resolved_evidence_projection.get("items") or []),
                 job,
                 limit=top_k,
+                semantic_policy=policy,
             )
             evidence_bundle = {
                 "selected_evidence": selected_evidence,
