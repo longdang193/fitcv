@@ -1730,7 +1730,10 @@ def _execute_ranking_runtime(
     ranking_request: dict[str, Any] | None = None,
     resolved_route: LlmRouting | None = None,
     transport_pool: LlmTransportPool | None = None,
+    cancellation_callback: Callable[[], None] | None = None,
 ) -> LlmRuntimeResult:
+    if cancellation_callback is not None:
+        cancellation_callback()
     record = ranking_request or build_ranking_request(job, candidate_summary, top_evidence, config, resolved_route=resolved_route)
     request = record["request"]
 
@@ -1772,6 +1775,7 @@ def _execute_ranking_runtime(
         resolved_route=record["route"],
         transport_pool=transport_pool,
         retry_policy=dict((config.get("runtime_inputs") or {}).get("system_settings_snapshot") or {}),
+        **({"cancellation_callback": cancellation_callback} if cancellation_callback is not None else {}),
     )
 
 
@@ -1825,6 +1829,7 @@ def score_job(
     ranking_request: dict[str, Any] | None = None,
     resolved_route: LlmRouting | None = None,
     transport_pool: LlmTransportPool | None = None,
+    cancellation_callback: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Score one job through shared LLM runtime."""
     return _ranking_result_to_row(
@@ -1837,6 +1842,7 @@ def score_job(
             ranking_request=ranking_request,
             resolved_route=resolved_route,
             transport_pool=transport_pool,
+            **({"cancellation_callback": cancellation_callback} if cancellation_callback is not None else {}),
         ),
     )
 
@@ -1853,6 +1859,7 @@ def run_ai_scoring(
     ranking_inputs: dict[str, dict[str, Any]] | None = None,
     resolved_route: LlmRouting | None = None,
     transport_pool: LlmTransportPool | None = None,
+    cancellation_callback: Callable[[], None] | None = None,
 ) -> list[dict[str, Any]]:
     """Score at most top_n shortlisted jobs.
 
@@ -1877,20 +1884,27 @@ def run_ai_scoring(
     transport_pool = transport_pool or get_llm_transport_pool()
 
     def _score_single(input_index: int, job: dict[str, Any]) -> dict[str, Any]:
+        cancelled: BaseException | None = None
+
+        def check_cancelled() -> None:
+            nonlocal cancelled
+            if cancellation_callback is not None:
+                try:
+                    cancellation_callback()
+                except BaseException as exc:
+                    cancelled = exc
+                    raise
+
+        check_cancelled()
+        cancel_kwargs = {"cancellation_callback": check_cancelled} if cancellation_callback is not None else {}
         ranking_input_source = job.get("ranking_input") or {}
-        if not ranking_input_source and ranking_inputs:
-            identity_keys = job_identity_index_keys(job)
+        if ranking_inputs:
             ranking_input_source = next(
-                (
-                    ranking_inputs[key]
-                    for key in identity_keys
-                    if key in ranking_inputs
-                ),
-                {},
+                (ranking_inputs[key] for key in job_identity_index_keys(job) if key in ranking_inputs),
+                ranking_input_source,
             )
         ranking_input = dict(ranking_input_source)
-        resolved_request_snapshot = ranking_input_source.pop(_RESOLVED_RANKING_REQUEST_KEY, None)
-        ranking_input.pop(_RESOLVED_RANKING_REQUEST_KEY, None)
+        resolved_request_snapshot = ranking_input.pop(_RESOLVED_RANKING_REQUEST_KEY, None)
         if "candidate_evidence" in ranking_input:
             top_evidence = list(ranking_input.get("candidate_evidence") or [])
         else:
@@ -1911,6 +1925,7 @@ def run_ai_scoring(
                 }
             else:
                 request_record = build_ranking_request(job, scoring_candidate_summary, top_evidence, config, ranking_input=ranking_input, resolved_route=resolved_route)
+            check_cancelled()
             if runtime_observation_callback is None:
                 score_row = score_job(
                     job=job,
@@ -1920,13 +1935,19 @@ def run_ai_scoring(
                     ranking_request=request_record,
                     resolved_route=request_record["route"],
                     transport_pool=transport_pool,
+                    **cancel_kwargs,
                 )
+                check_cancelled()
                 score_row["ranking_input_diagnostics"] = build_ranking_input_diagnostics(
                     ranking_input,
                     request_record,
                 )
                 return score_row
-            result = _execute_ranking_runtime(job, scoring_candidate_summary, top_evidence, config, ranking_request=request_record, transport_pool=transport_pool)
+            result = _execute_ranking_runtime(
+                job, scoring_candidate_summary, top_evidence, config,
+                ranking_request=request_record, transport_pool=transport_pool, **cancel_kwargs,
+            )
+            check_cancelled()
             identity_keys = job_identity_keys(job)
             try:
                 runtime_observation_callback(
@@ -1950,6 +1971,7 @@ def run_ai_scoring(
             )
             return score_row
         except RankingInputBudgetExceeded as exc:
+            check_cancelled()
             return {
                 "job_url": str(job.get("job_url", "")),
                 **{
@@ -1975,6 +1997,9 @@ def run_ai_scoring(
                 },
             }
         except Exception as exc:  # noqa: BLE001
+            if exc is cancelled:
+                raise
+            check_cancelled()
             return {
                 "job_url": str(job.get("job_url", "")),
                 **{
@@ -1995,18 +2020,27 @@ def run_ai_scoring(
                 ),
             }
 
+    if cancellation_callback is not None:
+        cancellation_callback()
     scored_by_index: dict[int, dict[str, Any]] = {}
     if ranking_concurrency <= 1:
         for index, job in enumerate(selected_jobs):
             scored_by_index[index] = _score_single(index, job)
     else:
         with ThreadPoolExecutor(max_workers=ranking_concurrency) as executor:
-            future_to_index = {
-                executor.submit(_score_single, index, job): index
-                for index, job in enumerate(selected_jobs)
-            }
-            for future in as_completed(future_to_index):
-                scored_by_index[future_to_index[future]] = future.result()
+            future_to_index = {}
+            try:
+                for index, job in enumerate(selected_jobs):
+                    if cancellation_callback is not None:
+                        cancellation_callback()
+                    future_to_index[executor.submit(_score_single, index, job)] = index
+                for future in as_completed(future_to_index):
+                    scored_by_index[future_to_index[future]] = future.result()
+            finally:
+                for future in future_to_index:
+                    future.cancel()
+    if cancellation_callback is not None:
+        cancellation_callback()
     return [scored_by_index[i] for i in range(len(selected_jobs))]
 
 

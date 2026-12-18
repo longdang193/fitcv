@@ -1,0 +1,132 @@
+"""Ranking safety and request reuse through the real request and scoring paths."""
+
+from contextlib import nullcontext
+from threading import Event, Lock
+from types import SimpleNamespace
+
+import pytest
+
+from fitcv import ai_score, pipeline_stage_runner as runner
+from fitcv.runtime_routing import LlmRouting
+
+_ROUTE = LlmRouting("openai_compatible", "https://invalid.example/v1", "responses", "test", 2.0)
+
+
+class _Cancelled(RuntimeError):
+    pass
+
+
+def _jobs(count):
+    return [
+        {
+            "run_job_id": f"job-{i}", "raw_job_fingerprint": f"source-{i}",
+            "job_url": f"https://example.test/jobs/{i}", "title": f"SQL analyst {i}",
+            "required_skills": ["SQL"],
+        }
+        for i in range(count)
+    ]
+
+
+def _stage(*, jobs, state, score, prefetch=None, fingerprint=None, cancel=None, rank=None, persist=None):
+    return runner.execute_ranking_stage(
+        run_id="offline-rank", state=state, shortlist=jobs,
+        candidate_summary="", profile={"skills": ["SQL"]},
+        config={"pipeline": {"ai_score_top_n": len(jobs)}}, final_top_n=len(jobs),
+        reporter=None, pipeline_store=SimpleNamespace(store_final_ranking=persist or (lambda *_: None)),
+        observe_span=lambda *a, **k: nullcontext(), set_span_attributes=lambda *_: None,
+        cancellation_check=cancel, cancellation_error_cls=_Cancelled,
+        ranking_ai_score_reuse_index={},
+        build_ai_score_input_fingerprint=fingerprint or ai_score.build_ai_score_input_fingerprint,
+        extract_job_url=lambda job: job["job_url"], run_ai_scoring=score,
+        build_ranking_features=lambda *_: [], rank_jobs=rank or (lambda *_a, **_kw: []),
+        evidence_projection={"items": []}, resolve_llm_routing_callback=lambda *_a, **_kw: _ROUTE,
+        prefetch_ranking_reuse=prefetch,
+    )
+
+
+def test_prefetch_and_dispatch_use_one_exact_request_per_job(monkeypatch):
+    jobs = _jobs(3)
+    # This optional compatibility field must not override the freshly prepared stage request.
+    jobs[0]["ranking_input"] = {"job_requirements": "old input must not be sent"}
+    prepared, packed, dispatched, prefetches = [], [], [], []
+    original_prepare = runner.prepare_ranking_job_input
+    original_request = ai_score.build_ranking_request
+
+    def prepare(job, *args, **kwargs):
+        prepared.append(job["run_job_id"])
+        return original_prepare(job, *args, **kwargs)
+
+    def pack(job, *args, **kwargs):
+        result = original_request(job, *args, **kwargs)
+        packed.append((job["run_job_id"], result["request"].prompt))
+        return result
+
+    def score_job(*, job, ranking_request, **_kwargs):
+        assert prefetches and len(prefetches[0]) == len(jobs)
+        dispatched.append((job["run_job_id"], ranking_request["request"].prompt))
+        return {**job, "ai_score": 0.6, "score_status": "valid"}
+
+    monkeypatch.setattr(runner, "prepare_ranking_job_input", prepare)
+    monkeypatch.setattr(ai_score, "build_ranking_request", pack)
+    monkeypatch.setattr(ai_score, "score_job", score_job)
+    state = {}
+    _stage(jobs=jobs, state=state, score=ai_score.run_ai_scoring, prefetch=prefetches.append)
+    assert prepared == [job["run_job_id"] for job in jobs]
+    assert len(packed) == len(dispatched) == len(jobs)
+    assert packed == dispatched
+    assert len(prefetches) == 1
+    assert all("old input must not be sent" not in prompt for _, prompt in dispatched)
+    assert prefetches[0] == [
+        item["request_fingerprint"] for item in state["ranking_admission_manifest"]["rows"]
+    ]
+
+
+@pytest.mark.parametrize("observation", [False, True])
+@pytest.mark.parametrize("concurrency", [1, 2])
+def test_ranking_propagates_cancel_and_skips_waiting_scoring_jobs(monkeypatch, observation, concurrency):
+    cancelled, gate = Event(), Lock()
+    started, observed = [], []
+
+    def check():
+        if cancelled.is_set():
+            raise _Cancelled("ranking cancelled")
+
+    def execute(_request, *, cancellation_callback=None, **_kwargs):
+        assert cancellation_callback is not None
+        with gate:
+            cancellation_callback()
+            started.append("dispatched")
+            cancelled.set()
+        cancellation_callback()
+        pytest.fail("cancellation callback returned")
+
+    monkeypatch.setattr(ai_score, "execute_llm_task", execute)
+    monkeypatch.setattr(ai_score, "get_stage_runtime_concurrency", lambda *_a, **_k: concurrency)
+    with pytest.raises(_Cancelled, match="ranking cancelled"):
+        ai_score.run_ai_scoring(
+            _jobs(10), "candidate", {}, resolved_route=_ROUTE,
+            runtime_observation_callback=observed.append if observation else None,
+            cancellation_callback=check,
+        )
+    assert started == ["dispatched"]
+    assert not observed
+
+
+def test_cancellation_after_ranking_does_not_publish_results():
+    cancelled = False
+    state, written = {}, []
+
+    def rank(*_a, **_kw):
+        nonlocal cancelled
+        cancelled = True
+        return []
+
+    with pytest.raises(_Cancelled, match="Cancelled during ranking"):
+        _stage(
+            jobs=_jobs(1), state=state,
+            score=lambda batch, *_a, **_k: [{**batch[0], "ai_score": 0.6, "score_status": "valid"}],
+            cancel=lambda: cancelled, rank=rank, persist=lambda *_: written.append(True),
+        )
+    assert not written
+    assert "ranked" not in state
+    assert "stage6_to_stage7_handoffs" not in state

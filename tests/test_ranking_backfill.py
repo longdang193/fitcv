@@ -205,9 +205,31 @@ def test_sole_nonlocal_failure_without_reuse_does_not_open_reserve(monkeypatch, 
     assert state["ranking_admission_manifest"]["backfill"]["outcome"] == "initial_scoring_unhealthy"
 
 
-def test_multiple_local_rejections_without_fresh_success_do_not_open_reserve(monkeypatch):
+def test_multiple_local_rejections_without_fresh_success_allow_one_probe(monkeypatch):
     failure = {"ai_score": None, "score_status": "unscored", "failure_code": "input_budget_exceeded"}
     calls, state = _stage(monkeypatch, initial=2, total=4, overrides={0: failure, 1: failure})
-    assert calls == [[0, 1]]
-    assert state["ranked"] == []
+    assert calls == [[0, 1], [2]]
+    assert [row["run_job_id"] for row in state["ranked"]] == ["2"]
+    assert state["ranking_admission_manifest"]["backfill"] == {"budget": 1, "outcome": "attempted"}
+
+
+def test_multiple_preflight_rejections_allow_only_one_probe_without_provider_health(monkeypatch):
+    local = {"ai_score": None, "score_status": "unscored", "failure_code": "input_budget_exceeded"}
+    calls, state = _stage(monkeypatch, initial=10, total=13, overrides={8: local, 9: local}, reuse=_valid_exact_hits(8))
+    assert calls == [[8, 9], [10]]
+    assert len(state["ranked"]) == 9
+    assert state["ranking_admission_manifest"]["backfill"] == {"budget": 1, "outcome": "attempted"}
+
+
+def test_preflight_rejections_do_not_dilute_successful_provider_attempts(monkeypatch):
+    local = {"ai_score": None, "score_status": "unscored", "failure_code": "mandatory_input_incomplete"}
+    calls, state = _stage(monkeypatch, initial=10, total=13, overrides={7: local, 8: local}, reuse=_valid_exact_hits(7))
+    assert calls == [[7, 8, 9], [10]]
+    assert state["ranking_admission_manifest"]["backfill"] == {"budget": 1, "outcome": "attempted"}
+
+
+def test_local_rejection_does_not_excuse_a_provider_timeout(monkeypatch):
+    local = {"ai_score": None, "score_status": "unscored", "failure_code": "input_budget_exceeded"}
+    calls, state = _stage(monkeypatch, initial=10, total=13, overrides={8: local, 9: _TEMPORARY}, reuse=_valid_exact_hits(8))
+    assert calls == [[8, 9]]
     assert state["ranking_admission_manifest"]["backfill"]["outcome"] == "initial_scoring_unhealthy"

@@ -1163,7 +1163,8 @@ def test_fingerprint_request_is_reused_for_scoring_after_budget_reduction(
     assert len(render_calls) > 1  # The resolver removed optional evidence after preserving core context.
     assert scored_prompts == [serialized_prompt]
     assert scored_requests == [serialized_request]
-    assert "_resolved_ranking_request" not in ranking_input
+    assert ranking_input["_resolved_ranking_request"]["request_payload"] == serialized_request
+    assert "_resolved_ranking_request" not in rows[0]
     assert rows[0]["score_status"] == "valid"
 
 

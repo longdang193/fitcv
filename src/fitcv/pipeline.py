@@ -176,7 +176,6 @@ from fitcv.evidence import build_evidence_projection, retrieve_evidence_bundle, 
 from fitcv.fit_factors import build_candidate_fit_context
 from fitcv.ingest import load_raw_jobs, parse_jobs_file, prepare_raw_rows
 from fitcv.pipeline_stage_runner import (
-    prepare_ranking_job_input,
     _execute_requirement_aware_shortlist_stage,
     build_recall_safe_evaluation_pool,
     execute_ranking_stage,
@@ -1980,58 +1979,6 @@ def _resolve_ranking_reuse_batch_size(config: Mapping[str, Any] | None) -> int:
     except (TypeError, ValueError):
         parsed = DEFAULT_RANKING_REUSE_BATCH_SIZE
     return max(1, min(parsed, 500))
-
-
-_RANKING_ROUTE_UNSET = object()
-
-
-def _collect_ranking_reuse_fingerprints(
-    *,
-    shortlist: list[dict[str, Any]],
-    candidate_summary: str,
-    profile: Mapping[str, Any],
-    config: Mapping[str, Any],
-    evidence_projection: Mapping[str, Any] | None,
-    resolved_route: Any = _RANKING_ROUTE_UNSET,
-    fp_cache: dict[int, dict[str, Any]] | None = None,
-) -> list[str]:
-    cfg = dict(config or {})
-    profile_dict = dict(profile or {})
-    if resolved_route is _RANKING_ROUTE_UNSET:
-        try:
-            resolved_route = resolve_llm_routing("ranking_ai_score", runtime_config=cfg)
-        except Exception:
-            resolved_route = None
-    ai_top_n = int((cfg.get("pipeline") or {}).get("ai_score_top_n") or 0)
-    if ai_top_n <= 0:
-        return []
-    ai_score_candidates = shortlist[:ai_top_n]
-    resolved_projection = evidence_projection or build_evidence_projection(
-        converge_candidate_profile_for_runtime(profile_dict)
-    )
-    profile_evidence_pool = list(resolved_projection.get("items") or [])
-    collected: list[str] = []
-    seen: set[str] = set()
-    for shortlisted_job in ai_score_candidates:
-        ranking_input = prepare_ranking_job_input(shortlisted_job, profile_dict, profile_evidence_pool, cfg)
-        try:
-            fp_record = build_ai_score_input_fingerprint(
-                shortlisted_job,
-                candidate_summary,
-                [],
-                cfg,
-                ranking_input=ranking_input,
-                resolved_route=resolved_route,
-            )
-            if fp_cache is not None and isinstance(fp_record, dict):
-                fp_cache[id(shortlisted_job)] = fp_record
-            fp = str(fp_record.get("fingerprint") or "").strip()
-        except Exception:
-            fp = ""
-        if fp and fp not in seen:
-            seen.add(fp)
-            collected.append(fp)
-    return collected
 
 
 class _IndexedRankingReuseMapping(Mapping[str, dict[str, Any]]):
@@ -5769,40 +5716,6 @@ def run_pipeline(
                 if ranking_reuse_context.enabled
                 else {}
             )
-            ranking_resolve_routing_callback = resolve_llm_routing
-            ranking_fp_cache: dict[int, dict[str, Any]] = {}
-            ranking_build_fp_callback = build_ai_score_input_fingerprint
-            if isinstance(effective_ranking_reuse_index, _IndexedRankingReuseMapping):
-                try:
-                    ranking_resolved_route = resolve_llm_routing("ranking_ai_score", runtime_config=config)
-                except Exception:
-                    ranking_resolved_route = None
-                ranking_resolve_routing_callback = (
-                    lambda _stage, runtime_config=None, _route=ranking_resolved_route: _route
-                )
-                prefetched_fps = _collect_ranking_reuse_fingerprints(
-                    shortlist=shortlist,
-                    candidate_summary=candidate_summary,
-                    profile=profile or {},
-                    config=config,
-                    evidence_projection=evidence_projection,
-                    resolved_route=ranking_resolved_route,
-                    fp_cache=ranking_fp_cache,
-                )
-                if prefetched_fps:
-                    effective_ranking_reuse_index.prefetch(prefetched_fps)
-
-                def _cached_build_ai_score_input_fingerprint(
-                    job_row: dict[str, Any],
-                    *args: Any,
-                    **kwargs: Any,
-                ) -> dict[str, Any]:
-                    cached = ranking_fp_cache.get(id(job_row))
-                    if cached is not None:
-                        return cached
-                    return build_ai_score_input_fingerprint(job_row, *args, **kwargs)
-
-                ranking_build_fp_callback = _cached_build_ai_score_input_fingerprint
             ai_scores, ranking_inputs = execute_ranking_stage(
                 run_id=run_id,
                 state=state,
@@ -5817,8 +5730,8 @@ def run_pipeline(
                 set_span_attributes=set_span_attributes,
                 cancellation_check=cancellation_check,
                 cancellation_error_cls=PipelineCancelled,
-                ranking_ai_score_reuse_index=effective_ranking_reuse_index,  # type: ignore[arg-type]
-                build_ai_score_input_fingerprint=ranking_build_fp_callback,
+                ranking_ai_score_reuse_index=effective_ranking_reuse_index,
+                build_ai_score_input_fingerprint=build_ai_score_input_fingerprint,
                 extract_job_url=extract_job_url,
                 run_ai_scoring=run_ai_scoring,
                 build_ranking_features=build_ranking_features,
@@ -5827,8 +5740,15 @@ def run_pipeline(
                 evidence_projection=evidence_projection,
                 runtime_observation_callback=ranking_llm_runtime_observations.append,
                 build_reuse_decision_callback=build_reuse_decision,
-                resolve_llm_routing_callback=ranking_resolve_routing_callback,
+                resolve_llm_routing_callback=resolve_llm_routing,
+                prefetch_ranking_reuse=(
+                    effective_ranking_reuse_index.prefetch
+                    if isinstance(effective_ranking_reuse_index, _IndexedRankingReuseMapping)
+                    else None
+                ),
             )
+            if cancellation_check is not None and cancellation_check():
+                raise PipelineCancelled("Cancelled before publishing ranking results")
             should_persist_stage_reuse = bool(
                 str(os.environ.get("FITCV_CP_SQLITE_PATH") or "").strip()
                 or run_job_ids is not None
@@ -5926,6 +5846,8 @@ def run_pipeline(
                         artifact_refs={"stage_id": "ranking"},
                     ),
                 )
+            if cancellation_check is not None and cancellation_check():
+                raise PipelineCancelled("Cancelled before completing ranking")
             state["ranking_llm_runtime_observations"] = ranking_llm_runtime_observations
             stage_boundary_result = _handle_stage_boundary(
                 run_id=run_id,
