@@ -124,3 +124,65 @@ def test_empty_graph_fields_do_not_turn_an_ordinary_grounded_clause_into_an_inva
     ])
     assert job["mandatory_clauses"][0]["source_grounding"] == "verified"
     assert len(build_requirement_occurrences(job)) == 1
+
+
+def test_repeated_child_must_be_grounded_inside_the_parent_not_elsewhere():
+    repeated = "a Class B driving licence"
+    other = "a field qualification"
+    earlier = f"We offer training for {repeated}. "
+    parent = f"Must hold {repeated} or {other}."
+    start_inside = len(earlier) + parent.index(repeated)
+    start_outside = earlier.index(repeated)
+    description = earlier + parent
+
+    def group_for(start):
+        return _parsed_job(description, [
+            {"occurrence_id": "choice", "value": parent, "source_text": parent,
+             "compound_operator": "OR", "child_occurrence_ids": ["licence", "qualification"]},
+            {"occurrence_id": "licence", "value": repeated, "source_text": repeated,
+             "source_start": start, "source_end": start + len(repeated)},
+            {"occurrence_id": "qualification", "value": other, "source_text": other},
+        ])
+
+    misplaced = group_for(start_outside)
+    assert all(record["source_grounding"] == "unverified" for record in misplaced["mandatory_clauses"])
+    assert not build_requirement_occurrences(misplaced)
+
+    correct = group_for(start_inside)
+    assert all(record["source_grounding"] == "verified" for record in correct["mandatory_clauses"])
+    assert {clause.occurrence_id for clause in build_requirement_occurrences(correct)} == {
+        "choice", "licence", "qualification"
+    }
+
+
+def test_group_cannot_claim_an_identical_child_quote_from_a_different_field():
+    first = "a driving licence"
+    other = "a qualification"
+    parent = f"Must hold {first} or {other}."
+    job = _parsed_job(parent, [
+        {"occurrence_id": "choice", "value": parent, "source_text": parent,
+         "compound_operator": "OR", "child_occurrence_ids": ["licence", "qualification"]},
+        {"occurrence_id": "licence", "value": first, "source_spans": [
+            {"source_field": "title", "text": first,
+             "start": parent.index(first), "end": parent.index(first) + len(first)}
+        ]},
+        {"occurrence_id": "qualification", "value": other, "source_text": other},
+    ])
+    assert all(record["source_grounding"] == "unverified" for record in job["mandatory_clauses"])
+    assert not build_requirement_occurrences(job)
+
+
+def test_effective_prompt_and_reuse_fingerprint_both_cover_graph_instructions(monkeypatch):
+    from fitcv import enrich
+
+    before_prompt = enrich.build_extraction_prompt("Requirement: Python.", {})
+    before_hash = enrich.get_enrich_prompt_provenance()["effective_prompt_sha256"]
+    before_contract = enrich.build_enrich_contract_fingerprint({})["fingerprint"]
+    revision = "Ground each repeated quote using its exact occurrence."
+    original = enrich._MANDATORY_GROUP_GROUNDING_INSTRUCTIONS
+    monkeypatch.setattr(enrich, "_MANDATORY_GROUP_GROUNDING_INSTRUCTIONS", f"{original} {revision}")
+
+    assert revision not in before_prompt
+    assert revision in enrich.build_extraction_prompt("Requirement: Python.", {})
+    assert enrich.get_enrich_prompt_provenance()["effective_prompt_sha256"] != before_hash
+    assert enrich.build_enrich_contract_fingerprint({})["fingerprint"] != before_contract

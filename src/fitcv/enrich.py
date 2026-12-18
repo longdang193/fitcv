@@ -1292,6 +1292,11 @@ def _attach_mandatory_clause_spans(
         spans = []
         for span in list(record.get("source_spans") or []):
             span_record = dict(span)
+            # This function only has the job description. A span explicitly
+            # sourced elsewhere cannot be verified against these offsets.
+            if span_record.get("source_field") != "description":
+                spans.append({**span_record, "start": None, "end": None})
+                continue
             text = str(span_record.get("text") or record.get("value") or "").strip()
             supplied_start = span_record.get("start")
             supplied_end = span_record.get("end")
@@ -1340,24 +1345,34 @@ def _validate_grounded_clause_graph(clauses: list[dict[str, Any]]) -> None:
         elif occurrence_id in referenced:
             grouped[occurrence_id][0]["compound_child"] = True
 
+    def grounded_spans(clause: Mapping[str, Any]) -> list[tuple[str, int, int]]:
+        return [
+            (span["source_field"], span["start"], span["end"])
+            for span in clause["source_spans"]
+            if span.get("source_field") == "description"
+            and type(span.get("start")) is int
+            and type(span.get("end")) is int
+            and 0 <= span["start"] < span["end"]
+        ]
+
     for node, children in edges.items():
         parent = grouped.get(node, ())
         if len(parent) != 1:
             continue
-        parent_quotes = [
-            str(span["text"]).casefold()
-            for span in parent[0]["source_spans"]
-            if span["start"] is not None
-        ]
+        parent_spans = grounded_spans(parent[0])
         for child in children:
             matching = grouped.get(child, ())
             if len(matching) != 1:
                 continue
-            if not any(
-                str(span["text"]).casefold() in parent_quote
-                for span in matching[0]["source_spans"]
-                if span["start"] is not None
-                for parent_quote in parent_quotes
+            child_spans = grounded_spans(matching[0])
+            # A repeated phrase at a different occurrence does not prove that
+            # this child belongs to the quoted parent on the source document.
+            if not child_spans or not all(
+                any(
+                    field == parent_field and parent_start <= start < end <= parent_end
+                    for parent_field, parent_start, parent_end in parent_spans
+                )
+                for field, start, end in child_spans
             ):
                 invalid.add(node)
 
@@ -1561,6 +1576,18 @@ _EXTRACTION_SCHEMA = """\
 }"""
 
 
+_MANDATORY_GROUP_GROUNDING_INSTRUCTIONS = (
+    "Preserve explicit AND/OR groups in mandatory_clauses using one quoted parent "
+    "and quoted child records. Do not copy grouped children into the flat required lists. "
+    "Supply qualifiers only where the source quote supports them."
+)
+
+
+def _effective_extraction_schema() -> str:
+    """Return the exact static schema block passed to the extraction renderer."""
+    return f"{_EXTRACTION_SCHEMA}\n{_MANDATORY_GROUP_GROUNDING_INSTRUCTIONS}"
+
+
 def build_extraction_prompt(
     description: str,
     scraped_metadata: dict[str, Any],
@@ -1582,11 +1609,7 @@ def build_extraction_prompt(
         prompt_id,
         {
             "metadata_block": metadata_block,
-            "extraction_schema": _EXTRACTION_SCHEMA + (
-                "\nPreserve explicit AND/OR groups in mandatory_clauses using one quoted parent "
-                "and quoted child records. Do not copy grouped children into the flat required lists. "
-                "Supply qualifiers only where the source quote supports them."
-            ),
+            "extraction_schema": _effective_extraction_schema(),
             "description": description,
         },
         replacement_text=get_prompt_replacement("enrich_extraction", config),
@@ -1618,7 +1641,7 @@ def get_enrich_prompt_provenance(config: dict[str, Any] | None = None) -> dict[s
         template_text = ""
     replacement = get_prompt_replacement("enrich_extraction", config)
     effective_prompt_sha256 = hashlib.sha256(
-        json.dumps({"template": template_text, "replacement": replacement, "extraction_schema": _EXTRACTION_SCHEMA}, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        json.dumps({"template": template_text, "replacement": replacement, "extraction_schema": _effective_extraction_schema()}, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
     return {
         "prompt_id": definition.prompt_id,
