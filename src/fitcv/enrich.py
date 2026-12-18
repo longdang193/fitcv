@@ -59,6 +59,7 @@ from fitcv.llm_runtime import (
     execute_llm_task,
     project_llm_runtime_evidence,
 )
+from fitcv.normalize import get_enrichment_source_description
 from fitcv.runtime_routing import LlmRouting, resolve_llm_routing
 from fitcv.pipeline_stages.common import extract_job_url, job_identity_index_keys
 from fitcv.prompts import get_prompt_definition, render_prompt
@@ -286,12 +287,11 @@ class EnrichContractFingerprintResult(TypedDict):
 
 RAW_JOB_FINGERPRINT_VERSION = "raw_job_fingerprint_v2"
 ENRICH_RESPONSE_SCHEMA_VERSION = "enrichment_output_v2"
-ENRICH_SKILL_POSTPROCESSING_VERSION = "canonical_skill_entities_v1"
+ENRICH_SKILL_POSTPROCESSING_VERSION = "canonical_skill_entities_v3"
 ENRICH_CONTRACT_VERSION = "enrich_contract_v2"
 FRESH_ENRICHMENT_STATUS = "fresh_enrichment"
 REUSED_CACHED_ENRICHMENT_STATUS = "reused_cached_enrichment"
 ENRICHMENT_FALLBACK_STATUS = "enrichment_fallback"
-_SPARSE_REQUIRED_SKILLS_THRESHOLD = 3
 
 # ── Markdown fence stripper ───────────────────────────────────────────────────
 
@@ -299,18 +299,23 @@ _FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", re.IGNORECASE)
 _MISSING_STRING_COMMA_RE = re.compile(r'"([^"\\]*(?:\\.[^"\\]*)*)"\s+"([^"\\]*(?:\\.[^"\\]*)*)"')
 _DESCRIPTION_SEGMENT_SPLIT_RE = re.compile(r"(?:\r?\n+|[•●▪◦·]+)")
 _DESCRIPTION_LIST_SPLIT_RE = re.compile(r"\s*(?:,|;|\||\bund\b|\band\b|\boder\b|\bor\b)\s*", re.IGNORECASE)
-_DESCRIPTION_REQUIREMENT_MARKERS: tuple[str, ...] = (
-    "experience",
-    "erfahrung",
-    "kenntnis",
-    "knowledge",
-    "required",
-    "must have",
-    "you have",
-    "du hast",
-    "ideal",
-    "idealerweise",
+_DESCRIPTION_REQUIREMENT_MARKER_RE = re.compile(
+    r"\b(?:experience|erfahrung|kenntnis\w*|knowledge|required|must\s+have|you\s+have|du\s+hast|skills)\b",
+    re.IGNORECASE,
 )
+_EXPLICIT_REQUIRED_SKILL_HEADING_RE = re.compile(
+    r"(?:required(?:\s+technical)?\s+skills|required|must\s+have(?:\s+skills)?|mandatory(?:\s+technical)?\s+skills"
+    r"|zwingend(?:\s+erforderlich)?|erforderliche\s+kenntnisse)",
+    re.IGNORECASE,
+)
+_OPTIONAL_SKILL_RE = re.compile(
+    r"\b(?:ideal(?:ly|erweise)?|preferred|optional|nice[ -]to[ -]have|bonus"
+    r"|von\s+vorteil|w\u00fcnschenswert|pluspunkt)\b",
+    re.IGNORECASE,
+)
+_ALTERNATIVE_SKILL_RE = re.compile(r"\b(?:or|oder|bzw|alternatively|alternativ)\b|\|", re.IGNORECASE)
+# These established terms use slash internally, not to separate alternative skills.
+_SKILL_SLASH_RE = re.compile(r"\b(?:CI/CD|TCP/IP|I/O)\b|/", re.IGNORECASE)
 _DESCRIPTION_REQUIREMENT_PREFIX_RE = re.compile(
     r"^(?:"
     r"\d+\+?\s*(?:years?|jahre)\s+(?:of\s+)?(?:experience|erfahrung)\s+(?:in|with|im|ins|in der|in dem)?\s*|"
@@ -319,7 +324,7 @@ _DESCRIPTION_REQUIREMENT_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _DESCRIPTION_TRAILING_CONTEXT_RE = re.compile(
-    r"\s*(?:-|–|—)\s*(?:ideally|ideal|idealerweise|preferred)\b.*$",
+    r"\s*[-\u2013\u2014]\s*(?:ideally|ideal|idealerweise|preferred)\b.*$",
     re.IGNORECASE,
 )
 
@@ -681,39 +686,6 @@ def derive_required_skills_display(row: dict[str, Any]) -> RequiredSkillsDisplay
     return {"values": [], "source": None}
 
 
-def _required_skill_fallback_values(
-    row: dict[str, Any],
-    config: dict | None,
-    *,
-    source_fields: tuple[str, ...] = ("tech_stack", "keywords"),
-) -> list[str]:
-    fallback_values: list[str] = []
-    for field_name in source_fields:
-        raw_values = row.get(field_name)
-        if not isinstance(raw_values, list):
-            continue
-        for raw_value in _normalize_array_values(raw_values):
-            canonical = _canonicalize_text_item("required_skills", raw_value, config)
-            if not _is_allowed_skill_entity(raw_value, canonical):
-                continue
-            fallback_values.append(raw_value)
-    return _dedupe_text_values(fallback_values)
-
-
-def _is_requirement_like_description_segment(segment: str) -> bool:
-    lowered = segment.strip().lower()
-    if not lowered:
-        return False
-    if any(marker in lowered for marker in _DESCRIPTION_REQUIREMENT_MARKERS):
-        return True
-    return bool(
-        re.match(
-            r"^\d+\+?\s*(?:years?|jahre)\s+(?:of\s+)?(?:experience|erfahrung)\b",
-            lowered,
-        )
-    )
-
-
 def _clean_description_skill_candidate(raw_value: str) -> str:
     cleaned = raw_value.strip()
     cleaned = _DESCRIPTION_REQUIREMENT_PREFIX_RE.sub("", cleaned)
@@ -745,132 +717,149 @@ def _looks_like_description_skill_candidate(candidate: str) -> bool:
     return candidate[0].isupper()
 
 
-def _required_skill_candidates_from_description(
-    row: dict[str, Any],
-    config: dict | None,
-) -> list[str]:
-    description = _normalize_text_item(row.get("description_cleaned") or row.get("description"))
-    if description is None:
-        return []
-
-    candidates: list[str] = []
+def _description_skill_signals(
+    description: str, config: dict | None,
+) -> tuple[list[str], list[str], set[str]]:
+    """Only explicit additive technical lists can add mandatory skill signals."""
+    required: list[str] = []
+    hints: list[str] = []
+    nonmandatory_keys: set[str] = set()
+    heading_scope: str | None = None
     for raw_segment in _DESCRIPTION_SEGMENT_SPLIT_RE.split(description):
-        segment = raw_segment.strip()
-        if not _is_requirement_like_description_segment(segment):
+        segment = raw_segment.strip(" -\u2013\u2014\t")
+        if not segment:
             continue
-        segment_body = segment.split(":", 1)[-1].strip()
-        segment_candidates: list[str] = []
-        for raw_part in _DESCRIPTION_LIST_SPLIT_RE.split(segment_body):
-            cleaned = _clean_description_skill_candidate(raw_part)
-            if not _looks_like_description_skill_candidate(cleaned):
+        heading, delimiter, body = segment.partition(":")
+        optional_marker = bool(_OPTIONAL_SKILL_RE.search(segment))
+        if delimiter:
+            explicit_required = bool(_EXPLICIT_REQUIRED_SKILL_HEADING_RE.fullmatch(heading.strip()))
+            # Scope applies both to the inline body and to following list items.
+            heading_scope = "required" if explicit_required else "optional" if optional_marker else None
+            if not body.strip():
                 continue
-            canonical = _canonicalize_text_item("required_skills", cleaned, config)
-            if not _is_allowed_skill_entity(cleaned, canonical):
-                continue
-            segment_candidates.append(cleaned)
-        if len(segment_candidates) < 2:
+        optional = optional_marker or heading_scope == "optional"
+        if not (optional or heading_scope or _DESCRIPTION_REQUIREMENT_MARKER_RE.search(segment)):
             continue
-        candidates.extend(segment_candidates)
-    return _dedupe_text_values(candidates)
-
-
-def _supplement_sparse_required_skills(
-    required_skills: list[str],
-    row: dict[str, Any],
-    config: dict | None,
-) -> list[str]:
-    if len(required_skills) >= _SPARSE_REQUIRED_SKILLS_THRESHOLD:
-        return required_skills
-
-    supplemented = list(required_skills)
-    existing_text = {value.strip().lower() for value in supplemented}
-    existing_canonical = {
-        canonical
-        for canonical in _build_canonical_list(supplemented, "required_skills", config)
-        if canonical.strip()
-    }
-    for raw_value in _required_skill_candidates_from_description(row, config):
-        normalized_text = raw_value.strip().lower()
-        canonical = _canonicalize_text_item("required_skills", raw_value, config)
-        if normalized_text in existing_text or canonical in existing_canonical:
+        skill_text = _SKILL_SLASH_RE.sub(
+            lambda match: "|" if match.group() == "/" else match.group(),
+            body if delimiter else segment,
+        )
+        alternative = bool(_ALTERNATIVE_SKILL_RE.search(skill_text))
+        required_list = heading_scope == "required" and not (optional or alternative)
+        parts = [
+            _clean_description_skill_candidate(raw)
+            for raw in _DESCRIPTION_LIST_SPLIT_RE.split(skill_text)
+            if raw.strip()
+        ]
+        candidates = [
+            part for part in parts
+            if _looks_like_description_skill_candidate(part)
+            and _is_allowed_skill_entity(part, _canonicalize_text_item("required_skills", part, config))
+        ]
+        if len(candidates) != len(parts) or not candidates:
+            # Do not let a scoped list spill through unrelated prose.
+            heading_scope = None
+        if not candidates:
             continue
-        supplemented.append(raw_value)
-        existing_text.add(normalized_text)
-        existing_canonical.add(canonical)
-    return supplemented
+        # Never turn the surviving fragments of a mixed prose list into hard gates.
+        if required_list and len(candidates) == len(parts):
+            required.extend(candidates)
+        else:
+            hints.extend(candidates)
+            if optional or alternative:
+                nonmandatory_keys.update(
+                    _canonicalize_text_item("required_skills", part, config) for part in candidates
+                )
+    return _dedupe_text_values(required), _dedupe_text_values(hints), nonmandatory_keys
+
+
+def _text_fact_list(value: Any) -> list[str]:
+    return [item.strip() for item in value if isinstance(item, str) and item.strip()] if isinstance(value, list) else []
 
 
 def _repair_required_skill_signal(
-    row: dict[str, Any],
-    config: dict | None,
+    row: dict[str, Any], config: dict | None, *, source_description: str = "",
 ) -> dict[str, Any]:
     repaired = dict(row)
-    original_required_skills = _normalize_array_values(
-        repaired.get("required_skills") if isinstance(repaired.get("required_skills"), list) else []
-    )
-    required_skills = list(original_required_skills)
-    required_skills_changed = False
-    existing_required_entities = (
-        list(repaired.get("required_skill_entities"))
-        if isinstance(repaired.get("required_skill_entities"), list)
-        else []
-    )
-    required_entities = existing_required_entities
-    if not required_skills:
-        required_skills = _required_skill_candidates_from_description(repaired, config)
-        if required_skills:
-            required_skills_changed = True
-    else:
-        supplemented_required_skills = _supplement_sparse_required_skills(required_skills, repaired, config)
-        if supplemented_required_skills != required_skills:
-            required_skills = supplemented_required_skills
-            required_skills_changed = True
-    if required_skills_changed:
-        repaired["required_skills"] = required_skills
-    if required_skills and (required_skills_changed or not required_entities):
-        required_entities = _build_skill_entities(required_skills, "required_skills", config)
-    required_canonical = _normalize_array_values(
-        repaired.get("required_skills_canonical")
-        if isinstance(repaired.get("required_skills_canonical"), list)
-        else []
-    )
-    if required_skills_changed:
-        required_canonical = _dedupe_canonical_values(
-            _build_canonical_list(required_skills, "required_skills", config)
-        )
-    elif not required_canonical and required_entities:
-        required_canonical = _canonical_from_entities(
-            _normalise_skill_entities(required_entities, config=config)
-        )
-    if not required_canonical and required_skills:
-        required_canonical = _dedupe_canonical_values(
-            _build_canonical_list(required_skills, "required_skills", config)
-        )
-    repaired["required_skill_entities"] = required_entities
-    repaired["required_skills_canonical"] = required_canonical
+    original_required = _text_fact_list(repaired.get("required_skills"))
+    original_preferred = _text_fact_list(repaired.get("preferred_skills"))
+    explicit, hints, nonmandatory_keys = _description_skill_signals(source_description, config)
+    explicit_keys = set(_build_canonical_list(explicit, "required_skills", config))
+    required = _dedupe_text_values([
+        *[
+            item for item in original_required
+            if _canonicalize_text_item("required_skills", item, config) not in nonmandatory_keys - explicit_keys
+        ],
+        *explicit,
+    ])
+    required_keys = set(_build_canonical_list(required, "required_skills", config))
+    preferred = _dedupe_text_values([
+        *original_preferred,
+        *[item for item in hints if _canonicalize_text_item("required_skills", item, config) not in required_keys],
+    ])
+    for field, entity_field, values, previous in (
+        ("required_skills", "required_skill_entities", required, original_required),
+        ("preferred_skills", "preferred_skill_entities", preferred, original_preferred),
+    ):
+        canonical_field = f"{field}_canonical"
+        entities = repaired.get(entity_field)
+        entities = list(entities) if isinstance(entities, list) else []
+        if values != previous or (values and not entities):
+            entities = _build_skill_entities(values, field, config)
+        canonical = _text_fact_list(repaired.get(canonical_field))
+        if values != previous:
+            canonical = _dedupe_canonical_values(_build_canonical_list(values, field, config))
+        elif not canonical:
+            canonical = _canonical_from_entities(_normalise_skill_entities(entities, config=config))
+            if not canonical and values:
+                canonical = _dedupe_canonical_values(_build_canonical_list(values, field, config))
+        repaired.update({field: values, entity_field: entities, canonical_field: canonical})
     return repaired
 
 
+def _invalid_array_diagnostics(raw: Mapping[str, Any]) -> list[str]:
+    return [
+        f"coercion_warning:{field}:invalid_array_items"
+        for field in sorted(_ARRAY_FIELDS)
+        if (value := raw.get(field)) is not None
+        and (not isinstance(value, list) or any(not isinstance(item, str) for item in value))
+    ]
+
+
 def _is_semantically_blank_enrichment_row(row: dict[str, Any]) -> bool:
-    for field_name in (
-        "required_skills",
-        "required_skill_entities",
-        "preferred_skills",
-        "preferred_skill_entities",
-        "responsibilities",
-        "tech_stack",
-        "keywords",
+    # Sparse does not mean empty: a valid license, work constraint, education or
+    # language fact can be the only useful structured result for a short listing.
+    if any(_text_fact_list(row.get(field)) for field in _ARRAY_FIELDS):
+        return False
+    for field in ("required_skill_entities", "preferred_skill_entities"):
+        entries = row.get(field)
+        if isinstance(entries, list) and any(
+            isinstance(item, dict) and _fact_text(item.get("raw_text")) and _fact_text(item.get("canonical"))
+            for item in entries
+        ):
+            return False
+    languages = row.get("language_requirements")
+    if isinstance(languages, list) and any(
+        isinstance(item, dict) and _fact_text(item.get("language")) for item in languages
     ):
-        value = row.get(field_name)
-        if isinstance(value, list) and _normalize_array_values(value):
-            return False
-    for field_name in ("location_type", "seniority", "job_family", "domain"):
-        if _normalize_text_item(row.get(field_name)) is not None:
-            return False
-    for field_name in ("years_experience_min", "years_experience_max"):
-        if isinstance(row.get(field_name), int):
-            return False
-    return True
+        return False
+    clauses = row.get("mandatory_clauses")
+    if isinstance(clauses, list) and any(
+        isinstance(item, dict) and _fact_text(item.get("value"))
+        and item.get("source_grounding") != "unverified"
+        and isinstance(item.get("source_spans"), list)
+        and any(
+            isinstance(span, dict) and isinstance(span.get("start"), int)
+            and isinstance(span.get("end"), int) and span["end"] > span["start"]
+            for span in item["source_spans"]
+        )
+        for item in clauses
+    ):
+        return False
+    if any(_fact_text(row.get(field)) for field in ("location_type", "seniority", "job_family", "domain")):
+        return False
+    bounds = normalize_experience_bounds(row.get("years_experience_min"), row.get("years_experience_max"))
+    return bounds["min"] is None and bounds["max"] is None
 
 
 def normalize_experience_bounds(min_value: Any, max_value: Any) -> dict[str, Any]:
@@ -919,7 +908,7 @@ def _coerce_field(key: str, value: Any, config: dict | None = None) -> Any:
     if key in _ARRAY_FIELDS:
         if value is None or not isinstance(value, list):
             return []
-        return _normalize_array_values(value)
+        return _text_fact_list(value)
 
     if key == "mandatory_clauses":
         return value if isinstance(value, list) else []
@@ -1317,7 +1306,7 @@ def _apply_structured_normalization(
     Applies the same canonicalization as _coerce_field on the text path:
     - enum fields (location_type, seniority): validated against valid sets, unknown → None
     - domain, job_family: lowercased and stripped
-    - list fields: None values removed, items coerced to str
+    - list fields: only nonblank textual facts are kept
     """
     raw_location_type = output.get("location_type") if isinstance(output, dict) else output.location_type
     raw_seniority = output.get("seniority") if isinstance(output, dict) else output.seniority
@@ -1667,7 +1656,7 @@ def build_enrich_request(
     if source_skills:
         scraped_metadata["sourceSkills"] = source_skills
     prompt = build_extraction_prompt(
-        description=str(job.get("description", "")),
+        description=get_enrichment_source_description(job),
         scraped_metadata=scraped_metadata,
         config=config,
     )
@@ -1742,6 +1731,7 @@ def parse_extraction_response(response_text: str, config: dict | None = None) ->
     for field in _KNOWN_FIELDS:
         raw_value = raw.get(field)
         parsed[field] = _coerce_field(field, raw_value, config)
+    errors.extend(_invalid_array_diagnostics(raw))
     bounds = normalize_experience_bounds(parsed.get("years_experience_min"), parsed.get("years_experience_max"))
     parsed["years_experience_min"] = bounds["min"]
     parsed["years_experience_max"] = bounds["max"]
@@ -1937,15 +1927,16 @@ def merge_scraped_and_enriched(
         if isinstance(raw_language_requirements, list)
         else []
     )
+    source_description = get_enrichment_source_description(scraped)
     mandatory_clauses = _attach_mandatory_clause_spans(
-        str(scraped.get("description") or ""),
+        source_description,
         _canonical_mandatory_clause_records(
             enriched.get("mandatory_clauses"),
             [
-                *(enriched.get("qualifications") or []),
-                *(enriched.get("education") or []),
-                *(enriched.get("certifications") or []),
-                *(enriched.get("employment_constraints") or []),
+                *_text_fact_list(enriched.get("qualifications")),
+                *_text_fact_list(enriched.get("education")),
+                *_text_fact_list(enriched.get("certifications")),
+                *_text_fact_list(enriched.get("employment_constraints")),
             ],
         ),
     )
@@ -1967,14 +1958,15 @@ def merge_scraped_and_enriched(
         "salary_currency":    scraped.get("salary_currency"),
         "applications_count": scraped.get("applications_count_int"),
         "published_at":       scraped.get("published_at"),
-        "description_cleaned": scraped.get("description", ""),
+        # Clause offsets refer to the same source layout the extraction prompt saw.
+        "description_cleaned": source_description,
         # ── LLM-enriched fields ───────────────────────────────────────
         "actual_location":     actual_location,
         "language_requirements": language_requirements,
-        "qualifications": list(enriched.get("qualifications") or []),
-        "education": list(enriched.get("education") or []),
-        "certifications": list(enriched.get("certifications") or []),
-        "employment_constraints": list(enriched.get("employment_constraints") or []),
+        "qualifications": _text_fact_list(enriched.get("qualifications")),
+        "education": _text_fact_list(enriched.get("education")),
+        "certifications": _text_fact_list(enriched.get("certifications")),
+        "employment_constraints": _text_fact_list(enriched.get("employment_constraints")),
         "mandatory_clauses": mandatory_clauses,
         "location_type_raw":    enriched.get("location_type_raw"),
         "location_type":        enriched.get("location_type"),
@@ -2065,7 +2057,9 @@ def merge_scraped_and_enriched(
                 }
             )
         merged["role_family_mapping_suggestions"] = existing_role
-    merged = _repair_required_skill_signal(merged, config)
+    merged = _repair_required_skill_signal(
+        merged, config, source_description=source_description
+    )
     _apply_job_semantic_snapshot(merged, merged, cfg)
     return merged
 
@@ -2123,6 +2117,12 @@ def _cached_structured_row_to_enriched_payload(row: dict[str, Any]) -> dict[str,
     }
 
 
+def _enrichment_description_lines(description: str) -> tuple[str, ...]:
+    # Layout matters to extraction, but spacing within a line and line-ending
+    # conventions should not invalidate an otherwise exact enrichment cache hit.
+    return tuple(" ".join(line.split()) for line in description.splitlines() if line.strip())
+
+
 def lookup_reusable_structured_jobs(
     normalized_jobs: list[dict[str, Any]],
     config: dict[str, Any],
@@ -2177,6 +2177,12 @@ def lookup_reusable_structured_jobs(
             except json.JSONDecodeError:
                 continue
             if not isinstance(cached_payload, dict):
+                continue
+            cached_description = cached_payload.get("description_cleaned")
+            if isinstance(cached_description, str) and cached_description.strip() and (
+                _enrichment_description_lines(cached_description)
+                != _enrichment_description_lines(get_enrichment_source_description(normalized_job))
+            ):
                 continue
             merged_row = merge_scraped_and_enriched(
                 normalized_job,
@@ -2235,7 +2241,7 @@ def _execute_enrich_runtime(
             parsed = _apply_structured_normalization(decoded, config)
         except _ValidationError:
             return parse_extraction_response(raw_text, config)
-        errors: list[str] = []
+        errors = _invalid_array_diagnostics(decoded)
         if (
             isinstance(decoded.get("location_type"), str)
             and decoded.get("location_type")
