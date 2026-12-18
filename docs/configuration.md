@@ -396,9 +396,9 @@ Examples:
   can score one additional wave of already-admitted jobs in shortlist order. That wave is
   bounded by the shortfall, the number of replaceable failures, 10% of the initial prefix
   rounded up, and three jobs total. Normally, at least half the initial fresh attempts must
-  produce valid scores. If exact hits supply the other valid scores and the only fresh
-  attempt is rejected locally for exceeding that job's input budget or missing mandatory
-  enrichment input, at most one replacement is allowed. Invalid provider output (including
+  produce valid scores. If the sole fresh attempt is rejected locally for exceeding that
+  job's input budget or missing mandatory enrichment input, at most one replacement is
+  allowed, even with no reusable scores. Invalid provider output (including
   malformed JSON or a missing score) and provider failures cannot prove that the issue is
   isolated, so they do not qualify for this exception. Bundled shortlist and scoring caps are
   both 50, so there is no replacement pool with those caps. Valid replacement scores use

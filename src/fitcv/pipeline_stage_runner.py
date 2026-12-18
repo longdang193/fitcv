@@ -1359,7 +1359,7 @@ def _ranking_backfill_plan(
     # rejection may open one replacement without any successful fresh response.
     # Malformed/invalid model output can indicate a batch-wide contract failure.
     if fresh_valid == 0 or fresh_valid * 2 < fresh_attempts:
-        if fresh_attempts == 1 and valid > 0 and len(fresh) == 1 and is_local_input_failure(fresh[0][1]):
+        if fresh_attempts == 1 and len(fresh) == 1 and is_local_input_failure(fresh[0][1]):
             return 1, "replacement_requested"
         return 0, "initial_scoring_unhealthy"
     recoverable = sum(

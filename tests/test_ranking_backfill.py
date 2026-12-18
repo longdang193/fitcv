@@ -179,3 +179,35 @@ def test_equal_bundled_caps_have_no_reserve_even_after_a_replaceable_failure(mon
     assert calls == [list(range(50))]
     assert len(state["ranked"]) == 49
     assert state["ranking_admission_manifest"]["backfill"] == {"budget": 1, "outcome": "no_remaining_candidates"}
+
+
+
+@pytest.mark.parametrize("code", ["input_budget_exceeded", "mandatory_input_incomplete"])
+@pytest.mark.parametrize("total", [1, 3])
+def test_sole_local_rejection_without_reuse_only_backfills_when_overflow_exists(monkeypatch, code, total):
+    failure = {"ai_score": None, "score_status": "unscored", "failure_code": code}
+    calls, state = _stage(monkeypatch, initial=1, total=total, overrides={0: failure})
+    if total > 1:
+        assert calls == [[0], [1]]
+        assert [row["run_job_id"] for row in state["ranked"]] == ["1"]
+        assert state["ranking_admission_manifest"]["backfill"] == {"budget": 1, "outcome": "attempted"}
+    else:
+        assert calls == [[0]]
+        assert state["ranked"] == []
+        assert state["ranking_admission_manifest"]["backfill"] == {"budget": 1, "outcome": "no_remaining_candidates"}
+
+
+@pytest.mark.parametrize("failure", [_INVALID, _TEMPORARY, _HARD])
+def test_sole_nonlocal_failure_without_reuse_does_not_open_reserve(monkeypatch, failure):
+    calls, state = _stage(monkeypatch, initial=1, total=3, overrides={0: failure})
+    assert calls == [[0]]
+    assert state["ranked"] == []
+    assert state["ranking_admission_manifest"]["backfill"]["outcome"] == "initial_scoring_unhealthy"
+
+
+def test_multiple_local_rejections_without_fresh_success_do_not_open_reserve(monkeypatch):
+    failure = {"ai_score": None, "score_status": "unscored", "failure_code": "input_budget_exceeded"}
+    calls, state = _stage(monkeypatch, initial=2, total=4, overrides={0: failure, 1: failure})
+    assert calls == [[0, 1]]
+    assert state["ranked"] == []
+    assert state["ranking_admission_manifest"]["backfill"]["outcome"] == "initial_scoring_unhealthy"
