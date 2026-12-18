@@ -501,9 +501,20 @@ the non-secret routing overlay.
 - New Stage 7 runs use the committed `mycvs_v1` renderer policy. Existing Europass
   artifacts remain readable, and direct legacy callers preserve Europass when the
   renderer setting is absent.
-- `mycvs_v1` is the deterministic Markdown renderer for new Stage 7 artifacts. Its output is
-  normalized to UTF-8/LF, validated against the canonical intermediate CV model,
-  and bound to the ranking handoff identity and content checksum.
+- With `mycvs_v1`, Stage 7 asks the Composer for structured, job-specific
+  content. The `mycvs-structured-v1` template writes the downloadable Markdown
+  in code rather than asking the model to reproduce the layout. The heading,
+  contacts and language labels come from the verified profile. Project and
+  certificate links are resolved from matching profile records.
+- The Markdown starts with the candidate name, uses fixed section order, and
+  keeps validation feedback in `workflow.json`. The template enforces the
+  50-word Summary cap before PDF rendering. Validation can ask the Composer to
+  revise content, but not to repair formatting. An unmet hard format rule
+  leaves the Markdown as a draft and withholds the PDF.
+- The workflow records the template version and prompt hashes in its reuse
+  fingerprint. Bump `TEMPLATE_CONTRACT_VERSION` when the serializer contract
+  changes. Regenerate an old CV to apply a new template; retrying only the PDF
+  renders the existing Markdown unchanged.
 - The ranking stage persists the immutable `ranking_cv_handoff_v1` under
   `stage_transition_artifacts_json.artifacts.stages.ranking.ranking_cv_handoff`.
   Resume and regenerate paths use the persisted handoff when present; they do not

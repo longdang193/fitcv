@@ -87,6 +87,13 @@ _PROMPT_REGISTRY: dict[str, PromptDefinition] = {
         template_path=_TEMPLATES_DIR / "cv_workflow_compose_v1.md",
         summary="Holistic Markdown CV composition and revision.",
     ),
+    "cv_workflow.compose.v2": PromptDefinition(
+        prompt_id="cv_workflow.compose.v2",
+        stage_id="cv_generation",
+        version="v2",
+        template_path=_TEMPLATES_DIR / "cv_workflow_compose_v2.md",
+        summary="Evidence-backed CV content for the fixed myCVs template.",
+    ),
     "cv_workflow.validate.v1": PromptDefinition(
         prompt_id="cv_workflow.validate.v1",
         stage_id="cv_generation",

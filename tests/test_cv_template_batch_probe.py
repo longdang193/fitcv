@@ -1,0 +1,161 @@
+"""Provider-isolated probes of the actual myCVs LangGraph/artifact workflow."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from pathlib import Path
+
+import pytest
+
+from fitcv import cv_generator
+from fitcv.config import apply_cv_compatibility_projection
+from fitcv.cv_workflow import runtime
+from fitcv.cv_workflow.template import TEMPLATE_CONTRACT_VERSION
+from fitcv.llm_runtime import LlmAdapterResponse
+from fitcv.runtime_routing import LlmRouting
+
+
+def test_30_synthetic_jobs_obey_the_cv_template(tmp_path, monkeypatch) -> None:
+    profile = {
+        "name": "Alex Example",
+        "contact": {
+            "email": "alex@example.test", "phone": "+49 30 123456", "location": "Berlin",
+            "linkedin": "https://www.linkedin.com/in/alex-example", "github": "https://github.com/alex-example",
+        },
+        "languages": [
+            {"id": "en", "name": "English", "level": "fluent"},
+            {"id": "de", "name": "German", "level": "intermediate"},
+            {"id": "vi", "name": "Vietnamese", "level": "native"},
+        ],
+        "education": [{"degree": "Master of Science", "institution": "Example University"}],
+        "experiences": [{"role": "Data Analyst", "company": "Example Labs"}],
+        "projects": [{"name": "Reporting Audit", "url": "https://github.com/alex-example/reporting-audit"}],
+        "certifications": [{"name": "Data Foundations", "issuer": "Example Academy"}],
+        "skills": ["SQL", "Python"],
+    }
+    config = apply_cv_compatibility_projection({
+        "cv": {"renderer": {"strategy": "mycvs_v1"}, "workflow": {"max_rounds": 2}},
+    })
+    route = LlmRouting(
+        provider="openai_compatible", base_url="https://invalid.example/v1",
+        wire_api="responses", model="test-model", timeout_seconds=2.0,
+    )
+    monkeypatch.setattr("fitcv.runtime_routing.resolve_llm_routing", lambda *_a, **_kw: route)
+    monkeypatch.setattr("fitcv.llm_runtime.resolve_llm_api_key", lambda *_a, **_kw: "synthetic-only")
+    rendered: list[str] = []
+    calls: list[str] = []
+    revision_requests: list[str] = []
+    sectors = ("transport", "education", "energy", "health", "retail", "security", "research", "finance", "robotics", "logistics")
+    priorities = ("quality", "monitoring", "reliability")
+
+    def adapter(request, _route, _api_key) -> LlmAdapterResponse:
+        if "Structured CV Composer" in request.prompt:
+            calls.append("compose")
+            assert "alex@example.test" not in request.prompt
+            scenario_match = re.search(r"Scenario: ([a-z]+) / ([a-z]+)", request.prompt)
+            assert scenario_match
+            sector, priority = scenario_match.groups()
+            value = {
+                "summary": f"M. Sc. student who built SQL reporting checks for {sector} teams to improve {priority}.",
+                "education": [{
+                    "degree": "Master of Science", "institution": "Example University",
+                    "location": "Berlin", "date_range": "2024–2026",
+                    "subjects": ["Data Engineering", "Statistics"],
+                }],
+                "experience": [{
+                    "title": "Data Analyst", "company": "Example Labs", "location": "Berlin",
+                    "date_range": "2024–2025", "bullets": ["Built SQL checks for weekly research reports."],
+                }],
+                "projects": [{
+                    "name": "Reporting Audit", "date_range": "2025", "keywords": ["Python", "SQL"],
+                    "problem": f"The {sector} team needs consistent reports for {priority}.",
+                    "bullets": ["Built a Python reporting audit.", "Tested SQL rules using sample rows."],
+                }],
+                "certificates": [{"name": "Data Foundations", "issuer": "Example Academy", "date": "2025"}],
+                "skills": {"business": ["Reporting"], "programming": ["Python", "SQL"]},
+            }
+            if "Case: revision" in request.prompt:
+                revision_requests.append(request.prompt)
+                if "mycvs_summary_over_50_words" not in request.prompt:
+                    value["summary"] = "Long " * 51
+            raw = "{invalid JSON" if "Case: invalid" in request.prompt else json.dumps(value, ensure_ascii=False)
+        elif request.response_mode in ("json_object", "json_schema"):
+            calls.append("validate")
+            assert "presentation reference" in request.prompt
+            assert "Begin with two standalone" not in request.prompt
+            raw = '{"verdict":"PASS","corrections":[],"warnings":[]}'
+        else:
+            calls.append("research")
+            raw = "# Job review\n\nReporting teams need SQL checks."
+        return LlmAdapterResponse(adapter="test", runtime_path="test", raw_text=raw)
+
+    def fake_external_render(markdown, _config, *, output_dir, markdown_native, **_kwargs):
+        assert markdown_native is True
+        assert (Path(output_dir) / "cv.md").read_bytes() == markdown.encode("utf-8")
+        rendered.append(markdown)
+        return {"render_status": "render_failed"}  # No fabricated PDF proof.
+
+    monkeypatch.setattr(cv_generator, "render_cv_native_acceptance", fake_external_render)
+
+    def generate(job_id, folder, sector="transport", priority="quality", case="normal"):
+        return runtime.run_cv_workflow(
+            job={
+                "job_id": job_id, "title": f"{sector.title()} Data Analyst",
+                "description_cleaned": f"Scenario: {sector} / {priority}\nCase: {case}\nBuild reliable SQL checks.",
+            },
+            profile=profile, config=config, artifact_dir=tmp_path / folder, adapter=adapter,
+        )
+
+    expected_sections = ["## Summary", "## Education", "## Experience", "## Projects", "## Certificates", "## Skills"]
+    for i, (sector, priority) in enumerate((s, p) for s in sectors for p in priorities):
+        job_id = f"synthetic-{i:02}"
+        result = generate(job_id, job_id, sector, priority)
+        assert result["outcome"] == "accepted", result
+        assert result["revision_count"] == 1
+        assert result["template_contract"] == TEMPLATE_CONTRACT_VERSION
+        md = (tmp_path / job_id / "cv.md").read_text(encoding="utf-8")
+        assert md == rendered[-1] == result["cv_markdown"]
+        assert md.startswith("# Alex Example\n") and "<!--" not in md
+        assert [line for line in md.splitlines() if line.startswith("## ")] == expected_sections
+        assert f"{sector} teams to improve {priority}." in md
+        assert "M. Sc." in md and "Master of Science" not in md
+        assert "mailto:alex@example.test" in md and "tel:+4930123456" in md
+        for token in (
+            "tabler:mail", "tabler:phone", "tabler:brand-linkedin", "tabler:brand-github",
+            "ic:outline-location-on", "Berlin", "https://github.com/alex-example/reporting-audit",
+        ):
+            assert token in md
+        assert "**Languages:** English (fluent), German (intermediate), Vietnamese (native)" in md
+        manifest = json.loads((tmp_path / job_id / "workflow.json").read_text(encoding="utf-8"))
+        assert manifest["cv_sha256"] == hashlib.sha256(md.encode("utf-8")).hexdigest()
+    assert calls == ["research", "compose", "validate"] * 30
+    assert len(set(rendered)) == len(rendered) == 30
+    assert generate("synthetic-00", "fresh-copy")["cv_markdown"] == rendered[0]
+
+    result = generate("synthetic-revision", "synthetic-revision", case="revision")
+    assert result["outcome"] == "accepted"
+    assert result["revision_count"] == 2
+    assert len(revision_requests) == 2
+    assert "mycvs_summary_over_50_words:51" in revision_requests[1]
+    assert len(rendered) == 32  # The first draft never reached the renderer.
+
+    before_invalid = len(rendered)
+    result = generate("synthetic-invalid", "synthetic-invalid", case="invalid")
+    assert result["outcome"] == "generation_failed"
+    assert len(rendered) == before_invalid
+    assert not (tmp_path / "synthetic-invalid" / "cv.md").exists()
+
+
+@pytest.mark.parametrize(
+    ("body", "error"),
+    [
+        ("---\n---\n# Candidate\n\n## Summary\nShort summary.", "mycvs_title_must_be_first_line"),
+        ("# Candidate\n\n## Summary\nShort summary.\n\n## Skills\n\n## Skills", "mycvs_invalid_section_order_or_duplicate"),
+        ("# Candidate\n\n## Summary\nShort summary.\n\n## Projects\n\n| Unsupported table |", "mycvs_unexpected_markup"),
+        ("# Candidate\n\n## Summary\n" + "word " * 51, "mycvs_summary_over_50_words:51"),
+    ],
+)
+def test_fixed_template_checks_reject_nonconforming_markdown(body: str, error: str) -> None:
+    assert error in runtime.check_template_markdown(body, ["Summary"])

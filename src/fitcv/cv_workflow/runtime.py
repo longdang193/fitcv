@@ -10,14 +10,37 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from fitcv.cv_workflow.checks import check_markdown, check_template_markdown
 from fitcv.cv_workflow.graph import (
     DEFAULT_MAX_ROUNDS,
     _strings,
     build_cv_workflow,
     cv_workflow_acceptance_passes,
 )
+from fitcv.cv_workflow.template import TEMPLATE_CONTRACT_VERSION, CvTemplateContent, render_cv_template
 from fitcv.prompts.loader import load_prompt_template
+from fitcv.prompts.registry import get_prompt_definition
 from fitcv.prompts.renderer import render_prompt
+
+
+_STRUCTURED_COMPOSE_PROMPT = "cv_workflow.compose.v2"
+_FIXED_PROFILE_KEYS = frozenset({
+    "name", "contact", "email", "phone", "location", "linkedin", "github", "website", "portfolio", "languages",
+})
+
+
+def _uses_template_contract(config: dict[str, Any]) -> bool:
+    from fitcv.config import get_cv_renderer_strategy
+
+    return get_cv_renderer_strategy(config) == "mycvs_v1"
+
+
+def _workflow_prompt_ids(config: dict[str, Any]) -> list[str]:
+    return [
+        "cv_workflow.research.v1",
+        _STRUCTURED_COMPOSE_PROMPT if _uses_template_contract(config) else "cv_workflow.compose.v1",
+        "cv_workflow.validate.v1",
+    ]
 
 
 class CvWorkflowTechnicalError(RuntimeError):
@@ -74,12 +97,20 @@ class ValidationVerdict(BaseModel):
         return self
 
 
-def _shared_cv_prompt_resources() -> dict[str, str]:
+def _cv_prompt_resource_files(config: dict[str, Any]) -> dict[str, str]:
+    return {
+        "cv_checklist": "mycvs_v1_checklist.md",
+        "cv_template": "mycvs_v2_reference.md" if _uses_template_contract(config) else "mycvs_v1_reference.md",
+    }
+
+
+def _shared_cv_prompt_resources(config: dict[str, Any] | None = None) -> dict[str, str]:
     template_dir = Path(__file__).resolve().parents[1] / "prompts" / "templates"
     return {
-        "cv_checklist": load_prompt_template(template_dir / "mycvs_v1_checklist.md"),
-        "cv_template": load_prompt_template(template_dir / "mycvs_v1_reference.md"),
+        name: load_prompt_template(template_dir / filename)
+        for name, filename in _cv_prompt_resource_files(config or {}).items()
     }
+
 
 def _prompt_values(
     state: dict[str, Any], config: dict[str, Any], prompt_resources: dict[str, str] | None = None
@@ -116,7 +147,7 @@ def _prompt_values(
         "job_source_url": state.get("job_source_url", ""),
         "job_source_label": state.get("job_source_label", ""),
     }
-    values.update(prompt_resources or _shared_cv_prompt_resources())
+    values.update(prompt_resources or _shared_cv_prompt_resources(config))
     return values
 
 
@@ -142,21 +173,34 @@ def _invoke_agent(
 
     if cancellation_callback is not None:
         cancellation_callback()
-    rendered = render_prompt(prompt_id, _prompt_values(state, config, prompt_resources))
+    template_composer = prompt_id == _STRUCTURED_COMPOSE_PROMPT
+    values = _prompt_values(state, config, prompt_resources)
+    contract = CvTemplateContent if template_composer else ValidationVerdict if structured else None
+    if template_composer:
+        values["cv_content_schema"] = json.dumps(CvTemplateContent.model_json_schema(), ensure_ascii=False)
+        profile = values["candidate_profile"]
+        values["candidate_profile"] = {key: value for key, value in profile.items() if key not in _FIXED_PROFILE_KEYS}
+        # Only send editable body text back for a content revision, not the fixed contact block.
+        _, heading, body = str(values["current_draft"]).partition("\n## Summary\n")
+        values["current_draft"] = re.sub(
+            r"(?m)^\*\*Languages:\*\* .*$", "", (heading + body).strip(),
+        ) if heading else ""
+        instructions = "Return only one JSON object conforming to the Response JSON schema."
+    elif structured:
+        instructions = "Return only a JSON object with verdict, corrections, and warnings."
+    else:
+        instructions = "Return only the requested Markdown artifact."
+    rendered = render_prompt(prompt_id, values)
     request = LlmTaskRequest(
         routing_part="cv_generation_structured_write",
         prompt=rendered.text,
-        response_mode="json_object" if structured else "text",
-        instructions=(
-            "Return only a JSON object with verdict, corrections, and warnings."
-            if structured
-            else "Return only the requested Markdown artifact."
-        ),
-        max_output_tokens=6000 if structured else 9000,
+        response_mode="json_object" if contract is not None else "text",
+        instructions=instructions,
+        max_output_tokens=6000 if contract is ValidationVerdict else 9000,
     )
 
     def parser(response: LlmAdapterResponse) -> dict[str, Any]:
-        if structured:
+        if contract is not None:
             value = json.loads(response.raw_text)
             if not isinstance(value, dict):
                 raise ValueError("agent response must be a JSON object")
@@ -164,13 +208,13 @@ def _invoke_agent(
         return {"text": response.raw_text}
 
     def validator(value: dict[str, Any]) -> LlmValidationResult:
-        if structured:
+        if contract is not None:
             try:
-                ValidationVerdict.model_validate(value)
+                contract.model_validate(value)
             except ValidationError as exc:
                 return LlmValidationResult(
                     valid=False,
-                    errors=["invalid_verdict_contract"],
+                    errors=["invalid_cv_template_content" if template_composer else "invalid_verdict_contract"],
                     details={"error_count": len(exc.errors())},
                 )
         elif not str(value.get("text") or "").strip():
@@ -200,8 +244,8 @@ def _invoke_agent(
         raise CvWorkflowTechnicalError(f"{prompt_id}:{code}")
     if not isinstance(result.parsed_value, dict):
         raise CvWorkflowTechnicalError(f"{prompt_id}:invalid_parsed_output")
-    if structured:
-        return ValidationVerdict.model_validate(result.parsed_value).model_dump()
+    if contract is not None:
+        return contract.model_validate(result.parsed_value).model_dump()
     return result.parsed_value
 
 
@@ -348,7 +392,8 @@ def build_runtime_workflow(
     from fitcv.llm_runtime import get_llm_transport_pool
 
     transport_pool = transport_pool or get_llm_transport_pool()
-    prompt_resources = _shared_cv_prompt_resources()
+    prompt_resources = _shared_cv_prompt_resources(config)
+    use_template = _uses_template_contract(config)
     invoke_cancel_kwargs = (
         {"cancellation_callback": cancellation_callback}
         if cancellation_callback is not None
@@ -391,7 +436,8 @@ def build_runtime_workflow(
         if cancellation_callback is not None:
             cancellation_callback()
         value = _invoke_agent(
-            "cv_workflow.compose.v1", state, config, structured=False,
+            _STRUCTURED_COMPOSE_PROMPT if use_template else "cv_workflow.compose.v1",
+            state, config, structured=use_template,
             prompt_resources=prompt_resources,
             adapter=adapter,
             transport_pool=transport_pool,
@@ -399,7 +445,16 @@ def build_runtime_workflow(
         )
         if cancellation_callback is not None:
             cancellation_callback()
-        markdown = str(value.get("text") or "").strip()
+        if use_template:
+            try:
+                markdown = render_cv_template(
+                    CvTemplateContent.model_validate(value), state.get("candidate_profile") or {},
+                ).strip()
+            except ValueError as exc:
+                # Validation errors include input excerpts by default; don't expose candidate data in the manifest.
+                raise CvWorkflowTechnicalError("cv_workflow.compose.v2:template_content_invalid") from exc
+        else:
+            markdown = str(value.get("text") or "").strip()
         if artifact_dir is not None and markdown:
             _persist_round_draft(
                 artifact_dir, input_fingerprint, attempt_id,
@@ -424,7 +479,7 @@ def build_runtime_workflow(
         )
         if cancellation_callback is not None:
             cancellation_callback()
-        if str(result.get("verdict") or "").strip().upper() == "PASS":
+        if not use_template and str(result.get("verdict") or "").strip().upper() == "PASS":
             result = {**result, "corrections": []}
         if artifact_dir is not None:
             _persist_validator_checkpoint(
@@ -433,7 +488,10 @@ def build_runtime_workflow(
             )
         return result
 
-    return build_cv_workflow(researcher, composer, validator, checkpointer=checkpointer)
+    return build_cv_workflow(
+        researcher, composer, validator, checkpointer=checkpointer,
+        markdown_check=check_template_markdown if use_template else None,
+    )
 
 
 def _workflow_fingerprint(
@@ -450,19 +508,16 @@ def _workflow_fingerprint(
     source_label: str,
 ) -> str:
     prompt_dir = Path(__file__).resolve().parents[1] / "prompts" / "templates"
-    prompt_ids = ["cv_workflow.research.v1", "cv_workflow.compose.v1", "cv_workflow.validate.v1"]
+    prompt_ids = _workflow_prompt_ids(config)
     prompt_hashes = {
-        prompt_id: hashlib.sha256(
-            (prompt_dir / ("cv_workflow_" + prompt_id.rsplit(".", 2)[1] + "_v1.md")).read_bytes()
-        ).hexdigest()
+        prompt_id: hashlib.sha256(get_prompt_definition(prompt_id).template_path.read_bytes()).hexdigest()
         for prompt_id in prompt_ids
     }
+    if _uses_template_contract(config):
+        prompt_hashes["template_contract"] = TEMPLATE_CONTRACT_VERSION
     prompt_hashes.update({
         name: hashlib.sha256((prompt_dir / filename).read_bytes()).hexdigest()
-        for name, filename in (
-            ("cv_checklist", "mycvs_v1_checklist.md"),
-            ("cv_template", "mycvs_v1_reference.md"),
-        )
+        for name, filename in _cv_prompt_resource_files(config).items()
     })
     payload = {
         "job_id": job_id,
@@ -530,6 +585,9 @@ def run_cv_workflow(
     job_id = str(job.get("run_job_id") or job.get("job_id") or job.get("job_url") or "").strip()
     if not description:
         return {"outcome": "blocked", "reason": "job_description_unavailable"}
+    use_template = _uses_template_contract(config)
+    required_sections = _prompt_values({"candidate_profile": profile}, config)["required_sections"]
+    template_metadata = {"template_contract": TEMPLATE_CONTRACT_VERSION} if use_template else {}
     fingerprint = _workflow_fingerprint(
         job_id, description, profile,
         selected_evidence=list(selected_evidence or []),
@@ -579,6 +637,10 @@ def run_cv_workflow(
 
     def render_markdown(markdown: str) -> tuple[str, dict[str, Any], str]:
         _check_cancelled()
+        if use_template:
+            errors = check_template_markdown(markdown, required_sections)
+            if errors:
+                return "failed", {"render_status": "failed", "error_code": "cv_template_contract_failed", "check_errors": errors}, ""
         try:
             render = render_cv_native_acceptance(
                 markdown, config, output_dir=destination, artifact_name="cv", markdown_native=True
@@ -647,7 +709,7 @@ def run_cv_workflow(
         "revision_count": 0,
         "warnings": list((cached_stages.get("researcher") or {}).get("warnings") or []),
         "research_warnings": list((cached_stages.get("researcher") or {}).get("warnings") or []),
-        "required_sections": _prompt_values({"candidate_profile": profile}, config)["required_sections"],
+        "required_sections": required_sections,
     }
     if "researcher" in cached_stages:
         state["job_review"] = cached_stages["researcher"]["content"]
@@ -724,9 +786,8 @@ def run_cv_workflow(
                 and validator_checkpoint.get("draft_sha256") == hashlib.sha256(markdown.encode("utf-8")).hexdigest()
                 and int(validator_checkpoint.get("revision_count") or 0) == revision_count
             ):
-                from fitcv.cv_workflow.checks import check_markdown
-
-                check_errors = check_markdown(markdown, list(state.get("required_sections") or []))
+                checker = check_template_markdown if use_template else check_markdown
+                check_errors = checker(markdown, required_sections)
                 verdict = str(validator_result.get("verdict") or "").strip().upper()
                 corrections = list(validator_result.get("corrections") or [])
                 accepted = cv_workflow_acceptance_passes(check_errors, verdict, corrections)
@@ -751,12 +812,11 @@ def run_cv_workflow(
                     "revision_budget": _max_rounds(config),
                     "termination_reason": "validator_technical_failure" if "validat" in str(exc).casefold() else "workflow_technical_failure",
                 }
-            markdown = _append_validator_feedback(markdown, {
-                **retained_feedback,
-            })
+            markdown = markdown.rstrip() + "\n" if use_template else _append_validator_feedback(markdown, retained_feedback)
             checksum = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
             markdown_path.write_text(markdown, encoding="utf-8", newline="\n")
             manifest = {
+                **template_metadata,
                 "outcome": retained_outcome,
                 "termination_reason": retained_feedback["termination_reason"],
                 "input_fingerprint": fingerprint,
@@ -774,6 +834,7 @@ def run_cv_workflow(
             manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
             pdf_status, render_acceptance_failed, pdf_sha256 = render_markdown(markdown)
         manifest = {
+            **template_metadata,
             "outcome": retained_outcome if checksum else "generation_failed",
             "termination_reason": retained_feedback["termination_reason"] if checksum else "workflow_technical_failure",
             "error": str(exc),
@@ -788,12 +849,19 @@ def run_cv_workflow(
         }
         if checksum:
             manifest["cv_markdown"] = markdown
+            if use_template:
+                manifest["check_errors"] = check_template_markdown(markdown, required_sections)
+                manifest["verdict"] = retained_feedback.get("verdict", "")
+                manifest["warnings"] = list(retained_feedback.get("warnings") or [])
+                manifest["final_corrections"] = list(retained_feedback.get("corrections") or [])
         manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
         return manifest
     job_review = str(result.get("job_review") or "")
     composed_markdown = str(result.get("cv_markdown") or "")
     usable = _has_usable_cv_content(composed_markdown)
-    markdown = _append_validator_feedback(composed_markdown, result) if usable else ""
+    markdown = ""
+    if usable:
+        markdown = composed_markdown.rstrip() + "\n" if use_template else _append_validator_feedback(composed_markdown, result)
     outcome = str(result.get("outcome") or "review_required")
     verdict = str(result.get("verdict") or "").strip().upper()
     revision_count = int(result.get("revision_count") or 0)
@@ -829,11 +897,12 @@ def run_cv_workflow(
     pdf_sha256 = ""
     render_acceptance: dict[str, Any] = {}
     manifest = {
+        **template_metadata,
         "outcome": outcome if usable else "generation_failed",
         "termination_reason": termination_reason,
         "input_fingerprint": fingerprint,
         "attempt_id": attempt_id,
-        "prompt_ids": ["cv_workflow.research.v1", "cv_workflow.compose.v1", "cv_workflow.validate.v1"],
+        "prompt_ids": _workflow_prompt_ids(config),
         "revision_count": revision_count,
         "revision_budget": revision_budget,
         "verdict": str(result.get("verdict") or ""),

@@ -45,3 +45,34 @@ def check_markdown(markdown: str, required_sections: list[str] | None = None) ->
             errors.append("unresolved_placeholder")
             break
     return errors
+
+
+_MYCVS_HEADINGS = ("Summary", "Education", "Experience", "Projects", "Certificates", "Skills")
+
+
+def check_template_markdown(markdown: str, required_sections: list[str] | None = None) -> list[str]:
+    """Check hard myCVs presentation rules on the exact artifact handed to rendering."""
+    errors = check_markdown(markdown, required_sections)
+    lines = markdown.strip().splitlines()
+    if not lines:
+        return errors
+    if not lines[0].startswith("# "):
+        errors.append("mycvs_title_must_be_first_line")
+    if any(line.startswith("# ") for line in lines[1:]):
+        errors.append("mycvs_multiple_document_titles")
+    headings = [(i, line[3:]) for i, line in enumerate(lines) if line.startswith("## ")]
+    names = [name for _, name in headings]
+    if names != [name for name in _MYCVS_HEADINGS if name in names]:
+        errors.append("mycvs_invalid_section_order_or_duplicate")
+    if any(re.match(r"^\s*(?:#{3,}\s|\|.*\||```|~~~|<!--)", line) for line in lines):
+        errors.append("mycvs_unexpected_markup")
+    for pos, (start, name) in enumerate(headings):
+        if name != "Summary":
+            continue
+        end = headings[pos + 1][0] if pos + 1 < len(headings) else len(lines)
+        count = len(" ".join(lines[start + 1:end]).split())
+        if count == 0:
+            errors.append("mycvs_summary_empty")
+        elif count > 50:
+            errors.append(f"mycvs_summary_over_50_words:{count}")
+    return errors
