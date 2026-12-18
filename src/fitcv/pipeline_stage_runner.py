@@ -64,7 +64,7 @@ from fitcv.contracts import (
     validate_coverage_fingerprints,
 )
 from fitcv.runtime_routing import resolve_llm_routing
-from fitcv.semantic_snapshot import compile_semantic_policy
+from fitcv.semantic_snapshot import compile_semantic_policy, semantic_policy_content_fingerprint
 from fitcv.vector_search import VECTOR_RETRIEVAL_STRATEGY
 from fitcv.shortlist_selection import (
     ADMISSION_CAPACITY,
@@ -199,15 +199,18 @@ def _stage5_evidence_payload(
 def _shortlist_assessment_policy(config: Mapping[str, Any]) -> tuple[dict[str, Any], str]:
     settings = dict(config)
     semantic_policy = settings.get("semantic_policy")
-    if not isinstance(semantic_policy, Mapping):
-        semantic_policy = compile_semantic_policy(settings)
+    # Match the evidence resolver's precedence for precompiled policies.
+    if isinstance(semantic_policy, dict):
+        policy_fingerprint = semantic_policy_content_fingerprint(semantic_policy)
+    else:
+        policy_fingerprint = compile_semantic_policy(settings)["policy_fingerprint"]
     return {
-        "assessment_version": "per_evidence_v8",
+        "assessment_version": "per_evidence_v9",
         "strategy": resolve_retrieval_strategy(settings),
         "top_k": 3,
         "experience_evidence_mode": resolve_experience_evidence_mode(settings),
         "semantic_alignment": _semantic_alignment_settings(settings),
-        "semantic_policy_fingerprint": semantic_policy.get("policy_fingerprint"),
+        "semantic_policy_fingerprint": policy_fingerprint,
         "embedding_contract": build_embedding_contract_fingerprint(settings),
         "selection_policy": _cv_analysis_policy_settings(settings),
     }, resolve_shortlist_policy(settings, strategy="core_pareto_evidence_v1")
