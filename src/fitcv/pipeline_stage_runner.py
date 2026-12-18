@@ -76,6 +76,7 @@ from fitcv.shortlist_selection import (
     build_requirement_occurrences,
     build_evidence_manifest,
     is_explicit_student_or_entry_level_role,
+    iter_scoped_evidence_states,
     shortlist_assessment_job_inputs,
 )
 
@@ -91,21 +92,8 @@ def _annotate_ranking_evidence_from_shortlist_coverage(
     """Carry current Stage 5 assessments onto the matching evidence sent to Ranking."""
     state_to_status = {"S": "supported", "P": "partial", "U": "unverified", "E": "unsupported"}
     by_evidence_id: dict[str, dict[str, dict[str, Any]]] = {}
-    # Older coverage does not contain scoped findings. Use its independent
-    # assessments, but never substitute unscoped compound diagnostics.
-    states = (
-        leaf
-        for state in (coverage or {}).get("states") or []
-        if isinstance(state, Mapping)
-        for leaf in (
-            state.get("scoped_evidence_findings") or []
-            if state.get("compound_operator") or "satisfying_child_ids" in state
-            else (state,)
-        )
-        if isinstance(leaf, Mapping)
-    )
     severity = {"S": 0, "P": 1, "U": 2, "E": 3}
-    for state in states:
+    for _, state in iter_scoped_evidence_states(coverage):
         occurrence_id = str(state.get("occurrence_id") or "").strip()
         requirement = str(state.get("source_wording") or state.get("requirement") or "").strip()
         if not occurrence_id or not requirement:

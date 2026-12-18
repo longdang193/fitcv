@@ -39,7 +39,7 @@ $selected_evidence
 ## Evidence selection summary
 $evidence_selection_summary
 
-References in ranking_conflicting_evidence_ids explain a conflict in requirement context; never use them as proof that the disputed requirement is met. A reference can still support a different, independently grounded claim.
+References in ranking_conflicting_evidence_ids explain a conflict in requirement context; never use them as proof that the disputed requirement is met. A reference can still support a different, independently grounded claim. Use ranking_evidence_qualifier_gaps to identify the specific requirement and any parent requirement; do not imply that an unmet qualifier is satisfied.
 
 ## Job requirement context
 $requirement_context

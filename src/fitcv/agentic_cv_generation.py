@@ -2820,12 +2820,8 @@ def _cv_writer_contract_fingerprints(config: dict[str, Any]) -> dict[str, str]:
         "writer_schema_fingerprint": hashlib.sha256(schema_seed.encode("utf-8")).hexdigest(),
     }
 
-def build_cv_generation_input_fingerprint(
-    analysis_record: dict[str, Any],
-    config: dict[str, Any],
-) -> dict[str, Any]:
-    if not isinstance(analysis_record, dict) or not isinstance(config, dict):
-        raise TypeError("analysis_record and config must be mappings")
+def prepare_cv_generation_fingerprint_contract(config: dict[str, Any]) -> dict[str, Any]:
+    """Snapshot run-level writer, template, validation and routing inputs once."""
     template_path = Path(_resolve_template_path(config))
     try:
         template_fingerprint = hashlib.sha256(template_path.read_bytes()).hexdigest()
@@ -2843,7 +2839,7 @@ def build_cv_generation_input_fingerprint(
         or config.get("validation_policy_version")
         or "cv_validation_policy_v1"
     )
-    payload = {
+    return {
         "schema_version": _CV_GENERATION_FINGERPRINT_SCHEMA_VERSION,
         "generation_contract_version": _CV_GENERATION_RESULT_CONTRACT_VERSION,
         "presentation_contract_version": _MYCVS_PRESENTATION_CONTRACT_VERSION,
@@ -2853,11 +2849,6 @@ def build_cv_generation_input_fingerprint(
         "validation_policy_version": validation_policy_version,
         "section_policy_version": str(section_policy.get("version") or ""),
         "skill_provenance_version": SKILL_PROVENANCE_VERSION,
-        "analysis_input_fingerprint": str(analysis_record.get("analysis_input_fingerprint") or ""),
-        "resolved_language": _resolve_cv_language(dict(analysis_record.get("job_snapshot") or {}), config),
-        "content_plan": dict(analysis_record.get("content_plan") or {}),
-        "uncertainties": [item for item in list(analysis_record.get("uncertainties") or []) if isinstance(item, dict)],
-        "fit_classification": str(analysis_record.get("fit_classification") or ""),
         **writer_contract,
         "prompt_version": get_cv_generation_prompt_version(config),
         "template_path": str(template_path),
@@ -2875,6 +2866,25 @@ def build_cv_generation_input_fingerprint(
             "base_url": str(routing.get("base_url") or ""),
             "wire_api": str(routing.get("wire_api") or ""),
         },
+    }
+
+
+def build_cv_generation_input_fingerprint(
+    analysis_record: dict[str, Any],
+    config: dict[str, Any],
+    *,
+    prepared_contract: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    if not isinstance(analysis_record, dict) or not isinstance(config, dict):
+        raise TypeError("analysis_record and config must be mappings")
+    contract = prepared_contract if prepared_contract is not None else prepare_cv_generation_fingerprint_contract(config)
+    payload = {
+        **contract,
+        "analysis_input_fingerprint": str(analysis_record.get("analysis_input_fingerprint") or ""),
+        "resolved_language": _resolve_cv_language(dict(analysis_record.get("job_snapshot") or {}), config),
+        "content_plan": dict(analysis_record.get("content_plan") or {}),
+        "uncertainties": [item for item in list(analysis_record.get("uncertainties") or []) if isinstance(item, dict)],
+        "fit_classification": str(analysis_record.get("fit_classification") or ""),
     }
     seed = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return {
