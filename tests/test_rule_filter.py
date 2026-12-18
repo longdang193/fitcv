@@ -1113,3 +1113,62 @@ def test_shortlist_filter_disposition_keeps_unknowns_soft_and_configured_mismatc
     assert shortlist_filter_disposition(["seniority_mismatch"]) == "hard_exclusion"
     assert shortlist_filter_disposition(["job_too_stale"]) == "hard_exclusion"
     assert shortlist_filter_disposition(["applications_count_exceeded"]) == "hard_exclusion"
+
+
+def test_screening_defers_language_or_but_keeps_independent_required_gate():
+    quote = "German B2 or English B2."
+    job = _job(
+        actual_location={"city": "Berlin", "extraction_status": "complete"},
+        mandatory_clauses=[
+            {"occurrence_id": "choice", "value": quote, "compound_operator": "OR",
+             "child_occurrence_ids": ["de", "en"], "source_grounding": "verified",
+             "source_spans": [{"source_field": "description", "text": quote}]},
+            {"occurrence_id": "de", "value": "German B2", "source_grounding": "verified"},
+            {"occurrence_id": "en", "value": "English B2", "source_grounding": "verified"},
+        ],
+        language_requirements=[
+            {"language": language, "expected_level": "b2", "requirement_type": "required",
+             "extraction_status": "complete", "evidence": [{"source_field": "description", "text": quote}]}
+            for language in ("German", "English")
+        ],
+    )
+    config = _eligibility_config(language_mode="gate_required")
+    result = apply_rule_filters([job], _prefs(), config, candidate_fit_context=_candidate_context())
+    assert result["passed"] == [job["job_url"]]
+    record = result["passed_records"][0]
+    assert record["eligibility_reason_codes"] == ["language_clause_assessment_deferred"]
+    assert record["fit_factor_results"]["language_fit"]["evaluation"]["status"] == "unknown"
+
+    job["language_requirements"].append({
+        "language": "German", "expected_level": "c1", "requirement_type": "required",
+        "extraction_status": "complete",
+        "evidence": [{"source_field": "description", "text": "German C1 is required for public presentations."}],
+    })
+    result = apply_rule_filters([job], _prefs(), config, candidate_fit_context=_candidate_context())
+    assert not result["passed"]
+    assert result["rejected"][0]["eligibility_reason_codes"] == ["language_required_unmet"]
+
+
+
+def test_screening_prepares_eligibility_policy_once_for_multiple_jobs(monkeypatch):
+    from fitcv import fit_factors
+
+    calls = []
+    validate = fit_factors.validate_eligibility_policy
+
+    def counted(policy):
+        calls.append(policy)
+        return validate(policy)
+
+    monkeypatch.setattr(fit_factors, "validate_eligibility_policy", counted)
+    jobs = [_job(job_url=f"https://example.test/{i}", language_requirements=[]) for i in range(4)]
+    result = apply_rule_filters(jobs, _prefs(), _eligibility_config(), candidate_fit_context=_candidate_context())
+    assert result["passed"] == [job["job_url"] for job in jobs]
+    assert len(calls) == 1
+    assert len({row["eligibility_policy_fingerprint"] for row in result["passed_records"]}) == 1
+
+
+def test_missing_seniority_preference_is_not_a_warning(caplog):
+    with caplog.at_level("WARNING"):
+        assert check_seniority(_job(), {}) is True
+    assert not caplog.records

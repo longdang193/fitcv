@@ -27,7 +27,7 @@ import time
 from bisect import bisect_left
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Callable, Mapping, NotRequired, TypedDict
+from typing import Iterator, Any, Callable, Mapping, NotRequired, TypedDict
 
 from pydantic import BaseModel as _BaseModel, Field as _Field, ValidationError as _ValidationError
 from fitcv.config import (
@@ -2460,6 +2460,32 @@ def _rebase_grounded_cache_newlines(
     return {**cached_payload, "mandatory_clauses": clauses}
 
 
+# Two bindings per posting plus one contract fingerprint. Stay below the
+# traditional SQLite limit of 999, even when imports contain thousands of jobs.
+_ENRICH_REUSE_QUERY_BATCH_SIZE = 200
+
+
+def _matching_enrichment_cache_rows(
+    conn: sqlite3.Connection,
+    requested: list[tuple[str, str]],
+    contract_fingerprint: str,
+) -> Iterator[tuple[str, str | None, str | None, str]]:
+    for start in range(0, len(requested), _ENRICH_REUSE_QUERY_BATCH_SIZE):
+        chunk = requested[start : start + _ENRICH_REUSE_QUERY_BATCH_SIZE]
+        values = ",".join("(?,?)" for _ in chunk)
+        yield from conn.execute(
+            f"""WITH requested(job_url, raw_fingerprint) AS (VALUES {values})
+                SELECT cached.job_url, cached.raw_job_fingerprint,
+                       cached.enrich_contract_fingerprint, cached.payload_json
+                FROM requested
+                JOIN {_SQLITE_STRUCTURED_JOBS_TABLE} AS cached
+                  ON cached.job_url = requested.job_url
+                 AND COALESCE(cached.raw_job_fingerprint, '') = requested.raw_fingerprint
+                 AND COALESCE(cached.enrich_contract_fingerprint, '') = ?""",
+            [value for pair in chunk for value in pair] + [contract_fingerprint],
+        )
+
+
 def lookup_reusable_structured_jobs(
     normalized_jobs: list[dict[str, Any]],
     config: dict[str, Any],
@@ -2470,42 +2496,23 @@ def lookup_reusable_structured_jobs(
     if not normalized_jobs:
         return {}
 
-    job_urls = [
-        str(job.get("job_url") or "")
-        for job in normalized_jobs
-        if str(job.get("job_url") or "")
-    ]
-    if not job_urls:
-        return {}
     normalized_by_url = {
-        str(job.get("job_url") or ""): job
-        for job in normalized_jobs
-        if str(job.get("job_url") or "")
+        str(job["job_url"]): job for job in normalized_jobs
+        if job.get("job_url") and str(job["job_url"]) in raw_job_fingerprints
     }
-    placeholders = ",".join("?" for _ in job_urls)
-    sql = (
-        "SELECT job_url, raw_job_fingerprint, enrich_contract_fingerprint, payload_json "
-        f"FROM {_SQLITE_STRUCTURED_JOBS_TABLE} "
-        f"WHERE job_url IN ({placeholders})"
-    )
+    if not normalized_by_url:
+        return {}
+    requested = [(url, str(raw_job_fingerprints[url] or "")) for url in normalized_by_url]
     reusable_rows: dict[str, dict[str, Any]] = {}
     from fitcv.persistence import sqlite_connection
 
     with sqlite_connection(_sqlite_path(), timeout=30) as conn:
         _configure_sqlite_connection(conn)
         _ensure_sqlite_structured_jobs_table(conn)
-        for job_url, raw_fingerprint, contract_fingerprint, payload_json in conn.execute(sql, job_urls).fetchall():
-            if not isinstance(job_url, str) or not job_url:
-                continue
-            if job_url in reusable_rows:
-                continue
-            if str(raw_fingerprint or "") != str(raw_job_fingerprints.get(job_url) or ""):
-                continue
-            if str(contract_fingerprint or "") != str(enrich_contract_fingerprint or ""):
-                continue
-            normalized_job = normalized_by_url.get(job_url)
-            if normalized_job is None:
-                continue
+        for job_url, raw_fingerprint, contract_fingerprint, payload_json in _matching_enrichment_cache_rows(
+            conn, requested, str(enrich_contract_fingerprint or ""),
+        ):
+            normalized_job = normalized_by_url[job_url]
             legacy_fingerprintless = not raw_fingerprint or not contract_fingerprint
             if legacy_fingerprintless and _source_skills_for_enrichment(normalized_job):
                 continue
