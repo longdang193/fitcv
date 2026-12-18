@@ -696,6 +696,24 @@ def build_required_skill_descriptors(
             )
         )
 
+    for leaf in job_context.get("mandatory_clauses") or []:
+        if (
+            not isinstance(leaf, dict)
+            or leaf.get("source_grounding") != "verified"
+            or not leaf.get("compound_child")
+            or leaf.get("compound_operator")
+            or leaf.get("clause_type") not in {"required_skill", "technical"}
+        ):
+            continue
+        requirement = str(leaf.get("value") or "").strip()
+        occurrence_id = str(leaf.get("occurrence_id") or "").strip()
+        canonical = canonicalize_skill(_strip_requirement_qualifiers(requirement) or requirement, config)
+        if canonical and occurrence_id:
+            qualifiers = _parse_requirement_qualifiers(requirement)
+            if isinstance(leaf.get("qualifiers"), dict):
+                qualifiers.update(leaf["qualifiers"])
+            prepared.append((requirement, canonical, qualifiers, occurrence_id))
+
     grouped: dict[tuple[str, str, str, str], dict[str, Any]] = {}
     group_order: list[tuple[str, str, str, str]] = []
     for requirement, canonical_skill, qualifiers, source_requirement_id in prepared:

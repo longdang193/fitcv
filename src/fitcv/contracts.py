@@ -568,6 +568,35 @@ def _stable_requirement_occurrence_id(
     return f"req-occ:{hashlib.sha256(payload.encode('utf-8')).hexdigest()[:20]}"
 
 
+def mandatory_clause_alias_key(value: Any) -> str:
+    """Compare verbatim flat aliases without merging semantically distinct clauses."""
+    if isinstance(value, Mapping):
+        value = next((value.get(field) for field in ("raw_text", "value", "name", "text", "canonical")
+                      if value.get(field)), "")
+    return " ".join(str(value or "").casefold().split()).rstrip(" .:;")
+
+
+def suppressed_mandatory_clause_aliases(clauses: Any) -> set[str]:
+    """Suppress duplicate flat representations of compound or unverified clauses."""
+    if not isinstance(clauses, list):
+        return set()
+    rows = [row for row in clauses if isinstance(row, Mapping)]
+    linked = {str(child) for row in rows for child in row.get("child_occurrence_ids") or []
+              if isinstance(child, str)}
+    return {
+        alias
+        for row in rows
+        if row.get("source_grounding") == "unverified"
+        or row.get("required") is False
+        or row.get("compound_operator")
+        or row.get("compound_child")
+        or str(row.get("occurrence_id") or row.get("clause_id") or "") in linked
+        for value in (row.get("value"), row.get("normalized_value"),
+                      *(span.get("text") for span in row.get("source_spans") or [] if isinstance(span, Mapping)))
+        if (alias := mandatory_clause_alias_key(value))
+    }
+
+
 def build_requirement_occurrences(
     job: Mapping[str, Any],
     *,
@@ -584,10 +613,20 @@ def build_requirement_occurrences(
             if isinstance(item, Mapping)
         )
 
+    suppressed_aliases = suppressed_mandatory_clause_aliases(job.get("mandatory_clauses"))
+
     def add_values(values: Any, category: str, default_source: str) -> None:
         if not isinstance(values, list):
             return
         for value in values:
+            if default_source == "mandatory_clause":
+                if isinstance(value, Mapping) and (
+                    value.get("source_grounding") == "unverified" or value.get("required") is False
+                ):
+                    continue
+            elif default_source in {"required_skill", "education", "qualification", "certification", "technical", "other_requirement"}:
+                if mandatory_clause_alias_key(value) in suppressed_aliases:
+                    continue
             if isinstance(value, Mapping):
                 item = dict(value)
                 item.setdefault("_occurrence_source", default_source)
@@ -663,6 +702,10 @@ def build_requirement_occurrences(
 
     occurrences: list[RequirementOccurrence] = []
     occurrence_sources: list[str] = []
+    compound_member_ids = {
+        str(child) for raw in raw_items for child in raw.get("child_occurrence_ids") or []
+        if isinstance(child, str)
+    }
     for index, raw in enumerate(raw_items):
         category = str(raw.get("category") or "required").strip().lower()
         if category in {"must_have", "must-have", "required_skill", "mandatory"}:
@@ -739,7 +782,12 @@ def build_requirement_occurrences(
         }:
             identity_key = ""
         duplicate = occurrence.occurrence_id in seen_occurrence_ids
-        if not duplicate and (identity_key or span_key):
+        if (
+            not duplicate
+            and not occurrence.compound_operator
+            and occurrence.occurrence_id not in compound_member_ids
+            and (identity_key or span_key)
+        ):
             for prior_identity, prior_span, prior_category, prior_qualifiers, prior_wording, prior_source in seen_sources:
                 same_identity = bool(
                     identity_key

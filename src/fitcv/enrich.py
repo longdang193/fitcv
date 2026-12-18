@@ -1236,6 +1236,14 @@ def _canonical_mandatory_clause_records(
         clause_id = _normalize_text_item(item.get("clause_id")) or hashlib.sha256(
             f"{clause_type}\0{value}\0{source_spans[0]['text']}".encode("utf-8")
         ).hexdigest()[:16]
+        operator = str(item.get("compound_operator") or item.get("operator") or "").strip().upper()
+        raw_children = item.get("child_occurrence_ids")
+        children = (
+            [value.strip() for value in raw_children if isinstance(value, str) and value.strip()]
+            if isinstance(raw_children, list | tuple) else []
+        )
+        occurrence_id = _normalize_text_item(item.get("occurrence_id"))
+        qualifiers = item.get("qualifiers")
         records.append(
             {
                 "clause_id": clause_id,
@@ -1244,6 +1252,12 @@ def _canonical_mandatory_clause_records(
                 "normalized_value": comparison_key(value),
                 "required": bool(item.get("required", True)),
                 "source_spans": source_spans,
+                **({"occurrence_id": occurrence_id} if occurrence_id else {}),
+                **({"compound_operator": operator} if operator else {}),
+                **({"child_occurrence_ids": children} if children or operator else {}),
+                **({"qualifiers": dict(qualifiers)} if isinstance(qualifiers, Mapping) else {}),
+                **({"source_requirement_id": item["source_requirement_id"]}
+                   if isinstance(item.get("source_requirement_id"), str) and item["source_requirement_id"].strip() else {}),
             }
         )
     seen = {str(record["normalized_value"]) for record in records}
@@ -1272,7 +1286,6 @@ def _attach_mandatory_clause_spans(
     clauses: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     source = str(description or "")
-    lowered = source.lower()
     attached: list[dict[str, Any]] = []
     for clause in clauses:
         record = dict(clause)
@@ -1282,30 +1295,100 @@ def _attach_mandatory_clause_spans(
             text = str(span_record.get("text") or record.get("value") or "").strip()
             supplied_start = span_record.get("start")
             supplied_end = span_record.get("end")
-            try:
-                supplied_start = int(supplied_start) if supplied_start is not None else None
-                supplied_end = int(supplied_end) if supplied_end is not None else None
-            except (TypeError, ValueError):
-                supplied_start, supplied_end = None, None
             supplied_matches = (
-                text
-                and supplied_start is not None
-                and supplied_end is not None
+                text and type(supplied_start) is int and type(supplied_end) is int
                 and 0 <= supplied_start <= supplied_end <= len(source)
                 and source[supplied_start:supplied_end].strip().casefold() == text.casefold()
             )
             if supplied_matches:
-                span_record["start"] = supplied_start
-                span_record["end"] = supplied_end
+                start, end = supplied_start, supplied_end
             else:
-                start = lowered.find(text.lower()) if text else -1
-                if start >= 0:
-                    span_record["start"] = start
-                    span_record["end"] = start + len(text)
-            spans.append(span_record)
+                located = re.search(re.escape(text), source, flags=re.IGNORECASE) if text else None
+                start, end = located.span() if located is not None else (None, None)
+            spans.append({**span_record, "source_field": "description", "start": start, "end": end})
         record["source_spans"] = spans
+        record["source_grounding"] = "verified" if any(span["start"] is not None for span in spans) else "unverified"
         attached.append(record)
+    _validate_grounded_clause_graph(attached)
     return attached
+
+
+def _validate_grounded_clause_graph(clauses: list[dict[str, Any]]) -> None:
+    """Reject an invalid connected group without promoting its children to standalone facts."""
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    edges: dict[str, list[str]] = {}
+    invalid: set[str] = set()
+    for clause in clauses:
+        occurrence_id = str(clause.get("occurrence_id") or clause["clause_id"])
+        grouped.setdefault(occurrence_id, []).append(clause)
+        operator = clause.get("compound_operator")
+        children = clause.get("child_occurrence_ids")
+        if operator or children is not None:
+            edges[occurrence_id] = list(children or [])
+            if operator not in {"AND", "OR"} or len(set(children or [])) < 2:
+                invalid.add(occurrence_id)
+            elif len(set(children)) != len(children):
+                invalid.add(occurrence_id)
+        if clause["source_grounding"] == "unverified" or clause.get("required") is False:
+            invalid.add(occurrence_id)
+
+    referenced = {child for children in edges.values() for child in children}
+    linked = set(edges) | referenced
+    for occurrence_id in linked:
+        if len(grouped.get(occurrence_id, ())) != 1:
+            invalid.add(occurrence_id)
+        elif occurrence_id in referenced:
+            grouped[occurrence_id][0]["compound_child"] = True
+
+    for node, children in edges.items():
+        parent = grouped.get(node, ())
+        if len(parent) != 1:
+            continue
+        parent_quotes = [
+            str(span["text"]).casefold()
+            for span in parent[0]["source_spans"]
+            if span["start"] is not None
+        ]
+        for child in children:
+            matching = grouped.get(child, ())
+            if len(matching) != 1:
+                continue
+            if not any(
+                str(span["text"]).casefold() in parent_quote
+                for span in matching[0]["source_spans"]
+                if span["start"] is not None
+                for parent_quote in parent_quotes
+            ):
+                invalid.add(node)
+
+    # A cycle (including self-reference) is unsafe. Kahn's algorithm bounds
+    # validation work to the graph size and handles arbitrary provider input.
+    parents: dict[str, list[str]] = {}
+    outstanding = {node: len(set(edges.get(node, ()))) for node in linked}
+    for owner, children in edges.items():
+        for child in set(children):
+            parents.setdefault(child, []).append(owner)
+    ready = [node for node, degree in outstanding.items() if not degree]
+    while ready:
+        node = ready.pop()
+        for parent in parents.get(node, ()):
+            outstanding[parent] -= 1
+            if outstanding[parent] == 0:
+                ready.append(parent)
+    invalid.update(node for node, degree in outstanding.items() if degree)
+
+    pending = list(invalid & linked)
+    while pending:
+        node = pending.pop()
+        for other in [*edges.get(node, ()), *parents.get(node, ())]:
+            if other not in invalid:
+                invalid.add(other)
+                pending.append(other)
+    for occurrence_id in linked:
+        for clause in grouped.get(occurrence_id, ()):
+            clause["occurrence_id"] = occurrence_id
+            if occurrence_id in invalid:
+                clause["source_grounding"] = "unverified"
 
 
 def _apply_structured_normalization(
@@ -1442,10 +1525,14 @@ _EXTRACTION_SCHEMA = """\
   "employment_constraints": ["mandatory employment constraints"],
   "mandatory_clauses": [
     {
-      "clause_type": "qualification | education | certification | employment_constraint | mandatory",
+      "clause_type": "required_skill | qualification | education | certification | employment_constraint | mandatory",
       "value": "normalized mandatory fact",
       "required": true,
-      "source_text": "short exact quote from the description"
+      "source_text": "short exact quote from the description",
+      "occurrence_id": "unique ID for this clause, required for groups and their children",
+      "compound_operator": "AND | OR, omit for a leaf",
+      "child_occurrence_ids": ["IDs of separately quoted children, omit for a leaf"],
+      "qualifiers": {"duration": {"months": 24, "comparator": "gte"}}
     }
   ],
   "actual_location": {
@@ -1495,7 +1582,11 @@ def build_extraction_prompt(
         prompt_id,
         {
             "metadata_block": metadata_block,
-            "extraction_schema": _EXTRACTION_SCHEMA,
+            "extraction_schema": _EXTRACTION_SCHEMA + (
+                "\nPreserve explicit AND/OR groups in mandatory_clauses using one quoted parent "
+                "and quoted child records. Do not copy grouped children into the flat required lists. "
+                "Supply qualifiers only where the source quote supports them."
+            ),
             "description": description,
         },
         replacement_text=get_prompt_replacement("enrich_extraction", config),
@@ -1527,7 +1618,7 @@ def get_enrich_prompt_provenance(config: dict[str, Any] | None = None) -> dict[s
         template_text = ""
     replacement = get_prompt_replacement("enrich_extraction", config)
     effective_prompt_sha256 = hashlib.sha256(
-        json.dumps({"template": template_text, "replacement": replacement}, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        json.dumps({"template": template_text, "replacement": replacement, "extraction_schema": _EXTRACTION_SCHEMA}, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
     return {
         "prompt_id": definition.prompt_id,

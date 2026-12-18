@@ -59,6 +59,7 @@ from fitcv.evidence import (
     select_ranking_evidence,
 )
 from fitcv.candidate import flatten_rankable_skills
+from fitcv.contracts import mandatory_clause_alias_key, suppressed_mandatory_clause_aliases
 from fitcv.semantic_snapshot import compile_semantic_policy, resolve_semantic_value
 from fitcv.prompts import render_prompt
 from fitcv.pipeline_contracts import normalize_diagnostic
@@ -880,6 +881,17 @@ def build_ranking_job_input(
 ) -> dict[str, Any]:
     """Build bounded ranking-only input; retrieval projection stays separate."""
     policy = _semantic_policy(config)
+    suppressed_aliases = suppressed_mandatory_clause_aliases(job.get("mandatory_clauses"))
+    if suppressed_aliases:
+        job = dict(job)
+        for field in (
+            "required_skills", "required_skills_canonical", "qualifications", "education_requirements",
+            "education", "certification_requirements", "certifications", "employment_constraints",
+        ):
+            values = job.get(field)
+            if isinstance(values, list):
+                job[field] = [value for value in values if mandatory_clause_alias_key(value) not in suppressed_aliases]
+
 
     def bounded(values: Any, limit: int = 8) -> list[str]:
         return _bounded_values(values, limit=limit)
@@ -914,6 +926,8 @@ def build_ranking_job_input(
 
         def add_record(raw: Any, clause_type: str | None = None) -> None:
             if isinstance(raw, dict):
+                if raw.get("source_grounding") == "unverified" or raw.get("required") is False:
+                    return
                 value = raw.get("value") or raw.get("text") or raw.get("requirement") or raw.get("name")
                 current_type = raw.get("clause_type") or raw.get("type") or clause_type or "mandatory"
                 normalized = raw.get("normalized_value") or _canonical_skill(value, policy)
@@ -956,6 +970,10 @@ def build_ranking_job_input(
             }
             if bounded_span:
                 record["source_span"] = bounded_span
+            if isinstance(raw, dict):
+                for key in ("occurrence_id", "compound_operator", "child_occurrence_ids", "compound_child", "qualifiers"):
+                    if raw.get(key):
+                        record[key] = raw[key]
             records.append(record)
 
         for value in list(values or []):
