@@ -4495,7 +4495,8 @@ def test_enrichment_progress_event_marks_active_stage_running() -> None:
         ).fetchone()
 
     assert tuple(stage[:3]) == ("running", 10, 30)
-    assert stage[3] == event.created_at.isoformat()
+    stored_event = next(row for row in sqlite_store.get_events(run_id) if row.event_id == event.event_id)
+    assert stage[3] == stored_event.created_at.isoformat()
     assert stage[4] is None
     detail = sqlite_store.get_run_detail(run_id)
     enrichment = next(item for item in detail["stages"] if item["stage_id"] == "enrichment")
