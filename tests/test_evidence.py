@@ -4067,3 +4067,32 @@ def test_select_ranking_evidence_large_pool_has_no_cap_and_is_deterministic() ->
         item["support_state"] == ("partial" if int(item["evidence_id"].rsplit("-", 1)[1]) % 3 == 0 else "unverified")
         for item in first
     )
+
+
+def test_missing_job_query_does_not_report_embedding_fallback(monkeypatch):
+    attempted_queries = []
+    config = {
+        "embedding_backend": "sentence_transformers",
+        "evidence_retrieval": {"semantic_alignment": {"enabled": True, "model": "test-model"}},
+    }
+    profile = _cached_evidence_profile(_cached_evidence_item("ev-a", ["SQL"], "SQL reporting delivery"))
+
+    def compare(*, job_texts, **_kwargs):
+        attempted_queries.append(job_texts)
+        assert job_texts
+        return 0.8
+
+    monkeypatch.setattr(evidence_module, "_semantic_similarity", compare)
+    bundle = retrieve_evidence_bundle(
+        profile,
+        {"required_skills": [], "job_title": "Data Analyst"},
+        top_k=1,
+        config=config,
+    )
+    alignment = bundle["semantic_alignment"]
+    assert attempted_queries
+    assert alignment["enabled"] is True
+    assert alignment["lexical_fallback_channels"] == []
+    assert alignment["semantic_methods"][evidence_module.REQUIRED_SKILL_SUPPORT_CHANNEL] == (
+        evidence_module.SEMANTIC_METHOD_DISABLED
+    )

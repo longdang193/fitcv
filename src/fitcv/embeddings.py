@@ -475,6 +475,8 @@ def _is_retryable_embedding_error(error: Exception) -> bool:
 
 def _classify_embedding_error(error: Exception) -> tuple[str, str]:
     """Return a stable failure reason and scope for provider or preparation errors."""
+    if isinstance(error, ImportError):
+        return "configuration_error", "backend"
     status = getattr(error, "status_code", None) or getattr(error, "code", None)
     name = type(error).__name__.casefold()
     message = str(error).casefold()

@@ -30,7 +30,8 @@ try {
     finally {
         Pop-Location
     }
-    uv run --extra local python -c "import fitcv_cp.local_app, fitcv_cp.local_routes, keyring; print('FitCV Local import smoke passed')"
+    uv run --extra local python -c "import fitcv_cp.local_app, fitcv_cp.local_routes, keyring; from google import genai; print('FitCV Local import smoke passed')"
+    if ($LASTEXITCODE -ne 0) { throw "FitCV Local import smoke failed with exit code $LASTEXITCODE" }
     uv run --group build PyInstaller .\packaging\windows\fitcv-local.spec --clean --noconfirm
     $bundle = Join-Path $dist "fitcv-local"
     if (-not (Test-Path -LiteralPath (Join-Path $bundle "fitcv-local.exe"))) { throw "Bundle executable missing" }
