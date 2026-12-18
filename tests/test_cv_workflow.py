@@ -1169,9 +1169,11 @@ def test_mycvs_workflow_derives_required_sections_from_profile(tmp_path, monkeyp
         config=config,
         artifact_dir=tmp_path / "with-certs",
     )
-    assert with_cert_result["outcome"] == "review_required"
+    assert with_cert_result["outcome"] == "accepted"
     assert "Certificates" in seen_required[-1]
-    assert "missing_required_section:Certificates" in with_cert_result["check_errors"]
+    assert "## Certificates" in with_cert_result["cv_markdown"]
+    assert "AWS Certified Developer" in with_cert_result["cv_markdown"]
+    assert not with_cert_result["check_errors"]
 
     europass_config = {
         "cv": {"renderer": {"strategy": "europass"}},

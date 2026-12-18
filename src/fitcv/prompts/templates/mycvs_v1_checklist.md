@@ -56,7 +56,7 @@ Each project should communicate WHY → WHAT/HOW → PROOF → VALUE. Begin with
 
 - Include the two most relevant professional roles when supported.
 - Select two or three strongest job-relevant projects when evidence permits.
-- Include up to three relevant certificates.
+- Include up to three relevant certificates. Where an enabled-section policy supplies a minimum, select at least that many recorded certificates, prioritizing relevance.
 - Select two to five relevant subjects for the current degree when available.
 - Keep Skills concise, searchable, and supported. Omit empty sections and unavailable or redundant information.
 - Under space pressure, prioritize supported must-haves, evidence of impact, critical hard skills/domain knowledge, preferred qualifications, transferable experience, then low-priority detail.
@@ -86,7 +86,7 @@ Check that supported critical job terms are searchable; role fit is meaningful; 
 
 ### Certificate Focus requirement
 
-For every selected certificate, include a separate concise `Focus:` line with verified job-relevant topics when profile/evidence provides them. Do not infer course contents or leave a placeholder/empty Focus line. If focus details are unavailable, omit unsupported topics and surface the gap as a Validator warning; omit a low-relevance certificate rather than fabricate completeness. Preserve verified issuer, date, and URL when available.
+For every selected certificate, include a separate concise `Focus:` line with verified job-relevant topics when profile/evidence provides them. Do not infer course contents or leave a placeholder/empty Focus line. If focus details are unavailable, omit unsupported topics and surface the gap as a Validator warning; omit unsupported focus detail; omit a low-relevance certificate only if the section minimum is still met. Preserve verified issuer, date, and URL when available.
 
 ### Evidence integrity
 

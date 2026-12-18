@@ -4234,7 +4234,7 @@ def test_normal_pipeline_preserves_ranking_top_n_to_researcher_composer_validato
                 ],
                 "skills": {"programming": ["Python", "SQL"]},
             }
-        if prompt_id == "cv_workflow.validate.v1":
+        if prompt_id == "cv_workflow.validate.v2":
             return {
                 "verdict": "PASS",
                 "corrections": [],
@@ -4311,7 +4311,7 @@ def test_normal_pipeline_preserves_ranking_top_n_to_researcher_composer_validato
         assert [c["prompt_id"] for c in calls] == [
             "cv_workflow.research.v1",
             "cv_workflow.compose.v3",
-            "cv_workflow.validate.v1",
+            "cv_workflow.validate.v2",
         ]
         research_call, compose_call, validate_call = calls
         assert research_call["structured"] is False

@@ -550,7 +550,7 @@ export const PIPELINE_SECTIONS: PipelineSectionDef[] = [
       },
       {
         title: "Included Sections",
-        description: "Choose which CV sections are included in generated CV output.",
+        description: "Enabled myCVs record sections show at least one available entry, or at least two when two or more are available.",
         defaultOpen: true,
         fields: [
           {
@@ -598,7 +598,7 @@ export const PIPELINE_SECTIONS: PipelineSectionDef[] = [
           {
             key: "cv_publications_enabled",
             label: "Publications",
-            description: "Include publications when available.",
+            description: "Include publications in supported presets. The fixed myCVs template does not include them.",
             type: "boolean",
             defaultValue: false,
           },

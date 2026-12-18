@@ -11,7 +11,7 @@ from urllib.parse import quote, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-TEMPLATE_CONTRACT_VERSION = "mycvs-sourced-v1"
+TEMPLATE_CONTRACT_VERSION = "mycvs-sourced-v1.1"
 
 RequiredText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
@@ -55,7 +55,7 @@ class _Skills(_Content):
 class CvTemplateContent(_Content):
     """The Composer selects existing records and writes only editable narrative."""
 
-    summary: RequiredText
+    summary: RequiredText | None = None
     education: list[_Education] = Field(default_factory=list)
     experience: list[_Experience] = Field(default_factory=list)
     projects: list[_Project] = Field(default_factory=list)
@@ -186,9 +186,21 @@ def _date_range(record: Mapping[str, Any]) -> str:
 class CvSourceCatalog:
     """Profile-local references. Never accept names or URLs from Composer output."""
 
-    def __init__(self, profile: Mapping[str, Any]) -> None:
+    def __init__(self, profile: Mapping[str, Any], config: Mapping[str, Any] | None = None) -> None:
+        composition = ((config or {}).get("cv") or {}).get("composition") or {}
+        setting_keys = {
+            "summary": "summary", "education": "education", "experience": "experience",
+            "projects": "projects", "certificates": "certifications", "skills": "skills", "languages": "languages",
+        }
+        self.disabled = {
+            section for section, key in setting_keys.items()
+            if isinstance(composition.get(key), Mapping) and composition[key].get("enabled") is False
+        }
         self.records: dict[str, dict[str, Mapping[str, Any]]] = {}
         for section, (keys, title_keys, _) in _SOURCE_SECTIONS.items():
+            if section in self.disabled:
+                self.records[section] = {}
+                continue
             rows = next((items for key in keys if (items := _profile_records(profile, key))), [])
             # References need only be stable for this profile revision, which is hashed
             # by the workflow. No persisted IDs or migration are needed.
@@ -198,30 +210,46 @@ class CvSourceCatalog:
             }
 
     def prompt_profile(self, profile: Mapping[str, Any]) -> dict[str, Any]:
-        aliases = {key for keys, _, _ in _SOURCE_SECTIONS.values() for key in keys}
         return {
-            **{key: value for key, value in profile.items() if key not in aliases},
+            **profile,
             **{
                 _SOURCE_SECTIONS[section][0][0]: [
                     {**record, "cv_ref": ref} for ref, record in records.items()
                 ]
-                for section, records in self.records.items()
+                for section, records in self.records.items() if section not in self.disabled
             },
         }
 
+    def minimum(self, section: str) -> int:
+        return min(2, len(self.records[section]))
+
+    def selection_minimums(self) -> dict[str, int]:
+        return {section: self.minimum(section) for section in self.records}
+
+    def section_policy(self) -> dict[str, Any]:
+        return {"record_minimums": self.selection_minimums(), "disabled_sections": sorted(self.disabled)}
+
     def applicable_headings(self, required: list[str]) -> list[str]:
-        unavailable = {_SOURCE_SECTIONS[section][2] for section, items in self.records.items() if not items}
-        return [heading for heading in required if heading not in unavailable]
+        record_headings = {spec[2] for spec in _SOURCE_SECTIONS.values()}
+        required_records = [spec[2] for section, spec in _SOURCE_SECTIONS.items() if self.minimum(section)]
+        return [
+            *(["Summary"] if "summary" not in self.disabled else []),
+            *required_records,
+            *(heading for heading in required if heading != "Summary" and heading not in record_headings
+              and heading.lower() not in self.disabled),
+        ]
 
     def selection_errors(self, content: CvTemplateContent) -> list[str]:
         return [
             "unknown_cv_source_ref:" + section for section, records in self.records.items()
-            if any(item.source_ref not in records for item in getattr(content, section))
+            if section not in self.disabled and any(item.source_ref not in records for item in getattr(content, section))
         ]
 
     def selected(
-        self, section: str, items: Sequence[_SelectionT], limit: int | None = None,
+        self, section: str, items: Sequence[_SelectionT], row_type: type[_SelectionT], limit: int | None = None,
     ) -> list[tuple[_SelectionT, Mapping[str, Any]]]:
+        if section in self.disabled:
+            return []
         records = self.records[section]
         selected: dict[str, tuple[_SelectionT, Mapping[str, Any]]] = {}
         for item in items:
@@ -229,6 +257,17 @@ class CvSourceCatalog:
             if ref not in records:
                 raise ValueError(f"unknown_cv_source_ref:{section}")
             selected.setdefault(ref, (item, records[ref]))
+        # Prefer the Composer's chosen order. Fill only missing required rows with
+        # actual profile records, without inventing bullets or paying for a rewrite.
+        remaining = self.minimum(section) - len(selected)
+        if remaining > 0:
+            for ref, record in records.items():
+                if ref in selected:
+                    continue
+                selected[ref] = (row_type(source_ref=ref), record)
+                remaining -= 1
+                if remaining == 0:
+                    break
         return list(selected.values())[:limit]
 
     def title(self, section: str, record: Mapping[str, Any]) -> str:
@@ -294,15 +333,17 @@ def render_cv_template(
     name = _profile_value(profile, "name")
     if not name:
         raise ValueError("the candidate profile must supply a name")
-    blocks = [f"# {_plain(name)}", *_contact_blocks(profile), "## Summary", _plain(content.summary)]
+    catalog = catalog if catalog is not None else CvSourceCatalog(profile)
+    blocks = [f"# {_plain(name)}", *_contact_blocks(profile)]
+    if "summary" not in catalog.disabled:
+        blocks.extend(["## Summary", _plain(content.summary)])
 
     def section(heading: str, rows: list[str]) -> None:
         if rows:
             blocks.extend([f"## {heading}", *rows])
 
-    catalog = catalog if catalog is not None else CvSourceCatalog(profile)
     education: list[str] = []
-    for item, record in catalog.selected("education", content.education):
+    for item, record in catalog.selected("education", content.education, _Education):
         degree = catalog.title("education", record)
         field = _first_text(record, "field", "field_of_study")
         if field and field.casefold() not in degree.casefold():
@@ -324,7 +365,7 @@ def render_cv_template(
     section("Education", education)
 
     experience: list[str] = []
-    for item, record in catalog.selected("experience", content.experience, 2):
+    for item, record in catalog.selected("experience", content.experience, _Experience, 2):
         title = _plain(catalog.title("experience", record))
         if _line(item.clarifier):
             title += f" — {_plain(item.clarifier)}"
@@ -335,18 +376,20 @@ def render_cv_template(
     section("Experience", experience)
 
     projects: list[str] = []
-    for item, record in catalog.selected("projects", content.projects, 3):
+    for item, record in catalog.selected("projects", content.projects, _Project, 3):
         title = catalog.title("projects", record)
-        url = _web_url(record.get("url"))
+        url = _web_url(record.get("url")) or _web_url(record.get("link"))
+        duration = _first_text(record, "duration")
+        dates = _date_range(record) or (duration if re.search(r"(?<!\d)(?:19|20)\d{2}(?!\d)", duration) else "")
         projects.append(_entry(
             f'{_icon("tabler:brand-github")}: {_link(title, url)}' if url else _plain(title),
-            ", ".join(_items(item.keywords, 3)), _plain(_date_range(record)),
+            ", ".join(_items(item.keywords, 3)), _plain(dates),
             paragraphs=(_plain(item.problem),), bullets=item.bullets,
         ))
     section("Projects", projects)
 
     certificates: list[str] = []
-    for item, record in catalog.selected("certificates", content.certificates, 3):
+    for item, record in catalog.selected("certificates", content.certificates, _Certificate, 3):
         title = catalog.title("certificates", record)
         url = _web_url(record.get("url") or record.get("credential_url"))
         certificate_date = _source_date(record.get("date")) or _source_date(record.get("year"))
@@ -356,14 +399,20 @@ def render_cv_template(
         ))
     section("Certificates", certificates)
 
-    section("Skills", [
+    skills = [
         f"**{label}:** {', '.join(items)}"
         for label, items in (
             ("Business / Domain Knowledge", _items(content.skills.business)),
             ("Programming", _items(content.skills.programming)),
             ("Tools & Frameworks", _items(content.skills.tools)),
-            ("Languages", _languages(profile)),
         )
-        if items
-    ])
+        if items and "skills" not in catalog.disabled
+    ]
+    langs = _languages(profile) if "languages" not in catalog.disabled else []
+    if "skills" in catalog.disabled:
+        section("Languages", [", ".join(langs)] if langs else [])
+    else:
+        if langs:
+            skills.append(f"**Languages:** {', '.join(langs)}")
+        section("Skills", skills)
     return "\n\n".join(blocks) + "\n"

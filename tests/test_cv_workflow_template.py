@@ -307,3 +307,84 @@ def test_education_uses_canonical_degree_and_field_without_inventing_a_qualifica
     assert "**M. Sc. in Analytics**" in markdown
     assert "**Statistics**" in markdown and "**2024-01**" in markdown
     assert "Present" not in markdown
+
+
+@pytest.mark.parametrize("section,profile_key,name_key,heading", [
+    ("education", "education", "degree", "Education"),
+    ("experience", "experiences", "role", "Experience"),
+    ("projects", "projects", "name", "Projects"),
+    ("certificates", "certifications", "name", "Certificates"),
+])
+@pytest.mark.parametrize("record_count,expected", [(0, 0), (1, 1), (2, 2), (3, 2), (5, 2)])
+def test_enabled_section_distinct_minimum_is_bounded_by_available_records(
+    section, profile_key, name_key, heading, record_count, expected,
+):
+    rows = [{name_key: f"Record {i}"} for i in range(1, record_count + 1)]
+    profile = {"name": "Avery", profile_key: rows}
+    catalog = CvSourceCatalog(profile)
+    ref = f"{section}-{record_count}"
+    selections = [{"source_ref": ref}, {"source_ref": ref}] if rows else []
+    content = CvTemplateContent.model_validate({"summary": "Analyst.", section: selections})
+    markdown = render_cv_template(content, profile, catalog=catalog)
+    assert catalog.minimum(section) == expected
+    assert (f"## {heading}" in markdown) == bool(expected)
+    assert markdown.count("**Record ") == expected
+    if rows:
+        assert markdown.count(f"**Record {record_count}**") == 1
+        if expected == 2:
+            assert markdown.index(f"**Record {record_count}**") < markdown.index("**Record 1**")
+
+
+def test_disabled_sections_have_no_minimum_or_rendered_entries_even_if_model_selects_them():
+    profile = {
+        "name": "Avery", "education": [{"degree": "Education record"}],
+        "experiences": [{"role": "Work record"}], "projects": [{"name": "Project record"}],
+        "certifications": [{"name": "Certificate record"}],
+    }
+    config = {"cv": {"composition": {
+        field: {"enabled": False} for field in ("education", "experience", "projects", "certifications")
+    }}}
+    catalog = CvSourceCatalog(profile, config)
+    content = CvTemplateContent.model_validate({
+        "summary": "Analyst.",
+        **{field: [{"source_ref": f"{field}-1"}] for field in catalog.records},
+    })
+    assert all(minimum == 0 for minimum in catalog.selection_minimums().values())
+    assert catalog.selection_errors(content) == []
+    assert catalog.applicable_headings(["Summary", "Projects", "Certificates", "Skills"]) == ["Summary", "Skills"]
+    assert render_cv_template(content, profile, catalog=catalog) == "# Avery\n\n## Summary\n\nAnalyst.\n"
+    assert all("cv_ref" not in catalog.prompt_profile(profile)[field][0] for field in ("education", "experiences", "projects", "certifications"))
+
+
+def test_summary_skills_and_languages_toggles_are_independent():
+    profile = {"name": "Avery", "languages": [{"name": "English", "level": "fluent"}]}
+    content = CvTemplateContent.model_validate({"summary": "Analyst.", "skills": {"programming": ["Python"]}})
+    catalog = CvSourceCatalog(profile, {"cv": {"composition": {
+        "summary": {"enabled": False}, "skills": {"enabled": False},
+    }}})
+    output = render_cv_template(content, profile, catalog=catalog)
+    assert output == "# Avery\n\n## Languages\n\nEnglish (fluent)\n"
+    assert catalog.applicable_headings(["Summary", "Skills"]) == []
+    assert check_template_markdown(output) == []
+    catalog = CvSourceCatalog(profile, {"cv": {"composition": {"languages": {"enabled": False}}}})
+    output = render_cv_template(content, profile, catalog=catalog)
+    assert "**Programming:** Python" in output and "Languages" not in output
+
+
+def test_project_date_fallback_keeps_recorded_periods_not_elapsed_time():
+    profile = {"name": "Avery", "projects": [
+        {"name": "Legacy project", "duration": "2023 – 2024", "link": "https://example.test/legacy"},
+        {"name": "Undated project", "duration": "3 months"},
+        {"name": "New project", "start": "2025-01", "end": "2026-03", "duration": "2020 – 2021"},
+    ]}
+    content = CvTemplateContent.model_validate({
+        "summary": "Analyst.", "projects": [{"source_ref": f"projects-{index}"} for index in (1, 2, 3)],
+    })
+    output = render_cv_template(content, profile)
+    assert "[Legacy project](https://example.test/legacy)" in output and "**2023 – 2024**" in output
+    assert "**2025-01 – 2026-03**" in output
+    assert "3 months" not in output and "2020 – 2021" not in output
+
+
+def test_header_only_draft_does_not_pass_when_selected_sections_have_no_content():
+    assert check_template_markdown("# Avery\n") == ["mycvs_no_content_sections"]

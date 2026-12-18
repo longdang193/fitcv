@@ -47,7 +47,7 @@ def check_markdown(markdown: str, required_sections: list[str] | None = None) ->
     return errors
 
 
-_MYCVS_HEADINGS = ("Summary", "Education", "Experience", "Projects", "Certificates", "Skills")
+_MYCVS_HEADINGS = ("Summary", "Education", "Experience", "Projects", "Certificates", "Skills", "Languages")
 # The template owns the outer list. Its bullets must start with text, not another Markdown block.
 _NESTED_BULLET_BLOCK = re.compile(
     r"^\s*- +(?:#{1,6}(?=\s|$)|[-+*](?=\s|$)|[0-9]+[.)](?=\s|$)"
@@ -67,6 +67,8 @@ def check_template_markdown(markdown: str, required_sections: list[str] | None =
         errors.append("mycvs_multiple_document_titles")
     headings = [(i, line[3:]) for i, line in enumerate(lines) if line.startswith("## ")]
     names = [name for _, name in headings]
+    if not names:
+        errors.append("mycvs_no_content_sections")
     if names != [name for name in _MYCVS_HEADINGS if name in names]:
         errors.append("mycvs_invalid_section_order_or_duplicate")
     if any(

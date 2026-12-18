@@ -653,10 +653,27 @@ def test_merge_and_validate_uses_effective_sibling_values() -> None:
         )
 
 
-def test_merge_and_validate_requires_education_or_experience() -> None:
+def test_mycvs_accepts_projects_without_education_or_experience() -> None:
+    effective = merge_and_validate_settings(
+        {"cv_education_enabled": False, "cv_experience_enabled": False, "cv_projects_enabled": True},
+        baseline_config={},
+    )
+    assert effective["cv_projects_enabled"] and not effective["cv_education_enabled"]
+
+
+def test_mycvs_requires_at_least_one_supported_section() -> None:
+    disabled = {
+        f"cv_{section}_enabled": False
+        for section in ("summary", "education", "experience", "projects", "certifications", "skills", "languages")
+    }
+    with pytest.raises(ValidationError, match="at least one section"):
+        merge_and_validate_settings({**disabled, "cv_publications_enabled": True}, baseline_config={})
+
+
+def test_other_presets_keep_education_or_experience_guard() -> None:
     with pytest.raises(ValidationError, match="Education or Experience"):
         merge_and_validate_settings(
-            {"cv_education_enabled": False, "cv_experience_enabled": False},
+            {"cv_preset": "europass", "cv_education_enabled": False, "cv_experience_enabled": False},
             baseline_config={},
         )
 

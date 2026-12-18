@@ -24,6 +24,7 @@ from fitcv.prompts.renderer import render_prompt
 
 
 _STRUCTURED_COMPOSE_PROMPT = "cv_workflow.compose.v3"
+_STRUCTURED_VALIDATOR_PROMPT = "cv_workflow.validate.v2"
 _CV_SOURCE_SELECTION_SCHEMA = json.dumps(CvTemplateContent.model_json_schema(), ensure_ascii=False)
 _FIXED_PROFILE_KEYS = frozenset({
     "name", "contact", "email", "phone", "location", "linkedin", "github", "website", "portfolio", "languages",
@@ -40,7 +41,7 @@ def _workflow_prompt_ids(config: dict[str, Any]) -> list[str]:
     return [
         "cv_workflow.research.v1",
         _STRUCTURED_COMPOSE_PROMPT if _uses_template_contract(config) else "cv_workflow.compose.v1",
-        "cv_workflow.validate.v1",
+        _STRUCTURED_VALIDATOR_PROMPT if _uses_template_contract(config) else "cv_workflow.validate.v1",
     ]
 
 
@@ -181,17 +182,23 @@ def _invoke_agent(
     if template_composer:
         values["cv_content_schema"] = _CV_SOURCE_SELECTION_SCHEMA
         profile = {key: value for key, value in values["candidate_profile"].items() if key not in _FIXED_PROFILE_KEYS}
-        source_catalog = source_catalog if source_catalog is not None else CvSourceCatalog(profile)
+        source_catalog = source_catalog if source_catalog is not None else CvSourceCatalog(profile, config)
         values["candidate_profile"] = json.dumps(
             source_catalog.prompt_profile(profile), ensure_ascii=False, default=str, separators=(",", ":"),
         )
-        # Only send editable body text back for a content revision, not the fixed contact block.
-        _, heading, body = str(values["current_draft"]).partition("\n## Summary\n")
-        values["current_draft"] = re.sub(
-            r"(?m)^\*\*Languages:\*\* .*$", "", (heading + body).strip(),
-        ) if heading else ""
+        values["section_policy"] = json.dumps(source_catalog.section_policy())
+        # Keep the draft body even when Summary is disabled; never echo contact
+        # details or either form of the independently rendered languages block.
+        draft = str(values["current_draft"])
+        first_section = re.search(r"(?m)^## ", draft)
+        body = draft[first_section.start():] if first_section else ""
+        body = re.sub(r"(?ms)^## Languages\n.*\Z", "", body)
+        values["current_draft"] = re.sub(r"(?m)^\*\*Languages:\*\* .*$", "", body).strip()
         instructions = "Return only one JSON object conforming to the Response JSON schema."
     elif structured:
+        if prompt_id == _STRUCTURED_VALIDATOR_PROMPT:
+            source_catalog = source_catalog if source_catalog is not None else CvSourceCatalog(values["candidate_profile"], config)
+            values["section_policy"] = json.dumps(source_catalog.section_policy())
         instructions = "Return only a JSON object with verdict, corrections, and warnings."
     else:
         instructions = "Return only the requested Markdown artifact."
@@ -475,7 +482,7 @@ def build_runtime_workflow(
         if cancellation_callback is not None:
             cancellation_callback()
         profile = state.get("candidate_profile") or {}
-        catalog = (source_catalog if source_catalog is not None else CvSourceCatalog(profile)) if use_template else None
+        catalog = (source_catalog if source_catalog is not None else CvSourceCatalog(profile, config)) if use_template else None
         value = _invoke_agent(
             _STRUCTURED_COMPOSE_PROMPT if use_template else "cv_workflow.compose.v1",
             state, config, structured=use_template,
@@ -519,8 +526,10 @@ def build_runtime_workflow(
             if cached is not None:
                 return cached
         result = _invoke_agent(
-            "cv_workflow.validate.v1", state, config, structured=True,
+            _STRUCTURED_VALIDATOR_PROMPT if use_template else "cv_workflow.validate.v1",
+            state, config, structured=True,
             prompt_resources=prompt_resources,
+            source_catalog=source_catalog,
             adapter=adapter,
             transport_pool=transport_pool,
             **invoke_cancel_kwargs,
@@ -637,7 +646,7 @@ def run_cv_workflow(
     use_template = _uses_template_contract(config)
     from fitcv.validator import resolve_effective_cv_section_names
 
-    source_catalog = CvSourceCatalog(profile) if use_template else None
+    source_catalog = CvSourceCatalog(profile, config) if use_template else None
     required_sections = resolve_effective_cv_section_names(config, profile)
     if source_catalog is not None:
         required_sections = source_catalog.applicable_headings(required_sections)

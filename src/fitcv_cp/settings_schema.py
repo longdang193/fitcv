@@ -637,7 +637,7 @@ SETTINGS_SCHEMA: list[dict[str, Any]] = [
         "type": "bool",
         "default": False,
         "label": "Include Publications",
-        "description": "Whether to include a Publications section in generated CVs.",
+        "description": "Include Publications in presets that support it. The fixed myCVs template has no Publications heading.",
         "group": "cv_composition",
         "config_path": ["cv", "composition", "publications", "enabled"],
     },
@@ -1996,7 +1996,11 @@ def merge_and_validate_settings(
         # the settings resource reports the incompatibility and embedding runtime degrades lexically.
         validate_settings({key: value for key, value in effective.items() if key not in embedding_keys})
 
-    if not effective["cv_education_enabled"] and not effective["cv_experience_enabled"]:
+    if str(effective.get("cv_preset") or "mycvs").strip().lower() == "mycvs":
+        supported_sections = ("summary", "education", "experience", "projects", "certifications", "skills", "languages")
+        if not any(effective[f"cv_{section}_enabled"] for section in supported_sections):
+            raise ValidationError("Select at least one section supported by the myCVs template.")
+    elif not effective["cv_education_enabled"] and not effective["cv_experience_enabled"]:
         raise ValidationError("Select Education or Experience. Every CV must include at least one.")
 
     return effective
@@ -2214,7 +2218,7 @@ def pipeline_settings_projection(
             "description": "Choose content and output limits for generated CVs.",
             "sections": [
                 {"title": "Composition", "rows": [
-                    managed("included-sections", "Included Sections", "Choose which CV sections are included.", CV_GROUPS["cv-composition"]),
+                    managed("included-sections", "Included Sections", "Enabled myCVs record sections show at least one entry if available, or at least two when two or more are available.", CV_GROUPS["cv-composition"]),
                     row("cv.workflow.max_rounds"),
                 ]},
                 {"title": "Evidence Scope", "description": "Final evidence items retained per ranked job. Shared matching and strictness settings live in Evidence & Shortlisting.", "rows": [
