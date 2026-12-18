@@ -52,11 +52,12 @@ def test_ranking_stage_does_not_apply_a_fixed_evidence_count_limit(monkeypatch) 
     class SelectionReached(Exception):
         pass
 
-    def select(_pool, _job, *, limit, semantic_policy=None):
+    def select(_pool, _job, *, limit, max_characters, semantic_policy=None):
         observed["limit"] = limit
+        observed["budget"] = max_characters
         raise SelectionReached
 
-    monkeypatch.setattr(pipeline_stage_runner, "select_ranking_evidence", select)
+    monkeypatch.setattr("fitcv.ai_score.select_ranking_evidence", select)
     try:
         pipeline_stage_runner.execute_ranking_stage(
             run_id="run-ranking-bounded-evidence",
@@ -64,7 +65,7 @@ def test_ranking_stage_does_not_apply_a_fixed_evidence_count_limit(monkeypatch) 
             shortlist=[{"job_url": "https://example.test/one"}],
             candidate_summary="candidate",
             profile={"skills": ["Python"]},
-            config={"pipeline": {"ai_score_top_n": 1}, "semantic_policy": {}},
+            config={"pipeline": {"ai_score_top_n": 1}},
             final_top_n=1,
             reporter=None,
             pipeline_store=None,
@@ -87,6 +88,7 @@ def test_ranking_stage_does_not_apply_a_fixed_evidence_count_limit(monkeypatch) 
         raise AssertionError("ranking stage did not reach evidence selection")
 
     assert observed["limit"] is None
+    assert observed["budget"] > 0
 
 
 def test_ranking_evidence_receives_current_shortlist_requirement_assessments() -> None:

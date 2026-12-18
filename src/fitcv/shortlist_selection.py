@@ -1189,30 +1189,65 @@ def _category_metrics(summary: Mapping[str, Any], category: str) -> tuple[float,
     return (full, max(full, positive))
 
 
-def dominates(lhs: Mapping[str, Any], rhs: Mapping[str, Any]) -> bool:
-    left = lhs.get("coverage") or lhs.get("coverage_summary") or {}
-    right = rhs.get("coverage") or rhs.get("coverage_summary") or {}
-    if left.get("active_core_mask") != right.get("active_core_mask"):
-        return False
-    metrics = [m for category in ("required", "duties") if (m := _category_metrics(left, category)) is not None]
-    other = [m for category in ("required", "duties") if (m := _category_metrics(right, category)) is not None]
-    if not metrics or len(metrics) != len(other):
-        return False
-    return (
-        all(l_full >= r_full and l_pos >= r_pos for (l_full, l_pos), (r_full, r_pos) in zip(metrics, other))
-        and any(l_full > r_full or l_pos > r_pos for (l_full, l_pos), (r_full, r_pos) in zip(metrics, other))
+def _dominance_inputs(
+    row: Mapping[str, Any],
+) -> tuple[Any, tuple[tuple[float, float] | None, ...]]:
+    coverage = row.get("coverage") or row.get("coverage_summary") or {}
+    return coverage.get("active_core_mask"), tuple(
+        _category_metrics(coverage, category) for category in ("required", "duties")
     )
 
 
+def _dominates_metrics(
+    left: tuple[tuple[float, float] | None, ...],
+    right: tuple[tuple[float, float] | None, ...],
+) -> bool:
+    better = False
+    for lhs, rhs in zip(left, right, strict=True):
+        if lhs is None or rhs is None:
+            if lhs != rhs:
+                return False
+            continue
+        if not (lhs[0] >= rhs[0] and lhs[1] >= rhs[1]):
+            return False
+        better = better or lhs != rhs
+    return better
+
+
+def dominates(lhs: Mapping[str, Any], rhs: Mapping[str, Any]) -> bool:
+    left_mask, left = _dominance_inputs(lhs)
+    right_mask, right = _dominance_inputs(rhs)
+    return left_mask == right_mask and _dominates_metrics(left, right)
+
+
 def build_pareto_fronts(rows: Iterable[Mapping[str, Any]]) -> list[list[dict[str, Any]]]:
-    remaining = [dict(row) for row in rows]
-    fronts: list[list[dict[str, Any]]] = []
-    while remaining:
-        front = [row for row in remaining if not any(dominates(other, row) for other in remaining if other is not row)]
+    copied = [dict(row) for row in rows]
+    inputs = [_dominance_inputs(row) for row in copied]
+
+    def descending_scores(index: int) -> tuple[tuple[float, float], ...]:
+        return tuple(metric or (float("-inf"), float("-inf")) for metric in inputs[index][1])
+
+    # Strict dominators precede the dominated row in descending lexicographic
+    # order. Its front is one past the deepest dominator's, so peeling the
+    # remaining rows repeatedly is unnecessary.
+    order = sorted(range(len(copied)), key=descending_scores, reverse=True)
+    depths = [0] * len(copied)
+    prior: list[int] = []
+    for index in order:
+        mask, metrics = inputs[index]
+        depth = 0
+        for other in prior:
+            other_mask, other_metrics = inputs[other]
+            if depths[other] >= depth and mask == other_mask and _dominates_metrics(other_metrics, metrics):
+                depth = depths[other] + 1
+        depths[index] = depth
+        prior.append(index)
+
+    fronts: list[list[dict[str, Any]]] = [[] for _ in range(max(depths, default=-1) + 1)]
+    for row, depth in zip(copied, depths, strict=True):
+        fronts[depth].append(row)
+    for front in fronts:
         front.sort(key=lambda row: str(row.get("canonical_job_identity") or row.get("job_url") or ""))
-        fronts.append(front)
-        front_ids = {id(row) for row in front}
-        remaining = [row for row in remaining if id(row) not in front_ids]
     return fronts
 
 

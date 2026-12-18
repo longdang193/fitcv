@@ -40,9 +40,7 @@ from fitcv.evidence import (
     build_evidence_projection,
     resolve_experience_evidence_mode,
     retrieve_evidence_bundle,
-    select_ranking_evidence,
 )
-from fitcv.semantic_snapshot import compile_semantic_policy
 from fitcv.pipeline_stages.common import primary_job_identity_key
 from fitcv.embeddings import embed_shadow_evaluation_pool
 from fitcv.embeddings import build_embedding_contract_fingerprint
@@ -116,6 +114,20 @@ def _annotate_ranking_evidence_from_shortlist_coverage(
             }
         annotated.append(projected)
     return annotated
+
+
+def prepare_ranking_job_input(
+    job: dict[str, Any],
+    profile: dict[str, Any],
+    profile_evidence_pool: list[dict[str, Any]],
+    config: dict[str, Any],
+) -> dict[str, Any]:
+    """Annotate the projected pool, then let the ranking input builder select once."""
+    coverage = job.get("coverage") or job.get("coverage_summary")
+    evidence = _annotate_ranking_evidence_from_shortlist_coverage(
+        profile_evidence_pool, coverage if isinstance(coverage, Mapping) else None
+    )
+    return build_ranking_job_input(job, {**profile, "_projected_evidence_pool": evidence}, config)
 
 
 def _stage5_evidence_payload(
@@ -1298,9 +1310,6 @@ def execute_ranking_stage(
             profile if profile_for_projection is None else profile_for_projection
         )
         profile_evidence_pool = list(evidence_projection.get("items") or [])
-        semantic_policy = config.get("semantic_policy")
-        if not isinstance(semantic_policy, dict):
-            semantic_policy = compile_semantic_policy(config)
         retrieval_metadata = dict(state.get("shortlist_diagnostics") or {})
         fresh_scoring_jobs: list[dict[str, Any]] = []
         fresh_ai_score_fingerprints: dict[str, str] = {}
@@ -1311,19 +1320,7 @@ def execute_ranking_stage(
         for shortlisted_job in ai_score_candidates:
             if cancellation_check and cancellation_check():
                 raise cancellation_error_cls("Cancelled during AI scoring preparation")
-            selected_evidence = select_ranking_evidence(
-                profile_evidence_pool,
-                shortlisted_job,
-                limit=None,
-                semantic_policy=semantic_policy,
-            )
-            coverage = shortlisted_job.get("coverage") or shortlisted_job.get("coverage_summary")
-            selected_evidence = _annotate_ranking_evidence_from_shortlist_coverage(
-                selected_evidence,
-                coverage if isinstance(coverage, Mapping) else None,
-            )
-            ranking_profile = {**profile, "_projected_evidence_pool": selected_evidence}
-            ranking_input = build_ranking_job_input(shortlisted_job, ranking_profile, config)
+            ranking_input = prepare_ranking_job_input(shortlisted_job, profile, profile_evidence_pool, config)
             identity_key = primary_job_identity_key(shortlisted_job)
             manifest_identity = identity_key or extract_job_url(shortlisted_job)
             ranking_admission_rows[manifest_identity] = {
@@ -1341,12 +1338,11 @@ def execute_ranking_stage(
                     ranking_input,
                     retrieval_metadata=retrieval_metadata,
                 )
-            top_evidence = [str(item.get("text") or "") for item in selected_evidence if item.get("text")]
             try:
                 fingerprint_record = build_ai_score_input_fingerprint(
                     shortlisted_job,
                     candidate_summary,
-                    top_evidence,
+                    [],
                     config,
                     ranking_input=ranking_input,
                     resolved_route=resolved_route,

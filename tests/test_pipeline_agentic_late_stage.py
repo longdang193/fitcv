@@ -1713,7 +1713,7 @@ def test_execute_ranking_stage_preserves_empty_evidence_ranking_input() -> None:
         captured["scoring_ranking_inputs"] = kwargs["ranking_inputs"]
         return [{"job_url": job["job_url"], "ai_score": 0.8, "fit_label": "strong"}]
 
-    with patch("fitcv.pipeline_stage_runner.select_ranking_evidence", return_value=[]):
+    with patch("fitcv.ai_score.select_ranking_evidence", return_value=[]):
         execute_ranking_stage(
             run_id="empty-evidence-ranking-input",
             state={},
@@ -1787,9 +1787,7 @@ def test_execute_ranking_stage_prepares_many_large_evidence_requests_without_pro
     scoring_requests: list[dict[str, Any]] = []
     provider_calls: list[dict[str, Any]] = []
 
-    original_select = __import__(
-        "fitcv.pipeline_stage_runner", fromlist=["select_ranking_evidence"]
-    ).select_ranking_evidence
+    original_select = ai_score_module.select_ranking_evidence
     original_build_request = ai_score_module.build_ranking_request
 
     def capture_score(**kwargs: Any) -> dict[str, Any]:
@@ -1805,7 +1803,7 @@ def test_execute_ranking_stage_prepares_many_large_evidence_requests_without_pro
     monkeypatch.setattr(ai_score_module, "score_job", capture_score)
     with (
         patch(
-            "fitcv.pipeline_stage_runner.select_ranking_evidence",
+            "fitcv.ai_score.select_ranking_evidence",
             wraps=original_select,
         ) as select_spy,
         patch.object(
