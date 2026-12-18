@@ -287,7 +287,7 @@ class EnrichContractFingerprintResult(TypedDict):
 
 RAW_JOB_FINGERPRINT_VERSION = "raw_job_fingerprint_v2"
 ENRICH_RESPONSE_SCHEMA_VERSION = "enrichment_output_v2"
-ENRICH_SKILL_POSTPROCESSING_VERSION = "canonical_skill_entities_v2"
+ENRICH_SKILL_POSTPROCESSING_VERSION = "canonical_skill_entities_v3"
 ENRICH_CONTRACT_VERSION = "enrich_contract_v2"
 FRESH_ENRICHMENT_STATUS = "fresh_enrichment"
 REUSED_CACHED_ENRICHMENT_STATUS = "reused_cached_enrichment"
@@ -313,7 +313,9 @@ _OPTIONAL_SKILL_RE = re.compile(
     r"|von\s+vorteil|w\u00fcnschenswert|pluspunkt)\b",
     re.IGNORECASE,
 )
-_ALTERNATIVE_SKILL_RE = re.compile(r"\b(?:or|oder|bzw|alternatively|alternativ)\b|[|/]", re.IGNORECASE)
+_ALTERNATIVE_SKILL_RE = re.compile(r"\b(?:or|oder|bzw|alternatively|alternativ)\b|\|", re.IGNORECASE)
+# These established terms use slash internally, not to separate alternative skills.
+_SKILL_SLASH_RE = re.compile(r"\b(?:CI/CD|TCP/IP|I/O)\b|/", re.IGNORECASE)
 _DESCRIPTION_REQUIREMENT_PREFIX_RE = re.compile(
     r"^(?:"
     r"\d+\+?\s*(?:years?|jahre)\s+(?:of\s+)?(?:experience|erfahrung)\s+(?:in|with|im|ins|in der|in dem)?\s*|"
@@ -728,21 +730,25 @@ def _description_skill_signals(
         if not segment:
             continue
         heading, delimiter, body = segment.partition(":")
-        explicit_required = bool(delimiter and _EXPLICIT_REQUIRED_SKILL_HEADING_RE.fullmatch(heading.strip()))
-        optional = bool(_OPTIONAL_SKILL_RE.search(segment)) or (not delimiter and heading_scope == "optional")
-        alternative = bool(_ALTERNATIVE_SKILL_RE.search(body if delimiter else segment))
+        optional_marker = bool(_OPTIONAL_SKILL_RE.search(segment))
         if delimiter:
-            heading_scope = (
-                ("required" if explicit_required else "optional" if optional else None) if not body.strip() else None
-            )
+            explicit_required = bool(_EXPLICIT_REQUIRED_SKILL_HEADING_RE.fullmatch(heading.strip()))
+            # Scope applies both to the inline body and to following list items.
+            heading_scope = "required" if explicit_required else "optional" if optional_marker else None
             if not body.strip():
                 continue
-        if not (explicit_required or optional or heading_scope or _DESCRIPTION_REQUIREMENT_MARKER_RE.search(segment)):
+        optional = optional_marker or heading_scope == "optional"
+        if not (optional or heading_scope or _DESCRIPTION_REQUIREMENT_MARKER_RE.search(segment)):
             continue
-        required_list = (explicit_required or heading_scope == "required") and not (optional or alternative)
+        skill_text = _SKILL_SLASH_RE.sub(
+            lambda match: "|" if match.group() == "/" else match.group(),
+            body if delimiter else segment,
+        )
+        alternative = bool(_ALTERNATIVE_SKILL_RE.search(skill_text))
+        required_list = heading_scope == "required" and not (optional or alternative)
         parts = [
             _clean_description_skill_candidate(raw)
-            for raw in _DESCRIPTION_LIST_SPLIT_RE.split(body if delimiter else segment)
+            for raw in _DESCRIPTION_LIST_SPLIT_RE.split(skill_text)
             if raw.strip()
         ]
         candidates = [
@@ -750,6 +756,9 @@ def _description_skill_signals(
             if _looks_like_description_skill_candidate(part)
             and _is_allowed_skill_entity(part, _canonicalize_text_item("required_skills", part, config))
         ]
+        if len(candidates) != len(parts) or not candidates:
+            # Do not let a scoped list spill through unrelated prose.
+            heading_scope = None
         if not candidates:
             continue
         # Never turn the surviving fragments of a mixed prose list into hard gates.

@@ -44,6 +44,24 @@ def test_explicit_additive_source_keeps_real_requirements_and_optional_context()
     assert result["preferred_skills"] == ["Excel", "Power BI"]
 
 
+@pytest.mark.parametrize("separator", [" \u2022 ", "\n- "])
+def test_inline_required_heading_covers_continuation_items_but_not_optional_section(separator):
+    raw = job_with(f"Required skills: Python{separator}Java{separator}CI/CD{separator}Ideally: Excel")
+    result = enrich.merge_scraped_and_enriched(normalize_job(raw), {}, {})
+    assert result["required_skills"] == ["Python", "Java", "CI/CD"]
+    assert result["preferred_skills"] == ["Excel"]
+
+
+@pytest.mark.parametrize("separator", [" / ", "/", " or "])
+def test_slash_acronyms_remain_intact_and_explicit_alternatives_stay_nonmandatory(separator):
+    raw = job_with(f"Required skills: CI/CD, TCP/IP\nRequired skills: Python{separator}R")
+    result = enrich.merge_scraped_and_enriched(
+        normalize_job(raw), {"required_skills": ["CI/CD", "Python", "R"]}, {},
+    )
+    assert result["required_skills"] == ["CI/CD", "TCP/IP"]
+    assert result["preferred_skills"] == ["Python", "R"]
+
+
 def test_prompt_and_saved_clause_offsets_use_source_layout_without_dedupe_drift():
     raw = job_with("Your responsibilities\r\n- Build reports\r\n\r\nMandatory qualifications\r\nClass B driving licence required")
     flat = {**raw, "description": " ".join(raw["description"].split())}
