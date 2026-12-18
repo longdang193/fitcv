@@ -1411,28 +1411,46 @@ def test_hybrid_fusion_allows_rank_51_candidate_into_fixed_top_50() -> None:
     assert result["diagnostics"]["fusion_channel_depth"] == 101
 
 
-def test_hybrid_fusion_rescues_the_strongest_lexical_only_candidate() -> None:
-    dual_channel_rows = [
-        {"job_url": f"https://example.com/dual-{index}", "vector_rank": index}
-        for index in range(1, 51)
-    ]
-    lexical_rows = [
-        {"job_url": f"https://example.com/dual-{index}", "lexical_rank": index}
-        for index in range(1, 51)
-    ]
-    lexical_only_url = "https://example.com/lexical-only-winner"
-    lexical_rows.insert(0, {"job_url": lexical_only_url, "lexical_rank": 1})
+def test_hybrid_fusion_does_not_replace_top_or_dual_channel_rows() -> None:
+    lexical_only = {"job_url": "lexical", "retrieval_components": {"matched_required_skill": True}}
+    dual = [{"job_url": f"dual-{index}"} for index in range(3)]
+    for cutoff in (1, 3):
+        result = _hybrid_search_result(
+            vector_result={"production_rows": dual},
+            lexical_result={"production_rows": [lexical_only, *dual]},
+            eligible_job_urls=["lexical", *(row["job_url"] for row in dual)],
+            top_n=cutoff,
+        )
+        assert [row["job_url"] for row in result["production_rows"]] == [
+            row["job_url"] for row in dual[:cutoff]
+        ]
+        assert result["diagnostics"]["lexical_only_rescue_count"] == 0
 
+
+@pytest.mark.parametrize("top_n", [2, 4])
+@pytest.mark.parametrize("strong_match", [False, True])
+def test_hybrid_fusion_rescue_reaches_ai_prefix_without_losing_shortlist_rows(top_n, strong_match) -> None:
+    vector = [{"job_url": "best"}, {"job_url": "a-vector"}, {"job_url": "another-vector"}]
+    lexical = [
+        {"job_url": "best"},
+        {
+            "job_url": "lexical",
+            "retrieval_components": {"skill_overlap": 0.5, "matched_required_skill": strong_match},
+        },
+    ]
     result = _hybrid_search_result(
-        vector_result={"production_rows": dual_channel_rows, "audit_rows": [], "diagnostics": {}},
-        lexical_result={"production_rows": lexical_rows, "audit_rows": [], "diagnostics": {}},
-        eligible_job_urls=[row["job_url"] for row in lexical_rows],
-        top_n=50,
-        channel_depth=51,
+        vector_result={"production_rows": vector},
+        lexical_result={"production_rows": lexical},
+        eligible_job_urls=["best", "a-vector", "another-vector", "lexical"],
+        top_n=top_n,
+        ai_top_n=2,
     )
-
-    assert lexical_only_url in {row["job_url"] for row in result["production_rows"]}
-    assert result["diagnostics"]["lexical_only_rescue_count"] == 1
+    urls = [row["job_url"] for row in result["production_rows"]]
+    assert len(set(urls)) == len(urls) == top_n
+    assert urls[:2] == ["best", "lexical" if strong_match else "a-vector"]
+    assert result["diagnostics"]["lexical_only_rescue_count"] == int(strong_match)
+    if top_n == 4:
+        assert set(urls) == {"best", "a-vector", "another-vector", "lexical"}
 
 
 def test_run_vector_search_falls_back_for_invalid_job_embeddings(

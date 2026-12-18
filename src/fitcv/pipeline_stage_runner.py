@@ -57,6 +57,7 @@ from fitcv.contracts import (
 from fitcv.runtime_routing import resolve_llm_routing
 from fitcv.vector_search import VECTOR_RETRIEVAL_STRATEGY
 from fitcv.shortlist_selection import (
+    ADMISSION_CAPACITY,
     DEFAULT_MAX_ASSESSMENT_ATTEMPTS,
     build_requirement_occurrences,
     build_evidence_manifest,
@@ -699,7 +700,11 @@ def _execute_requirement_aware_shortlist_stage(
         rows,
         reassess_fn=reassess_fn,
         max_attempts=max_attempts,
-        **({"capacity": capacity} if capacity is not None else {}),
+        capacity=(
+            capacity
+            if capacity is not None
+            else int((config.get("pipeline") or {}).get("vector_search_top_n", ADMISSION_CAPACITY))
+        ),
     )
     assessment_input = {
         "profile_revision": str(profile.get("revision") or ""),

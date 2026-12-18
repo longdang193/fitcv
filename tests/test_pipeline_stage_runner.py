@@ -1457,3 +1457,19 @@ def test_recall_safe_evaluation_pool_protects_student_role_from_uncertain_senior
 
     assert [row["job_url"] for row in pool] == ["https://example.test/working-student"]
     assert pool[0]["evaluation_pool_reason"] == "student_role_seniority_protected"
+
+
+@pytest.mark.parametrize("configured_cap", [2, 51])
+def test_requirement_aware_shortlist_uses_configured_admission_capacity(monkeypatch, configured_cap) -> None:
+    monkeypatch.setattr(pipeline_stage_runner, "retrieve_evidence_bundle", lambda *_args, **_kwargs: {})
+    state = {}
+    admitted, *_ = pipeline_stage_runner._execute_requirement_aware_shortlist_stage(
+        run_id="run-configured-cap",
+        state=state,
+        profile={},
+        passed_jobs=[{"job_url": f"https://example.test/{index}"} for index in range(52)],
+        config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1", "vector_search_top_n": configured_cap}},
+        reporter=None, pipeline_store=object(), set_span_attributes=lambda _attributes: None, persist=False,
+    )
+    assert len(admitted) == configured_cap
+    assert state["shortlist_diagnostics"]["admission_capacity"] == configured_cap

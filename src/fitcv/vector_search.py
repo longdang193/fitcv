@@ -727,6 +727,7 @@ def _lexical_search_result(
             "retrieval_score": retrieval_score,
             "retrieval_components": {
                 "skill_overlap": skill_score,
+                "matched_required_skill": bool(required) and skill_score > 0,
                 "title_relevance": title_score,
                 "domain": parts["domain"],
                 "role_family": parts["role_family"],
@@ -833,6 +834,7 @@ def _hybrid_search_result(
     eligible_job_urls: list[str],
     top_n: int,
     channel_depth: int | None = None,
+    ai_top_n: int | None = None,
 ) -> dict[str, Any]:
     """Fuse bounded vector and lexical channels without mixing score scales."""
     vector_rows = list(vector_result.get("production_rows") or [])
@@ -857,6 +859,13 @@ def _hybrid_search_result(
         target["lexical_score"] = row.get("retrieval_score")
 
     effective_channel_depth = int(channel_depth or max(len(vector_rows), len(lexical_rows), len(eligible_job_urls)))
+    ai_cutoff = max(0, min(top_n, top_n if ai_top_n is None else ai_top_n))
+    # A true rescue must land inside the AI scoring budget, not the end of the raw shortlist.
+    rescue_contract = {
+        "version": "qualified_single_channel_rescue_v1",
+        "ai_cutoff": ai_cutoff,
+        "max_rescues": 1,
+    }
     _, fusion_fingerprint = hash_payload(
         {
             "contract": HYBRID_RETRIEVAL_STRATEGY,
@@ -867,6 +876,7 @@ def _hybrid_search_result(
             "dedupe": "normalized_job_url",
             "missing_channel": "zero",
             "tie_break": "normalized_job_url",
+            "lexical_rescue": rescue_contract,
         }
     )
     fused: list[dict[str, Any]] = []
@@ -893,22 +903,52 @@ def _hybrid_search_result(
     fused.sort(key=lambda row: (-float(row["hybrid_rrf_score"]), str(row["job_url"])))
     production_rows = list(fused[:top_n])
     selected_urls = {str(row.get("job_url") or "") for row in production_rows}
-    lexical_only_rows = [
-        row
-        for row in fused
-        if row.get("lexical_rank") and not row.get("vector_rank")
-    ]
     rescued_rows: list[dict[str, Any]] = []
-    if production_rows:
-        for lexical_row in lexical_only_rows[:1]:
-            lexical_url = str(lexical_row.get("job_url") or "")
-            if not lexical_url or lexical_url in selected_urls:
-                continue
-            displaced = production_rows[-1]
-            production_rows[-1] = lexical_row
-            selected_urls.remove(str(displaced.get("job_url") or ""))
-            selected_urls.add(lexical_url)
-            rescued_rows.append(lexical_row)
+    displaced_url: str | None = None
+    scoring_prefix = production_rows[:ai_cutoff]
+    scoring_urls = {str(row["job_url"]) for row in scoring_prefix}
+    if len(scoring_prefix) > 1 and not any(
+        row.get("lexical_rank") and not row.get("vector_rank") for row in scoring_prefix
+    ):
+        # Keep the top result and every dual-channel result. A lexical-only
+        # candidate merits a slot only with competitive lexical rank and
+        # actual skill/technology overlap, not title/preference overlap alone.
+        replacement_index = next(
+            (
+                index for index in range(len(scoring_prefix) - 1, 0, -1)
+                if scoring_prefix[index].get("vector_rank") and not scoring_prefix[index].get("lexical_rank")
+            ),
+            None,
+        )
+        if replacement_index is not None:
+            rescue = next(
+                (
+                    row for row in fused
+                    if row["job_url"] not in scoring_urls
+                    and row.get("lexical_rank") and row["lexical_rank"] <= ai_cutoff
+                    and not row.get("vector_rank")
+                    and (
+                        (row.get("retrieval_components") or {}).get("matched_required_skill") is True
+                        or float((row.get("retrieval_components") or {}).get("technology_overlap") or 0) > 0
+                    )
+                ),
+                None,
+            )
+            if rescue is not None:
+                displaced = production_rows[replacement_index]
+                displaced_url = str(displaced["job_url"])
+                rescue_url = str(rescue["job_url"])
+                production_rows[replacement_index] = rescue
+                if rescue_url in selected_urls:
+                    original_index = next(
+                        index for index in range(ai_cutoff, len(production_rows))
+                        if production_rows[index]["job_url"] == rescue_url
+                    )
+                    production_rows[original_index] = displaced
+                else:
+                    selected_urls.remove(displaced_url)
+                    selected_urls.add(rescue_url)
+                rescued_rows.append(rescue)
     audit_sample_n = int((lexical_result.get("diagnostics") or {}).get("shortlist_audit_sample_n") or 0)
     audit_rows = [
         {**row, "shortlist_origin": "audit"}
@@ -969,6 +1009,7 @@ def _hybrid_search_result(
                 "dedupe": "normalized_job_url",
                 "missing_channel": "zero",
                 "tie_break": "normalized_job_url",
+                "lexical_rescue": rescue_contract,
             },
             "fusion_fingerprint": fusion_fingerprint,
             "eligible_jobs_total": len(eligible_job_urls),
@@ -979,6 +1020,7 @@ def _hybrid_search_result(
             "production_shortlist_total": len(production_rows),
             "production_cutoff_rank": len(production_rows),
             "lexical_only_rescue_count": len(rescued_rows),
+            "lexical_rescue_displaced_from_ai_url": displaced_url,
             "lexical_only_rescued_urls": [str(row.get("job_url") or "") for row in rescued_rows],
             "embedding_generation_skipped": bool(vector_diagnostics.get("embedding_generation_skipped")),
             "vector_diagnostics": vector_diagnostics,
@@ -1044,6 +1086,7 @@ def run_vector_search(
             eligible_job_urls=eligible_job_urls,
             top_n=effective_top_n,
             channel_depth=channel_depth,
+            ai_top_n=int((config.get("pipeline") or {}).get("ai_score_top_n", effective_top_n)),
         )
     if requested_strategy == LEXICAL_RETRIEVAL_STRATEGY:
         if structured_jobs is None:
