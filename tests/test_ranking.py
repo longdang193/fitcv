@@ -679,5 +679,37 @@ def test_execute_ranking_stage_supports_top_30_ai_only_order_and_unrestricted_co
         validate_stage_6_to_7_handoff(handoff, profile=profile, final_top_n=30)
 
     first_identity = "fp:fp-01"
-    assert len(captured_inputs["ranking_inputs"][first_identity]["candidate_evidence"]) == 3
+    assert len(captured_inputs["ranking_inputs"]) == len(shortlist)
+    assert len(captured_inputs["ranking_inputs"][0]["candidate_evidence"]) == 3
     assert state["ranking_input_diagnostics_by_identity"][first_identity]["selected_evidence_count"] == 3
+
+
+def test_ranking_feature_join_uses_dispatch_slot_without_inventing_an_identity():
+    from fitcv.pipeline import build_ranking_features
+
+    shortlist = [
+        {"title": "SQL Analyst", "job_url": "https://example.test/1", "run_job_id": "duplicate",
+         "raw_job_fingerprint": "sql-fp", "vector_rank": 1},
+        {"title": "Anonymous Python Engineer", "vector_rank": 2},
+        {"title": "Python Engineer", "job_url": "https://example.test/3", "run_job_id": "duplicate",
+         "raw_job_fingerprint": "python-fp", "vector_rank": 3},
+    ]
+    scores = [
+        {"run_job_id": "duplicate", "ai_score": 0.21, "score_status": "valid", "_ranking_shortlist_position": 0},
+        {"ai_score": 0.6, "score_status": "valid", "_ranking_shortlist_position": 1},
+        {"run_job_id": "duplicate", "ai_score": 0.79, "score_status": "valid", "_ranking_shortlist_position": 2},
+    ]
+    policy = _ranking_v2_policy()
+    config = {
+        "ranking_policy": policy,
+        "ranking_contract": {
+            "ranking_policy": policy,
+            "effective_structured_factor_weights": policy["structured_factor_weights"],
+            "ranking_contract_fingerprint": "test-contract",
+        },
+    }
+    features = build_ranking_features(shortlist, scores, {}, config)
+    assert [(row["raw_job_fingerprint"], row["title"], row["vector_rank"], row["ai_score"]) for row in features] == [
+        ("sql-fp", "SQL Analyst", 1, 0.21), ("python-fp", "Python Engineer", 3, 0.79),
+    ]
+    assert all("_ranking_shortlist_position" not in row for row in features)

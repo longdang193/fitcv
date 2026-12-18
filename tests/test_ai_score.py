@@ -1163,7 +1163,8 @@ def test_fingerprint_request_is_reused_for_scoring_after_budget_reduction(
     assert len(render_calls) > 1  # The resolver removed optional evidence after preserving core context.
     assert scored_prompts == [serialized_prompt]
     assert scored_requests == [serialized_request]
-    assert "_resolved_ranking_request" not in ranking_input
+    assert ranking_input["_resolved_ranking_request"]["request_payload"] == serialized_request
+    assert "_resolved_ranking_request" not in rows[0]
     assert rows[0]["score_status"] == "valid"
 
 
@@ -2061,8 +2062,8 @@ def test_ranking_stage_persists_selected_evidence_and_scorer_diagnostics(monkeyp
     )
 
     identity = "url:https://example.com/agent-role"
-    assert identity in captured["ranking_inputs"]
-    assert captured["ranking_inputs"][identity]["candidate_evidence"]
+    assert len(captured["ranking_inputs"]) == 1
+    assert captured["ranking_inputs"][0]["candidate_evidence"]
     assert state["ranking_input_diagnostics_by_identity"][identity]["selected_evidence_ids"]
     assert state["ranking_admission_manifest"]["counts"]["ai_score_selected"] == 1
     assert state["ranking_admission_manifest"]["rows"][0]["score_execution"] == "fresh"
