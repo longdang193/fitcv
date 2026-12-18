@@ -11,7 +11,7 @@ from urllib.parse import quote, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-TEMPLATE_CONTRACT_VERSION = "mycvs-sourced-v1.1"
+TEMPLATE_CONTRACT_VERSION = "mycvs-sourced-v1.2"
 
 RequiredText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
@@ -181,6 +181,28 @@ def _date_range(record: Mapping[str, Any]) -> str:
     start = _source_date(record.get("start")) or _source_date(record.get("start_date"))
     end = _source_date(record.get("end")) or _source_date(record.get("end_date"))
     return " – ".join(dict.fromkeys(value for value in (start, end) if value)) or _first_text(record, "date_range")
+
+
+_PROJECT_DATE = r"(?:19|20)[0-9]{2}(?:-(?:0[1-9]|1[0-2])(?:-[0-9]{2})?)?"
+_PROJECT_DURATION_DATES = re.compile(
+    rf"(?P<start>{_PROJECT_DATE})(?:(?:\s*[-\u2013\u2014]\s*|\s+to\s+)"
+    rf"(?P<end>{_PROJECT_DATE}|present))?",
+    re.IGNORECASE,
+)
+
+
+def _legacy_project_dates(duration: str) -> str:
+    """Keep recorded calendar dates, not elapsed times containing a year-like number."""
+    match = _PROJECT_DURATION_DATES.fullmatch(duration)
+    if not match:
+        return ""
+    for value in (match["start"], match["end"]):
+        if value and len(value) == 10:
+            try:
+                date.fromisoformat(value)
+            except ValueError:
+                return ""
+    return duration
 
 
 class CvSourceCatalog:
@@ -379,8 +401,7 @@ def render_cv_template(
     for item, record in catalog.selected("projects", content.projects, _Project, 3):
         title = catalog.title("projects", record)
         url = _web_url(record.get("url")) or _web_url(record.get("link"))
-        duration = _first_text(record, "duration")
-        dates = _date_range(record) or (duration if re.search(r"(?<!\d)(?:19|20)\d{2}(?!\d)", duration) else "")
+        dates = _date_range(record) or _legacy_project_dates(_first_text(record, "duration"))
         projects.append(_entry(
             f'{_icon("tabler:brand-github")}: {_link(title, url)}' if url else _plain(title),
             ", ".join(_items(item.keywords, 3)), _plain(dates),

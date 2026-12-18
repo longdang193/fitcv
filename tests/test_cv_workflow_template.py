@@ -386,5 +386,32 @@ def test_project_date_fallback_keeps_recorded_periods_not_elapsed_time():
     assert "3 months" not in output and "2020 – 2021" not in output
 
 
+@pytest.mark.parametrize(
+    ("duration", "is_date"),
+    [
+        ("2022", True),
+        ("2023 – 2024", True),
+        ("2024-01 — present", True),
+        ("2025-01 - 2025-04", True),
+        ("2024-02-29 to 2025-03-01", True),
+        ("2019 hours", False),
+        ("2023–2024 hours", False),
+        ("3 months in 2024", False),
+        ("planned for 2024", False),
+        ("2024-13", False),
+        ("2023-02-29", False),
+        ("present", False),
+        ("", False),
+    ],
+)
+def test_project_legacy_duration_requires_a_complete_calendar_date_or_range(duration, is_date):
+    profile = {"name": "Avery", "projects": [{"name": "Example project", "duration": duration}]}
+    content = CvTemplateContent.model_validate({"summary": "Analyst."})
+    markdown = render_cv_template(content, profile)
+    assert ("**Example project**\n  : **" in markdown) is is_date
+    if is_date:
+        assert f"  : **{duration}**" in markdown
+
+
 def test_header_only_draft_does_not_pass_when_selected_sections_have_no_content():
     assert check_template_markdown("# Avery\n") == ["mycvs_no_content_sections"]
