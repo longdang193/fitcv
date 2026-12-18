@@ -516,7 +516,7 @@ def _enrich_jobs_with_reuse(
         if extract_job_url(job) and extract_job_url(job) not in reused_rows_by_url
     ]
     fresh_rows: list[dict[str, Any]] = []
-    incrementally_saved_fresh_urls: set[str] = set()
+    saved_fresh_urls: set[str] = set()
     persistence_buffer: list[dict[str, Any]] = []
 
     def _run_enrich_call_with_polling(
@@ -576,22 +576,22 @@ def _enrich_jobs_with_reuse(
 
         enrich_cancellation_callback = _check_cancellation if cancellation_check is not None else None
 
+        def _save_fresh_rows(rows: list[dict[str, Any]]) -> None:
+            pipeline_store.load_structured_jobs(rows, config)
+            if incremental_save_run_id:
+                pipeline_store.load_run_structured_jobs(rows, incremental_save_run_id, config)
+            # Only publish progress once the cache and run-scoped result have saved.
+            saved_fresh_urls.update(url for row in rows if (url := extract_job_url(row)))
+
         def _flush_persistence_buffer() -> None:
             if not persistence_buffer:
                 return
-            rows = list(persistence_buffer)
             try:
-                pipeline_store.load_structured_jobs(rows, config)
-                if incremental_save_run_id:
-                    pipeline_store.load_run_structured_jobs(rows, incremental_save_run_id, config)
+                _save_fresh_rows(list(persistence_buffer))
             except Exception:  # noqa: BLE001
                 logger.warning("Incremental enrichment persistence failed", exc_info=True)
                 return
             persistence_buffer.clear()
-            for row in rows:
-                job_url = extract_job_url(row)
-                if job_url:
-                    incrementally_saved_fresh_urls.add(job_url)
 
         def _on_item_complete(row: dict[str, Any]) -> None:
             finalized_row = _finalize_fresh_enriched_rows(
@@ -634,6 +634,7 @@ def _enrich_jobs_with_reuse(
                 {
                     "phase": "work_start",
                     "fresh_jobs_total": len(fresh_jobs),
+                    "fresh_jobs_completed": 0,
                     "reused_jobs_total": len(reused_rows_by_url),
                     "heartbeat_interval_secs": heartbeat_interval_secs,
                 }
@@ -656,6 +657,7 @@ def _enrich_jobs_with_reuse(
                         {
                             "phase": "work_progress",
                             "fresh_jobs_total": len(fresh_jobs),
+                            "fresh_jobs_completed": len(saved_fresh_urls),
                             "reused_jobs_total": len(reused_rows_by_url),
                             "heartbeat_count": heartbeat_count,
                             "elapsed_secs": int(elapsed_secs),
@@ -668,15 +670,6 @@ def _enrich_jobs_with_reuse(
             _flush_persistence_buffer()
             raise
         _flush_persistence_buffer()
-        if heartbeat_callback:
-            heartbeat_callback(
-                {
-                    "phase": "work_done",
-                    "fresh_jobs_total": len(fresh_jobs),
-                    "reused_jobs_total": len(reused_rows_by_url),
-                    "fresh_rows_total": len(fresh_rows),
-                }
-            )
         _finalize_fresh_enriched_rows(
             fresh_rows,
             raw_job_fingerprints=raw_job_fingerprints,
@@ -687,17 +680,11 @@ def _enrich_jobs_with_reuse(
             for row in fresh_rows
             if (
                 str(row.get("enrich_reuse_status") or "") != ENRICHMENT_FALLBACK_STATUS
-                and (extract_job_url(row) or "") not in incrementally_saved_fresh_urls
+                and (extract_job_url(row) or "") not in saved_fresh_urls
             )
         ]
-        if pending_fresh_rows and pipeline_store is not None:
-            pipeline_store.load_structured_jobs(pending_fresh_rows, config)
-            if incremental_save_run_id:
-                pipeline_store.load_run_structured_jobs(
-                    pending_fresh_rows,
-                    incremental_save_run_id,
-                    config,
-                )
+        if pending_fresh_rows:
+            _save_fresh_rows(pending_fresh_rows)
 
     fresh_rows_by_url = {
         extract_job_url(row): row
@@ -728,6 +715,16 @@ def _enrich_jobs_with_reuse(
             reused_rows,
             incremental_save_run_id,
             config,
+        )
+    if fresh_jobs and heartbeat_callback:
+        heartbeat_callback(
+            {
+                "phase": "work_done",
+                "fresh_jobs_total": len(fresh_jobs),
+                "fresh_jobs_completed": len(saved_fresh_urls),
+                "reused_jobs_total": len(reused_rows_by_url),
+                "fresh_rows_total": len(fresh_rows),
+            }
         )
     return enriched_rows, fresh_rows
 

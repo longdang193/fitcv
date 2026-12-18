@@ -6094,9 +6094,17 @@ def _timeline_stage_summary_message(
                 ],
             )
         if phase in {"work_progress", "batch_progress"}:
+            fresh_completed = payload.get("fresh_jobs_completed")
+            progress = (
+                f"{fresh_completed}/{fresh_total}"
+                if type(fresh_completed) is int and type(fresh_total) is int
+                and 0 <= fresh_completed <= fresh_total
+                else None
+            )
             return _format_message(
                 "Enrich in progress",
                 [
+                    ("completed", progress),
                     ("fresh", fresh_total),
                     ("reused", reused_total),
                     ("concurrency", concurrency),
@@ -6572,6 +6580,7 @@ def _collapse_timeline_noise(events: list[RunEvent]) -> list[tuple[RunEvent, int
                         "fresh_jobs_total": fresh_jobs_total,
                         "reused_jobs_total": reused_jobs_total,
                         "fresh_rows_total": fresh_rows_total,
+                        "fresh_jobs_completed": payload.get("fresh_jobs_completed"),
                         "heartbeat_interval_secs": heartbeat_interval,
                         "enrich_concurrency_effective": enrich_concurrency,
                     }

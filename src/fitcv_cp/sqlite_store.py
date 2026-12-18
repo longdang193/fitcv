@@ -8250,6 +8250,7 @@ def append_process_event(
             return
         stage_id: str | None = None
         event_total = 0
+        event_completed = None
         if event.operation == "layer4_cv_generation_started":
             artifact_refs = payload.get("artifact_refs")
             input_snapshot = payload.get("input_snapshot")
@@ -8275,6 +8276,9 @@ def append_process_event(
                 event_total = int(payload.get("fresh_jobs_total") or 0)
             except (TypeError, ValueError):
                 event_total = 0
+            completed = payload.get("fresh_jobs_completed")
+            if type(completed) is int and 0 <= completed <= event_total:
+                event_completed = completed
         else:
             return
 
@@ -8295,6 +8299,10 @@ def append_process_event(
         recorded_at = event.recorded_at.isoformat()
         next_completed = 0 if stage_status == "skipped" else int(row[2] or 0)
         next_total = event_total if event_total > 0 else int(row[3] or 0)
+        if event_completed is not None:
+            next_completed = max(next_completed, event_completed)
+        if stage_id == "enrichment":
+            next_total = max(next_total, next_completed)
         next_started_at = recorded_at if stage_status == "skipped" else str(row[4] or recorded_at)
         next_finished_at = None if stage_status == "skipped" else row[5]
         if (
