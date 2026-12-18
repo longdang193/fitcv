@@ -231,7 +231,7 @@ def _coverage_fingerprint_components(
             if isinstance(item, Mapping)
         ],
         "retrieval_policy": {
-            "assessment_version": "per_evidence_v5",
+            "assessment_version": "per_evidence_v6",
             "strategy": resolve_retrieval_strategy(dict(config)),
             "top_k": 3,
             "experience_evidence_mode": resolve_experience_evidence_mode(dict(config)),
@@ -538,6 +538,12 @@ def _execute_requirement_aware_shortlist_stage(
                 for key in ("supports_parts", "covered_parts", "required_parts"):
                     if isinstance(assessment.get(key), (list, tuple, set)):
                         row[key] = list(assessment[key])
+                if row.get("supports_parts") or row.get("covered_parts"):
+                    row["part_support_statuses"] = [
+                        assessment[key]
+                        for key in ("support_status", "support_state", "coverage_state", "selected_support")
+                        if isinstance(assessment.get(key), str)
+                    ]
                 scoped = (scoped_descriptors or {}).get(occurrence_id)
                 if scoped and (qualified_support or attributable_partial):
                     row["group_qualifier_assessments"] = {

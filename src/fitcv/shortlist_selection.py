@@ -740,6 +740,33 @@ def _supported_clause_parts(matches: list[Mapping[str, Any]], item_states: list[
     return covered
 
 
+def _is_direct_named_part_donor(item: Mapping[str, Any], state: str) -> bool:
+    # P is also produced by transferable, qualifier-only and unverified
+    # evidence. Only direct partial evidence with an attributable named part
+    # can supply part of an AND path in place of full leaf support.
+    statuses = {
+        _norm(item.get(key))
+        for key in (
+            "support_status", "support_state", "coverage_state", "shortlist_state",
+            "status", "selected_support",
+        )
+    }
+    original_statuses = item.get("part_support_statuses")
+    if isinstance(original_statuses, (list, tuple, set)):
+        statuses.update(_norm(value) for value in original_statuses)
+    return (
+        state in {"S", "P"}
+        and bool(item.get("evidence_id"))
+        and bool(item.get("supports_parts") or item.get("covered_parts"))
+        and (state == "S" or bool(statuses & {"p", "partial", "partial_support", "technical_partial"}))
+        and not statuses & {
+            "transferable", "transferable_support", "transferable_evidence",
+            "qualifier_only", "qualifier_only_support", "unverified", "relevant_unverified",
+            "lexical_match", "lexical_only", "relevance_only", "unknown", "u",
+        }
+        and not (item.get("lexical_only") or item.get("relevance_only"))
+    )
+
 def assess_requirement_occurrences(
     occurrences: Iterable[RequirementOccurrence],
     evidence: Iterable[Mapping[str, Any]],
@@ -987,16 +1014,17 @@ def assess_requirement_occurrences(
         if not item_failure and state in {"S", "P"}:
             if wanted_parts or required_parts:
                 qualified_states = [
-                    "U" if unmet or conflict or _is_contradiction(item) else item_state
+                    "U" if (
+                        unmet or conflict or _is_contradiction(item)
+                        or not _is_direct_named_part_donor(item, item_state)
+                    ) else item_state
                     for item, (item_state, unmet, conflict) in zip(matches, assessed_items)
                 ]
                 qualified_parts = _supported_clause_parts(matches, qualified_states)
                 supplied_parts = frozenset(key for key in wanted_parts if key[1] in qualified_parts)
-                # A partially supported leaf must establish all shared
-                # parts by itself before it can count as a complete branch.
-                # An S sibling's parts cannot turn transferable proof into S.
-                subtree_supported = state == "S" or (bool(wanted_parts) and wanted_parts <= supplied_parts)
-                if required_parts <= qualified_parts and subtree_supported:
+                # A direct named part can combine with another qualified
+                # AND leaf, but the standalone leaf still reports P.
+                if required_parts <= qualified_parts and (state == "S" or supplied_parts):
                     part_paths.add(supplied_parts)
             elif state == "S":
                 part_paths.add(frozenset())

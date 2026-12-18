@@ -1802,3 +1802,39 @@ def test_transferable_leaf_is_not_promoted_by_a_full_and_siblings_parts() -> Non
     assert coverage["required"]["ratio"] == 0.0
     leaf = next(row for row in coverage["compound_diagnostics"] if row["occurrence_id"] == "sql")
     assert leaf["state"] == "P"
+
+
+@pytest.mark.parametrize(
+    ("operator", "sql_status", "sql_parts", "sql_duration", "expected"),
+    [
+        ("AND", "partial", ["ingestion"], 24, "S"),
+        ("OR", "partial", ["ingestion"], 24, "P"),
+        ("AND", "transferable", ["ingestion", "testing"], 24, "P"),
+        ("AND", "relevant_unverified", ["ingestion"], 24, "P"),
+        ("AND", "partial", [], 24, "P"),
+        ("AND", "partial", ["ingestion"], None, "P"),
+        ("AND", "partial", ["ingestion"], 3, "P"),
+    ],
+)
+def test_group_combines_only_direct_qualified_named_part_donors(
+    operator, sql_status, sql_parts, sql_duration, expected,
+) -> None:
+    occurrences = build_requirement_occurrences({
+        "job_url": "partial-donors",
+        "requirement_occurrences": [
+            {"occurrence_id": "group", "category": "required", "source_wording": "SQL plus Python",
+             "compound_operator": operator, "child_occurrence_ids": ["sql", "python"],
+             "qualifiers": {"required_parts": ["ingestion", "testing"],
+                            "duration": {"months": 24, "comparator": "gte"}}},
+            {"occurrence_id": "sql", "category": "required", "source_wording": "SQL"},
+            {"occurrence_id": "python", "category": "required", "source_wording": "Python"},
+        ],
+    })
+    coverage = build_coverage_summary(assess_requirement_occurrences(occurrences, [
+        {"occurrence_id": "sql", "evidence_id": "ingest", "support_status": sql_status,
+         "supports_parts": sql_parts, "duration_months": sql_duration},
+        {"occurrence_id": "python", "evidence_id": "test", "support_status": "partial",
+         "supports_parts": ["testing"], "duration_months": 24},
+    ]))
+    assert coverage["states"][0]["state"] == expected
+    assert {row["occurrence_id"]: row for row in coverage["compound_diagnostics"]}["python"]["state"] == "P"

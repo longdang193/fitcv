@@ -1629,8 +1629,18 @@ def test_stage_shortlist_combines_parts_from_distinct_attributable_records(monke
     assert parent["evidence_ids"] == ["ingestion", "testing"]
 
 
-@pytest.mark.parametrize(("operator", "expected"), [("AND", "S"), ("OR", "P")])
-def test_stage_shortlist_combines_parts_across_qualified_and_leaves_only(monkeypatch, operator, expected) -> None:
+@pytest.mark.parametrize(
+    ("operator", "qualified_support", "sql_support", "expected"),
+    [
+        ("AND", True, "supported", "S"), ("OR", True, "supported", "P"),
+        ("AND", False, "partial", "S"), ("OR", False, "partial", "P"),
+        ("AND", False, "transferable", "P"), ("AND", False, "unverified", "P"),
+        ("AND", False, "mixed_transferable", "P"),
+    ],
+)
+def test_stage_shortlist_combines_parts_across_qualified_and_leaves_only(
+    monkeypatch, operator, qualified_support, sql_support, expected,
+) -> None:
     def clause(occurrence_id, **attrs):
         return {
             "clause_id": occurrence_id, "occurrence_id": occurrence_id, "value": occurrence_id,
@@ -1653,7 +1663,9 @@ def test_stage_shortlist_combines_parts_across_qualified_and_leaves_only(monkeyp
             {
                 "evidence_id": part, "text": f"Used {skill} for 3 years on {part}.", "skills": [skill],
                 "source_section": "experience", "requirement_assessments": {skill: {
-                    "canonical_match": True, "qualified_support": True, "qualifier_status": "verified",
+                    "canonical_match": True, "qualified_support": qualified_support, "qualifier_status": "verified",
+                    "support_status": sql_support if skill == "SQL" and sql_support != "mixed_transferable" else "partial",
+                    "selected_support": "transferable" if skill == "SQL" and sql_support == "mixed_transferable" else "",
                     "supports_parts": [part],
                 }},
             }
@@ -1668,4 +1680,4 @@ def test_stage_shortlist_combines_parts_across_qualified_and_leaves_only(monkeyp
     )
     coverage = admitted[0]["coverage"]
     assert coverage["states"][0]["state"] == expected
-    assert {row["state"] for row in coverage["compound_diagnostics"]} == {"S"}
+    assert {row["state"] for row in coverage["compound_diagnostics"]} == {"S" if qualified_support else "P"}
