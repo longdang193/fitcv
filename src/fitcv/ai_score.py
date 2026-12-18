@@ -1856,7 +1856,7 @@ def run_ai_scoring(
     top_n: int | None = None,
     *,
     runtime_observation_callback: Callable[[dict[str, Any]], None] | None = None,
-    ranking_inputs: dict[str, dict[str, Any]] | None = None,
+    ranking_inputs: dict[str, dict[str, Any]] | list[dict[str, Any]] | None = None,
     resolved_route: LlmRouting | None = None,
     transport_pool: LlmTransportPool | None = None,
     cancellation_callback: Callable[[], None] | None = None,
@@ -1867,6 +1867,8 @@ def run_ai_scoring(
     shortlist: list of job dicts from VECTOR_SEARCH (must include job_url and
                structured JD fields). Each item may optionally include
                "top_evidence" (list[str]).
+    A prepared input list is aligned to the submitted shortlist, including jobs
+    with no reuse identity. Legacy callers may pass an identity-keyed mapping.
 
     Requires routed OpenAI-compatible provider config and API key.
     """
@@ -1881,6 +1883,8 @@ def run_ai_scoring(
         default=1,
     )
     selected_jobs = shortlist[:effective_top_n]
+    if isinstance(ranking_inputs, list) and len(ranking_inputs) != len(shortlist):
+        raise ValueError("Prepared ranking inputs must match the submitted shortlist")
     transport_pool = transport_pool or get_llm_transport_pool()
 
     def _score_single(input_index: int, job: dict[str, Any]) -> dict[str, Any]:
@@ -1898,7 +1902,9 @@ def run_ai_scoring(
         check_cancelled()
         cancel_kwargs = {"cancellation_callback": check_cancelled} if cancellation_callback is not None else {}
         ranking_input_source = job.get("ranking_input") or {}
-        if ranking_inputs:
+        if isinstance(ranking_inputs, list):
+            ranking_input_source = ranking_inputs[input_index]
+        elif ranking_inputs:
             ranking_input_source = next(
                 (ranking_inputs[key] for key in job_identity_index_keys(job) if key in ranking_inputs),
                 ranking_input_source,

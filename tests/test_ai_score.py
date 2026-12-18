@@ -2062,8 +2062,8 @@ def test_ranking_stage_persists_selected_evidence_and_scorer_diagnostics(monkeyp
     )
 
     identity = "url:https://example.com/agent-role"
-    assert identity in captured["ranking_inputs"]
-    assert captured["ranking_inputs"][identity]["candidate_evidence"]
+    assert len(captured["ranking_inputs"]) == 1
+    assert captured["ranking_inputs"][0]["candidate_evidence"]
     assert state["ranking_input_diagnostics_by_identity"][identity]["selected_evidence_ids"]
     assert state["ranking_admission_manifest"]["counts"]["ai_score_selected"] == 1
     assert state["ranking_admission_manifest"]["rows"][0]["score_execution"] == "fresh"

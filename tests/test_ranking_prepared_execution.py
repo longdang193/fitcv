@@ -27,7 +27,10 @@ def _jobs(count):
     ]
 
 
-def _stage(*, jobs, state, score, prefetch=None, fingerprint=None, cancel=None, rank=None, persist=None):
+def _stage(
+    *, jobs, state, score, prefetch=None, fingerprint=None, cancel=None,
+    rank=None, persist=None, reuse=None,
+):
     return runner.execute_ranking_stage(
         run_id="offline-rank", state=state, shortlist=jobs,
         candidate_summary="", profile={"skills": ["SQL"]},
@@ -35,9 +38,9 @@ def _stage(*, jobs, state, score, prefetch=None, fingerprint=None, cancel=None, 
         reporter=None, pipeline_store=SimpleNamespace(store_final_ranking=persist or (lambda *_: None)),
         observe_span=lambda *a, **k: nullcontext(), set_span_attributes=lambda *_: None,
         cancellation_check=cancel, cancellation_error_cls=_Cancelled,
-        ranking_ai_score_reuse_index={},
+        ranking_ai_score_reuse_index={} if reuse is None else reuse,
         build_ai_score_input_fingerprint=fingerprint or ai_score.build_ai_score_input_fingerprint,
-        extract_job_url=lambda job: job["job_url"], run_ai_scoring=score,
+        extract_job_url=lambda job: job.get("job_url", ""), run_ai_scoring=score,
         build_ranking_features=lambda *_: [], rank_jobs=rank or (lambda *_a, **_kw: []),
         evidence_projection={"items": []}, resolve_llm_routing_callback=lambda *_a, **_kw: _ROUTE,
         prefetch_ranking_reuse=prefetch,
@@ -130,3 +133,45 @@ def test_cancellation_after_ranking_does_not_publish_results():
     assert not written
     assert "ranked" not in state
     assert "stage6_to_stage7_handoffs" not in state
+
+
+def test_identityless_score_dispatches_its_prepared_request_after_cache_hits(monkeypatch):
+    jobs = _jobs(3)
+    jobs[1] = {
+        "title": "Anonymous SQL analyst", "required_skills": ["SQL"],
+        "ranking_input": {"job_requirements": "old input must not be sent"},
+    }
+    packed, dispatched, prefetched = [], [], []
+    reuse, fingerprints = {}, []
+    original_pack = ai_score.build_ranking_request
+
+    def pack(job, *args, **kwargs):
+        record = original_pack(job, *args, **kwargs)
+        packed.append((job["title"], record["request"].prompt))
+        return record
+
+    def fingerprint(job, *args, **kwargs):
+        record = ai_score.build_ai_score_input_fingerprint(job, *args, **kwargs)
+        key = record["fingerprint"]
+        fingerprints.append(key)
+        if job is jobs[0]:
+            reuse[key] = {"ai_score": 0.6, "score_status": "valid"}
+        return record
+
+    def score_job(*, job, ranking_request, **_kwargs):
+        dispatched.append((job["title"], ranking_request["request"].prompt))
+        return {"job_url": job.get("job_url", ""), "ai_score": 0.7, "score_status": "valid"}
+
+    monkeypatch.setattr(ai_score, "build_ranking_request", pack)
+    monkeypatch.setattr(ai_score, "score_job", score_job)
+    state = {}
+    _stage(
+        jobs=jobs, state=state, score=ai_score.run_ai_scoring, prefetch=prefetched.append,
+        fingerprint=fingerprint, reuse=reuse,
+    )
+    assert [title for title, _ in packed] == [job["title"] for job in jobs]
+    assert dispatched == packed[1:]
+    assert "Anonymous SQL analyst" in dispatched[0][1]
+    assert "old input must not be sent" not in dispatched[0][1]
+    assert prefetched == [[fingerprints[0], fingerprints[2]]]
+    assert state["ranking_admission_manifest"]["counts"]["reused"] == 1

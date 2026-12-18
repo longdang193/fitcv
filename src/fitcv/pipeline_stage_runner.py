@@ -1487,8 +1487,8 @@ def execute_ranking_stage(
             fresh_scoring_jobs: list[dict[str, Any]] = []
             fresh_ai_score_fingerprints: dict[str, str] = {}
             reused_ai_scores_by_identity: dict[str, dict[str, Any]] = {}
-            ranking_inputs_by_identity: dict[str, dict[str, Any]] = {}
-            prepared: list[tuple[dict[str, Any], str, str]] = []
+            fresh_ranking_inputs: list[dict[str, Any]] = []
+            prepared: list[tuple[dict[str, Any], str, str, dict[str, Any]]] = []
             for shortlisted_job in candidates:
                 check_cancelled("Cancelled during AI scoring preparation")
                 ranking_input = prepare_ranking_job_input(shortlisted_job, profile, profile_evidence_pool, config)
@@ -1504,8 +1504,6 @@ def execute_ranking_stage(
                     "request_fingerprint": "",
                     "ranking_input_diagnostics": {},
                 }
-                if identity_key:
-                    ranking_inputs_by_identity[identity_key] = ranking_input
                 try:
                     fingerprint_record = build_ai_score_input_fingerprint(
                         shortlisted_job,
@@ -1530,23 +1528,23 @@ def execute_ranking_stage(
                         ranking_input_diagnostics_by_identity.get(manifest_identity) or {}
                     ),
                 )
-                prepared.append((shortlisted_job, identity_key, fingerprint))
+                prepared.append((shortlisted_job, identity_key, fingerprint, ranking_input))
 
             # Prepare once: the same ranking_input retains the request snapshot
             # used for the fingerprint and is later supplied to the scorer.
             check_cancelled()
             if ranking_reuse_enabled and prefetch_ranking_reuse is not None:
-                fingerprints = list(dict.fromkeys(fp for _, _, fp in prepared if fp))
+                fingerprints = list(dict.fromkeys(fp for _, identity, fp, _ in prepared if identity and fp))
                 if fingerprints:
                     prefetch_ranking_reuse(fingerprints)
             check_cancelled()
-            for shortlisted_job, identity_key, fingerprint in prepared:
+            for shortlisted_job, identity_key, fingerprint, ranking_input in prepared:
                 check_cancelled()
                 job_url = extract_job_url(shortlisted_job)
                 manifest_identity = identity_key or job_url
                 reused_ai_row = (
                     ranking_ai_score_reuse_index.get(fingerprint)
-                    if ranking_reuse_enabled and fingerprint
+                    if ranking_reuse_enabled and identity_key and fingerprint
                     else None
                 )
                 if reused_ai_row is not None and normalize_score_state(reused_ai_row)["score_status"] != SCORE_STATUS_VALID:
@@ -1580,6 +1578,9 @@ def execute_ranking_stage(
                         )
                     continue
                 fresh_scoring_jobs.append(shortlisted_job)
+                # Reuse needs a stable identity; dispatch only needs the slot
+                # in this fresh wave, even with no key or with skipped cache hits.
+                fresh_ranking_inputs.append(ranking_input)
                 if identity_key:
                     fresh_ai_score_fingerprints[identity_key] = fingerprint
                 if manifest_identity in ranking_admission_rows:
@@ -1599,11 +1600,7 @@ def execute_ranking_stage(
                     ),
                     resolved_route=resolved_route,
                     **({"cancellation_callback": check_cancelled} if cancellation_check is not None else {}),
-                    **(
-                        {"ranking_inputs": ranking_inputs_by_identity}
-                        if ranking_inputs_by_identity
-                        else {}
-                    ),
+                    ranking_inputs=fresh_ranking_inputs,
                 )
                 if fresh_scoring_jobs
                 else []
