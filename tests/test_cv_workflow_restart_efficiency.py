@@ -213,6 +213,7 @@ def test_validator_receives_renderer_language_labels_without_overriding_narrativ
         assert "Research &amp; reporting." in request.prompt
         assert "do not request that those escapes be removed" in request.prompt
         assert "does not allow HTML entities for spacing" in request.prompt
+        assert "an absent optional certificate Focus line is correct" in request.prompt
         return LlmAdapterResponse(adapter="test", runtime_path="test", raw_text='{"verdict":"PASS","corrections":[]}')
 
     result = runtime._invoke_agent(
