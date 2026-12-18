@@ -1415,14 +1415,14 @@ def test_run_cv_workflow_cancels_before_revision_round(tmp_path, monkeypatch) ->
 def test_run_cv_workflow_propagates_cancellation_through_llm_retry_backoff(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import threading
-    import time
     from fitcv.cv_workflow import runtime
+    from fitcv import llm_runtime
     from fitcv.llm_runtime import LlmAdapterError
     from fitcv.runtime_routing import LlmRouting
 
-    cancelled = threading.Event()
+    cancelled = False
     attempts = 0
+    sleep_slices: list[float] = []
 
     def adapter(_request, _route, _api_key):
         nonlocal attempts
@@ -1430,7 +1430,7 @@ def test_run_cv_workflow_propagates_cancellation_through_llm_retry_backoff(
         raise LlmAdapterError("adapter_timeout", "timed out", retryable=True)
 
     def check_cancelled() -> None:
-        if cancelled.is_set():
+        if cancelled:
             raise _WorkflowCancelled("cancelled in llm retry")
 
     route = LlmRouting(
@@ -1451,24 +1451,30 @@ def test_run_cv_workflow_propagates_cancellation_through_llm_retry_backoff(
         }
     }
 
-    timer = threading.Timer(0.05, cancelled.set)
-    timer.start()
-    started = time.monotonic()
-    try:
-        with pytest.raises(_WorkflowCancelled, match="cancelled in llm retry"):
-            runtime.run_cv_workflow(
-                job={"job_id": "cancel-llm-1", "title": "Analyst", "description": "Build reports."},
-                profile={},
-                config=config,
-                artifact_dir=tmp_path,
-                adapter=adapter,
-                cancellation_callback=check_cancelled,
-            )
-    finally:
-        timer.cancel()
+    real_backoff = llm_runtime._sleep_with_cancellation
+
+    def cancel_during_first_sleep(seconds: float) -> None:
+        nonlocal cancelled
+        assert attempts == 1
+        sleep_slices.append(seconds)
+        cancelled = True
+
+    def controlled_backoff(seconds, cancellation_callback):
+        real_backoff(seconds, cancellation_callback, sleep_fn=cancel_during_first_sleep)
+
+    monkeypatch.setattr(llm_runtime, "_sleep_with_cancellation", controlled_backoff)
+    with pytest.raises(_WorkflowCancelled, match="cancelled in llm retry"):
+        runtime.run_cv_workflow(
+            job={"job_id": "cancel-llm-1", "title": "Analyst", "description": "Build reports."},
+            profile={},
+            config=config,
+            artifact_dir=tmp_path,
+            adapter=adapter,
+            cancellation_callback=check_cancelled,
+        )
 
     assert attempts == 1
-    assert (time.monotonic() - started) < 1.0
+    assert len(sleep_slices) == 1 and 0 < sleep_slices[0] < 5
     assert not (tmp_path / "workflow.json").exists()
 
 

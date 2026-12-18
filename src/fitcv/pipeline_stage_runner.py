@@ -1339,24 +1339,32 @@ def _ranking_backfill_plan(
     # The configured prefix remains the normal budget and sets the fill target.
     # Admit a single small replacement wave: at most 10% rounded up, capped at three.
     target = min(initial_count, final_top_n)
-    valid = sum(normalize_score_state(row)["score_status"] == SCORE_STATUS_VALID for row in initial_scores)
+    scored = [(row, normalize_score_state(row)) for row in initial_scores]
+    valid = sum(state["score_status"] == SCORE_STATUS_VALID for _, state in scored)
     if valid >= target:
         return 0, "target_covered"
-    fresh_valid = sum(
-        normalize_score_state(row)["score_status"] == SCORE_STATUS_VALID
-        and row.get("ai_score_reuse_status") != "reused_exact_match"
-        for row in initial_scores
-    )
+    fresh = [(row, state) for row, state in scored if row.get("ai_score_reuse_status") != "reused_exact_match"]
+    fresh_valid = sum(state["score_status"] == SCORE_STATUS_VALID for _, state in fresh)
+
+    def is_candidate_failure(state: Mapping[str, Any]) -> bool:
+        return state["score_status"] == SCORE_STATUS_INVALID or state["failure_code"] in {
+            "input_budget_exceeded", "mandatory_input_incomplete",
+        }
+
+    # Exact hits do not prove current provider health. With one fresh attempt, admit
+    # at most one replacement only when that failure was specific to the candidate.
+    # An unconfirmed timeout, rate limit, missing credentials or unknown failure is
+    # not a reason to spend the reserve.
     if fresh_valid == 0 or fresh_valid * 2 < fresh_attempts:
+        if fresh_attempts == 1 and valid > 0 and len(fresh) == 1 and is_candidate_failure(fresh[0][1]):
+            return 1, "replacement_requested"
         return 0, "initial_scoring_unhealthy"
-    recoverable = 0
-    for row in initial_scores:
-        status = normalize_score_state(row)
-        if status["score_status"] == SCORE_STATUS_INVALID or (
-            status["score_status"] != SCORE_STATUS_VALID
-            and (row.get("retry_eligible") or status["failure_code"] == "input_budget_exceeded")
-        ):
-            recoverable += 1
+    recoverable = sum(
+        is_candidate_failure(state) or (
+            state["score_status"] != SCORE_STATUS_VALID and row.get("retry_eligible")
+        )
+        for row, state in fresh
+    )
     if not recoverable:
         return 0, "no_replaceable_score_failures"
     return min(target - valid, recoverable, (initial_count + 9) // 10, 3), "replacement_requested"

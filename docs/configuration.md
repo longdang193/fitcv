@@ -395,10 +395,13 @@ Examples:
   (or a job-specific request budget rejection) leave the configured final list short, ranking
   can score one additional wave of already-admitted jobs in shortlist order. That wave is
   bounded by the shortfall, the number of replaceable failures, 10% of the initial prefix
-  rounded up, and three jobs total. It is not admitted unless at least half the initial fresh
-  attempts produced valid scores and at least one fresh score succeeded; reused scores do not
-  mask an outage. Valid replacement scores use the same AI ordering and exact reuse rules.
-  The ranking admission manifest records the wave and why it was attempted or skipped.
+  rounded up, and three jobs total. Normally, at least half the initial fresh attempts must
+  produce valid scores. If exact hits supply the other valid scores and the only fresh
+  attempt fails on that candidate's score or input, at most one replacement is allowed;
+  an unconfirmed provider failure does not qualify. Bundled shortlist and scoring caps are
+  both 50, so there is no replacement pool with those caps. Valid replacement scores use
+  the same AI ordering and exact reuse rules. The admission manifest records the wave and
+  why it was attempted or skipped.
 - cv-analysis-runtime-contract: one local analysis job is submitted per executor task; concurrency caps simultaneous jobs, output order is preserved, and no provider request pacing applies
 - cv-generation-runtime-contract: one generation job is submitted per executor task; concurrency caps simultaneous jobs and returned artifacts preserve input order
 

@@ -126,3 +126,43 @@ def test_zero_prefix_is_not_scored(monkeypatch):
     calls, state = _stage(monkeypatch, initial=0, target=4)
     assert calls == []
     assert state["ranked"] == []
+
+
+
+def _valid_exact_hits(count):
+    return {str(i): {"ai_score": 0.1, "score_status": "valid"} for i in range(count)}
+
+
+@pytest.mark.parametrize("failure", [
+    _INVALID,
+    {"ai_score": None, "score_status": "unscored", "failure_code": "input_budget_exceeded"},
+])
+def test_one_candidate_specific_failure_with_nine_exact_hits_allows_one_backfill(monkeypatch, failure):
+    calls, state = _stage(monkeypatch, initial=10, total=13, overrides={9: failure}, reuse=_valid_exact_hits(9))
+    assert calls == [[9], [10]]
+    assert len(state["ranked"]) == 10
+    assert state["ranking_admission_manifest"]["backfill"] == {"budget": 1, "outcome": "attempted"}
+
+
+@pytest.mark.parametrize("failure", [
+    _TEMPORARY,
+    {"ai_score": None, "score_status": "unscored", "failure_code": "provider_failure", "retry_eligible": True},
+    _HARD,
+])
+def test_nine_hits_do_not_mask_unconfirmed_provider_timeout_rate_limit_or_credentials(monkeypatch, failure):
+    calls, state = _stage(monkeypatch, initial=10, total=13, overrides={9: failure}, reuse=_valid_exact_hits(9))
+    assert calls == [[9]]
+    assert state["ranking_admission_manifest"]["backfill"]["outcome"] == "initial_scoring_unhealthy"
+
+
+def test_two_fresh_candidate_failures_not_treated_as_isolated(monkeypatch):
+    calls, state = _stage(monkeypatch, initial=10, total=13, overrides={8: _INVALID, 9: _INVALID}, reuse=_valid_exact_hits(8))
+    assert calls == [[8, 9]]
+    assert state["ranking_admission_manifest"]["backfill"]["outcome"] == "initial_scoring_unhealthy"
+
+
+def test_equal_bundled_caps_have_no_reserve_even_after_a_replaceable_failure(monkeypatch):
+    calls, state = _stage(monkeypatch, initial=50, total=50, target=50, overrides={8: _INVALID})
+    assert calls == [list(range(50))]
+    assert len(state["ranked"]) == 49
+    assert state["ranking_admission_manifest"]["backfill"] == {"budget": 1, "outcome": "no_remaining_candidates"}
