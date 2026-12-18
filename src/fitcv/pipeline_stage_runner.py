@@ -32,7 +32,11 @@ from fitcv.config import (
     resolve_shortlist_shadow_enabled,
     resolve_shortlist_strategy,
 )
-from fitcv.ai_score import build_ranking_input_diagnostics, build_ranking_job_input
+from fitcv.ai_score import (
+    build_ranking_input_diagnostics,
+    build_ranking_job_input,
+    ranking_candidate_facts_fingerprint,
+)
 from fitcv.evidence import (
     _assess_requirement_support,
     _cv_analysis_policy_settings,
@@ -86,28 +90,22 @@ def _annotate_ranking_evidence_from_shortlist_coverage(
 ) -> list[dict[str, Any]]:
     """Carry current Stage 5 assessments onto the matching evidence sent to Ranking."""
     state_to_status = {"S": "supported", "P": "partial", "U": "unverified", "E": "unsupported"}
-    states = list((coverage or {}).get("states") or [])
-    compound_children = {
-        str(state.get("occurrence_id") or ""): state
-        for state in (coverage or {}).get("compound_diagnostics") or []
-        if isinstance(state, Mapping)
-    }
     by_evidence_id: dict[str, dict[str, dict[str, Any]]] = {}
-    visited = set()
-    for state in states:
-        if not isinstance(state, Mapping):
-            continue
-        state_id = str(state.get("occurrence_id") or "")
-        if state_id in visited:
-            continue
-        visited.add(state_id)
-        # Compound clauses keep their aggregate status but only the
-        # applicable leaf rows carry an assessment onto Ranking evidence.
-        states.extend(
-            compound_children[child_id]
-            for child_id in state.get("satisfying_child_ids") or []
-            if child_id in compound_children
+    # Older coverage does not contain scoped findings. Use its independent
+    # assessments, but never substitute unscoped compound diagnostics.
+    states = (
+        leaf
+        for state in (coverage or {}).get("states") or []
+        if isinstance(state, Mapping)
+        for leaf in (
+            state.get("scoped_evidence_findings") or []
+            if state.get("compound_operator") or "satisfying_child_ids" in state
+            else (state,)
         )
+        if isinstance(leaf, Mapping)
+    )
+    severity = {"S": 0, "P": 1, "U": 2, "E": 3}
+    for state in states:
         occurrence_id = str(state.get("occurrence_id") or "").strip()
         requirement = str(state.get("source_wording") or state.get("requirement") or "").strip()
         if not occurrence_id or not requirement:
@@ -129,13 +127,30 @@ def _annotate_ranking_evidence_from_shortlist_coverage(
                 "qualifier_failure": bool(finding.get("qualifier_failure")),
                 "unmet_qualifiers": list(finding.get("unmet_qualifiers") or []),
             }
-            by_evidence_id.setdefault(evidence_id, {})[occurrence_id] = assessment
+            item_assessments = by_evidence_id.setdefault(evidence_id, {})
+            previous = item_assessments.get(occurrence_id)
+            if previous is not None:
+                # A shared leaf can belong to multiple scopes. Keep the more
+                # conservative verdict and don't discard either scope's caveats.
+                for flag in ("contradiction", "qualifier_failure"):
+                    assessment[flag] |= previous[flag]
+                assessment["unmet_qualifiers"] = list(dict.fromkeys(
+                    [*previous["unmet_qualifiers"], *assessment["unmet_qualifiers"]]
+                ))
+                state_code = max(previous["coverage_state"], state_code, key=severity.__getitem__)
+                assessment["coverage_state"] = state_code
+                assessment["qualifier_status"] = (
+                    "contradicted" if assessment["contradiction"] else state_to_status[state_code]
+                )
+            item_assessments[occurrence_id] = assessment
+    if not by_evidence_id:
+        return evidence
     annotated: list[dict[str, Any]] = []
     for item in evidence:
-        projected = dict(item)
-        evidence_id = str(projected.get("evidence_id") or "").strip()
+        evidence_id = str(item.get("evidence_id") or "").strip()
         assessments = by_evidence_id.get(evidence_id)
         if assessments:
+            projected = dict(item)
             projected["requirement_assessments"] = {
                 **(
                     dict(projected.get("requirement_assessments"))
@@ -144,7 +159,9 @@ def _annotate_ranking_evidence_from_shortlist_coverage(
                 ),
                 **assessments,
             }
-        annotated.append(projected)
+            annotated.append(projected)
+        else:
+            annotated.append(item)
     return annotated
 
 
@@ -153,13 +170,18 @@ def prepare_ranking_job_input(
     profile: dict[str, Any],
     profile_evidence_pool: list[dict[str, Any]],
     config: dict[str, Any],
+    *,
+    candidate_facts_fingerprint: str | None = None,
 ) -> dict[str, Any]:
     """Annotate the projected pool, then let the ranking input builder select once."""
     coverage = job.get("coverage") or job.get("coverage_summary")
     evidence = _annotate_ranking_evidence_from_shortlist_coverage(
         profile_evidence_pool, coverage if isinstance(coverage, Mapping) else None
     )
-    return build_ranking_job_input(job, {**profile, "_projected_evidence_pool": evidence}, config)
+    return build_ranking_job_input(
+        job, {**profile, "_projected_evidence_pool": evidence}, config,
+        candidate_facts_fingerprint=candidate_facts_fingerprint,
+    )
 
 
 def _stage5_evidence_payload(
@@ -205,7 +227,7 @@ def _shortlist_assessment_policy(config: Mapping[str, Any]) -> tuple[dict[str, A
     else:
         policy_fingerprint = compile_semantic_policy(settings)["policy_fingerprint"]
     return {
-        "assessment_version": "per_evidence_v9",
+        "assessment_version": "per_evidence_v10",
         "strategy": resolve_retrieval_strategy(settings),
         "top_k": 3,
         "experience_evidence_mode": resolve_experience_evidence_mode(settings),
@@ -1552,6 +1574,7 @@ def execute_ranking_stage(
             profile if profile_for_projection is None else profile_for_projection
         )
         profile_evidence_pool = list(evidence_projection.get("items") or [])
+        candidate_facts_fingerprint = ranking_candidate_facts_fingerprint(profile) if initial_candidates else None
         retrieval_metadata = dict(state.get("shortlist_diagnostics") or {})
         ranking_input_diagnostics_by_identity: dict[str, dict[str, Any]] = {}
         ranking_admission_rows: dict[int, dict[str, Any]] = {}
@@ -1567,7 +1590,10 @@ def execute_ranking_stage(
             prepared: list[tuple[int, dict[str, Any], str, str, dict[str, Any]]] = []
             for position, shortlisted_job in candidates:
                 check_cancelled("Cancelled during AI scoring preparation")
-                ranking_input = prepare_ranking_job_input(shortlisted_job, profile, profile_evidence_pool, config)
+                ranking_input = prepare_ranking_job_input(
+                    shortlisted_job, profile, profile_evidence_pool, config,
+                    candidate_facts_fingerprint=candidate_facts_fingerprint,
+                )
                 identity_key = primary_job_identity_key(shortlisted_job)
                 manifest_identity = identity_key or extract_job_url(shortlisted_job)
                 manifest_row = ranking_admission_rows[position] = {

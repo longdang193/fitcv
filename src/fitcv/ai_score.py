@@ -1011,10 +1011,19 @@ def build_scoring_prompt(
 # ── response parsing ──────────────────────────────────────────────────────────
 
 
+def ranking_candidate_facts_fingerprint(profile: dict[str, Any]) -> str:
+    """Fingerprint the run-level candidate facts, not the per-job evidence pool."""
+    return _stable_json_fingerprint({
+        key: value for key, value in profile.items() if not str(key).startswith("_")
+    })
+
+
 def build_ranking_job_input(
     job: dict[str, Any],
     profile: dict[str, Any],
     config: dict[str, Any] | None = None,
+    *,
+    candidate_facts_fingerprint: str | None = None,
 ) -> dict[str, Any]:
     """Build bounded ranking-only input; retrieval projection stays separate."""
     policy = _semantic_policy(config)
@@ -1577,11 +1586,7 @@ def build_ranking_job_input(
                 )
                 if key in job
             }),
-            "candidate_facts_complete": _stable_json_fingerprint({
-                key: value
-                for key, value in profile.items()
-                if not str(key).startswith("_")
-            }),
+            "candidate_facts_complete": candidate_facts_fingerprint or ranking_candidate_facts_fingerprint(profile),
         },
         "omitted_counts": {
             "candidate_skills": max(0, len(all_candidate_skills) - len(candidate_skills)),

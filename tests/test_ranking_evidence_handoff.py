@@ -4,7 +4,7 @@ import pytest
 
 from fitcv import ai_score, evidence, pipeline_stage_runner
 from fitcv.contracts import build_requirement_occurrences
-from fitcv.shortlist_selection import assess_requirement_occurrences
+from fitcv.shortlist_selection import assess_requirement_occurrences, build_coverage_summary
 
 
 def test_clause_proof_remains_supported_without_transferring_the_verdict():
@@ -65,18 +65,24 @@ def test_shared_duration_requires_explicit_scope(text, qualified):
 
 def test_ranking_only_receives_item_findings_from_the_satisfying_compound_branches():
     rows = [{"evidence_id": "matched"}, {"evidence_id": "alternative"}]
+    supported_leaf = {
+        "occurrence_id": "child-s", "source_wording": "Python", "category": "required",
+        "evidence_findings": [{"evidence_id": "matched", "state": "S"}],
+    }
     coverage = {
-        "states": [{"occurrence_id": "parent", "satisfying_child_ids": ["child-s"]}],
+        "states": [{"occurrence_id": "parent", "satisfying_child_ids": ["child-s"],
+                    "scoped_evidence_findings": [supported_leaf]}],
         "compound_diagnostics": [
-            {"occurrence_id": "child-s", "source_wording": "Python", "category": "required",
-             "evidence_findings": [{"evidence_id": "matched", "state": "S"}]},
+            supported_leaf,
             {"occurrence_id": "child-e", "source_wording": "R", "category": "required",
              "evidence_findings": [{"evidence_id": "alternative", "state": "E", "contradiction": True}]},
         ],
     }
     annotated = pipeline_stage_runner._annotate_ranking_evidence_from_shortlist_coverage(rows, coverage)
     assert annotated[0]["requirement_assessments"]["child-s"]["coverage_state"] == "S"
-    assert "requirement_assessments" not in annotated[1]
+    assert annotated[1] is rows[1]
+    coverage["states"][0].pop("scoped_evidence_findings")
+    assert pipeline_stage_runner._annotate_ranking_evidence_from_shortlist_coverage(rows, coverage) is rows
 
 
 def test_authoritative_independent_conflict_is_retained():
@@ -149,3 +155,59 @@ def test_mandatory_conflict_still_precedes_lexical_evidence_when_no_proof_exists
         max_characters=100, character_cost=lambda _: 100,
     )
     assert [item["evidence_id"] for item in selected] == ["conflict"]
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_ranking_does_not_promote_leaf_proof_that_fails_the_parent_duration(nested):
+    def clause(value, **attrs):
+        return {
+            "clause_id": value, "occurrence_id": value, "value": value,
+            "clause_type": "required_skill", "required": True, "source_grounding": "verified",
+            "source_spans": [{"source_field": "description", "text": value}], **attrs,
+        }
+
+    job = {
+        "title": "Engineer", "job_url": "https://example.test/qualified",
+        "mandatory_clauses": [
+            clause("3 years of Python or SQL", compound_operator="OR",
+                   child_occurrence_ids=["Python", "SQL"],
+                   qualifiers={"duration": {"months": 36, "comparator": "gte"}}),
+            clause("Python", compound_child=True),
+            clause("SQL", compound_child=True),
+        ],
+    }
+    if nested:
+        job["mandatory_clauses"][0]["child_occurrence_ids"][0] = "Python or R"
+        job["mandatory_clauses"].extend([
+            clause("Python or R", compound_operator="OR", compound_child=True,
+                   child_occurrence_ids=["Python", "R"]),
+            clause("R", compound_child=True),
+        ])
+    partial = {"evidence_id": "short", "occurrence_id": "Python", "duration_months": 6,
+               "support_status": "supported", "reviewed": True}
+    matched = {"evidence_id": "enough", "occurrence_id": "SQL", "duration_months": 48,
+               "support_status": "supported", "reviewed": True}
+    pool = [
+        {"evidence_id": "short", "text": "Used Python for six months."},
+        {"evidence_id": "enough", "text": "Used SQL for four years."},
+    ]
+    def coverage(rows):
+        return build_coverage_summary(assess_requirement_occurrences(build_requirement_occurrences(job), rows))
+
+    short_coverage = coverage([partial])
+    assert short_coverage["states"][0]["state"] == "P"
+    diagnostic = next(row for row in short_coverage["compound_diagnostics"] if row["occurrence_id"] == "Python")
+    assert diagnostic["state"] == "S"
+
+    ranked = pipeline_stage_runner.prepare_ranking_job_input({**job, "coverage": short_coverage}, {}, pool, {})
+    python = next(row for row in ranked["candidate_evidence"] if row["evidence_id"] == "short")
+    assessment = next(row for row in python["requirement_assessments"] if row["requirement"] == "Python")
+    assert assessment["coverage_state"] == "P"
+    assert "duration" in assessment["unmet_qualifiers"]
+
+    supported = coverage([partial, matched])
+    assert supported["states"][0]["state"] == "S"
+    annotated = pipeline_stage_runner._annotate_ranking_evidence_from_shortlist_coverage(pool, supported)
+    assert "requirement_assessments" not in annotated[0]
+    assert annotated[1]["requirement_assessments"]["SQL"]["coverage_state"] == "S"
+    assert all("requirement_assessments" not in row for row in pool)
