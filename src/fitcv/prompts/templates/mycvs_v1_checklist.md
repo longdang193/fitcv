@@ -78,6 +78,7 @@ Each project should communicate WHY → WHAT/HOW → PROOF → VALUE. Begin with
 - Use genuine verified GitHub/portfolio and certificate URLs when available; otherwise use plain text.
 - Use configured language-display labels (for example, Fluent, Intermediate, Native) only when supported by recorded proficiency; never infer or change proficiency during formatting.
 - Do not use tables, images, layout hacks, unnecessary HTML, HTML entities for spacing, enclosing code fences, audit metadata, or commentary in the CV artifact.
+- Safe renderer escapes for literal punctuation are not layout entities. Compare rendered visible text when checking those characters against the source.
 - Remove all illustrative placeholders, empty fields, redundant context, and unavailable details.
 
 ## 9. Final holistic review

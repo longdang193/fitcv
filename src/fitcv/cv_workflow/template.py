@@ -254,6 +254,10 @@ class CvSourceCatalog:
     def section_policy(self) -> dict[str, Any]:
         return {"record_minimums": self.selection_minimums(), "disabled_sections": sorted(self.disabled)}
 
+    def rendered_language_labels(self, profile: Mapping[str, Any]) -> list[str]:
+        """Return the exact policy-owned labels rendered into the language block."""
+        return [] if "languages" in self.disabled else _languages(profile)
+
     def applicable_headings(self, required: list[str]) -> list[str]:
         record_headings = {spec[2] for spec in _SOURCE_SECTIONS.values()}
         required_records = [spec[2] for section, spec in _SOURCE_SECTIONS.items() if self.minimum(section)]
@@ -432,7 +436,7 @@ def render_cv_template(
         )
         if items and "skills" not in catalog.disabled
     ]
-    langs = _languages(profile) if "languages" not in catalog.disabled else []
+    langs = catalog.rendered_language_labels(profile)
     if "skills" in catalog.disabled:
         section("Languages", [", ".join(langs)] if langs else [])
     else:

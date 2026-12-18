@@ -198,8 +198,12 @@ def _invoke_agent(
         instructions = "Return only one JSON object conforming to the Response JSON schema."
     elif structured:
         if prompt_id == _STRUCTURED_VALIDATOR_PROMPT:
-            source_catalog = source_catalog if source_catalog is not None else CvSourceCatalog(values["candidate_profile"], config)
-            values["section_policy"] = json.dumps(source_catalog.section_policy())
+            profile = values["candidate_profile"]
+            source_catalog = source_catalog if source_catalog is not None else CvSourceCatalog(profile, config)
+            values["section_policy"] = json.dumps({
+                **source_catalog.section_policy(),
+                "rendered_language_labels": source_catalog.rendered_language_labels(profile),
+            }, ensure_ascii=False)
         instructions = "Return only a JSON object with verdict, corrections, and warnings."
     else:
         instructions = "Return only the requested Markdown artifact."
