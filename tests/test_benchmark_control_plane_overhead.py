@@ -310,3 +310,15 @@ def test_cli_preserves_existing_schema_and_adds_extended_sections(
         assert existing_write_key in report["storage_writes"]
     for new_write_key in ("sparse_snapshot_densities", "schema_statements"):
         assert new_write_key in report["storage_writes"]
+
+
+def test_ranking_preparation_benchmark_measures_real_fingerprints_and_cache_hits(tmp_path, monkeypatch):
+    bench = _load_benchmark_module()
+    sqlite_store = _configure_temp_db(tmp_path, monkeypatch)
+    result = bench._benchmark_ranking_reuse_preparation(sqlite_store, unique_count=4, warmups=0, iterations=1)
+
+    assert set(result) == {"fresh", "resumed", "ranking_only"}
+    for metrics in result.values():
+        assert metrics["collected_fingerprints"] == metrics["matched_entries"] == 4
+        assert metrics["ranking_fingerprint_evidence_ms"]["p50"] > 0
+    assert result["resumed"]["snapshot_fingerprints"] == 2

@@ -716,8 +716,11 @@ def _benchmark_ranking_reuse_preparation(
     iterations: int,
 ) -> dict[str, Any]:
     """Measure production ranking fingerprint collection and indexed lookup."""
+    from fitcv.ai_score import build_ai_score_input_fingerprint
     from fitcv.evidence import build_evidence_projection
-    from fitcv.pipeline import _IndexedRankingReuseMapping, _collect_ranking_reuse_fingerprints
+    from fitcv.pipeline import _IndexedRankingReuseMapping
+    from fitcv.pipeline_stage_runner import prepare_ranking_job_input
+    from fitcv.runtime_routing import LlmRouting
 
     candidate_identity = "bench-cand-1"
     config_fingerprint = "bench-cfg-1"
@@ -764,23 +767,25 @@ def _benchmark_ranking_reuse_preparation(
         }
         for idx in range(unique_count)
     ]
+    # Use the same per-job preparation and exact request fingerprint as the
+    # ranking stage. The synthetic route is fingerprinted but never invoked.
+    route = LlmRouting("openai_compatible", "https://benchmark.invalid/v1", "responses", "benchmark", 1.0)
+    candidate_summary = "Benchmark candidate: senior data engineer with Python, SQL, and production pipeline experience."
+    evidence_pool = list(evidence_projection.get("items") or [])
     fingerprint_samples: list[float] = []
     fingerprints: list[str] = []
     for sample_index in range(warmups + iterations):
         started = time.perf_counter()
-        collected = _collect_ranking_reuse_fingerprints(
-            shortlist=shortlist,
-            candidate_summary="Benchmark candidate: senior data engineer with Python, SQL, and production pipeline experience.",
-            profile=profile,
-            config=config,
-            evidence_projection=evidence_projection,
-            resolved_route=None,
-        )
+        prepared_inputs = [prepare_ranking_job_input(job, profile, evidence_pool, config) for job in shortlist]
+        fingerprints = list(dict.fromkeys(
+            build_ai_score_input_fingerprint(
+                job, candidate_summary, [], config, ranking_input=prepared, resolved_route=route,
+            )["fingerprint"]
+            for job, prepared in zip(shortlist, prepared_inputs, strict=True)
+        ))
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         if sample_index >= warmups:
             fingerprint_samples.append(elapsed_ms)
-        fingerprints = collected
-    fingerprints = list(dict.fromkeys(fingerprints))
     sqlite_store.store_reusable_stage_entries(
         [
             {
@@ -880,7 +885,7 @@ def _benchmark_ranking_reuse_preparation(
                 "p95": round(_percentile([float(sample["ranking_preparation_plus_lookup_total_ms"]) for sample in samples], 0.95), 3),
                 "max": round(max(float(sample["ranking_preparation_plus_lookup_total_ms"]) for sample in samples), 3),
             },
-            "production_boundary": "fitcv.pipeline._collect_ranking_reuse_fingerprints then fitcv.pipeline._IndexedRankingReuseMapping.prefetch",
+            "production_boundary": "prepare_ranking_job_input and build_ai_score_input_fingerprint, then _IndexedRankingReuseMapping.prefetch",
             "pipeline_start_stage": start_stage,
             "unique_input_fingerprints": unique_count,
             "ranking_shortlist_jobs": len(shortlist),
