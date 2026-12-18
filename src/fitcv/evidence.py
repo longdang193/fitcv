@@ -1898,6 +1898,12 @@ def select_ranking_evidence(
         item_coverage_pairs.append(tuple(pair_weights_for_item))
         item_coverage_gains.append(initial_gain)
 
+    def reviewed_priority(pairs: frozenset[tuple[str, str]]) -> tuple[int, int]:
+        # A collection of local conflicts must not displace proof of a mandatory
+        # clause. Keep conflicts ahead of lexical-only evidence once proof fits.
+        supports = sum(kind == "support" for _, kind in pairs)
+        return -supports, -(len(pairs) - supports)
+
     budget = None if max_characters is None else max(0, int(max_characters))
     eligible = [
         idx for idx, cost in enumerate(item_character_costs)
@@ -1908,7 +1914,7 @@ def select_ranking_evidence(
     first_idx = min(
         eligible,
         key=lambda idx: (
-            -len(item_reviewed_pairs[idx]),
+            *reviewed_priority(item_reviewed_pairs[idx]),
             -len(list((scored[idx].get("channel_coverage") or {}).get("required") or [])),
             -len(list((scored[idx].get("channel_coverage") or {}).get("technology") or [])),
             -float(scored[idx].get("score") or 0.0),
@@ -1958,7 +1964,7 @@ def select_ranking_evidence(
                         max_overlaps[rem_idx] = overlap
 
         best_pos = 0
-        best_key: tuple[int, float, str] | None = None
+        best_key: tuple[int, int, float, str] | None = None
         for pos, rem_idx in enumerate(remaining):
             if budget is not None and selected_characters + item_character_costs[rem_idx] > budget:
                 continue
@@ -1975,7 +1981,7 @@ def select_ranking_evidence(
                 + item_residual_scores[rem_idx]
             )
             candidate_key = (
-                -len(item_reviewed_pairs[rem_idx] - covered_reviewed),
+                *reviewed_priority(item_reviewed_pairs[rem_idx] - covered_reviewed),
                 -total_gain,
                 item_evidence_ids[rem_idx],
             )

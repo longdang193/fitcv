@@ -93,3 +93,59 @@ def test_authoritative_independent_conflict_is_retained():
                  if state["occurrence_id"] == occurrence.occurrence_id)
     assert state["state"] == "S"
     assert state["contradiction"]
+
+
+def _mandatory_evidence(evidence_id, kind, requirement_ids):
+    return {
+        "evidence_id": evidence_id,
+        "text": "SQL Python",
+        "requirement_assessments": {
+            requirement_id: {
+                "category": "required",
+                "coverage_state": "S" if kind == "support" else "E",
+                "contradiction": kind == "conflict",
+            }
+            for requirement_id in requirement_ids
+        },
+    }
+
+
+@pytest.mark.parametrize(("budget", "expected"), [
+    (100, ["proof"]),
+    (200, ["proof", "conflict"]),
+])
+def test_mandatory_support_precedes_more_conflicts_within_request_budget(budget, expected):
+    pool = [
+        _mandatory_evidence("conflict", "conflict", ["req-1", "req-2", "req-3"]),
+        _mandatory_evidence("proof", "support", ["req-1"]),
+        {"evidence_id": "lexical", "text": "Python SQL"},
+    ]
+    selected = evidence.select_ranking_evidence(
+        pool, {"required_skills": ["Python", "SQL"]},
+        max_characters=budget, character_cost=lambda _: 100,
+    )
+    assert [item["evidence_id"] for item in selected] == expected
+
+
+def test_greedy_packing_keeps_new_mandatory_support_ahead_of_conflicts():
+    pool = [
+        _mandatory_evidence("seed", "support", ["req-1", "req-2"]),
+        _mandatory_evidence("conflict", "conflict", ["req-3", "req-4", "req-5"]),
+        _mandatory_evidence("proof", "support", ["req-3"]),
+    ]
+    selected = evidence.select_ranking_evidence(
+        pool, {}, max_characters=200, character_cost=lambda _: 100,
+    )
+    assert [item["evidence_id"] for item in selected] == ["seed", "proof"]
+
+
+def test_mandatory_conflict_still_precedes_lexical_evidence_when_no_proof_exists():
+    pool = [
+        _mandatory_evidence("conflict", "conflict", ["req-1"]),
+        {"evidence_id": "lexical", "text": "Python SQL Airflow"},
+    ]
+    selected = evidence.select_ranking_evidence(
+        pool, {"required_skills": ["Python", "SQL", "Airflow"]},
+        max_characters=100, character_cost=lambda _: 100,
+    )
+    assert [item["evidence_id"] for item in selected] == ["conflict"]
