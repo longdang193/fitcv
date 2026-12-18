@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import shutil
+import subprocess
+
 import pytest
 from pydantic import ValidationError
 
+from fitcv.cv_workflow.checks import check_template_markdown
 from fitcv.cv_workflow.template import CvTemplateContent, render_cv_template
 
 
@@ -190,3 +194,51 @@ def test_profile_languages_are_ordered_by_template_not_source() -> None:
         },
     )
     assert "**Languages:** English (fluent), German (intermediate), Vietnamese (native), French (B2), Spanish (A2)" in result
+
+
+@pytest.mark.parametrize(("text", "escaped"), [
+    ("# Education", r"\# Education"),
+    ("## Education", r"\#\# Education"),
+    ("### Education", r"\#\#\# Education"),
+    ("######", r"\#\#\#\#\#\#"),
+    ("-", r"\-"),
+    ("---", r"\-\-\-"),
+    ("- More", r"\- More"),
+    ("1. More", r"1\. More"),
+    ("3) More", r"3\) More"),
+    ("> More", "&gt; More"),
+])
+def test_composer_bullets_are_plain_text(text: str, escaped: str) -> None:
+    content = CvTemplateContent.model_validate({
+        "summary": "Analyst.",
+        "experience": [{"title": "Analyst", "bullets": [text]}],
+        "projects": [{"name": "Dashboard", "bullets": [text]}],
+    })
+    output = render_cv_template(content, {"name": "Avery"})
+    assert output.splitlines().count(f"- {escaped}") == 2
+    assert check_template_markdown(output) == []
+
+
+@pytest.mark.parametrize("text", ["### Education", "## Education", "---", "- More", "1. More", "> More"])
+def test_template_check_rejects_unescaped_nested_blocks(text: str) -> None:
+    output = f"# Avery\n\n## Summary\n\nAnalyst.\n\n## Experience\n\n**Analyst**\n\n- {text}\n"
+    assert check_template_markdown(output) == ["mycvs_unexpected_markup"]
+
+
+@pytest.mark.render_acceptance
+@pytest.mark.skipif(shutil.which("pandoc") is None, reason="requires Pandoc")
+def test_pandoc_renders_nested_block_markers_as_literal_bullet_text() -> None:
+    content = CvTemplateContent.model_validate({
+        "summary": "Analyst with C# experience.",
+        "experience": [{"title": "Analyst", "bullets": ["### Education", "---", "1. More"]}],
+    })
+    output = render_cv_template(content, {"name": "Avery"})
+    rendered = subprocess.run(
+        ["pandoc", "--from=markdown+definition_lists+raw_html", "--to=html5"],
+        input=output, text=True, capture_output=True, check=True, timeout=30,
+    ).stdout
+    assert "<h3" not in rendered and "<hr" not in rendered and "<ol" not in rendered
+    assert "<li>### Education</li>" in rendered
+    assert "<li>---</li>" in rendered
+    assert "<li>1. More</li>" in rendered
+    assert "Analyst with C# experience." in rendered

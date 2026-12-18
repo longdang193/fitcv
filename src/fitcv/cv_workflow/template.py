@@ -10,7 +10,7 @@ from urllib.parse import quote, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-TEMPLATE_CONTRACT_VERSION = "mycvs-structured-v1.1"
+TEMPLATE_CONTRACT_VERSION = "mycvs-structured-v1.2"
 
 RequiredText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
@@ -72,7 +72,7 @@ class CvTemplateContent(_Content):
 
 
 _INLINE_MARKUP = re.compile(r"([\\`*_[\]~|])")
-_BLOCK_MARKUP = re.compile(r"^(?:[#:\-+](?=\s)|-(?=-{2,})|\d+[.)](?=\s))")
+_BLOCK_MARKUP = re.compile(r"^(?:#+(?=\s|$)|-{3,}|[:\-+](?=\s|$)|[0-9]+[.)](?=\s|$))")
 _PROFILE_URL_HOST = re.compile(r"^(?:[\w-]+\.)+[\w-]+(?=[:/?#]|$)", re.UNICODE)
 _EMAIL = re.compile(r"[^\s<>()\[\]@,;:/]+@[^\s<>()\[\]@,;:/]+")
 
@@ -84,7 +84,7 @@ def _line(value: Any) -> str:
 def _plain(value: Any) -> str:
     # Content is text, never an escape hatch for headings, links or raw HTML.
     text = _INLINE_MARKUP.sub(r"\\\1", html.escape(_line(value), quote=False))
-    return _BLOCK_MARKUP.sub(lambda match: match[0][:-1] + "\\" + match[0][-1], text)
+    return _BLOCK_MARKUP.sub(lambda match: re.sub(r"([^0-9])", r"\\\1", match[0]), text)
 
 
 def _items(values: Sequence[str], limit: int | None = None) -> list[str]:

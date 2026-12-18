@@ -48,6 +48,11 @@ def check_markdown(markdown: str, required_sections: list[str] | None = None) ->
 
 
 _MYCVS_HEADINGS = ("Summary", "Education", "Experience", "Projects", "Certificates", "Skills")
+# The template owns the outer list. Its bullets must start with text, not another Markdown block.
+_NESTED_BULLET_BLOCK = re.compile(
+    r"^\s*- +(?:#{1,6}(?=\s|$)|[-+*](?=\s|$)|[0-9]+[.)](?=\s|$)"
+    r"|(?:-(?: *-){2,}|\*(?: *\*){2,}|_(?: *_){2,})(?=\s*$)|>|: +|```|~~~|<!--)"
+)
 
 
 def check_template_markdown(markdown: str, required_sections: list[str] | None = None) -> list[str]:
@@ -64,7 +69,10 @@ def check_template_markdown(markdown: str, required_sections: list[str] | None =
     names = [name for _, name in headings]
     if names != [name for name in _MYCVS_HEADINGS if name in names]:
         errors.append("mycvs_invalid_section_order_or_duplicate")
-    if any(re.match(r"^\s*(?:#{3,}\s|\|.*\||```|~~~|<!--)", line) for line in lines):
+    if any(
+        re.match(r"^\s*(?:#{3,}\s|\|.*\||```|~~~|<!--)", line) or _NESTED_BULLET_BLOCK.match(line)
+        for line in lines
+    ):
         errors.append("mycvs_unexpected_markup")
     for pos, (start, name) in enumerate(headings):
         if name != "Summary":
