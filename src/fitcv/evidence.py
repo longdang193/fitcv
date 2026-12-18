@@ -41,7 +41,8 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from types import MappingProxyType
+from typing import Any, Callable, Mapping
 
 from fitcv.candidate import (
     converge_candidate_profile_for_runtime,
@@ -175,7 +176,7 @@ _CANDIDATE_EMBEDDING_CACHE_MAX = 512
 _SEMANTIC_RUNTIME_EMBEDDING_CACHE_MAX = 512
 _CANDIDATE_EMBEDDING_CACHE: OrderedDict[str, "_CachedEvidenceEmbedding"] = OrderedDict()
 _CANDIDATE_EMBEDDING_CACHE_LOCK = threading.Lock()
-_INFLIGHT_EMBEDDINGS: dict[str, Future[dict[str, Any]]] = {}
+_INFLIGHT_EMBEDDINGS: dict[str, Future["_EvidenceEmbeddingOutcome"]] = {}
 _INFLIGHT_EMBEDDINGS_LOCK = threading.Lock()
 _STOPWORDS = {
     "a",
@@ -1163,6 +1164,12 @@ class _CachedEvidenceEmbedding:
 
 
 @dataclass(frozen=True, slots=True)
+class _EvidenceEmbeddingOutcome:
+    vector: tuple[float, ...] | None
+    metadata: Mapping[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
 class _EvidenceEmbeddingRequest:
     key: str
     prepared_text: str
@@ -1254,7 +1261,7 @@ def _embed_text_cached(
             rejections.move_to_end(cache_key)
         _increment_semantic_count(runtime_state, "semantic_input_rejection_count")
         diagnostics = runtime_state.setdefault("semantic_input_diagnostics", [])
-        diagnostics.append(dict(rejected.get("input_diagnostics") or {}))
+        diagnostics.append(copy.deepcopy(rejected.get("input_diagnostics") or {}))
         del diagnostics[:-20]
         return []
     if run_state.get("semantic_backend_failed"):
@@ -1278,7 +1285,14 @@ def _embed_text_cached(
             }
             with shortlist_embedding_activity(request_config):
                 embedding_result = generate_embedding_with_metadata(request.prepared_text, request_config, model_name=model_name)
-            in_flight.set_result(dict(embedding_result))
+            diagnostics = dict(embedding_result)
+            vector = validate_embedding_vector(
+                diagnostics.pop("embedding", None), expected_dimension=request.expected_dimension,
+            )
+            outcome = _EvidenceEmbeddingOutcome(
+                tuple(vector) if vector is not None else None, MappingProxyType(diagnostics),
+            )
+            in_flight.set_result(outcome)
         except BaseException as exc:
             in_flight.set_exception(exc)
             raise
@@ -1307,10 +1321,11 @@ def _embed_text_cached(
                 ) + 1
                 return []
             try:
-                embedding_result = in_flight.result(timeout=min(0.1, remaining))
+                outcome = in_flight.result(timeout=min(0.1, remaining))
                 break
             except FutureTimeoutError:
                 continue
+    embedding_result = outcome.metadata
     actual_backend_id = str(embedding_result.get("backend_id") or "")
     runtime_state["semantic_backend_id"] = actual_backend_id
     metadata = {
@@ -1330,12 +1345,9 @@ def _embed_text_cached(
     input_diagnostics = embedding_result.get("input_diagnostics")
     if isinstance(input_diagnostics, dict) and input_diagnostics.get("truncated"):
         diagnostics = runtime_state.setdefault("semantic_input_diagnostics", [])
-        diagnostics.append(dict(input_diagnostics))
+        diagnostics.append(copy.deepcopy(input_diagnostics))
         del diagnostics[:-20]
-    vector = validate_embedding_vector(
-        embedding_result.get("embedding"),
-        expected_dimension=request.expected_dimension,
-    )
+    vector = outcome.vector
     if vector is None:
         failure_scope = str(embedding_result.get("failure_scope") or "item")
         if failure_scope in {"backend", "request"}:
@@ -1358,13 +1370,13 @@ def _embed_text_cached(
         elif failure_scope == "input":
             _increment_semantic_count(runtime_state, "semantic_input_rejection_count")
             input_diagnostics = runtime_state.setdefault("semantic_input_diagnostics", [])
-            input_diagnostics.append(dict(embedding_result.get("input_diagnostics") or {}))
+            input_diagnostics.append(copy.deepcopy(embedding_result.get("input_diagnostics") or {}))
             del input_diagnostics[:-20]
             if embedding_result.get("failure_reason") == "input_exceeds_token_limit":
                 rejections = run_state.setdefault("deterministic_input_rejections", OrderedDict())
                 rejections[cache_key] = {
                     "failure_reason": "input_exceeds_token_limit",
-                    "input_diagnostics": dict(embedding_result.get("input_diagnostics") or {}),
+                    "input_diagnostics": copy.deepcopy(embedding_result.get("input_diagnostics") or {}),
                 }
                 if isinstance(rejections, OrderedDict):
                     rejections.move_to_end(cache_key)
@@ -1381,7 +1393,7 @@ def _embed_text_cached(
     if response_contract == request.contract_fingerprint:
         # Validate once at the provider boundary. Both process-local caches
         # share immutable storage; callers continue to receive their own list.
-        record = _CachedEvidenceEmbedding(tuple(vector), response_contract)
+        record = _CachedEvidenceEmbedding(vector, response_contract)
         _remember_lru(embedding_cache, cache_key, record, _SEMANTIC_RUNTIME_EMBEDDING_CACHE_MAX)
         if cache_namespace == "candidate":
             with _CANDIDATE_EMBEDDING_CACHE_LOCK:

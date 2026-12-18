@@ -4167,3 +4167,75 @@ def test_retrieval_memoizes_prepared_embedding_requests_without_leaking_query_in
     assert contract_inputs == ["sql", "sql"]
     assert runtime["job_embedding_fresh_count"] == 2
     assert runtime["job_embedding_reused_count"] >= 4
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_shared_embedding_validates_once_and_preserves_each_callers_result(monkeypatch, valid):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    started = Event()
+    waiting = Event()
+    release = Event()
+    provider_calls = []
+    validations = []
+    config = {"embedding_backend": "sentence_transformers", "embedding_dimension": 2}
+    contract = evidence_module.build_embedding_contract_fingerprint(config, configured_model="fake")["fingerprint"]
+    validate = evidence_module.validate_embedding_vector
+
+    class ObservedFuture(evidence_module.Future):
+        def result(self, *args, **kwargs):
+            waiting.set()
+            return super().result(*args, **kwargs)
+
+    def fake_provider(text, _config, model_name=None):
+        provider_calls.append(text)
+        started.set()
+        assert release.wait(5)
+        return {
+            "embedding": [1.0, 0.0] if valid else None,
+            "backend_id": "sentence_transformers",
+            "contract_fingerprint": contract,
+            "failure_scope": "input",
+            "failure_reason": "input_exceeds_token_limit",
+            "input_diagnostics": {"removed_summary_sections": ["tools"]},
+        }
+
+    def count_validation(vector, **kwargs):
+        validations.append(vector)
+        return validate(vector, **kwargs)
+
+    monkeypatch.setattr(evidence_module, "Future", ObservedFuture)
+    monkeypatch.setattr(evidence_module, "generate_embedding_with_metadata", fake_provider)
+    monkeypatch.setattr(evidence_module, "validate_embedding_vector", count_validation)
+    states = [evidence_module._semantic_runtime_state(), evidence_module._semantic_runtime_state()]
+
+    def request(state):
+        return evidence_module._embed_text_cached(
+            "shared job", config=config, model_name="fake", runtime_state=state, cache_namespace="job",
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(request, states[0])
+        try:
+            assert started.wait(5)
+            second = pool.submit(request, states[1])
+            assert waiting.wait(5)
+        finally:
+            release.set()
+        first_result, second_result = first.result(timeout=5), second.result(timeout=5)
+
+    assert len(provider_calls) == len(validations) == 1
+    assert first_result == second_result == ([1.0, 0.0] if valid else [])
+    if valid:
+        first_result[0] = 9.0
+        assert second_result == [1.0, 0.0]
+        assert request(states[0]) == [1.0, 0.0]
+    else:
+        for state in states:
+            assert state["semantic_input_rejection_count"] == 1
+            assert state["semantic_input_diagnostics"] == [{"removed_summary_sections": ["tools"]}]
+            assert request(state) == []
+        states[0]["semantic_input_diagnostics"][0]["removed_summary_sections"].append("local")
+        assert states[1]["semantic_input_diagnostics"][0] == {"removed_summary_sections": ["tools"]}
+        assert len(provider_calls) == 1
