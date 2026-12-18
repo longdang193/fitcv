@@ -3183,33 +3183,80 @@ def test_enrich_jobs_with_reuse_uses_one_parallel_scheduler_in_debug_and_normal_
     assert [row["job_url"] for row in fresh] == [job["job_url"] for job in jobs]
 
 
-def test_enrich_heartbeat_counts_settled_rows_before_persistence(monkeypatch) -> None:
+def test_enrich_heartbeat_counts_only_saved_rows(monkeypatch) -> None:
     from threading import Event
 
-    jobs = [{"job_url": f"https://example.com/{i}"} for i in range(2)]
+    jobs = [{"job_url": f"https://example.com/{i}"} for i in range(4)]
     release = Event()
     progress = []
     store = MagicMock()
     store.lookup_reusable_structured_jobs.return_value = {}
 
     def fake_enrich_batch(rows, config, *, on_item_complete, **_kwargs):
-        on_item_complete(rows[0])
+        for row in rows[:3]:
+            on_item_complete(row)
         assert release.wait(10)
-        on_item_complete(rows[1])
+        on_item_complete(rows[3])
         return rows
 
     def heartbeat(payload):
         progress.append(payload)
         if payload["phase"] == "work_progress":
+            assert store.load_run_structured_jobs.call_count == 1
             release.set()
 
     monkeypatch.setenv("FITCV_ENRICH_HEARTBEAT_SECS", "5")
+    monkeypatch.setattr("fitcv.pipeline._ENRICH_PERSISTENCE_BUFFER_SIZE", 2)
     monkeypatch.setattr("fitcv.pipeline.enrich_batch", fake_enrich_batch)
-    _enrich_jobs_with_reuse(jobs, {}, pipeline_store=store, heartbeat_callback=heartbeat)
+    _enrich_jobs_with_reuse(
+        jobs, {}, pipeline_store=store, heartbeat_callback=heartbeat,
+        incremental_save_run_id="run-1",
+    )
 
     assert [(p["phase"], p.get("fresh_jobs_completed")) for p in progress] == [
-        ("work_start", 0), ("work_progress", 1), ("work_done", 2),
+        ("work_start", 0), ("work_progress", 2), ("work_done", 4),
     ]
+
+
+@pytest.mark.parametrize("final_save_succeeds", [True, False])
+def test_enrich_work_done_waits_for_failed_flush_recovery(monkeypatch, final_save_succeeds) -> None:
+    jobs = [{"job_url": "https://example.com/1"}]
+    progress = []
+    store = MagicMock()
+    store.lookup_reusable_structured_jobs.return_value = {}
+    attempted_writes = 0
+
+    def write_run_rows(rows, run_id, config):
+        nonlocal attempted_writes
+        attempted_writes += 1
+        assert [p["phase"] for p in progress] == ["work_start"]
+        if attempted_writes == 1 or not final_save_succeeds:
+            raise OSError("run results could not be saved")
+
+    store.load_run_structured_jobs.side_effect = write_run_rows
+
+    def fake_enrich_batch(rows, config, *, on_item_complete, **_kwargs):
+        on_item_complete(rows[0])
+        return rows
+
+    monkeypatch.setattr("fitcv.pipeline.enrich_batch", fake_enrich_batch)
+
+    def run():
+        return _enrich_jobs_with_reuse(
+            jobs, {}, pipeline_store=store, heartbeat_callback=progress.append,
+            incremental_save_run_id="run-1",
+        )
+
+    if final_save_succeeds:
+        assert len(run()[0]) == 1
+        assert [(p["phase"], p.get("fresh_jobs_completed")) for p in progress] == [
+            ("work_start", 0), ("work_done", 1),
+        ]
+    else:
+        with pytest.raises(OSError, match="run results could not be saved"):
+            run()
+        assert [p["phase"] for p in progress] == ["work_start"]
+    assert attempted_writes == 2
 
 
 def test_enrich_jobs_with_reuse_flushes_completed_rows_in_tens_plus_remainder(
