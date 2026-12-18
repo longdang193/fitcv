@@ -173,3 +173,49 @@ def test_revision_prompt_keeps_body_without_summary_and_omits_contact_and_langua
 
     result = runtime._invoke_agent("cv_workflow.compose.v3", state, config, structured=True, adapter=adapter)
     assert result["education"][0]["source_ref"] == "education-1"
+
+
+@pytest.mark.parametrize(("skills_enabled", "languages_enabled"), [(True, True), (False, True), (True, False)])
+def test_validator_receives_renderer_language_labels_without_overriding_narrative_grounding(
+    monkeypatch, skills_enabled, languages_enabled,
+):
+    from fitcv.cv_workflow.template import CvSourceCatalog, CvTemplateContent, render_cv_template
+    from fitcv.llm_runtime import LlmAdapterResponse
+    from fitcv.runtime_routing import LlmRouting
+
+    route = LlmRouting(
+        provider="openai_compatible", base_url="https://invalid.example/v1",
+        wire_api="responses", model="test-model", timeout_seconds=2.0,
+    )
+    monkeypatch.setattr("fitcv.runtime_routing.resolve_llm_routing", lambda *_a, **_kw: route)
+    monkeypatch.setattr("fitcv.llm_runtime.resolve_llm_api_key", lambda *_a, **_kw: "synthetic-only")
+    config = {"cv": {"renderer": {"strategy": "mycvs_v1"}, "composition": {
+        "skills": {"enabled": skills_enabled}, "languages": {"enabled": languages_enabled},
+    }}}
+    profile = {"name": "Avery", "languages": [
+        {"name": "English", "level": "C1", "proficiency": "Professional working proficiency"},
+        {"name": "German", "level": "B1"},
+    ]}
+    catalog = CvSourceCatalog(profile, config)
+    rendered = render_cv_template(CvTemplateContent(summary="Research & reporting."), profile, catalog=catalog)
+    state = {"candidate_profile": profile, "required_sections": ["Summary"], "cv_markdown": rendered}
+
+    def adapter(request, _route, _key):
+        expected = (
+            '"rendered_language_labels": ["English (fluent)", "German (intermediate)"]'
+            if languages_enabled else '"rendered_language_labels": []'
+        )
+        assert expected in request.prompt
+        assert ("English (fluent), German (intermediate)" in rendered) == languages_enabled
+        assert ("## Languages" in rendered) == (languages_enabled and not skills_enabled)
+        assert "Professional working proficiency" in request.prompt
+        assert "check any language claim in narrative text" in request.prompt
+        assert "Research &amp; reporting." in request.prompt
+        assert "do not request that those escapes be removed" in request.prompt
+        assert "does not allow HTML entities for spacing" in request.prompt
+        return LlmAdapterResponse(adapter="test", runtime_path="test", raw_text='{"verdict":"PASS","corrections":[]}')
+
+    result = runtime._invoke_agent(
+        "cv_workflow.validate.v2", state, config, structured=True, source_catalog=catalog, adapter=adapter,
+    )
+    assert result["verdict"] == "PASS"
