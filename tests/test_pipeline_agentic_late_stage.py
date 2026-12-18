@@ -375,11 +375,14 @@ def test_cv_generation_fingerprint_tracks_resolved_cleaned_description_language(
     }
     config = _minimal_config()
 
+    prepared = generation_module.prepare_cv_generation_fingerprint_contract(config)
     german = build_cv_generation_input_fingerprint(analysis_record, config)
+    assert german == build_cv_generation_input_fingerprint(analysis_record, config, prepared_contract=prepared)
     analysis_record["job_snapshot"]["description_cleaned"] = (
         "The role has experience requirements and reporting responsibilities."
     )
     english = build_cv_generation_input_fingerprint(analysis_record, config)
+    assert english == build_cv_generation_input_fingerprint(analysis_record, config, prepared_contract=prepared)
 
     assert german["payload"]["resolved_language"] == "de"
     assert english["payload"]["resolved_language"] == "en"
@@ -4393,7 +4396,25 @@ def test_direct_cv_generation_restores_canonical_handoff_evidence_and_clauses() 
                     "state": "contradicted",
                     "contradicting_evidence_ids": [generic_eid],
                 },
-            ]
+                {
+                    "occurrence_id": "req-duration",
+                    "source_wording": "Three years of SQL or Python",
+                    "compound_operator": "OR",
+                    "satisfying_child_ids": ["req-sql"],
+                    "scoped_evidence_findings": [{
+                        "occurrence_id": "req-sql",
+                        "source_wording": "SQL",
+                        "evidence_findings": [{
+                            "evidence_id": clause_eid, "state": "P", "contradiction": True,
+                            "unmet_qualifiers": ["duration"],
+                        }],
+                    }],
+                },
+            ],
+            "compound_diagnostics": [{
+                "occurrence_id": "unused-alternative",
+                "evidence_findings": [{"evidence_id": "not-in-profile", "contradiction": True}],
+            }],
         },
         "stage5_evidence": [
             {
@@ -4430,7 +4451,28 @@ def test_direct_cv_generation_restores_canonical_handoff_evidence_and_clauses() 
     assert summary["handoff_restored_evidence_ids"] == [clause_eid]
     assert summary["selected_evidence_ids"] == [generic_eid, clause_eid]
     assert summary["selected_evidence_count"] == 2
-    assert summary["ranking_conflicting_evidence_ids"] == [generic_eid]
+    assert summary["ranking_conflicting_evidence_ids"] == [generic_eid, clause_eid]
+    assert summary["ranking_evidence_qualifier_gaps"] == [{
+        "evidence_id": clause_eid,
+        "occurrence_id": "req-sql",
+        "requirement": "SQL",
+        "parent_requirement": "Three years of SQL or Python",
+        "unmet_qualifiers": ["duration"],
+        "contradiction": True,
+    }]
+
+    # Validate canonical handoff references before any optional provider work.
+    import copy
+
+    broken = copy.deepcopy(job)
+    broken["clause_coverage"]["states"][2]["scoped_evidence_findings"][0]["evidence_findings"][0]["evidence_id"] = "missing-profile-evidence"
+    with patch("fitcv.pipeline.retrieve_evidence_bundle") as retrieve:
+        ready, failures = _build_direct_cv_generation_inputs(
+            [broken], profile, _minimal_config(), evidence_projection=projection
+        )
+    retrieve.assert_not_called()
+    assert not ready
+    assert [failure["code"] for failure in failures] == ["ranking_handoff_evidence_unattributable"]
 
 
 def test_adapt_cv_workflow_result_maps_insufficient_evidence_and_preserves_other_jobs() -> None:
@@ -5054,6 +5096,13 @@ def test_run_pipeline_cv_preparation_and_generation_overlap_and_first_result(
     first_result_persisted = threading.Event()
     timeline: list[str] = []
     timeline_lock = threading.Lock()
+    prepared_contracts = []
+
+    def prepare_contract(config):
+        prepared_contracts.append(config)
+        return generation_module.prepare_cv_generation_fingerprint_contract(config)
+
+    monkeypatch.setattr("fitcv.pipeline.prepare_cv_generation_fingerprint_contract", prepare_contract)
 
     def _retrieve_evidence(_profile: dict[str, Any], job_ctx: dict[str, Any], *_args: Any, **_kwargs: Any) -> dict[str, Any]:
         url = str(job_ctx.get("job_url") or "")
@@ -5103,6 +5152,7 @@ def test_run_pipeline_cv_preparation_and_generation_overlap_and_first_result(
             checkpoint_payload=checkpoint_payload,
         )
 
+    assert len(prepared_contracts) == 1
     assert first_result_persisted.is_set()
     assert stored_urls[0] == job_1_url
     assert set(stored_urls) == {job["job_url"] for job in ranked_jobs}

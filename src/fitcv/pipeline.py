@@ -77,10 +77,12 @@ from fitcv.agentic_cv_generation import (
     CV_DIAGNOSTIC_SCHEMA_VERSION,
     SKILL_PROVENANCE_VERSION,
     build_cv_generation_input_fingerprint,
+    prepare_cv_generation_fingerprint_contract,
     hitl_review_reason_for_case as _hitl_review_reason_for_agentic_case,
     transition_cv_generation_persistence_failed,
 )
 from fitcv.cv_workflow import run_cv_workflow
+from fitcv.shortlist_selection import iter_scoped_evidence_states
 from fitcv.cv_workflow.runtime import _has_usable_cv_content
 from fitcv.cv_generator import (
     build_markdown_render_proof_identity,
@@ -3291,10 +3293,11 @@ def _extract_canonical_handoff_evidence_ids(
     job: Mapping[str, Any],
     ranking_handoff: Mapping[str, Any],
     validated_handoff: Mapping[str, Any],
-) -> tuple[list[str], set[str]]:
+) -> tuple[list[str], set[str], list[dict[str, Any]]]:
     ordered: list[str] = []
     seen: set[str] = set()
     conflicts: set[str] = set()
+    qualifier_gaps: list[dict[str, Any]] = []
 
     def _add(value: Any) -> None:
         token = str(value or "").strip()
@@ -3329,7 +3332,29 @@ def _extract_canonical_handoff_evidence_ids(
                         _add(eid)
                         if key == "contradicting_evidence_ids" and (token := str(eid or "").strip()):
                             conflicts.add(token)
-    return ordered, conflicts
+        for root, leaf in iter_scoped_evidence_states(clause_cov):
+            for finding in leaf.get("evidence_findings") or []:
+                if not isinstance(finding, Mapping):
+                    continue
+                evidence_id = str(finding.get("evidence_id") or "").strip()
+                if not evidence_id:
+                    continue
+                contradiction = bool(finding.get("contradiction"))
+                unmet = list(finding.get("unmet_qualifiers") or [])
+                if not (contradiction or finding.get("qualifier_failure") or unmet):
+                    continue
+                _add(evidence_id)
+                if contradiction:
+                    conflicts.add(evidence_id)
+                qualifier_gaps.append({
+                    "evidence_id": evidence_id,
+                    "occurrence_id": str(leaf.get("occurrence_id") or ""),
+                    "requirement": str(leaf.get("source_wording") or leaf.get("requirement") or ""),
+                    **({"parent_requirement": str(root.get("source_wording") or "")} if root is not leaf else {}),
+                    "unmet_qualifiers": unmet,
+                    "contradiction": contradiction,
+                })
+    return ordered, conflicts, qualifier_gaps
 
 
 def _build_single_direct_cv_generation_input(
@@ -3465,6 +3490,11 @@ def _build_single_direct_cv_generation_input(
         ranking_handoff = None
 
     try:
+        canonical_handoff_evidence_ids, conflict_ids, qualifier_gaps = _extract_canonical_handoff_evidence_ids(
+            job, ranking_handoff or {}, validated_handoff
+        )
+        if not all(eid in profile_evidence_by_id for eid in canonical_handoff_evidence_ids):
+            raise ValueError("ranking_handoff_evidence_unattributable")
         try:
             evidence_bundle = retrieve_evidence_bundle(
                 converged_profile,
@@ -3511,14 +3541,9 @@ def _build_single_direct_cv_generation_input(
         }
         if len(selected_evidence_ids) != len(selected_evidence) or not selected_evidence_ids.issubset(profile_evidence_ids):
             raise ValueError("selected_evidence_unattributable")
-        canonical_handoff_evidence_ids, conflict_ids = _extract_canonical_handoff_evidence_ids(
-            job, ranking_handoff or {}, validated_handoff
-        )
-        if any(eid not in profile_evidence_ids for eid in canonical_handoff_evidence_ids):
-            raise ValueError("ranking_handoff_evidence_unattributable")
         handoff_restored_evidence_ids: list[str] = []
         for eid in canonical_handoff_evidence_ids:
-            if eid not in selected_evidence_ids and eid in profile_evidence_by_id:
+            if eid not in selected_evidence_ids:
                 selected_evidence.append(deepcopy(profile_evidence_by_id[eid]))
                 selected_evidence_ids.add(eid)
                 handoff_restored_evidence_ids.append(eid)
@@ -3536,6 +3561,8 @@ def _build_single_direct_cv_generation_input(
         selection_summary["ranking_conflicting_evidence_ids"] = [
             eid for eid in final_ids if eid in conflict_ids
         ]
+    if qualifier_gaps:
+        selection_summary["ranking_evidence_qualifier_gaps"] = qualifier_gaps
     clause_coverage = (
         dict(job.get("clause_coverage"))
         if isinstance(job.get("clause_coverage"), Mapping)
@@ -3633,6 +3660,7 @@ def _build_single_direct_cv_generation_input(
             "clause_coverage": clause_coverage,
             "qualifiers": qualifiers,
             "gap_summary": gap_summary,
+            **({"ranking_evidence_qualifier_gaps": qualifier_gaps} if qualifier_gaps else {}),
             "ranking_handoff_fingerprint": str((ranking_handoff or {}).get("handoff_fingerprint") or ""),
         }
     )
@@ -5977,6 +6005,16 @@ def run_pipeline(
             enabled_sections=enabled_cv_sections,
         )
         cv_generation_reuse_enabled = cv_reuse_context.enabled
+        # The worker pool shares one run-level fingerprint contract. A failed
+        # snapshot disables reuse fingerprints, not CV generation itself.
+        cv_generation_fingerprint_contract = None
+        if total_candidates:
+            try:
+                cv_generation_fingerprint_contract = prepare_cv_generation_fingerprint_contract(config)
+            except PipelineCancelled:
+                raise
+            except Exception:
+                logger.warning("Unable to prepare CV reuse fingerprint contract; generation will continue")
         cv_generation_candidate_identity = cv_reuse_context.candidate_identity
         cv_generation_config_fingerprint = cv_reuse_context.config_fingerprint
         cv_generation_policy_fingerprint = cv_reuse_context.policy_fingerprint
@@ -6570,13 +6608,16 @@ def run_pipeline(
                 }
             reuse_fingerprint = ""
             try:
-                try:
-                    fingerprint_record = build_cv_generation_input_fingerprint(analysis_record, config)
-                    reuse_fingerprint = str(fingerprint_record.get("fingerprint") or "").strip()
-                except PipelineCancelled:
-                    raise
-                except Exception:
-                    reuse_fingerprint = ""
+                if cv_generation_fingerprint_contract is not None:
+                    try:
+                        fingerprint_record = build_cv_generation_input_fingerprint(
+                            analysis_record, config, prepared_contract=cv_generation_fingerprint_contract,
+                        )
+                        reuse_fingerprint = str(fingerprint_record.get("fingerprint") or "").strip()
+                    except PipelineCancelled:
+                        raise
+                    except Exception:
+                        reuse_fingerprint = ""
                 prepared = _prepare_cv_generation_work_item(
                     generation_index=input_index,
                     analysis_record=analysis_record,

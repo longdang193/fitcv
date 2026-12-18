@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 from collections import defaultdict
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Iterator, Mapping
 
 from fitcv.contracts import (
     SHORTLIST_REQUIREMENT_CONTRACT_VERSION,
@@ -1186,6 +1186,22 @@ def assess_requirement_occurrences(
             row["scoped_evidence_findings"] = selected_leaf_findings(result)
         output.append(row)
     return output
+
+
+def iter_scoped_evidence_states(
+    coverage: Mapping[str, Any] | None,
+) -> Iterator[tuple[Mapping[str, Any], Mapping[str, Any]]]:
+    """Yield the top-level requirement and applicable item assessment state."""
+    for root in (coverage or {}).get("states") or []:
+        if not isinstance(root, Mapping):
+            continue
+        if root.get("compound_operator") or "satisfying_child_ids" in root:
+            # Historical display diagnostics cannot establish inherited qualifiers.
+            for leaf in root.get("scoped_evidence_findings") or []:
+                if isinstance(leaf, Mapping):
+                    yield root, leaf
+        else:
+            yield root, root
 
 
 def build_evidence_manifest(
