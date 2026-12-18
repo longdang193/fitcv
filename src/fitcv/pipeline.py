@@ -4971,24 +4971,33 @@ def build_ranking_features(
 
     features: list[dict[str, Any]] = []
     for ai_row in ai_scores:
-        sl_row = next(
-            (
-                shortlist_index[identity_key]
-                for identity_key in job_identity_index_keys(ai_row)
-                if identity_key in shortlist_index
-            ),
-            None,
-        )
-        if sl_row is None and not any(
-            key.startswith(("run:", "fp:")) for key in job_identity_keys(ai_row)
-        ):
-            url_key = next(
-                (key for key in job_identity_keys(ai_row) if key.startswith("url:")),
+        position = ai_row.get("_ranking_shortlist_position")
+        if type(position) is int:
+            if not 0 <= position < len(shortlist):
+                continue
+            sl_row = shortlist[position]
+            if not primary_job_identity_key(sl_row):
+                continue  # No durable identity for ranking/handoff; keep the run-local score.
+            ai_row = {key: value for key, value in ai_row.items() if key != "_ranking_shortlist_position"}
+        else:
+            sl_row = next(
+                (
+                    shortlist_index[identity_key]
+                    for identity_key in job_identity_index_keys(ai_row)
+                    if identity_key in shortlist_index
+                ),
                 None,
             )
-            matching_rows = shortlist_by_url.get(url_key or "", [])
-            if len(matching_rows) == 1:
-                sl_row = matching_rows[0]
+            if sl_row is None and not any(
+                key.startswith(("run:", "fp:")) for key in job_identity_keys(ai_row)
+            ):
+                url_key = next(
+                    (key for key in job_identity_keys(ai_row) if key.startswith("url:")),
+                    None,
+                )
+                matching_rows = shortlist_by_url.get(url_key or "", [])
+                if len(matching_rows) == 1:
+                    sl_row = matching_rows[0]
         if sl_row is None:
             continue  # not in shortlist — skip
 

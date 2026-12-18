@@ -175,3 +175,86 @@ def test_identityless_score_dispatches_its_prepared_request_after_cache_hits(mon
     assert "old input must not be sent" not in dispatched[0][1]
     assert prefetched == [[fingerprints[0], fingerprints[2]]]
     assert state["ranking_admission_manifest"]["counts"]["reused"] == 1
+
+
+def test_identityless_jobs_keep_distinct_scores_and_admission_outcomes(monkeypatch):
+    known = _jobs(1)[0]
+    jobs = [
+        {"title": "Anonymous SQL analyst", "required_skills": ["SQL"]},
+        known,
+        {"title": "Anonymous Python engineer", "required_skills": ["Python"]},
+    ]
+    reuse, fingerprints, prefetched = {}, [], []
+
+    def fingerprint(job, *args, **kwargs):
+        record = ai_score.build_ai_score_input_fingerprint(job, *args, **kwargs)
+        fingerprints.append(record["fingerprint"])
+        if job is known:
+            reuse[record["fingerprint"]] = {"ai_score": 0.6, "score_status": "valid"}
+        return record
+
+    def score_job(*, job, **_kwargs):
+        if job is jobs[0]:
+            return {"job_url": "", "ai_score": None, "score_status": "unscored", "failure_code": "timeout"}
+        assert job is jobs[2]
+        return {"job_url": "", "ai_score": 0.79, "score_status": "valid"}
+
+    monkeypatch.setattr(ai_score, "score_job", score_job)
+    state = {}
+    scores, _ = _stage(
+        jobs=jobs, state=state, score=ai_score.run_ai_scoring,
+        fingerprint=fingerprint, prefetch=prefetched.append, reuse=reuse,
+    )
+    assert [row["ai_score"] for row in scores] == [None, 0.6, 0.79]
+    assert [row.get("ai_score_input_fingerprint") for row in scores] == [None, fingerprints[1], None]
+    assert prefetched == [[fingerprints[1]]]
+    assert all("_ranking_shortlist_position" not in row for row in scores)
+    manifest = state["ranking_admission_manifest"]
+    assert [
+        (row["shortlist_position"], row["identity"], row["score_execution"], row.get("failure_code"))
+        for row in manifest["rows"]
+    ] == [
+        (0, "", "failed", "timeout"),
+        (1, "run:job-0", "reused", None),
+        (2, "", "fresh", None),
+    ]
+
+
+def test_duplicate_identity_does_not_replace_prepared_score_metadata(monkeypatch):
+    jobs = _jobs(2)
+    jobs[1]["run_job_id"] = jobs[0]["run_job_id"]
+    fingerprints = []
+
+    def fingerprint(job, *args, **kwargs):
+        record = ai_score.build_ai_score_input_fingerprint(job, *args, **kwargs)
+        fingerprints.append(record["fingerprint"])
+        return record
+
+    def score_job(*, job, **_kwargs):
+        return {"job_url": job["job_url"], "ai_score": 0.21 if job is jobs[0] else 0.79, "score_status": "valid"}
+
+    monkeypatch.setattr(ai_score, "score_job", score_job)
+    state = {}
+    scores, _ = _stage(jobs=jobs, state=state, score=ai_score.run_ai_scoring, fingerprint=fingerprint)
+    assert [row["ai_score"] for row in scores] == [0.21, 0.79]
+    assert [row["raw_job_fingerprint"] for row in scores] == [job["raw_job_fingerprint"] for job in jobs]
+    assert [row["ai_score_input_fingerprint"] for row in scores] == fingerprints
+    assert [row["request_fingerprint"] for row in state["ranking_admission_manifest"]["rows"]] == fingerprints
+
+
+def test_incomplete_custom_batch_never_guesses_anonymous_score_positions():
+    known = _jobs(1)[0]
+    jobs = [{"title": "Anonymous SQL"}, known, {"title": "Anonymous Python"}]
+    state = {}
+
+    def incomplete_score(_jobs, *_args, **_kwargs):
+        return [
+            {"job_url": known["job_url"], "ai_score": 0.6, "score_status": "valid"},
+            {"job_url": "", "ai_score": 0.79, "score_status": "valid"},
+        ]
+
+    scores, _ = _stage(jobs=jobs, state=state, score=incomplete_score)
+    assert [(row["job_url"], row["ai_score"]) for row in scores] == [(known["job_url"], 0.6)]
+    assert [row.get("failure_code") for row in state["ranking_admission_manifest"]["rows"]] == [
+        "score_result_unmatched", None, "score_result_unmatched",
+    ]
