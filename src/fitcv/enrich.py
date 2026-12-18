@@ -271,7 +271,6 @@ class EnrichContractFingerprintPayload(TypedDict):
     contract_version: str
     prompt_id: str
     prompt_version: str
-    template_path: str
     effective_prompt_sha256: str
     provider: str
     model: str
@@ -289,7 +288,7 @@ class EnrichContractFingerprintResult(TypedDict):
 RAW_JOB_FINGERPRINT_VERSION = "raw_job_fingerprint_v2"
 ENRICH_RESPONSE_SCHEMA_VERSION = "enrichment_output_v2"
 ENRICH_SKILL_POSTPROCESSING_VERSION = "canonical_skill_entities_v3"
-ENRICH_CONTRACT_VERSION = "enrich_contract_v3"
+ENRICH_CONTRACT_VERSION = "enrich_contract_v4"
 FRESH_ENRICHMENT_STATUS = "fresh_enrichment"
 REUSED_CACHED_ENRICHMENT_STATUS = "reused_cached_enrichment"
 ENRICHMENT_FALLBACK_STATUS = "enrichment_fallback"
@@ -1363,7 +1362,8 @@ def _attach_mandatory_clause_spans(
 
 
 _COMPOUND_CONNECTOR_GAP = re.compile(
-    r"[\s,;()\[\]{}]*(?:(and|und|or|oder)[\s,;()\[\]{}]*)?", re.IGNORECASE,
+    r"[\s,;()\[\]{}]*(?:(and|und|sowie|as\s+well\s+as|(?<=\s)&(?=\s)|or|oder)[\s,;()\[\]{}]*)?",
+    re.IGNORECASE,
 )
 
 
@@ -1386,7 +1386,7 @@ def _source_compound_operator(source: str, spans: list[tuple[int, int]]) -> str 
             if operator is not None or separator.strip() != ",":
                 return None
             continue
-        found = "AND" if connector.casefold() in {"and", "und"} else "OR"
+        found = "OR" if connector.casefold() in {"or", "oder"} else "AND"
         if operator is not None and found != operator:
             return None
         operator = found
@@ -1713,7 +1713,12 @@ _EXTRACTION_SCHEMA = """\
 
 _MANDATORY_GROUP_GROUNDING_INSTRUCTIONS = (
     "Preserve explicit AND/OR groups in mandatory_clauses using one quoted parent "
-    "and quoted child records. Do not copy grouped children into the flat required lists. "
+    "and quoted child records. Each child source_text must be a distinct, contiguous, "
+    "non-overlapping substring of the parent's source_text, excluding the connector. "
+    "For \"Bachelor's or Master's degree in engineering\", quote \"Bachelor's\" and "
+    "\"Master's degree in engineering\"; put expanded wording in value, not source_text. "
+    "Keep shared conditions in the parent when they apply to every child. "
+    "Do not split examples into extra requirements or copy grouped children into the flat required lists. "
     "Supply qualifiers only where the source quote supports them."
 )
 
@@ -1877,7 +1882,7 @@ def build_enrich_contract_fingerprint(
         "contract_version": ENRICH_CONTRACT_VERSION,
         "prompt_id": prompt_provenance["prompt_id"],
         "prompt_version": prompt_provenance["prompt_version"],
-        "template_path": prompt_provenance["template_path"],
+        # Prompt provenance retains the path; reuse follows content, not the checkout.
         "effective_prompt_sha256": prompt_provenance["effective_prompt_sha256"],
         "provider": getattr(route, "provider", prompt_provenance["provider"]),
         "model": getattr(route, "model", prompt_provenance["model"]),
