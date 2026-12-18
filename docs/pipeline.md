@@ -425,8 +425,15 @@ coverage before the existing evidence tie-breakers. An absent category is not
 counted, while an unresolved clause within an active category stays in its
 denominator. Pareto fronts remain mask-local diagnostics, not globally
 comparable ranks. Confirmed Screening eligibility failures cannot be rescued
-by coverage; unknowns and evidence-derived duty gaps are not hard gates. The
-complete admission ledger preserves `capacity_exceeded`, rank, policy identity,
+by coverage; unknowns and evidence-derived duty gaps are not hard gates.
+Extraction confidence is tracked separately from fit. An enrichment fallback,
+missing core clauses, or a recognizable requirement bullet absent from the
+structured clauses lowers admission confidence without rewriting the profile
+match or dropping a genuinely short posting. When no plausible uncertain
+posting is already inside the scoring prefix, one with at least two raw
+profile-skill matches can use an existing slot without displacing a clean
+posting with full or partial core support. The top slot, Screening gates, and
+existing shortlist and AI budgets are unchanged. The complete admission ledger preserves `capacity_exceeded`, rank, policy identity,
 and raw-hit presence so capacity exclusion is distinguishable from a retrieval
 miss.
 

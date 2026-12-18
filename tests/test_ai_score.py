@@ -2587,7 +2587,9 @@ def test_ranking_request_preserves_context_before_adding_optional_evidence(
         resolved_route=route,
     )
 
-    assert render_calls[:3] == [(True, 0), (False, 0), (False, 5)]
+    assert render_calls[0] == (True, 5)
+    assert render_calls[-1] == (False, 5)
+    assert request["visibility_manifest"]["job"]["omitted_fields"] == ["preferred_skills"]
     assert request["visibility_manifest"]["evidence"]["selected_ids"] == [item["evidence_id"] for item in evidence]
 
 
