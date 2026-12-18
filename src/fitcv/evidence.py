@@ -1044,9 +1044,18 @@ def build_cv_analysis_input_fingerprint(
     }
 
 
-def _semantic_runtime_state() -> dict[str, Any]:
+def snapshot_evidence_embedding_cache(runtime_state: Mapping[str, Any] | None) -> Mapping[str, Any]:
+    """Take a bounded, read-only snapshot of successful embeddings, not failure state."""
+    cache = (runtime_state or {}).get("embedding_cache")
+    return MappingProxyType(dict(cache) if isinstance(cache, Mapping) else {})
+
+
+def _semantic_runtime_state(
+    *, inherited_embedding_cache: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     return {
         "embedding_cache": OrderedDict(),
+        "_inherited_embedding_cache": inherited_embedding_cache,
         "deterministic_input_rejections": OrderedDict(),
         "semantic_backend_id": None,
         "semantic_backend_metadata": {},
@@ -1243,11 +1252,15 @@ def _embed_text_cached(
     cached = _compatible_evidence_embedding(embedding_cache.get(cache_key), request)
     if cached is not None:
         embedding_cache.move_to_end(cache_key)
-    elif cache_namespace == "candidate":
-        with _CANDIDATE_EMBEDDING_CACHE_LOCK:
-            cached = _compatible_evidence_embedding(_CANDIDATE_EMBEDDING_CACHE.get(cache_key), request)
-            if cached is not None:
-                _CANDIDATE_EMBEDDING_CACHE.move_to_end(cache_key)
+    else:
+        inherited = run_state.get("_inherited_embedding_cache")
+        if inherited is not None:
+            cached = _compatible_evidence_embedding(inherited.get(cache_key), request)
+        if cached is None and cache_namespace == "candidate":
+            with _CANDIDATE_EMBEDDING_CACHE_LOCK:
+                cached = _compatible_evidence_embedding(_CANDIDATE_EMBEDDING_CACHE.get(cache_key), request)
+                if cached is not None:
+                    _CANDIDATE_EMBEDDING_CACHE.move_to_end(cache_key)
         if cached is not None:
             _remember_lru(embedding_cache, cache_key, cached, _SEMANTIC_RUNTIME_EMBEDDING_CACHE_MAX)
     if cached is not None:

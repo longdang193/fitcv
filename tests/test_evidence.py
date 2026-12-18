@@ -4239,3 +4239,54 @@ def test_shared_embedding_validates_once_and_preserves_each_callers_result(monke
         states[0]["semantic_input_diagnostics"][0]["removed_summary_sections"].append("local")
         assert states[1]["semantic_input_diagnostics"][0] == {"removed_summary_sections": ["tools"]}
         assert len(provider_calls) == 1
+
+
+def test_cv_embedding_snapshot_reuses_jobs_but_not_old_contracts_or_breaker(monkeypatch):
+    cfg = {"evidence_retrieval": {"semantic_alignment": {
+        "enabled": True, "embedding_backend": "sentence_transformers",
+        "embedding_dimension": 1, "model": "fake", "query_instruction": "original",
+    }}}
+    calls = []
+
+    def embed(text, config, model_name=None):
+        calls.append(text)
+        return {
+            "embedding": [1.0], "backend_id": "sentence_transformers",
+            "contract_fingerprint": evidence_module.build_embedding_contract_fingerprint(
+                config, configured_model=model_name,
+            )["fingerprint"],
+        }
+
+    monkeypatch.setattr(evidence_module, "generate_embedding_with_metadata", embed)
+
+    def get(state, config=cfg, text="SQL requirements"):
+        return evidence_module._embed_text_cached(
+            text, config=config, model_name="fake", runtime_state=state, cache_namespace="job",
+        )
+
+    shortlist_runtime = evidence_module._semantic_runtime_state()
+    assert get(shortlist_runtime) == [1.0]
+    shortlist_runtime["semantic_backend_failed"] = True
+    snapshot = evidence_module.snapshot_evidence_embedding_cache(shortlist_runtime)
+    shortlist_runtime["embedding_cache"].clear()
+    assert len(snapshot) == 1
+    with pytest.raises(TypeError):
+        snapshot["forbidden"] = None
+
+    for _ in range(2):
+        cv_runtime = evidence_module._semantic_runtime_state(inherited_embedding_cache=snapshot)
+        output = get(cv_runtime)
+        assert output == [1.0]
+        output[0] = 100.0
+        assert cv_runtime["job_embedding_reused_count"] == 1
+        assert not cv_runtime["semantic_backend_failed"]
+    assert len(calls) == 1
+
+    changed = {"evidence_retrieval": {"semantic_alignment": {
+        **cfg["evidence_retrieval"]["semantic_alignment"], "query_instruction": "changed",
+    }}}
+    cv_runtime = evidence_module._semantic_runtime_state(inherited_embedding_cache=snapshot)
+    assert get(cv_runtime, changed) == [1.0]
+    assert get(cv_runtime, cfg, text="fresh query") == [1.0]
+    assert len(calls) == 3
+    assert len(snapshot) == 1
