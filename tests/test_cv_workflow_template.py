@@ -173,3 +173,20 @@ def test_escapes_text_and_uses_only_unambiguous_safe_profile_links() -> None:
     assert "[A (B)](https://example.test/a%28b%29)" in result
     assert "[example.test](https://example.test)" in result
     assert "**Languages:** German\n" in result
+
+
+def test_profile_languages_are_ordered_by_template_not_source() -> None:
+    result = render_cv_template(
+        CvTemplateContent(summary="Data analyst."),
+        {
+            "name": "Alex Example",
+            "languages": [
+                {"id": "vi", "name": "Vietnamese", "level": "Native"},
+                {"id": "fr", "name": "French", "level": "B2"},
+                {"id": "en-GB", "name": "English", "level": "Fluent"},
+                {"id": "es", "name": "Spanish", "level": "A2"},
+                {"id": "de", "name": "German", "level": "Intermediate"},
+            ],
+        },
+    )
+    assert "**Languages:** English (fluent), German (intermediate), Vietnamese (native), French (B2), Spanish (A2)" in result

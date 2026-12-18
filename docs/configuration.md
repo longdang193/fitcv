@@ -502,7 +502,7 @@ the non-secret routing overlay.
   artifacts remain readable, and direct legacy callers preserve Europass when the
   renderer setting is absent.
 - With `mycvs_v1`, Stage 7 asks the Composer for structured, job-specific
-  content. The `mycvs-structured-v1` template writes the downloadable Markdown
+  content. The `mycvs-structured-v1.1` template writes the downloadable Markdown
   in code rather than asking the model to reproduce the layout. The heading,
   contacts and language labels come from the verified profile. Project and
   certificate links are resolved from matching profile records.

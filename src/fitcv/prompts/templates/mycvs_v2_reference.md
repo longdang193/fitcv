@@ -68,6 +68,6 @@ Focus: [Verified relevant topics only; omit unsupported topics and empty line.]
 
 **Tools & Frameworks:** [Supported technologies]
 
-**Languages:** [Language (configured display proficiency)]
+**Languages:** [Verified English, German and Vietnamese in that order, then any other recorded languages; each with its recorded display proficiency]
 
 Use only applicable sections and verified details. Omit unavailable fields, unsupported optional sections, and every illustrative placeholder from the final CV.

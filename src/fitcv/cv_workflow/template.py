@@ -10,7 +10,7 @@ from urllib.parse import quote, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-TEMPLATE_CONTRACT_VERSION = "mycvs-structured-v1"
+TEMPLATE_CONTRACT_VERSION = "mycvs-structured-v1.1"
 
 RequiredText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
@@ -176,11 +176,24 @@ def _project_or_certificate(
     return _line(record.get("name") or record.get("title")), _web_url(record.get("url"))
 
 
+_LANGUAGE_ORDER = {
+    "en": 0, "english": 0,
+    "de": 1, "german": 1, "deutsch": 1,
+    "vi": 2, "vietnamese": 2, "tiếng việt": 2,
+}
+
+
+def _language_order(record: Mapping[str, Any]) -> int:
+    locale = _line(record.get("id")).lower().replace("_", "-").split("-", 1)[0]
+    name = _line(record.get("name") or record.get("language")).casefold()
+    return _LANGUAGE_ORDER.get(locale, _LANGUAGE_ORDER.get(name, 3))
+
+
 def _languages(profile: Mapping[str, Any]) -> list[str]:
     labels: list[str] = []
     # Defined display vocabulary, applied only to recorded proficiency.
     display_levels = {("english", "c1"): "fluent", ("german", "b1"): "intermediate", ("deutsch", "b1"): "intermediate"}
-    for record in _profile_records(profile, "languages"):
+    for record in sorted(_profile_records(profile, "languages"), key=_language_order):
         name = _line(record.get("name") or record.get("language"))
         if not name:
             continue
