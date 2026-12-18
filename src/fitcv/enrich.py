@@ -251,6 +251,8 @@ class RawJobFingerprintPayload(TypedDict):
     company_name: str | None
     location: str | None
     description_cleaned: str | None
+    prompt_description: NotRequired[str | None]
+    sector: NotRequired[str]
     contract_type: str | None
     experience_level: str | None
     source: str | None
@@ -1575,8 +1577,6 @@ def _source_skills_for_enrichment(job: dict[str, Any]) -> list[str]:
             continue
         seen.add(key)
         skills.append(text)
-        if len(skills) >= 16:
-            break
     return skills
 
 def build_raw_job_fingerprint(job: dict[str, Any]) -> RawJobFingerprintResult:
@@ -1596,6 +1596,13 @@ def build_raw_job_fingerprint(job: dict[str, Any]) -> RawJobFingerprintResult:
             job.get("source_location")
         ),
     }
+    # Preserve cache keys where the old fingerprint already covered the prompt.
+    prompt_description = _normalize_fingerprint_text(job.get("description"))
+    if prompt_description != payload["description_cleaned"]:
+        payload["prompt_description"] = prompt_description
+    sector = _normalize_fingerprint_text(job.get("sector"))
+    if sector:
+        payload["sector"] = sector
     source_skills = _source_skills_for_enrichment(job)
     if source_skills:
         payload["source_skills"] = source_skills
@@ -1656,13 +1663,8 @@ def build_enrich_request(
         "sector": job.get("sector", ""),
         "location": job.get("location", ""),
     }
-    enrichment_metadata = job.get("enrichmentMetadata")
-    source_skills = (
-        enrichment_metadata.get("sourceSkills")
-        if isinstance(enrichment_metadata, dict)
-        else None
-    )
-    if isinstance(source_skills, list) and source_skills:
+    source_skills = _source_skills_for_enrichment(job)
+    if source_skills:
         scraped_metadata["sourceSkills"] = source_skills
     prompt = build_extraction_prompt(
         description=str(job.get("description", "")),

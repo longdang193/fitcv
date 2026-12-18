@@ -1885,8 +1885,15 @@ def select_ranking_evidence(
         item_coverage_pairs.append(tuple(pair_weights_for_item))
         item_coverage_gains.append(initial_gain)
 
+    budget = None if max_characters is None else max(0, int(max_characters))
+    eligible = [
+        idx for idx, cost in enumerate(item_character_costs)
+        if budget is None or cost <= budget
+    ]
+    if not eligible:
+        return []
     first_idx = min(
-        range(len(scored)),
+        eligible,
         key=lambda idx: (
             -len(list((scored[idx].get("channel_coverage") or {}).get("required") or [])),
             -len(list((scored[idx].get("channel_coverage") or {}).get("technology") or [])),
@@ -1894,11 +1901,9 @@ def select_ranking_evidence(
             item_evidence_ids[idx],
         ),
     )
-    if max_characters is not None and item_character_costs[first_idx] > max(0, int(max_characters)):
-        return []
     selected = [scored[first_idx]]
     selected_characters = item_character_costs[first_idx]
-    remaining = [idx for idx in range(len(scored)) if idx != first_idx]
+    remaining = [idx for idx in eligible if idx != first_idx]
     last_selected_idx = first_idx
 
     covered: set[tuple[str, str]] = set()
@@ -1939,9 +1944,7 @@ def select_ranking_evidence(
         best_pos = 0
         best_key: tuple[float, str] | None = None
         for pos, rem_idx in enumerate(remaining):
-            if max_characters is not None and (
-                selected_characters + item_character_costs[rem_idx] > max(0, int(max_characters))
-            ):
+            if budget is not None and selected_characters + item_character_costs[rem_idx] > budget:
                 continue
             item_section = item_sections[rem_idx]
             item_parent = item_parents[rem_idx]
@@ -1959,17 +1962,9 @@ def select_ranking_evidence(
             if best_key is None or candidate_key < best_key:
                 best_key = candidate_key
                 best_pos = pos
+        if best_key is None:
+            break
         best_idx = remaining.pop(best_pos)
-        if max_characters is not None and (
-            selected_characters + item_character_costs[best_idx] > max(0, int(max_characters))
-        ):
-            # No remaining candidate fits the request budget.
-            if not any(
-                selected_characters + item_character_costs[idx] <= max(0, int(max_characters))
-                for idx in remaining
-            ):
-                break
-            continue
         selected.append(scored[best_idx])
         selected_characters += item_character_costs[best_idx]
         last_selected_idx = best_idx
@@ -3133,16 +3128,20 @@ def _select_channel_candidates(
                 "channel": channel,
                 "channel_score": channel_score,
                 "channel_subscore": channel_subscore,
-                "channel_rationale": _channel_rationale(channel, item, job_context),
             }
         )
-    return sorted(
+    selected = sorted(
         candidates,
         key=lambda item: (
             -float(item.get("channel_score") or 0.0),
             str(item.get("evidence_id") or ""),
         ),
     )[:pool_size]
+    # Rationales are output metadata, not scoring inputs. Build them only for
+    # candidates that survive the cap.
+    for item in selected:
+        item["channel_rationale"] = _channel_rationale(channel, item, job_context)
+    return selected
 
 
 def _merge_channel_pools(channel_pools: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
