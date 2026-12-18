@@ -1525,14 +1525,16 @@ def _reserve_uncertain_slot(ordered: list[dict[str, Any]], ai_cutoff: int) -> di
     ]
     if not plausible or plausible[0][0] < ai_cutoff:
         return None
-    def has_clean_verified_support(row: Mapping[str, Any]) -> bool:
-        if row["shortlist_extraction_confidence"] == "uncertain":
-            return False
-        coverage = row.get("coverage") or row.get("coverage_summary") or {}
-        return any((_ratio(coverage, category) or 0.0) > 0.0 for category in ("required", "duties"))
+    def has_clean_positive_support(row: Mapping[str, Any]) -> bool:
+        # Keep the guard aligned with admission: both verified full support
+        # and attributable partial core support make a clean row positive.
+        return (
+            row["shortlist_extraction_confidence"] != "uncertain"
+            and row["support_tier"] == SUPPORT_TIER_LABELS[0]
+        )
 
     replacement_index = next(
-        (index for index in range(ai_cutoff - 1, 0, -1) if not has_clean_verified_support(ordered[index])),
+        (index for index in range(ai_cutoff - 1, 0, -1) if not has_clean_positive_support(ordered[index])),
         None,
     )
     if replacement_index is None:

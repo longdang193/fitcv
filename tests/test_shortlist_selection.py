@@ -1498,18 +1498,21 @@ def test_admission_respects_confirmed_eligibility_but_not_aggregate_clause_flags
     assert {row["exclusion_reason"] for row in result["non_admitted"]} == {"hard_screening_exclusion"}
 
 
-def test_cutoff_rescue_never_displaces_clean_verified_support():
-    def row(name, states, **extra):
+@pytest.mark.parametrize(
+    ("positive_state", "core_category"), [("S", "required"), ("P", "required"), ("P", "duties")]
+)
+def test_cutoff_rescue_never_displaces_clean_positive_support(positive_state, core_category):
+    def row(name, states, category="required", **extra):
         wording = ["SQL", "forecasting", "dashboard", "reporting", "analysis"][:len(states)]
         coverage = build_coverage_summary(
-            {"category": "required", "state": state, "source_wording": word}
+            {"category": category, "state": state, "source_wording": word}
             for state, word in zip(states, wording, strict=True)
         )
         return {"job_url": name, "coverage": coverage, **extra}
 
     clean_short = row("clean-short", ["S"], description="Requirements:\n- SQL")
     clean_broad = row("clean-broad", ["S", "S", "S", "S", "E"])
-    clean_last = row("clean-last", ["S", "E"])
+    clean_last = row("clean-last", [positive_state, "E"], category=core_category)
     omitted = row("omitted", ["S"], description="Required qualifications:\n- SQL\n- Valid driver's licence")
     fallback = row(
         "fallback", [], enrich_reuse_status="enrichment_fallback",
@@ -1527,12 +1530,12 @@ def test_cutoff_rescue_never_displaces_clean_verified_support():
     assert [item["job_url"] for item in result["admitted"][:3]] == ["clean-short", "clean-broad", "clean-last"]
     assert result["uncertain_rescue_count"] == 0
 
-    replaceable = row("clean-partial-only", ["P"])
+    replaceable = row("clean-unresolved", ["U"])
     rescue_result = select_requirement_aware_jobs(
         [blocked, fallback, weak_fallback, omitted, clean_broad, replaceable, clean_short], **args
     )
     assert [item["job_url"] for item in rescue_result["admitted"]] == [
-        "clean-short", "clean-broad", "fallback", "clean-partial-only"
+        "clean-short", "clean-broad", "fallback", "clean-unresolved"
     ]
     assert rescue_result["uncertain_rescue_count"] == 1
     assert rescue_result["admitted"][2]["admission_reason"] == "uncertain_raw_profile_match_reserve"
