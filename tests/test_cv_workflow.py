@@ -706,7 +706,7 @@ def test_manifest_pdf_update_failure_does_not_fail_accepted_markdown(tmp_path, m
 def test_pass_checkpoint_with_missing_required_section_is_not_recovered_as_accepted(tmp_path, monkeypatch) -> None:
     from fitcv.cv_workflow import runtime
 
-    monkeypatch.setattr(runtime, "_prompt_values", lambda *_args, **_kwargs: {"required_sections": ["Experience"]})
+    monkeypatch.setattr("fitcv.validator.resolve_effective_cv_section_names", lambda *_args, **_kwargs: ["Experience"])
 
     def invoke(prompt_id, _state, _config, **_kwargs):
         if prompt_id.endswith("validate.v1"):
@@ -1140,7 +1140,7 @@ def test_mycvs_workflow_derives_required_sections_from_profile(tmp_path, monkeyp
             return {"text": "# Job Review\n\n- Python required."}
         if "compose" in prompt_id:
             seen_required.append(list(state.get("required_sections") or []))
-            assert prompt_id == "cv_workflow.compose.v2"
+            assert prompt_id == "cv_workflow.compose.v3"
             return {"summary": "Data professional using Python.", "skills": {"programming": ["Python"]}}
         return {"verdict": "PASS", "corrections": [], "warnings": []}
 
@@ -1169,9 +1169,11 @@ def test_mycvs_workflow_derives_required_sections_from_profile(tmp_path, monkeyp
         config=config,
         artifact_dir=tmp_path / "with-certs",
     )
-    assert with_cert_result["outcome"] == "review_required"
+    assert with_cert_result["outcome"] == "accepted"
     assert "Certificates" in seen_required[-1]
-    assert "missing_required_section:Certificates" in with_cert_result["check_errors"]
+    assert "## Certificates" in with_cert_result["cv_markdown"]
+    assert "AWS Certified Developer" in with_cert_result["cv_markdown"]
+    assert not with_cert_result["check_errors"]
 
     europass_config = {
         "cv": {"renderer": {"strategy": "europass"}},
@@ -1210,7 +1212,7 @@ def test_mycvs_render_proof_resolves_template_sha256_outside_repository_cwd(tmp_
         if "research" in prompt_id:
             return {"text": "# Job Review\n\n- Python required."}
         if "compose" in prompt_id:
-            assert prompt_id == "cv_workflow.compose.v2"
+            assert prompt_id == "cv_workflow.compose.v3"
             return {
                 "summary": "Data professional using Python and SQL.",
                 "skills": {"programming": ["Python", "SQL"]},

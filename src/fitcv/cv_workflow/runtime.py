@@ -17,13 +17,15 @@ from fitcv.cv_workflow.graph import (
     build_cv_workflow,
     cv_workflow_acceptance_passes,
 )
-from fitcv.cv_workflow.template import TEMPLATE_CONTRACT_VERSION, CvTemplateContent, render_cv_template
+from fitcv.cv_workflow.template import TEMPLATE_CONTRACT_VERSION, CvSourceCatalog, CvTemplateContent, render_cv_template
 from fitcv.prompts.loader import load_prompt_template
 from fitcv.prompts.registry import get_prompt_definition
 from fitcv.prompts.renderer import render_prompt
 
 
-_STRUCTURED_COMPOSE_PROMPT = "cv_workflow.compose.v2"
+_STRUCTURED_COMPOSE_PROMPT = "cv_workflow.compose.v3"
+_STRUCTURED_VALIDATOR_PROMPT = "cv_workflow.validate.v2"
+_CV_SOURCE_SELECTION_SCHEMA = json.dumps(CvTemplateContent.model_json_schema(), ensure_ascii=False)
 _FIXED_PROFILE_KEYS = frozenset({
     "name", "contact", "email", "phone", "location", "linkedin", "github", "website", "portfolio", "languages",
 })
@@ -39,7 +41,7 @@ def _workflow_prompt_ids(config: dict[str, Any]) -> list[str]:
     return [
         "cv_workflow.research.v1",
         _STRUCTURED_COMPOSE_PROMPT if _uses_template_contract(config) else "cv_workflow.compose.v1",
-        "cv_workflow.validate.v1",
+        _STRUCTURED_VALIDATOR_PROMPT if _uses_template_contract(config) else "cv_workflow.validate.v1",
     ]
 
 
@@ -162,6 +164,7 @@ def _invoke_agent(
     checkpointer: Any = None,
     transport_pool: Any = None,
     cancellation_callback: Callable[[], None] | None = None,
+    source_catalog: CvSourceCatalog | None = None,
 ) -> dict[str, Any]:
     from fitcv.llm_runtime import (
         LlmAdapterResponse,
@@ -177,16 +180,25 @@ def _invoke_agent(
     values = _prompt_values(state, config, prompt_resources)
     contract = CvTemplateContent if template_composer else ValidationVerdict if structured else None
     if template_composer:
-        values["cv_content_schema"] = json.dumps(CvTemplateContent.model_json_schema(), ensure_ascii=False)
-        profile = values["candidate_profile"]
-        values["candidate_profile"] = {key: value for key, value in profile.items() if key not in _FIXED_PROFILE_KEYS}
-        # Only send editable body text back for a content revision, not the fixed contact block.
-        _, heading, body = str(values["current_draft"]).partition("\n## Summary\n")
-        values["current_draft"] = re.sub(
-            r"(?m)^\*\*Languages:\*\* .*$", "", (heading + body).strip(),
-        ) if heading else ""
+        values["cv_content_schema"] = _CV_SOURCE_SELECTION_SCHEMA
+        profile = {key: value for key, value in values["candidate_profile"].items() if key not in _FIXED_PROFILE_KEYS}
+        source_catalog = source_catalog if source_catalog is not None else CvSourceCatalog(profile, config)
+        values["candidate_profile"] = json.dumps(
+            source_catalog.prompt_profile(profile), ensure_ascii=False, default=str, separators=(",", ":"),
+        )
+        values["section_policy"] = json.dumps(source_catalog.section_policy())
+        # Keep the draft body even when Summary is disabled; never echo contact
+        # details or either form of the independently rendered languages block.
+        draft = str(values["current_draft"])
+        first_section = re.search(r"(?m)^## ", draft)
+        body = draft[first_section.start():] if first_section else ""
+        body = re.sub(r"(?ms)^## Languages\n.*\Z", "", body)
+        values["current_draft"] = re.sub(r"(?m)^\*\*Languages:\*\* .*$", "", body).strip()
         instructions = "Return only one JSON object conforming to the Response JSON schema."
     elif structured:
+        if prompt_id == _STRUCTURED_VALIDATOR_PROMPT:
+            source_catalog = source_catalog if source_catalog is not None else CvSourceCatalog(values["candidate_profile"], config)
+            values["section_policy"] = json.dumps(source_catalog.section_policy())
         instructions = "Return only a JSON object with verdict, corrections, and warnings."
     else:
         instructions = "Return only the requested Markdown artifact."
@@ -210,13 +222,21 @@ def _invoke_agent(
     def validator(value: dict[str, Any]) -> LlmValidationResult:
         if contract is not None:
             try:
-                contract.model_validate(value)
+                parsed = contract.model_validate(value)
             except ValidationError as exc:
                 return LlmValidationResult(
                     valid=False,
                     errors=["invalid_cv_template_content" if template_composer else "invalid_verdict_contract"],
                     details={"error_count": len(exc.errors())},
                 )
+            if isinstance(parsed, CvTemplateContent) and source_catalog is not None:
+                errors = source_catalog.selection_errors(parsed)
+                if "summary" not in source_catalog.disabled and not any(
+                    char.isalpha() for char in (parsed.summary or "")
+                ):
+                    errors.append("missing_cv_summary")
+                if errors:
+                    return LlmValidationResult(valid=False, errors=errors, details={}, retryable=True)
         elif not str(value.get("text") or "").strip():
             return LlmValidationResult(valid=False, errors=["empty_markdown"], details={})
         return LlmValidationResult(valid=True, errors=[], details={})
@@ -241,6 +261,12 @@ def _invoke_agent(
     if result.status != "succeeded":
         failure = result.failure
         code = str(getattr(failure, "code", "agent_failed") or "agent_failed")
+        if template_composer and result.validation is not None:
+            # Expose only stage-owned codes, never a model-supplied reference or source text.
+            if any(error.startswith("unknown_cv_source_ref:") for error in result.validation.errors):
+                code = "unknown_cv_source_ref"
+            elif "missing_cv_summary" in result.validation.errors:
+                code = "missing_cv_summary"
         raise CvWorkflowTechnicalError(f"{prompt_id}:{code}")
     if not isinstance(result.parsed_value, dict):
         raise CvWorkflowTechnicalError(f"{prompt_id}:invalid_parsed_output")
@@ -413,6 +439,7 @@ def build_runtime_workflow(
     transport_pool: Any = None,
     cancellation_callback: Callable[[], None] | None = None,
     validator_checkpoint: dict[str, Any] | None = None,
+    source_catalog: CvSourceCatalog | None = None,
 ):
     from fitcv.llm_runtime import get_llm_transport_pool
 
@@ -460,10 +487,13 @@ def build_runtime_workflow(
     def composer(state: dict[str, Any]) -> str:
         if cancellation_callback is not None:
             cancellation_callback()
+        profile = state.get("candidate_profile") or {}
+        catalog = (source_catalog if source_catalog is not None else CvSourceCatalog(profile, config)) if use_template else None
         value = _invoke_agent(
             _STRUCTURED_COMPOSE_PROMPT if use_template else "cv_workflow.compose.v1",
             state, config, structured=use_template,
             prompt_resources=prompt_resources,
+            source_catalog=catalog,
             adapter=adapter,
             transport_pool=transport_pool,
             **invoke_cancel_kwargs,
@@ -473,11 +503,11 @@ def build_runtime_workflow(
         if use_template:
             try:
                 markdown = render_cv_template(
-                    CvTemplateContent.model_validate(value), state.get("candidate_profile") or {},
+                    CvTemplateContent.model_validate(value), profile, catalog=catalog,
                 ).strip()
             except ValueError as exc:
                 # Validation errors include input excerpts by default; don't expose candidate data in the manifest.
-                raise CvWorkflowTechnicalError("cv_workflow.compose.v2:template_content_invalid") from exc
+                raise CvWorkflowTechnicalError(f"{_STRUCTURED_COMPOSE_PROMPT}:template_content_invalid") from exc
         else:
             markdown = str(value.get("text") or "").strip()
         if artifact_dir is not None and markdown:
@@ -502,8 +532,10 @@ def build_runtime_workflow(
             if cached is not None:
                 return cached
         result = _invoke_agent(
-            "cv_workflow.validate.v1", state, config, structured=True,
+            _STRUCTURED_VALIDATOR_PROMPT if use_template else "cv_workflow.validate.v1",
+            state, config, structured=True,
             prompt_resources=prompt_resources,
+            source_catalog=source_catalog,
             adapter=adapter,
             transport_pool=transport_pool,
             **invoke_cancel_kwargs,
@@ -618,7 +650,12 @@ def run_cv_workflow(
     if not description:
         return {"outcome": "blocked", "reason": "job_description_unavailable"}
     use_template = _uses_template_contract(config)
-    required_sections = _prompt_values({"candidate_profile": profile}, config)["required_sections"]
+    from fitcv.validator import resolve_effective_cv_section_names
+
+    source_catalog = CvSourceCatalog(profile, config) if use_template else None
+    required_sections = resolve_effective_cv_section_names(config, profile)
+    if source_catalog is not None:
+        required_sections = source_catalog.applicable_headings(required_sections)
     template_metadata = {"template_contract": TEMPLATE_CONTRACT_VERSION} if use_template else {}
     fingerprint = _workflow_fingerprint(
         job_id, description, profile,
@@ -765,6 +802,8 @@ def run_cv_workflow(
         }
         if cancellation_callback is not None:
             workflow_kwargs["cancellation_callback"] = _check_cancelled
+        if source_catalog is not None:
+            workflow_kwargs["source_catalog"] = source_catalog
         if state["resume_from"] == "validator" and cached_stages.get("validator"):
             workflow_kwargs["validator_checkpoint"] = cached_stages["validator"]
         graph = build_runtime_workflow(config, **workflow_kwargs)

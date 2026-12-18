@@ -71,3 +71,5 @@ Focus: [Verified relevant topics only; omit unsupported topics and empty line.]
 **Languages:** [Verified English, German and Vietnamese in that order, then any other recorded languages; each with its recorded display proficiency]
 
 Use only applicable sections and verified details. Omit unavailable fields, unsupported optional sections, and every illustrative placeholder from the final CV.
+
+These headings are examples, not mandatory when their section is disabled or has no available records. The enabled-section policy determines record minimums. If Languages is enabled but Skills is disabled, show language proficiency under its own Languages heading.

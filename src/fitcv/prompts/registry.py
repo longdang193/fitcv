@@ -94,12 +94,26 @@ _PROMPT_REGISTRY: dict[str, PromptDefinition] = {
         template_path=_TEMPLATES_DIR / "cv_workflow_compose_v2.md",
         summary="Evidence-backed CV content for the fixed myCVs template.",
     ),
+    "cv_workflow.compose.v3": PromptDefinition(
+        prompt_id="cv_workflow.compose.v3",
+        stage_id="cv_generation",
+        version="v3",
+        template_path=_TEMPLATES_DIR / "cv_workflow_compose_v3.md",
+        summary="Reference-based CV content selection for the fixed myCVs template.",
+    ),
     "cv_workflow.validate.v1": PromptDefinition(
         prompt_id="cv_workflow.validate.v1",
         stage_id="cv_generation",
         version="v1",
         template_path=_TEMPLATES_DIR / "cv_workflow_validate_v1.md",
         summary="Independent factual and editorial validation of exact CV Markdown.",
+    ),
+    "cv_workflow.validate.v2": PromptDefinition(
+        prompt_id="cv_workflow.validate.v2",
+        stage_id="cv_generation",
+        version="v2",
+        template_path=_TEMPLATES_DIR / "cv_workflow_validate_v2.md",
+        summary="Independent myCVs review respecting enabled sections and source-rendered metadata.",
     ),
     "synonym_triage.recommendation.v1": PromptDefinition(
         prompt_id="synonym_triage.recommendation.v1",

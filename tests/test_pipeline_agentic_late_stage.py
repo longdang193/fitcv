@@ -4223,20 +4223,18 @@ def test_normal_pipeline_preserves_ranking_top_n_to_researcher_composer_validato
         )
         if prompt_id == "cv_workflow.research.v1":
             return {"text": f"# Research Notes for {job_id}\n\nFocus on Python and SQL."}
-        if prompt_id == "cv_workflow.compose.v2":
+        if prompt_id == "cv_workflow.compose.v3":
             return {
                 "summary": f"Tailored for {job_id} with Python and SQL experience.",
                 "experience": [
                     {
-                        "title": "DE",
-                        "company": "ACME",
-                        "date_range": "2020-2022",
+                        "source_ref": "experience-1",
                         "bullets": ["Built distributed systems using Python and SQL."],
                     }
                 ],
                 "skills": {"programming": ["Python", "SQL"]},
             }
-        if prompt_id == "cv_workflow.validate.v1":
+        if prompt_id == "cv_workflow.validate.v2":
             return {
                 "verdict": "PASS",
                 "corrections": [],
@@ -4312,8 +4310,8 @@ def test_normal_pipeline_preserves_ranking_top_n_to_researcher_composer_validato
     for job_id, calls in calls_by_job.items():
         assert [c["prompt_id"] for c in calls] == [
             "cv_workflow.research.v1",
-            "cv_workflow.compose.v2",
-            "cv_workflow.validate.v1",
+            "cv_workflow.compose.v3",
+            "cv_workflow.validate.v2",
         ]
         research_call, compose_call, validate_call = calls
         assert research_call["structured"] is False

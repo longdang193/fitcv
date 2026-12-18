@@ -109,3 +109,67 @@ def test_invalid_mycvs_never_calls_validator_or_renderer(cv_run, monkeypatch):
     assert result["check_errors"] == ["mycvs_summary_over_50_words:51"]
     assert result["pdf_status"] == "failed"
     assert calls == ["research", "compose", "compose", "compose"]
+
+
+def test_workflow_uses_pipeline_section_toggles_and_completes_minimum_before_validator(cv_run, monkeypatch):
+    calls, _, kwargs = cv_run
+    kwargs["profile"].update({
+        "experiences": [{"role": "Analyst I"}, {"role": "Analyst II"}],
+        "projects": [{"name": "Disabled project"}],
+        "certifications": [{"name": "Credential A"}, {"name": "Credential B"}, {"name": "Credential C"}],
+    })
+    kwargs["config"]["cv"]["composition"] = {
+        "experience": {"enabled": True}, "projects": {"enabled": False}, "certifications": {"enabled": True},
+    }
+    original = runtime._invoke_agent
+
+    def invoke(prompt, state, config, **opts):
+        if ".compose." in prompt:
+            calls.append("compose")
+            assert opts["source_catalog"].selection_minimums() == {
+                "education": 0, "experience": 2, "projects": 0, "certificates": 2,
+            }
+            return {"summary": "Analyst.", "certificates": [{"source_ref": "certificates-3"}]}
+        if ".validate." in prompt:
+            assert "## Projects" not in state["cv_markdown"]
+            assert "**Analyst I**" in state["cv_markdown"] and "**Analyst II**" in state["cv_markdown"]
+            assert "**Credential A**" in state["cv_markdown"] and "**Credential C**" in state["cv_markdown"]
+            assert "**Credential B**" not in state["cv_markdown"]
+        return original(prompt, state, config, **opts)
+
+    monkeypatch.setattr(runtime, "_invoke_agent", invoke)
+    assert runtime.run_cv_workflow(**kwargs)["outcome"] == "accepted"
+    assert calls == ["research", "compose", "validate"]
+
+
+def test_revision_prompt_keeps_body_without_summary_and_omits_contact_and_languages(monkeypatch):
+    from fitcv.llm_runtime import LlmAdapterResponse
+    from fitcv.runtime_routing import LlmRouting
+
+    route = LlmRouting(
+        provider="openai_compatible", base_url="https://invalid.example/v1",
+        wire_api="responses", model="test-model", timeout_seconds=2.0,
+    )
+    monkeypatch.setattr("fitcv.runtime_routing.resolve_llm_routing", lambda *_a, **_kw: route)
+    monkeypatch.setattr("fitcv.llm_runtime.resolve_llm_api_key", lambda *_a, **_kw: "synthetic-only")
+    config = {"cv": {"renderer": {"strategy": "mycvs_v1"}, "composition": {
+        "summary": {"enabled": False}, "skills": {"enabled": False},
+    }}}
+    profile = {"name": "Avery", "education": [{"degree": "Analytics"}]}
+    state = {
+        "candidate_profile": profile, "required_sections": ["Education"],
+        "cv_markdown": "# Avery\n\n[avery@example.test](mailto:avery@example.test)\n\n"
+                       "## Education\n\n**Analytics**\n\n## Languages\n\nFrench (fluent)\n",
+    }
+
+    def adapter(request, _route, _key):
+        assert "## Education\n\n**Analytics**" in request.prompt
+        assert '\"disabled_sections\": [\"skills\", \"summary\"]' in request.prompt
+        assert "avery@example.test" not in request.prompt
+        assert "French (fluent)" not in request.prompt
+        return LlmAdapterResponse(
+            adapter="test", runtime_path="test", raw_text='{"education":[{"source_ref":"education-1"}]}',
+        )
+
+    result = runtime._invoke_agent("cv_workflow.compose.v3", state, config, structured=True, adapter=adapter)
+    assert result["education"][0]["source_ref"] == "education-1"

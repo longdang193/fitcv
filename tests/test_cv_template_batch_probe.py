@@ -37,6 +37,7 @@ def test_30_synthetic_jobs_obey_the_cv_template(tmp_path, monkeypatch) -> None:
     }
     config = apply_cv_compatibility_projection({
         "cv": {"renderer": {"strategy": "mycvs_v1"}, "workflow": {"max_rounds": 2}},
+        "runtime_inputs": {"system_settings_snapshot": {"maximum_attempts": 2, "initial_backoff_seconds": 0}},
     })
     route = LlmRouting(
         provider="openai_compatible", base_url="https://invalid.example/v1",
@@ -47,39 +48,43 @@ def test_30_synthetic_jobs_obey_the_cv_template(tmp_path, monkeypatch) -> None:
     rendered: list[str] = []
     calls: list[str] = []
     revision_requests: list[str] = []
+    recovery_attempts = 0
     sectors = ("transport", "education", "energy", "health", "retail", "security", "research", "finance", "robotics", "logistics")
     priorities = ("quality", "monitoring", "reliability")
 
     def adapter(request, _route, _api_key) -> LlmAdapterResponse:
+        nonlocal recovery_attempts
         if "Structured CV Composer" in request.prompt:
             calls.append("compose")
             assert "alex@example.test" not in request.prompt
+            assert '"cv_ref":"experience-1"' in request.prompt
             scenario_match = re.search(r"Scenario: ([a-z]+) / ([a-z]+)", request.prompt)
             assert scenario_match
             sector, priority = scenario_match.groups()
             value = {
                 "summary": f"M. Sc. student who built SQL reporting checks for {sector} teams to improve {priority}.",
-                "education": [{
-                    "degree": "Master of Science", "institution": "Example University",
-                    "location": "Berlin", "date_range": "2024–2026",
-                    "subjects": ["Data Engineering", "Statistics"],
-                }],
+                "education": [{"source_ref": "education-1", "subjects": ["Data Engineering", "Statistics"]}],
                 "experience": [{
-                    "title": "Data Analyst", "company": "Example Labs", "location": "Berlin",
-                    "date_range": "2024–2025", "bullets": ["Built SQL checks for weekly research reports."],
+                    "source_ref": "experience-1", "bullets": ["Built SQL checks for weekly research reports."],
                 }],
                 "projects": [{
-                    "name": "Reporting Audit", "date_range": "2025", "keywords": ["Python", "SQL"],
+                    "source_ref": "projects-1", "keywords": ["Python", "SQL"],
                     "problem": f"The {sector} team needs consistent reports for {priority}.",
                     "bullets": ["Built a Python reporting audit.", "Tested SQL rules using sample rows."],
                 }],
-                "certificates": [{"name": "Data Foundations", "issuer": "Example Academy", "date": "2025"}],
+                "certificates": [{"source_ref": "certificates-1"}],
                 "skills": {"business": ["Reporting"], "programming": ["Python", "SQL"]},
             }
             if "Case: revision" in request.prompt:
                 revision_requests.append(request.prompt)
                 if "mycvs_summary_over_50_words" not in request.prompt:
                     value["summary"] = "Long " * 51
+            if "Case: unknown-ref\n" in request.prompt:
+                value["projects"][0]["source_ref"] = "experience-1"
+            if "Case: recover-ref\n" in request.prompt:
+                recovery_attempts += 1
+                if recovery_attempts == 1:
+                    value["projects"][0]["source_ref"] = "experience-1"
             raw = "{invalid JSON" if "Case: invalid" in request.prompt else json.dumps(value, ensure_ascii=False)
         elif request.response_mode in ("json_object", "json_schema"):
             calls.append("validate")
@@ -149,6 +154,20 @@ def test_30_synthetic_jobs_obey_the_cv_template(tmp_path, monkeypatch) -> None:
     assert len(rendered) == before_invalid
     assert not (tmp_path / "synthetic-invalid" / "cv.md").exists()
 
+    calls_before = len(calls)
+    rejected = generate("synthetic-ref", "synthetic-ref", case="unknown-ref")
+    assert rejected["outcome"] == "generation_failed"
+    assert rejected["error"] == "cv_workflow.compose.v3:unknown_cv_source_ref"
+    assert "validate" not in calls[calls_before:]
+    assert len(rendered) == before_invalid
+    assert not (tmp_path / "synthetic-ref" / "cv.md").exists()
+
+    recovered = generate("synthetic-ref-recovered", "synthetic-ref-recovered", case="recover-ref")
+    assert recovery_attempts == 2
+    assert recovered["outcome"] == "accepted"
+    assert recovered["revision_count"] == 1
+    assert len(rendered) == before_invalid + 1
+
 
 @pytest.mark.parametrize(
     ("body", "error"),
@@ -161,3 +180,81 @@ def test_30_synthetic_jobs_obey_the_cv_template(tmp_path, monkeypatch) -> None:
 )
 def test_fixed_template_checks_reject_nonconforming_markdown(body: str, error: str) -> None:
     assert error in runtime.check_template_markdown(body, ["Summary"])
+
+
+
+@pytest.mark.parametrize("summary_value", [{}, {"summary": None}, {"summary": "   "}, {"summary": "..."}, {"summary": "123"}])
+@pytest.mark.parametrize("summary_enabled", [True, False])
+def test_workflow_checks_enabled_summary_and_sanitizes_composer_collections(
+    tmp_path, monkeypatch, summary_value, summary_enabled,
+):
+    profile = {
+        "name": "Avery",
+        "experiences": [{"role": "Canonical role", "skills": ["Cross-section evidence"]}],
+        "experience": [{"role": "Duplicate role alias"}],
+        "certifications": [{"name": "Disabled canonical certificate"}],
+        "certificates": [{"name": "Disabled alias certificate"}],
+        "languages": [{"name": "Disabled language"}],
+        "skills": ["Disabled direct skill"],
+        "achievements": ["Preserved evidence context"],
+    }
+    config = apply_cv_compatibility_projection({
+        "cv": {
+            "renderer": {"strategy": "mycvs_v1"},
+            "composition": {
+                "summary": {"enabled": summary_enabled},
+                "certifications": {"enabled": False},
+                "skills": {"enabled": False},
+                "languages": {"enabled": False},
+            },
+        },
+        "runtime_inputs": {"system_settings_snapshot": {"maximum_attempts": 2, "initial_backoff_seconds": 0}},
+    })
+    route = LlmRouting(
+        provider="openai_compatible", base_url="https://invalid.example/v1",
+        wire_api="responses", model="test-model", timeout_seconds=2.0,
+    )
+    monkeypatch.setattr("fitcv.runtime_routing.resolve_llm_routing", lambda *_a, **_kw: route)
+    monkeypatch.setattr("fitcv.llm_runtime.resolve_llm_api_key", lambda *_a, **_kw: "synthetic-only")
+    calls = []
+
+    def adapter(request, _route, _api_key):
+        if "Structured CV Composer" in request.prompt:
+            calls.append("compose")
+            body = request.prompt.split("## Candidate profile for content selection\n", 1)[1]
+            payload = json.loads(body.split("\n## Pipeline-selected supporting evidence", 1)[0].strip())
+            assert payload["experiences"] == [{
+                "role": "Canonical role", "skills": ["Cross-section evidence"], "cv_ref": "experience-1",
+            }]
+            assert payload["achievements"] == ["Preserved evidence context"]
+            assert not payload.keys() & {"experience", "certifications", "certificates", "skills", "languages"}
+            assert "missing, blank or non-text summary is rejected" in request.prompt
+            raw = json.dumps(summary_value)
+        elif request.response_mode in ("json_object", "json_schema"):
+            calls.append("validate")
+            raw = '{"verdict":"PASS","corrections":[],"warnings":[]}'
+        else:
+            calls.append("research")
+            raw = "# Job review\n\nReporting work."
+        return LlmAdapterResponse(adapter="test", runtime_path="test", raw_text=raw)
+
+    def fake_render(*args, **kwargs):
+        calls.append("render")
+        return {"render_status": "render_failed"}
+
+    monkeypatch.setattr(cv_generator, "render_cv_native_acceptance", fake_render)
+    result = runtime.run_cv_workflow(
+        job={"job_id": "offline", "description": "Perform reporting work."},
+        profile=profile, config=config, artifact_dir=tmp_path, adapter=adapter,
+    )
+    if summary_enabled:
+        assert result["outcome"] == "generation_failed"
+        assert result["error"] == "cv_workflow.compose.v3:missing_cv_summary"
+        assert calls == ["research", "compose", "compose"]
+        assert not (tmp_path / "cv.md").exists()
+    else:
+        assert result["outcome"] == "accepted"
+        assert calls == ["research", "compose", "validate", "render"]
+        markdown = result["cv_markdown"]
+        assert "Canonical role" in markdown and "## Summary" not in markdown
+        assert all(f"## {heading}" not in markdown for heading in ("Certificates", "Skills", "Languages"))
