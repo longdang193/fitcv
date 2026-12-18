@@ -231,7 +231,7 @@ def _coverage_fingerprint_components(
             if isinstance(item, Mapping)
         ],
         "retrieval_policy": {
-            "assessment_version": "per_evidence_v6",
+            "assessment_version": "per_evidence_v7",
             "strategy": resolve_retrieval_strategy(dict(config)),
             "top_k": 3,
             "experience_evidence_mode": resolve_experience_evidence_mode(dict(config)),

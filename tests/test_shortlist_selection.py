@@ -1838,3 +1838,69 @@ def test_group_combines_only_direct_qualified_named_part_donors(
     ]))
     assert coverage["states"][0]["state"] == expected
     assert {row["occurrence_id"]: row for row in coverage["compound_diagnostics"]}["python"]["state"] == "P"
+
+
+@pytest.mark.parametrize("with_witness", [True, False])
+def test_nested_or_checks_its_own_parts_before_pruning_inherited_options(with_witness) -> None:
+    def clause(occurrence_id, **kwargs):
+        return {"occurrence_id": occurrence_id, "category": "required", "source_wording": occurrence_id, **kwargs}
+
+    ancestor_parts = ["common", *(f"extra-{i:03d}" for i in range(128))]
+    decoys = [f"decoy-{i}" for i in range(128)]
+    alternatives = [*decoys, "witness"]
+    occurrences = build_requirement_occurrences({
+        "job_url": "many-nested-or-alternatives",
+        "requirement_occurrences": [
+            clause("parent", compound_operator="AND", child_occurrence_ids=["choice", "other"],
+                   qualifiers={"required_parts": ancestor_parts}),
+            clause("choice", compound_operator="OR", child_occurrence_ids=alternatives,
+                   qualifiers={"required_parts": ["local-proof"]}),
+            clause("other"), *(clause(value) for value in alternatives),
+        ],
+    })
+
+    def evidence(occurrence_id, parts):
+        return {"occurrence_id": occurrence_id, "evidence_id": occurrence_id,
+                "support_status": "supported", "supports_parts": parts}
+
+    coverage = build_coverage_summary(assess_requirement_occurrences(occurrences, [
+        evidence("other", ancestor_parts),
+        *(evidence(decoy, ["common", f"extra-{i:03d}"]) for i, decoy in enumerate(decoys)),
+        *([evidence("witness", ["local-proof"])] if with_witness else []),
+    ]))
+    assert coverage["states"][0]["state"] == ("S" if with_witness else "P")
+    assert coverage["required"]["ratio"] == (1.0 if with_witness else 0.0)
+
+
+def test_pruned_inherited_part_paths_mark_part_search_as_incomplete() -> None:
+    def clause(occurrence_id, **kwargs):
+        return {"occurrence_id": occurrence_id, "category": "required", "source_wording": occurrence_id, **kwargs}
+
+    ancestor_parts = ["common", *(f"extra-{i:03d}" for i in range(128))]
+    decoys = [f"decoy-{i}" for i in range(128)]
+    alternatives = [*decoys, "witness"]
+    occurrences = build_requirement_occurrences({
+        "job_url": "many-valid-inherited-alternatives",
+        "requirement_occurrences": [
+            clause("parent", compound_operator="AND", child_occurrence_ids=["choice", "other"],
+                   qualifiers={"required_parts": [*ancestor_parts, "needed"]}),
+            clause("choice", compound_operator="OR", child_occurrence_ids=alternatives,
+                   qualifiers={"required_parts": ["local-proof"]}),
+            clause("other"), *(clause(value) for value in alternatives),
+        ],
+    })
+
+    def evidence(occurrence_id, parts):
+        return {"occurrence_id": occurrence_id, "evidence_id": occurrence_id,
+                "support_status": "supported", "supports_parts": parts}
+
+    coverage = build_coverage_summary(assess_requirement_occurrences(occurrences, [
+        evidence("other", ancestor_parts),
+        *(evidence(decoy, ["local-proof", "common", f"extra-{i:03d}"]) for i, decoy in enumerate(decoys)),
+        evidence("witness", ["local-proof", "needed"]),
+    ]))
+    parent = coverage["states"][0]
+    assert parent["state"] == "P"  # The bounded search cannot establish a full path.
+    assert parent["part_path_search_truncated"] is True
+    assert "required_parts" not in parent["unmet_qualifiers"]  # Not a confirmed gap.
+    assert coverage["compound_diagnostics"][0]["state"] == "S"

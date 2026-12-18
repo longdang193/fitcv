@@ -815,21 +815,34 @@ def assess_requirement_occurrences(
         return result
 
     def combine_part_paths(
-        children: list[dict[str, Any]], operator: str | None,
-    ) -> set[frozenset[tuple[str, str]]]:
+        children: list[dict[str, Any]],
+        operator: str | None,
+        shared_parts: frozenset[tuple[str, str]],
+    ) -> tuple[set[frozenset[tuple[str, str]]], bool]:
         # Keep distinct alternatives independent. Bound synthetic path growth:
         # dropping options may miss proof, but cannot create unsupported proof.
         limit = 128
+        truncated = any(child.get("part_path_search_truncated") for child in children)
         if operator != "AND":
-            options = set().union(*(child["_part_paths"] for child in children))
-            return set(sorted(options, key=lambda parts: (-len(parts), sorted(parts)))[:limit])
+            # An OR path either completes this scope by itself or it cannot
+            # proceed. Check every retained child path before limiting the
+            # options passed to ancestors; their extra parts cannot substitute.
+            options = {
+                parts - shared_parts
+                for child in children
+                for parts in child["_part_paths"]
+                if shared_parts <= parts
+            }
+            truncated |= len(options) > limit
+            return set(sorted(options, key=lambda parts: (-len(parts), sorted(parts)))[:limit]), truncated
         options: set[frozenset[tuple[str, str]]] = {frozenset()}
         for child in children:
             merged = {left | right for left in options for right in child["_part_paths"]}
+            truncated |= len(merged) > limit
             options = set(sorted(merged, key=lambda parts: (-len(parts), sorted(parts)))[:limit])
             if not options:
                 break
-        return options
+        return {parts - shared_parts for parts in options if shared_parts <= parts}, truncated
 
     def assess(
         occurrence: RequirementOccurrence,
@@ -849,8 +862,9 @@ def assess_requirement_occurrences(
             ]
             state = _combine([str(result["state"]) for result in child_results], occurrence.compound_operator)
             shared_parts = parts_by_scope[occurrence.occurrence_id]
-            part_paths = combine_part_paths(child_results, occurrence.compound_operator)
-            viable = {parts - shared_parts for parts in part_paths if shared_parts <= parts}
+            viable, part_path_search_truncated = combine_part_paths(
+                child_results, occurrence.compound_operator, shared_parts
+            )
             if shared_parts and viable:
                 state = "S"
             elif shared_parts and state in {"S", "P"}:
@@ -896,7 +910,7 @@ def assess_requirement_occurrences(
                     for q in (result.get("unmet_qualifiers") or [])
                 }
             )
-            if shared_parts and not viable and state == "P":
+            if shared_parts and not viable and state == "P" and not part_path_search_truncated:
                 unmet_qualifiers = sorted({*unmet_qualifiers, "required_parts"})
             compound_retry_eligible = (
                 any(bool(result.get("retry_eligible")) for result in failure_results)
@@ -932,6 +946,7 @@ def assess_requirement_occurrences(
                 "compound_child": occurrence.occurrence_id in compound_child_ids,
                 "compound_operator": occurrence.compound_operator,
                 "_part_paths": viable,
+                "part_path_search_truncated": part_path_search_truncated,
                 "satisfying_child_ids": sorted(result["occurrence_id"] for result in satisfying_paths),
                 "display_representative_occurrence_id": min((result["occurrence_id"] for result in satisfying_paths), default=occurrence.occurrence_id),
                 "failure_derived": child_failure,
