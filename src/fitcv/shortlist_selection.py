@@ -19,7 +19,7 @@ from fitcv.contracts import (
 COVERAGE_STATES = frozenset({"S", "P", "E", "U"})
 ADMISSION_CAPACITY = 50
 DEFAULT_MAX_ASSESSMENT_ATTEMPTS = 2
-SHORTLIST_POLICY_VERSION = "shortlist_policy_v1"
+SHORTLIST_POLICY_VERSION = "shortlist_policy_v2"
 SUPPORT_TIER_LABELS = {
     0: "positive_support",
     1: "unresolved",
@@ -1269,6 +1269,12 @@ def _extract_exclusion_reasons(row: Mapping[str, Any]) -> list[str]:
 
 def _is_hard_screening_excluded(row: Mapping[str, Any]) -> bool:
     """Return True if an authoritative Screening hard constraint excluded this job."""
+    if (
+        row.get("confirmed_eligibility_failed") is True
+        or row.get("screening_confirmed_exclusion") is True
+        or _norm(row.get("eligibility_decision")) == "reject"
+    ):
+        return True
     excluded = bool(
         row.get("hard_excluded") is True
         or row.get("screening_excluded") is True
@@ -1335,6 +1341,9 @@ def _support_tier(row: Mapping[str, Any]) -> tuple[int, str]:
         if ratio is not None and float(ratio) > 0.0:
             return 0, SUPPORT_TIER_LABELS[0]
 
+    if not any(_category_metrics(coverage, category) is not None for category in ("required", "duties")):
+        # No extracted core clauses is insufficient evidence, not a reviewed rejection.
+        return 1, SUPPORT_TIER_LABELS[1]
     if any(str(state.get("state") or "") == "U" for state in core_states):
         return 1, SUPPORT_TIER_LABELS[1]
     if coverage.get("assessment_complete") is False or bool(coverage.get("failure_derived")):
@@ -1359,19 +1368,20 @@ def _support_tier(row: Mapping[str, Any]) -> tuple[int, str]:
 def _sort_key(row: Mapping[str, Any]) -> tuple[Any, ...]:
     coverage = row.get("coverage") or row.get("coverage_summary") or {}
     preferred = _ratio(coverage, "preferred")
-    has_positive_core_support = _support_tier(row)[0] == 0
-    req_metrics = _category_metrics(coverage, "required")
-    duties_metrics = _category_metrics(coverage, "duties")
-    core_full_sum = (req_metrics[0] if req_metrics is not None else 0.0) + (
-        duties_metrics[0] if duties_metrics is not None else 0.0
-    )
-    core_pos_sum = (req_metrics[1] if req_metrics is not None else 0.0) + (
-        duties_metrics[1] if duties_metrics is not None else 0.0
-    )
+    # Front depths are assigned within a category mask and cannot be compared
+    # across masks. Use mean observed coverage at the global cutoff. An absent
+    # category contributes no denominator; unresolved clauses in an active
+    # category still do. Strict dominance within a mask improves this key.
+    metrics = [
+        metric
+        for category in ("required", "duties")
+        if (metric := _category_metrics(coverage, category)) is not None
+    ]
+    denominator = len(metrics) or 1
     return (
-        -int(has_positive_core_support),
-        -core_full_sum,
-        -core_pos_sum,
+        -sum(full for full, _ in metrics) / denominator,
+        -sum(positive for _, positive in metrics) / denominator,
+        -len(metrics),
         -int(coverage.get("evidence_validity_provenance") or 0),
         int(coverage.get("confirmed_critical_gaps") or 0),
         -(preferred if preferred is not None else -1.0),
@@ -1604,14 +1614,14 @@ def select_requirement_aware_jobs(
 
     ordered_eligible = sorted(
         with_front,
-        key=lambda row: (int(row.pop("_support_tier_index")), int(row["pareto_front"]), *_sort_key(row)),
+        key=lambda row: (int(row.pop("_support_tier_index")), *_sort_key(row)),
     )
     admitted = ordered_eligible[:capacity]
     admitted_ids = {id(row) for row in admitted}
     for rank, row in enumerate(ordered_eligible, start=1):
         row["admission_rank"] = rank
         row["admitted"] = id(row) in admitted_ids
-        row["admission_reason"] = f"pareto_front_{row['pareto_front']}" if row["admitted"] else None
+        row["admission_reason"] = "within_core_coverage_cutoff" if row["admitted"] else None
         row["exclusion_reason"] = None if row["admitted"] else "capacity_exceeded"
 
     hard_excluded_rows.sort(key=lambda row: str(row.get("canonical_job_identity") or row.get("job_url") or ""))

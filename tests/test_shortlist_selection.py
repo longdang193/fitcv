@@ -1352,14 +1352,28 @@ def test_capacity_boundary_global_tier_order_and_positive_tier_comparison_withou
     assert [r["canonical_job_identity"] for r in same_mask_res["admitted"]] == ["z-with-partial-and-duties"]
     assert same_mask_res["admitted"][0]["pareto_front"] == 1
 
-    # 4. Cross-mask: responsibility support lifts job when required support is tied
+    # 4. Cross-mask: do not mistake strong broad fit's front 2 for a weak
+    # single-category job's independent front 1.
     cross_mask = [
-        make("a-no-duties", req_states=["S", "E"], duties_states=None),
-        make("z-with-duties", req_states=["S", "E"], duties_states=["P"]),
+        make("best", req_states=["S"] * 4, duties_states=["S"] * 4),
+        make("strong", req_states=["S", "S", "S", "P"], duties_states=["S", "S", "S", "P"]),
+        make("weak", req_states=["S", "E", "E", "E"]),
     ]
-    assert [r["canonical_job_identity"] for r in select_requirement_aware_jobs(cross_mask, capacity=1)["admitted"]] == [
-        "z-with-duties"
+    cross_mask_result = select_requirement_aware_jobs(cross_mask, capacity=2)
+    assert [r["canonical_job_identity"] for r in cross_mask_result["admitted"]] == ["best", "strong"]
+    assert cross_mask_result["admitted"][1]["pareto_front"] == 2
+    assert cross_mask_result["non_admitted"][0]["pareto_front"] == 1
+
+    # 5. No extracted duties is not equivalent to assessed duties with no proof.
+    incomplete = [
+        make("a-unresolved-duty", req_states=["S"], duties_states=["U"]),
+        make("z-no-duties", req_states=["S"]),
     ]
+    assert select_requirement_aware_jobs(incomplete, capacity=1)["admitted"][0]["canonical_job_identity"] == "z-no-duties"
+    assert select_requirement_aware_jobs(
+        [make("a-reviewed-negative", req_states=["E"]), make("z-no-core", req_states=[])], capacity=1
+    )["admitted"][0]["canonical_job_identity"] == "z-no-core"
+
 
 
 def test_truthful_states_separate_relevance_missing_reviewed_e_and_responsibility_evidence() -> None:
@@ -1464,3 +1478,21 @@ def test_student_entry_level_role_not_hard_rejected_for_uncertain_seniority_infe
         "working-student-confirmed-eligibility-fail",
         "non-student-seniority-fail",
     }
+
+
+def test_admission_respects_confirmed_eligibility_but_not_aggregate_clause_flags() -> None:
+    coverage = {
+        "required": {"ratio": 1.0},
+        "duties": {"ratio": None},
+        "confirmed_critical_gaps": 1,
+    }
+    result = select_requirement_aware_jobs(
+        [
+            {"job_url": "a-reject", "coverage": coverage, "eligibility_decision": "reject"},
+            {"job_url": "b-confirmed", "coverage": coverage, "confirmed_eligibility_failed": True},
+            {"job_url": "c-unresolved", "coverage": coverage, "eligibility_decision": "unknown"},
+        ],
+        capacity=1,
+    )
+    assert [row["job_url"] for row in result["admitted"]] == ["c-unresolved"]
+    assert {row["exclusion_reason"] for row in result["non_admitted"]} == {"hard_screening_exclusion"}

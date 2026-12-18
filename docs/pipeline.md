@@ -377,12 +377,14 @@ Phase 2 requests vector retrieval and preserves that requested strategy in diagn
 
 `pipeline.shortlist_strategy` is independent from `pipeline.retrieval_strategy`.
 The production default is `core_pareto_evidence_v1`; it retains all
-evaluation-pool rows in the admission ledger and admits at most 50. Retrieval
+evaluation-pool rows in the admission ledger. Both strategies use
+`pipeline.vector_search_top_n` as the admission ceiling (50 by default), and
+`pipeline.ai_score_top_n` cannot exceed it. Retrieval
 relevance finds candidate evidence only; it does not establish candidate support
 or decide admission. Each decision records `shortlist_strategy`,
 `eligibility_policy`, `policy_version`, `evaluation_pool_id`,
 `assessment_fingerprint`, `pareto_front`, `support_tier`, `admission_rank`,
-`coverage`, and the admission or exclusion reason (`pareto_front_<n>`,
+`coverage`, and the admission or exclusion reason (`within_core_coverage_cutoff`,
 `capacity_exceeded`, or `hard_screening_exclusion`). Use
 `query_shortlist_admission_decisions()` for complete admitted and non-admitted
 operator records; bounded stage samples remain diagnostic only.
@@ -416,14 +418,20 @@ failure, `legacy_unreviewed` items missing review provenance, and
 After authoritative Screening hard exclusions (`hard_screening_exclusion`) and
 applicable bounded reassessment, global capacity admission orders eligible jobs
 by `support_tier` (`positive_support` for core `S`/`P` -> `unresolved` for core
-`U` -> `reviewed_no_support` for reviewed core `E`), then `pareto_front`, then
-deterministic evidence tie-breakers (`evidence_validity_provenance`,
-`confirmed_critical_gaps`, `preferred` ratio, `canonical_job_identity`),
-preserving original `pareto_front` diagnostics and `N/A` category masks. The
+`U` or no extracted core clauses -> `reviewed_no_support` for reviewed core `E`).
+Within each tier, the global cutoff compares mean full support and then mean
+positive support across active core categories; tied jobs favor broader core
+coverage before the existing evidence tie-breakers. An absent category is not
+counted, while an unresolved clause within an active category stays in its
+denominator. Pareto fronts remain mask-local diagnostics, not globally
+comparable ranks. Confirmed Screening eligibility failures cannot be rescued
+by coverage; unknowns and evidence-derived duty gaps are not hard gates. The
 complete admission ledger preserves `capacity_exceeded`, rank, policy identity,
 and raw-hit presence so capacity exclusion is distinguishable from a retrieval
 miss.
 
+`pipeline.shortlist_policy` is a compatibility label for diagnostics and resume;
+it does not configure a second set of eligibility rules.
 `pipeline.shortlist_shadow_enabled` records a comparison without changing the
 legacy downstream shortlist. Shadow retrieval and requirement-aware assessment
 use the same recall-safe evaluation pool; legacy-only soft-filter exclusions are
