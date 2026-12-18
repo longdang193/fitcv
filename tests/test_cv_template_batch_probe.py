@@ -49,6 +49,7 @@ def test_30_synthetic_jobs_obey_the_cv_template(tmp_path, monkeypatch) -> None:
     calls: list[str] = []
     revision_requests: list[str] = []
     recovery_attempts = 0
+    force_bad_refs = False
     sectors = ("transport", "education", "energy", "health", "retail", "security", "research", "finance", "robotics", "logistics")
     priorities = ("quality", "monitoring", "reliability")
 
@@ -79,12 +80,16 @@ def test_30_synthetic_jobs_obey_the_cv_template(tmp_path, monkeypatch) -> None:
                 revision_requests.append(request.prompt)
                 if "mycvs_summary_over_50_words" not in request.prompt:
                     value["summary"] = "Long " * 51
-            if "Case: unknown-ref\n" in request.prompt:
+            if force_bad_refs or "Case: unknown-ref\n" in request.prompt:
                 value["projects"][0]["source_ref"] = "experience-1"
             if "Case: recover-ref\n" in request.prompt:
                 recovery_attempts += 1
                 if recovery_attempts == 1:
                     value["projects"][0]["source_ref"] = "experience-1"
+                else:
+                    assert "unknown_cv_source_ref:projects" in request.prompt
+            if "Case: recover-schema" in request.prompt and "invalid_cv_template_content" not in request.prompt:
+                value["skills"] = "not a structured skills object"
             raw = "{invalid JSON" if "Case: invalid" in request.prompt else json.dumps(value, ensure_ascii=False)
         elif request.response_mode in ("json_object", "json_schema"):
             calls.append("validate")
@@ -104,13 +109,20 @@ def test_30_synthetic_jobs_obey_the_cv_template(tmp_path, monkeypatch) -> None:
 
     monkeypatch.setattr(cv_generator, "render_cv_native_acceptance", fake_external_render)
 
-    def generate(job_id, folder, sector="transport", priority="quality", case="normal"):
+    def generate(job_id, folder, sector="transport", priority="quality", case="normal", force=False):
         return runtime.run_cv_workflow(
             job={
                 "job_id": job_id, "title": f"{sector.title()} Data Analyst",
                 "description_cleaned": f"Scenario: {sector} / {priority}\nCase: {case}\nBuild reliable SQL checks.",
             },
-            profile=profile, config=config, artifact_dir=tmp_path / folder, adapter=adapter,
+            profile=profile,
+            config=(
+                {**config, "runtime_inputs": {"system_settings_snapshot": {"maximum_attempts": 1}}}
+                if case.startswith("recover-") else config
+            ),
+            artifact_dir=tmp_path / folder,
+            adapter=adapter,
+            force_regenerate=force,
         )
 
     expected_sections = ["## Summary", "## Education", "## Experience", "## Projects", "## Certificates", "## Skills"]
@@ -165,8 +177,21 @@ def test_30_synthetic_jobs_obey_the_cv_template(tmp_path, monkeypatch) -> None:
     recovered = generate("synthetic-ref-recovered", "synthetic-ref-recovered", case="recover-ref")
     assert recovery_attempts == 2
     assert recovered["outcome"] == "accepted"
-    assert recovered["revision_count"] == 1
+    assert recovered["revision_count"] == 2
     assert len(rendered) == before_invalid + 1
+
+    calls_before = len(calls)
+    recovered_schema = generate("synthetic-schema-recovered", "synthetic-schema-recovered", case="recover-schema")
+    assert recovered_schema["outcome"] == "accepted"
+    assert recovered_schema["revision_count"] == 2
+    assert calls[calls_before:] == ["research", "compose", "compose", "validate"]
+
+    original_markdown = rendered[0]
+    force_bad_refs = True
+    failed_regeneration = generate("synthetic-00", "synthetic-00", force=True)
+    assert failed_regeneration["outcome"] == "accepted"
+    assert failed_regeneration["cv_markdown"] == original_markdown
+    assert failed_regeneration["last_attempt_error"] == "cv_workflow.compose.v3:unknown_cv_source_ref"
 
 
 @pytest.mark.parametrize(
@@ -201,6 +226,7 @@ def test_workflow_checks_enabled_summary_and_sanitizes_composer_collections(
     config = apply_cv_compatibility_projection({
         "cv": {
             "renderer": {"strategy": "mycvs_v1"},
+            "workflow": {"max_rounds": 2},
             "composition": {
                 "summary": {"enabled": summary_enabled},
                 "certifications": {"enabled": False},

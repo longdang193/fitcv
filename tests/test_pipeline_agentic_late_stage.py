@@ -4387,7 +4387,12 @@ def test_direct_cv_generation_restores_canonical_handoff_evidence_and_clauses() 
                     "clause_id": "req-sql",
                     "state": "supported",
                     "evidence_ids": [clause_eid],
-                }
+                },
+                {
+                    "clause_id": "req-ci",
+                    "state": "contradicted",
+                    "contradicting_evidence_ids": [generic_eid],
+                },
             ]
         },
         "stage5_evidence": [
@@ -4421,7 +4426,11 @@ def test_direct_cv_generation_restores_canonical_handoff_evidence_and_clauses() 
     assert item["authoritative_rank"] == 1
     assert item["authoritative_score"] == 0.72
     assert item["selection_reason"] == "core_clause_support"
-    assert clause_eid in item["evidence_selection_summary"]["handoff_restored_evidence_ids"]
+    summary = item["evidence_selection_summary"]
+    assert summary["handoff_restored_evidence_ids"] == [clause_eid]
+    assert summary["selected_evidence_ids"] == [generic_eid, clause_eid]
+    assert summary["selected_evidence_count"] == 2
+    assert summary["ranking_conflicting_evidence_ids"] == [generic_eid]
 
 
 def test_adapt_cv_workflow_result_maps_insufficient_evidence_and_preserves_other_jobs() -> None:
