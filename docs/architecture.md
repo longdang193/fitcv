@@ -55,11 +55,17 @@ Settings-specific boundary:
 
 Owns stage execution, ranking and CV lanes, validation, artifact emission, and stage-level truth.
 
-CV-analysis ownership boundary:
+CV Generation ownership boundary:
 
-- `src/fitcv/agentic_cv_analysis.py::analyze_ranked_job` owns per-job CV-analysis meaning and canonical `CvAnalysisRecord` output.
-- `src/fitcv/pipeline.py` owns batch ordering, reuse-candidate lookup, persistence, observations, and downstream projection only.
-- runtime adapters may change provider or orchestration mechanics, but not status semantics, evidence summary shape, gap meaning, or readiness output.
+- Ranking hands its final jobs directly to CV Generation. There is no executable
+  CV Analysis stage or second fit-based admission step.
+- The generation boundary prepares attributable evidence and validates the ranked
+  input. LangGraph owns Researcher, Composer, deterministic checks and independent
+  validation; qualification gaps are advisory, while invalid identity or grounding
+  blocks only the affected job.
+- Historical CV Analysis records and artifacts remain readable. A legacy checkpoint
+  completed through CV Analysis resumes at CV Generation, not after it.
+
 LLM runtime spine ownership:
 
 - `src/fitcv/llm_runtime.py` owns routed adapter execution, wire compatibility, normalized operational failures, runtime provenance, and the only persistable `llm_runtime_evidence_v1` projection for enrichment, ranking, and CV generation.
@@ -90,7 +96,7 @@ Ranking-v2 ownership:
 - production mode is `holistic_ai_only`: `holistic_ai_fit` determines `baseline_fit`; structured factors remain versioned diagnostics until a later approved mode changes policy.
 - new Stage 6 runs use `ai-only-finite-ai-score-fingerprint-url-v1`: valid finite `ai_score` is the sole ordering authority, then `raw_job_fingerprint ASC`, then `job_url ASC`. Vector evidence never enters baseline score, label, fingerprint, or tie-breaks.
 - canonical writes use `baseline_fit`, `baseline_fit_label`, and `baseline_rank`. `final_score`, `fit_label`, and `final_rank` exist only at explicit legacy read/export boundaries.
-- ranking owns baseline labels. CV analysis consumes persisted `baseline_fit_label`, or derives from persisted `baseline_fit` using the same policy thresholds when the label is absent.
+- ranking owns baseline labels. CV Generation reads the persisted label, or derives it from persisted `baseline_fit` when needed for diagnostics; it does not rerank or reapply a fit gate.
 
 Ranking uses the canonical AI score and deterministic identity tie-breakers. Candidate-declared profile preferences remain prompt context; historical per-job ratings and learned policy records are inert and do not affect new ranking.
 
