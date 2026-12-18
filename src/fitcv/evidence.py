@@ -2973,9 +2973,13 @@ def _score_channel_components(
         semantic_weight_key=semantic_weight_key,
     )
     if semantic_settings["enabled"] and config is not None and channel_key not in unavailable_channels:
+        job_texts = [str(value) for value in semantic_job_texts_fn(job_context) if value and str(value).strip()]
+        if not job_texts:
+            # There is no comparison to attempt. This is not a provider fallback.
+            return _score_components(lexical_score, None, lexical_weight=1.0, semantic_weight=0.0)
         match_detail: dict[str, Any] = {}
         semantic_score = _semantic_similarity(
-            job_texts=[str(value) for value in semantic_job_texts_fn(job_context) if value],
+            job_texts=job_texts,
             item_text=str(semantic_item_text_fn(item)),
             config=config,
             model_name=str(semantic_settings["model"]),
