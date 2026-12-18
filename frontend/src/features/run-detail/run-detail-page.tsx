@@ -576,6 +576,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
   const finalEventsCompleteRef = useRef(false);
   const terminalFinalizedRef = useRef(false);
   const stageFilterInitializedRef = useRef(Boolean(validInitialRun));
+  const stageFilterPinnedRef = useRef(false);
   const activeRun = runState && runState.run_id === runId ? runState : null;
   const isRunIdentityPending = runState !== null && runState.run_id !== runId;
   const runRef = useRef(activeRun);
@@ -645,6 +646,19 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
     },
     []
   );
+  const followResultsStage = useCallback((nextRun: PipelineRunResource) => {
+    const initialized = stageFilterInitializedRef.current;
+    stageFilterInitializedRef.current = true;
+    if (stageFilterPinnedRef.current || (initialized && !nextRun.default_results_stage)) return false;
+    const nextStage = resolveDefaultResultsStage(nextRun);
+    if (nextStage === stageFilterRef.current) return false;
+    stageFilterRef.current = nextStage;
+    clearStaleJobsState({ clearPopulation: true, clearError: true, clearBreakdown: true });
+    setStageFilter(nextStage);
+    setResultBucketFilter("all");
+    setJobsPage(1);
+    return true;
+  }, [clearStaleJobsState]);
   const cvStageStateKey = useMemo(() => getCvStageStateKey(activeRun), [activeRun]);
   const currentJobsQueryKey = useMemo(
     () =>
@@ -760,18 +774,14 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
       }
       const nextCvStageKey = getCvStageStateKey(res);
       updateRunState(res);
-      const stageDidInitialize = !stageFilterInitializedRef.current;
-      if (stageDidInitialize) {
-        setStageFilter(resolveDefaultResultsStage(res));
-        stageFilterInitializedRef.current = true;
-      }
+      const stageChanged = followResultsStage(res);
       setError(null);
       if (isInitial && !eventsHasLoadedRef.current && !eventsLoadingRef.current) {
         void loadRecentEventsRef.current({ isInitial: true, session: eventsSessionRef.current });
       }
       if (
         !isInitial &&
-        !stageDidInitialize &&
+        !stageChanged &&
         !options?.skipJobsRefreshOnStageChange &&
         prevCvStageKey !== nextCvStageKey &&
         stageFilterRef.current === "cv-generation"
@@ -794,7 +804,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
         setDetailRefreshing(false);
       }
     }
-  }, [runId, updateRunState]);
+  }, [runId, updateRunState, followResultsStage]);
 
   // ponytail: guarded jobs fetcher rejecting stale responses by request identity; add response cache if switching stages is frequent.
   const loadJobs = useCallback(
@@ -1277,7 +1287,10 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
     setCvBreakdown(null);
     updateRunState(matchingInitialRun);
     stageFilterInitializedRef.current = Boolean(matchingInitialRun);
-    setStageFilter(resolveDefaultResultsStage(matchingInitialRun));
+    stageFilterPinnedRef.current = false;
+    const initialStage = resolveDefaultResultsStage(matchingInitialRun);
+    stageFilterRef.current = initialStage;
+    setStageFilter(initialStage);
     setLoading(!matchingInitialRun);
     if (!matchingInitialRun || !initialJobs) {
       clearStaleJobsState({ clearPopulation: true, clearError: true, clearBreakdown: true });
@@ -1370,11 +1383,12 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
             pollTimerRef.current = null;
           }
           updateRunState(updatedRun);
-          void finalizeTerminal();
+          if (!followResultsStage(updatedRun)) void finalizeTerminal();
           return;
         }
 
         updateRunState(updatedRun);
+        const stageChanged = followResultsStage(updatedRun);
         if (!isRunPollingActive(updatedRun.backend_status)) {
           await refreshPausedCheckpoint();
           return;
@@ -1390,7 +1404,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
           inFlightQueryKey: inFlightJobsRequestRef.current?.queryKey ?? null,
           inFlightStartedAtRevision: inFlightJobsRequestRef.current?.startedAtRevision ?? null,
         });
-        if (shouldRefreshJobs) {
+        if (!stageChanged && shouldRefreshJobs) {
           if (stageFilterRef.current !== "cv-generation") {
             invalidateCvPopulationCache();
           }
@@ -1422,7 +1436,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
       pollAbortRef.current?.abort();
       pollAbortRef.current = null;
     };
-  }, [runId, isPollingActive, pollEvents, finalizeTerminal, loadJobs, refreshPausedCheckpoint, updateRunState, invalidateCvPopulationCache]);
+  }, [runId, isPollingActive, pollEvents, finalizeTerminal, loadJobs, refreshPausedCheckpoint, updateRunState, invalidateCvPopulationCache, followResultsStage]);
 
   const handleRefresh = useCallback(async () => {
     const refreshDetailRequestId = detailRequestIdRef.current + 1;
@@ -2319,6 +2333,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
                 ariaLabel="Pipeline stages"
                 panelId="run-results-panel"
                 onChange={(stageId) => {
+                  stageFilterPinnedRef.current = true;
                   const nextStage = stageId as RunStageId;
                   if (nextStage !== stageFilter) {
                     clearStaleJobsState({ clearPopulation: true, clearError: true });

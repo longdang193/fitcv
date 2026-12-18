@@ -95,7 +95,7 @@ def run_stage_status_from_pipeline(value: str) -> RunStageStatus:
         return RunStageStatus.FAILED
     if normalized == "cancelled":
         return RunStageStatus.CANCELLED
-    if normalized in {"skipped", "not_reached", "not_applicable"}:
+    if normalized in {"skipped", "not_applicable"}:
         return RunStageStatus.SKIPPED
     return RunStageStatus.PENDING
 

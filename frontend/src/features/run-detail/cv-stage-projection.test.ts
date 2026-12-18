@@ -49,6 +49,29 @@ function baseRun(overrides: Partial<PipelineRunResource> = {}): PipelineRunResou
 }
 
 describe("visible run progress", () => {
+  it.each(["running", "awaiting_continue"] as const)("ignores legacy future-stage skips while %s", (status) => {
+    const run = baseRun({
+      backend_status: status,
+      progress: { completed: 4, total: 5 },
+      stages: baseStages(Object.fromEntries(
+        baseStages().map((stage) => [stage.stage_id, {
+          status: stage.stage_id === "enrichment" ? "running" : "skipped",
+          results_available: false,
+        }])
+      )),
+    });
+    expect(projectVisibleProgress(run)).toEqual({ completed: 0, total: 5 });
+  });
+
+  it("does not count an in-progress CV aggregate with some completed jobs", () => {
+    const run = baseRun({ backend_status: "running" });
+    const stages = projectVisibleStages(baseStages({
+      "cv-generation": { status: "running" },
+    }), { run });
+    stages[4] = { ...stages[4], status: "partial" };
+    expect(projectVisibleProgress(run, stages)).toEqual({ completed: 4, total: 5 });
+  });
+
   it("clamps legacy progress to the visible stage count when stage details are absent", () => {
     expect(projectVisibleProgress(baseRun({ stages: [], progress: { completed: 8, total: 8 } }))).toEqual({
       completed: 5,
