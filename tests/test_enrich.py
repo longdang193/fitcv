@@ -2848,3 +2848,21 @@ def test_location_only_scraper_echo_or_unmatched_quote_is_not_enrichment(actual_
     row = merge_scraped_and_enriched(job, {"actual_location": actual_location}, {})
     assert not row["actual_location_description_backed"]
     assert _is_semantically_blank_enrichment_row(row)
+
+
+def test_enrichment_contract_reuses_identical_prompt_at_different_paths(monkeypatch, tmp_path):
+    from dataclasses import replace
+    from fitcv import enrich
+
+    definition = enrich.get_prompt_definition("enrich.extraction.v1")
+    original = enrich.build_enrich_contract_fingerprint()
+    same_template = tmp_path / "other-checkout" / definition.template_path.name
+    same_template.parent.mkdir()
+    same_template.write_bytes(definition.template_path.read_bytes())
+    monkeypatch.setattr(enrich, "get_prompt_definition", lambda _id: replace(definition, template_path=same_template))
+
+    assert enrich.get_enrich_prompt_provenance()["template_path"] == str(same_template)
+    assert enrich.build_enrich_contract_fingerprint()["fingerprint"] == original["fingerprint"]
+
+    same_template.write_bytes(same_template.read_bytes() + b"\nUse source evidence.")
+    assert enrich.build_enrich_contract_fingerprint()["fingerprint"] != original["fingerprint"]

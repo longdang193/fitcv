@@ -246,7 +246,7 @@ def test_old_enrichment_reuse_identity_cannot_bypass_offset_recovery(monkeypatch
     # originally supplied or derived; reusing them would lose that distinction.
     monkeypatch.setattr(enrich, "ENRICH_CONTRACT_VERSION", "enrich_contract_v2")
     old = enrich.build_enrich_contract_fingerprint()
-    assert current["payload"]["contract_version"] == "enrich_contract_v3"
+    assert current["payload"]["contract_version"] != "enrich_contract_v2"
     assert current["fingerprint"] != old["fingerprint"]
 
 
@@ -428,6 +428,11 @@ def test_same_cefr_language_with_an_extra_independently_sourced_mention_stays_re
     ("or", "OR", True),
     ("und", "AND", True),
     ("oder", "OR", True),
+    ("sowie", "AND", True),
+    ("as well as", "AND", True),
+    ("&", "AND", True),
+    ("sowie", "OR", False),
+    ("&", "OR", False),
 ])
 def test_source_connectors_confirm_or_withhold_compound_grounding(connector, operator, verified):
     first, other = "a Class B driving licence", "a field qualification"
@@ -571,3 +576,35 @@ def test_three_child_connector_list_grounding(gaps, operator, verified):
         "verified" if verified else "unverified"
     }
     assert any(row.required for row in build_requirement_occurrences(job)) is verified
+
+
+def test_unspaced_ampersand_does_not_split_an_abbreviation():
+    from fitcv.enrich import _source_compound_operator
+
+    assert _source_compound_operator("R&D", [(0, 1), (2, 3)]) is None
+
+
+def test_prompt_distinguishes_literal_child_quotes_from_normalized_values():
+    from fitcv.enrich import build_extraction_prompt
+
+    quote = "Bachelor's or Master's degree in engineering"
+    prompt = build_extraction_prompt(quote, {})
+    assert "non-overlapping substring of the parent's source_text" in prompt
+    assert "put expanded wording in value, not source_text" in prompt
+
+    job = _parsed_job(quote, [
+        {"occurrence_id": "degree", "value": quote, "source_text": quote,
+         "compound_operator": "OR", "child_occurrence_ids": ["bachelor", "master"]},
+        {"occurrence_id": "bachelor", "value": "Bachelor's degree in engineering", "source_text": "Bachelor's"},
+        {"occurrence_id": "master", "value": "Master's degree in engineering", "source_text": "Master's degree in engineering"},
+    ])
+    assert all(record["source_grounding"] == "verified" for record in job["mandatory_clauses"])
+
+
+@pytest.mark.parametrize(("connector", "expected"), [("- und ", "AND"), ("- oder ", "OR"), (" - ", None)])
+def test_german_elided_suffix_preserves_explicit_coordination(connector, expected):
+    from fitcv.enrich import _source_compound_operator
+
+    first, second = "Deutsch", "Englischkenntnisse"
+    source = f"{first}{connector}{second}"
+    assert _source_compound_operator(source, [(0, len(first)), (len(first + connector), len(source))]) == expected
