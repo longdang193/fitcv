@@ -599,3 +599,12 @@ def test_prompt_distinguishes_literal_child_quotes_from_normalized_values():
         {"occurrence_id": "master", "value": "Master's degree in engineering", "source_text": "Master's degree in engineering"},
     ])
     assert all(record["source_grounding"] == "verified" for record in job["mandatory_clauses"])
+
+
+@pytest.mark.parametrize(("connector", "expected"), [("- und ", "AND"), ("- oder ", "OR"), (" - ", None)])
+def test_german_elided_suffix_preserves_explicit_coordination(connector, expected):
+    from fitcv.enrich import _source_compound_operator
+
+    first, second = "Deutsch", "Englischkenntnisse"
+    source = f"{first}{connector}{second}"
+    assert _source_compound_operator(source, [(0, len(first)), (len(first + connector), len(source))]) == expected

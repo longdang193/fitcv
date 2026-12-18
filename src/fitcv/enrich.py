@@ -1367,6 +1367,11 @@ _COMPOUND_CONNECTOR_GAP = re.compile(
 )
 
 
+# German coordinated words can omit a shared suffix, e.g. Deutsch- und
+# Englischkenntnisse. Require the attached hyphen plus an explicit conjunction.
+_GERMAN_ELISION_CONNECTOR_GAP = re.compile(r"-[ \t]+(und|oder)[\s,;()\[\]{}]*", re.IGNORECASE)
+
+
 def _source_compound_operator(source: str, spans: list[tuple[int, int]]) -> str | None:
     """Recognize only a consistent explicit connector between quoted children."""
     ordered = sorted(spans)
@@ -1375,7 +1380,7 @@ def _source_compound_operator(source: str, spans: list[tuple[int, int]]) -> str 
         if previous_end > start:
             return None
         separator = source[previous_end:start]
-        gap = _COMPOUND_CONNECTOR_GAP.fullmatch(separator)
+        gap = _COMPOUND_CONNECTOR_GAP.fullmatch(separator) or _GERMAN_ELISION_CONNECTOR_GAP.fullmatch(separator)
         if gap is None:
             return None
         connector = gap.group(1)
