@@ -24,6 +24,7 @@ from copy import deepcopy
 from types import SimpleNamespace
 from typing import Any, Callable, Mapping
 
+from fitcv.candidate import flatten_rankable_skills
 from fitcv.fit_factors import build_candidate_fit_context
 from fitcv.config import (
     resolve_retrieval_strategy,
@@ -40,7 +41,7 @@ from fitcv.evidence import (
     resolve_experience_evidence_mode,
     retrieve_evidence_bundle,
 )
-from fitcv.pipeline_stages.common import primary_job_identity_key
+from fitcv.pipeline_stages.common import extract_job_url, primary_job_identity_key
 from fitcv.embeddings import embed_shadow_evaluation_pool
 from fitcv.embeddings import build_embedding_contract_fingerprint, get_embedding_backend
 from fitcv.shortlist_progress import ShortlistProgress
@@ -702,10 +703,23 @@ def _execute_requirement_aware_shortlist_stage(
         evidence_by_job,
         assessment_complete=True,
     )
+    raw_descriptions_by_url: dict[str, str] = {}
+    for raw_job in state.get("raw_jobs") or []:
+        if not isinstance(raw_job, Mapping):
+            continue
+        description = raw_job.get("description") or raw_job.get("raw_description")
+        if (url := extract_job_url(raw_job)) and isinstance(description, str):
+            # Normalization keeps the first row for exact input duplicates.
+            # Read raw layout from that same input, never another posting.
+            raw_descriptions_by_url.setdefault(url, description)
+    ai_capacity = (config.get("pipeline") or {}).get("ai_score_top_n")
     decision = select_requirement_aware_jobs(
         rows,
+        raw_descriptions_by_url=raw_descriptions_by_url,
         reassess_fn=reassess_fn,
         max_attempts=max_attempts,
+        ai_capacity=int(ai_capacity) if ai_capacity is not None else None,
+        candidate_profile_terms=flatten_rankable_skills(profile),
         capacity=(
             capacity
             if capacity is not None
@@ -779,6 +793,13 @@ def _execute_requirement_aware_shortlist_stage(
             "shortlist_status": "shortlist_admitted" if row.get("admitted") else "not_admitted",
             "raw_hit_present": False,
             "admission_reason": row.get("admission_reason"),
+            # decision_json persists coverage, not arbitrary fields on ledger rows.
+            "coverage": {
+                **(row.get("coverage") or {}),
+                "shortlist_extraction_confidence": row.get("shortlist_extraction_confidence"),
+                "shortlist_uncertainty_reasons": row.get("shortlist_uncertainty_reasons"),
+                "shortlist_raw_profile_match_count": row.get("shortlist_raw_profile_match_count"),
+            },
             "exclusion_reason": row.get("exclusion_reason"),
             "shortlist_strategy": "core_pareto_evidence_v1",
             "eligibility_policy": resolve_shortlist_policy(config, strategy="core_pareto_evidence_v1"),
@@ -796,6 +817,8 @@ def _execute_requirement_aware_shortlist_stage(
         "requirement_contract_version": decision["requirement_contract_version"],
         "admission_capacity": decision["admission_capacity"],
         "evaluation_pool_size": len(rows),
+        "effective_ai_capacity": decision["effective_ai_capacity"],
+        "uncertain_rescue_count": decision["uncertain_rescue_count"],
         "evaluation_pool_id": decision["evaluation_pool_id"],
         "decision_fingerprint": decision["decision_fingerprint"],
         "assessment_fingerprint": decision["assessment_fingerprint"],

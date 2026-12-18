@@ -1496,3 +1496,47 @@ def test_admission_respects_confirmed_eligibility_but_not_aggregate_clause_flags
     )
     assert [row["job_url"] for row in result["admitted"]] == ["c-unresolved"]
     assert {row["exclusion_reason"] for row in result["non_admitted"]} == {"hard_screening_exclusion"}
+
+
+def test_cutoff_protects_clean_short_and_broad_fit_but_reserves_plausible_uncertain_job():
+    def row(name, states, **extra):
+        wording = ["SQL", "forecasting", "dashboard", "reporting", "analysis"][:len(states)]
+        coverage = build_coverage_summary(
+            {"category": "required", "state": state, "source_wording": word}
+            for state, word in zip(states, wording, strict=True)
+        )
+        return {"job_url": name, "coverage": coverage, **extra}
+
+    clean_short = row("clean-short", ["S"], description="Requirements:\n- SQL")
+    clean_broad = row("clean-broad", ["S", "S", "S", "S", "E"])
+    clean_last = row("clean-last", ["S", "E"])
+    omitted = row("omitted", ["S"], description="Required qualifications:\n- SQL\n- Valid driver's licence")
+    fallback = row(
+        "fallback", [], enrich_reuse_status="enrichment_fallback",
+        description="Build forecasting and dashboard tools.",
+    )
+    weak_fallback = row("weak", [], enrich_reuse_status="enrichment_fallback", description="Forecasting")
+    blocked = row(
+        "blocked", [], enrich_reuse_status="enrichment_fallback",
+        description="Forecasting, dashboard and SQL", eligibility_decision="reject",
+    )
+    args = {"capacity": 4, "ai_capacity": 3, "candidate_profile_terms": ["forecasting", "dashboard", "SQL"]}
+    result = select_requirement_aware_jobs(
+        [blocked, fallback, weak_fallback, omitted, clean_broad, clean_last, clean_short], **args
+    )
+    assert [item["job_url"] for item in result["admitted"]] == ["clean-short", "clean-broad", "fallback", "clean-last"]
+    assert result["uncertain_rescue_count"] == 1
+    assert result["admitted"][2]["admission_reason"] == "uncertain_raw_profile_match_reserve"
+    by_name = {item["job_url"]: item for item in result["rows"]}
+    assert by_name["clean-short"]["shortlist_uncertainty_reasons"] == []
+    assert by_name["omitted"]["shortlist_uncertainty_reasons"] == ["raw_required_bullet_not_represented"]
+    assert by_name["omitted"]["shortlist_unverified_source_clauses"]
+    assert by_name["omitted"]["coverage"]["required"]["ratio"] == 1.0  # Fit is not rewritten.
+    assert by_name["blocked"]["exclusion_reason"] == "hard_screening_exclusion"
+
+    tiny_budget = select_requirement_aware_jobs([fallback, clean_short], **{**args, "ai_capacity": 1})
+    assert tiny_budget["admitted"][0]["job_url"] == "clean-short"
+    assert tiny_budget["uncertain_rescue_count"] == 0
+    clean_result = select_requirement_aware_jobs([clean_broad, clean_last, clean_short], **args)
+    assert [item["job_url"] for item in clean_result["admitted"]] == ["clean-short", "clean-broad", "clean-last"]
+    assert clean_result["uncertain_rescue_count"] == 0

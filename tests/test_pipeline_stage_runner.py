@@ -1473,3 +1473,27 @@ def test_requirement_aware_shortlist_uses_configured_admission_capacity(monkeypa
     )
     assert len(admitted) == configured_cap
     assert state["shortlist_diagnostics"]["admission_capacity"] == configured_cap
+
+
+def test_shortlist_confidence_uses_original_raw_layout_after_normalization(monkeypatch) -> None:
+    from fitcv.normalize import normalize_job
+
+    raw = {"jobUrl": "https://example.test/shortlist", "description": "Requirements:\n- SQL\n- Valid driver's licence"}
+    normalized = normalize_job(raw)
+    assert "\n" not in normalized["description"]
+    normalized["requirement_occurrences"] = [
+        {"occurrence_id": "sql", "source_wording": "SQL", "category": "required"}
+    ]
+    monkeypatch.setattr(pipeline_stage_runner, "retrieve_evidence_bundle", lambda *_args, **_kwargs: {
+        "assessment_candidates": [{"evidence_id": "sql-proof", "requirement_assessments": {
+            "sql": {"qualified_support": True, "canonical_match": True}
+        }}]
+    })
+    state = {"raw_jobs": [raw]}
+    admitted, *_ = pipeline_stage_runner._execute_requirement_aware_shortlist_stage(
+        run_id="raw-shortlist-context", state=state, profile={"skills": ["SQL"]},
+        passed_jobs=[normalized], config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}},
+        reporter=None, pipeline_store=object(), set_span_attributes=lambda _attributes: None, persist=False,
+    )
+    assert admitted[0]["shortlist_uncertainty_reasons"] == ["raw_required_bullet_not_represented"]
+    assert [clause["source_wording"] for clause in admitted[0]["coverage"]["states"]] == ["SQL"]

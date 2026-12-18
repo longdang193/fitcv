@@ -19,7 +19,7 @@ from fitcv.contracts import (
 COVERAGE_STATES = frozenset({"S", "P", "E", "U"})
 ADMISSION_CAPACITY = 50
 DEFAULT_MAX_ASSESSMENT_ATTEMPTS = 2
-SHORTLIST_POLICY_VERSION = "shortlist_policy_v2"
+SHORTLIST_POLICY_VERSION = "shortlist_policy_v3"
 SUPPORT_TIER_LABELS = {
     0: "positive_support",
     1: "unresolved",
@@ -1396,6 +1396,137 @@ def _support_tier(row: Mapping[str, Any]) -> tuple[int, str]:
     return 2, SUPPORT_TIER_LABELS[2]
 
 
+# This is only an extraction check. Raw text never becomes a canonical clause
+# or an eligibility verdict; the conservative parser can legitimately miss it.
+_RAW_JD_CHAR_LIMIT = 12_000
+_RAW_JD_LINE_LIMIT = 160
+_REQUIRED_HEADING = re.compile(
+    r"(?:requirements|required qualifications|required skills|mandatory requirements|"
+    r"minimum qualifications|must[- ]haves?|anforderungen|voraussetzungen|muss[- ]kriterien)",
+    re.IGNORECASE,
+)
+_RAW_BULLET = re.compile(r"^(?:[-*•▪]|\d+[.)])\s+(.+)$")
+_RAW_WORD = re.compile(r"[^\W_]+[+#]*")
+_RAW_STOP_WORDS = frozenset({
+    "a", "an", "and", "of", "or", "to", "the", "with", "for", "in", "are", "is", "must",
+    "required", "mandatory", "have", "at", "least", "experience", "knowledge", "skills",
+    "und", "oder", "mit", "in", "von", "eine", "einen", "ein", "sind", "erforderlich", "kenntnisse",
+})
+_MANDATORY_DETAIL = re.compile(
+    r"\b(?:licen[cs]e|permits?|clearances?|authori[sz]ation|visa|führerschein|"
+    r"arbeitserlaubnis|sicherheitsüberprüfung)\b"
+)
+
+
+def _raw_words(text: str) -> set[str]:
+    return set(_RAW_WORD.findall(text.casefold())) - _RAW_STOP_WORDS
+
+
+def _mandatory_details(text: str) -> set[str]:
+    return {
+        detail.replace("licence", "license").replace("authorisation", "authorization")
+        for detail in _MANDATORY_DETAIL.findall(text.casefold())
+    }
+
+
+def _unrepresented_required_bullets(text: str, core_wording: list[str]) -> list[str]:
+    core_tokens = {_words for wording in core_wording if (_words := frozenset(_raw_words(wording)))}
+    core_details = _mandatory_details(" ".join(core_wording))
+    observed: set[frozenset[str]] = set()
+    unmatched: list[str] = []
+    in_requirements = False
+    for raw_line in text.splitlines()[:_RAW_JD_LINE_LIMIT]:
+        line = raw_line.strip()
+        if not line:
+            continue
+        if _REQUIRED_HEADING.fullmatch(line.strip("#*: ").strip()):
+            in_requirements = True
+            continue
+        bullet = _RAW_BULLET.fullmatch(line)
+        if bullet is None:
+            in_requirements = False
+            continue
+        if not in_requirements:
+            continue
+        clause = bullet[1]
+        if _mandatory_details(clause) - core_details:
+            return [clause[:220]]
+        terms = frozenset(_raw_words(clause))
+        if terms:
+            observed.add(terms)
+            if len(unmatched) < 2 and not any(existing <= terms or terms <= existing for existing in core_tokens):
+                unmatched.append(clause[:220])
+    # A lexical difference alone is not concrete evidence of an omission:
+    # allow paraphrases unless structural cardinality corroborates it.
+    return unmatched if len(observed) > len(core_tokens) else []
+
+
+def _raw_profile_pattern(terms: Iterable[str]) -> re.Pattern[str] | None:
+    normalized = sorted({
+        " ".join(term.casefold().split())
+        for term in terms
+        if isinstance(term, str) and 2 <= len(term.strip()) <= 80
+    }, key=lambda value: (-len(value), value))[:120]
+    if not normalized:
+        return None
+    alternatives = "|".join(re.escape(term).replace(r"\ ", r"[ \t]+") for term in normalized)
+    return re.compile(rf"(?<![\w+#])(?:{alternatives})(?![\w+#])")
+
+
+def _stamp_extraction_confidence(
+    row: dict[str, Any], profile_pattern: re.Pattern[str] | None, raw_description: str | None,
+) -> None:
+    coverage = row.get("coverage") or row.get("coverage_summary") or {}
+    wording = [
+        str(state.get("source_wording") or state.get("requirement") or "")
+        for state in coverage.get("states") or []
+        if isinstance(state, Mapping) and str(state.get("category") or "") in {"required", "duties"}
+    ]
+    text = str(
+        raw_description or row.get("raw_description") or row.get("description")
+        or row.get("description_cleaned") or ""
+    )[
+        :_RAW_JD_CHAR_LIMIT
+    ]
+    reasons = []
+    if row.get("enrich_reuse_status") == "enrichment_fallback":
+        reasons.append("enrichment_fallback")
+    snippets: list[str] = []
+    if all(_category_metrics(coverage, category) is None for category in ("required", "duties")):
+        reasons.append("no_extracted_core_clauses")
+    elif wording and (snippets := _unrepresented_required_bullets(text, wording)):
+        reasons.append("raw_required_bullet_not_represented")
+    if snippets:
+        row["shortlist_unverified_source_clauses"] = snippets
+    row["shortlist_extraction_confidence"] = "uncertain" if reasons else "no_uncertainty_signal"
+    row["shortlist_uncertainty_reasons"] = reasons
+    row["shortlist_raw_profile_match_count"] = (
+        len({" ".join(match.group().split()) for match in profile_pattern.finditer(text.casefold())})
+        if reasons and profile_pattern is not None
+        else 0
+    )
+
+
+def _reserve_uncertain_slot(ordered: list[dict[str, Any]], ai_cutoff: int) -> dict[str, Any] | None:
+    # Preserve the primary slot and avoid promoting weak/unsupported rows or
+    # taking a second rescue when a plausible uncertain job already gets scored.
+    if not 2 <= ai_cutoff < len(ordered):
+        return None
+    plausible = [
+        (index, row)
+        for index, row in enumerate(ordered)
+        if row["shortlist_extraction_confidence"] == "uncertain"
+        and row["shortlist_raw_profile_match_count"] >= 2
+        and row["support_tier"] != "reviewed_no_support"
+    ]
+    if not plausible or plausible[0][0] < ai_cutoff:
+        return None
+    index, _ = max(plausible, key=lambda pair: pair[1]["shortlist_raw_profile_match_count"])
+    rescued = ordered.pop(index)
+    ordered.insert(ai_cutoff - 1, rescued)
+    return rescued
+
+
 def _sort_key(row: Mapping[str, Any]) -> tuple[Any, ...]:
     coverage = row.get("coverage") or row.get("coverage_summary") or {}
     preferred = _ratio(coverage, "preferred")
@@ -1592,6 +1723,9 @@ def select_requirement_aware_jobs(
     rows: Iterable[Mapping[str, Any]],
     *,
     capacity: int = ADMISSION_CAPACITY,
+    ai_capacity: int | None = None,
+    candidate_profile_terms: Iterable[str] = (),
+    raw_descriptions_by_url: Mapping[str, str] | None = None,
     reassess_fn: Callable[[dict[str, Any], list[dict[str, Any]], int], Any] | None = None,
     max_attempts: int = DEFAULT_MAX_ASSESSMENT_ATTEMPTS,
 ) -> dict[str, Any]:
@@ -1633,6 +1767,7 @@ def select_requirement_aware_jobs(
             separators=(",", ":"),
         ).encode("utf-8")
     ).hexdigest()
+    profile_pattern = _raw_profile_pattern(candidate_profile_terms)
     fronts = build_pareto_fronts(eligible_rows)
     with_front: list[dict[str, Any]] = []
     for front_number, front in enumerate(fronts, start=1):
@@ -1640,19 +1775,26 @@ def select_requirement_aware_jobs(
             tier_index, tier_label = _support_tier(row)
             row["pareto_front"] = front_number
             row["support_tier"] = tier_label
-            row["_support_tier_index"] = tier_index
+            raw_url = str(row.get("source_job_url") or row.get("job_url") or "").strip()
+            _stamp_extraction_confidence(row, profile_pattern, (raw_descriptions_by_url or {}).get(raw_url))
+            uncertain = row["shortlist_extraction_confidence"] == "uncertain"
+            # Retain exact coverage/fit diagnostics while protecting clean
+            # positive evidence from an apparently perfect incomplete extract.
+            row["_admission_order"] = (max(tier_index, int(uncertain)), uncertain)
             with_front.append(row)
 
-    ordered_eligible = sorted(
-        with_front,
-        key=lambda row: (int(row.pop("_support_tier_index")), *_sort_key(row)),
-    )
+    ordered_eligible = sorted(with_front, key=lambda row: (*row.pop("_admission_order"), *_sort_key(row)))
+    effective_ai_capacity = max(0, min(capacity, capacity if ai_capacity is None else ai_capacity))
+    rescued = _reserve_uncertain_slot(ordered_eligible, effective_ai_capacity)
     admitted = ordered_eligible[:capacity]
     admitted_ids = {id(row) for row in admitted}
     for rank, row in enumerate(ordered_eligible, start=1):
         row["admission_rank"] = rank
         row["admitted"] = id(row) in admitted_ids
-        row["admission_reason"] = "within_core_coverage_cutoff" if row["admitted"] else None
+        row["admission_reason"] = (
+            "uncertain_raw_profile_match_reserve" if row is rescued else
+            "within_core_coverage_cutoff" if row["admitted"] else None
+        )
         row["exclusion_reason"] = None if row["admitted"] else "capacity_exceeded"
 
     hard_excluded_rows.sort(key=lambda row: str(row.get("canonical_job_identity") or row.get("job_url") or ""))
@@ -1684,7 +1826,10 @@ def select_requirement_aware_jobs(
     fingerprint_payload = [
         {
             key: row.get(key)
-            for key in ("canonical_job_identity", "job_url", "admitted", "admission_rank", "pareto_front", "support_tier", "exclusion_reason")
+            for key in (
+                "canonical_job_identity", "job_url", "admitted", "admission_rank", "pareto_front", "support_tier",
+                "admission_reason", "exclusion_reason", "shortlist_extraction_confidence", "shortlist_uncertainty_reasons",
+            )
         }
         for row in ordered
     ]
@@ -1692,6 +1837,8 @@ def select_requirement_aware_jobs(
     return {
         "strategy": "core_pareto_evidence_v1",
         "admission_capacity": capacity,
+        "effective_ai_capacity": effective_ai_capacity,
+        "uncertain_rescue_count": int(rescued is not None),
         "rows": ordered,
         "admitted": admitted,
         "non_admitted": [row for row in ordered if not row["admitted"]],

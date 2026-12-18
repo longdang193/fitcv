@@ -391,6 +391,13 @@ Examples:
 - provider-capacity-contract: per-provider in-flight request capacity defaults to `8` (matching `LlmTransportPool` connection limits and current stage concurrency bounds) and can be configured via `control_plane.providers.<provider>.max_in_flight` (or FitCV Local controller overlay `providers.<provider>.max_in_flight`) and optional `llm_runtime` overrides (`llm_runtime.provider_max_in_flight.<provider>`, `llm_runtime.providers.<provider>.max_in_flight`, `llm_runtime.max_in_flight`); precedence is `llm_runtime` per-provider override > `control_plane.providers.<provider>.max_in_flight` > `llm_runtime.max_in_flight` > `8`. Capacity composes with `LlmTransportPool` leases and per-provider pacing, isolates providers from head-of-line blocking, and releases slots before retry backoff or local parsing/validation.
 - enrich-runtime-contract: one fresh job is submitted per executor task; completed rows return in input order and persistence flushes internally after ten completed rows plus the final remainder
 - ranking-runtime-contract: one selected job is submitted per executor task; concurrency caps simultaneous jobs and returned rows preserve input order
+- Ranking keeps the normal context unchanged when the serialized request fits. Under
+  pressure it retains the required job/profile facts and first reserves source-backed
+  or reviewed requirement evidence, then packs optional job descriptors and
+  candidate work/project background into the spare room. Lexical-only evidence does
+  not displace otherwise fitting background. If the required facts exceed the request
+  budget on their own, the job is not sent to the scorer. Visibility diagnostics
+  distinguish omitted optional fields/records and evidence actually sent.
 - `pipeline.ai_score_top_n` is the normal AI scoring prefix. If invalid or retryable scores
   (or a job-specific request budget rejection) leave the configured final list short, ranking
   can score one additional wave of already-admitted jobs in shortlist order. That wave is

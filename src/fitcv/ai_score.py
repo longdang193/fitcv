@@ -80,6 +80,10 @@ _RANKING_EVIDENCE_HEADING = "\n\nTop matched candidate evidence:\n"
 RANKING_MAX_SKILLS = 8
 RANKING_MAX_REQUIREMENT_IDS = 32
 _RESOLVED_RANKING_REQUEST_KEY = "_resolved_ranking_request"
+# Keep requirements, fallback source text, skills/languages, eligibility facts,
+# and the profile's explicit mandatory facts intact. These fields are only background.
+_RANKING_OPTIONAL_JOB_FIELDS = ("preferred_skills", "seniority", "job_family", "domain", "unverified_source_clauses")
+_RANKING_OPTIONAL_CANDIDATE_FIELDS = ("employment", "projects", "achievements")
 
 
 def _ranking_request_max_chars(config: dict[str, Any] | None) -> int:
@@ -351,6 +355,55 @@ def _ranking_evidence_text(item: Any) -> str:
         fields.append(json.dumps(requirement_assessments, ensure_ascii=False, sort_keys=True))
     return " | ".join(value for value in fields if value)
 
+def _ranking_priority_proof(item: Any) -> bool:
+    if not isinstance(item, dict):
+        return False
+    assessments = item.get("requirement_assessments")
+    if isinstance(assessments, dict):
+        assessments = assessments.values()
+    elif not isinstance(assessments, list):
+        assessments = ()
+    return any(
+        isinstance(assessment, dict)
+        and assessment.get("category") in {"required", "mandatory"}
+        and (assessment.get("coverage_state") == "S" or assessment.get("contradiction"))
+        for assessment in assessments
+    ) or (
+        item.get("support_state") == "supported"
+        and bool(item.get("source_ref") or item.get("source_refs"))
+    )
+
+
+def _ranking_required_payload(payload: dict[str, Any], optional_fields: tuple[str, ...]) -> dict[str, Any]:
+    return {key: value for key, value in payload.items() if key not in optional_fields}
+
+
+def _largest_fitting_prefix(size: int, fits: Callable[[int], bool]) -> int:
+    """Return the largest fitting prefix. The empty prefix must already fit."""
+    low, high = 0, size
+    while low < high:
+        middle = (low + high + 1) // 2
+        if fits(middle):
+            low = middle
+        else:
+            high = middle - 1
+    return low
+
+
+def _ranking_context_tokens(value: Any) -> set[str]:
+    return set(re.findall(r"[^\W_][\w+#.]+", str(value).casefold()))
+
+
+def _ranking_context_terms(payload: dict[str, Any]) -> set[str]:
+    value = " ".join(
+        str(payload.get(key) or "")
+        for key in ("title", "required_skills", "technology_requirements", "responsibilities", "mandatory_clauses")
+    )
+    return _ranking_context_tokens(value) - {
+        "the", "and", "for", "with", "from", "requirements", "required", "none",
+    }
+
+
 def build_ranking_request(
     job: dict[str, Any],
     candidate_summary: str,
@@ -581,72 +634,143 @@ def build_ranking_request(
             _resolved_replacement_text=replacement_text,
         )
 
-    prompt = ""
     selected_job = jd_summary
     selected_candidate = candidate_text
-    selected_evidence = [_ranking_evidence_text(item) for item in evidence]
-    context_candidates: list[tuple[str, str, list[str]]] = [(jd_summary, candidate_text, [])]
+    evidence_texts = [_ranking_evidence_text(item) for item in evidence]
+    visible_indices = list(range(len(evidence)))
     job_payload = _structured_payload(jd_summary)
-    if job_payload is not None:
-        reduced_job = dict(job_payload)
-        for field in ("preferred_skills", "domain", "job_family", "seniority"):
-            if field in reduced_job:
-                reduced_job.pop(field)
-                context_candidates.append(
-                    (_serialize_payload(reduced_job), candidate_text, [f"job_optional:{field}"])
+    candidate_payload = _structured_payload(candidate_text)
+    prompt = render_prompt(jd_summary, candidate_text, evidence_texts)
+    if serialized_request_size(prompt) > request_max_chars:
+        assessed_indices = set(source.get("_ranking_priority_evidence_indices") or [])
+        protected = [
+            index for index, item in enumerate(evidence)
+            if index in assessed_indices or _ranking_priority_proof(item)
+        ]
+        protected_set = set(protected)
+        supporting = [index for index in visible_indices if index not in protected_set]
+        job_context = job_payload
+        candidate_context = candidate_payload
+
+        def job_text() -> str:
+            return jd_summary if job_context is None else _serialize_payload(job_context)
+
+        def candidate_text_at_budget() -> str:
+            return candidate_text if candidate_context is None else _serialize_payload(candidate_context)
+
+        def render_at(indices: list[int]) -> str:
+            return render_prompt(
+                job_text(), candidate_text_at_budget(), [evidence_texts[i] for i in indices]
+            )
+
+        prompt_cache: dict[tuple[int, ...], str] = {}
+
+        def fits(indices: list[int]) -> bool:
+            key = tuple(indices)
+            if key not in prompt_cache:
+                prompt_cache[key] = render_at(indices)
+            return serialized_request_size(prompt_cache[key]) <= request_max_chars
+
+        if not fits(protected):
+            job_context = (
+                _ranking_required_payload(job_payload, _RANKING_OPTIONAL_JOB_FIELDS)
+                if job_payload is not None else None
+            )
+            candidate_context = (
+                _ranking_required_payload(candidate_payload, _RANKING_OPTIONAL_CANDIDATE_FIELDS)
+                if candidate_payload is not None else None
+            )
+            prompt_cache.clear()
+            if not fits([]):
+                raise RankingInputBudgetExceeded(
+                    f"ranking request mandatory contract exceeds {request_max_chars:,} characters",
+                    visibility_manifest={
+                        "job": {**job_visibility, "rendered_fields": [], "model_visible_fields": []},
+                        "candidate": {**candidate_visibility, "rendered_fields": [], "model_visible_fields": []},
+                        "evidence": {
+                            "raw_count": int(source.get("_ranking_evidence_pool_count", len(evidence))),
+                            "selected_count": len(evidence),
+                            "rendered_count": 0,
+                            "model_visible_count": 0,
+                            "omitted_count": len(evidence),
+                        },
+                        "mandatory_core_complete": False,
+                    },
                 )
 
-    for job_value, candidate_value, context_steps in context_candidates:
-        prompt_by_evidence_count: dict[int, str] = {}
+            if not fits(protected):
+                keep = _largest_fitting_prefix(len(protected), lambda count: fits(protected[:count]))
+                protected = protected[:keep]
 
-        def prompt_for_count(evidence_count: int) -> str:
-            if evidence_count not in prompt_by_evidence_count:
-                prompt_by_evidence_count[evidence_count] = render_prompt(
-                    job_value,
-                    candidate_value,
-                    selected_evidence[:evidence_count],
-                )
-            return prompt_by_evidence_count[evidence_count]
+            # Spend only the remaining space on optional context. Preserve the usual
+            # context and ordering on the fast path; under pressure prefer job-matching
+            # records instead of retaining a fixed number from the profile.
+            job_terms = _ranking_context_terms(job_payload or {})
+            for scope, full, packed, fields in (
+                ("job", job_payload, job_context, _RANKING_OPTIONAL_JOB_FIELDS),
+                ("candidate", candidate_payload, candidate_context, _RANKING_OPTIONAL_CANDIDATE_FIELDS),
+            ):
+                if packed is None or full is None:
+                    continue
+                for field in fields:
+                    if field not in full:
+                        continue
+                    value = full[field]
+                    packed[field] = value
+                    if serialized_request_size(render_at(protected)) <= request_max_chars:
+                        continue
+                    packed.pop(field)
+                    if isinstance(value, list) and value:
+                        ranked_context = (
+                            sorted(value, key=lambda row: -len(job_terms & _ranking_context_tokens(row)))
+                            if scope == "candidate" and job_terms else value
+                        )
 
-        floor_prompt = prompt_for_count(0)
-        if serialized_request_size(floor_prompt) > request_max_chars:
-            continue
-        full_count = len(selected_evidence)
-        if serialized_request_size(prompt_for_count(full_count)) <= request_max_chars:
-            chosen_count = full_count
-        else:
-            low, high = 0, full_count
-            while low < high:
-                middle = (low + high + 1) // 2
-                if serialized_request_size(prompt_for_count(middle)) <= request_max_chars:
-                    low = middle
-                else:
-                    high = middle - 1
-            chosen_count = low
-        prompt = prompt_for_count(chosen_count)
-        selected_job = job_value
-        selected_candidate = candidate_value
-        selected_evidence = selected_evidence[:chosen_count]
-        truncation_steps.extend(context_steps)
-        if chosen_count != full_count:
-            truncation_steps.append(f"candidate_evidence:{full_count}->{chosen_count}")
-        break
-    if not prompt:
-        visibility_manifest = {
-            "job": job_visibility,
-            "candidate": candidate_visibility,
-            "evidence": {
-                "raw_count": len(list(source.get("candidate_evidence") or evidence)),
-                "selected_count": len(evidence),
-                "rendered_count": 0,
-                "model_visible_count": 0,
-                "omitted_count": len(evidence),
+                        def fits_context(count: int) -> bool:
+                            packed[field] = ranked_context[:count]
+                            return serialized_request_size(render_at(protected)) <= request_max_chars
+
+                        keep = _largest_fitting_prefix(len(ranked_context), fits_context)
+                        if keep:
+                            packed[field] = ranked_context[:keep]
+                        else:
+                            packed.pop(field, None)
+                    truncation_steps.append(f"{scope}_optional:{field}")
+            prompt_cache.clear()
+
+        def indices_with_support(count: int) -> list[int]:
+            return sorted([*protected, *supporting[:count]])
+
+        keep_support = _largest_fitting_prefix(len(supporting), lambda count: fits(indices_with_support(count)))
+        visible_indices = indices_with_support(keep_support)
+        selected_job = job_text()
+        selected_candidate = candidate_text_at_budget()
+        prompt = render_at(visible_indices)
+        if len(visible_indices) != len(evidence):
+            truncation_steps.append(f"candidate_evidence:{len(evidence)}->{len(visible_indices)}")
+    selected_evidence = [evidence[index] for index in visible_indices]
+    visible_index_set = set(visible_indices)
+
+    def final_visibility(metadata: dict[str, Any], original: dict[str, Any] | None, text: str) -> dict[str, Any]:
+        rendered = _structured_payload(text)
+        if rendered is None or original is None:
+            return metadata
+        return {
+            **metadata,
+            "rendered_fields": list(rendered),
+            "model_visible_fields": list(rendered),
+            "omitted_fields": [field for field in metadata["raw_fields"] if field not in rendered],
+            "truncated_fields": [
+                field for field in rendered
+                if field in metadata["truncated_fields"] or rendered[field] != original.get(field)
+            ],
+            "omitted_record_counts": {
+                field: len(value) - len(rendered.get(field) or [])
+                for field, value in original.items()
+                if isinstance(value, list) and len(value) > len(rendered.get(field) or [])
             },
         }
-        raise RankingInputBudgetExceeded(
-            f"ranking request mandatory contract exceeds {request_max_chars:,} characters",
-            visibility_manifest=visibility_manifest,
-        )
+
     request = LlmTaskRequest(routing_part="ranking_ai_score", prompt=prompt, response_mode="json_object")
     request_payload = {
         **base_request_payload,
@@ -669,31 +793,26 @@ def build_ranking_request(
         "prompt_truncated": bool(truncation_steps),
         "prompt_truncation_steps": truncation_steps,
         "visibility_manifest": {
-            "job": {
-                **job_visibility,
-                "rendered_fields": list(_structured_payload(selected_job) or job_visibility)[0:] if _structured_payload(selected_job) else job_visibility["rendered_fields"],
-                "model_visible_fields": list(_structured_payload(selected_job) or job_visibility)[0:] if _structured_payload(selected_job) else job_visibility["model_visible_fields"],
-            },
-            "candidate": {
-                **candidate_visibility,
-                "rendered_fields": list(_structured_payload(selected_candidate) or candidate_visibility)[0:] if _structured_payload(selected_candidate) else candidate_visibility["rendered_fields"],
-                "model_visible_fields": list(_structured_payload(selected_candidate) or candidate_visibility)[0:] if _structured_payload(selected_candidate) else candidate_visibility["model_visible_fields"],
-            },
+            "job": final_visibility(job_visibility, job_payload, selected_job),
+            "candidate": final_visibility(candidate_visibility, candidate_payload, selected_candidate),
             "evidence": {
-                "raw_count": len(list(source.get("candidate_evidence") or evidence)),
+                "raw_count": int(source.get("_ranking_evidence_pool_count", len(evidence))),
                 "selected_count": len(evidence),
+                "not_selected_count": max(0, int(source.get("_ranking_evidence_pool_count", len(evidence))) - len(evidence)),
                 "rendered_count": len(selected_evidence),
                 "model_visible_count": len(selected_evidence),
                 "selected_ids": [
                     str(item.get("evidence_id") or "")
-                    for item in evidence[:len(selected_evidence)]
+                    for item in selected_evidence
                     if isinstance(item, dict)
                 ],
                 "omitted_ids": [
                     str(item.get("evidence_id") or "")
-                    for item in evidence[len(selected_evidence):]
-                    if isinstance(item, dict) and str(item.get("evidence_id") or "").strip()
+                    for index, item in enumerate(evidence)
+                    if index not in visible_index_set
+                    and isinstance(item, dict) and str(item.get("evidence_id") or "").strip()
                 ],
+                "visible_indices": visible_indices,
                 "omitted_count": max(0, len(evidence) - len(selected_evidence)),
             },
             "mandatory_omissions": mandatory_omissions,
@@ -756,15 +875,26 @@ def build_ranking_input_diagnostics(
     evidence_manifest = dict(((request_record or {}).get("visibility_manifest") or {}).get("evidence") or {})
     if evidence_manifest:
         visible_count = int(evidence_manifest.get("model_visible_count", len(evidence)))
-        visible_evidence = evidence[:visible_count]
-        selected_ids = [str(item.get("evidence_id") or "") for item in visible_evidence] or list(
-            evidence_manifest.get("selected_ids") or []
-        )
-        omitted_ids = [
-            str(item.get("evidence_id") or "")
-            for item in evidence[visible_count:]
-            if str(item.get("evidence_id") or "").strip()
-        ] or list(evidence_manifest.get("omitted_ids") or [])
+        visible_indices = evidence_manifest.get("visible_indices")
+        original_evidence = list(source.get("candidate_evidence") or [])
+        if isinstance(visible_indices, list):
+            visible_evidence = [
+                original_evidence[index] for index in visible_indices
+                if isinstance(index, int) and 0 <= index < len(original_evidence)
+                and isinstance(original_evidence[index], dict)
+            ]
+            selected_ids = list(evidence_manifest.get("selected_ids") or [])
+            omitted_ids = list(evidence_manifest.get("omitted_ids") or [])
+        else:
+            visible_evidence = evidence[:visible_count]
+            selected_ids = [str(item.get("evidence_id") or "") for item in visible_evidence] or list(
+                evidence_manifest.get("selected_ids") or []
+            )
+            omitted_ids = [
+                str(item.get("evidence_id") or "")
+                for item in evidence[visible_count:]
+                if str(item.get("evidence_id") or "").strip()
+            ] or list(evidence_manifest.get("omitted_ids") or [])
         omitted_count = int(evidence_manifest.get("omitted_count", len(omitted_ids)))
     else:
         visible_evidence = evidence
@@ -1245,6 +1375,14 @@ def build_ranking_job_input(
             if _bounded_text(job.get(key), RANKING_TERM_MAX_CHARS)
         },
     }
+    if job.get("shortlist_extraction_confidence") == "uncertain":
+        requirements["extraction_uncertainty"] = {
+            "status": "incomplete_or_unverified",
+            "reasons": bounded(job.get("shortlist_uncertainty_reasons"), limit=4),
+        }
+        source_clauses = _bounded_values(job.get("shortlist_unverified_source_clauses"), limit=2, item_chars=220)
+        if source_clauses:
+            requirements["unverified_source_clauses"] = source_clauses
     if is_enrichment_fallback and not fallback_unusable:
         requirements["enrichment_status"] = "enrichment_fallback"
         requirements["missing_structured_fields"] = _missing_structured_job_fields(requirements)
@@ -1266,25 +1404,20 @@ def build_ranking_job_input(
     serialized_candidate = json.dumps(candidate, ensure_ascii=False, sort_keys=True)
     resolved_prompt_id = get_ranking_prompt_id(config or {})
     resolved_replacement_text = get_prompt_replacement("ranking_ai_score", config)
-    empty_evidence_prompt = build_scoring_prompt(
-        serialized_requirements,
-        serialized_candidate,
-        [],
-        config=config,
-        _resolved_prompt_id=resolved_prompt_id,
-        _resolved_replacement_text=resolved_replacement_text,
-    )
-    empty_request_size = len(
-        json.dumps(
-            {
-                "routing_part": "ranking_ai_score",
-                "prompt": empty_evidence_prompt,
-                "response_mode": "json_object",
-                "input_contract_version": RANKING_INPUT_CONTRACT_VERSION,
-            },
-            ensure_ascii=False,
-        )
-    )
+    def empty_request_size(job_text: str, candidate_text: str) -> int:
+        return len(json.dumps({
+            "routing_part": "ranking_ai_score",
+            "prompt": build_scoring_prompt(
+                job_text, candidate_text, [], config=config,
+                _resolved_prompt_id=resolved_prompt_id,
+                _resolved_replacement_text=resolved_replacement_text,
+            ),
+            "response_mode": "json_object",
+            "input_contract_version": RANKING_INPUT_CONTRACT_VERSION,
+        }, ensure_ascii=False))
+
+    request_budget = _ranking_request_max_chars(config)
+    base_request_size = empty_request_size(serialized_requirements, serialized_candidate)
     def project_evidence(item: dict[str, Any]) -> dict[str, Any]:
         requirement_assessments = item.get("requirement_assessments")
         visible_assessments = []
@@ -1336,16 +1469,33 @@ def build_ranking_job_input(
         }
     packed_by_id: dict[int, dict[str, Any]] = {}
 
-    def evidence_cost(item: dict[str, Any]) -> int:
-        packed = project_evidence(item)
-        packed_by_id[id(item)] = packed
+    def packed_evidence_cost(packed: dict[str, Any]) -> int:
         rendered = "  - " + _ranking_evidence_text(packed) + "\n"
         return len(json.dumps(rendered, ensure_ascii=False)) - 2
 
-    # Charge for the prompt's serialized evidence heading once; each item is
-    # then charged for the exact bounded fields and escaped text we send.
-    heading_cost = len(json.dumps(_RANKING_EVIDENCE_HEADING)) - 2
-    evidence_character_budget = max(0, _ranking_request_max_chars(config) - empty_request_size - heading_cost)
+    def evidence_cost(item: dict[str, Any]) -> int:
+        packed = project_evidence(item)
+        packed_by_id[id(item)] = packed
+        return packed_evidence_cost(packed)
+
+    # Keep normal-size requests on the original evidence budget. Borrow room from
+    # optional context when shortlisted proof cannot fit against the original budget.
+    heading_cost = len(json.dumps(_RANKING_EVIDENCE_HEADING, ensure_ascii=False)) - 2
+    available_for_evidence = max(0, request_budget - base_request_size - heading_cost)
+    proof_size = 0
+    if base_request_size <= request_budget:
+        for row in canonical_evidence_pool:
+            if _ranking_priority_proof(row):
+                proof_size += packed_evidence_cost(project_evidence(row))
+                if proof_size > available_for_evidence:
+                    break
+    if base_request_size > request_budget or proof_size > available_for_evidence:
+        base_request_size = empty_request_size(
+            json.dumps(_ranking_required_payload(requirements, _RANKING_OPTIONAL_JOB_FIELDS), ensure_ascii=False, sort_keys=True),
+            json.dumps(_ranking_required_payload(candidate, _RANKING_OPTIONAL_CANDIDATE_FIELDS), ensure_ascii=False, sort_keys=True),
+        )
+
+    evidence_character_budget = max(0, request_budget - base_request_size - heading_cost)
     projected_evidence = select_ranking_evidence(
         canonical_evidence_pool, job, limit=None,
         max_characters=evidence_character_budget, semantic_policy=policy,
@@ -1400,6 +1550,10 @@ def build_ranking_job_input(
         "candidate_summary": serialized_candidate,
         "candidate_evidence": evidence,
         "contract_metadata": contract_metadata,
+        "_ranking_evidence_pool_count": len(canonical_evidence_pool),
+        "_ranking_priority_evidence_indices": [
+            index for index, item in enumerate(projected_evidence) if _ranking_priority_proof(item)
+        ],
         "_resolved_prompt_id": resolved_prompt_id,
         "_resolved_replacement_text": resolved_replacement_text,
     }
