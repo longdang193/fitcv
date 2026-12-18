@@ -134,9 +134,11 @@ def test_30_synthetic_jobs_obey_the_cv_template(tmp_path, monkeypatch) -> None:
     assert len(set(rendered)) == len(rendered) == 30
     assert generate("synthetic-00", "fresh-copy")["cv_markdown"] == rendered[0]
 
+    revision_call_start = len(calls)
     result = generate("synthetic-revision", "synthetic-revision", case="revision")
     assert result["outcome"] == "accepted"
     assert result["revision_count"] == 2
+    assert calls[revision_call_start:] == ["research", "compose", "compose", "validate"]
     assert len(revision_requests) == 2
     assert "mycvs_summary_over_50_words:51" in revision_requests[1]
     assert len(rendered) == 32  # The first draft never reached the renderer.

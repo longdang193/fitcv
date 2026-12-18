@@ -25,7 +25,7 @@ class CvWorkflowState(TypedDict, total=False):
     job_source_label: str
     job_review: str
     cv_markdown: str
-    verdict: Verdict
+    verdict: Verdict | Literal[""]
     corrections: list[str]
     warnings: list[str]
     research_warnings: list[str]
@@ -78,6 +78,7 @@ def build_cv_workflow(
     *,
     checkpointer: Any | None = None,
     markdown_check: Callable[[str, list[str] | None], list[str]] | None = None,
+    require_clean_markdown_for_validator: bool = False,
 ):
     """Compile the deterministic Researcher -> Composer -> Validator graph."""
 
@@ -109,6 +110,15 @@ def build_cv_workflow(
         return {"check_errors": checker(str(state.get("cv_markdown") or ""), list(state.get("required_sections") or []))}
 
     def validate_node(state: CvWorkflowState) -> dict[str, Any]:
+        if require_clean_markdown_for_validator and state.get("check_errors"):
+            # A failed local gate already prevents acceptance. Do not spend a model
+            # call reviewing this draft or carry a verdict from an older revision.
+            return {
+                "verdict": "",
+                "corrections": [],
+                "validator_warnings": [],
+                "warnings": _strings(state.get("research_warnings")),
+            }
         raw = validator(dict(state))
         if not isinstance(raw, Mapping):
             raise ValueError("validator returned non-object verdict")
