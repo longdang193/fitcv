@@ -679,5 +679,6 @@ def test_execute_ranking_stage_supports_top_30_ai_only_order_and_unrestricted_co
         validate_stage_6_to_7_handoff(handoff, profile=profile, final_top_n=30)
 
     first_identity = "fp:fp-01"
-    assert len(captured_inputs["ranking_inputs"][first_identity]["candidate_evidence"]) == 3
+    assert len(captured_inputs["ranking_inputs"]) == len(shortlist)
+    assert len(captured_inputs["ranking_inputs"][0]["candidate_evidence"]) == 3
     assert state["ranking_input_diagnostics_by_identity"][first_identity]["selected_evidence_count"] == 3

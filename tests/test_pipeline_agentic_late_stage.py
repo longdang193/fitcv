@@ -33,7 +33,6 @@ from fitcv.pipeline import (
     _is_persistable_cv_generation_result,
     run_pipeline,
 )
-from fitcv.pipeline_stages.common import primary_job_identity_key
 from fitcv.cv_generator import (
     build_empty_structured_cv,
     serialize_mycvs_v1,
@@ -1738,7 +1737,7 @@ def test_execute_ranking_stage_preserves_empty_evidence_ranking_input() -> None:
 
     assert captured["fingerprint_ranking_input"]["candidate_evidence"] == []
     assert (
-        captured["scoring_ranking_inputs"][primary_job_identity_key(job)]["candidate_evidence"]
+        captured["scoring_ranking_inputs"][0]["candidate_evidence"]
         == []
     )
 
@@ -1818,7 +1817,7 @@ def test_execute_ranking_stage_prepares_many_large_evidence_requests_without_pro
             runtime_config: dict[str, Any],
             **kwargs: Any,
         ) -> list[dict[str, Any]]:
-            prepared_inputs.extend((kwargs.get("ranking_inputs") or {}).values())
+            prepared_inputs.extend(kwargs.get("ranking_inputs") or [])
             return ai_score_module.run_ai_scoring(
                 shortlisted,
                 candidate_summary,
