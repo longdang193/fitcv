@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from dataclasses import dataclass
 from typing import Any, Mapping
 
@@ -584,25 +585,137 @@ def mandatory_clause_alias_key(value: Any) -> str:
     return " ".join(str(value or "").casefold().split()).rstrip(" .:;")
 
 
-def suppressed_mandatory_clause_aliases(clauses: Any) -> set[str]:
-    """Suppress duplicate flat representations of compound or unverified clauses."""
+def _source_spans(value: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    result: list[Mapping[str, Any]] = []
+    for field in ("source_span", "source_spans", "evidence"):
+        spans = value.get(field)
+        if isinstance(spans, Mapping):
+            result.append(spans)
+        elif isinstance(spans, (list, tuple)):
+            result.extend(span for span in spans if isinstance(span, Mapping))
+    return result
+
+
+def _span_offsets(span: Mapping[str, Any]) -> tuple[int, int] | None:
+    start, end = span.get("start"), span.get("end")
+    return (start, end) if type(start) is int and type(end) is int and 0 <= start < end else None
+
+
+@dataclass(frozen=True)
+class _MandatoryClauseAlias:
+    clause: Mapping[str, Any]
+    witnesses: tuple[Mapping[str, Any], ...]
+
+
+def _same_alias_witness(span: Mapping[str, Any], witness: Mapping[str, Any]) -> bool:
+    if (span.get("source_field") or "description") != (witness.get("source_field") or "description"):
+        return False
+    quote = mandatory_clause_alias_key(span.get("text"))
+    witness_quote = mandatory_clause_alias_key(witness.get("text"))
+    offsets = _span_offsets(span)
+    if offsets is not None:
+        return offsets == _span_offsets(witness) and (not quote or not witness_quote or quote == witness_quote)
+    return bool(quote and quote == witness_quote)
+
+
+def suppressed_mandatory_clause_aliases(clauses: Any) -> dict[str, list[_MandatoryClauseAlias]]:
+    """Index exact spellings of grouped or unverified clauses, with their provenance."""
     if not isinstance(clauses, list):
-        return set()
+        return {}
     rows = [row for row in clauses if isinstance(row, Mapping)]
     linked = {str(child) for row in rows for child in row.get("child_occurrence_ids") or []
               if isinstance(child, str)}
-    return {
-        alias
-        for row in rows
-        if row.get("source_grounding") == "unverified"
-        or row.get("required") is False
-        or row.get("compound_operator")
-        or row.get("compound_child")
-        or str(row.get("occurrence_id") or row.get("clause_id") or "") in linked
-        for value in (row.get("value"), row.get("normalized_value"),
-                      *(span.get("text") for span in row.get("source_spans") or [] if isinstance(span, Mapping)))
-        if (alias := mandatory_clause_alias_key(value))
-    }
+    parents_by_child: dict[str, list[Mapping[str, Any]]] = {}
+    for row in rows:
+        if row.get("source_grounding") != "unverified":
+            for child in row.get("child_occurrence_ids") or []:
+                if isinstance(child, str):
+                    parents_by_child.setdefault(child, []).extend(_source_spans(row))
+    aliases: dict[str, list[_MandatoryClauseAlias]] = {}
+    for row in rows:
+        if (
+            row.get("source_grounding") == "unverified"
+            or row.get("required") is False
+            or row.get("compound_operator")
+            or row.get("compound_child")
+            or str(row.get("occurrence_id") or row.get("clause_id") or "") in linked
+        ):
+            keys = {
+                mandatory_clause_alias_key(value)
+                for value in (row.get("source_wording"), row.get("value"), row.get("normalized_value"),
+                              *(span.get("text") for span in _source_spans(row)))
+            }
+            clause_id = str(row.get("occurrence_id") or row.get("clause_id") or "")
+            alias = _MandatoryClauseAlias(row, tuple([*_source_spans(row), *parents_by_child.get(clause_id, ())]))
+            for key in keys - {""}:
+                aliases.setdefault(key, []).append(alias)
+    return aliases
+
+
+_LANGUAGE_LEVEL = re.compile(r"\b(?:[abc][12]|native|fluent|intermediate|basic)\b", re.IGNORECASE)
+
+
+def is_preferred_job_language(value: Any) -> bool:
+    return isinstance(value, Mapping) and (
+        value.get("required") is False
+        or str(value.get("requirement_type") or value.get("category") or "").strip().casefold()
+        in {"preferred", "nice_to_have", "nice-to-have"}
+    )
+
+
+def job_language_requirements(job: Mapping[str, Any]) -> list[Any]:
+    """Choose one modern or legacy source before suppression can make it empty."""
+    for field in ("language_requirements", "required_languages", "languages"):
+        values = job.get(field)
+        if isinstance(values, list) and values:
+            return values
+    return []
+
+
+def is_suppressed_mandatory_alias(
+    value: Any, aliases: Mapping[str, list[_MandatoryClauseAlias]], *, language: bool = False,
+) -> bool:
+    """Suppress only exact aliases that don't carry independent scope or qualifiers."""
+    if not aliases or (language and is_preferred_job_language(value)):
+        return False
+
+    record = value if isinstance(value, Mapping) else {}
+    flat_spans = _source_spans(record)
+    level = str(record.get("expected_level") or record.get("level") or "").strip()
+    language_name = record.get("language") or record.get("name")
+    keys = [mandatory_clause_alias_key(value), mandatory_clause_alias_key(record.get("normalized_value"))]
+    if language:
+        # Structured enrichment keeps the level separate from the language name.
+        if language_name and level.casefold() not in {"", "unspecified"}:
+            keys.append(mandatory_clause_alias_key(f"{language_name} {level}"))
+
+    flat_levels = {match.casefold() for key in [*keys, level] for match in _LANGUAGE_LEVEL.findall(key)} if language else set()
+    qualifiers = record.get("qualifiers")
+    for key in set(keys) - {""}:
+        for alias in aliases.get(key, ()):
+            clause = alias.clause
+            if record.get("occurrence_id") and record.get("occurrence_id") != clause.get("occurrence_id"):
+                continue
+            if qualifiers and qualifiers != clause.get("qualifiers"):
+                continue
+            clause_spans = _source_spans(clause)
+            if language and flat_levels:
+                clause_levels = {
+                    match.casefold()
+                    for text in (clause.get("source_wording"), clause.get("value"), clause.get("normalized_value"),
+                                 *(span.get("text") for span in clause_spans))
+                    for match in _LANGUAGE_LEVEL.findall(str(text or ""))
+                }
+                if flat_levels != clause_levels:
+                    continue
+            if not all(
+                any(_same_alias_witness(span, witness) for witness in alias.witnesses)
+                for span in flat_spans
+                if _span_offsets(span) is not None or span.get("text")
+            ):
+                continue
+            return True
+    return False
 
 
 def build_requirement_occurrences(
@@ -632,14 +745,15 @@ def build_requirement_occurrences(
                     value.get("source_grounding") == "unverified" or value.get("required") is False
                 ):
                     continue
-            elif default_source in {"required_skill", "education", "qualification", "certification", "technical", "other_requirement"}:
-                if mandatory_clause_alias_key(value) in suppressed_aliases:
+            elif default_source in {"required_skill", "education", "qualification", "certification", "technical",
+                                    "other_requirement", "language"}:
+                if is_suppressed_mandatory_alias(value, suppressed_aliases, language=default_source == "language"):
                     continue
             if isinstance(value, Mapping):
                 item = dict(value)
                 item.setdefault("_occurrence_source", default_source)
                 item.setdefault("category", category)
-                if default_source == "language" and str(item.get("requirement_type") or "").strip().lower() == "preferred":
+                if default_source == "language" and is_preferred_job_language(item):
                     item["category"] = "preferred"
                 item.setdefault(
                     "source_wording",
@@ -686,7 +800,7 @@ def build_requirement_occurrences(
         add_values(job.get("required_skills") or job.get("required_skills_canonical"), "required", "required_skill")
     add_values(job.get("responsibility_entities") or job.get("responsibilities"), "duties", "responsibility")
     add_values(job.get("mandatory_clauses"), "required", "mandatory_clause")
-    add_values(job.get("required_languages") or job.get("language_requirements"), "required", "language")
+    add_values(job_language_requirements(job), "required", "language")
     add_values(
         job.get("education_requirements") or job.get("required_education") or job.get("education"),
         "required",

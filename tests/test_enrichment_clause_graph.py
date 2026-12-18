@@ -1,5 +1,6 @@
 """Regression cases for source-grounded mandatory requirement groups."""
 
+import ast
 import json
 
 import pytest
@@ -282,3 +283,136 @@ def test_overlapping_quote_recovers_inside_both_enclosing_parent_spans():
     assert all(row["source_grounding"] == "verified" for row in clauses.values())
     assert clauses["shared"]["source_spans"][0]["start"] == 7
     assert clauses["shared"]["source_spans"][0]["end"] == 9
+
+
+def test_persisted_group_source_wording_matches_normalized_alias_unless_separately_anchored():
+    leaf = "a Class B driving licence"
+    visible = "must be licensed to drive"
+    other = "a field qualification"
+    quote = f"Must hold {leaf} or {other}."
+    independent = "Independently anchored licence"
+    description = f"{quote} {independent}."
+    job = _parsed_job(description, [
+        {"occurrence_id": "choice", "value": quote, "source_text": quote,
+         "compound_operator": "OR", "child_occurrence_ids": ["licence", "qualification"]},
+        {"occurrence_id": "licence", "value": leaf, "source_text": leaf},
+        {"occurrence_id": "qualification", "value": other, "source_text": other},
+    ])
+    record = next(clause for clause in job["mandatory_clauses"] if clause["occurrence_id"] == "licence")
+    record["source_wording"] = visible
+    witness = record["source_spans"][0]
+    job["qualifications"] = [
+        {"source_wording": "Unanchored flat rewrite", "normalized_value": visible},
+        {"source_wording": "Same anchored clause", "normalized_value": visible,
+         "source_span": {"start": witness["start"], "end": witness["end"]}},
+        {"source_wording": independent, "normalized_value": visible,
+         "source_span": {"start": description.index(independent), "end": description.index(independent) + len(independent)}},
+        {"source_wording": "Distinct qualification range", "normalized_value": visible,
+         "qualifiers": {"duration": {"months": 24, "comparator": "gte"}}},
+    ]
+    standalone = {row.source_wording for row in build_requirement_occurrences(job)}
+    assert "Unanchored flat rewrite" not in standalone
+    assert "Same anchored clause" not in standalone
+    assert {"Independently anchored licence", "Distinct qualification range"} <= standalone
+    ranking = json.loads(build_ranking_job_input(job, {})["job_requirements"])
+    assert len(ranking["qualifications"]) == 2
+
+
+def _language_or_job(**fields):
+    quote = "Required: German B2 or English B2."
+    return _parsed_job(
+        quote + (
+            " French C1 is a separate requirement. Spanish B1 is preferred. "
+            "German C1 for public speaking. German B2 is also needed for site visits."
+        ),
+        [
+            {"occurrence_id": "choice", "value": quote, "source_text": quote,
+             "compound_operator": "OR", "child_occurrence_ids": ["german-b2", "english-b2"]},
+            {"occurrence_id": "german-b2", "value": "German B2", "source_text": "German B2"},
+            {"occurrence_id": "english-b2", "value": "English B2", "source_text": "English B2"},
+        ],
+        **fields,
+    )
+
+
+def _language_fact(language, level, kind, quote):
+    return {"language": language, "expected_level": level, "requirement_type": kind,
+            "evidence": [{"source_field": "description", "text": quote}]}
+
+
+def test_grouped_structured_languages_are_filtered_but_required_and_preferred_stay_visible():
+    quote = "Required: German B2 or English B2."
+    job = _language_or_job(language_requirements=[
+        _language_fact("German", "b2", "required", quote),
+        _language_fact("English", "b2", "required", "English B2"),
+        _language_fact("French", "c1", "required", "French C1 is a separate requirement."),
+        _language_fact("Spanish", "b1", "preferred", "Spanish B1 is preferred."),
+    ])
+    occurrences = build_requirement_occurrences(job)
+    flat = {row.source_wording: row.category for row in occurrences if row.source_requirement_id == "language"}
+    assert flat == {"French": "required", "Spanish": "preferred"}
+    ranking = json.loads(build_ranking_job_input(job, {})["job_requirements"])
+    visible = [ast.literal_eval(value) for value in ranking["language_requirements"]]
+    assert {(row["language"], row["expected_level"], row["requirement_type"]) for row in visible} == {
+        ("French", "c1", "required"), ("Spanish", "b1", "preferred"),
+    }
+    assert not [row for row in ranking["mandatory_clauses"] if row["clause_type"] == "language"]
+
+
+def test_language_with_independent_evidence_or_distinct_cefr_level_is_not_an_alias():
+    quote = "Required: German B2 or English B2."
+    job = _language_or_job(language_requirements=[
+        _language_fact("German", "b2", "required", quote),
+        _language_fact("German", "c1", "required", "German C1 for public speaking."),
+        _language_fact("English", "b2", "required", "English B2"),
+        _language_fact("English", "b2", "preferred", "English B2"),
+    ])
+    # The canonical enrichment row merges both required German mentions; evidence and C1 survive.
+    assert len(next(row for row in job["language_requirements"] if row["language"] == "German")["evidence"]) == 2
+    ranking = json.loads(build_ranking_job_input(job, {})["job_requirements"])
+    visible = [ast.literal_eval(value) for value in ranking["language_requirements"]]
+    assert {(row["language"], row["expected_level"], row["requirement_type"]) for row in visible} == {
+        ("German", "c1", "required"), ("English", "b2", "preferred"),
+    }
+    assert not [row for row in ranking["mandatory_clauses"] if row["clause_type"] == "language"]
+    occurrences = build_requirement_occurrences(job)
+    assert {(row.source_wording, row.category) for row in occurrences if row.source_requirement_id == "language"} == {
+        ("German", "required"), ("English", "preferred"),
+    }
+
+
+@pytest.mark.parametrize("language_field", ["language_requirements", "required_languages", "languages"])
+def test_filtered_primary_languages_never_resurrect_a_legacy_fallback(language_field):
+    job = _language_or_job()
+    job["languages"] = ["Not the primary field"]
+    job[language_field] = ["German B2", "English B2"]
+    assert {row.occurrence_id for row in build_requirement_occurrences(job) if row.required} == {
+        "choice", "german-b2", "english-b2",
+    }
+    ranking = json.loads(build_ranking_job_input(job, {})["job_requirements"])
+    assert not ranking["language_requirements"]
+    assert not [row for row in ranking["mandatory_clauses"] if row["clause_type"] == "language"]
+
+
+def test_ranker_keeps_unrelated_legacy_required_language_and_omits_preferred_mandatory_copy():
+    job = _language_or_job()
+    job["required_languages"] = [
+        "German B2", "English B2", "French C1",
+        {"value": "Spanish B1", "requirement_type": "preferred"},
+    ]
+    ranking = json.loads(build_ranking_job_input(job, {})["job_requirements"])
+    assert "French C1" in ranking["language_requirements"]
+    assert ast.literal_eval(ranking["language_requirements"][-1])["requirement_type"] == "preferred"
+    assert [row["value"] for row in ranking["mandatory_clauses"] if row["clause_type"] == "language"] == ["French C1"]
+
+
+def test_same_cefr_language_with_an_extra_independently_sourced_mention_stays_required():
+    quote = "Required: German B2 or English B2."
+    job = _language_or_job(language_requirements=[
+        _language_fact("German", "b2", "required", quote),
+        _language_fact("German", "b2", "required", "German B2 is also needed for site visits."),
+    ])
+    assert any(row.source_wording == "German" and row.required for row in build_requirement_occurrences(job))
+    ranking = json.loads(build_ranking_job_input(job, {})["job_requirements"])
+    [row] = ranking["language_requirements"]
+    assert ast.literal_eval(row)["expected_level"] == "b2"
