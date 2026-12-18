@@ -3505,7 +3505,7 @@ def _snapshot_stage_delta_is_safe(run_record: Any, summary: dict[str, Any]) -> b
             if not isinstance(export_row, dict):
                 return False
             outcome = export_row.get("job_outcome")
-            if not isinstance(outcome, dict) or outcome.get("stage") != "screening":
+            if not isinstance(outcome, dict) or outcome.get("stage") not in {"rule_filter", "screening"}:
                 continue
             export_run_job_id = str(export_row.get("run_job_id") or "").strip()
             if not export_run_job_id:
@@ -3526,7 +3526,10 @@ def _snapshot_stage_delta_is_safe(run_record: Any, summary: dict[str, Any]) -> b
             and isinstance(record.get("evidence"), dict)
             and (
                 record.get("status") != "passed"
-                or (record.get("outcome_code") == "advanced" and record.get("reason_code") is None)
+                or (
+                    record.get("outcome_code") in {"accepted", "advanced"}
+                    and record.get("reason_code") in {None, "advanced"}
+                )
             )
             and (record.get("status") != "rejected" or record.get("outcome_code") == "rejected")
             for record in records

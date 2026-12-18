@@ -671,6 +671,10 @@ JOB_OUTCOME_EVIDENCE_KEYS: Final[frozenset[str]] = frozenset(
     {"artifact", "fingerprint", "record_key"}
 )
 JOB_OUTCOME_STATUS_MAP: Final[dict[str, tuple[str, str, str, str]]] = {
+    "enriched": ("accepted", "enrich", "advanced", "native"),
+    "screening_passed": ("accepted", "rule_filter", "advanced", "native"),
+    "shortlist_admitted": ("accepted", "shortlist", "advanced", "native"),
+    "ranked_for_cv": ("accepted", "ranking", "advanced", "native"),
     "ranked_with_cv": ("accepted", "cv_generation", "accepted", "native"),
     "review_required": (
         "held",

@@ -761,6 +761,7 @@ def _build_export_results(
     run_id: str = "unknown",
     stage_transition_artifacts: dict[str, Any] | None = None,
     config: dict[str, Any] | None = None,
+    completed_boundary: str | None = None,
 ) -> list[dict[str, Any]]:
     ranking_config = config if config is not None else load_config()
     def _identity_seed(row: dict[str, Any]) -> dict[str, Any]:
@@ -1243,6 +1244,20 @@ def _build_export_results(
                 "failure_code": score_source.get("failure_code"),
             }
         )
+        # A live snapshot describes only the stage that has actually run.
+        # Absence of downstream rows does not yet mean rejection or exclusion.
+        if (
+            completed_boundary == "enrich"
+            and pipeline_status == "unknown_pipeline_state"
+            and enriched_job is not None
+        ):
+            pipeline_status = "enriched"
+        elif completed_boundary == "rule_filter" and pipeline_status == "not_shortlisted":
+            pipeline_status = "screening_passed"
+        elif completed_boundary == "shortlist" and pipeline_status == "shortlisted_not_scored":
+            pipeline_status = "shortlist_admitted"
+        elif completed_boundary == "ranking" and pipeline_status == "ranked_no_cv" and debug_row is None:
+            pipeline_status = "ranked_for_cv"
         native_status = pipeline_status
         if pipeline_status == "ranked_no_cv" and cv_status in {
             "review_required",
@@ -2763,7 +2778,7 @@ def _build_stage_progress_summary(
         "mapping_suggestions": _collect_mapping_suggestions(enriched, run_id),
         "stage_transition_artifacts": stage_transition_artifacts,
     }
-    if last_completed_stage == "rule_filter":
+    if last_completed_stage in {"enrich", "rule_filter", "shortlist", "ranking"}:
         summary["export_results"] = _build_export_results(
             raw_jobs=raw_jobs,
             enriched=enriched,
@@ -2782,7 +2797,9 @@ def _build_stage_progress_summary(
             run_id=run_id,
             stage_transition_artifacts=stage_transition_artifacts,
             config=config,
+            completed_boundary=last_completed_stage,
         )
+    if last_completed_stage == "rule_filter":
         screening_delta = _build_screening_stage_record_delta(summary["export_results"])
         summary["stage_record_deltas"] = [screening_delta] if screening_delta is not None else []
     return summary

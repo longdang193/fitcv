@@ -1882,12 +1882,20 @@ export function projectVisibleProgress(
 ): RunProgress {
   const stages = visibleStages ?? projectVisibleStages(run?.stages, { run });
   if (stages.length > 0) {
-    const completed = stages.filter((st) =>
-      TERMINAL_STAGE_STATUSES.has(normalizeStatus(st.status))
-    ).length;
+    const runStatus = normalizeStatus(run?.backend_status);
+    const isOpen = ACTIVE_RUN_STATUSES.has(runStatus) || runStatus === "awaiting_continue";
+    const completed = stages.filter((stage) => {
+      const status = normalizeStatus(stage.status);
+      if (isOpen && status === "skipped") return false; // Older snapshots stored not-reached stages as skipped.
+      if (
+        isOpen && status === "partial" &&
+        stage.source_stages?.some((source) => ["pending", "queued", "running"].includes(normalizeStatus(source.status)))
+      ) return false;
+      return TERMINAL_STAGE_STATUSES.has(status);
+    }).length;
     return {
       completed,
-      total: stages.length,
+      total: VISIBLE_PIPELINE_STAGES.length,
     };
   }
   return {

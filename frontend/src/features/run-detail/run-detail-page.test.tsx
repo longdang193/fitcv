@@ -896,6 +896,61 @@ describe("Run Detail Request Ownership and Polling Coordination", () => {
       return doc.createElement("div");
     }
 
+    it("follows new live results until a stage tab is selected manually", async () => {
+      vi.useFakeTimers();
+      const container = setupDom();
+      const runId = "run-follow-live-stage";
+      const now = new Date().toISOString();
+      let stage: "enrichment" | "screening" | "ranking" = "enrichment";
+      const initialRun: PipelineRunResource = {
+        ...createMockRun(runId),
+        created_at: now,
+        started_at: now,
+        default_results_stage: stage,
+      };
+      vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+        if (url === `/runs/${runId}`) {
+          return { data: { data: { ...initialRun, default_results_stage: stage } }, status: 200 } as any;
+        }
+        if (url.startsWith(`/runs/${runId}/events`)) {
+          return { data: { data: [], meta: { total_count: 0 } }, status: 200 } as any;
+        }
+        if (url.startsWith(`/runs/${runId}/jobs`)) {
+          const requested = new URL(url, "http://localhost").searchParams.get("stage");
+          return {
+            data: {
+              data: [createMockJob("result-" + requested, "Result from " + requested)],
+              page: { number: 1, size: 10, total_items: 1, total_pages: 1 },
+              meta: { run_id: runId, stage: requested, total_evaluated: 1, passed: 1, rejected: 0, skipped: 0 },
+            },
+            status: 200,
+          } as any;
+        }
+        throw new Error(`Unexpected GET ${url}`);
+      });
+      await act(async () => {
+        root = createRoot(container);
+        root.render(React.createElement(RunDetailPage, { runId, initialRun, onBack: () => {} }));
+      });
+      await flushMountedPromises();
+      expect(container.textContent).toContain("Result from enrichment");
+
+      stage = "screening";
+      await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
+      await flushMountedPromises();
+      expect(container.textContent).toContain("Result from screening");
+      expect(container.textContent).not.toContain("Result from enrichment");
+
+      const tab = container.querySelector('[data-pipeline-stage="enrichment"]');
+      expect(tab).not.toBeNull();
+      await act(async () => { tab!.dispatchEvent({ type: "click", bubbles: true }); });
+      stage = "ranking";
+      await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
+      await flushMountedPromises();
+      expect(container.textContent).toContain("Result from enrichment");
+      expect(container.textContent).not.toContain("Result from ranking");
+    });
+
     it("clears stale jobs, totals, meta, and CV population counters when switching to CV Generation fails and recovers on Retry", async () => {
       const container = setupDom();
       let failCvGeneration = true;

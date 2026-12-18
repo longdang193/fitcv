@@ -12034,7 +12034,7 @@ def query_runs(
                 f"""SELECT s.run_id,
                            COUNT(s.stage_id) AS total_stages,
                            SUM(CASE
-                                   WHEN p.backend_status IN ('queued','running','cancelling')
+                                   WHEN p.backend_status IN ('queued','running','cancelling','awaiting_continue')
                                        AND s.status='skipped' THEN 0
                                    WHEN s.status IN ('succeeded','warning','partial','failed','cancelled','skipped')
                                        THEN 1 ELSE 0
@@ -13704,20 +13704,23 @@ def get_run_detail(run_id: str, *_args: Any, **_kwargs: Any) -> dict[str, Any] |
         )
         projected_stages.append(stage)
 
+    active_run = run.status in {
+        RunStatus.QUEUED, RunStatus.RUNNING, RunStatus.CANCELLING, RunStatus.AWAITING_CONTINUE
+    }
     default_results_stage = next(
         (
             str(stage["stage_id"])
             for stage in reversed(projected_stages)
             if stage["results_available"]
         ),
-        PROTOTYPE_STAGES[-1].stage_id,
+        next(
+            (stage["stage_id"] for stage in projected_stages if stage["status"] == "running"),
+            PROTOTYPE_STAGES[0 if active_run else -1].stage_id,
+        ),
     )
 
     terminal_stage_statuses = {
         "succeeded", "warning", "partial", "failed", "cancelled", "skipped"
-    }
-    active_run = run.status in {
-        RunStatus.QUEUED, RunStatus.RUNNING, RunStatus.CANCELLING
     }
     recomputed_progress_completed = sum(
         str(stage_row["status"]) in terminal_stage_statuses
@@ -18520,7 +18523,9 @@ def _prepare_pipeline_snapshot(run_id: str, summary: dict[str, Any], snapshot_at
     completed_stage_ids = {
         canonical
         for raw_stage_id in list(summary.get("completed_stages") or [])
-        if (canonical := canonical_stage_id(str(raw_stage_id))) in active_stage_ids
+        # Normalization is an internal step, not a completed Enrichment stage.
+        if str(raw_stage_id).strip() != "normalize"
+        and (canonical := canonical_stage_id(str(raw_stage_id))) in active_stage_ids
     }
     stage_artifacts = dict(summary.get("stage_transition_artifacts") or {})
     if isinstance(stage_artifacts.get("artifacts"), dict):
@@ -18543,8 +18548,11 @@ def _prepare_pipeline_snapshot(run_id: str, summary: dict[str, Any], snapshot_at
             continue
         block = dict(block_value)
         stage_status = run_stage_status_from_pipeline(str(block.get("status") or ""))
-        if stage_status.value == "pending" and stage_id in completed_stage_ids:
-            stage_status = run_stage_status_from_pipeline("completed")
+        if str(raw_stage_id).strip() == "normalize" and stage_status.value not in {"failed", "cancelled"}:
+            continue
+        if stage_status.value == "pending":
+            # Future placeholders carry no execution state and must not overwrite live rows.
+            continue
         output_counts = dict(block.get("output_counts") or {})
         progress_completed = (
             summary_total_jobs
@@ -18703,7 +18711,7 @@ def _resolve_stage_record_deltas_in_conn(
         ):
             return None
         if status == "passed" and (
-            outcome_code not in {"accepted", "advanced"} or reason_code is not None
+            outcome_code not in {"accepted", "advanced"} or reason_code not in {None, "advanced"}
         ):
             return None
         if status == "rejected" and outcome_code != "rejected":
@@ -18892,6 +18900,19 @@ def persist_pipeline_snapshot(
                        row_revision=row_revision+1
                        WHERE run_id=? AND stage_id=? AND status IN ('pending','running')""",
                     completed_stage_updates,
+                )
+            next_stage_id = canonical_stage_id(str(summary.get("next_stage") or ""))
+            if (
+                run_status is RunStatus.RUNNING
+                and next_stage_id in active_stage_ids
+                and next_stage_id not in completed_stage_ids
+            ):
+                conn.execute(
+                    """UPDATE run_stage_executions SET status='running',
+                       started_at=COALESCE(started_at, ?), finished_at=NULL,
+                       row_revision=row_revision+1
+                       WHERE run_id=? AND stage_id=? AND status IN ('pending','skipped')""",
+                    (snapshot_iso, run_id, next_stage_id),
                 )
 
             if stage_delta:
