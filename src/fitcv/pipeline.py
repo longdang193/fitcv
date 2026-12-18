@@ -3291,9 +3291,10 @@ def _extract_canonical_handoff_evidence_ids(
     job: Mapping[str, Any],
     ranking_handoff: Mapping[str, Any],
     validated_handoff: Mapping[str, Any],
-) -> list[str]:
+) -> tuple[list[str], set[str]]:
     ordered: list[str] = []
     seen: set[str] = set()
+    conflicts: set[str] = set()
 
     def _add(value: Any) -> None:
         token = str(value or "").strip()
@@ -3326,7 +3327,9 @@ def _extract_canonical_handoff_evidence_ids(
                 for key in ("evidence_ids", "supporting_evidence_ids", "contradicting_evidence_ids"):
                     for eid in list(entry.get(key) or []):
                         _add(eid)
-    return ordered
+                        if key == "contradicting_evidence_ids" and (token := str(eid or "").strip()):
+                            conflicts.add(token)
+    return ordered, conflicts
 
 
 def _build_single_direct_cv_generation_input(
@@ -3508,7 +3511,7 @@ def _build_single_direct_cv_generation_input(
         }
         if len(selected_evidence_ids) != len(selected_evidence) or not selected_evidence_ids.issubset(profile_evidence_ids):
             raise ValueError("selected_evidence_unattributable")
-        canonical_handoff_evidence_ids = _extract_canonical_handoff_evidence_ids(
+        canonical_handoff_evidence_ids, conflict_ids = _extract_canonical_handoff_evidence_ids(
             job, ranking_handoff or {}, validated_handoff
         )
         if any(eid not in profile_evidence_ids for eid in canonical_handoff_evidence_ids):
@@ -3523,8 +3526,16 @@ def _build_single_direct_cv_generation_input(
         return None, {"job": job, "code": str(exc) or "ranking_handoff_invalid"}
     evidence = selected_evidence
     selection_summary = dict(evidence_bundle.get("evidence_selection_summary") or {})
+    if handoff_restored_evidence_ids or conflict_ids:
+        final_ids = [str(item["evidence_id"]).strip() for item in evidence]
+        selection_summary["selected_evidence_ids"] = final_ids
+        selection_summary["selected_evidence_count"] = len(final_ids)
     if handoff_restored_evidence_ids:
-        selection_summary["handoff_restored_evidence_ids"] = list(handoff_restored_evidence_ids)
+        selection_summary["handoff_restored_evidence_ids"] = handoff_restored_evidence_ids
+    if conflict_ids:
+        selection_summary["ranking_conflicting_evidence_ids"] = [
+            eid for eid in final_ids if eid in conflict_ids
+        ]
     clause_coverage = (
         dict(job.get("clause_coverage"))
         if isinstance(job.get("clause_coverage"), Mapping)

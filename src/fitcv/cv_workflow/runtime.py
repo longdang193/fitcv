@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from fitcv.cv_workflow.checks import check_markdown, check_template_markdown
 from fitcv.cv_workflow.graph import (
     DEFAULT_MAX_ROUNDS,
+    CvCompositionRejected,
     _strings,
     build_cv_workflow,
     cv_workflow_acceptance_passes,
@@ -228,6 +229,7 @@ def _invoke_agent(
                     valid=False,
                     errors=["invalid_cv_template_content" if template_composer else "invalid_verdict_contract"],
                     details={"error_count": len(exc.errors())},
+                    retryable=not template_composer,
                 )
             if isinstance(parsed, CvTemplateContent) and source_catalog is not None:
                 errors = source_catalog.selection_errors(parsed)
@@ -236,7 +238,8 @@ def _invoke_agent(
                 ):
                     errors.append("missing_cv_summary")
                 if errors:
-                    return LlmValidationResult(valid=False, errors=errors, details={}, retryable=True)
+                    # Content errors need a revised prompt, not a transport retry.
+                    return LlmValidationResult(valid=False, errors=errors, details={}, retryable=False)
         elif not str(value.get("text") or "").strip():
             return LlmValidationResult(valid=False, errors=["empty_markdown"], details={})
         return LlmValidationResult(valid=True, errors=[], details={})
@@ -263,10 +266,15 @@ def _invoke_agent(
         code = str(getattr(failure, "code", "agent_failed") or "agent_failed")
         if template_composer and result.validation is not None:
             # Expose only stage-owned codes, never a model-supplied reference or source text.
-            if any(error.startswith("unknown_cv_source_ref:") for error in result.validation.errors):
+            errors = list(result.validation.errors)
+            if any(error.startswith("unknown_cv_source_ref:") for error in errors):
                 code = "unknown_cv_source_ref"
-            elif "missing_cv_summary" in result.validation.errors:
+            elif "missing_cv_summary" in errors:
                 code = "missing_cv_summary"
+            elif "invalid_cv_template_content" in errors:
+                code = "invalid_cv_template_content"
+            if code in {"unknown_cv_source_ref", "missing_cv_summary", "invalid_cv_template_content"}:
+                raise CvCompositionRejected(f"{prompt_id}:{code}", errors)
         raise CvWorkflowTechnicalError(f"{prompt_id}:{code}")
     if not isinstance(result.parsed_value, dict):
         raise CvWorkflowTechnicalError(f"{prompt_id}:invalid_parsed_output")
@@ -808,6 +816,14 @@ def run_cv_workflow(
             workflow_kwargs["validator_checkpoint"] = cached_stages["validator"]
         graph = build_runtime_workflow(config, **workflow_kwargs)
         result = graph.invoke(state, config={"configurable": {"thread_id": fingerprint}})
+        if (
+            result.get("composition_error")
+            and previous_manifest.get("input_fingerprint") == fingerprint
+            and previous_manifest.get("outcome") == "accepted"
+        ):
+            # Reuse the same checksum-verified preservation path as a failed
+            # regeneration. Exhausted repair must not replace an accepted CV.
+            raise CvWorkflowTechnicalError(str(result["composition_error"]))
     except (CvWorkflowTechnicalError, ValueError, TypeError) as exc:
         if _is_cancellation_error(exc):
             raise
@@ -985,6 +1001,8 @@ def run_cv_workflow(
         "pdf_sha256": "",
         "render_acceptance": {},
     }
+    if composition_error := result.get("composition_error"):
+        manifest["error"] = str(composition_error)
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     if outcome in {"accepted", "review_required", "not_validated"} and usable:
         pdf_status, render_acceptance, pdf_sha256 = render_markdown(markdown)

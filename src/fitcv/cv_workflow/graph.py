@@ -11,6 +11,14 @@ Verdict = Literal["PASS", "REVISE", "REVIEW_REQUIRED"]
 Agent = Callable[[dict[str, Any]], Any]
 
 
+class CvCompositionRejected(ValueError):
+    """Correctable local Composer rejection containing only stage-owned feedback."""
+
+    def __init__(self, code: str, errors: list[str]) -> None:
+        super().__init__(code)
+        self.errors = errors
+
+
 class CvWorkflowState(TypedDict, total=False):
     job_id: str
     resume_from: str
@@ -31,6 +39,8 @@ class CvWorkflowState(TypedDict, total=False):
     research_warnings: list[str]
     validator_warnings: list[str]
     check_errors: list[str]
+    composition_errors: list[str]
+    composition_error: str
     revision_count: int
     revision_budget: int
     outcome: str
@@ -98,24 +108,38 @@ def build_cv_workflow(
         revision_count = int(state.get("revision_count") or 0) + 1
         composer_state = dict(state)
         composer_state["revision_count"] = revision_count
-        result = composer(composer_state)
+        try:
+            result = composer(composer_state)
+        except CvCompositionRejected as exc:
+            # Keep any earlier draft; an invalid structured response is not a
+            # draft, and must never reach the Validator or renderer.
+            return {
+                "revision_count": revision_count,
+                "composition_errors": exc.errors,
+                "composition_error": str(exc),
+            }
         if not isinstance(result, str):
             raise ValueError("composer returned non-text output")
-        return {"cv_markdown": result.strip(), "revision_count": revision_count}
+        return {
+            "cv_markdown": result.strip(), "revision_count": revision_count,
+            "composition_errors": [], "composition_error": "",
+        }
 
     def checks_node(state: CvWorkflowState) -> dict[str, Any]:
         from fitcv.cv_workflow.checks import check_markdown
 
+        if state.get("composition_errors"):
+            return {"check_errors": state["composition_errors"]}
         checker = markdown_check or check_markdown
         return {"check_errors": checker(str(state.get("cv_markdown") or ""), list(state.get("required_sections") or []))}
 
     def validate_node(state: CvWorkflowState) -> dict[str, Any]:
-        if require_clean_markdown_for_validator and state.get("check_errors"):
+        if state.get("composition_errors") or (require_clean_markdown_for_validator and state.get("check_errors")):
             # A failed local gate already prevents acceptance. Do not spend a model
             # call reviewing this draft or carry a verdict from an older revision.
             return {
                 "verdict": "",
-                "corrections": [],
+                "corrections": _strings(state.get("corrections")) if state.get("composition_errors") else [],
                 "validator_warnings": [],
                 "warnings": _strings(state.get("research_warnings")),
             }

@@ -26,6 +26,8 @@ $selected_evidence
 ## Evidence selection summary
 $evidence_selection_summary
 
+References in ranking_conflicting_evidence_ids explain a conflict in requirement context; never use them as proof that the disputed requirement is met. A reference can still support a different, independently grounded claim.
+
 ## Job requirement context
 $requirement_context
 

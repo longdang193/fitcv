@@ -1573,3 +1573,35 @@ def test_run_cv_workflow_reused_pending_pdf_cancels_before_render(
         )
 
     assert len(render_calls) == 1
+
+
+def test_invalid_structured_revision_keeps_prior_draft_without_a_stale_validator_verdict():
+    from fitcv.cv_workflow.graph import CvCompositionRejected
+
+    draft = "# Candidate\n\n## Summary\nExperience with reporting."
+    calls = []
+
+    def compose(state):
+        calls.append("compose")
+        if state["revision_count"] == 2:
+            raise CvCompositionRejected("compose:unknown_cv_source_ref", ["unknown_cv_source_ref:projects"])
+        return draft
+
+    def validate(state):
+        calls.append("validate")
+        assert state["cv_markdown"] == draft
+        return {"verdict": "REVISE", "corrections": ["Clarify the scope of the reporting work."]}
+
+    result = build_cv_workflow(
+        lambda _state: "# Job research",
+        compose,
+        validate,
+        require_clean_markdown_for_validator=True,
+    ).invoke({**_base_state(), "revision_budget": 2})
+
+    assert calls == ["compose", "validate", "compose"]
+    assert result["outcome"] == "review_required"
+    assert result["cv_markdown"] == draft
+    assert result["verdict"] == ""
+    assert result["check_errors"] == ["unknown_cv_source_ref:projects"]
+    assert result["corrections"] == ["Clarify the scope of the reporting work."]
