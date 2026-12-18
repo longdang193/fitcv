@@ -1670,6 +1670,8 @@ def _stamp_extraction_confidence(
         reasons.append("raw_required_bullet_not_represented")
     if snippets:
         row["shortlist_unverified_source_clauses"] = snippets
+    else:
+        row.pop("shortlist_unverified_source_clauses", None)
     row["shortlist_extraction_confidence"] = "uncertain" if reasons else "no_uncertainty_signal"
     row["shortlist_uncertainty_reasons"] = reasons
     row["shortlist_raw_profile_match_count"] = (
@@ -2087,6 +2089,32 @@ def _structural_unsupported_occurrence_ids(job: Mapping[str, Any], identity: str
     }
 
 
+def shortlist_assessment_job_inputs(job: Mapping[str, Any], identity: str) -> dict[str, Any]:
+    """The job-side values used by evidence retrieval and requirement adaptation."""
+    fields = (
+        "raw_job_fingerprint", "job_family", "domain",
+        "required_skill_entities", "required_skills_canonical",
+        "preferred_skill_entities", "preferred_skills_canonical", "responsibility_entities",
+        "language_requirements", "required_languages", "languages",
+        "education_requirements", "required_education", "education",
+        "qualification_requirements", "required_qualifications", "qualifications",
+        "certification_requirements", "required_certifications", "certifications",
+        "technical_requirements", "required_technical_skills", "other_requirements",
+    )
+    return {
+        "job_identity": identity,
+        "requirements": job.get("required_skills") or [],
+        "responsibilities": job.get("responsibilities") or [],
+        "preferred_skills": job.get("preferred_skills") or [],
+        "requirement_occurrences": job.get("requirement_occurrences") or [],
+        "mandatory_clauses": job.get("mandatory_clauses") or [],
+        "job_context": {
+            "title": job.get("title") or job.get("job_title") or "",
+            **{field: job[field] for field in fields if job.get(field)},
+        },
+    }
+
+
 def _coverage_is_valid_for_reuse(
     job: Mapping[str, Any],
     identity: str,
@@ -2114,15 +2142,11 @@ def _coverage_is_valid_for_reuse(
             components = fingerprints.get("components")
             assessment_inputs = components.get("assessment_inputs") if isinstance(components, Mapping) else None
             if isinstance(assessment_inputs, Mapping):
-                current_inputs = {
-                    "job_identity": identity,
-                    "requirements": job.get("required_skills") or [],
-                    "responsibilities": job.get("responsibilities") or [],
-                    "preferred_skills": job.get("preferred_skills") or [],
-                    "requirement_occurrences": job.get("requirement_occurrences") or [],
-                }
+                current_inputs = shortlist_assessment_job_inputs(job, identity)
                 for key, current_value in current_inputs.items():
-                    if key in assessment_inputs and json.dumps(assessment_inputs.get(key), sort_keys=True, default=str) != json.dumps(current_value, sort_keys=True, default=str):
+                    if key in assessment_inputs and json.dumps(
+                        assessment_inputs[key], sort_keys=True, default=str,
+                    ) != json.dumps(current_value, sort_keys=True, default=str):
                         return False, "coverage_fingerprint_assessment_inputs_stale"
 
     if not isinstance(coverage, Mapping):
