@@ -24,6 +24,7 @@ import os
 import re
 import sqlite3
 import time
+from bisect import bisect_left
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, NotRequired, TypedDict
@@ -1311,6 +1312,14 @@ def _source_quote_pattern(text: str) -> re.Pattern[str]:
     return re.compile(pattern, re.IGNORECASE)
 
 
+def _source_quote_matches_at(pattern: re.Pattern[str], source: str, start: int, end: int) -> bool:
+    candidate = source[start:end]
+    left = start + len(candidate) - len(candidate.lstrip())
+    right = start + len(candidate.rstrip())
+    match = pattern.match(source, left)
+    return match is not None and match.end() == right
+
+
 def _attach_mandatory_clause_spans(
     description: str,
     clauses: list[dict[str, Any]],
@@ -1336,11 +1345,7 @@ def _attach_mandatory_clause_spans(
             if pattern is not None and type(supplied_start) is int and type(supplied_end) is int and (
                 0 <= supplied_start <= supplied_end <= len(source)
             ):
-                candidate = source[supplied_start:supplied_end]
-                left = supplied_start + len(candidate) - len(candidate.lstrip())
-                right = supplied_start + len(candidate.rstrip())
-                anchor = pattern.match(source, left)
-                supplied_matches = anchor is not None and anchor.end() == right
+                supplied_matches = _source_quote_matches_at(pattern, source, supplied_start, supplied_end)
             if supplied_matches:
                 start, end = supplied_start, supplied_end
             else:
@@ -2385,6 +2390,56 @@ def _verified_clause_identities(row: Mapping[str, Any]) -> set[str]:
     }
 
 
+def _rebase_grounded_cache_newlines(
+    cached_payload: dict[str, Any], old_source: str, new_source: str,
+) -> dict[str, Any] | None:
+    """Map verified citations across CRLF/LF only, without selecting a new quote."""
+    if old_source.replace("\r\n", "\n") != new_source.replace("\r\n", "\n"):
+        return None
+    old_cr = [match.start() for match in re.finditer(r"\r\n", old_source)]
+    new_cr = [match.start() - index for index, match in enumerate(re.finditer(r"\r\n", new_source))]
+
+    def rebase(offset: int) -> int | None:
+        removed = bisect_left(old_cr, offset)
+        if removed and old_cr[removed - 1] + 1 == offset:
+            return None  # Splits a CRLF pair rather than identifying a text boundary.
+        normalized = offset - removed
+        return normalized + bisect_left(new_cr, normalized)
+
+    clauses = []
+    for clause in cached_payload["mandatory_clauses"]:
+        if not isinstance(clause, dict):
+            return None
+        spans = []
+        has_anchor = False
+        for span in clause.get("source_spans") or []:
+            if not isinstance(span, dict):
+                return None
+            start, end = span.get("start"), span.get("end")
+            if start is None and end is None:
+                spans.append(span)
+                continue
+            if (span.get("source_field") != "description" or type(start) is not int
+                    or type(end) is not int or not 0 <= start < end <= len(old_source)):
+                return None
+            text = span.get("text")
+            if not isinstance(text, str) or not text or not _source_quote_matches_at(
+                _source_quote_pattern(text), old_source, start, end,
+            ):
+                return None
+            new_start, new_end = rebase(start), rebase(end)
+            if new_start is None or new_end is None:
+                return None
+            # Preserve the cited occurrence and match the current source's line endings.
+            spans.append({**span, "text": new_source[new_start:new_end].strip(),
+                          "start": new_start, "end": new_end})
+            has_anchor = True
+        if clause.get("source_grounding") == "verified" and not has_anchor:
+            return None
+        clauses.append({**clause, "source_spans": spans})
+    return {**cached_payload, "mandatory_clauses": clauses}
+
+
 def lookup_reusable_structured_jobs(
     normalized_jobs: list[dict[str, Any]],
     config: dict[str, Any],
@@ -2444,8 +2499,14 @@ def lookup_reusable_structured_jobs(
             current_description = get_enrichment_source_description(normalized_job)
             grounded = _verified_clause_identities(cached_payload)
             if grounded and cached_description != current_description:
-                # The reuse key normalizes whitespace; authoritative offsets do not.
-                continue
+                # Unlike ordinary spacing changes, newline encoding is safe when
+                # every stored citation can be mapped to the same occurrence.
+                if not isinstance(cached_description, str):
+                    continue
+                rebased = _rebase_grounded_cache_newlines(cached_payload, cached_description, current_description)
+                if rebased is None:
+                    continue
+                cached_payload = rebased
             if isinstance(cached_description, str) and cached_description.strip() and (
                 _enrichment_description_lines(cached_description) != _enrichment_description_lines(current_description)
             ):

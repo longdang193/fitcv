@@ -489,3 +489,58 @@ def test_scoped_grounded_cache_rejects_source_or_operator_degradation(monkeypatc
 
     assert enrich.load_structured_jobs([{**grounded, "mandatory_clauses": []}], {}) == 1
     assert job["job_url"] in reuse([changed])
+
+
+@pytest.mark.parametrize("old_nl,new_nl", [("\n", "\r\n"), ("\r\n", "\n")])
+def test_grounded_cache_rebases_newline_encoding_without_moving_repeated_quote(monkeypatch, tmp_path, old_nl, new_nl):
+    from fitcv import enrich
+
+    monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(tmp_path / "jobs.sqlite3"))
+    base = "Requirements:\nClass B driving licence\nNotes:\nClass B driving licence"
+    old, new = (base.replace("\n", ending) for ending in (old_nl, new_nl))
+    phrase = "Class B driving licence"
+    quote = f"Notes:{old_nl}{phrase}"
+    quote_start, phrase_start = old.index(quote), old.rindex(phrase)
+    grounded = _parsed_job(old, [
+        {"occurrence_id": "repeated", "value": phrase, "source_text": phrase,
+         "source_start": phrase_start, "source_end": phrase_start + len(phrase)},
+        {"occurrence_id": "multiline", "value": "A verified citation", "source_text": quote,
+         "source_start": quote_start, "source_end": quote_start + len(quote)},
+    ], responsibilities=["Drive to site"])
+    assert all(row["source_grounding"] == "verified" for row in grounded["mandatory_clauses"])
+    url = grounded["job_url"]
+    job = {"job_url": url, "title": grounded["title"], "description": new}
+    fingerprint = enrich.build_raw_job_fingerprint(job)["fingerprint"]
+    grounded.update(raw_job_fingerprint=fingerprint, enrich_contract_fingerprint="probe-v1")
+    assert enrich.load_structured_jobs([grounded], {}) == 1
+
+    def reuse():
+        return enrich.lookup_reusable_structured_jobs(
+            [job], {}, raw_job_fingerprints={url: fingerprint},
+            enrich_contract_fingerprint="probe-v1",
+        )
+
+    cached = reuse()[url]
+    spans = {row["occurrence_id"]: row["source_spans"][0] for row in cached["mandatory_clauses"]}
+    assert spans["repeated"]["start"] == new.rindex(phrase) != new.index(phrase)
+    assert spans["multiline"]["text"] == f"Notes:{new_nl}{phrase}"
+    for span in spans.values():
+        assert new[span["start"]:span["end"]] == span["text"]
+
+    # Do not let a bad saved offset silently select a different occurrence.
+    bad = grounded["mandatory_clauses"][0]["source_spans"][0]
+    bad["start"] -= 1
+    bad["end"] -= 1
+    assert enrich.load_structured_jobs([grounded], {}) == 1
+    assert not reuse()
+
+
+def test_newline_rebase_rejects_legacy_offset_inside_a_different_word():
+    from fitcv import enrich
+
+    source = "Requirements:\nR"
+    legacy = {"mandatory_clauses": [{
+        "source_grounding": "verified",
+        "source_spans": [{"source_field": "description", "text": "R", "start": 0, "end": 1}],
+    }]}
+    assert enrich._rebase_grounded_cache_newlines(legacy, source, source.replace("\n", "\r\n")) is None
