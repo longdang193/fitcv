@@ -1588,3 +1588,42 @@ def test_stage_shortlist_assesses_group_duration_against_attributable_fragments(
     parent = admitted[0]["coverage"]["states"][0]
     assert parent["occurrence_id"] == "SQL or Python"
     assert parent["state"] == expected
+
+
+def test_stage_shortlist_combines_parts_from_distinct_attributable_records(monkeypatch) -> None:
+    def clause(occurrence_id, **attrs):
+        return {
+            "clause_id": occurrence_id, "occurrence_id": occurrence_id, "value": occurrence_id,
+            "clause_type": "required_skill", "required": True, "source_grounding": "verified",
+            "source_spans": [{"source_field": "description", "text": occurrence_id}], **attrs,
+        }
+
+    job = {
+        "job_url": "https://example.test/parts-group",
+        "mandatory_clauses": [
+            clause("SQL or Python", compound_operator="OR", child_occurrence_ids=["SQL", "Python"],
+                   qualifiers={"duration": {"months": 24, "comparator": "gte"},
+                               "required_parts": ["ingestion", "testing"]}),
+            clause("SQL", compound_child=True), clause("Python", compound_child=True),
+        ],
+    }
+    evidence = [
+        {
+            "evidence_id": part, "text": f"Used SQL for 3 years on {part}.", "skills": ["SQL"],
+            "source_section": "experience", "requirement_assessments": {"SQL": {
+                "canonical_match": True, "qualified_support": True, "qualifier_status": "verified",
+                "supports_parts": [part],
+            }},
+        }
+        for part in ("ingestion", "testing")
+    ]
+    monkeypatch.setattr(pipeline_stage_runner, "retrieve_evidence_bundle",
+                        lambda *args, **kwargs: {"assessment_candidates": evidence})
+    admitted, *_ = pipeline_stage_runner._execute_requirement_aware_shortlist_stage(
+        run_id="run-group-parts", state={}, profile={"revision": "profile"},
+        passed_jobs=[job], config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}},
+        reporter=None, pipeline_store=object(), set_span_attributes=lambda attributes: None,
+    )
+    parent = admitted[0]["coverage"]["states"][0]
+    assert parent["state"] == "S"
+    assert parent["evidence_ids"] == ["ingestion", "testing"]

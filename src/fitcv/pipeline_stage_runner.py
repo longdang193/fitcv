@@ -231,7 +231,7 @@ def _coverage_fingerprint_components(
             if isinstance(item, Mapping)
         ],
         "retrieval_policy": {
-            "assessment_version": "per_evidence_v3",
+            "assessment_version": "per_evidence_v4",
             "strategy": resolve_retrieval_strategy(dict(config)),
             "top_k": 3,
             "experience_evidence_mode": resolve_experience_evidence_mode(dict(config)),
@@ -464,7 +464,8 @@ def _execute_requirement_aware_shortlist_stage(
         }
         descriptors: dict[str, dict[str, dict[str, Any]]] = {}
         for group in occurrences.values():
-            if not group.child_occurrence_ids or not group.qualifiers:
+            qualifiers = {key: value for key, value in group.qualifiers.items() if key not in {"parts", "required_parts"}}
+            if not group.child_occurrence_ids or not qualifiers:
                 continue
             remaining = list(group.child_occurrence_ids)
             seen = set()
@@ -476,7 +477,7 @@ def _execute_requirement_aware_shortlist_stage(
                 remaining.extend(occurrences[child_id].child_occurrence_ids)
                 if child_id in leaves and not occurrences[child_id].child_occurrence_ids:
                     descriptors.setdefault(child_id, {})[group.occurrence_id] = {
-                        **leaves[child_id], "qualifiers": dict(group.qualifiers)
+                        **leaves[child_id], "qualifiers": qualifiers
                     }
         return descriptors
 
@@ -534,6 +535,9 @@ def _execute_requirement_aware_shortlist_stage(
                     "contradiction": qualifier_status == "contradicted",
                     "provenance_grade": 2,
                 }
+                for key in ("supports_parts", "covered_parts", "required_parts"):
+                    if isinstance(assessment.get(key), (list, tuple, set)):
+                        row[key] = list(assessment[key])
                 scoped = (scoped_descriptors or {}).get(occurrence_id)
                 if scoped and (qualified_support or attributable_partial):
                     row["group_qualifier_assessments"] = {

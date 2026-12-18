@@ -1680,3 +1680,42 @@ def test_unverified_required_group_marks_extraction_uncertain_without_raw_bullet
     assert admitted["shortlist_extraction_confidence"] == "uncertain"
     assert admitted["shortlist_uncertainty_reasons"] == ["unverified_compound_requirement"]
     assert admitted["coverage"]["required"]["ratio"] == 1.0
+
+
+@pytest.mark.parametrize(
+    ("second_branch", "second_duration", "expected"),
+    [("sql", 24, "S"), ("python", 24, "P"), ("sql", 3, "P")],
+)
+def test_shared_required_parts_combine_only_within_the_same_qualified_branch(
+    second_branch, second_duration, expected,
+) -> None:
+    occurrences = build_requirement_occurrences({
+        "job_url": "group-parts",
+        "requirement_occurrences": [
+            {
+                "occurrence_id": "group", "category": "required",
+                "source_wording": "SQL or Python with two years of experience in ingestion and testing",
+                "compound_operator": "OR", "child_occurrence_ids": ["sql", "python"],
+                "qualifiers": {
+                    "duration": {"months": 24, "comparator": "gte"},
+                    "required_parts": ["ingestion", "testing"],
+                },
+            },
+            {"occurrence_id": "sql", "category": "required", "source_wording": "SQL"},
+            {"occurrence_id": "python", "category": "required", "source_wording": "Python"},
+        ],
+    })
+    coverage = build_coverage_summary(assess_requirement_occurrences(occurrences, [
+        {"occurrence_id": "sql", "evidence_id": "ingest", "support_status": "partial",
+         "supports_parts": ["ingestion"], "duration_months": 24},
+        {"occurrence_id": second_branch, "evidence_id": "test", "support_status": "partial",
+         "supports_parts": ["testing"], "duration_months": second_duration},
+    ]))
+    parent = coverage["states"][0]
+    assert parent["state"] == expected
+    assert coverage["required"]["ratio"] == (1.0 if expected == "S" else 0.0)
+    if expected == "S":
+        assert parent["evidence_ids"] == ["ingest", "test"]
+        assert parent["satisfying_child_ids"] == ["sql"]
+    else:
+        assert "required_parts" in parent["unmet_qualifiers"]

@@ -922,10 +922,6 @@ def assess_requirement_occurrences(
                         )
                     else:
                         met, missing, conflict = _evaluate_qualifiers(scoped_item, scope_occurrence)
-                    shared_parts = _required_clause_parts(scope_occurrence, [])
-                    if shared_parts - _supported_clause_parts([item], [item_state]):
-                        met = False
-                        missing.append("required_parts")
                     if not met:
                         item_state = "P"
                         unmet = sorted(set(unmet) | set(missing))
@@ -956,6 +952,28 @@ def assess_requirement_occurrences(
                 state = "S"
             elif covered_parts:
                 state = "P"
+
+        shared_parts = set().union(*(_required_clause_parts(by_id[scope], []) for scope in scopes))
+        if shared_parts and not item_failure and state in {"S", "P"}:
+            # Combine attributable parts only inside this leaf and its exact
+            # ancestor scope, and only from items that passed its qualifiers.
+            # OR siblings and unrelated items cannot donate missing parts.
+            qualifying_states = [
+                "U" if unmet or conflict or _is_contradiction(item) else item_state
+                for item, (item_state, unmet, conflict) in zip(matches, assessed_items)
+            ]
+            coverage = _supported_clause_parts(matches, qualifying_states)
+            unmet_parts = sorted((required_parts | shared_parts) - coverage)
+            if unmet_parts:
+                state = "P"
+                assessed_items = [
+                    ("P", sorted({*unmet, "required_parts"}), conflict)
+                    if item_state in {"S", "P"} else (item_state, unmet, conflict)
+                    for item_state, unmet, conflict in assessed_items
+                ]
+                states = [entry[0] for entry in assessed_items]
+            else:
+                state = "S"
 
         if state == "S":
             unmet_qualifiers: list[str] = []
