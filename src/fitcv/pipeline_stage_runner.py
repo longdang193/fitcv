@@ -51,6 +51,7 @@ from fitcv.rule_filter import (
 from fitcv.ranking_contract import (
     AI_ONLY_RANKING_ORDER_VERSION,
     SCORE_STATUS_INVALID,
+    SCORE_STATUS_UNSCORED,
     SCORE_STATUS_VALID,
     normalize_score_state,
 )
@@ -1346,21 +1347,23 @@ def _ranking_backfill_plan(
     fresh = [(row, state) for row, state in scored if row.get("ai_score_reuse_status") != "reused_exact_match"]
     fresh_valid = sum(state["score_status"] == SCORE_STATUS_VALID for _, state in fresh)
 
-    def is_candidate_failure(state: Mapping[str, Any]) -> bool:
-        return state["score_status"] == SCORE_STATUS_INVALID or state["failure_code"] in {
+    def is_local_input_failure(state: Mapping[str, Any]) -> bool:
+        # run_ai_scoring emits these codes for local request construction failures,
+        # not provider responses. The incomplete-input variant marks a job whose
+        # enrichment could not supply a mandatory contract.
+        return state["score_status"] == SCORE_STATUS_UNSCORED and state["failure_code"] in {
             "input_budget_exceeded", "mandatory_input_incomplete",
         }
 
-    # Exact hits do not prove current provider health. With one fresh attempt, admit
-    # at most one replacement only when that failure was specific to the candidate.
-    # An unconfirmed timeout, rate limit, missing credentials or unknown failure is
-    # not a reason to spend the reserve.
+    # Reuse cannot establish current provider health. Only an explicit local input
+    # rejection may open one replacement without any successful fresh response.
+    # Malformed/invalid model output can indicate a batch-wide contract failure.
     if fresh_valid == 0 or fresh_valid * 2 < fresh_attempts:
-        if fresh_attempts == 1 and valid > 0 and len(fresh) == 1 and is_candidate_failure(fresh[0][1]):
+        if fresh_attempts == 1 and valid > 0 and len(fresh) == 1 and is_local_input_failure(fresh[0][1]):
             return 1, "replacement_requested"
         return 0, "initial_scoring_unhealthy"
     recoverable = sum(
-        is_candidate_failure(state) or (
+        state["score_status"] == SCORE_STATUS_INVALID or is_local_input_failure(state) or (
             state["score_status"] != SCORE_STATUS_VALID and row.get("retry_eligible")
         )
         for row, state in fresh

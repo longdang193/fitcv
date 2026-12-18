@@ -133,11 +133,9 @@ def _valid_exact_hits(count):
     return {str(i): {"ai_score": 0.1, "score_status": "valid"} for i in range(count)}
 
 
-@pytest.mark.parametrize("failure", [
-    _INVALID,
-    {"ai_score": None, "score_status": "unscored", "failure_code": "input_budget_exceeded"},
-])
-def test_one_candidate_specific_failure_with_nine_exact_hits_allows_one_backfill(monkeypatch, failure):
+@pytest.mark.parametrize("code", ["input_budget_exceeded", "mandatory_input_incomplete"])
+def test_one_local_input_rejection_with_nine_exact_hits_allows_one_backfill(monkeypatch, code):
+    failure = {"ai_score": None, "score_status": "unscored", "failure_code": code}
     calls, state = _stage(monkeypatch, initial=10, total=13, overrides={9: failure}, reuse=_valid_exact_hits(9))
     assert calls == [[9], [10]]
     assert len(state["ranked"]) == 10
@@ -152,6 +150,21 @@ def test_one_candidate_specific_failure_with_nine_exact_hits_allows_one_backfill
 def test_nine_hits_do_not_mask_unconfirmed_provider_timeout_rate_limit_or_credentials(monkeypatch, failure):
     calls, state = _stage(monkeypatch, initial=10, total=13, overrides={9: failure}, reuse=_valid_exact_hits(9))
     assert calls == [[9]]
+    assert state["ranking_admission_manifest"]["backfill"]["outcome"] == "initial_scoring_unhealthy"
+
+
+
+@pytest.mark.parametrize("failure", [
+    {"ai_score": None, "score_status": "invalid", "failure_code": "malformed_json"},
+    {"ai_score": None, "score_status": "invalid", "failure_code": "non_object_payload"},
+    {"ai_score": None, "score_status": "invalid", "failure_code": "missing_ai_score"},
+    {"ai_score": 1.5, "score_status": "valid"},
+    _INVALID,
+])
+def test_nine_hits_do_not_mask_invalid_model_output(monkeypatch, failure):
+    calls, state = _stage(monkeypatch, initial=10, total=13, overrides={9: failure}, reuse=_valid_exact_hits(9))
+    assert calls == [[9]]
+    assert len(state["ranked"]) == 9
     assert state["ranking_admission_manifest"]["backfill"]["outcome"] == "initial_scoring_unhealthy"
 
 
