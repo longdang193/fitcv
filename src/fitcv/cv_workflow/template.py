@@ -11,7 +11,7 @@ from urllib.parse import quote, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-TEMPLATE_CONTRACT_VERSION = "mycvs-sourced-v1.2"
+TEMPLATE_CONTRACT_VERSION = "mycvs-sourced-v1.3"
 
 RequiredText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
@@ -55,7 +55,7 @@ class _Skills(_Content):
 class CvTemplateContent(_Content):
     """The Composer selects existing records and writes only editable narrative."""
 
-    summary: RequiredText | None = None
+    summary: str | None = None
     education: list[_Education] = Field(default_factory=list)
     experience: list[_Experience] = Field(default_factory=list)
     projects: list[_Project] = Field(default_factory=list)
@@ -232,8 +232,11 @@ class CvSourceCatalog:
             }
 
     def prompt_profile(self, profile: Mapping[str, Any]) -> dict[str, Any]:
+        # Emit a single canonical collection with selectable references per enabled section.
+        excluded = {key for keys, _, _ in _SOURCE_SECTIONS.values() for key in keys}
+        excluded.update(self.disabled.intersection({"skills", "languages"}))
         return {
-            **profile,
+            **{key: value for key, value in profile.items() if key not in excluded},
             **{
                 _SOURCE_SECTIONS[section][0][0]: [
                     {**record, "cv_ref": ref} for ref, record in records.items()

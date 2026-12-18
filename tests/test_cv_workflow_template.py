@@ -133,7 +133,6 @@ def test_omissions_dont_print_placeholders_or_infer_contact_and_languages() -> N
 
 
 @pytest.mark.parametrize("data", [
-    {"summary": " "},
     {"summary": "Summary.", "languages": ["French"]},
     {"summary": "Summary.", "header": {"email": "override@example.test"}},
     {"summary": "Summary.", "projects": [{"source_ref": "projects-1", "url": "https://fake.example.test"}]},
@@ -353,7 +352,7 @@ def test_disabled_sections_have_no_minimum_or_rendered_entries_even_if_model_sel
     assert catalog.selection_errors(content) == []
     assert catalog.applicable_headings(["Summary", "Projects", "Certificates", "Skills"]) == ["Summary", "Skills"]
     assert render_cv_template(content, profile, catalog=catalog) == "# Avery\n\n## Summary\n\nAnalyst.\n"
-    assert all("cv_ref" not in catalog.prompt_profile(profile)[field][0] for field in ("education", "experiences", "projects", "certifications"))
+    assert not catalog.prompt_profile(profile).keys() & {"education", "experiences", "projects", "certifications"}
 
 
 def test_summary_skills_and_languages_toggles_are_independent():

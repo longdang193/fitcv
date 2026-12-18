@@ -231,6 +231,10 @@ def _invoke_agent(
                 )
             if isinstance(parsed, CvTemplateContent) and source_catalog is not None:
                 errors = source_catalog.selection_errors(parsed)
+                if "summary" not in source_catalog.disabled and not any(
+                    char.isalpha() for char in (parsed.summary or "")
+                ):
+                    errors.append("missing_cv_summary")
                 if errors:
                     return LlmValidationResult(valid=False, errors=errors, details={}, retryable=True)
         elif not str(value.get("text") or "").strip():
@@ -261,6 +265,8 @@ def _invoke_agent(
             # Expose only stage-owned codes, never a model-supplied reference or source text.
             if any(error.startswith("unknown_cv_source_ref:") for error in result.validation.errors):
                 code = "unknown_cv_source_ref"
+            elif "missing_cv_summary" in result.validation.errors:
+                code = "missing_cv_summary"
         raise CvWorkflowTechnicalError(f"{prompt_id}:{code}")
     if not isinstance(result.parsed_value, dict):
         raise CvWorkflowTechnicalError(f"{prompt_id}:invalid_parsed_output")
