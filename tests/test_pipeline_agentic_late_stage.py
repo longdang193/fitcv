@@ -4223,13 +4223,18 @@ def test_normal_pipeline_preserves_ranking_top_n_to_researcher_composer_validato
         )
         if prompt_id == "cv_workflow.research.v1":
             return {"text": f"# Research Notes for {job_id}\n\nFocus on Python and SQL."}
-        if prompt_id == "cv_workflow.compose.v1":
+        if prompt_id == "cv_workflow.compose.v2":
             return {
-                "text": (
-                    f"# Test Candidate\n\n## Summary\nTailored for {job_id}.\n\n"
-                    "## Experience\n- DE at ACME (2020-2022)\n\n"
-                    "## Skills\n- Python, SQL\n"
-                )
+                "summary": f"Tailored for {job_id} with Python and SQL experience.",
+                "experience": [
+                    {
+                        "title": "DE",
+                        "company": "ACME",
+                        "date_range": "2020-2022",
+                        "bullets": ["Built distributed systems using Python and SQL."],
+                    }
+                ],
+                "skills": {"programming": ["Python", "SQL"]},
             }
         if prompt_id == "cv_workflow.validate.v1":
             return {
@@ -4307,7 +4312,7 @@ def test_normal_pipeline_preserves_ranking_top_n_to_researcher_composer_validato
     for job_id, calls in calls_by_job.items():
         assert [c["prompt_id"] for c in calls] == [
             "cv_workflow.research.v1",
-            "cv_workflow.compose.v1",
+            "cv_workflow.compose.v2",
             "cv_workflow.validate.v1",
         ]
         research_call, compose_call, validate_call = calls
@@ -4315,7 +4320,7 @@ def test_normal_pipeline_preserves_ranking_top_n_to_researcher_composer_validato
         assert research_call["has_job_description"] is True
         assert research_call["has_cv_markdown"] is False
 
-        assert compose_call["structured"] is False
+        assert compose_call["structured"] is True
         assert compose_call["has_job_review"] is True
         assert f"Research Notes for {job_id}" in str(compose_call["job_review"])
         assert compose_call["has_cv_markdown"] is False
@@ -6120,27 +6125,33 @@ def test_run_pipeline_cv_generation_settles_completed_futures_deterministically_
     real_wait = pipeline_module.wait
 
     def _cancelled_first_batch_wait(fs: Any, timeout: float | None = None, return_when: Any = None):
-        done, not_done = real_wait(fs, timeout=timeout, return_when=return_when)
-        completed_generation = False
-        for future in done:
-            if future.cancelled():
-                continue
-            try:
-                outcome = future.result()
-            except PipelineCancelled:
-                completed_generation = True
-                break
-            if isinstance(outcome, dict) and (
-                "should_continue" in outcome or "_compute_exception" in outcome
-            ):
-                completed_generation = True
-                break
-        if completed_generation:
-            assert all_three_started.wait(timeout=3.0)
-            done, not_done = real_wait(fs, timeout=2.0, return_when=pipeline_module.ALL_COMPLETED)
-            ordered = sorted(done, key=lambda f: 0 if f.exception() is not None else 1)
-            return _OrderedSet(ordered), not_done
-        return done, not_done
+        pending = set(fs)
+        observed_done: set[Any] = set()
+        while pending:
+            done, pending = real_wait(pending, timeout=timeout, return_when=return_when)
+            observed_done.update(done)
+            completed_generation = False
+            for future in done:
+                if future.cancelled():
+                    continue
+                try:
+                    outcome = future.result()
+                except PipelineCancelled:
+                    completed_generation = True
+                    break
+                if isinstance(outcome, dict) and (
+                    "should_continue" in outcome or "_compute_exception" in outcome
+                ):
+                    completed_generation = True
+                    break
+            if completed_generation:
+                assert all_three_started.wait(timeout=3.0)
+                done, not_done = real_wait(fs, timeout=2.0, return_when=pipeline_module.ALL_COMPLETED)
+                ordered = sorted(done, key=lambda f: 0 if f.exception() is not None else 1)
+                return _OrderedSet(ordered), not_done
+            if not done:
+                return _OrderedSet(observed_done), pending
+        return _OrderedSet(observed_done), set()
 
     def _store_cv(version: dict[str, Any], _cfg: dict[str, Any]) -> None:
         with store_lock:
