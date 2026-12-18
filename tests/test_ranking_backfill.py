@@ -1,0 +1,128 @@
+from contextlib import nullcontext
+from types import SimpleNamespace
+
+import pytest
+
+from fitcv import pipeline_stage_runner
+from fitcv.pipeline_stage_context import PipelineState
+from fitcv.ranking import rank_jobs
+
+
+def _stage(monkeypatch, *, initial=3, target=None, total=9, overrides=None, reuse=None, duplicate=False):
+    monkeypatch.setattr(pipeline_stage_runner, "prepare_ranking_job_input", lambda *a, **k: {})
+    monkeypatch.setattr(pipeline_stage_runner, "build_ranking_input_diagnostics", lambda *a, **k: {})
+    monkeypatch.setattr(pipeline_stage_runner, "build_stage_6_to_7_handoff", lambda job, **kw: {"job_url": job["job_url"]})
+    shortlist = [
+        {"run_job_id": str(i), "raw_job_fingerprint": f"fixture-{i}", "job_url": f"https://example.test/{i}"}
+        for i in range(total)
+    ]
+    if duplicate:
+        shortlist.insert(initial + 1, shortlist[initial])
+    calls = []
+
+    def score(batch, *_a, top_n, **_kw):
+        assert len(batch) == top_n
+        calls.append([int(job["run_job_id"]) for job in batch])
+        return [
+            {
+                **job,
+                "ai_score": (int(job["run_job_id"]) + 10) / 100,
+                "score_status": "valid",
+                **(overrides or {}).get(int(job["run_job_id"]), {}),
+            } for job in batch
+        ]
+
+    def build_features(_shortlist, scores, *_a):
+        return [{**row, "baseline_fit": row.get("ai_score")} for row in scores]
+
+    state = {}
+    pipeline_stage_runner.execute_ranking_stage(
+        run_id="offline-rank", state=state, shortlist=shortlist,
+        candidate_summary="", profile={}, config={"pipeline": {"ai_score_top_n": initial}},
+        final_top_n=target if target is not None else initial, reporter=None,
+        pipeline_store=SimpleNamespace(store_final_ranking=lambda *_a: None),
+        observe_span=lambda *a, **k: nullcontext(), set_span_attributes=lambda *a: None,
+        cancellation_check=None, cancellation_error_cls=RuntimeError,
+        ranking_ai_score_reuse_index=reuse or {},
+        build_ai_score_input_fingerprint=lambda job, *a, **k: {"fingerprint": str(job["run_job_id"])},
+        extract_job_url=lambda job: job["job_url"], run_ai_scoring=score,
+        build_ranking_features=build_features, rank_jobs=rank_jobs,
+        evidence_projection={"items": []}, resolve_llm_routing_callback=lambda *a, **k: None,
+    )
+    return calls, state
+
+
+_INVALID = {"ai_score": None, "score_status": "invalid", "failure_code": "invalid_ai_score"}
+_TEMPORARY = {"ai_score": None, "score_status": "unscored", "failure_code": "timeout", "retry_eligible": True}
+_HARD = {"ai_score": None, "score_status": "unscored", "failure_code": "provider_failure", "retry_eligible": False}
+
+
+@pytest.mark.parametrize("failure", [_INVALID, _TEMPORARY])
+def test_one_missing_score_is_backfilled_and_ranked_by_actual_ai_score(monkeypatch, failure):
+    calls, state = _stage(monkeypatch, overrides={1: failure})
+    assert calls == [[0, 1, 2], [3]]
+    assert [row["run_job_id"] for row in state["ranked"]] == ["3", "2", "0"]
+    manifest = state["ranking_admission_manifest"]
+    assert manifest["backfill"] == {"budget": 1, "outcome": "attempted"}
+    assert manifest["counts"]["backfill_ai_score_selected"] == 1
+    assert manifest["rows"][1]["failure_code"] == failure["failure_code"]
+    assert manifest["rows"][3]["admission"] == "backfill"
+    assert manifest["rows"][3]["request_fingerprint"] == "3"
+    assert manifest["rows"][4]["score_execution"] == "not-attempted"
+    restored = PipelineState.from_checkpoint_payload(run_id="offline-rank", checkpoint_payload=state)
+    assert restored.ranking_admission_manifest == manifest
+    assert [row["run_job_id"] for row in restored.ranked] == ["3", "2", "0"]
+
+
+def test_no_backfill_when_enough_scores_to_fill_or_prefix_intentionally_smaller(monkeypatch):
+    for target, failures in [(2, {1: _INVALID}), (8, {})]:
+        calls, state = _stage(monkeypatch, target=target, overrides=failures)
+        assert calls == [[0, 1, 2]]
+        assert state["ranking_admission_manifest"]["backfill"]["outcome"] == "target_covered"
+
+
+@pytest.mark.parametrize("fresh_failures", [range(3), range(2)])
+def test_reserve_not_spent_on_broad_scoring_failure(monkeypatch, fresh_failures):
+    calls, state = _stage(monkeypatch, overrides={i: _TEMPORARY for i in fresh_failures})
+    assert calls == [[0, 1, 2]]
+    assert state["ranking_admission_manifest"]["backfill"]["outcome"] == "initial_scoring_unhealthy"
+
+
+def test_reused_valid_scores_do_not_mask_a_fresh_provider_outage(monkeypatch):
+    calls, state = _stage(monkeypatch, overrides={2: _TEMPORARY}, reuse={
+        "0": {"ai_score": 0.14, "score_status": "valid"},
+        "1": {"ai_score": 0.15, "score_status": "valid"},
+    })
+    assert calls == [[2]]
+    assert state["ranking_admission_manifest"]["backfill"]["outcome"] == "initial_scoring_unhealthy"
+
+
+def test_nonretryable_provider_error_does_not_spend_reserve(monkeypatch):
+    calls, state = _stage(monkeypatch, overrides={1: _HARD})
+    assert calls == [[0, 1, 2]]
+    assert state["ranking_admission_manifest"]["backfill"]["outcome"] == "no_replaceable_score_failures"
+
+
+def test_backfill_reuses_exact_valid_score_at_zero_provider_cost(monkeypatch):
+    calls, state = _stage(monkeypatch, overrides={1: _INVALID}, reuse={
+        "3": {"ai_score": 0.18, "score_status": "valid"},
+    })
+    assert calls == [[0, 1, 2]]
+    assert state["ranked"][0]["run_job_id"] == "3"
+    assert state["ranked"][0]["ai_score_reuse_status"] == "reused_exact_match"
+    assert state["ranking_admission_manifest"]["rows"][3]["score_execution"] == "reused"
+
+
+def test_backfill_is_at_most_three_distinct_jobs_and_never_chains(monkeypatch):
+    calls, state = _stage(monkeypatch, initial=40, total=50, duplicate=True, overrides={
+        **{i: _INVALID for i in range(10)}, 41: _TEMPORARY,
+    })
+    assert calls == [list(range(40)), [40, 41, 42]]
+    assert len(state["ranked"]) == 32
+    assert state["ranking_admission_manifest"]["backfill"] == {"budget": 3, "outcome": "attempted"}
+
+
+def test_zero_prefix_is_not_scored(monkeypatch):
+    calls, state = _stage(monkeypatch, initial=0, target=4)
+    assert calls == []
+    assert state["ranked"] == []

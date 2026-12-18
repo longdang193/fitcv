@@ -391,6 +391,14 @@ Examples:
 - provider-capacity-contract: per-provider in-flight request capacity defaults to `8` (matching `LlmTransportPool` connection limits and current stage concurrency bounds) and can be configured via `control_plane.providers.<provider>.max_in_flight` (or FitCV Local controller overlay `providers.<provider>.max_in_flight`) and optional `llm_runtime` overrides (`llm_runtime.provider_max_in_flight.<provider>`, `llm_runtime.providers.<provider>.max_in_flight`, `llm_runtime.max_in_flight`); precedence is `llm_runtime` per-provider override > `control_plane.providers.<provider>.max_in_flight` > `llm_runtime.max_in_flight` > `8`. Capacity composes with `LlmTransportPool` leases and per-provider pacing, isolates providers from head-of-line blocking, and releases slots before retry backoff or local parsing/validation.
 - enrich-runtime-contract: one fresh job is submitted per executor task; completed rows return in input order and persistence flushes internally after ten completed rows plus the final remainder
 - ranking-runtime-contract: one selected job is submitted per executor task; concurrency caps simultaneous jobs and returned rows preserve input order
+- `pipeline.ai_score_top_n` is the normal AI scoring prefix. If invalid or retryable scores
+  (or a job-specific request budget rejection) leave the configured final list short, ranking
+  can score one additional wave of already-admitted jobs in shortlist order. That wave is
+  bounded by the shortfall, the number of replaceable failures, 10% of the initial prefix
+  rounded up, and three jobs total. It is not admitted unless at least half the initial fresh
+  attempts produced valid scores and at least one fresh score succeeded; reused scores do not
+  mask an outage. Valid replacement scores use the same AI ordering and exact reuse rules.
+  The ranking admission manifest records the wave and why it was attempted or skipped.
 - cv-analysis-runtime-contract: one local analysis job is submitted per executor task; concurrency caps simultaneous jobs, output order is preserved, and no provider request pacing applies
 - cv-generation-runtime-contract: one generation job is submitted per executor task; concurrency caps simultaneous jobs and returned artifacts preserve input order
 

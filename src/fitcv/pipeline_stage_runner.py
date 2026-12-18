@@ -48,7 +48,12 @@ from fitcv.rule_filter import (
     SHORTLIST_ELIGIBILITY_POLICY_VERSION,
     shortlist_filter_disposition,
 )
-from fitcv.ranking_contract import AI_ONLY_RANKING_ORDER_VERSION, SCORE_STATUS_VALID, normalize_score_state
+from fitcv.ranking_contract import (
+    AI_ONLY_RANKING_ORDER_VERSION,
+    SCORE_STATUS_INVALID,
+    SCORE_STATUS_VALID,
+    normalize_score_state,
+)
 from fitcv.contracts import (
     build_coverage_fingerprints,
     build_stage_6_to_7_handoff,
@@ -1324,6 +1329,39 @@ def execute_shortlist_stage(
     return raw_shortlist, candidate_summary, candidate_query_components, candidate_query_debug
 
 
+def _ranking_backfill_plan(
+    *,
+    initial_count: int,
+    final_top_n: int,
+    initial_scores: list[dict[str, Any]],
+    fresh_attempts: int,
+) -> tuple[int, str]:
+    # The configured prefix remains the normal budget and sets the fill target.
+    # Admit a single small replacement wave: at most 10% rounded up, capped at three.
+    target = min(initial_count, final_top_n)
+    valid = sum(normalize_score_state(row)["score_status"] == SCORE_STATUS_VALID for row in initial_scores)
+    if valid >= target:
+        return 0, "target_covered"
+    fresh_valid = sum(
+        normalize_score_state(row)["score_status"] == SCORE_STATUS_VALID
+        and row.get("ai_score_reuse_status") != "reused_exact_match"
+        for row in initial_scores
+    )
+    if fresh_valid == 0 or fresh_valid * 2 < fresh_attempts:
+        return 0, "initial_scoring_unhealthy"
+    recoverable = 0
+    for row in initial_scores:
+        status = normalize_score_state(row)
+        if status["score_status"] == SCORE_STATUS_INVALID or (
+            status["score_status"] != SCORE_STATUS_VALID
+            and (row.get("retry_eligible") or status["failure_code"] == "input_budget_exceeded")
+        ):
+            recoverable += 1
+    if not recoverable:
+        return 0, "no_replaceable_score_failures"
+    return min(target - valid, recoverable, (initial_count + 9) // 10, 3), "replacement_requested"
+
+
 def execute_ranking_stage(
     *,
     run_id: str,
@@ -1358,197 +1396,229 @@ def execute_ranking_stage(
             )("ranking_ai_score", runtime_config=config)
         except Exception:
             resolved_route = None
-        ai_top_n = int(config["pipeline"]["ai_score_top_n"])
+        ai_top_n = max(0, int(config["pipeline"]["ai_score_top_n"]))
         ranking_reuse_enabled = _reuse_stage_enabled(config, "ranking")
         if cancellation_check and cancellation_check():
             raise cancellation_error_cls("Cancelled before AI scoring")
-        ai_score_candidates = shortlist[:ai_top_n]
+        initial_candidates = shortlist[:ai_top_n]
         evidence_projection = evidence_projection or build_evidence_projection(
             profile if profile_for_projection is None else profile_for_projection
         )
         profile_evidence_pool = list(evidence_projection.get("items") or [])
         retrieval_metadata = dict(state.get("shortlist_diagnostics") or {})
-        fresh_scoring_jobs: list[dict[str, Any]] = []
-        fresh_ai_score_fingerprints: dict[str, str] = {}
-        reused_ai_scores_by_identity: dict[str, dict[str, Any]] = {}
-        ranking_inputs_by_identity: dict[str, dict[str, Any]] = {}
         ranking_input_diagnostics_by_identity: dict[str, dict[str, Any]] = {}
         ranking_admission_rows: dict[str, dict[str, Any]] = {}
-        for shortlisted_job in ai_score_candidates:
-            if cancellation_check and cancellation_check():
-                raise cancellation_error_cls("Cancelled during AI scoring preparation")
-            ranking_input = prepare_ranking_job_input(shortlisted_job, profile, profile_evidence_pool, config)
-            identity_key = primary_job_identity_key(shortlisted_job)
-            manifest_identity = identity_key or extract_job_url(shortlisted_job)
-            ranking_admission_rows[manifest_identity] = {
-                "identity": manifest_identity,
-                "job_url": extract_job_url(shortlisted_job),
-                "shortlist_status": "shortlist_admitted",
-                "ai_score_status": "selected",
-                "score_execution": "pending",
-                "request_fingerprint": "",
-                "ranking_input_diagnostics": {},
-            }
-            if identity_key:
-                ranking_inputs_by_identity[identity_key] = ranking_input
-                ranking_input_diagnostics_by_identity[identity_key] = build_ranking_input_diagnostics(
-                    ranking_input,
-                    retrieval_metadata=retrieval_metadata,
-                )
-            try:
-                fingerprint_record = build_ai_score_input_fingerprint(
-                    shortlisted_job,
-                    candidate_summary,
-                    [],
-                    config,
-                    ranking_input=ranking_input,
-                    resolved_route=resolved_route,
-                )
-            except Exception:
-                fingerprint_record = {"fingerprint": ""}
-            if identity_key and fingerprint_record.get("request_record"):
-                ranking_input_diagnostics_by_identity[identity_key] = build_ranking_input_diagnostics(
-                    ranking_input,
-                    fingerprint_record["request_record"],
-                    retrieval_metadata=retrieval_metadata,
-                )
-            if manifest_identity in ranking_admission_rows:
-                ranking_admission_rows[manifest_identity].update(
-                    {
-                        "request_fingerprint": str(fingerprint_record.get("fingerprint") or ""),
-                        "ranking_input_diagnostics": deepcopy(
-                            ranking_input_diagnostics_by_identity.get(manifest_identity) or {}
-                        ),
-                    }
-                )
-            job_url = extract_job_url(shortlisted_job)
-            reused_ai_row = (
-                ranking_ai_score_reuse_index.get(fingerprint_record["fingerprint"])
-                if ranking_reuse_enabled
-                else None
-            )
-            if reused_ai_row is not None and normalize_score_state(reused_ai_row)["score_status"] != SCORE_STATUS_VALID:
-                reused_ai_row = None
-            if reused_ai_row is not None and identity_key:
-                reused_ai_scores_by_identity[identity_key] = {
-                    **deepcopy(reused_ai_row),
-                    "job_url": job_url,
-                    **{
-                        field_name: shortlisted_job[field_name]
-                        for field_name in ("run_job_id", "raw_job_fingerprint", "source_job_url")
-                        if shortlisted_job.get(field_name) not in (None, "")
-                    },
-                    "ai_score_input_fingerprint": fingerprint_record["fingerprint"],
-                    "ai_score_reuse_status": "reused_exact_match",
-                    "ranking_input_diagnostics": ranking_input_diagnostics_by_identity.get(identity_key) or build_ranking_input_diagnostics(
+
+        def score_batch(
+            candidates: list[dict[str, Any]], *, admission: str,
+        ) -> tuple[list[dict[str, Any]], int]:
+            fresh_scoring_jobs: list[dict[str, Any]] = []
+            fresh_ai_score_fingerprints: dict[str, str] = {}
+            reused_ai_scores_by_identity: dict[str, dict[str, Any]] = {}
+            ranking_inputs_by_identity: dict[str, dict[str, Any]] = {}
+            for shortlisted_job in candidates:
+                if cancellation_check and cancellation_check():
+                    raise cancellation_error_cls("Cancelled during AI scoring preparation")
+                ranking_input = prepare_ranking_job_input(shortlisted_job, profile, profile_evidence_pool, config)
+                identity_key = primary_job_identity_key(shortlisted_job)
+                manifest_identity = identity_key or extract_job_url(shortlisted_job)
+                ranking_admission_rows[manifest_identity] = {
+                    "identity": manifest_identity,
+                    "job_url": extract_job_url(shortlisted_job),
+                    "shortlist_status": "shortlist_admitted",
+                    "ai_score_status": "selected",
+                    "admission": admission,
+                    "score_execution": "pending",
+                    "request_fingerprint": "",
+                    "ranking_input_diagnostics": {},
+                }
+                if identity_key:
+                    ranking_inputs_by_identity[identity_key] = ranking_input
+                    ranking_input_diagnostics_by_identity[identity_key] = build_ranking_input_diagnostics(
                         ranking_input,
                         retrieval_metadata=retrieval_metadata,
-                    ),
-                }
+                    )
+                try:
+                    fingerprint_record = build_ai_score_input_fingerprint(
+                        shortlisted_job,
+                        candidate_summary,
+                        [],
+                        config,
+                        ranking_input=ranking_input,
+                        resolved_route=resolved_route,
+                    )
+                except Exception:
+                    fingerprint_record = {"fingerprint": ""}
+                if identity_key and fingerprint_record.get("request_record"):
+                    ranking_input_diagnostics_by_identity[identity_key] = build_ranking_input_diagnostics(
+                        ranking_input,
+                        fingerprint_record["request_record"],
+                        retrieval_metadata=retrieval_metadata,
+                    )
                 if manifest_identity in ranking_admission_rows:
-                    ranking_admission_rows[manifest_identity]["score_execution"] = "reused"
-                if build_reuse_decision_callback is not None:
-                    reused_ai_scores_by_identity[identity_key]["reuse_decision"] = (
-                        build_reuse_decision_callback(
-                            decision="reused_exact_match",
-                            reason_code="exact_fingerprint_match",
-                            fingerprint=fingerprint_record["fingerprint"],
-                            source_artifact_type="ranking_ai_score",
-                        )
-                    )
-                continue
-            fresh_scoring_jobs.append(shortlisted_job)
-            if identity_key:
-                fresh_ai_score_fingerprints[identity_key] = fingerprint_record["fingerprint"]
-            if manifest_identity in ranking_admission_rows:
-                ranking_admission_rows[manifest_identity]["score_execution"] = "fresh"
-
-        fresh_ai_scores = (
-            run_ai_scoring(
-                fresh_scoring_jobs,
-                candidate_summary,
-                config,
-                top_n=len(fresh_scoring_jobs),
-                **(
-                    {"runtime_observation_callback": runtime_observation_callback}
-                    if runtime_observation_callback is not None
-                    else {}
-                ),
-                resolved_route=resolved_route,
-                **(
-                    {"ranking_inputs": ranking_inputs_by_identity}
-                    if ranking_inputs_by_identity
-                    else {}
-                ),
-            )
-            if fresh_scoring_jobs
-            else []
-        )
-        fresh_ai_scores_by_identity: dict[str, dict[str, Any]] = {}
-        for source_job, ai_row in zip(fresh_scoring_jobs, fresh_ai_scores):
-            if not any(
-                ai_row.get(field_name) not in (None, "")
-                for field_name in ("run_job_id", "raw_job_fingerprint")
-            ):
-                ai_row = {
-                    **ai_row,
-                    **{
-                        field_name: source_job[field_name]
-                        for field_name in ("run_job_id", "raw_job_fingerprint", "source_job_url")
-                        if source_job.get(field_name) not in (None, "")
-                    },
-                }
-            identity_key = primary_job_identity_key(ai_row)
-            fresh_ai_scores_by_identity[identity_key] = {
-                **ai_row,
-                "ai_score_input_fingerprint": fresh_ai_score_fingerprints.get(identity_key),
-                "ai_score_reuse_status": "fresh_compute" if ranking_reuse_enabled else "reuse_disabled",
-            }
-            if build_reuse_decision_callback is not None:
-                fresh_ai_scores_by_identity[identity_key]["reuse_decision"] = (
-                    build_reuse_decision_callback(
-                        decision=(
-                            "fresh_compute"
-                            if ranking_reuse_enabled
-                            else "reuse_disabled"
-                        ),
-                        reason_code=(
-                            "no_reusable_snapshot_match"
-                            if ranking_reuse_enabled
-                            else "stage_reuse_disabled"
-                        ),
-                        fingerprint=fresh_ai_score_fingerprints.get(identity_key),
-                        source_artifact_type="ranking_ai_score",
-                    )
-                )
-
-        ai_scores = []
-        for shortlisted_job in ai_score_candidates:
-            identity_key = primary_job_identity_key(shortlisted_job)
-            score_row: dict[str, Any] | None = reused_ai_scores_by_identity.get(identity_key) or fresh_ai_scores_by_identity.get(identity_key)
-            if score_row is not None:
-                ai_scores.append(score_row)
-                manifest_identity = primary_job_identity_key(shortlisted_job) or extract_job_url(shortlisted_job)
-                manifest_row = ranking_admission_rows.get(manifest_identity)
-                if manifest_row is not None:
-                    score_status = normalize_score_state(score_row)["score_status"]
-                    manifest_row.update(
+                    ranking_admission_rows[manifest_identity].update(
                         {
-                            "score_status": score_status,
-                            "failure_code": score_row.get("failure_code"),
-                            "retry_eligible": bool(score_row.get("retry_eligible", False)),
-                            "score_execution": (
-                                "invalid" if score_status == "invalid"
-                                else "failed" if score_status == "unscored"
-                                else manifest_row.get("score_execution") or "fresh"
+                            "request_fingerprint": str(fingerprint_record.get("fingerprint") or ""),
+                            "ranking_input_diagnostics": deepcopy(
+                                ranking_input_diagnostics_by_identity.get(manifest_identity) or {}
                             ),
                         }
                     )
-                    manifest_row["ranking_input_diagnostics"] = deepcopy(
-                        score_row.get("ranking_input_diagnostics")
-                        or manifest_row.get("ranking_input_diagnostics")
-                        or {}
+                job_url = extract_job_url(shortlisted_job)
+                reused_ai_row = (
+                    ranking_ai_score_reuse_index.get(fingerprint_record["fingerprint"])
+                    if ranking_reuse_enabled
+                    else None
+                )
+                if reused_ai_row is not None and normalize_score_state(reused_ai_row)["score_status"] != SCORE_STATUS_VALID:
+                    reused_ai_row = None
+                if reused_ai_row is not None and identity_key:
+                    reused_ai_scores_by_identity[identity_key] = {
+                        **deepcopy(reused_ai_row),
+                        "job_url": job_url,
+                        **{
+                            field_name: shortlisted_job[field_name]
+                            for field_name in ("run_job_id", "raw_job_fingerprint", "source_job_url")
+                            if shortlisted_job.get(field_name) not in (None, "")
+                        },
+                        "ai_score_input_fingerprint": fingerprint_record["fingerprint"],
+                        "ai_score_reuse_status": "reused_exact_match",
+                        "ranking_input_diagnostics": ranking_input_diagnostics_by_identity.get(identity_key) or build_ranking_input_diagnostics(
+                            ranking_input,
+                            retrieval_metadata=retrieval_metadata,
+                        ),
+                    }
+                    if manifest_identity in ranking_admission_rows:
+                        ranking_admission_rows[manifest_identity]["score_execution"] = "reused"
+                    if build_reuse_decision_callback is not None:
+                        reused_ai_scores_by_identity[identity_key]["reuse_decision"] = (
+                            build_reuse_decision_callback(
+                                decision="reused_exact_match",
+                                reason_code="exact_fingerprint_match",
+                                fingerprint=fingerprint_record["fingerprint"],
+                                source_artifact_type="ranking_ai_score",
+                            )
+                        )
+                    continue
+                fresh_scoring_jobs.append(shortlisted_job)
+                if identity_key:
+                    fresh_ai_score_fingerprints[identity_key] = fingerprint_record["fingerprint"]
+                if manifest_identity in ranking_admission_rows:
+                    ranking_admission_rows[manifest_identity]["score_execution"] = "fresh"
+
+            fresh_ai_scores = (
+                run_ai_scoring(
+                    fresh_scoring_jobs,
+                    candidate_summary,
+                    config,
+                    top_n=len(fresh_scoring_jobs),
+                    **(
+                        {"runtime_observation_callback": runtime_observation_callback}
+                        if runtime_observation_callback is not None
+                        else {}
+                    ),
+                    resolved_route=resolved_route,
+                    **(
+                        {"ranking_inputs": ranking_inputs_by_identity}
+                        if ranking_inputs_by_identity
+                        else {}
+                    ),
+                )
+                if fresh_scoring_jobs
+                else []
+            )
+            fresh_ai_scores_by_identity: dict[str, dict[str, Any]] = {}
+            for source_job, ai_row in zip(fresh_scoring_jobs, fresh_ai_scores):
+                if not any(
+                    ai_row.get(field_name) not in (None, "")
+                    for field_name in ("run_job_id", "raw_job_fingerprint")
+                ):
+                    ai_row = {
+                        **ai_row,
+                        **{
+                            field_name: source_job[field_name]
+                            for field_name in ("run_job_id", "raw_job_fingerprint", "source_job_url")
+                            if source_job.get(field_name) not in (None, "")
+                        },
+                    }
+                identity_key = primary_job_identity_key(ai_row)
+                fresh_ai_scores_by_identity[identity_key] = {
+                    **ai_row,
+                    "ai_score_input_fingerprint": fresh_ai_score_fingerprints.get(identity_key),
+                    "ai_score_reuse_status": "fresh_compute" if ranking_reuse_enabled else "reuse_disabled",
+                }
+                if build_reuse_decision_callback is not None:
+                    fresh_ai_scores_by_identity[identity_key]["reuse_decision"] = (
+                        build_reuse_decision_callback(
+                            decision=(
+                                "fresh_compute"
+                                if ranking_reuse_enabled
+                                else "reuse_disabled"
+                            ),
+                            reason_code=(
+                                "no_reusable_snapshot_match"
+                                if ranking_reuse_enabled
+                                else "stage_reuse_disabled"
+                            ),
+                            fingerprint=fresh_ai_score_fingerprints.get(identity_key),
+                            source_artifact_type="ranking_ai_score",
+                        )
                     )
+
+            ai_scores = []
+            for shortlisted_job in candidates:
+                identity_key = primary_job_identity_key(shortlisted_job)
+                score_row: dict[str, Any] | None = reused_ai_scores_by_identity.get(identity_key) or fresh_ai_scores_by_identity.get(identity_key)
+                if score_row is not None:
+                    ai_scores.append(score_row)
+                    manifest_identity = primary_job_identity_key(shortlisted_job) or extract_job_url(shortlisted_job)
+                    manifest_row = ranking_admission_rows.get(manifest_identity)
+                    if manifest_row is not None:
+                        score_status = normalize_score_state(score_row)["score_status"]
+                        manifest_row.update(
+                            {
+                                "score_status": score_status,
+                                "failure_code": score_row.get("failure_code"),
+                                "retry_eligible": bool(score_row.get("retry_eligible", False)),
+                                "score_execution": (
+                                    "invalid" if score_status == "invalid"
+                                    else "failed" if score_status == "unscored"
+                                    else manifest_row.get("score_execution") or "fresh"
+                                ),
+                            }
+                        )
+                        manifest_row["ranking_input_diagnostics"] = deepcopy(
+                            score_row.get("ranking_input_diagnostics")
+                            or manifest_row.get("ranking_input_diagnostics")
+                            or {}
+                        )
+            return ai_scores, len(fresh_scoring_jobs)
+
+        ai_scores, fresh_attempts = score_batch(initial_candidates, admission="initial_prefix")
+        backfill_budget, backfill_outcome = _ranking_backfill_plan(
+            initial_count=len(initial_candidates),
+            final_top_n=final_top_n,
+            initial_scores=ai_scores,
+            fresh_attempts=fresh_attempts,
+        )
+        backfill_candidates: list[dict[str, Any]] = []
+        if backfill_budget:
+            seen = set(ranking_admission_rows)
+            for job in shortlist[ai_top_n:]:
+                identity = primary_job_identity_key(job) or extract_job_url(job)
+                if not identity or identity in seen:
+                    continue
+                seen.add(identity)
+                backfill_candidates.append(job)
+                if len(backfill_candidates) == backfill_budget:
+                    break
+            if backfill_candidates:
+                replacement_scores, _ = score_batch(backfill_candidates, admission="backfill")
+                ai_scores.extend(replacement_scores)
+                backfill_outcome = "attempted"
+            else:
+                backfill_outcome = "no_remaining_candidates"
+        ai_score_candidates = [*initial_candidates, *backfill_candidates]
         ranking_admission_rows.update(
             {
                 primary_job_identity_key(job) or extract_job_url(job): {
@@ -1559,6 +1629,7 @@ def execute_ranking_stage(
                     "score_execution": "not-attempted",
                 }
                 for job in shortlist[ai_top_n:]
+                if (primary_job_identity_key(job) or extract_job_url(job)) not in ranking_admission_rows
             }
         )
         state["ranking_admission_manifest"] = {
@@ -1566,12 +1637,15 @@ def execute_ranking_stage(
             "counts": {
                 "shortlist_admitted": len(shortlist),
                 "ai_score_selected": len(ai_score_candidates),
+                "initial_ai_score_selected": len(initial_candidates),
+                "backfill_ai_score_selected": len(backfill_candidates),
                 "not_selected_by_ai_cutoff": max(0, len(shortlist) - len(ai_score_candidates)),
                 "fresh": sum(1 for row in ranking_admission_rows.values() if row.get("score_execution") == "fresh"),
                 "reused": sum(1 for row in ranking_admission_rows.values() if row.get("score_execution") == "reused"),
                 "failed": sum(1 for row in ranking_admission_rows.values() if row.get("score_execution") == "failed"),
                 "invalid": sum(1 for row in ranking_admission_rows.values() if row.get("score_execution") == "invalid"),
             },
+            "backfill": {"budget": backfill_budget, "outcome": backfill_outcome},
             "rows": list(ranking_admission_rows.values()),
         }
         reused_ai_count = sum(
