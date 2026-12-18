@@ -17,6 +17,8 @@ lifecycle:
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from collections.abc import Iterable, Mapping
 from typing import Any, Literal
@@ -92,6 +94,17 @@ def _compile_map(raw_map: object, taxonomy: str) -> dict[str, str]:
     return dict(sorted(compiled.items()))
 
 
+def semantic_policy_content_fingerprint(policy: Mapping[str, Any]) -> str:
+    """Identify the resolver's policy content independently of stored metadata."""
+    payload = {
+        key: policy.get(key)
+        for key in ("schema_version", "resolver_contract_version", "maps")
+    }
+    # The resolver consumes explicit alias values as-is, so preserve case here.
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def compile_semantic_policy(config: Mapping[str, object]) -> dict[str, Any]:
     maps = {
         "skill": _compile_map(config.get("skill_synonyms"), "skill"),
@@ -103,7 +116,7 @@ def compile_semantic_policy(config: Mapping[str, object]) -> dict[str, Any]:
         "resolver_contract_version": SEMANTIC_RESOLVER_CONTRACT_VERSION,
         "maps": maps,
     }
-    return {**payload, "policy_fingerprint": build_contract_fingerprint(payload)}
+    return {**payload, "policy_fingerprint": semantic_policy_content_fingerprint(payload)}
 
 def _resolver_contract_version(policy: Mapping[str, Any]) -> str:
     schema_version = str(policy.get("schema_version") or "")

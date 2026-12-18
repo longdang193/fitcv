@@ -1904,3 +1904,18 @@ def test_pruned_inherited_part_paths_mark_part_search_as_incomplete() -> None:
     assert parent["part_path_search_truncated"] is True
     assert "required_parts" not in parent["unmet_qualifiers"]  # Not a confirmed gap.
     assert coverage["compound_diagnostics"][0]["state"] == "S"
+
+
+def test_shortlist_does_not_carry_obsolete_source_excerpt_into_clean_assessment():
+    from fitcv.shortlist_selection import _stamp_extraction_confidence
+
+    row = {
+        "shortlist_unverified_source_clauses": ["obsolete posting requirement"],
+        "coverage": {
+            "required": {"active": True, "supported": 1, "partial": 0, "total": 1, "ratio": 1.0},
+            "states": [{"source_wording": "Python", "category": "required"}],
+        },
+    }
+    _stamp_extraction_confidence(row, None, "Required qualifications:\n- Python")
+    assert row["shortlist_extraction_confidence"] == "no_uncertainty_signal"
+    assert "shortlist_unverified_source_clauses" not in row

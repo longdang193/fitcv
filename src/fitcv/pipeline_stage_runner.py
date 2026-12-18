@@ -64,6 +64,7 @@ from fitcv.contracts import (
     validate_coverage_fingerprints,
 )
 from fitcv.runtime_routing import resolve_llm_routing
+from fitcv.semantic_snapshot import compile_semantic_policy, semantic_policy_content_fingerprint
 from fitcv.vector_search import VECTOR_RETRIEVAL_STRATEGY
 from fitcv.shortlist_selection import (
     ADMISSION_CAPACITY,
@@ -71,6 +72,7 @@ from fitcv.shortlist_selection import (
     build_requirement_occurrences,
     build_evidence_manifest,
     is_explicit_student_or_entry_level_role,
+    shortlist_assessment_job_inputs,
 )
 
 def _reuse_stage_enabled(config: dict[str, Any], stage: str) -> bool:
@@ -194,6 +196,26 @@ def _stage5_evidence_payload(
     return evidence, qualifiers, gaps, unknowns, projected_coverage
 
 
+def _shortlist_assessment_policy(config: Mapping[str, Any]) -> tuple[dict[str, Any], str]:
+    settings = dict(config)
+    semantic_policy = settings.get("semantic_policy")
+    # Match the evidence resolver's precedence for precompiled policies.
+    if isinstance(semantic_policy, dict):
+        policy_fingerprint = semantic_policy_content_fingerprint(semantic_policy)
+    else:
+        policy_fingerprint = compile_semantic_policy(settings)["policy_fingerprint"]
+    return {
+        "assessment_version": "per_evidence_v9",
+        "strategy": resolve_retrieval_strategy(settings),
+        "top_k": 3,
+        "experience_evidence_mode": resolve_experience_evidence_mode(settings),
+        "semantic_alignment": _semantic_alignment_settings(settings),
+        "semantic_policy_fingerprint": policy_fingerprint,
+        "embedding_contract": build_embedding_contract_fingerprint(settings),
+        "selection_policy": _cv_analysis_policy_settings(settings),
+    }, resolve_shortlist_policy(settings, strategy="core_pareto_evidence_v1")
+
+
 def _coverage_fingerprint_components(
     job: Mapping[str, Any],
     identity: str,
@@ -201,16 +223,14 @@ def _coverage_fingerprint_components(
     evidence_projection: Mapping[str, Any],
     config: Mapping[str, Any],
     evidence: list[Mapping[str, Any]],
+    *,
+    assessment_policy: tuple[dict[str, Any], str] | None = None,
 ) -> dict[str, Any]:
+    retrieval_policy, support_policy = assessment_policy or _shortlist_assessment_policy(config)
     return {
         "requirement_contract": "requirement_occurrence_v1",
         "assessment_inputs": {
-            "job_identity": identity,
-            "requirements": job.get("required_skills") or [],
-            "responsibilities": job.get("responsibilities") or [],
-            "preferred_skills": job.get("preferred_skills") or [],
-            "requirement_occurrences": job.get("requirement_occurrences") or [],
-            **({"mandatory_clauses": job["mandatory_clauses"]} if job.get("mandatory_clauses") else {}),
+            **shortlist_assessment_job_inputs(job, identity),
             "candidate_profile_revision": str(profile.get("revision") or ""),
             "evidence_projection_fingerprint": str(evidence_projection.get("fingerprint") or ""),
         },
@@ -231,16 +251,10 @@ def _coverage_fingerprint_components(
             if isinstance(item, Mapping)
         ],
         "retrieval_policy": {
-            "assessment_version": "per_evidence_v7",
-            "strategy": resolve_retrieval_strategy(dict(config)),
-            "top_k": 3,
-            "experience_evidence_mode": resolve_experience_evidence_mode(dict(config)),
-            "semantic_alignment": _semantic_alignment_settings(dict(config)),
-            "embedding_contract": build_embedding_contract_fingerprint(dict(config)),
+            **retrieval_policy,
             "observed_semantic_provenance": job.get("semantic_retrieval_provenance"),
-            "selection_policy": _cv_analysis_policy_settings(dict(config)),
         },
-        "support_policy": resolve_shortlist_policy(dict(config), strategy="core_pareto_evidence_v1"),
+        "support_policy": support_policy,
     }
 
 
@@ -613,6 +627,8 @@ def _execute_requirement_aware_shortlist_stage(
 
     evidence_by_job: dict[str, list[dict[str, Any]]] = {}
     evidence_projection = build_evidence_projection(profile)
+    assessment_policy = _shortlist_assessment_policy(config)
+    _, support_policy = assessment_policy
     assessment_failures = 0
     assessment_failures_by_job: dict[str, str] = {}
     coverage_reuse_rejections: dict[str, str] = {}
@@ -644,9 +660,6 @@ def _execute_requirement_aware_shortlist_stage(
             or isinstance(working_job.get("coverage_fingerprints"), Mapping)
         )
         if has_derived_payload:
-            expected_components = _coverage_fingerprint_components(
-                working_job, identity, profile, evidence_projection, config, existing_evidence
-            )
             fingerprints = working_job.get("coverage_fingerprints") or (
                 existing_coverage.get("coverage_fingerprints")
                 if isinstance(existing_coverage, Mapping)
@@ -661,7 +674,10 @@ def _execute_requirement_aware_shortlist_stage(
                 try:
                     validate_coverage_fingerprints(
                         fingerprints,
-                        expected_components=expected_components,
+                        expected_components=_coverage_fingerprint_components(
+                            working_job, identity, profile, evidence_projection, config, existing_evidence,
+                            assessment_policy=assessment_policy,
+                        ),
                     )
                     if not isinstance(existing_coverage, Mapping) or not _coverage_is_complete(
                         existing_coverage, existing_evidence, working_job
@@ -700,7 +716,7 @@ def _execute_requirement_aware_shortlist_stage(
             working_job["_assessment_attempts"] = 1
             working_job["coverage_fingerprints"] = build_coverage_fingerprints(
                 **_coverage_fingerprint_components(
-                    working_job, identity, profile, evidence_projection, config, rows
+                    working_job, identity, profile, evidence_projection, config, rows, assessment_policy=assessment_policy,
                 ),
             )
         except Exception as exc:
@@ -719,7 +735,7 @@ def _execute_requirement_aware_shortlist_stage(
             working_job["assessment_failure_reason"] = failure_reason
             working_job["coverage_fingerprints"] = build_coverage_fingerprints(
                 **_coverage_fingerprint_components(
-                    working_job, identity, profile, evidence_projection, config, []
+                    working_job, identity, profile, evidence_projection, config, [], assessment_policy=assessment_policy,
                 ),
             )
         working_jobs.append(working_job)
@@ -790,7 +806,7 @@ def _execute_requirement_aware_shortlist_stage(
         "evidence_projection_fingerprint": str(evidence_projection.get("fingerprint") or ""),
         "requirement_contract_version": decision["requirement_contract_version"],
         "retrieval_strategy": resolve_retrieval_strategy(config),
-        "eligibility_policy": resolve_shortlist_policy(config, strategy="core_pareto_evidence_v1"),
+        "eligibility_policy": support_policy,
         "eligibility_policy_version": SHORTLIST_ELIGIBILITY_POLICY_VERSION,
         "policy_version": decision["policy_version"],
     }
@@ -805,7 +821,7 @@ def _execute_requirement_aware_shortlist_stage(
             if (row.get("coverage") or {}).get("assessment_complete"):
                 fps = build_coverage_fingerprints(
                     **_coverage_fingerprint_components(
-                        row, identity, profile, evidence_projection, config, reassessed_evidence
+                        row, identity, profile, evidence_projection, config, reassessed_evidence, assessment_policy=assessment_policy,
                     ),
                 )
                 row["coverage_fingerprints"] = fps
@@ -825,7 +841,7 @@ def _execute_requirement_aware_shortlist_stage(
                 "shortlist_status": "shortlist_admitted",
                 "admission_capacity": decision["admission_capacity"],
                 "shortlist_strategy": "core_pareto_evidence_v1",
-                "eligibility_policy": resolve_shortlist_policy(config, strategy="core_pareto_evidence_v1"),
+                "eligibility_policy": support_policy,
                 "stage5_admission": {
                     "admitted": True,
                     "status": "admitted",
@@ -861,7 +877,7 @@ def _execute_requirement_aware_shortlist_stage(
             },
             "exclusion_reason": row.get("exclusion_reason"),
             "shortlist_strategy": "core_pareto_evidence_v1",
-            "eligibility_policy": resolve_shortlist_policy(config, strategy="core_pareto_evidence_v1"),
+            "eligibility_policy": support_policy,
             "policy_version": decision["policy_version"],
             "evaluation_pool_id": decision["evaluation_pool_id"],
             "admission_capacity": decision["admission_capacity"],
@@ -870,7 +886,7 @@ def _execute_requirement_aware_shortlist_stage(
     ]
     diagnostics = {
         "shortlist_strategy": "core_pareto_evidence_v1",
-        "eligibility_policy": resolve_shortlist_policy(config, strategy="core_pareto_evidence_v1"),
+        "eligibility_policy": support_policy,
         "eligibility_policy_version": SHORTLIST_ELIGIBILITY_POLICY_VERSION,
         "policy_version": decision["policy_version"],
         "requirement_contract_version": decision["requirement_contract_version"],

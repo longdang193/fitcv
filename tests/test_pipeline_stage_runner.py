@@ -726,6 +726,27 @@ def test_valid_current_fingerprints_and_complete_coverage_remain_reusable(monkey
     assert state["shortlist_diagnostics"]["coverage_reuse_rejections"] == {}
     assert admitted[0]["coverage"]["required"]["supported"] == 1
 
+    refreshed = []
+
+    def retrieve(_profile, job, *_args, **_kwargs):
+        refreshed.append(job["job_family"])
+        return {}
+
+    monkeypatch.setattr(pipeline_stage_runner, "retrieve_evidence_bundle", retrieve)
+    state = {}
+    pipeline_stage_runner._execute_requirement_aware_shortlist_stage(
+        run_id="run-role-changed",
+        state=state,
+        profile=profile,
+        passed_jobs=[{**reusable_job, "job_family": "risk_and_compliance"}],
+        config=config,
+        reporter=None,
+        pipeline_store=_stage5_store(),
+        set_span_attributes=lambda attributes: None,
+    )
+    assert refreshed == ["risk_and_compliance"]
+    assert reusable_job["job_url"] in state["shortlist_diagnostics"]["coverage_reuse_rejections"]
+
 
 def test_degraded_coverage_is_reassessed_on_later_run(monkeypatch) -> None:
     calls = 0
@@ -1029,7 +1050,7 @@ def test_pre_migration_coverage_snapshot_without_retrieval_identity_is_recompute
     assert retrieval_calls == [3]
     assert admitted[0]["coverage"]["required"]["supported"] == 1
     assert state["shortlist_diagnostics"]["coverage_reuse_rejections"][historical_job["job_url"]] == (
-        "coverage_fingerprint_retrieval_policy_stale"
+        "coverage_fingerprint_assessment_inputs_stale"
     )
 
 
@@ -1681,3 +1702,110 @@ def test_stage_shortlist_combines_parts_across_qualified_and_leaves_only(
     coverage = admitted[0]["coverage"]
     assert coverage["states"][0]["state"] == expected
     assert {row["state"] for row in coverage["compound_diagnostics"]} == {"S" if qualified_support else "P"}
+
+def test_shortlist_prepares_assessment_policy_once_per_batch(monkeypatch):
+    resolver = pipeline_stage_runner.build_embedding_contract_fingerprint
+    policy_calls = []
+
+    def counted(config):
+        policy_calls.append(1)
+        return resolver(config)
+
+    monkeypatch.setattr(pipeline_stage_runner, "build_embedding_contract_fingerprint", counted)
+    monkeypatch.setattr(pipeline_stage_runner, "retrieve_evidence_bundle", lambda *_a, **_kw: {})
+    state = {}
+    pipeline_stage_runner._execute_requirement_aware_shortlist_stage(
+        run_id="batch-snapshot",
+        state=state,
+        profile={},
+        passed_jobs=[{"job_url": f"https://example.test/{i}", "required_skills": ["Python"]} for i in range(3)],
+        config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}},
+        reporter=None,
+        pipeline_store=_stage5_store(),
+        set_span_attributes=lambda _attrs: None,
+    )
+    assert state["shortlist_diagnostics"]["evaluation_pool_size"] == 3
+    assert policy_calls == [1]
+
+
+def test_shortlist_fingerprint_tracks_semantic_policy_changes():
+    get = pipeline_stage_runner._coverage_fingerprint_components
+    before = get({}, "job", {}, {}, {"skill_synonyms": {"pg": "postgresql"}}, [])
+    after = get({}, "job", {}, {}, {"skill_synonyms": {"pg": "power grid"}}, [])
+    assert before["retrieval_policy"]["semantic_policy_fingerprint"] != (
+        after["retrieval_policy"]["semantic_policy_fingerprint"]
+    )
+
+
+@pytest.mark.parametrize("placeholder", [None, "stale-copied-fingerprint"])
+def test_shortlist_refreshes_coverage_when_explicit_semantic_maps_change(monkeypatch, placeholder):
+    from fitcv.contracts import build_coverage_fingerprints
+    from fitcv.rule_filter import canonicalize_skill
+    from fitcv.semantic_snapshot import compile_semantic_policy
+
+    profile, projection = {"revision": "current"}, {"fingerprint": "stable"}
+    monkeypatch.setattr(pipeline_stage_runner, "build_evidence_projection", lambda _profile: projection)
+    config = {"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}}
+
+    def settings(canonical):
+        policy = compile_semantic_policy({"skill_synonyms": {"pg": canonical}})
+        if placeholder is None:
+            policy.pop("policy_fingerprint")
+        else:
+            policy["policy_fingerprint"] = placeholder
+        return {**config, "semantic_policy": policy}
+
+    before, after = settings("postgresql"), settings("power grid")
+    assert canonicalize_skill("pg", before) != canonicalize_skill("pg", after)
+    job = {
+        "job_url": "https://example.test/changed-semantic-policy",
+        "requirement_occurrences": [{"occurrence_id": "req-1", "category": "required", "source_wording": "pg"}],
+    }
+    evidence = [
+        {"occurrence_id": "req-1", "requirement_id": "req-1", "support_status": "supported", "evidence_id": "ev-1"}
+    ]
+    job["requirement_coverage"] = evidence
+    job["coverage_fingerprints"] = build_coverage_fingerprints(
+        **pipeline_stage_runner._coverage_fingerprint_components(job, job["job_url"], profile, projection, before, evidence),
+    )
+    job["coverage"] = {
+        "states": [{"occurrence_id": "req-1", "category": "required", "state": "S", "assessment_complete": True}],
+        "assessment_complete": True,
+    }
+    retrieved = []
+
+    def retrieve(_profile, _job, _top_k, *, config, **kwargs):
+        retrieved.append(canonicalize_skill("pg", config))
+        return {}
+
+    monkeypatch.setattr(pipeline_stage_runner, "retrieve_evidence_bundle", retrieve)
+
+    def run(settings):
+        state = {}
+        pipeline_stage_runner._execute_requirement_aware_shortlist_stage(
+            run_id="policy-reuse", state=state, profile=profile, passed_jobs=[job],
+            config=settings, reporter=None, pipeline_store=_stage5_store(),
+            set_span_attributes=lambda _attrs: None,
+        )
+        return state["shortlist_diagnostics"]["coverage_reuse_rejections"]
+
+    assert run(before) == {}
+    assert retrieved == []
+    assert run(after) == {job["job_url"]: "coverage_fingerprint_retrieval_policy_stale"}
+    assert retrieved == ["power grid"]
+
+
+def test_shortlist_semantic_policy_identity_ignores_fingerprint_metadata():
+    from fitcv.semantic_snapshot import compile_semantic_policy
+
+    raw = {"skill_synonyms": {"pg": "postgresql"}}
+    compiled = compile_semantic_policy(raw)
+    explicit = {**compiled, "policy_fingerprint": "irrelevant"}
+    get = pipeline_stage_runner._shortlist_assessment_policy
+    def fingerprint(config):
+        return get(config)[0]["semantic_policy_fingerprint"]
+
+    assert fingerprint(raw) == compiled["policy_fingerprint"]
+    assert fingerprint({"semantic_policy": explicit}) == compiled["policy_fingerprint"]
+    explicit["maps"] = {**explicit["maps"], "skill": {"pg": "PostgreSQL"}}
+    assert fingerprint({"semantic_policy": explicit}) != compiled["policy_fingerprint"]
