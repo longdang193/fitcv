@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+
 from fitcv.ai_score import build_ranking_job_input
 from fitcv.contracts import build_requirement_occurrences
 from fitcv.enrich import merge_scraped_and_enriched, parse_extraction_response
@@ -136,11 +138,12 @@ def test_repeated_child_must_be_grounded_inside_the_parent_not_elsewhere():
     description = earlier + parent
 
     def group_for(start):
+        offset = {} if start is None else {"source_start": start, "source_end": start + len(repeated)}
         return _parsed_job(description, [
             {"occurrence_id": "choice", "value": parent, "source_text": parent,
              "compound_operator": "OR", "child_occurrence_ids": ["licence", "qualification"]},
             {"occurrence_id": "licence", "value": repeated, "source_text": repeated,
-             "source_start": start, "source_end": start + len(repeated)},
+             **offset},
             {"occurrence_id": "qualification", "value": other, "source_text": other},
         ])
 
@@ -153,6 +156,14 @@ def test_repeated_child_must_be_grounded_inside_the_parent_not_elsewhere():
     assert {clause.occurrence_id for clause in build_requirement_occurrences(correct)} == {
         "choice", "licence", "qualification"
     }
+
+    for unlocated in (None, -1):
+        recovered = group_for(unlocated)
+        records = recovered["mandatory_clauses"]
+        assert all(record["source_grounding"] == "verified" for record in records)
+        licence = next(record for record in records if record["occurrence_id"] == "licence")
+        assert licence["source_spans"][0]["start"] == start_inside
+        assert licence["source_spans"][0]["end"] == start_inside + len(repeated)
 
 
 def test_group_cannot_claim_an_identical_child_quote_from_a_different_field():
@@ -186,3 +197,88 @@ def test_effective_prompt_and_reuse_fingerprint_both_cover_graph_instructions(mo
     assert revision in enrich.build_extraction_prompt("Requirement: Python.", {})
     assert enrich.get_enrich_prompt_provenance()["effective_prompt_sha256"] != before_hash
     assert enrich.build_enrich_contract_fingerprint({})["fingerprint"] != before_contract
+
+
+@pytest.mark.parametrize("field", ["required_skill_entities", "other_requirements"])
+@pytest.mark.parametrize("wording_field", ["source_wording", "normalized_value"])
+def test_flat_mapped_alias_cannot_promote_a_verified_group_child(field, wording_field):
+    first = "a Class B driving licence"
+    other = "a field qualification"
+    quote = f"Must hold {first} or {other}."
+    job = _parsed_job(quote, [
+        {"occurrence_id": "choice", "value": quote, "source_text": quote,
+         "compound_operator": "OR", "child_occurrence_ids": ["licence", "qualification"]},
+        {"occurrence_id": "licence", "value": first, "source_text": first},
+        {"occurrence_id": "qualification", "value": other, "source_text": other},
+    ])
+    job[field] = [{wording_field: first}]
+    assert {row.occurrence_id for row in build_requirement_occurrences(job)} == {
+        "choice", "licence", "qualification",
+    }
+
+
+def test_nested_clause_offsets_recover_from_outermost_verified_parent_first():
+    nested = "Python and SQL"
+    relation = f"Must know {nested} or R."
+    earlier = f"Optional workshop: {nested}. "
+    job = _parsed_job(earlier + relation, [
+        {"occurrence_id": "python", "value": "Python", "source_text": "Python"},
+        {"occurrence_id": "sql", "value": "SQL", "source_text": "SQL"},
+        {"occurrence_id": "nested", "value": nested, "source_text": nested,
+         "compound_operator": "AND", "child_occurrence_ids": ["python", "sql"]},
+        {"occurrence_id": "r", "value": "R", "source_text": "R."},
+        {"occurrence_id": "group", "value": relation, "source_text": relation,
+         "compound_operator": "OR", "child_occurrence_ids": ["nested", "r"]},
+    ])
+    nodes = {record["occurrence_id"]: record for record in job["mandatory_clauses"]}
+    assert all(record["source_grounding"] == "verified" for record in nodes.values())
+    assert nodes["nested"]["source_spans"][0]["start"] == len(earlier) + relation.index(nested)
+    assert nodes["python"]["source_spans"][0]["start"] == len(earlier) + relation.index("Python")
+    assert nodes["sql"]["source_spans"][0]["start"] == len(earlier) + relation.index("SQL")
+
+
+def test_old_enrichment_reuse_identity_cannot_bypass_offset_recovery(monkeypatch):
+    from fitcv import enrich
+
+    current = enrich.build_enrich_contract_fingerprint()
+    # Persisted pre-fix rows do not say whether their outside offset was
+    # originally supplied or derived; reusing them would lose that distinction.
+    monkeypatch.setattr(enrich, "ENRICH_CONTRACT_VERSION", "enrich_contract_v2")
+    old = enrich.build_enrich_contract_fingerprint()
+    assert current["payload"]["contract_version"] == "enrich_contract_v3"
+    assert current["fingerprint"] != old["fingerprint"]
+
+
+def test_alias_suppression_uses_surfaced_wording_not_conflicting_raw_text():
+    leaf = "a Class B driving licence"
+    other = "a field qualification"
+    quote = f"Must hold {leaf} or {other}."
+    job = _parsed_job(quote, [
+        {"occurrence_id": "choice", "value": quote, "source_text": quote,
+         "compound_operator": "OR", "child_occurrence_ids": ["licence", "qualification"]},
+        {"occurrence_id": "licence", "value": leaf, "source_text": leaf},
+        {"occurrence_id": "qualification", "value": other, "source_text": other},
+    ])
+    job["other_requirements"] = [
+        {"normalized_value": leaf, "raw_text": "Different raw text"},
+        {"normalized_value": "Independent first-aid training", "raw_text": leaf},
+    ]
+    assert {row.source_wording for row in build_requirement_occurrences(job)} == {
+        quote, leaf, other, "Independent first-aid training",
+    }
+
+
+def test_overlapping_quote_recovers_inside_both_enclosing_parent_spans():
+    job = _parsed_job("first aaa second", [
+        {"occurrence_id": "left", "value": "first aaa", "source_text": "first aaa",
+         "compound_operator": "AND", "child_occurrence_ids": ["shared", "first"]},
+        {"occurrence_id": "right", "value": "aa second", "source_text": "aa second",
+         "compound_operator": "AND", "child_occurrence_ids": ["shared", "second"]},
+        {"occurrence_id": "shared", "value": "aa", "source_text": "aa"},
+        {"occurrence_id": "first", "value": "first", "source_text": "first"},
+        {"occurrence_id": "second", "value": "second", "source_text": "second"},
+    ])
+    clauses = {row["occurrence_id"]: row for row in job["mandatory_clauses"]}
+    assert all(row["source_grounding"] == "verified" for row in clauses.values())
+    assert clauses["shared"]["source_spans"][0]["start"] == 7
+    assert clauses["shared"]["source_spans"][0]["end"] == 9

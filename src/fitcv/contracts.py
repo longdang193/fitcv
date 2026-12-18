@@ -571,8 +571,16 @@ def _stable_requirement_occurrence_id(
 def mandatory_clause_alias_key(value: Any) -> str:
     """Compare verbatim flat aliases without merging semantically distinct clauses."""
     if isinstance(value, Mapping):
-        value = next((value.get(field) for field in ("raw_text", "value", "name", "text", "canonical")
-                      if value.get(field)), "")
+        # Match the wording emitted by add_values before considering legacy
+        # fields, not another alias that the occurrence would never display.
+        wording = value.get(
+            "source_wording",
+            value.get("value") or value.get("normalized_value") or value.get("language") or value.get("text"),
+        )
+        value = (
+            wording or value.get("raw_text") or value.get("requirement")
+            or value.get("name") or value.get("text") or value.get("canonical")
+        )
     return " ".join(str(value or "").casefold().split()).rstrip(" .:;")
 
 
