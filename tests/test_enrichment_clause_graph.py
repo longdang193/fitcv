@@ -270,19 +270,20 @@ def test_alias_suppression_uses_surfaced_wording_not_conflicting_raw_text():
 
 
 def test_overlapping_quote_recovers_inside_both_enclosing_parent_spans():
-    job = _parsed_job("first aaa second", [
-        {"occurrence_id": "left", "value": "first aaa", "source_text": "first aaa",
+    job = _parsed_job("first ra ra ra second", [
+        {"occurrence_id": "left", "value": "first ra ra ra", "source_text": "first ra ra ra",
          "compound_operator": "AND", "child_occurrence_ids": ["shared", "first"]},
-        {"occurrence_id": "right", "value": "aa second", "source_text": "aa second",
+        {"occurrence_id": "right", "value": "ra ra second", "source_text": "ra ra second",
          "compound_operator": "AND", "child_occurrence_ids": ["shared", "second"]},
-        {"occurrence_id": "shared", "value": "aa", "source_text": "aa"},
+        {"occurrence_id": "shared", "value": "ra ra", "source_text": "ra ra"},
         {"occurrence_id": "first", "value": "first", "source_text": "first"},
         {"occurrence_id": "second", "value": "second", "source_text": "second"},
     ])
     clauses = {row["occurrence_id"]: row for row in job["mandatory_clauses"]}
-    assert all(row["source_grounding"] == "verified" for row in clauses.values())
-    assert clauses["shared"]["source_spans"][0]["start"] == 7
-    assert clauses["shared"]["source_spans"][0]["end"] == 9
+    # Occurrence offsets can be recovered, but the source does not prove AND.
+    assert all(row["source_grounding"] == "unverified" for row in clauses.values())
+    assert clauses["shared"]["source_spans"][0]["start"] == 9
+    assert clauses["shared"]["source_spans"][0]["end"] == 14
 
 
 def test_persisted_group_source_wording_matches_normalized_alias_unless_separately_anchored():
@@ -416,3 +417,157 @@ def test_same_cefr_language_with_an_extra_independently_sourced_mention_stays_re
     ranking = json.loads(build_ranking_job_input(job, {})["job_requirements"])
     [row] = ranking["language_requirements"]
     assert ast.literal_eval(row)["expected_level"] == "b2"
+
+
+@pytest.mark.parametrize(("connector", "operator", "verified"), [
+    ("and", "OR", False),
+    ("or", "AND", False),
+    ("and/or", "OR", False),
+    ("/", "OR", False),
+    ("and", "AND", True),
+    ("or", "OR", True),
+    ("und", "AND", True),
+    ("oder", "OR", True),
+])
+def test_source_connectors_confirm_or_withhold_compound_grounding(connector, operator, verified):
+    first, other = "a Class B driving licence", "a field qualification"
+    quote = f"Must hold {first} {connector} {other}."
+    job = _parsed_job(quote, [
+        {"occurrence_id": "choice", "value": quote, "source_text": quote,
+         "compound_operator": operator, "child_occurrence_ids": ["licence", "qualification"]},
+        {"occurrence_id": "licence", "value": first, "source_text": first},
+        {"occurrence_id": "qualification", "value": other, "source_text": other},
+    ], qualifications=[first, other])
+    expected = "verified" if verified else "unverified"
+    assert all(row["source_grounding"] == expected for row in job["mandatory_clauses"])
+    occurrences = build_requirement_occurrences(job)
+    if not verified:
+        assert not any(row.required for row in occurrences)
+    else:
+        coverage = build_coverage_summary(assess_requirement_occurrences(occurrences, [{
+            "occurrence_id": "licence", "evidence_id": "candidate-licence",
+            "support_status": "supported", "reviewed": True,
+        }]))
+        assert coverage["required"]["total"] == 1
+        assert coverage["required"]["supported"] == (1 if operator == "OR" else 0)
+
+
+def test_scoped_grounded_cache_rejects_source_or_operator_degradation(monkeypatch, tmp_path):
+    from fitcv import enrich
+
+    monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(tmp_path / "jobs.sqlite3"))
+    first, other = "a Class B driving licence", "a field qualification"
+    quote = f"Must hold {first} and {other}."
+    job = {"job_url": "https://example.test/driver", "title": "Field worker", "description": quote}
+    grounded = _parsed_job(quote, [
+        {"occurrence_id": "choice", "value": quote, "source_text": quote,
+         "compound_operator": "AND", "child_occurrence_ids": ["licence", "qualification"]},
+        {"occurrence_id": "licence", "value": first, "source_text": first},
+        {"occurrence_id": "qualification", "value": other, "source_text": other},
+    ], responsibilities=["Drive to site"])
+    changed = {**job, "description": quote.replace("hold ", "hold  ")}
+    fingerprint = enrich.build_raw_job_fingerprint(job)["fingerprint"]
+    assert fingerprint == enrich.build_raw_job_fingerprint(changed)["fingerprint"]
+
+    def reuse(sources):
+        return enrich.lookup_reusable_structured_jobs(
+            sources, {}, raw_job_fingerprints={job["job_url"]: fingerprint},
+            enrich_contract_fingerprint="probe-v1",
+        )
+
+    grounded.update(raw_job_fingerprint=fingerprint, enrich_contract_fingerprint="probe-v1")
+    assert enrich.load_structured_jobs([grounded], {}) == 1
+    assert job["job_url"] in reuse([job])
+    assert not reuse([changed])
+
+    outdated_clauses = [
+        {**row, "compound_operator": "OR"} if row["occurrence_id"] == "choice" else row
+        for row in grounded["mandatory_clauses"]
+    ]
+    assert enrich.load_structured_jobs([{**grounded, "mandatory_clauses": outdated_clauses}], {}) == 1
+    assert not reuse([job])
+
+    assert enrich.load_structured_jobs([{**grounded, "mandatory_clauses": []}], {}) == 1
+    assert job["job_url"] in reuse([changed])
+
+
+@pytest.mark.parametrize("old_nl,new_nl", [("\n", "\r\n"), ("\r\n", "\n")])
+def test_grounded_cache_rebases_newline_encoding_without_moving_repeated_quote(monkeypatch, tmp_path, old_nl, new_nl):
+    from fitcv import enrich
+
+    monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(tmp_path / "jobs.sqlite3"))
+    base = "Requirements:\nClass B driving licence\nNotes:\nClass B driving licence"
+    old, new = (base.replace("\n", ending) for ending in (old_nl, new_nl))
+    phrase = "Class B driving licence"
+    quote = f"Notes:{old_nl}{phrase}"
+    quote_start, phrase_start = old.index(quote), old.rindex(phrase)
+    grounded = _parsed_job(old, [
+        {"occurrence_id": "repeated", "value": phrase, "source_text": phrase,
+         "source_start": phrase_start, "source_end": phrase_start + len(phrase)},
+        {"occurrence_id": "multiline", "value": "A verified citation", "source_text": quote,
+         "source_start": quote_start, "source_end": quote_start + len(quote)},
+    ], responsibilities=["Drive to site"])
+    assert all(row["source_grounding"] == "verified" for row in grounded["mandatory_clauses"])
+    url = grounded["job_url"]
+    job = {"job_url": url, "title": grounded["title"], "description": new}
+    fingerprint = enrich.build_raw_job_fingerprint(job)["fingerprint"]
+    grounded.update(raw_job_fingerprint=fingerprint, enrich_contract_fingerprint="probe-v1")
+    assert enrich.load_structured_jobs([grounded], {}) == 1
+
+    def reuse():
+        return enrich.lookup_reusable_structured_jobs(
+            [job], {}, raw_job_fingerprints={url: fingerprint},
+            enrich_contract_fingerprint="probe-v1",
+        )
+
+    cached = reuse()[url]
+    spans = {row["occurrence_id"]: row["source_spans"][0] for row in cached["mandatory_clauses"]}
+    assert spans["repeated"]["start"] == new.rindex(phrase) != new.index(phrase)
+    assert spans["multiline"]["text"] == f"Notes:{new_nl}{phrase}"
+    for span in spans.values():
+        assert new[span["start"]:span["end"]] == span["text"]
+
+    # Do not let a bad saved offset silently select a different occurrence.
+    bad = grounded["mandatory_clauses"][0]["source_spans"][0]
+    bad["start"] -= 1
+    bad["end"] -= 1
+    assert enrich.load_structured_jobs([grounded], {}) == 1
+    assert not reuse()
+
+
+def test_newline_rebase_rejects_legacy_offset_inside_a_different_word():
+    from fitcv import enrich
+
+    source = "Requirements:\nR"
+    legacy = {"mandatory_clauses": [{
+        "source_grounding": "verified",
+        "source_spans": [{"source_field": "description", "text": "R", "start": 0, "end": 1}],
+    }]}
+    assert enrich._rebase_grounded_cache_newlines(legacy, source, source.replace("\n", "\r\n")) is None
+
+
+@pytest.mark.parametrize(("gaps", "operator", "verified"), [
+    ((" and ", ", "), "AND", False),
+    ((" or ", ", "), "OR", False),
+    ((", ", " and "), "AND", True),
+    ((", ", ", and "), "AND", True),
+    ((", ", ", or "), "OR", True),
+    ((" und ", " und "), "AND", True),
+    ((" ", " and "), "AND", False),
+    ((", ", ", "), "AND", False),
+])
+def test_three_child_connector_list_grounding(gaps, operator, verified):
+    children = ("a driving licence", "a field qualification", "a safety certificate")
+    quote = f"Must hold {children[0]}{gaps[0]}{children[1]}{gaps[1]}{children[2]}."
+    job = _parsed_job(quote, [
+        {"occurrence_id": "group", "value": quote, "source_text": quote,
+         "compound_operator": operator, "child_occurrence_ids": ["one", "two", "three"]},
+        *[
+            {"occurrence_id": identity, "value": child, "source_text": child}
+            for identity, child in zip(("one", "two", "three"), children, strict=True)
+        ],
+    ], qualifications=list(children))
+    assert {row["source_grounding"] for row in job["mandatory_clauses"]} == {
+        "verified" if verified else "unverified"
+    }
+    assert any(row.required for row in build_requirement_occurrences(job)) is verified
