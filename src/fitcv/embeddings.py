@@ -332,11 +332,12 @@ def prepare_embedding_input(
     selected_model = str(model_name or get_shortlist_embedding_model(config))
     try:
         if backend == GEMINI_EMBEDDING_BACKEND:
-            semantic = _semantic_alignment_config(config)
-            timeout = max(0.1, min(float(semantic.get("request_timeout_seconds", 20.0)), 120.0))
-            deadline = request_deadline or time.monotonic() + timeout
+            deadline = (
+                request_deadline if request_deadline is not None
+                else time.monotonic() + _embedding_request_timeout(config)
+            )
             count = _run_bounded_embedding_call(
-                lambda: _count_gemini_input_tokens(normalized, selected_model, timeout_ms=int(timeout * 1000)),
+                lambda: _count_gemini_input_tokens(normalized, selected_model, timeout_ms=_remaining_timeout_ms(deadline)),
                 deadline=deadline,
                 cancellation_signal=config.get("_embedding_cancellation_event"),
             )
@@ -362,7 +363,7 @@ def prepare_embedding_input(
                 )
                 if backend == GEMINI_EMBEDDING_BACKEND:
                     count = _run_bounded_embedding_call(
-                        lambda: _count_gemini_input_tokens(normalized, selected_model, timeout_ms=int(timeout * 1000)),
+                        lambda: _count_gemini_input_tokens(normalized, selected_model, timeout_ms=_remaining_timeout_ms(deadline)),
                         deadline=deadline,
                         cancellation_signal=config.get("_embedding_cancellation_event"),
                     )
@@ -454,7 +455,9 @@ def _count_gemini_input_tokens(text: str, model_name: str, *, timeout_ms: int = 
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         raise EmbeddingInputError("GEMINI_API_KEY is required for token counting")
-    response = _get_gemini_client(api_key, timeout_ms).models.count_tokens(model=model_name, contents=text)
+    response = _get_gemini_client(api_key).models.count_tokens(
+        model=model_name, contents=text, config={"http_options": {"timeout": timeout_ms}},
+    )
     count = getattr(response, "total_tokens", None)
     if not isinstance(count, int) or count < 0:
         raise EmbeddingInputError("Gemini token count unavailable")
@@ -549,6 +552,20 @@ def _wait_for_embedding_retry(delay: float, signal: Any, deadline: float) -> Non
         time.sleep(min(0.1, remaining))
 
 
+def _embedding_request_timeout(config: dict[str, Any]) -> float:
+    try:
+        return max(0.1, min(float(_semantic_alignment_config(config).get("request_timeout_seconds", 20.0)), 120.0))
+    except (TypeError, ValueError):
+        return 20.0
+
+
+def _remaining_timeout_ms(deadline: float) -> int:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.0:
+        raise TimeoutError("embedding request timed out")
+    return max(1, int(remaining * 1000))
+
+
 def _run_bounded_embedding_call(
     provider_call: Any,
     *,
@@ -566,8 +583,12 @@ def _run_bounded_embedding_call(
             break
 
     try:
+        if _embedding_cancelled(cancellation_signal):
+            raise InterruptedError("embedding request cancelled")
+        if deadline <= time.monotonic():
+            raise TimeoutError("embedding request timed out")
         future = _EMBEDDING_EXECUTOR.submit(provider_call)
-    except Exception:
+    except BaseException:
         _EMBEDDING_CAPACITY.release()
         raise
     future.add_done_callback(lambda _future: _EMBEDDING_CAPACITY.release())
@@ -582,7 +603,11 @@ def _run_bounded_embedding_call(
         try:
             result = future.result(timeout=min(0.1, remaining))
         except FutureTimeoutError:
-            continue
+            # Future.result uses the same exception type for a poll timeout
+            # and for a TimeoutError raised by the provider itself.
+            if not future.done():
+                continue
+            result = future.result()
         if _embedding_cancelled(cancellation_signal):
             raise InterruptedError("embedding request cancelled")
         return result
@@ -808,12 +833,12 @@ def _sentence_transformer_embedding(text: str, model_name: str, revision: str | 
 
 
 @lru_cache(maxsize=8)
-def _get_gemini_client(api_key: str, timeout_ms: int = 20_000) -> Any:
+def _get_gemini_client(api_key: str) -> Any:
     """Build and reuse a Google GenAI client for this process and API key."""
     from google import genai
     from google.genai import types
 
-    return genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=max(1, int(timeout_ms))))
+    return genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=20_000))
 
 
 def _gemini_embedding(
@@ -829,10 +854,13 @@ def _gemini_embedding(
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY is required for the Google Gemini embedding backend")
-    request_config: dict[str, Any] = {"output_dimensionality": dimension}
+    request_config: dict[str, Any] = {
+        "output_dimensionality": dimension,
+        "http_options": {"timeout": timeout_ms},
+    }
     if task_type:
         request_config["task_type"] = task_type
-    response = _get_gemini_client(api_key, timeout_ms).models.embed_content(
+    response = _get_gemini_client(api_key).models.embed_content(
         model=model_name,
         contents=" ".join(text.split()).strip(),
         config=request_config,
@@ -878,11 +906,7 @@ def generate_embedding_with_metadata(
             "input_diagnostics": {"text": None, "failure_reason": "cancelled_before_preparation"},
         }
     semantic = _semantic_alignment_config(config)
-    try:
-        timeout = max(0.1, min(float(semantic.get("request_timeout_seconds", 20.0)), 120.0))
-    except (TypeError, ValueError):
-        timeout = 20.0
-    deadline = time.monotonic() + timeout
+    deadline = time.monotonic() + _embedding_request_timeout(config)
     preparation = prepare_embedding_input(
         text,
         config,
@@ -915,7 +939,7 @@ def generate_embedding_with_metadata(
                 selected_model,
                 get_embedding_dimension(config, backend),
                 task_type=task_type,
-                timeout_ms=int(timeout * 1000),
+                timeout_ms=_remaining_timeout_ms(deadline),
             )
         else:
             provider_call = lambda: _sentence_transformer_embedding(normalized_text, selected_model, revision)
