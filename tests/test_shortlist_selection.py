@@ -1719,3 +1719,86 @@ def test_shared_required_parts_combine_only_within_the_same_qualified_branch(
         assert parent["satisfying_child_ids"] == ["sql"]
     else:
         assert "required_parts" in parent["unmet_qualifiers"]
+
+
+@pytest.mark.parametrize(
+    ("right_operator", "right_duration", "reporting_parts", "expected"),
+    [
+        ("AND", 24, [], "S"),
+        ("OR", 24, [], "P"),
+        ("OR", 24, ["ingestion"], "S"),
+        ("AND", 3, [], "P"),
+    ],
+)
+def test_shared_parts_combine_across_and_leaves_but_not_or_alternatives(
+    right_operator, right_duration, reporting_parts, expected,
+) -> None:
+    def clause(occurrence_id, **kwargs):
+        return {"occurrence_id": occurrence_id, "category": "required", "source_wording": occurrence_id, **kwargs}
+
+    occurrences = build_requirement_occurrences({
+        "job_url": "group-parts-path",
+        "requirement_occurrences": [
+            clause("group", compound_operator="AND", child_occurrence_ids=["reporting", "nested"], qualifiers={
+                "duration": {"months": 24, "comparator": "gte"}, "required_parts": ["ingestion", "testing"],
+            }),
+            clause("nested", compound_operator=right_operator, child_occurrence_ids=["sql", "python"]),
+            clause("reporting"), clause("sql"), clause("python"),
+        ],
+    })
+    coverage = build_coverage_summary(assess_requirement_occurrences(occurrences, [
+        {"occurrence_id": "reporting", "evidence_id": "rep", "support_status": "supported", "duration_months": 24,
+         "supports_parts": reporting_parts},
+        {"occurrence_id": "sql", "evidence_id": "ingest", "support_status": "supported", "duration_months": 24,
+         "supports_parts": ["ingestion"]},
+        {"occurrence_id": "python", "evidence_id": "test", "support_status": "supported",
+         "duration_months": right_duration, "supports_parts": ["testing"]},
+    ]))
+    parent = coverage["states"][0]
+    assert parent["state"] == expected
+    assert ("required_parts" in parent["unmet_qualifiers"]) is (expected == "P")
+
+
+def test_leaf_diagnostic_is_independent_of_its_only_strict_parent() -> None:
+    occurrences = build_requirement_occurrences({
+        "job_url": "strict-only",
+        "requirement_occurrences": [
+            {"occurrence_id": "group", "category": "required", "source_wording": "Two years of SQL or Python",
+             "compound_operator": "OR", "child_occurrence_ids": ["sql", "python"],
+             "qualifiers": {"duration": {"months": 24, "comparator": "gte"}}},
+            {"occurrence_id": "sql", "category": "required", "source_wording": "SQL"},
+            {"occurrence_id": "python", "category": "required", "source_wording": "Python"},
+        ],
+    })
+    coverage = build_coverage_summary(assess_requirement_occurrences(occurrences, [
+        {"occurrence_id": "sql", "evidence_id": "sql-evidence", "support_status": "supported", "duration_months": 3},
+    ]))
+    parent = coverage["states"][0]
+    assert parent["state"] == "P"
+    assert parent["unmet_qualifiers"] == ["duration"]
+    child = next(row for row in coverage["compound_diagnostics"] if row["occurrence_id"] == "sql")
+    assert child["state"] == "S"
+    assert child["evidence_findings"][0]["unmet_qualifiers"] == []
+
+
+def test_transferable_leaf_is_not_promoted_by_a_full_and_siblings_parts() -> None:
+    occurrences = build_requirement_occurrences({
+        "job_url": "group-transferable-parts",
+        "requirement_occurrences": [
+            {"occurrence_id": "group", "category": "required", "source_wording": "SQL and Python",
+             "compound_operator": "AND", "child_occurrence_ids": ["sql", "python"],
+             "qualifiers": {"required_parts": ["ingestion", "testing"]}},
+            {"occurrence_id": "sql", "category": "required", "source_wording": "SQL"},
+            {"occurrence_id": "python", "category": "required", "source_wording": "Python"},
+        ],
+    })
+    coverage = build_coverage_summary(assess_requirement_occurrences(occurrences, [
+        {"occurrence_id": "sql", "evidence_id": "ingest", "support_status": "transferable",
+         "supports_parts": ["ingestion"]},
+        {"occurrence_id": "python", "evidence_id": "test", "support_status": "supported",
+         "supports_parts": ["testing"]},
+    ]))
+    assert coverage["states"][0]["state"] == "P"
+    assert coverage["required"]["ratio"] == 0.0
+    leaf = next(row for row in coverage["compound_diagnostics"] if row["occurrence_id"] == "sql")
+    assert leaf["state"] == "P"

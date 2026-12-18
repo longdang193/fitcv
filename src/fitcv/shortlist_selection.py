@@ -775,21 +775,34 @@ def assess_requirement_occurrences(
         if wording:
             wording_counts[wording] += 1
     results: dict[tuple[str, tuple[str, ...]], dict[str, Any]] = {}
-    diagnostics: dict[str, dict[str, Any]] = {}
     bounded_max_attempts = max(1, int(max_attempts))
+    parts_by_scope = {
+        row.occurrence_id: frozenset((row.occurrence_id, part) for part in _required_clause_parts(row, []))
+        for row in occurrence_list if row.child_occurrence_ids
+    }
 
     def remember(
         key: tuple[str, tuple[str, ...]], result: dict[str, Any]
     ) -> dict[str, Any]:
         results[key] = result
-        # Parent verdicts use their own scope. The legacy, leaf-only ranking
-        # diagnostic displays the strongest proof for the leaf, not proof for
-        # a separate parent that carries stricter constraints.
-        prior = diagnostics.get(key[0])
-        fidelity = {"E": 0, "U": 1, "P": 2, "S": 3}
-        if prior is None or fidelity[result["state"]] > fidelity[prior["state"]]:
-            diagnostics[key[0]] = result
         return result
+
+    def combine_part_paths(
+        children: list[dict[str, Any]], operator: str | None,
+    ) -> set[frozenset[tuple[str, str]]]:
+        # Keep distinct alternatives independent. Bound synthetic path growth:
+        # dropping options may miss proof, but cannot create unsupported proof.
+        limit = 128
+        if operator != "AND":
+            options = set().union(*(child["_part_paths"] for child in children))
+            return set(sorted(options, key=lambda parts: (-len(parts), sorted(parts)))[:limit])
+        options: set[frozenset[tuple[str, str]]] = {frozenset()}
+        for child in children:
+            merged = {left | right for left in options for right in child["_part_paths"]}
+            options = set(sorted(merged, key=lambda parts: (-len(parts), sorted(parts)))[:limit])
+            if not options:
+                break
+        return options
 
     def assess(
         occurrence: RequirementOccurrence,
@@ -808,13 +821,26 @@ def assess_requirement_occurrences(
                 assess(child, (*stack, occurrence.occurrence_id), child_scopes) for child in children
             ]
             state = _combine([str(result["state"]) for result in child_results], occurrence.compound_operator)
+            shared_parts = parts_by_scope[occurrence.occurrence_id]
+            part_paths = combine_part_paths(child_results, occurrence.compound_operator)
+            viable = {parts - shared_parts for parts in part_paths if shared_parts <= parts}
+            if shared_parts and viable:
+                state = "S"
+            elif shared_parts and state in {"S", "P"}:
+                state = "P"
             if occurrence.compound_operator == "OR":
-                best_rank = max({"S": 3, "P": 2, "E": 1, "U": 1}.get(str(result["state"]), 1) for result in child_results)
-                satisfying_paths = [
-                    result
-                    for result in child_results
-                    if {"S": 3, "P": 2, "E": 1, "U": 1}.get(str(result["state"]), 1) == best_rank
-                ]
+                if shared_parts and viable:
+                    satisfying_paths = [
+                        result for result in child_results
+                        if any(shared_parts <= parts for parts in result["_part_paths"])
+                    ]
+                else:
+                    best_rank = max({"S": 3, "P": 2, "E": 1, "U": 1}.get(str(result["state"]), 1) for result in child_results)
+                    satisfying_paths = [
+                        result
+                        for result in child_results
+                        if {"S": 3, "P": 2, "E": 1, "U": 1}.get(str(result["state"]), 1) == best_rank
+                    ]
             else:
                 satisfying_paths = child_results
             evidence_ids = sorted({evidence_id for result in satisfying_paths for evidence_id in result["evidence_ids"]})
@@ -833,7 +859,7 @@ def assess_requirement_occurrences(
             child_failure = any(bool(result.get("failure_derived")) for result in failure_results)
             unmet_child_ids = (
                 sorted(result["occurrence_id"] for result in child_results if result["state"] != "S")
-                if occurrence.compound_operator == "AND"
+                if occurrence.compound_operator == "AND" and state != "S"
                 else []
             )
             unmet_qualifiers = sorted(
@@ -843,6 +869,8 @@ def assess_requirement_occurrences(
                     for q in (result.get("unmet_qualifiers") or [])
                 }
             )
+            if shared_parts and not viable and state == "P":
+                unmet_qualifiers = sorted({*unmet_qualifiers, "required_parts"})
             compound_retry_eligible = (
                 any(bool(result.get("retry_eligible")) for result in failure_results)
                 if state == "U" or child_failure
@@ -876,6 +904,7 @@ def assess_requirement_occurrences(
                 "provenance": provenance,
                 "compound_child": occurrence.occurrence_id in compound_child_ids,
                 "compound_operator": occurrence.compound_operator,
+                "_part_paths": viable,
                 "satisfying_child_ids": sorted(result["occurrence_id"] for result in satisfying_paths),
                 "display_representative_occurrence_id": min((result["occurrence_id"] for result in satisfying_paths), default=occurrence.occurrence_id),
                 "failure_derived": child_failure,
@@ -953,27 +982,24 @@ def assess_requirement_occurrences(
             elif covered_parts:
                 state = "P"
 
-        shared_parts = set().union(*(_required_clause_parts(by_id[scope], []) for scope in scopes))
-        if shared_parts and not item_failure and state in {"S", "P"}:
-            # Combine attributable parts only inside this leaf and its exact
-            # ancestor scope, and only from items that passed its qualifiers.
-            # OR siblings and unrelated items cannot donate missing parts.
-            qualifying_states = [
-                "U" if unmet or conflict or _is_contradiction(item) else item_state
-                for item, (item_state, unmet, conflict) in zip(matches, assessed_items)
-            ]
-            coverage = _supported_clause_parts(matches, qualifying_states)
-            unmet_parts = sorted((required_parts | shared_parts) - coverage)
-            if unmet_parts:
-                state = "P"
-                assessed_items = [
-                    ("P", sorted({*unmet, "required_parts"}), conflict)
-                    if item_state in {"S", "P"} else (item_state, unmet, conflict)
-                    for item_state, unmet, conflict in assessed_items
+        wanted_parts = set().union(*(parts_by_scope[scope] for scope in scopes))
+        part_paths: set[frozenset[tuple[str, str]]] = set()
+        if not item_failure and state in {"S", "P"}:
+            if wanted_parts or required_parts:
+                qualified_states = [
+                    "U" if unmet or conflict or _is_contradiction(item) else item_state
+                    for item, (item_state, unmet, conflict) in zip(matches, assessed_items)
                 ]
-                states = [entry[0] for entry in assessed_items]
-            else:
-                state = "S"
+                qualified_parts = _supported_clause_parts(matches, qualified_states)
+                supplied_parts = frozenset(key for key in wanted_parts if key[1] in qualified_parts)
+                # A partially supported leaf must establish all shared
+                # parts by itself before it can count as a complete branch.
+                # An S sibling's parts cannot turn transferable proof into S.
+                subtree_supported = state == "S" or (bool(wanted_parts) and wanted_parts <= supplied_parts)
+                if required_parts <= qualified_parts and subtree_supported:
+                    part_paths.add(supplied_parts)
+            elif state == "S":
+                part_paths.add(frozenset())
 
         if state == "S":
             unmet_qualifiers: list[str] = []
@@ -1076,6 +1102,7 @@ def assess_requirement_occurrences(
             ),
             "unmet_qualifiers": unmet_qualifiers,
             "unmet_parts": unmet_parts,
+            "_part_paths": part_paths,
             "provenance": min((_provenance(item) for item in provenance_items), default=0),
             "compound_child": occurrence.occurrence_id in compound_child_ids,
             "failure_derived": item_failure,
@@ -1087,12 +1114,13 @@ def assess_requirement_occurrences(
         }
         return remember(key, result)
 
-    for occurrence in top_level_occurrences:
-        assess(occurrence)
-    for occurrence in occurrence_list:
-        if occurrence.occurrence_id not in diagnostics:
-            assess(occurrence)  # Keep the cycle guard even for rootless graphs.
-    return [diagnostics[occurrence.occurrence_id] for occurrence in occurrence_list]
+    # Diagnostics describe the occurrence itself, never a constraint
+    # inherited from a particular parent path. Parent verdicts still use
+    # contextual assessments keyed by their exact ancestor scope.
+    return [
+        {key: value for key, value in assess(occurrence).items() if key != "_part_paths"}
+        for occurrence in occurrence_list
+    ]
 
 
 def build_evidence_manifest(

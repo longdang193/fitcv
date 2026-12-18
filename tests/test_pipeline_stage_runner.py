@@ -1627,3 +1627,45 @@ def test_stage_shortlist_combines_parts_from_distinct_attributable_records(monke
     parent = admitted[0]["coverage"]["states"][0]
     assert parent["state"] == "S"
     assert parent["evidence_ids"] == ["ingestion", "testing"]
+
+
+@pytest.mark.parametrize(("operator", "expected"), [("AND", "S"), ("OR", "P")])
+def test_stage_shortlist_combines_parts_across_qualified_and_leaves_only(monkeypatch, operator, expected) -> None:
+    def clause(occurrence_id, **attrs):
+        return {
+            "clause_id": occurrence_id, "occurrence_id": occurrence_id, "value": occurrence_id,
+            "clause_type": "required_skill", "required": True, "source_grounding": "verified",
+            "source_spans": [{"source_field": "description", "text": occurrence_id}], **attrs,
+        }
+
+    job = {
+        "job_url": "https://example.test/parts-multiple-leaves",
+        "mandatory_clauses": [
+            clause("group", compound_operator=operator, child_occurrence_ids=["SQL", "Python"],
+                   qualifiers={"duration": {"months": 24, "comparator": "gte"},
+                               "required_parts": ["ingestion", "testing"]}),
+            clause("SQL", compound_child=True), clause("Python", compound_child=True),
+        ],
+    }
+
+    def retrieve(*args, **kwargs):
+        return {"assessment_candidates": [
+            {
+                "evidence_id": part, "text": f"Used {skill} for 3 years on {part}.", "skills": [skill],
+                "source_section": "experience", "requirement_assessments": {skill: {
+                    "canonical_match": True, "qualified_support": True, "qualifier_status": "verified",
+                    "supports_parts": [part],
+                }},
+            }
+            for skill, part in (("SQL", "ingestion"), ("Python", "testing"))
+        ]}
+
+    monkeypatch.setattr(pipeline_stage_runner, "retrieve_evidence_bundle", retrieve)
+    admitted, *_ = pipeline_stage_runner._execute_requirement_aware_shortlist_stage(
+        run_id="run-parts-branches", state={}, profile={"revision": "profile"},
+        passed_jobs=[job], config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}},
+        reporter=None, pipeline_store=object(), set_span_attributes=lambda attributes: None,
+    )
+    coverage = admitted[0]["coverage"]
+    assert coverage["states"][0]["state"] == expected
+    assert {row["state"] for row in coverage["compound_diagnostics"]} == {"S"}
