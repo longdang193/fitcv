@@ -52,7 +52,7 @@ def test_ranking_stage_does_not_apply_a_fixed_evidence_count_limit(monkeypatch) 
     class SelectionReached(Exception):
         pass
 
-    def select(_pool, _job, *, limit, max_characters, semantic_policy=None):
+    def select(_pool, _job, *, limit, max_characters, semantic_policy=None, character_cost=None):
         observed["limit"] = limit
         observed["budget"] = max_characters
         raise SelectionReached
@@ -101,6 +101,11 @@ def test_ranking_evidence_receives_current_shortlist_requirement_assessments() -
             {"occurrence_id": "req-e", "source_wording": "Master's degree", "state": "E", "evidence_ids": ["ev-1"], "contradiction": True},
         ]
     }
+
+    for state in coverage["states"]:
+        state["evidence_findings"] = [{"evidence_id": "ev-1", **{
+            key: state[key] for key in ("state", "unmet_qualifiers", "contradiction") if key in state
+        }}]
 
     annotated = pipeline_stage_runner._annotate_ranking_evidence_from_shortlist_coverage(evidence, coverage)
 
@@ -333,7 +338,7 @@ def test_requirement_aware_shortlist_consumes_verified_responsibility_support(mo
         "retrieve_evidence_bundle",
         lambda *args, **kwargs: {
             "assessment_candidates": [{"evidence_id": "ev-responsibility"}],
-            "responsibility_support": {"pool": {"resp-1": ["ev-responsibility"]}},
+            "responsibility_support": {"canonical": {"resp-1": ["ev-responsibility"]}, "pool": {}},
         },
     )
 

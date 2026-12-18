@@ -76,6 +76,7 @@ RANKING_REQUEST_MAX_CHARS = DEFAULT_RANKING_REQUEST_MAX_CHARS
 RANKING_RAW_JD_MAX_CHARS = 10_000
 RANKING_TERM_MAX_CHARS = 160
 RANKING_EVIDENCE_TEXT_MAX_CHARS = 400
+_RANKING_EVIDENCE_HEADING = "\n\nTop matched candidate evidence:\n"
 RANKING_MAX_SKILLS = 8
 RANKING_MAX_REQUIREMENT_IDS = 32
 _RESOLVED_RANKING_REQUEST_KEY = "_resolved_ranking_request"
@@ -325,6 +326,31 @@ def build_ai_score_input_fingerprint(
     }
 
 
+def _ranking_evidence_text(item: Any) -> str:
+    if not isinstance(item, dict):
+        return str(item)
+    fields = [
+        _bounded_text(item.get("evidence_id"), RANKING_TERM_MAX_CHARS),
+        _bounded_text(item.get("kind") or item.get("evidence_type"), RANKING_TERM_MAX_CHARS),
+        _bounded_text(item.get("source_section"), RANKING_TERM_MAX_CHARS),
+        _bounded_text(item.get("title"), RANKING_TERM_MAX_CHARS),
+        _bounded_text(item.get("parent_id"), RANKING_TERM_MAX_CHARS),
+        _bounded_text(item.get("parent_title"), RANKING_TERM_MAX_CHARS),
+        _bounded_text(item.get("organization"), RANKING_TERM_MAX_CHARS),
+        ", ".join(_bounded_values(item.get("skills"), limit=RANKING_MAX_SKILLS)),
+        _bounded_text(
+            item.get("scoring_context") or item.get("text"),
+            RANKING_EVIDENCE_TEXT_MAX_CHARS,
+        ),
+        json.dumps(_bounded_source_refs(item.get("source_refs"), limit=4), ensure_ascii=False, sort_keys=True),
+        _bounded_text(item.get("support_state"), RANKING_TERM_MAX_CHARS),
+        _bounded_text(item.get("source_ref"), RANKING_TERM_MAX_CHARS),
+    ]
+    requirement_assessments = item.get("requirement_assessments")
+    if isinstance(requirement_assessments, list) and requirement_assessments:
+        fields.append(json.dumps(requirement_assessments, ensure_ascii=False, sort_keys=True))
+    return " | ".join(value for value in fields if value)
+
 def build_ranking_request(
     job: dict[str, Any],
     candidate_summary: str,
@@ -523,31 +549,6 @@ def build_ranking_request(
         else list(top_evidence or [])
     )
 
-    def evidence_text(item: Any) -> str:
-        if not isinstance(item, dict):
-            return str(item)
-        fields = [
-            _bounded_text(item.get("evidence_id"), RANKING_TERM_MAX_CHARS),
-            _bounded_text(item.get("kind") or item.get("evidence_type"), RANKING_TERM_MAX_CHARS),
-            _bounded_text(item.get("source_section"), RANKING_TERM_MAX_CHARS),
-            _bounded_text(item.get("title"), RANKING_TERM_MAX_CHARS),
-            _bounded_text(item.get("parent_id"), RANKING_TERM_MAX_CHARS),
-            _bounded_text(item.get("parent_title"), RANKING_TERM_MAX_CHARS),
-            _bounded_text(item.get("organization"), RANKING_TERM_MAX_CHARS),
-            ", ".join(_bounded_values(item.get("skills"), limit=RANKING_MAX_SKILLS)),
-            _bounded_text(
-                item.get("scoring_context") or item.get("text"),
-                RANKING_EVIDENCE_TEXT_MAX_CHARS,
-            ),
-            json.dumps(_bounded_source_refs(item.get("source_refs"), limit=4), ensure_ascii=False, sort_keys=True),
-            _bounded_text(item.get("support_state"), RANKING_TERM_MAX_CHARS),
-            _bounded_text(item.get("source_ref"), RANKING_TERM_MAX_CHARS),
-        ]
-        requirement_assessments = item.get("requirement_assessments")
-        if isinstance(requirement_assessments, list) and requirement_assessments:
-            fields.append(json.dumps(requirement_assessments, ensure_ascii=False, sort_keys=True))
-        return " | ".join(value for value in fields if value)
-
     route = resolved_route or resolve_llm_routing("ranking_ai_score", runtime_config=config)
     prompt_id = str(source.get("_resolved_prompt_id") or get_ranking_prompt_id(config or {}))
     replacement_text = source.get("_resolved_replacement_text")
@@ -583,7 +584,7 @@ def build_ranking_request(
     prompt = ""
     selected_job = jd_summary
     selected_candidate = candidate_text
-    selected_evidence = [evidence_text(item) for item in evidence]
+    selected_evidence = [_ranking_evidence_text(item) for item in evidence]
     context_candidates: list[tuple[str, str, list[str]]] = [(jd_summary, candidate_text, [])]
     job_payload = _structured_payload(jd_summary)
     if job_payload is not None:
@@ -832,7 +833,7 @@ def _render_scoring_prompt(
     evidence_section = ""
     if top_evidence:
         bullets = "\n".join(f"  - {e}" for e in top_evidence)
-        evidence_section = f"\n\nTop matched candidate evidence:\n{bullets}"
+        evidence_section = _RANKING_EVIDENCE_HEADING + bullets
     return render_prompt(
         prompt_id,
         {
@@ -1284,18 +1285,7 @@ def build_ranking_job_input(
             ensure_ascii=False,
         )
     )
-    evidence_character_budget = max(0, _ranking_request_max_chars(config) - empty_request_size)
-    projected_evidence = select_ranking_evidence(
-        canonical_evidence_pool,
-        job,
-        limit=None,
-        max_characters=evidence_character_budget,
-        semantic_policy=policy,
-    )
-    evidence: list[dict[str, Any]] = []
-    for item in projected_evidence:
-        if not isinstance(item, dict):
-            continue
+    def project_evidence(item: dict[str, Any]) -> dict[str, Any]:
         requirement_assessments = item.get("requirement_assessments")
         visible_assessments = []
         if isinstance(requirement_assessments, dict):
@@ -1328,7 +1318,7 @@ def build_ranking_job_input(
                     ),
                 })
         excerpt = build_evidence_excerpt(item, job, semantic_policy=policy)
-        evidence.append({
+        return {
             "evidence_id": str(item.get("evidence_id") or ""),
             "kind": str(item.get("kind") or ""),
             "title": _bounded_text(item.get("title"), RANKING_TERM_MAX_CHARS),
@@ -1343,7 +1333,29 @@ def build_ranking_job_input(
             "source_refs": _bounded_source_refs(item.get("source_refs"), limit=4),
             "source_ref": _bounded_text(item.get("source_ref"), RANKING_TERM_MAX_CHARS),
             "skills": _bounded_values(item.get("skills"), limit=RANKING_MAX_SKILLS),
-        })
+        }
+    packed_by_id: dict[int, dict[str, Any]] = {}
+
+    def evidence_cost(item: dict[str, Any]) -> int:
+        packed = project_evidence(item)
+        packed_by_id[id(item)] = packed
+        rendered = "  - " + _ranking_evidence_text(packed) + "\n"
+        return len(json.dumps(rendered, ensure_ascii=False)) - 2
+
+    # Charge for the prompt's serialized evidence heading once; each item is
+    # then charged for the exact bounded fields and escaped text we send.
+    heading_cost = len(json.dumps(_RANKING_EVIDENCE_HEADING)) - 2
+    evidence_character_budget = max(0, _ranking_request_max_chars(config) - empty_request_size - heading_cost)
+    projected_evidence = select_ranking_evidence(
+        canonical_evidence_pool, job, limit=None,
+        max_characters=evidence_character_budget, semantic_policy=policy,
+        character_cost=evidence_cost,
+    )
+    evidence = [
+        packed_by_id.get(id(item)) or project_evidence(item)
+        for item in projected_evidence
+        if isinstance(item, dict)
+    ]
     contract_metadata = {
         "version": RANKING_INPUT_CONTRACT_VERSION,
         "semantic_policy_fingerprint": str(policy.get("policy_fingerprint") or ""),

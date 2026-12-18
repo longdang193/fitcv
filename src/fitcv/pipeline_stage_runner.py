@@ -74,30 +74,50 @@ def _annotate_ranking_evidence_from_shortlist_coverage(
 ) -> list[dict[str, Any]]:
     """Carry current Stage 5 assessments onto the matching evidence sent to Ranking."""
     state_to_status = {"S": "supported", "P": "partial", "U": "unverified", "E": "unsupported"}
-    states = (coverage or {}).get("states") or []
+    states = list((coverage or {}).get("states") or [])
+    compound_children = {
+        str(state.get("occurrence_id") or ""): state
+        for state in (coverage or {}).get("compound_diagnostics") or []
+        if isinstance(state, Mapping)
+    }
     by_evidence_id: dict[str, dict[str, dict[str, Any]]] = {}
+    visited = set()
     for state in states:
         if not isinstance(state, Mapping):
             continue
-        state_code = str(state.get("state") or "").strip().upper()
+        state_id = str(state.get("occurrence_id") or "")
+        if state_id in visited:
+            continue
+        visited.add(state_id)
+        # Compound clauses keep their aggregate status but only the
+        # applicable leaf rows carry an assessment onto Ranking evidence.
+        states.extend(
+            compound_children[child_id]
+            for child_id in state.get("satisfying_child_ids") or []
+            if child_id in compound_children
+        )
         occurrence_id = str(state.get("occurrence_id") or "").strip()
         requirement = str(state.get("source_wording") or state.get("requirement") or "").strip()
-        if state_code not in state_to_status or not occurrence_id or not requirement:
+        if not occurrence_id or not requirement:
             continue
-        assessment = {
-            "requirement": requirement,
-            "canonical_match": True,
-            "coverage_state": state_code,
-            "qualifier_status": "contradicted" if state.get("contradiction") else state_to_status[state_code],
-            "contradiction": bool(state.get("contradiction")),
-            "qualifier_failure": bool(state.get("qualifier_failure")),
-            "unmet_qualifiers": list(state.get("unmet_qualifiers") or []),
-            "unmet_parts": list(state.get("unmet_parts") or []),
-        }
-        for evidence_id in state.get("evidence_ids") or []:
-            normalized_id = str(evidence_id or "").strip()
-            if normalized_id:
-                by_evidence_id.setdefault(normalized_id, {})[occurrence_id] = assessment
+        for finding in state.get("evidence_findings") or []:
+            if not isinstance(finding, Mapping):
+                continue
+            evidence_id = str(finding.get("evidence_id") or "").strip()
+            state_code = str(finding.get("state") or "").strip().upper()
+            if not evidence_id or state_code not in state_to_status:
+                continue
+            assessment = {
+                "requirement": requirement,
+                "category": str(state.get("category") or ""),
+                "canonical_match": True,
+                "coverage_state": state_code,
+                "qualifier_status": "contradicted" if finding.get("contradiction") else state_to_status[state_code],
+                "contradiction": bool(finding.get("contradiction")),
+                "qualifier_failure": bool(finding.get("qualifier_failure")),
+                "unmet_qualifiers": list(finding.get("unmet_qualifiers") or []),
+            }
+            by_evidence_id.setdefault(evidence_id, {})[occurrence_id] = assessment
     annotated: list[dict[str, Any]] = []
     for item in evidence:
         projected = dict(item)
@@ -200,6 +220,7 @@ def _coverage_fingerprint_components(
             if isinstance(item, Mapping)
         ],
         "retrieval_policy": {
+            "assessment_version": "per_evidence_v2",
             "strategy": resolve_retrieval_strategy(dict(config)),
             "top_k": 3,
             "experience_evidence_mode": resolve_experience_evidence_mode(dict(config)),
@@ -494,7 +515,12 @@ def _execute_requirement_aware_shortlist_stage(
         responsibility_support = bundle.get("responsibility_support")
         if not isinstance(responsibility_support, Mapping):
             return rows
-        for requirement_id, evidence_ids in dict(responsibility_support.get("pool") or {}).items():
+        # Canonical support was computed with this run's policy before any
+        # channel cap. Do not lose it to top-k or recompute with a default policy.
+        verified_responsibilities = responsibility_support.get("canonical")
+        if not isinstance(verified_responsibilities, Mapping):
+            verified_responsibilities = responsibility_support.get("pool") or {}
+        for requirement_id, evidence_ids in verified_responsibilities.items():
             normalized_requirement_id = str(requirement_id or "").strip()
             if not normalized_requirement_id or (
                 allowed_occurrence_ids is not None

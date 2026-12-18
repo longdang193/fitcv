@@ -944,6 +944,36 @@ def assess_requirement_occurrences(
             if state in {"S", "P"} and any(st == state for st in states)
             else matches
         )
+        item_findings = [
+            {
+                "evidence_id": str(item["evidence_id"]),
+                "state": item_state,
+                "contradiction": _is_contradiction(item) or qualifier_conflict,
+                "qualifier_failure": qualifier_conflict or _norm(item.get("qualifier_status"))
+                in {"contradicted", "qualifier_failure", "failed"},
+                "unmet_qualifiers": item_unmet,
+            }
+            for item, (item_state, item_unmet, qualifier_conflict) in zip(matches, assessed_items)
+            if item.get("evidence_id")
+        ]
+        # A local project that fails a qualifier does not refute another record
+        # which proves it. Only explicit, independently sourced authoritative
+        # contradictions survive at clause level once full proof exists.
+        proof_ids = {
+            row["evidence_id"] for row in item_findings
+            if row["state"] == "S" or (row["state"] == "P" and not row["contradiction"])
+        }
+        conflict_items = [
+            (item, qualifier_conflict)
+            for item, (_, _, qualifier_conflict) in zip(matches, assessed_items)
+            if state != "S" or (
+                item.get("reviewed") is True
+                and item.get("evidence_id")
+                and str(item["evidence_id"]) not in proof_ids
+                and _provenance(item) == 3
+                and (item.get("contradiction") is True or item.get("contradicted") is True)
+            )
+        ]
         result = {
             "occurrence_id": occurrence.occurrence_id,
             "category": occurrence.category,
@@ -951,6 +981,7 @@ def assess_requirement_occurrences(
             "source_requirement_id": occurrence.source_requirement_id,
             "qualifiers": dict(occurrence.qualifiers),
             "state": state,
+            "evidence_findings": item_findings,
             # A positive occurrence verdict is backed only by the evidence that
             # individually reached that state. Other matched records may be
             # unresolved or reviewed negatives and must not inherit S/P.
@@ -962,11 +993,11 @@ def assess_requirement_occurrences(
                     and (state not in {"S", "P"} or item_state in {"S", "P"})
                 }
             ),
-            "contradiction": any(_is_contradiction(item) or entry[2] for item, entry in zip(matches, assessed_items)),
+            "contradiction": any(_is_contradiction(item) or conflict for item, conflict in conflict_items),
             "qualifier_failure": any(
                 _norm(item.get("qualifier_status")) in {"contradicted", "qualifier_failure", "failed"}
-                or entry[2]
-                for item, entry in zip(matches, assessed_items)
+                or conflict
+                for item, conflict in conflict_items
             ),
             "unmet_qualifiers": unmet_qualifiers,
             "unmet_parts": unmet_parts,
