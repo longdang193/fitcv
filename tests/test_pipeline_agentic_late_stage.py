@@ -4475,6 +4475,44 @@ def test_direct_cv_generation_restores_canonical_handoff_evidence_and_clauses() 
     assert [failure["code"] for failure in failures] == ["ranking_handoff_evidence_unattributable"]
 
 
+def test_direct_cv_preparation_receives_only_the_successful_embedding_snapshot() -> None:
+    from types import MappingProxyType
+    from fitcv.pipeline import _build_single_direct_cv_generation_input
+
+    job = {
+        **_minimal_job(),
+        "raw_job_fingerprint": "warm-cv-job",
+        "baseline_fit": 0.1,
+        "baseline_rank": 1,
+        "final_rank": 1,
+        "score_status": "valid",
+        "ranking_order_version": "order-v1",
+        "ranking_policy_version": "policy-v1",
+    }
+    profile = _minimal_profile()
+    cached = MappingProxyType({"fixture-request": object()})
+    prepared_states = []
+
+    def retrieve(_profile, _job, **kwargs):
+        prepared_states.append(kwargs["runtime_state"])
+        return {"selected_evidence": []}
+
+    with patch("fitcv.pipeline.retrieve_evidence_bundle", side_effect=retrieve):
+        for _ in range(2):
+            row, failure = _build_single_direct_cv_generation_input(
+                job, profile=profile, converged_profile=profile, config=_minimal_config(),
+                resolved_evidence_projection={"items": []}, profile_evidence_by_id={},
+                profile_evidence_ids=set(), top_k=5, configured_final_top_n=15,
+                inherited_embedding_cache=cached,
+            )
+            assert row and not failure
+
+    assert len(prepared_states) == 2
+    assert prepared_states[0] is not prepared_states[1]
+    assert all(state["_inherited_embedding_cache"] is cached for state in prepared_states)
+    assert all(not state["semantic_backend_failed"] for state in prepared_states)
+
+
 def test_adapt_cv_workflow_result_maps_insufficient_evidence_and_preserves_other_jobs() -> None:
     from fitcv.pipeline import _adapt_cv_workflow_result
 

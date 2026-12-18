@@ -174,7 +174,13 @@ from fitcv.enrich import (
     load_structured_jobs,
     lookup_reusable_structured_jobs,
 )
-from fitcv.evidence import build_evidence_projection, retrieve_evidence_bundle, select_ranking_evidence
+from fitcv.evidence import (
+    _semantic_runtime_state,
+    build_evidence_projection,
+    retrieve_evidence_bundle,
+    select_ranking_evidence,
+    snapshot_evidence_embedding_cache,
+)
 from fitcv.fit_factors import build_candidate_fit_context
 from fitcv.ingest import load_raw_jobs, parse_jobs_file, prepare_raw_rows
 from fitcv.pipeline_stage_runner import (
@@ -3368,6 +3374,7 @@ def _build_single_direct_cv_generation_input(
     profile_evidence_ids: set[str],
     top_k: int,
     configured_final_top_n: int,
+    inherited_embedding_cache: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     job = dict(ranked_job)
     if is_confirmed_screening_excluded(job):
@@ -3502,6 +3509,9 @@ def _build_single_direct_cv_generation_input(
                 top_k=top_k,
                 config=config,
                 evidence_projection=resolved_evidence_projection,
+                **({
+                    "runtime_state": _semantic_runtime_state(inherited_embedding_cache=inherited_embedding_cache),
+                } if inherited_embedding_cache else {}),
             )
         except PipelineCancelled:
             raise
@@ -6085,6 +6095,9 @@ def run_pipeline(
             if isinstance(item, Mapping) and str(item.get("evidence_id") or "").strip()
         }
         profile_evidence_ids = set(profile_evidence_by_id.keys())
+        # Keep each prep worker's diagnostics and circuit breaker independent.
+        # A resume without in-memory Shortlist evidence simply starts cold.
+        shortlist_embedding_cache = snapshot_evidence_embedding_cache(state.get("_semantic_runtime_state"))
 
         def _prepare_cv_generation_work_item(
             *,
@@ -6580,6 +6593,7 @@ def run_pipeline(
                     profile_evidence_ids=profile_evidence_ids,
                     top_k=top_k,
                     configured_final_top_n=configured_final_top_n,
+                    inherited_embedding_cache=shortlist_embedding_cache,
                 )
             except PipelineCancelled:
                 raise
