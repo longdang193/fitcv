@@ -23,7 +23,7 @@ import json
 import math
 import re
 import unicodedata
-from typing import Any, Literal, TypedDict, cast
+from typing import Any, Callable, Literal, TypedDict, cast
 
 FactorId = Literal["location_fit", "language_fit"]
 EvaluationStatus = Literal["pass", "fail", "unknown", "not_applicable"]
@@ -36,7 +36,7 @@ ELIGIBILITY_POLICY_VERSION = "eligibility-v1"
 ACTUAL_LOCATION_EXTRACTION_VERSION = "actual-location-extraction-v1"
 LANGUAGE_REQUIREMENT_EXTRACTION_VERSION = "language-requirement-extraction-v1"
 LOCATION_FIT_EVALUATOR_VERSION = "location-fit-evaluator-v1"
-LANGUAGE_FIT_EVALUATOR_VERSION = "language-fit-evaluator-v1"
+LANGUAGE_FIT_EVALUATOR_VERSION = "language-fit-evaluator-v2"
 LOCATION_FIT_NORMALIZER_VERSION = "location-fit-normalizer-v1"
 LANGUAGE_FIT_NORMALIZER_VERSION = "language-fit-normalizer-v1"
 
@@ -220,7 +220,10 @@ def validate_eligibility_policy(raw_policy: Any) -> dict[str, Any]:
 
 
 def fingerprint_eligibility_policy(raw_policy: Any) -> str:
-    policy = validate_eligibility_policy(raw_policy)
+    return _fingerprint_validated_eligibility_policy(validate_eligibility_policy(raw_policy))
+
+
+def _fingerprint_validated_eligibility_policy(policy: dict[str, Any]) -> str:
     payload = json.dumps(
         policy,
         sort_keys=True,
@@ -500,6 +503,8 @@ def evaluate_language_fit(
     language_requirements: Any,
     candidate_context: CandidateFitContext,
     normalization: Any,
+    *,
+    deferred_language_aliases: int = 0,
 ) -> FactorEvaluation:
     rules = _require_mapping(normalization, "language_fit.normalization")
     if not isinstance(language_requirements, list):
@@ -514,11 +519,13 @@ def evaluate_language_fit(
     if not language_requirements:
         return _factor_evaluation(
             factor_id="language_fit",
-            status="not_applicable",
+            status="unknown" if deferred_language_aliases else "not_applicable",
             score=None,
-            confidence=1.0,
-            reason_code="language_not_applicable",
-            evidence={"requirements": []},
+            confidence=0.0 if deferred_language_aliases else 1.0,
+            reason_code="language_clause_assessment_deferred" if deferred_language_aliases else "language_not_applicable",
+            evidence={"requirements": [], **(
+                {"deferred_language_aliases": deferred_language_aliases} if deferred_language_aliases else {}
+            )},
         )
 
     weights = _require_mapping(rules["requirement_weights"], "requirement_weights")
@@ -559,6 +566,9 @@ def evaluate_language_fit(
     elif required_unknown:
         status = "unknown"
         reason_code = "language_required_unknown"
+    elif deferred_language_aliases:
+        status = "unknown"
+        reason_code = "language_clause_assessment_deferred"
     else:
         status = "pass"
         reason_code = "language_requirements_satisfied"
@@ -570,7 +580,9 @@ def evaluate_language_fit(
         score=score,
         confidence=confirmed_count / len(language_requirements),
         reason_code=reason_code,
-        evidence={"requirements": outcomes},
+        evidence={"requirements": outcomes, **(
+            {"deferred_language_aliases": deferred_language_aliases} if deferred_language_aliases else {}
+        )},
     )
 
 
@@ -622,13 +634,48 @@ def evaluate_fit_factors(
     eligibility_policy: Any,
 ) -> EligibilityResult:
     """@capability cv_system.location-language-eligibility"""
+    return compile_fit_factor_evaluator(eligibility_policy, candidate_context)(
+        actual_location=actual_location, language_requirements=language_requirements,
+    )
+
+
+def compile_fit_factor_evaluator(
+    eligibility_policy: Any, candidate_context: CandidateFitContext,
+) -> Callable[..., EligibilityResult]:
+    """Prepare policy and its fingerprint once for an entire screening batch."""
     policy = validate_eligibility_policy(eligibility_policy)
+    fingerprint = _fingerprint_validated_eligibility_policy(policy)
+    def evaluate(
+        *, actual_location: Any, language_requirements: Any, deferred_language_aliases: int = 0,
+    ) -> EligibilityResult:
+        return _evaluate_fit_factors(
+            actual_location=actual_location,
+            language_requirements=language_requirements,
+            candidate_context=candidate_context,
+            policy=policy,
+            policy_fingerprint=fingerprint,
+            deferred_language_aliases=deferred_language_aliases,
+        )
+
+    return evaluate
+
+
+def _evaluate_fit_factors(
+    *,
+    actual_location: Any,
+    language_requirements: Any,
+    candidate_context: CandidateFitContext,
+    policy: dict[str, Any],
+    policy_fingerprint: str,
+    deferred_language_aliases: int = 0,
+) -> EligibilityResult:
     factors = cast(dict[str, dict[str, Any]], policy["factors"])
     evaluations: dict[FactorId, FactorEvaluation] = {
         "language_fit": evaluate_language_fit(
             language_requirements,
             candidate_context,
             factors["language_fit"]["normalization"],
+            deferred_language_aliases=deferred_language_aliases,
         ),
         "location_fit": evaluate_location_fit(
             actual_location,
@@ -658,7 +705,7 @@ def evaluate_fit_factors(
     )
     return {
         "fit_factor_results": results,
-        "eligibility_policy_fingerprint": fingerprint_eligibility_policy(policy),
+        "eligibility_policy_fingerprint": policy_fingerprint,
         "eligibility_decision": decision,
         "eligibility_reason_codes": reason_codes,
     }

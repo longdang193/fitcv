@@ -2866,3 +2866,28 @@ def test_enrichment_contract_reuses_identical_prompt_at_different_paths(monkeypa
 
     same_template.write_bytes(same_template.read_bytes() + b"\nUse source evidence.")
     assert enrich.build_enrich_contract_fingerprint()["fingerprint"] != original["fingerprint"]
+
+
+
+def test_cache_query_batches_and_filters_fingerprints_before_loading_payloads(monkeypatch):
+    import sqlite3
+    from fitcv import enrich
+
+    monkeypatch.setattr(enrich, "_ENRICH_REUSE_QUERY_BATCH_SIZE", 2)
+    with sqlite3.connect(":memory:") as conn:
+        enrich._ensure_sqlite_structured_jobs_table(conn)
+        conn.executemany(
+            "INSERT INTO structured_jobs_cache (job_url,raw_job_fingerprint,enrich_contract_fingerprint,payload_json) "
+            "VALUES (?,?,?,?)",
+            [
+                ("a", "raw-a", "live", "{}"),
+                ("b", "stale", "live", "must not fetch raw mismatch"),
+                ("c", "raw-c", "stale", "must not fetch contract mismatch"),
+                ("g", "raw-g", "live", "{}"),
+            ],
+        )
+        conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 5)
+        requested = [(key, f"raw-{key}") for key in "abcdefg"]
+        assert list(enrich._matching_enrichment_cache_rows(conn, requested, "live")) == [
+            ("a", "raw-a", "live", "{}"), ("g", "raw-g", "live", "{}"),
+        ]

@@ -24,10 +24,11 @@ from functools import lru_cache
 from datetime import datetime, timezone
 from typing import Any
 
+from fitcv.contracts import is_suppressed_mandatory_alias, suppressed_mandatory_clause_aliases
 from fitcv.fit_factors import (
     CandidateFitContext,
     build_candidate_fit_context,
-    evaluate_fit_factors,
+    compile_fit_factor_evaluator,
 )
 from fitcv.semantic_snapshot import compile_semantic_policy, resolve_semantic_value
 
@@ -424,8 +425,10 @@ def check_seniority(
     - target - 2 or more → reject (too junior)
     - unknown seniority (None / unrecognised) → pass with warning
     """
-    ladder = _get_seniority_ladder(config)
     target_raw = prefs.get("seniority_target", "")
+    if not str(target_raw or "").strip():
+        return True
+    ladder = _get_seniority_ladder(config)
     job_raw = job.get("seniority")
 
     target = _normalise_seniority(target_raw, config)
@@ -731,6 +734,12 @@ def apply_rule_filters(
             valid_work_modes=list((config or {}).get("valid_location_types") or []),
         )
 
+    evaluate_eligibility = (
+        compile_fit_factor_evaluator(eligibility_policy, candidate_fit_context)
+        if eligibility_policy is not None and candidate_fit_context is not None
+        else None
+    )
+
     checks: list[tuple[str, Any]] = [
         ("seniority_mismatch", lambda job, preferences: check_seniority(job, preferences, config)),
         ("missing_fit_context", check_fit_context),
@@ -761,12 +770,22 @@ def apply_rule_filters(
         if not title_result["passed"]:
             reasons.append(str(title_result["reason_code"]))
             marks.append(_build_rule_filter_mark(str(title_result["reason_code"]), job, prefs, config))
-        if eligibility_policy is not None and candidate_fit_context is not None:
-            eligibility = evaluate_fit_factors(
+        if evaluate_eligibility is not None:
+            languages = job.get("language_requirements")
+            deferred = 0
+            if isinstance(languages, list) and languages and job.get("mandatory_clauses"):
+                aliases = suppressed_mandatory_clause_aliases(job["mandatory_clauses"])
+                if aliases:
+                    independent = [
+                        item for item in languages
+                        if not is_suppressed_mandatory_alias(item, aliases, language=True)
+                    ]
+                    deferred = len(languages) - len(independent)
+                    languages = independent
+            eligibility = evaluate_eligibility(
                 actual_location=job.get("actual_location"),
-                language_requirements=job.get("language_requirements"),
-                candidate_context=candidate_fit_context,
-                eligibility_policy=eligibility_policy,
+                language_requirements=languages,
+                deferred_language_aliases=deferred,
             )
             eligibility_fields = dict(eligibility)
             reasons.extend(
@@ -785,31 +804,30 @@ def apply_rule_filters(
             re.search(r"\b(?:student|intern(?:ship)?|entry[ -]+level|graduate)\b", role_category_text)
         )
         for reason_code, check_fn in checks:
-            if reason_code == "seniority_mismatch" and early_career_category and not check_fn(job, prefs):
+            if check_fn(job, prefs):
+                continue
+            if reason_code == "seniority_mismatch" and early_career_category:
                 # Explicit early-career categories outweigh a seniority value
                 # inferred from broad responsibilities; keep that signal diagnostic.
+                marks.append(_build_rule_filter_mark(reason_code, job, prefs, config))
+                continue
+            if (
+                reason_code == "missing_fit_context"
+                and str(job.get("enrich_reuse_status") or "") == "enrichment_fallback"
+                and str(job.get("description_cleaned") or job.get("description") or "").strip()
+            ):
                 marks.append(
-                    _build_rule_filter_mark(reason_code, job, prefs, config)
+                    {
+                        "code": "enrichment_fallback",
+                        "message": "Structured enrichment failed; raw job text remains available for retrieval.",
+                        "details": {"original_reason": reason_code},
+                    }
                 )
                 continue
-            if not check_fn(job, prefs):
-                if (
-                    reason_code == "missing_fit_context"
-                    and str(job.get("enrich_reuse_status") or "") == "enrichment_fallback"
-                    and str(job.get("description_cleaned") or job.get("description") or "").strip()
-                ):
-                    marks.append(
-                        {
-                            "code": "enrichment_fallback",
-                            "message": "Structured enrichment failed; raw job text remains available for retrieval.",
-                            "details": {"original_reason": reason_code},
-                        }
-                    )
-                    continue
-                if reason_code in selected_filter_codes:
-                    reasons.append(reason_code)
-                else:
-                    marks.append(_build_rule_filter_mark(reason_code, job, prefs, config))
+            if reason_code in selected_filter_codes:
+                reasons.append(reason_code)
+            else:
+                marks.append(_build_rule_filter_mark(reason_code, job, prefs, config))
 
         exp_level = str(job.get("experience_level") or "").lower()
         seniority = _normalise_seniority(job.get("seniority"), config)
