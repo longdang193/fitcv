@@ -2409,6 +2409,11 @@ def _build_hitl_review_queue(run: PipelineRun) -> dict[str, Any]:
             markdown_preview = str(record.get("markdown_final") or "").strip()
         if markdown_preview and len(markdown_preview) > 2400:
             markdown_preview = markdown_preview[:2400] + "\n...[truncated in review queue]"
+        reason_code = _map_review_required_reason_code(record)
+        workflow_reason = {
+            "budget_exhausted": "Revision budget exhausted; unresolved validator corrections remain.",
+            "validator_review_required": "Validator requested manual review.",
+        }.get(reason_code)
         queue_items.append(
             {
                 "job_url": job_url,
@@ -2416,7 +2421,7 @@ def _build_hitl_review_queue(run: PipelineRun) -> dict[str, Any]:
                 "missing_job_url": not bool(job_url),
                 "job_title": str(record.get("job_title") or "").strip() or "Unknown title",
                 "fit_classification": str(record.get("fit_classification") or "").strip() or "unknown",
-                "reason": str((record.get("error") or {}).get("message") or "").strip() or "Manual review required.",
+                "reason": str((record.get("error") or {}).get("message") or "").strip() or workflow_reason or "Manual review required.",
                 "action": action_name,
                 "action_at": str((action or {}).get("created_at") or "").strip() or None,
                 "action_at_display": _format_compact_utc_timestamp((action or {}).get("created_at")),

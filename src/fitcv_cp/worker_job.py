@@ -145,7 +145,10 @@ from fitcv_cp.synonym_policy_io import (
     replace_yaml_top_level_mapping_block,
     synonym_policy_error_reason,
 )
-from fitcv_cp.review_identity import ensure_review_item_id, is_review_resolution_pending
+from fitcv_cp.review_identity import (
+    ensure_review_item_id, hydrate_legacy_review_job_identity, is_review_resolution_pending,
+    map_review_required_reason_code as _map_review_required_reason_code,
+)
 from fitcv_cp.retry_policy import classify_exception_for_retry
 from fitcv_cp.run_artifact_contracts import (
     accepted_cv_artifact_event_v1,
@@ -615,6 +618,7 @@ def _persist_resolution_reanalysis(
 
     records_key = "debug_records" if isinstance(payload.get("debug_records"), list) else "cv_generation_debug_records"
     records = [dict(item) for item in list(payload.get(records_key) or []) if isinstance(item, dict)]
+    hydrate_legacy_review_job_identity(run_id, records)
     normalized_job_url = str(job_url or "").strip()
     changed = False
     for record in records:
@@ -2921,60 +2925,6 @@ def _persist_global_role_family_alias_map(mappings: dict[str, str]) -> None:
     persist_global_synonym_map("role_family", mappings)
 
 
-def _map_review_required_reason_code(record: dict[str, Any]) -> str:
-    explicit_code = str(record.get("review_required_reason_code") or "").strip()
-    from fitcv.pipeline_contracts import ReviewRequiredReasonCode, is_review_required_reason_code
-
-    if is_review_required_reason_code(explicit_code):
-        return explicit_code
-    error = dict(record.get("error") or {})
-    raw_code = str(
-        error.get("diagnostic_code")
-        or error.get("code")
-        or (dict(record.get("diagnostic_registry") or {}).get("primary_code") or "")
-    ).strip().lower().replace("-", "_")
-    facts = error.get("facts") if isinstance(error.get("facts"), dict) else {}
-    typed_map = {
-        "unsupported_requirement_gap": ReviewRequiredReasonCode.UNSUPPORTED_REQUIREMENT_GAP,
-        "provider_timeout": ReviewRequiredReasonCode.TIMEOUT,
-        "timeout": ReviewRequiredReasonCode.TIMEOUT,
-        "provider_error": ReviewRequiredReasonCode.PROVIDER_RESPONSE_UNUSABLE,
-        "provider_response_unusable": ReviewRequiredReasonCode.PROVIDER_RESPONSE_UNUSABLE,
-        "empty_output": ReviewRequiredReasonCode.EMPTY_OUTPUT,
-        "template_violation": ReviewRequiredReasonCode.TEMPLATE_CONTRACT_VIOLATION,
-        "markdown_structure_violation": ReviewRequiredReasonCode.QUALITY_GATE_FAILED,
-        "estimated_length_exceeded": ReviewRequiredReasonCode.QUALITY_GATE_FAILED,
-        "validation_failed": ReviewRequiredReasonCode.VALIDATION_GUARDRAIL_FAILED,
-        "invalid_section_order": ReviewRequiredReasonCode.VALIDATION_GUARDRAIL_FAILED,
-        "unsupported_skill_claim": ReviewRequiredReasonCode.VALIDATION_GUARDRAIL_FAILED,
-        "skill_projection_mismatch": ReviewRequiredReasonCode.VALIDATION_GUARDRAIL_FAILED,
-        "page_fit_failed": ReviewRequiredReasonCode.FINAL_ARTIFACT_ACCEPTANCE_FAILED,
-        "pdf_render_failed": ReviewRequiredReasonCode.FINAL_ARTIFACT_ACCEPTANCE_FAILED,
-        "persistence_failed": ReviewRequiredReasonCode.PERSISTENCE_FAILED,
-        "cv_persistence_failed": ReviewRequiredReasonCode.PERSISTENCE_FAILED,
-    }
-    if raw_code:
-        mapped = typed_map.get(raw_code)
-        if mapped is not None:
-            return mapped.value
-        fact_reason = str(facts.get("review_required_reason_code") or facts.get("reason_code") or "").strip()
-        if is_review_required_reason_code(fact_reason):
-            return fact_reason
-        # Do not let an unknown typed code be reclassified from mutable display text.
-        return ReviewRequiredReasonCode.MANUAL_REVIEW_OTHER.value
-    stage = str(error.get("stage") or "").strip().lower()
-    message = str(error.get("message") or record.get("operator_note") or "").strip().lower()
-    if "unsupported requirements require review" in message:
-        return ReviewRequiredReasonCode.UNSUPPORTED_REQUIREMENT_GAP.value
-    if stage == "markdown_quality_review" or "markdown quality" in message:
-        return ReviewRequiredReasonCode.QUALITY_GATE_FAILED.value
-    if stage == "validation" or "validation failed" in message or "guardrail" in message:
-        return ReviewRequiredReasonCode.VALIDATION_GUARDRAIL_FAILED.value
-    if "insufficient evidence" in message or "evidence coverage" in message:
-        return ReviewRequiredReasonCode.EVIDENCE_COVERAGE_INSUFFICIENT.value
-    if stage in {"provider", "llm"} or "provider" in message or "response unusable" in message:
-        return ReviewRequiredReasonCode.PROVIDER_RESPONSE_UNUSABLE.value
-    return ReviewRequiredReasonCode.MANUAL_REVIEW_OTHER.value
 
 
 def _summary_has_reached_stage(summary: dict[str, Any], stage_id: str) -> bool:
@@ -4408,6 +4358,7 @@ def execute_pipeline_run(
                     item for item in list(summary.get("cv_generation_debug_records") or [])
                     if isinstance(item, dict)
                 ]
+                hydrate_legacy_review_job_identity(run_id, cv_debug_records)
                 _persist_cv_validation_quarantine_records(
                     run_id=run_id,
                     records=cv_debug_records,

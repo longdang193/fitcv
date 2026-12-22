@@ -575,6 +575,8 @@ class ReviewRequiredReasonCode(str, Enum):
     VALIDATION_GUARDRAIL_FAILED = "validation_guardrail_failed"
     EVIDENCE_COVERAGE_INSUFFICIENT = "evidence_coverage_insufficient"
     REVIEW_GATE_MANUAL_REQUIRED = "review_gate_manual_required"
+    BUDGET_EXHAUSTED = "budget_exhausted"
+    VALIDATOR_REVIEW_REQUIRED = "validator_review_required"
 
     MANUAL_REVIEW_OTHER = "manual_review_other"
 
@@ -1023,6 +1025,8 @@ JOB_OUTCOME_SURFACES: Final[dict[str, tuple[str, str]]] = {
 JOB_OUTCOME_REASON_LABELS: Final[dict[str, str]] = {
     "accepted": "Accepted result available",
     "review_gate_manual_required": "Manual review required",
+    "budget_exhausted": "CV revision budget exhausted",
+    "validator_review_required": "Validator requested manual review",
     "reranker_fit_below_threshold": "Reranker fit below threshold",
     "cv_analysis_fit_gate_skipped": "CV analysis skipped by fit policy",
     "post_validation_failed": "Post-generation validation failed",
