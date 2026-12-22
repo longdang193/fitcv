@@ -100,12 +100,6 @@ def test_routine_process_events_and_cv_reuse_lookup_execute_zero_ddl(
         message="Started stage",
     )
     sqlite_store.append_process_event(event)
-    sqlite_store.record_process_event_delivery(
-        event.event_id,
-        "ui",
-        "pending",
-    )
-    sqlite_store.claim_process_event_deliveries(sink="ui", worker_id="worker-1", limit=10)
     reusable = sqlite_store.lookup_reusable_cv_versions(["missing-fingerprint"])
     assert reusable == {}
     sqlite_store.update_run_checkpoint(
@@ -208,7 +202,10 @@ def test_events_endpoint_skips_delivery_and_conflict_row_hydration(
     ]
     for ev in events:
         sqlite_store.append_process_event(ev)
-        sqlite_store.record_process_event_delivery(ev.event_id, "ui", "pending")
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+        conn.execute("CREATE TABLE process_event_deliveries (event_id TEXT, sink TEXT, status TEXT)")
+        conn.executemany("INSERT INTO process_event_deliveries VALUES (?, 'ui', 'pending')", [(ev.event_id,) for ev in events])
+        conn.commit()
 
     journal_dir = sqlite_store._process_event_journal_dir("pipeline", run.run_id)
     conflict_dir = journal_dir / "_conflicts"

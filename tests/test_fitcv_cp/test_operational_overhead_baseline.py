@@ -460,7 +460,7 @@ def test_baseline_schema_and_console_journal_behaviors() -> None:
         message="Persisted event",
         event_id="evt-1",
     )
-    sqlite_store.append_process_event(evt, delivery_sinks=("sse",))
+    sqlite_store.append_process_event(evt)
     journal_dir = sqlite_store._process_event_journal_dir("pipeline", "run-baseline-char")
     journal_dir.mkdir(parents=True, exist_ok=True)
     malformed = journal_dir / "bad.json"
@@ -468,7 +468,7 @@ def test_baseline_schema_and_console_journal_behaviors() -> None:
 
     page = sqlite_store.get_process_events("pipeline", "run-baseline-char", limit=10)
     assert len(page["events"]) == 1
-    assert len(page["deliveries"]) == 1
+    assert page["deliveries"] == []
     assert any(c.reason == "journal_malformed" for c in page["integrity_conflicts"])
 
     malformed.unlink()

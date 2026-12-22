@@ -543,7 +543,6 @@ def test_label_migration_summary_reports_crossings_and_insufficient_evidence() -
 
 
 def test_execute_ranking_stage_supports_top_30_ai_only_order_and_unrestricted_complementary_evidence() -> None:
-    from contextlib import nullcontext
     from unittest.mock import MagicMock, patch
     from fitcv.contracts import validate_stage_6_to_7_handoff
     from fitcv.pipeline import build_ranking_features
@@ -657,8 +656,6 @@ def test_execute_ranking_stage_supports_top_30_ai_only_order_and_unrestricted_co
             final_top_n=30,
             reporter=None,
             pipeline_store=MagicMock(),
-            observe_span=lambda *_a, **_k: nullcontext(),
-            set_span_attributes=lambda _a: None,
             cancellation_check=None,
             cancellation_error_cls=RuntimeError,
             ranking_ai_score_reuse_index={},

@@ -21,68 +21,16 @@ This page is the front-door guide for operators and developers who want to
 understand what the system did, why it did it, and where LLM runtime behavior
 is visible.
 
-## Setup Observability (Quick Start)
+## Local Observability (Quick Start)
 
-Use this section when bootstrapping local/dev observability from zero.
+Start the normal web and worker stack. Open `/admin/runs` and the run detail to inspect progress, console logs and stage artifacts. No external collector or exporter configuration is required.
 
-### 1) Prerequisites
+External telemetry export (including Langfuse and OpenTelemetry) has been removed. Legacy environment variables are ignored; remove the retired variables and collector deployment from your local setup. Old persisted events and delivery history remain readable but are never sent or retried. Local JSON downloads, runtime usage and stage diagnostics are unchanged.
 
-- Running FitCV control plane and worker environment
-- Python environment with project dependencies installed
-- Optional: local OTLP collector endpoint (example: `http://localhost:4318/v1/traces`)
-
-### 2) Set environment variables
-
-Minimum useful baseline:
-
-```powershell
-$env:FITCV_LANGFUSE_ENABLED="true"
-$env:FITCV_LANGFUSE_BASE_URL="http://localhost:3000"
-$env:FITCV_LANGFUSE_RICH_IO_ENABLED="true"
-$env:FITCV_OTEL_ENABLED="true"
-$env:FITCV_OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:4318/v1/traces"
-$env:FITCV_OTEL_SERVICE_NAME="fitcv-control-plane"
-```
-
-If Langfuse/OTel not needed, you may disable with:
-
-```powershell
-$env:FITCV_LANGFUSE_ENABLED="false"
-$env:FITCV_OTEL_ENABLED="false"
-```
-
-### 3) Start stack
-
-Use normal project startup flow (web + worker). After boot, open:
-
-- `/admin/runs`
-- `/admin/runs/{run_id}`
-
-### 4) Validate run and event flow
-
-Run checker script:
+Verify local event flow using:
 
 ```powershell
 python -m pytest tests/test_fitcv_cp/test_reporter.py tests/test_fitcv_cp/test_run_detail_output_availability.py -q
-```
-
-Exit code meaning:
-
-- `0`: healthy
-- `2`: alert
-- `3`: checker runtime/request failure
-
-### 6) Validate effective runtime environment
-
-If status looks wrong, print effective values from process shell:
-
-```powershell
-Write-Host "FITCV_LANGFUSE_ENABLED=$env:FITCV_LANGFUSE_ENABLED"
-Write-Host "FITCV_LANGFUSE_BASE_URL=$env:FITCV_LANGFUSE_BASE_URL"
-Write-Host "FITCV_LANGFUSE_RICH_IO_ENABLED=$env:FITCV_LANGFUSE_RICH_IO_ENABLED"
-Write-Host "FITCV_OTEL_ENABLED=$env:FITCV_OTEL_ENABLED"
-Write-Host "FITCV_OTEL_EXPORTER_OTLP_ENDPOINT=$env:FITCV_OTEL_EXPORTER_OTLP_ENDPOINT"
-Write-Host "FITCV_OTEL_SERVICE_NAME=$env:FITCV_OTEL_SERVICE_NAME"
 ```
 
 ## Typed CV diagnostics
@@ -141,48 +89,7 @@ Both report bounded counts, elapsed time, heartbeat interval, configured concurr
 and effective concurrency at roughly 15-second cadence. Effective concurrency is
 bounded by runnable work: enrich batches or generation-ready CV rows.
 
-## Two-Layer Langfuse Observability Model
-
-Observability uses two complementary layers:
-
-- **Layer 1: run-scoped summary surfaces**
-  - run/root trace context remains operator entrypoint
-  - aggregate summaries such as `pipeline_complete` remain run-level
-  - run-summary surfaces avoid duplicating full item-level raw IO
-- **Layer 2: item-level evaluable observations**
-  - `cv_analysis_item` captures one item observation per candidate-job analysis attempt
-  - `cv_generation_item` captures one item observation per candidate-job generation attempt
-  - item observations are nested under same run trace for lineage continuity
-
-Item observations support both audiences:
-
-- **reviewers/operators**: readable rendered `input`/`output`
-- **automation/filtering**: structured metadata payloads for filters and joins
-
-Bounded payload policy:
-
-- rendered `input` and `output` are capped/redacted through telemetry helpers
-- item observations preserve disposition-aware summaries across success and failure paths
-- raw chain-of-thought, unbounded provider payloads, and oversized blobs are not stored in item observations
-- telemetry degradation must not block primary pipeline execution
-
-Wave 1 verification status:
-
-- focused telemetry and pipeline regression coverage verifies schema, truncation, retry/disposition semantics, and lineage expectations
-- one local Langfuse validation pass has verified that the run trace still shows root/run-summary context while nested `cv_analysis_item` and `cv_generation_item` observations expose reviewer-readable rendered IO under the same trace
-
-## OpenTelemetry Export Runtime
-
-FitCV now supports OpenTelemetry export wiring with safe fallback behavior.
-
-Runtime toggles:
-
-- `FITCV_OTEL_ENABLED` (`true`/`false`)
-- `FITCV_OTEL_EXPORTER_OTLP_ENDPOINT` (OTLP HTTP endpoint)
-- `FITCV_OTEL_SERVICE_NAME` (optional, defaults to `fitcv-control-plane`)
-- `FITCV_LANGFUSE_RICH_IO_ENABLED` (`true`/`false`; local startup scripts default to `true` when unset)
-- `control_plane.observability.emit_model_routing_diagnostics` (runtime routing event toggle)
-- `control_plane.observability.emit_backend_capability_diagnostics` (backend diagnostics event toggle)
+## Local Stage Diagnostics
 
 Shortlist admission diagnostics are persisted per run. The durable ledger keeps
 both admitted and non-admitted rows with the selector strategy, eligibility
@@ -218,58 +125,6 @@ operator override in a promotion-decision artifact. The override changes the
 runtime selector only; it does not change the recorded gate results or close
 the evidence task. The rollback target is `legacy_retrieval_v1` with
 `legacy_production_v1`.
-
-Collector example:
-
-- local collector endpoint: `http://localhost:4318/v1/traces`
-- for remote collectors, set the full OTLP HTTP trace endpoint URL
-
-Fallback behavior:
-
-- if OTel dependencies are unavailable, export is marked degraded
-- if exporter endpoint is missing, export is marked degraded
-- telemetry degradation does not block stage execution or artifact persistence
-- process-event delivery runs at most one process-owned drainer per local app or queue worker process (reused across concurrent runs), remains idle with no polling thread or delivery rows when no external Langfuse sink is configured, and performs bounded shutdown final drain without delaying successful artifact availability
-- stage artifacts remain the evidence source of truth
-
-Operator signal stays event- and artifact-driven. Use persisted events,
-artifacts, and runtime logs for telemetry troubleshooting.
-- `status=degraded`, `degradation_reason=otel_exporter_init_failed`
-  - verify endpoint reachability, protocol path, and collector health
-
-Environment precedence note:
-
-- run-detail health cards reflect the process environment used by the active web/worker processes
-- shell/system env overrides startup-script defaults
-- startup scripts currently default `FITCV_LANGFUSE_RICH_IO_ENABLED=true` for local/dev observability unless explicitly overridden
-- if Langfuse/OTel status looks unexpected, see **Setup Observability (Quick Start) -> 6) Validate effective runtime environment**
-
-
-
-Langfuse export consumption lanes:
-
-- raw export: keep full fidelity for forensics
-- analysis-ready export: filter to rows with meaningful `input` or `output`, plus `:rich_io` rows
-  (including exports where `input`/`output` are stringified JSON objects)
-- reviewer-first Wave 1 item observations should surface sectioned markdown/text in Langfuse `input`/`output`, while metadata keeps structured backing payloads for filters and joins
-
-Public-repo note: export filtering is intentionally left as a local workflow (use any JSONL tooling) so the public mirror stays minimal.
-
-Pipeline summary quality block:
-
-- `pipeline_complete` rich output now includes `quality_summary` with:
-  - acceptance/review/failure distribution and rates
-  - analysis-to-generation conversion
-  - retry counts
-
-Langfuse latency semantics:
-
-- UI `Latency` is derived from observation/span timing (`start_time` -> `end_time`).
-- `:rich_io` payload field `output.latency_ms` is a custom diagnostic metric and is not
-  automatically used by Langfuse UI latency unless a timed observation exists.
-- Control-plane rich IO ingestion now emits an `observation-create` span for
-  high-value events when `latency_ms > 0`, so UI latency and payload latency can
-  agree for those rows.
 
 ### Control-Plane Structured Diagnostics
 

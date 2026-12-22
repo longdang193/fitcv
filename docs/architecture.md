@@ -425,7 +425,7 @@ legacy routes may delegate to shared owners but may not create divergent truth.
 
 - queue orchestration is supported by default with persisted run/orchestration bindings
 - structured run events and stage artifacts back operator inspection flows
-- process-event telemetry delivery uses one process-owned drainer (`acquire_process_event_delivery_loop` / `release_process_event_delivery_loop` in `src/fitcv_cp/reporter.py`) shared across the local app lifespan (`src/fitcv_cp/main.py`) or queue worker (`run_simple_worker` in `src/fitcv_cp/queue.py` / `src/fitcv_cp/worker_job.py`), preventing duplicate polling loops across concurrent runs; when no external telemetry sink is configured (`FITCV_LANGFUSE_RICH_IO_ENABLED`, credentials, and `FITCV_LANGFUSE_BASE_URL`, with `FITCV_LANGFUSE_ENABLED` not falsy), no polling drainer is started and `PipelineReporter.emit()` skips enqueueing `process_event_deliveries`, while configured sinks retain durable SQLite retry claims and bounded shutdown final drain without delaying run artifacts
+- Process events are persisted locally in SQLite (with the existing journal fallback) and are the source for the run console and diagnostic downloads. No external trace exporter or delivery worker is configured.
 - stage-transition artifacts use pipeline schema `stage_transition_artifacts_v8`; checkpoint schema remains v1 with centralized legacy ranking adaptation
 - operator-facing exports are primary inspection evidence surfaces
 - CV analysis and generation share the `stage_execution_trace` family; `cv-generation-trace.json` is canonical, while the legacy trace route remains read-only compatibility

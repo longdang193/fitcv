@@ -22,8 +22,9 @@ import hashlib
 import json
 from copy import deepcopy
 from types import SimpleNamespace
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
+from fitcv.trace_context import local_trace_scope
 from fitcv.candidate import flatten_rankable_skills
 from fitcv.fit_factors import build_candidate_fit_context
 from fitcv.config import (
@@ -436,7 +437,6 @@ def _execute_requirement_aware_shortlist_stage(
     config: dict[str, Any],
     reporter: Any | None,
     pipeline_store: Any,
-    set_span_attributes: Callable[[dict[str, Any]], None],
     cancellation_check: Callable[[], bool] | None = None,
     cancellation_error_cls: type[Exception] = RuntimeError,
     persist: bool = True,
@@ -940,7 +940,6 @@ def _execute_requirement_aware_shortlist_stage(
     }
     if reporter is not None:
         reporter.emit("layer3_shortlist", "info", f"Requirement-aware shortlist: {len(admitted)} admitted")  # type: ignore[union-attr]
-    set_span_attributes({"passed_jobs": len(passed_jobs), "shortlist_jobs": len(admitted), "evaluation_pool_jobs": len(rows)})
     return admitted, "", {}, {}
 
 def execute_normalize_stage(
@@ -951,14 +950,12 @@ def execute_normalize_stage(
     pipeline_store: Any,
     config: dict[str, Any],
     reporter: Any | None,
-    observe_span: Callable[..., Any],
-    set_span_attributes: Callable[[dict[str, Any]], None],
     parse_jobs_file: Callable[[str], list[dict[str, Any]]],
     normalize_batch: Callable[[list[dict[str, Any]]], list[dict[str, Any]]],
     normalize_batch_with_exclusions: Callable[[list[dict[str, Any]]], tuple[Any, list[dict[str, Any]]]],
     prepare_raw_rows: Callable[[list[dict[str, Any]]], list[dict[str, Any]]],
 ) -> None:
-    with observe_span("pipeline.normalize", attributes={"run_id": run_id}):
+    with local_trace_scope("pipeline.normalize", run_id=run_id):
         raw_jobs = parse_jobs_file(jobs_path)
         normalized = normalize_batch(raw_jobs)
         _normalized_with_exclusions, deduplicated_jobs = normalize_batch_with_exclusions(raw_jobs)
@@ -974,13 +971,6 @@ def execute_normalize_stage(
         state["raw_jobs"] = raw_jobs
         state["normalized"] = normalized
         state["deduplicated_jobs"] = deduplicated_jobs
-        set_span_attributes(
-            {
-                "input_jobs": len(raw_jobs),
-                "normalized_jobs": len(normalized),
-                "deduplicated_jobs": len(deduplicated_jobs),
-            }
-        )
 
 
 def execute_enrich_stage(
@@ -990,8 +980,6 @@ def execute_enrich_stage(
     config: dict[str, Any],
     reporter: Any | None,
     pipeline_store: Any,
-    observe_span: Callable[..., Any],
-    set_span_attributes: Callable[[dict[str, Any]], None],
     cancellation_check: Callable[[], bool] | None,
     cancellation_error_cls: type[Exception],
     enrich_jobs_with_reuse: Callable[..., tuple[list[dict[str, Any]], list[dict[str, Any]]]],
@@ -1001,7 +989,7 @@ def execute_enrich_stage(
 ) -> None:
     normalized = list(state["normalized"])
     raw_jobs = list(state["raw_jobs"])
-    with observe_span("pipeline.enrich", attributes={"run_id": run_id}):
+    with local_trace_scope("pipeline.enrich", run_id=run_id):
         raw_global = config.get("global_job_filters", {})
         global_settings = (
             {f"global_job_filters.{k}": v for k, v in raw_global.items()}
@@ -1049,15 +1037,6 @@ def execute_enrich_stage(
             )
         state["pre_filter_rejected_jobs"] = pre_filter_rejected_jobs
         state["enriched"] = enriched
-        set_span_attributes(
-            {
-                "normalized_jobs": len(normalized),
-                "pre_filter_rejected": len(pre_filter_rejected_jobs),
-                "enriched_jobs": len(enriched),
-                "fresh_enriched": fresh_count,
-                "reused_enriched": reused_count,
-            }
-        )
 
 
 def merge_passed_filter_records(
@@ -1156,8 +1135,6 @@ def execute_rule_filter_stage(
     config: dict[str, Any],
     reporter: Any | None,
     pipeline_store: Any,
-    observe_span: Callable[..., Any],
-    set_span_attributes: Callable[[dict[str, Any]], None],
     load_profile_json_text: Callable[[str], dict[str, Any]],
     load_profile_yaml: Callable[[str], dict[str, Any]],
     flatten_skills: Callable[[dict[str, Any]], list[str]],
@@ -1165,7 +1142,7 @@ def execute_rule_filter_stage(
 ) -> tuple[dict[str, Any], list[str]]:
     pre_filter_rejected_jobs = list(state["pre_filter_rejected_jobs"])
     enriched = list(state["enriched"])
-    with observe_span("pipeline.rule_filter", attributes={"run_id": run_id}):
+    with local_trace_scope("pipeline.rule_filter", run_id=run_id):
         runtime_profile_json: str | None = (
             config.get("runtime_inputs", {}).get("candidate_profile_json")
         )
@@ -1211,14 +1188,6 @@ def execute_rule_filter_stage(
             passed_jobs,
             candidate_filter_rejected_jobs,
         )
-        set_span_attributes(
-            {
-                "candidate_skills": len(candidate_skill_names),
-                "passed_jobs": len(passed_jobs),
-                "candidate_filter_rejected": len(candidate_filter_rejected_jobs),
-                "recall_safe_evaluation_pool": len(state["recall_safe_evaluation_pool"]),
-            }
-        )
     return profile, candidate_skill_names
 
 
@@ -1232,8 +1201,6 @@ def execute_shortlist_stage(
     vector_top_n: int,
     reporter: Any | None,
     pipeline_store: Any,
-    observe_span: Callable[..., Any],
-    set_span_attributes: Callable[[dict[str, Any]], None],
     run_vector_search: Callable[..., Any],
     materialize_scoring_shortlist: Callable[[list[dict[str, Any]], list[dict[str, Any]]], list[dict[str, Any]]],
     unique_job_urls: Callable[[list[dict[str, Any]]], list[str]],
@@ -1244,7 +1211,7 @@ def execute_shortlist_stage(
 ) -> tuple[list[dict[str, Any]], str, dict[str, Any], dict[str, Any]]:
     evaluation_pool = list(state.get("recall_safe_evaluation_pool") or passed_jobs)
     if resolve_shortlist_strategy(config) == "core_pareto_evidence_v1":
-        with observe_span("pipeline.shortlist", attributes={"run_id": run_id, "strategy": "core_pareto_evidence_v1"}):
+        with local_trace_scope("pipeline.shortlist", run_id=run_id):
             with requirement_shortlist_progress(reporter, config, evaluation_pool) as progress:
                 result = _execute_requirement_aware_shortlist_stage(
                     run_id=run_id,
@@ -1254,7 +1221,6 @@ def execute_shortlist_stage(
                     config=config,
                     reporter=reporter,
                     pipeline_store=pipeline_store,
-                    set_span_attributes=set_span_attributes,
                     reassess_fn=reassess_fn,
                     max_attempts=max_attempts,
                     capacity=capacity,
@@ -1262,7 +1228,7 @@ def execute_shortlist_stage(
                 )
             pipeline_store.store_shortlist(result[0], config)
             return result
-    with observe_span("pipeline.shortlist", attributes={"run_id": run_id, "vector_top_n": vector_top_n}):
+    with local_trace_scope("pipeline.shortlist", run_id=run_id):
         effective_strategy = resolve_retrieval_strategy(config)
         raw_shortlist_result = run_tracked_vector_shortlist(
             profile, passed_jobs, config, strategy=effective_strategy, top_n=vector_top_n,
@@ -1301,7 +1267,6 @@ def execute_shortlist_stage(
                 config={"pipeline": {**dict(config.get("pipeline") or {}), "shortlist_strategy": "core_pareto_evidence_v1"}},
                 reporter=None,
                 pipeline_store=SimpleNamespace(store_shortlist=lambda rows, config: None),
-                set_span_attributes=lambda attributes: None,
                 persist=False,
             )
             shadow_manifest = dict(shadow_state.get("shortlist_admission_manifest") or {})
@@ -1460,14 +1425,6 @@ def execute_shortlist_stage(
         state["shortlist_diagnostics"] = shortlist_diagnostics
         state["_shortlist_audit_rows"] = audit_rows
         state["candidate_query_debug"] = candidate_query_debug
-        set_span_attributes(
-            {
-                "passed_jobs": len(passed_jobs),
-                "raw_shortlist_hits": len(raw_shortlist_urls),
-                "shortlist_jobs": len(shortlist),
-                "shortlist_audit_rows": len(audit_rows),
-            }
-        )
     return raw_shortlist, candidate_summary, candidate_query_components, candidate_query_debug
 
 
@@ -1527,8 +1484,6 @@ def execute_ranking_stage(
     final_top_n: int,
     reporter: Any | None,
     pipeline_store: Any,
-    observe_span: Callable[..., Any],
-    set_span_attributes: Callable[[dict[str, Any]], None],
     cancellation_check: Callable[[], bool] | None,
     cancellation_error_cls: type[Exception],
     ranking_ai_score_reuse_index: Mapping[str, dict[str, Any]],
@@ -1549,7 +1504,7 @@ def execute_ranking_stage(
             raise cancellation_error_cls(message)
 
     check_cancelled()
-    with observe_span("pipeline.ai_score", attributes={"run_id": run_id}):
+    with local_trace_scope("pipeline.ai_score", run_id=run_id):
         try:
             resolved_route = (
                 resolve_llm_routing_callback or resolve_llm_routing
@@ -1820,16 +1775,8 @@ def execute_ranking_stage(
         if reporter is not None:
             counts = ranking_score_result_counts(ai_scores)
             reporter.emit("layer3_ai_score", "info", f"AI scoring finished: {counts['ai_score_valid_count']}/{len(ai_scores)} valid scores")  # type: ignore[union-attr]
-        set_span_attributes(
-            {
-                "ai_score_candidates": len(ai_score_candidates),
-                "ai_scores": len(ai_scores),
-                "fresh_ai_scores": fresh_ai_count,
-                "reused_ai_scores": reused_ai_count,
-            }
-        )
 
-    with observe_span("pipeline.ranking", attributes={"run_id": run_id, "final_top_n": final_top_n}):
+    with local_trace_scope("pipeline.ranking", run_id=run_id):
         check_cancelled()
         # Positions are meaningful only for this feature join. Do not write
         # them into score rows or reinterpret them as durable job identities.
@@ -1867,12 +1814,6 @@ def execute_ranking_stage(
         state["ranking_inputs"] = ranking_inputs
         state["ranking_input_diagnostics_by_identity"] = ranking_input_diagnostics_by_identity
         state["ranked"] = ranked
-        set_span_attributes(
-            {
-                "ranking_inputs": len(ranking_inputs),
-                "ranked_jobs": len(ranked),
-            }
-        )
     return ai_scores, ranking_inputs
 
 

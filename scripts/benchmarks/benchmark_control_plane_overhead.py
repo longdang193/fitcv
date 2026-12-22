@@ -512,8 +512,11 @@ def _seed_storage_db(
                 event_id=event_id,
                 recorded_at=recorded_dt,
             )
-            sinks = ("sse",) if idx < console_delivery_count else ()
-            sqlite_store._insert_process_event(conn, ev, delivery_sinks=sinks)
+            sqlite_store._insert_process_event(conn, ev)
+            if idx < console_delivery_count:
+                # Simulate historical delivery records without any runtime exporter.
+                conn.execute("CREATE TABLE IF NOT EXISTS process_event_deliveries (event_id TEXT, sink TEXT, status TEXT)")
+                conn.execute("INSERT INTO process_event_deliveries VALUES (?, 'legacy', 'pending')", (event_id,))
         for c_idx in range(console_conflict_count):
             recorded = (base_time + datetime.timedelta(seconds=c_idx)).isoformat()
             conn.execute(

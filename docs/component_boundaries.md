@@ -15,7 +15,7 @@ This document defines component ownership and dependency direction for current F
 ## Source Of Truth Per Concern
 
 - flow = orchestrator
-- traces = OTel-compatible IDs and telemetry transport
+- traces = local correlation IDs for persisted events and artifacts
 - decisions = policy layer
 - evidence = stage artifacts
 - operations = control plane UI/API

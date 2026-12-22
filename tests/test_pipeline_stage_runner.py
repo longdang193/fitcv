@@ -5,7 +5,6 @@ from fitcv import pipeline_stage_runner
 
 
 def test_ranking_preparation_checks_cancellation_between_jobs(monkeypatch) -> None:
-    from contextlib import nullcontext
 
     calls = 0
 
@@ -25,8 +24,6 @@ def test_ranking_preparation_checks_cancellation_between_jobs(monkeypatch) -> No
             final_top_n=1,
             reporter=None,
             pipeline_store=None,
-            observe_span=lambda *args, **kwargs: nullcontext(),
-            set_span_attributes=lambda attributes: None,
             cancellation_check=cancellation_check,
             cancellation_error_cls=RuntimeError,
             ranking_ai_score_reuse_index={},
@@ -45,7 +42,6 @@ def test_ranking_preparation_checks_cancellation_between_jobs(monkeypatch) -> No
 
 
 def test_ranking_stage_does_not_apply_a_fixed_evidence_count_limit(monkeypatch) -> None:
-    from contextlib import nullcontext
 
     observed: dict = {}
 
@@ -69,8 +65,6 @@ def test_ranking_stage_does_not_apply_a_fixed_evidence_count_limit(monkeypatch) 
             final_top_n=1,
             reporter=None,
             pipeline_store=None,
-            observe_span=lambda *args, **kwargs: nullcontext(),
-            set_span_attributes=lambda attributes: None,
             cancellation_check=lambda: False,
             cancellation_error_cls=RuntimeError,
             ranking_ai_score_reuse_index={},
@@ -158,7 +152,6 @@ def test_requirement_aware_shortlist_does_not_use_vector_shortlist_store(monkeyp
         },
         reporter=None,
         pipeline_store=Store(),
-        set_span_attributes=lambda attributes: None,
     )
 
     assert admitted
@@ -193,7 +186,6 @@ def test_requirement_aware_retrieval_passes_and_honors_run_cancellation(monkeypa
             config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}},
             reporter=None,
             pipeline_store=type("Store", (), {"store_shortlist_admission_ledger": lambda *args: None})(),
-            set_span_attributes=lambda attributes: None,
             cancellation_check=cancellation_check,
             cancellation_error_cls=RuntimeError,
         )
@@ -249,7 +241,6 @@ def test_requirement_aware_shortlist_assesses_full_pool_before_compact_selection
             "store_shortlist": lambda self, rows, config: None,
             "store_shortlist_admission_ledger": lambda self, rows, diagnostics, run_id, config: None,
         })(),
-        set_span_attributes=lambda attributes: None,
     )
 
     assert calls == [3]
@@ -284,7 +275,6 @@ def test_requirement_aware_shortlist_shares_semantic_runtime_state_across_jobs(m
         config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}},
         reporter=None,
         pipeline_store=object(),
-        set_span_attributes=lambda _attributes: None,
         persist=False,
     )
 
@@ -369,7 +359,6 @@ def test_requirement_aware_shortlist_consumes_verified_responsibility_support(mo
                 "store_shortlist_admission_ledger": lambda self, rows, diagnostics, run_id, config: None,
             },
         )(),
-        set_span_attributes=lambda attributes: None,
     )
 
     coverage = admitted[0]["coverage"]
@@ -427,7 +416,6 @@ def test_requirement_aware_shortlist_display_selection_does_not_change_assessmen
                 "store_shortlist": lambda self, rows, config: None,
                 "store_shortlist_admission_ledger": lambda self, rows, diagnostics, run_id, config: None,
             })(),
-            set_span_attributes=lambda attributes: None,
         )
         return admitted[0], state["shortlist_diagnostics"]
 
@@ -512,7 +500,6 @@ def _stage5_store():
 
 
 def test_rejected_stale_coverage_fields_are_shadowed_and_recomputed_preserving_history(monkeypatch) -> None:
-    from contextlib import nullcontext
     from fitcv.contracts import build_coverage_fingerprints
 
     monkeypatch.setattr(
@@ -632,8 +619,6 @@ def test_rejected_stale_coverage_fields_are_shadowed_and_recomputed_preserving_h
         vector_top_n=50,
         reporter=None,
         pipeline_store=_stage5_store(),
-        observe_span=lambda *args, **kwargs: nullcontext(),
-        set_span_attributes=lambda attributes: None,
         run_vector_search=lambda *args, **kwargs: {},
         materialize_scoring_shortlist=lambda rows, jobs: rows,
         unique_job_urls=lambda rows: [],
@@ -719,7 +704,6 @@ def test_valid_current_fingerprints_and_complete_coverage_remain_reusable(monkey
         config=config,
         reporter=None,
         pipeline_store=_stage5_store(),
-        set_span_attributes=lambda attributes: None,
     )
 
     assert len(admitted) == 1
@@ -742,7 +726,6 @@ def test_valid_current_fingerprints_and_complete_coverage_remain_reusable(monkey
         config=config,
         reporter=None,
         pipeline_store=_stage5_store(),
-        set_span_attributes=lambda attributes: None,
     )
     assert refreshed == ["risk_and_compliance"]
     assert reusable_job["job_url"] in state["shortlist_diagnostics"]["coverage_reuse_rejections"]
@@ -811,7 +794,6 @@ def test_degraded_coverage_is_reassessed_on_later_run(monkeypatch) -> None:
         config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}},
         reporter=None,
         pipeline_store=_stage5_store(),
-        set_span_attributes=lambda _attrs: None,
     )
 
     assert calls == 1
@@ -885,7 +867,6 @@ def test_unchanged_deterministic_lexical_coverage_is_reused(monkeypatch) -> None
         config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}},
         reporter=None,
         pipeline_store=_stage5_store(),
-        set_span_attributes=lambda _attributes: None,
     )
     assert job_url not in state["shortlist_diagnostics"]["coverage_reuse_rejections"]
 
@@ -927,7 +908,6 @@ def test_unresolved_requirement_does_not_repeat_unchanged_retrieval(monkeypatch)
         config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}},
         reporter=None,
         pipeline_store=_stage5_store(),
-        set_span_attributes=lambda _attributes: None,
         max_attempts=3,
     )
     assert calls == 1
@@ -1043,7 +1023,6 @@ def test_pre_migration_coverage_snapshot_without_retrieval_identity_is_recompute
         config=current_config,
         reporter=None,
         pipeline_store=_stage5_store(),
-        set_span_attributes=lambda attributes: None,
     )
 
     assert len(admitted) == 1
@@ -1140,7 +1119,6 @@ def test_current_fingerprint_does_not_reuse_coverage_missing_a_current_occurrenc
         config=config,
         reporter=None,
         pipeline_store=_stage5_store(),
-        set_span_attributes=lambda _attributes: None,
     )
 
     assert retrieval_calls == [3]
@@ -1149,7 +1127,6 @@ def test_current_fingerprint_does_not_reuse_coverage_missing_a_current_occurrenc
 
 
 def test_active_shortlist_runner_bounded_reassessment_resolves_before_capacity(monkeypatch) -> None:
-    from contextlib import nullcontext
 
     monkeypatch.setattr(
         pipeline_stage_runner,
@@ -1210,8 +1187,6 @@ def test_active_shortlist_runner_bounded_reassessment_resolves_before_capacity(m
         vector_top_n=50,
         reporter=None,
         pipeline_store=_stage5_store(),
-        observe_span=lambda *args, **kwargs: nullcontext(),
-        set_span_attributes=lambda attributes: None,
         run_vector_search=lambda *args, **kwargs: {},
         materialize_scoring_shortlist=lambda rows, jobs: rows,
         unique_job_urls=lambda rows: [],
@@ -1267,7 +1242,6 @@ def test_active_shortlist_runner_exhausted_and_structural_failures_remain_u(monk
         config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}},
         reporter=None,
         pipeline_store=_stage5_store(),
-        set_span_attributes=lambda attributes: None,
         reassess_fn=failing_reassess,
         max_attempts=2,
     )
@@ -1295,7 +1269,6 @@ def test_active_shortlist_runner_exhausted_and_structural_failures_remain_u(monk
         config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}},
         reporter=None,
         pipeline_store=_stage5_store(),
-        set_span_attributes=lambda attributes: None,
         reassess_fn=None,
     )
     assert retrieval_calls == [
@@ -1363,7 +1336,6 @@ def test_production_shortlist_retries_transient_failure_without_expanding_presen
         config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}},
         reporter=None,
         pipeline_store=_stage5_store(),
-        set_span_attributes=lambda _attributes: None,
     )
 
     assert retrieval_top_ks == [3, 3]
@@ -1408,7 +1380,6 @@ def test_transient_retry_preserves_verified_responsibility_support(monkeypatch) 
         config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}},
         reporter=None,
         pipeline_store=_stage5_store(),
-        set_span_attributes=lambda _attributes: None,
     )
 
     retry_calls = 0
@@ -1429,7 +1400,6 @@ def test_transient_retry_preserves_verified_responsibility_support(monkeypatch) 
         config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}},
         reporter=None,
         pipeline_store=_stage5_store(),
-        set_span_attributes=lambda _attributes: None,
     )
 
     first_coverage = first_pass[0]["coverage"]
@@ -1490,7 +1460,7 @@ def test_requirement_aware_shortlist_uses_configured_admission_capacity(monkeypa
         profile={},
         passed_jobs=[{"job_url": f"https://example.test/{index}"} for index in range(52)],
         config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1", "vector_search_top_n": configured_cap}},
-        reporter=None, pipeline_store=object(), set_span_attributes=lambda _attributes: None, persist=False,
+        reporter=None, pipeline_store=object(), persist=False,
     )
     assert len(admitted) == configured_cap
     assert state["shortlist_diagnostics"]["admission_capacity"] == configured_cap
@@ -1514,7 +1484,7 @@ def test_shortlist_confidence_uses_original_raw_layout_after_normalization(monke
     admitted, *_ = pipeline_stage_runner._execute_requirement_aware_shortlist_stage(
         run_id="raw-shortlist-context", state=state, profile={"skills": ["SQL"]},
         passed_jobs=[normalized], config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}},
-        reporter=None, pipeline_store=object(), set_span_attributes=lambda _attributes: None, persist=False,
+        reporter=None, pipeline_store=object(), persist=False,
     )
     assert admitted[0]["shortlist_uncertainty_reasons"] == ["raw_required_bullet_not_represented"]
     assert [clause["source_wording"] for clause in admitted[0]["coverage"]["states"]] == ["SQL"]
@@ -1555,7 +1525,6 @@ def test_requirement_aware_cancellation_in_reassessment_does_not_publish(monkeyp
             config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}},
             reporter=None,
             pipeline_store=type("Store", (), {"store_shortlist_admission_ledger": lambda *args: writes.append(args)})(),
-            set_span_attributes=lambda attributes: None,
             cancellation_check=lambda: cancelled,
         )
 
@@ -1604,7 +1573,6 @@ def test_stage_shortlist_assesses_group_duration_against_attributable_fragments(
         config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}},
         reporter=None,
         pipeline_store=object(),
-        set_span_attributes=lambda attributes: None,
     )
     parent = admitted[0]["coverage"]["states"][0]
     assert parent["occurrence_id"] == "SQL or Python"
@@ -1643,7 +1611,7 @@ def test_stage_shortlist_combines_parts_from_distinct_attributable_records(monke
     admitted, *_ = pipeline_stage_runner._execute_requirement_aware_shortlist_stage(
         run_id="run-group-parts", state={}, profile={"revision": "profile"},
         passed_jobs=[job], config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}},
-        reporter=None, pipeline_store=object(), set_span_attributes=lambda attributes: None,
+        reporter=None, pipeline_store=object(),
     )
     parent = admitted[0]["coverage"]["states"][0]
     assert parent["state"] == "S"
@@ -1697,7 +1665,7 @@ def test_stage_shortlist_combines_parts_across_qualified_and_leaves_only(
     admitted, *_ = pipeline_stage_runner._execute_requirement_aware_shortlist_stage(
         run_id="run-parts-branches", state={}, profile={"revision": "profile"},
         passed_jobs=[job], config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}},
-        reporter=None, pipeline_store=object(), set_span_attributes=lambda attributes: None,
+        reporter=None, pipeline_store=object(),
     )
     coverage = admitted[0]["coverage"]
     assert coverage["states"][0]["state"] == expected
@@ -1722,7 +1690,6 @@ def test_shortlist_prepares_assessment_policy_once_per_batch(monkeypatch):
         config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}},
         reporter=None,
         pipeline_store=_stage5_store(),
-        set_span_attributes=lambda _attrs: None,
     )
     assert state["shortlist_diagnostics"]["evaluation_pool_size"] == 3
     assert policy_calls == [1]
@@ -1785,7 +1752,6 @@ def test_shortlist_refreshes_coverage_when_explicit_semantic_maps_change(monkeyp
         pipeline_stage_runner._execute_requirement_aware_shortlist_stage(
             run_id="policy-reuse", state=state, profile=profile, passed_jobs=[job],
             config=settings, reporter=None, pipeline_store=_stage5_store(),
-            set_span_attributes=lambda _attrs: None,
         )
         return state["shortlist_diagnostics"]["coverage_reuse_rejections"]
 

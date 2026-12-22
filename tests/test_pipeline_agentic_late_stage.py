@@ -18,7 +18,6 @@ import json
 import pytest
 import threading
 import time
-from contextlib import nullcontext
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -1726,8 +1725,6 @@ def test_execute_ranking_stage_preserves_empty_evidence_ranking_input() -> None:
             final_top_n=1,
             reporter=None,
             pipeline_store=MagicMock(),
-            observe_span=lambda *_args, **_kwargs: nullcontext(),
-            set_span_attributes=lambda _attrs: None,
             cancellation_check=None,
             cancellation_error_cls=RuntimeError,
             ranking_ai_score_reuse_index={},
@@ -1838,8 +1835,6 @@ def test_execute_ranking_stage_prepares_many_large_evidence_requests_without_pro
             final_top_n=5,
             reporter=None,
             pipeline_store=MagicMock(),
-            observe_span=lambda *_args, **_kwargs: nullcontext(),
-            set_span_attributes=lambda _attrs: None,
             cancellation_check=None,
             cancellation_error_cls=RuntimeError,
             ranking_ai_score_reuse_index={},

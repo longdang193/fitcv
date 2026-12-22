@@ -54,16 +54,11 @@ def resolve_data_plane_contract(config: dict[str, Any] | None = None) -> DataPla
         or block.get("artifact_backend")
         or "sqlite_json"
     ).strip().lower() or "sqlite_json"
-    telemetry_backend = str(
-        os.environ.get("FITCV_TELEMETRY_BACKEND")
-        or block.get("telemetry_backend")
-        or "otel_json"
-    ).strip().lower() or "otel_json"
     return DataPlaneContract(
         runtime_mode=runtime_mode,
         state_backend=state_backend,
         artifact_backend=artifact_backend,
-        telemetry_backend=telemetry_backend,
+        telemetry_backend="sqlite_process_events",
     )
 
 

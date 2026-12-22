@@ -100,10 +100,6 @@ def _configure_source_build(
         lambda: candidate_profile_path,
         raising=False,
     )
-    monkeypatch.setattr(
-        "fitcv_cp.reporter.retry_pending_process_event_deliveries",
-        lambda *, limit: 0,
-    )
 
 
 def _reload_main_module(monkeypatch: pytest.MonkeyPatch) -> Any:
@@ -150,68 +146,8 @@ def test_build_app_uses_sqlite_runtime_without_remote_client(monkeypatch: pytest
     assert callable(captured["lifespan"])
 
 
-def test_build_app_lifespan_owns_delivery_loop_shutdown(monkeypatch: pytest.MonkeyPatch) -> None:
-    module = _reload_main_module(monkeypatch)
-    calls: list[object] = []
-
-    class FakeDeliveryLoop:
-        def __init__(self, *, limit: int) -> None:
-            calls.append(("init", limit))
-
-        def start(self) -> None:
-            calls.append("start")
-
-        def stop(self, *, final_drain: bool, shutdown_deadline: float) -> None:
-            calls.append(("stop", final_drain, shutdown_deadline))
-
-    application = SimpleNamespace(state=SimpleNamespace())
-    captured: dict[str, Any] = {}
-
-    def fake_create_app(**kwargs: Any) -> Any:
-        captured.update(kwargs)
-        return application
-
-    monkeypatch.setattr("fitcv_cp.reporter.ProcessEventDeliveryLoop", FakeDeliveryLoop)
-    monkeypatch.setattr("fitcv.llm_runtime.close_ranking_transport_pool", lambda: calls.append("close"))
-    monkeypatch.setattr(
-        module,
-        "startup_control_plane_database",
-        lambda database, profile: calls.append(("startup", database, profile)),
-    )
-    monkeypatch.setattr(
-        "fitcv_cp.reconciler.reconcile_abandoned_attempts",
-        lambda store: calls.append(("reconcile", store)),
-    )
-    monkeypatch.setattr(module, "create_app", fake_create_app)
-
-    assert module.build_app() is application
-    assert calls == [("init", 20)]
-
-    async def exercise_lifespan() -> None:
-        application.state.run_store = object()
-        async with captured["lifespan"](application):
-            assert calls[0] == ("init", 20)
-            assert calls[1][0] == "startup"
-            assert calls[2] == ("reconcile", application.state.run_store)
-            assert calls[3] == "start"
-
-    asyncio.run(exercise_lifespan())
-    assert calls[4][0:2] == ("stop", True)
-    assert calls[5] == "close"
 
 
-def test_build_app_does_not_retry_pending_process_event_deliveries_synchronously(monkeypatch: pytest.MonkeyPatch) -> None:
-    module = _reload_main_module(monkeypatch)
-    calls: list[int] = []
-
-    monkeypatch.setattr(
-        "fitcv_cp.reporter.retry_pending_process_event_deliveries",
-        lambda *, limit: calls.append(limit) or 0,
-    )
-    monkeypatch.setattr(module, "create_app", lambda **_kwargs: "ok")
-
-    assert module.build_app() == "ok"
-    assert calls == []
 
 
 def test_build_app_always_uses_sqlite_runtime(
@@ -495,41 +431,19 @@ def test_local_build_app_applies_packaged_integration_migration(
     assert calls == ["activate", "startup", "migrate:True"]
 
 
-def test_build_app_lifespan_shares_single_drainer_and_skips_thread_when_sink_disabled(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from fitcv_cp import reporter
 
-    for key in (
-        "FITCV_LANGFUSE_ENABLED",
-        "FITCV_LANGFUSE_RICH_IO_ENABLED",
-        "FITCV_LANGFUSE_PROJECT_PUBLIC_KEY",
-        "FITCV_LANGFUSE_PROJECT_SECRET_KEY",
-        "FITCV_LANGFUSE_BASE_URL",
-    ):
-        monkeypatch.delenv(key, raising=False)
-    reporter._reset_process_delivery_state_after_fork()
 
+def test_build_app_lifespan_only_owns_local_resources(monkeypatch: pytest.MonkeyPatch) -> None:
     module = _reload_main_module(monkeypatch)
-    database_path = tmp_path / "shared-drainer.sqlite3"
-    candidate_profile_path = tmp_path / "candidate_profile.yaml"
-    _candidate_profile(candidate_profile_path)
-    _configure_source_build(module, monkeypatch, database_path, candidate_profile_path)
+    calls: list[str] = []
     application, captured = _capture_app_lifespan(module, monkeypatch)
-
+    application.state.run_store = object()
+    monkeypatch.setattr(module, "startup_control_plane_database", lambda *a: calls.append("startup"))
+    monkeypatch.setattr("fitcv_cp.reconciler.reconcile_abandoned_attempts", lambda *a: calls.append("reconcile"))
+    monkeypatch.setattr("fitcv.llm_runtime.close_ranking_transport_pool", lambda: calls.append("close"))
+    monkeypatch.setenv("FITCV_OTEL_ENABLED", "true")
+    monkeypatch.setenv("FITCV_LANGFUSE_RICH_IO_ENABLED", "true")
     assert module.build_app() is application
-    owned_loop = application.state.process_event_delivery_loop
-
-    async def exercise_idle_lifespan() -> None:
-        async with captured["lifespan"](application):
-            assert owned_loop.is_running is False
-            assert reporter.get_active_process_event_delivery_loop() is owned_loop
-            inline_lease = reporter.acquire_process_event_delivery_loop(limit=20)
-            assert inline_lease is not None
-            assert inline_lease.loop is owned_loop
-            reporter.release_process_event_delivery_loop(inline_lease, final_drain=True)
-            assert reporter.get_active_process_event_delivery_loop() is owned_loop
-
-    asyncio.run(exercise_idle_lifespan())
-    assert reporter.get_active_process_event_delivery_loop() is None
-    reporter._reset_process_delivery_state_after_fork()
+    _start_app_lifespan(application, captured)
+    assert calls == ["startup", "reconcile", "close"]
+    assert not hasattr(application.state, "process_event_delivery_loop")

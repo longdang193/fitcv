@@ -259,24 +259,10 @@ from fitcv.tracker import (
     store_cv_version,
 )
 from fitcv.validator import AnalysisGroundingPayload
-from fitcv.telemetry import (
-    bound_langfuse_excerpt,
-    bound_langfuse_issue_list,
-    bound_langfuse_list,
-    bound_langfuse_markdown,
-    build_langfuse_item_observation_attributes,
-    build_trace_context,
-    observe_span,
-    render_langfuse_labeled_list_section,
-    render_langfuse_labeled_text_section,
-    render_langfuse_markdown_sections,
-    set_span_attributes,
-)
+from fitcv.trace_context import build_trace_context, local_trace_scope
 from fitcv.vector_search import LEXICAL_RETRIEVAL_STRATEGY, VECTOR_RETRIEVAL_STRATEGY, run_vector_search
 from fitcv.vector_search import store_shortlist
-from fitcv.pipeline_observability import build_cv_generation_item_observation_attributes as _build_cv_generation_item_observation_attributes_observability
 from fitcv.pipeline_observability import build_bounded_event_payload as _build_bounded_event_payload_observability
-from fitcv.pipeline_observability import render_cv_generation_item_output as _render_cv_generation_item_output_observability
 from fitcv.pipeline_stage_artifacts import build_stage_block as _build_stage_block_artifacts
 from fitcv.pipeline_stage_artifacts import (
     build_ranking_score_state_diagnostics as _build_ranking_score_state_diagnostics,
@@ -3845,93 +3831,12 @@ def _build_analysis_evidence_selection_summary(
     return {key: value for key, value in payload.items() if value not in ({}, [], None)}
 
 
-def _render_cv_generation_item_input(
-    *,
-    job: dict[str, Any],
-    evidence_used: list[dict[str, Any]],
-    fit_classification: str | None,
-) -> str:
-    required_skills = bound_langfuse_list(
-        [str(item).strip() for item in list(job.get("required_skills") or []) if str(item).strip()],
-        max_items=8,
-        max_item_chars=300,
-    )
-    evidence_lines = bound_langfuse_list(
-        [
-            str(item.get("name") or item.get("source_ref") or item.get("evidence_type") or "evidence").strip()
-            for item in evidence_used
-            if str(item.get("name") or item.get("source_ref") or item.get("evidence_type") or "").strip()
-        ],
-        max_items=8,
-        max_item_chars=240,
-    )
-    sections = [
-        ("## Job", [f"Title: {extract_job_title(job) or 'Unknown job'}"]),
-        ("### Job Excerpt", [bound_langfuse_excerpt(str(job.get("description") or ""), max_chars=1500) or ""]),
-        ("### Constraints", [f"- {item}" for item in required_skills]),
-        ("## Analysis Inputs", [f"Fit Classification: {fit_classification or 'unknown'}"]),
-        ("## Selected Evidence", [f"- {item}" for item in evidence_lines] or ["- No evidence selected"]),
-        (
-            "## Generation Instructions",
-            [
-                bound_langfuse_excerpt(
-                    str(job.get("generation_instructions") or "Generate grounded CV sections only from selected evidence."),
-                    max_chars=2000,
-                )
-                or "Generate grounded CV sections only from selected evidence."
-            ],
-        ),
-    ]
-    return render_langfuse_markdown_sections(sections)
 
 
-def _render_cv_generation_item_output(debug_record: dict[str, Any]) -> str:
-    return _render_cv_generation_item_output_observability(
-        debug_record,
-        cv_generation_review_required_status=CV_GENERATION_REVIEW_REQUIRED_STATUS,
-        bound_langfuse_markdown=bound_langfuse_markdown,
-        bound_langfuse_excerpt=bound_langfuse_excerpt,
-        bound_langfuse_issue_list=bound_langfuse_issue_list,
-        render_langfuse_markdown_sections=render_langfuse_markdown_sections,
-    )
 
 
-def _build_cv_generation_item_observation_attributes(
-    *,
-    run_id: str,
-    analysis_record: dict[str, Any],
-    debug_record: dict[str, Any],
-) -> dict[str, Any]:
-    return _build_cv_generation_item_observation_attributes_observability(
-        run_id=run_id,
-        analysis_record=analysis_record,
-        debug_record=debug_record,
-        cv_generation_review_required_status=CV_GENERATION_REVIEW_REQUIRED_STATUS,
-        extract_job_url=extract_job_url,
-        extract_job_title=extract_job_title,
-        bound_langfuse_list=bound_langfuse_list,
-        bound_langfuse_excerpt=bound_langfuse_excerpt,
-        bound_langfuse_issue_list=bound_langfuse_issue_list,
-        bound_langfuse_markdown=bound_langfuse_markdown,
-        build_langfuse_item_observation_attributes=build_langfuse_item_observation_attributes,
-        render_cv_generation_item_input=_render_cv_generation_item_input,
-        render_cv_generation_item_output=_render_cv_generation_item_output,
-    )
 
 
-def _emit_cv_generation_item_observation(
-    *,
-    run_id: str,
-    analysis_record: dict[str, Any],
-    debug_record: dict[str, Any],
-) -> None:
-    attributes = _build_cv_generation_item_observation_attributes(
-        run_id=run_id,
-        analysis_record=analysis_record,
-        debug_record=debug_record,
-    )
-    with observe_span("pipeline.cv_generation_item", attributes=attributes):
-        return
 
 
 def _authoritative_ranking_fit_label(
@@ -4582,8 +4487,6 @@ def _stage_block(
     )
 
 
-def _otel_id(seed: str, *, length: int) -> str:
-    return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:length]
 
 
 def _resolve_stage_decision(
@@ -4613,8 +4516,7 @@ def _build_stage_result(
     decision = _resolve_stage_decision(status=status, decision_summary=summary)
     trace_seed = f"{stage_id}:{status}:{summary.get('debug_records_captured', '')}"
     # Stage result trace context is used for deterministic artifact linkage.
-    # Avoid creating extra OTel spans here to reduce low-signal null span exports.
-    trace_context = build_trace_context(trace_seed, emit_otel_span=False)
+    trace_context = build_trace_context(trace_seed)
     return {
         "stage_id": stage_id,
         "status": status,
@@ -5222,7 +5124,7 @@ def run_pipeline(
         store_cv_version_fn=store_cv_version,
     )
     run_id = run_id or create_run_id()
-    with observe_span("fitcv.run_pipeline", attributes={"run_id": run_id}):
+    with local_trace_scope("fitcv.run_pipeline", run_id=run_id):
         start_stage = _canonical_resume_start_stage(
             requested_start_stage=start_stage,
             checkpoint_payload=checkpoint_payload,
@@ -5281,7 +5183,7 @@ def run_pipeline(
         final_top_n = pipeline_int(config, "final_top_n", default=0)
 
         if PIPELINE_STAGE_SEQUENCE.index(start_stage) <= PIPELINE_STAGE_SEQUENCE.index("normalize"):
-            with observe_span("pipeline.normalize", attributes={"run_id": run_id}):
+            with local_trace_scope("pipeline.normalize", run_id=run_id):
                 raw_jobs = parse_jobs_file(jobs_path)
                 normalization_jobs = raw_jobs
                 if run_job_ids is not None:
@@ -5305,13 +5207,6 @@ def run_pipeline(
                 state["raw_jobs"] = raw_jobs
                 state["normalized"] = normalized
                 state["deduplicated_jobs"] = deduplicated_jobs
-                set_span_attributes(
-                    {
-                        "input_jobs": len(raw_jobs),
-                        "normalized_jobs": len(normalized),
-                        "deduplicated_jobs": len(deduplicated_jobs),
-                    }
-                )
             stage_boundary_result = _handle_stage_boundary(
                 run_id=run_id,
                 last_completed_stage="normalize",
@@ -5332,7 +5227,7 @@ def run_pipeline(
         normalized = list(state["normalized"])
 
         if PIPELINE_STAGE_SEQUENCE.index(start_stage) <= PIPELINE_STAGE_SEQUENCE.index("enrich"):
-            with observe_span("pipeline.enrich", attributes={"run_id": run_id}):
+            with local_trace_scope("pipeline.enrich", run_id=run_id):
                 enrich_concurrency = _enrich_stage_concurrency(config)
                 raw_global = config.get("global_job_filters", {})
                 global_settings = (
@@ -5398,15 +5293,6 @@ def run_pipeline(
                 state["pre_filter_rejected_jobs"] = pre_filter_rejected_jobs
                 state["enriched"] = enriched
                 state["enrich_llm_runtime_observations"] = enrich_llm_runtime_observations
-                set_span_attributes(
-                    {
-                        "normalized_jobs": len(normalized),
-                        "pre_filter_rejected": len(pre_filter_rejected_jobs),
-                        "enriched_jobs": len(enriched),
-                        "fresh_enriched": fresh_count,
-                        "reused_enriched": reused_count,
-                    }
-                )
             stage_boundary_result = _handle_stage_boundary(
                 run_id=run_id,
                 last_completed_stage="enrich",
@@ -5428,7 +5314,7 @@ def run_pipeline(
         enriched = list(state["enriched"])
 
         if PIPELINE_STAGE_SEQUENCE.index(start_stage) <= PIPELINE_STAGE_SEQUENCE.index("rule_filter"):
-            with observe_span("pipeline.rule_filter", attributes={"run_id": run_id}):
+            with local_trace_scope("pipeline.rule_filter", run_id=run_id):
                 runtime_profile_json: str | None = (
                     config.get("runtime_inputs", {}).get("candidate_profile_json")
                 )
@@ -5474,14 +5360,6 @@ def run_pipeline(
                     passed_jobs,
                     candidate_filter_rejected_jobs,
                 )
-                set_span_attributes(
-                    {
-                        "candidate_skills": len(candidate_skill_names),
-                        "passed_jobs": len(passed_jobs),
-                        "candidate_filter_rejected": len(candidate_filter_rejected_jobs),
-                        "recall_safe_evaluation_pool": len(state["recall_safe_evaluation_pool"]),
-                    }
-                )
             stage_boundary_result = _handle_stage_boundary(
                 run_id=run_id,
                 last_completed_stage="rule_filter",
@@ -5520,7 +5398,7 @@ def run_pipeline(
         passed_job_urls = [extract_job_url(job) for job in passed_jobs if extract_job_url(job)]
 
         if PIPELINE_STAGE_SEQUENCE.index(start_stage) <= PIPELINE_STAGE_SEQUENCE.index("shortlist"):
-            with observe_span("pipeline.shortlist", attributes={"run_id": run_id, "vector_top_n": vector_top_n}):
+            with local_trace_scope("pipeline.shortlist", run_id=run_id):
                 if cancellation_check is not None and cancellation_check():
                     raise PipelineCancelled("Cancelled before shortlist retrieval")
                 if resolve_shortlist_strategy(config) == "core_pareto_evidence_v1":
@@ -5534,7 +5412,6 @@ def run_pipeline(
                             config=config,
                             reporter=reporter,
                             pipeline_store=pipeline_store,
-                            set_span_attributes=set_span_attributes,
                             cancellation_check=cancellation_check,
                             cancellation_error_cls=PipelineCancelled,
                             progress=progress,
@@ -5584,7 +5461,6 @@ def run_pipeline(
                             config=_requirement_aware_shadow_config(config),
                             reporter=None,
                             pipeline_store=SimpleNamespace(store_shortlist=lambda rows, config: None),
-                            set_span_attributes=lambda attributes: None,
                             cancellation_check=cancellation_check,
                             cancellation_error_cls=PipelineCancelled,
                             persist=False,
@@ -5742,14 +5618,6 @@ def run_pipeline(
                 state["shortlist_diagnostics"] = shortlist_diagnostics
                 state["_shortlist_audit_rows"] = shortlist_audit_rows
                 state["candidate_query_debug"] = candidate_query_debug
-                set_span_attributes(
-                    {
-                        "passed_jobs": len(passed_jobs),
-                        "raw_shortlist_hits": len(raw_shortlist_urls),
-                        "shortlist_jobs": len(shortlist),
-                        "shortlist_audit_rows": len(shortlist_audit_rows),
-                    }
-                )
             stage_boundary_result = _handle_stage_boundary(
                 run_id=run_id,
                 last_completed_stage="shortlist",
@@ -5814,8 +5682,6 @@ def run_pipeline(
                 final_top_n=final_top_n,
                 reporter=None,
                 pipeline_store=pipeline_store,
-                observe_span=observe_span,
-                set_span_attributes=set_span_attributes,
                 cancellation_check=cancellation_check,
                 cancellation_error_cls=PipelineCancelled,
                 ranking_ai_score_reuse_index=effective_ranking_reuse_index,
@@ -6407,18 +6273,6 @@ def run_pipeline(
             accepted_debug_record["raw_job_fingerprint"] = str(job.get("raw_job_fingerprint") or "").strip() or None
             cv_generation_debug_records.append(accepted_debug_record)
             try:
-                _emit_cv_generation_item_observation(
-                    run_id=run_id,
-                    analysis_record=analysis_record,
-                    debug_record=accepted_debug_record,
-                )
-            except Exception:
-                logger.warning(
-                    "[run_id=%s] Failed to publish persisted CV outcome diagnostics",
-                    run_id,
-                    exc_info=True,
-                )
-            try:
                 _emit_cv_generation_result_event(
                     state=state,
                     status=generation_status,
@@ -6574,11 +6428,6 @@ def run_pipeline(
                 failure_diagnostic=failure_diagnostic,
             )
             cv_generation_debug_records.append(failure_debug_record)
-            _emit_cv_generation_item_observation(
-                run_id=run_id,
-                analysis_record=analysis_record,
-                debug_record=failure_debug_record,
-            )
             if reporter is not None:
                 reporter.emit(
                     "layer4_cv_error",
@@ -6687,14 +6536,7 @@ def run_pipeline(
             analysis_record: dict[str, Any],
             work_item: dict[str, Any],
         ) -> dict[str, Any]:
-            with observe_span(
-                "pipeline.cv_generation",
-                attributes={
-                    "run_id": run_id,
-                    "generation_ready_jobs": generation_total,
-                    "job_url": str((work_item["job"] or {}).get("job_url") or ""),
-                },
-            ):
+            with local_trace_scope("pipeline.cv_generation", run_id=run_id):
                 generation_state = _initialize_cv_generation_runtime_state(work_item)
                 _emit_cv_generation_started_event(
                     generation_index=generation_index,
@@ -7544,7 +7386,6 @@ def run_pipeline(
                 return {
                     "should_continue": True,
                     "deferred_debug_record": debug_record,
-                    "deferred_observation": True,
                     "deferred_reporter_payload": reporter_payload,
                     "canonical_result": generation_result,
                     "pdf_content": pdf_content,
@@ -7751,14 +7592,6 @@ def run_pipeline(
                         )
                     elif deferred_debug_record is not None:
                         cv_generation_debug_records.append(deferred_debug_record)
-                        if cast(bool, canonical_outcome.get("deferred_observation")):
-                            try:
-                                _emit_cv_generation_item_observation(
-                                run_id=run_id,
-                                analysis_record=analysis_record,
-                                debug_record=deferred_debug_record,                                )
-                            except Exception:
-                                logger.warning("[run_id=%s] Failed to publish CV outcome diagnostics", run_id, exc_info=True)
                     settled_debug_by_index[generation_index] = cv_generation_debug_records[debug_count_before:]
                     del cv_generation_debug_records[debug_count_before:]
                     return
@@ -8177,20 +8010,6 @@ def run_pipeline(
             cv_generation_debug_records.append(handoff_failures_by_index[failure_index])
         cv_generation_debug_records.extend(flushed_generated_debug_records)
 
-        set_span_attributes(
-            {
-                "generation_ready_jobs": ready_count,
-                "generated_cvs": len(results),
-                "cv_generation_review_required": sum(
-                    1 for record in cv_generation_debug_records
-                    if str(record.get("status") or "") == CV_GENERATION_REVIEW_REQUIRED_STATUS
-                ),
-                "cv_generation_failed": sum(
-                    1 for record in cv_generation_debug_records
-                    if str(record.get("status") or "") in {"validation_failed", "generation_failed", "pdf_failed", "persistence_failed"}
-                ),
-            }
-        )
         state["cv_analysis_results"] = cv_analysis_results
         state["ranking_cv_handoffs_by_identity"] = _build_ranking_cv_handoffs_by_identity(
             cv_analysis_results

@@ -1934,7 +1934,6 @@ def test_observation_toggle_keeps_identical_model_input(monkeypatch: pytest.Monk
 
 
 def test_ranking_stage_freezes_route_until_next_invocation(monkeypatch: pytest.MonkeyPatch) -> None:
-    from contextlib import nullcontext
     from fitcv.pipeline_stage_runner import execute_ranking_stage
     from fitcv.runtime_routing import LlmRouting
 
@@ -1960,8 +1959,8 @@ def test_ranking_stage_freezes_route_until_next_invocation(monkeypatch: pytest.M
     def invoke(job_url: str) -> None:
         execute_ranking_stage(
             run_id="r", state={}, shortlist=[{"job_url": job_url}], candidate_summary="candidate", profile={},
-            config=config, final_top_n=1, reporter=None, pipeline_store=Store(), observe_span=lambda *_a, **_k: nullcontext(),
-            set_span_attributes=lambda _: None, cancellation_check=None, cancellation_error_cls=RuntimeError,
+            config=config, final_top_n=1, reporter=None, pipeline_store=Store(),
+            cancellation_check=None, cancellation_error_cls=RuntimeError,
             ranking_ai_score_reuse_index={}, build_ai_score_input_fingerprint=fingerprint, extract_job_url=lambda job: job["job_url"],
             run_ai_scoring=score, build_ranking_features=lambda *_a, **_k: [], rank_jobs=lambda *_a, **_k: [],
         )
@@ -1974,7 +1973,6 @@ def test_ranking_stage_freezes_route_until_next_invocation(monkeypatch: pytest.M
 
 
 def test_stage_runner_recomputes_invalid_cached_score(monkeypatch: pytest.MonkeyPatch) -> None:
-    from contextlib import nullcontext
     from fitcv.pipeline_stage_runner import execute_ranking_stage
     from fitcv.runtime_routing import LlmRouting
 
@@ -1988,7 +1986,7 @@ def test_stage_runner_recomputes_invalid_cached_score(monkeypatch: pytest.Monkey
     execute_ranking_stage(
         run_id="r", state={}, shortlist=[{"job_url": "u"}], candidate_summary="candidate", profile={},
         config={"pipeline": {"ai_score_top_n": 1}, "reuse": {"ranking": {"enabled": True}}}, final_top_n=1,
-        reporter=None, pipeline_store=Store(), observe_span=lambda *_a, **_k: nullcontext(), set_span_attributes=lambda _: None,
+        reporter=None, pipeline_store=Store(),
         cancellation_check=None, cancellation_error_cls=RuntimeError,
         ranking_ai_score_reuse_index={"fp": {"job_url": "u", "ai_score": "malformed", "score_status": "invalid"}},
         build_ai_score_input_fingerprint=lambda *_a, **_k: {"fingerprint": "fp"}, extract_job_url=lambda job: job["job_url"],
@@ -1999,7 +1997,6 @@ def test_stage_runner_recomputes_invalid_cached_score(monkeypatch: pytest.Monkey
 
 
 def test_ranking_stage_persists_selected_evidence_and_scorer_diagnostics(monkeypatch: pytest.MonkeyPatch) -> None:
-    from contextlib import nullcontext
     from fitcv.pipeline_stage_runner import execute_ranking_stage
 
     captured: dict[str, Any] = {}
@@ -2049,8 +2046,6 @@ def test_ranking_stage_persists_selected_evidence_and_scorer_diagnostics(monkeyp
         final_top_n=1,
         reporter=None,
         pipeline_store=Store(),
-        observe_span=lambda *_args, **_kwargs: nullcontext(),
-        set_span_attributes=lambda _attrs: None,
         cancellation_check=None,
         cancellation_error_cls=RuntimeError,
         ranking_ai_score_reuse_index={},

@@ -4903,39 +4903,6 @@ def test_update_run_status_rejects_stale_projection_revision() -> None:
     assert sqlite_store.get_run(run.run_id).status is RunStatus.QUEUED
 
 
-def test_process_event_delivery_claims_are_atomic_and_expire() -> None:
-    from fitcv_cp.models import build_process_event
-
-    event = build_process_event(
-        process_type="pipeline",
-        process_id="run-delivery-claims",
-        operation="pipeline_start",
-        state="recorded",
-        level="info",
-        message="started",
-    )
-    sqlite_store.append_process_event(event, delivery_sinks=("langfuse",))
-
-    first = sqlite_store.claim_process_event_deliveries(limit=1, lease_seconds=30, worker_id="worker-a")
-    second = sqlite_store.claim_process_event_deliveries(limit=1, lease_seconds=30, worker_id="worker-b")
-    assert len(first) == 1
-    assert second == []
-    assert sqlite_store.append_process_event(event, delivery_sinks=("langfuse",))["persistence_status"] == "persisted"
-
-    assert sqlite_store.record_process_event_delivery(
-        event.event_id, "langfuse", "failed", "timeout", claim_id=first[0]["claim_id"]
-    ) is True
-    assert sqlite_store.record_process_event_delivery(
-        event.event_id, "langfuse", "delivered", None, claim_id=first[0]["claim_id"]
-    ) is False
-    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
-        conn.execute(
-            "UPDATE process_event_deliveries SET next_attempt_at=? WHERE event_id=? AND sink=?",
-            ("2000-01-01T00:00:00+00:00", event.event_id, "langfuse"),
-        )
-        conn.commit()
-    reclaimed = sqlite_store.claim_process_event_deliveries(limit=1, lease_seconds=1, worker_id="worker-c")
-    assert len(reclaimed) == 1
 
 def test_idempotent_action_replays_same_fingerprint_and_rejects_conflict() -> None:
     first = sqlite_store.reserve_idempotent_action("runs:create", "key-1", "fingerprint-1")
@@ -10124,3 +10091,20 @@ def test_failed_ranking_ignores_configured_final_top_n_as_completed_work() -> No
     }, datetime.datetime.now(datetime.timezone.utc))
     row = prepared["stage_block_updates"][0]
     assert row[:3] == ("failed", 2, 50)
+
+
+def test_retired_delivery_history_is_read_only() -> None:
+    from fitcv_cp.models import build_process_event
+    from fitcv_cp.reporter import PipelineReporter
+
+    event = build_process_event(process_type="pipeline", process_id="old-run", operation="stage", state="recorded", level="info", message="old")
+    sqlite_store.append_process_event(event)
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+        conn.execute("CREATE TABLE process_event_deliveries (event_id TEXT, sink TEXT, status TEXT, attempt_count INTEGER, next_attempt_at TEXT)")
+        conn.execute("INSERT INTO process_event_deliveries VALUES (?, 'langfuse', 'pending', 2, '')", (event.event_id,))
+        conn.commit()
+    sqlite_store.startup_control_plane_database(Path(sqlite_store._local_sqlite_path()), Path("missing-profile.yaml"))
+    PipelineReporter("old-run").emit("stage", "info", "new")
+    page = sqlite_store.get_process_events("pipeline", "old-run")
+    assert len(page["events"]) == 2
+    assert page["deliveries"] == [{"event_id": event.event_id, "sink": "langfuse", "status": "pending", "attempt_count": 2, "next_attempt_at": ""}]
