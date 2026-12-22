@@ -2099,8 +2099,15 @@ def _latest_reuse_anomaly_summary(events: list[RunEvent]) -> dict[str, Any]:
         if not stages:
             continue
         latest = {
-            "status": str(output_snapshot.get("status") or "breached"),
+            "status": (
+                "observed_low_reuse"
+                if output_snapshot.get("status") in (None, "breached")
+                and not output_snapshot.get("eligible_prior_overlap_known")
+                else str(output_snapshot.get("status"))
+            ),
             "min_overlap": int(output_snapshot.get("min_overlap") or 0),
+            "min_total_rows": int(output_snapshot.get("min_total_rows") or output_snapshot.get("min_overlap") or 0),
+            "eligible_prior_overlap_known": bool(output_snapshot.get("eligible_prior_overlap_known")),
             "reuse_rate_floor": float(output_snapshot.get("reuse_rate_floor") or 0.0),
             "stages": [
                 {
@@ -2110,6 +2117,7 @@ def _latest_reuse_anomaly_summary(events: list[RunEvent]) -> dict[str, Any]:
                     "fresh": int(stage.get("fresh") or 0),
                     "reuse_rate": float(stage.get("reuse_rate") or 0.0),
                     "reuse_rate_percent": int(round(float(stage.get("reuse_rate") or 0.0) * 100)),
+                    "eligible_prior_overlap": stage.get("eligible_prior_overlap"),
                 }
                 for stage in stages
             ],
@@ -2125,6 +2133,8 @@ def _latest_reuse_anomaly_summary(events: list[RunEvent]) -> dict[str, Any]:
     return latest or {
         "status": "healthy",
         "min_overlap": 0,
+        "min_total_rows": 0,
+        "eligible_prior_overlap_known": False,
         "reuse_rate_floor": 0.0,
         "stages": [],
         "occurred_at": None,

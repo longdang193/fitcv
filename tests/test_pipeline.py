@@ -237,7 +237,7 @@ def test_reuse_anomaly_ignores_fresh_run_without_reused_rows() -> None:
     assert payload is None
 
 
-def test_reuse_anomaly_keeps_low_nonzero_reuse_warning() -> None:
+def test_reuse_anomaly_keeps_low_nonzero_reuse_observation() -> None:
     payload = _reuse_anomaly_payload(
         reuse_metrics={
             "enrich": {
@@ -252,6 +252,29 @@ def test_reuse_anomaly_keeps_low_nonzero_reuse_warning() -> None:
 
     assert payload is not None
     assert payload["stages"][0]["reused"] == 1
+    assert payload["status"] == "observed_low_reuse"
+    assert payload["min_total_rows"] == payload["min_overlap"] == 5
+    assert payload["eligible_prior_overlap_known"] is False
+    assert payload["stages"][0]["eligible_prior_overlap"] is None
+    assert "reason_histogram" not in payload["stages"][0]
+
+
+def test_reuse_anomaly_does_not_infer_overlap_from_current_run_size() -> None:
+    # Real run pattern: 424 current jobs, all four eligible prior rows reused.
+    # Metrics alone cannot establish that eligible overlap was only four rows.
+    payload = _reuse_anomaly_payload(
+        reuse_metrics={"enrich": {
+            "total_rows": 424, "reused_rows": 4, "fresh_rows": 420, "reuse_rate": 4 / 424,
+        }},
+        config={"reuse": {"anomaly_guard": {"min_overlap": 5, "reuse_rate_floor": 0.05}}},
+    )
+    assert payload is not None
+    assert payload["status"] == "observed_low_reuse"
+    assert payload["eligible_prior_overlap_known"] is False
+    assert payload["stages"] == [{
+        "stage_id": "enrich", "total": 424, "reused": 4, "fresh": 420,
+        "reuse_rate": 4 / 424, "eligible_prior_overlap": None,
+    }]
 
 
 def _build_cv_generation_debug_record(
