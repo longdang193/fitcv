@@ -10108,3 +10108,61 @@ def test_retired_delivery_history_is_read_only() -> None:
     page = sqlite_store.get_process_events("pipeline", "old-run")
     assert len(page["events"]) == 2
     assert page["deliveries"] == [{"event_id": event.event_id, "sink": "langfuse", "status": "pending", "attempt_count": 2, "next_attempt_at": ""}]
+def test_legacy_cv_review_identity_resolves_only_exact_run_job_version(monkeypatch) -> None:
+    from fitcv_cp.app_run_support import _load_run_cv_generation_debug_payload, _build_cv_generation_review_required_payload
+    from fitcv_cp.review_identity import ensure_review_item_id
+    from fitcv_cp.worker_job import _map_review_required_reason_code
+
+    run_id = "legacy-cv-review"
+    job_id, second_id = _create_normalized_run_with_jobs(run_id, [
+        {"title": "First analyst", "job_url": "https://example.test/a"},
+        {"title": "Second analyst", "job_url": "https://example.test/b"},
+    ])
+    other_id, = _create_normalized_run_with_jobs("other-run", [
+        {"title": "Other", "job_url": "https://example.test/c"},
+    ])
+    sqlite_store.insert_cv_version_row({
+        "version_id": "legacy-version", "run_id": run_id, "run_job_id": job_id,
+        "job_url": "https://example.test/a", "generation_status": "review_required",
+        "cv_markdown": "# Review draft", "submission_clearance": "blocked",
+    })
+    record = {"status": "review_required", "run_job_id": job_id, "cv_version_id": "legacy-version",
+              "review_diagnostics": {"verdict": "REVISE", "reason_code": "budget_exhausted", "revision_count": 3},
+              "termination_reason": "budget_exhausted", "attempt_count": 1}
+    old_id = ensure_review_item_id(run_id=run_id, record=record, fallback_index=1)
+    records = [record, {**record, "review_item_id": "wrong-version", "run_job_id": second_id},
+               {**record, "review_item_id": "cross-run", "run_job_id": other_id},
+               {"status": "review_required", "run_job_id": second_id, "review_diagnostics": {"reason_code": "validator_review_required"}},
+               {**record, "review_item_id": "existing-conflict", "job_url": "https://example.test/other"}]
+    run = _make_run(run_id)
+    run.cv_generation_debug_json = json.dumps({"debug_records": records})
+    original = run.cv_generation_debug_json
+    payload = _load_run_cv_generation_debug_payload(run)
+    rows = payload["debug_records"]
+    assert rows[0]["job_url"] == "https://example.test/a"
+    assert rows[0]["job_title"] == "First analyst"
+    assert rows[0]["review_item_id"] == old_id
+    assert rows[0]["review_required_reason_code"] == "budget_exhausted"
+    assert _map_review_required_reason_code(record) == "budget_exhausted"
+    assert not rows[1].get("job_url") and not rows[2].get("job_url")
+    assert rows[3]["job_url"] == "https://example.test/b"
+    assert rows[3]["review_required_reason_code"] == "validator_review_required"
+    assert rows[4]["job_url"] == "https://example.test/other" and not rows[4].get("job_title")
+    assert run.cv_generation_debug_json == original  # read projection, not a migration or approval
+    assert sqlite_store.lookup_cv_debug_job_identities("other-run", [(job_id, "legacy-version")]) == {}
+    exported = _build_cv_generation_review_required_payload(run)
+    assert exported["rows"][0]["reason_code"] == "budget_exhausted"
+    assert exported["rows"][0]["review_diagnostics"]["reason_code"] == "budget_exhausted"
+    assert exported["rows"][0]["review_target"] == "cv_output"
+    from fitcv_cp import app
+    monkeypatch.setattr(app, "_persisted_cv_version_ids_by_job_url", lambda _run: {"https://example.test/a": "legacy-version"})
+    queue = app._build_hitl_review_queue(run)["queue_items"]
+    item = next(item for item in queue if item["review_item_id"] == old_id)
+    assert item["job_url"] == "https://example.test/a" and not item["missing_job_url"]
+    assert "Revision budget exhausted" in item["reason"]
+    assert app._review_record_for_job(run, "https://example.test/a")["review_item_id"] == old_id
+    # URL-only legacy controls must not be enabled for an ambiguous duplicate URL.
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+        conn.execute("UPDATE run_jobs SET source_url=? WHERE run_job_id=?", ("https://example.test/a", second_id))
+        conn.commit()
+    assert sqlite_store.lookup_cv_debug_job_identities(run_id, [(job_id, "legacy-version")]) == {}

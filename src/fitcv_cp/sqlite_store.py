@@ -16083,6 +16083,42 @@ def query_run_jobs(
     }
 
 
+def lookup_cv_debug_job_identities(
+    run_id: str, identities: list[tuple[str, str]],
+) -> dict[tuple[str, str], dict[str, str]]:
+    """Resolve legacy debug identity from normalized job rows, scoped to this run.
+
+    If the record names a CV version, require that exact version to belong to the job.
+    """
+    requested = list(dict.fromkeys((job_id, version_id) for job_id, version_id in identities if job_id))
+    if not requested:
+        return {}
+    path = Path(_local_sqlite_path())
+    if not path.exists():
+        return {}
+    result: dict[tuple[str, str], dict[str, str]] = {}
+    with _sqlite_connection(path, read_only=True) as conn:
+        _require_control_plane_schema(conn)
+        for start in range(0, len(requested), 400):
+            batch = requested[start:start + 400]
+            placeholders = ",".join("(?, ?)" for _ in batch)
+            rows = conn.execute(
+                f"WITH requested(job_id, version_id) AS (VALUES {placeholders}) "
+                "SELECT requested.job_id, requested.version_id, j.source_url, j.title "
+                "FROM requested JOIN run_jobs j ON j.run_job_id=requested.job_id AND j.run_id=? "
+                "LEFT JOIN cv_versions v ON v.version_id=requested.version_id "
+                "AND v.run_id=j.run_id AND v.run_job_id=j.run_job_id "
+                "WHERE (requested.version_id='' OR (v.version_id IS NOT NULL AND "
+                "(v.job_url IS NULL OR v.job_url='' OR v.job_url=j.source_url))) "
+                "AND NOT EXISTS (SELECT 1 FROM run_jobs other WHERE other.run_id=j.run_id "
+                "AND other.source_url=j.source_url AND other.run_job_id<>j.run_job_id)",
+                (*[value for pair in batch for value in pair], run_id),
+            )
+            for job_id, version_id, url, title in rows:
+                result[(str(job_id), str(version_id))] = {"job_url": str(url or ""), "job_title": str(title or "")}
+    return result
+
+
 def get_run_job(run_id: str, run_job_id: str) -> dict[str, Any] | None:
     with _sqlite_connection(Path(_local_sqlite_path()), read_only=True) as conn:
         conn.row_factory = sqlite3.Row

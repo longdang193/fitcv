@@ -4826,7 +4826,8 @@ def test_worker_review_required_reason_totals_preserved_while_remaining_counts_o
             {
                 "status": "review_required",
                 "job_url": "",
-                "error": {"stage": "validation", "message": "validation failed"},
+                "review_diagnostics": {"reason_code": "budget_exhausted"},
+                "termination_reason": "budget_exhausted",
             },
         ],
         "stage_transition_artifacts": {"artifacts": {"stages": {"enrich": {"status": "completed"}}}},
@@ -4856,6 +4857,7 @@ def test_worker_review_required_reason_totals_preserved_while_remaining_counts_o
     payload = json.loads(str(getattr(review_events[-1], "payload_json", "") or "{}"))
     assert int(payload.get("remaining") or 0) == 1
     assert int(payload.get("remaining_missing_job_url") or 0) == 1
+    assert payload["reason_counts"] == {"validation_guardrail_failed": 1, "budget_exhausted": 1}
 
 def test_build_settings_used_payload_dict_has_required_shape() -> None:
     from types import SimpleNamespace

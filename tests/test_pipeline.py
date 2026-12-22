@@ -5594,3 +5594,30 @@ def test_run_pipeline_emits_normalize_event_even_when_no_duplicates_removed(
         "Normalization dedupe: kept 1 of 1 jobs, removed 0 duplicate(s)",
         None,
     ) in reporter.events
+
+
+def test_native_review_debug_record_retains_job_identity_and_typed_budget_reason() -> None:
+    from fitcv.pipeline import _adapt_cv_workflow_result, _build_cv_generation_debug_record
+    from fitcv.pipeline_contracts import is_review_required_reason_code
+    from fitcv_cp.review_identity import map_review_required_reason_code
+
+    result = _adapt_cv_workflow_result({
+        "outcome": "review_required", "verdict": "REVISE", "cv_markdown": "# Draft",
+        "revision_count": 3, "revision_budget": 3, "termination_reason": "budget_exhausted",
+        "final_corrections": [{"section": "Experience"}],
+    }, fit_classification="strong_fit")
+    row = _build_cv_generation_debug_record(
+        generation_result=result, enabled_sections=[], cv_generation_model=None,
+        cv_prompt_id="test", cv_prompt_template_path="test", job={
+            "job_url": "https://example.test/a", "job_title": "Analyst", "run_job_id": "job-1",
+            "raw_job_fingerprint": "f1",
+        },
+    )
+    assert row["job_url"] == "https://example.test/a"
+    assert row["job_title"] == "Analyst" and row["run_job_id"] == "job-1"
+    assert row["raw_job_fingerprint"] == "f1"
+    assert row["status"] == "review_required"
+    assert is_review_required_reason_code(row["review_required_reason_code"])
+    assert map_review_required_reason_code(row) == "budget_exhausted"
+    assert row["review_diagnostics"]["correction_count"] == 1
+    assert map_review_required_reason_code({"review_diagnostics": {"reason_code": "validator_review_required"}}) == "validator_review_required"

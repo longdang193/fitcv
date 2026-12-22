@@ -2751,7 +2751,9 @@ def test_run_pipeline_routes_through_agentic_late_stage_when_enabled(
             "accepted" if workflow_outcome == "accepted" else expected_status
         )
         assert result["cv_generation_debug_records"][0]["markdown_final"] == stored_version["cv_markdown"]
+        assert result["cv_generation_debug_records"][0]["job_url"] == ranked_job["job_url"]
         if workflow_outcome == "review_required":
+            assert result["cv_generation_debug_records"][0]["review_required_reason_code"] == "validator_review_required"
             assert stored_version["review_state"] == "manual_required"
             assert stored_version["pdf_status"] == "pending"
         else:

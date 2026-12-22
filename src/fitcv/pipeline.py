@@ -2992,6 +2992,7 @@ def _adapt_cv_workflow_result(
         "structured_cv_final": None,
         "validation": validation,
         "review_diagnostics": review_diagnostics,
+        **({"review_required_reason_code": review_diagnostics["reason_code"]} if review_diagnostics else {}),
         "content_quality": {
             "accepted": "validated",
             "pdf_failed": "validated",
@@ -3894,8 +3895,16 @@ def _build_cv_generation_debug_record(
     cv_prompt_id: str,
     cv_prompt_template_path: str,
     attempt_count: int = 1,
+    job: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     payload = deepcopy(generation_result)
+    if job is not None:
+        payload.update({
+            "job_url": extract_job_url(dict(job)),
+            "job_title": extract_job_title(dict(job)),
+            "run_job_id": str(job.get("run_job_id") or "").strip() or None,
+            "raw_job_fingerprint": str(job.get("raw_job_fingerprint") or "").strip() or None,
+        })
     validation = generation_result.get("validation") or generation_result.get("validation_initial")
     reason = generation_result.get("outcome_reason") or generation_result.get("error")
     payload.update(
@@ -6266,6 +6275,7 @@ def run_pipeline(
                 cv_prompt_id=cv_prompt_id_value,
                 cv_prompt_template_path=cv_prompt_template_path_value,
                 attempt_count=generation_attempt_count,
+                job=job,
             )
             accepted_debug_record["cv_version_id"] = artifact_version_id
             accepted_debug_record["accepted_at"] = str(state.get("generation_finished_at_iso") or "") or None
@@ -6408,6 +6418,7 @@ def run_pipeline(
                 cv_prompt_id=cv_prompt_id_value,
                 cv_prompt_template_path=cv_prompt_template_path_value,
                 attempt_count=generation_attempt_count,
+                job=job,
             )
             failure_debug_record["cv_generation_input_fingerprint"] = cv_generation_input_fingerprint
             failure_debug_record["run_job_id"] = str(job.get("run_job_id") or "").strip() or None
@@ -7382,6 +7393,7 @@ def run_pipeline(
                     cv_prompt_id=cv_prompt_id_value,
                     cv_prompt_template_path=cv_prompt_template_path_value,
                     attempt_count=attempt_count,
+                    job=job,
                 )
                 return {
                     "should_continue": True,
