@@ -18525,6 +18525,47 @@ def _stage_snapshot_projection_is_consistent(
     return True
 
 
+def _stage_job_cohort_total(
+    stage_id: str, block: dict[str, Any], stage_blocks: dict[str, Any], run_total: int
+) -> int:
+    """Use the job cohort entering this stage, not the entire run input count.
+
+    Ranking accounts for shortlist admissions including scoring-cutoff skips;
+    visible CV Generation accounts for ranked jobs including internal gate skips.
+    Old snapshots without explicit cohort metadata retain their legacy total.
+    """
+    def count(value: Any) -> int | None:
+        return value if type(value) is int and value >= 0 else None
+
+    def preceding_output(canonical_id: str, key: str) -> int | None:
+        for raw_id, previous in stage_blocks.items():
+            if canonical_stage_id(str(raw_id)) == canonical_id and isinstance(previous, dict):
+                return count(dict(previous.get("output_counts") or {}).get(key))
+        return None
+
+    inputs = dict(block.get("input_counts") or {})
+    input_key = {
+        "enrichment": "normalized_jobs",
+        "screening": "enriched_jobs",
+        "shortlisting": "passed_jobs",
+        "ranking": "ranking_inputs",
+        "cv-generation": "analysis_ready_jobs",
+    }.get(stage_id)
+    total = count(inputs.get(input_key)) if input_key is not None else None
+    if stage_id == "ranking":
+        admission_counts = dict(dict(block.get("admission_manifest") or {}).get("counts") or {})
+        admitted = count(admission_counts.get("shortlist_admitted"))
+        if admitted is None:
+            admitted = preceding_output("shortlisting", "scoring_shortlist_jobs")
+        if admitted is not None:
+            total = admitted
+    elif stage_id == "cv-generation":
+        ranked = preceding_output("ranking", "ranked_jobs")
+        if ranked is not None:
+            total = ranked
+    return total if total is not None else run_total
+
+
 def _prepare_pipeline_snapshot(run_id: str, summary: dict[str, Any], snapshot_at: datetime.datetime) -> dict[str, Any]:
     snapshot_iso = snapshot_at.isoformat()
     active_stage_ids = {stage.stage_id for stage in PROTOTYPE_STAGES}
@@ -18562,16 +18603,32 @@ def _prepare_pipeline_snapshot(run_id: str, summary: dict[str, Any], snapshot_at
             # Future placeholders carry no execution state and must not overwrite live rows.
             continue
         output_counts = dict(block.get("output_counts") or {})
+        progress_total = _stage_job_cohort_total(stage_id, block, stage_blocks, summary_total_jobs)
         progress_completed = (
-            summary_total_jobs
+            progress_total
             if stage_status.value in {"succeeded", "warning"}
-            else max([0, *[int(value) for value in output_counts.values() if isinstance(value, int)]])
+            else min(progress_total, max([0, *[int(value) for value in output_counts.values() if isinstance(value, int)]]))
         )
+        if stage_id == "ranking" and stage_status.value in {"partial", "failed"}:
+            # The ranking artifact uses partial/failed for unavailable scores,
+            # even after a complete decision pass. Require the score census.
+            decision = dict(block.get("decision_summary") or {})
+            counts = [decision.get(key) for key in ("valid_count", "unscored_count", "invalid_count")]
+            score_rows = dict(block.get("input_counts") or {}).get("ai_scores")
+            # Never mistake final_top_n (a configured limit) for work completed.
+            progress_completed = min(progress_total, score_rows) if type(score_rows) is int and score_rows >= 0 else 0
+            if (
+                type(score_rows) is int
+                and score_rows > 0
+                and all(type(value) is int and value >= 0 for value in counts)
+                and sum(counts) == score_rows
+            ):
+                progress_completed = progress_total
         stage_block_updates.append(
             (
                 stage_status.value,
                 progress_completed,
-                summary_total_jobs,
+                progress_total,
                 snapshot_iso,
                 stage_status.value,
                 snapshot_iso,
@@ -19097,13 +19154,15 @@ def persist_pipeline_snapshot(
             ] if should_update_stage_counts else []
             stage_count_sql = """UPDATE run_stage_executions SET passed_count=?, rejected_count=?,
                    review_required_count=?, skipped_count=?,
-                   progress_completed=MAX(progress_completed, ?), row_revision=row_revision+1
+                   progress_completed=MAX(progress_completed, ?),
+                   progress_total=MAX(progress_total, ?), row_revision=row_revision+1
                    WHERE run_id=? AND stage_id=?"""
             stage_count_sql += """ AND (passed_count IS NOT ? OR rejected_count IS NOT ?
                 OR review_required_count IS NOT ? OR skipped_count IS NOT ?
-                OR progress_completed < ?)"""
+                OR progress_completed < ? OR progress_total < ?)"""
             stage_count_updates = [
-                (*values, *values[:4], values[4]) for values in stage_count_updates
+                (*values[:5], values[4], *values[5:], *values[:4], values[4], values[4])
+                for values in stage_count_updates
             ]
             if stage_count_updates:
                 conn.executemany(stage_count_sql, stage_count_updates)
