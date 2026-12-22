@@ -281,3 +281,55 @@ def test_outcome_event_reference_contains_no_duplicate_fact_fields() -> None:
     }
     assert reference["outcome_fingerprint"] == job_outcome_fingerprint(fact)
     assert "reason_facts" not in reference
+
+def test_persisted_review_cv_is_held_without_losing_download_and_accepted_precedence():
+    from fitcv.pipeline import _build_export_results
+    from fitcv_cp.sqlite_store import _prepare_pipeline_snapshot
+    from fitcv_cp.app import _normalize_results_export_row
+    import datetime
+
+    jobs = [{"job_url": f"https://example.com/job/{i}", "run_job_id": f"j{i}", "title": "Role", "ai_score": 0.8, "score_status": "valid"} for i in range(30)]
+    versions = [{**job, "cv_version_id": f"cv{i}", "generation_status": "review_required" if i < 27 else "generated", "cv_markdown": "# CV"} for i, job in enumerate(jobs[:29])]
+    debug = [{**job, "cv_version_id": f"cv{i}", "status": "review_required" if i < 28 else "accepted"} for i, job in enumerate(jobs[:29])]
+    debug += [{**jobs[29], "status": "generation_failed"}]
+    artifacts = {"stages": {}}
+    rows = _build_export_results(
+        raw_jobs=jobs, enriched=jobs, deduplicated_jobs=[], pre_filter_rejected=[], candidate_filter_rejected=[],
+        passed_jobs=jobs, raw_shortlist=jobs, shortlist_for_scoring=jobs, ranking_inputs=jobs, ranked=jobs,
+        cv_analysis_results=[], cv_results=versions, cv_generation_debug_records=debug,
+        vector_search_top_n=30, run_id="run-review", stage_transition_artifacts=artifacts, config={},
+    )
+    from collections import Counter
+    assert Counter(row["job_outcome"]["outcome"] for row in rows) == {"held": 27, "accepted": 2, "blocked": 1}
+    assert sum(row["cv"] is not None for row in rows) == 29
+    assert sum(row["pipeline_status"] == "ranked_with_cv" for row in rows) == 29
+    assert Counter(_normalize_results_export_row(row)["final_status"] for row in rows) == {"review_required": 27, "accepted": 2, "generation_failed": 1}
+    snapshot = _prepare_pipeline_snapshot("run-review", {"export_results": rows, "stage_transition_artifacts": artifacts}, datetime.datetime.now(datetime.timezone.utc))
+    assert Counter(entry[2] for entry in snapshot["prepared_export_entries"] if entry[1] == "cv-generation") == {"review_required": 27, "generated": 2, "blocked": 1}
+
+
+def test_review_projection_handles_not_validated_and_legacy_version_mismatch():
+    from fitcv.pipeline import _build_export_results
+
+    jobs = [{"job_url": f"https://example.com/{i}", "run_job_id": f"j{i}", "ai_score": 0.8, "score_status": "valid"} for i in range(3)]
+    versions = [
+        {**jobs[0], "cv_version_id": "new-0", "generation_status": "not_validated"},
+        {**jobs[1], "cv_version_id": "old-1"},
+        {**jobs[2], "cv_version_id": "new-2"},
+    ]
+    debug = [
+        {**jobs[0], "cv_version_id": "new-0", "status": "not_validated"},
+        {**jobs[1], "cv_version_id": "later-1", "status": "review_required"},
+        {**jobs[2], "cv_version_id": "new-2", "status": "review_required"},
+    ]
+    rows = _build_export_results(
+        raw_jobs=jobs, enriched=jobs, deduplicated_jobs=[], pre_filter_rejected=[], candidate_filter_rejected=[],
+        passed_jobs=jobs, raw_shortlist=jobs, shortlist_for_scoring=jobs, ranking_inputs=jobs, ranked=jobs,
+        cv_analysis_results=[], cv_results=versions, cv_generation_debug_records=debug,
+        vector_search_top_n=3, run_id="run-review", config={},
+    )
+    by_id = {row["run_job_id"]: row for row in rows}
+    assert by_id["j0"]["job_outcome"]["stage_status"] == "not_validated"
+    assert by_id["j0"]["job_outcome"]["outcome"] == "held"
+    assert by_id["j1"]["job_outcome"]["outcome"] == "accepted"
+    assert by_id["j2"]["job_outcome"]["outcome"] == "held"

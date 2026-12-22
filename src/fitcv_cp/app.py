@@ -4703,7 +4703,13 @@ def _normalize_results_export_row(row: dict[str, Any]) -> dict[str, Any]:
 
     final_status = str(normalized.get("final_status") or "").strip()
     if not final_status:
-        if pipeline_status == "ranked_with_cv" or has_cv:
+        canonical = normalized.get("job_outcome")
+        canonical_status = canonical.get("stage_status") if isinstance(canonical, dict) else None
+        if canonical_status in {"review_required", "not_validated"}:
+            final_status = canonical_status
+        elif not canonical_status and (cv_status in {"review_required", "not_validated"} or stage_owned_subreason in {"review_required", "not_validated"}):
+            final_status = cv_status if cv_status in {"review_required", "not_validated"} else stage_owned_subreason
+        elif pipeline_status == "ranked_with_cv" or has_cv:
             final_status = "accepted"
         elif pipeline_status in {"ranked_blocked_by_reranker_fit", "ranked_skipped_fit_gate"}:
             final_status = "blocked_by_reranker_fit"
