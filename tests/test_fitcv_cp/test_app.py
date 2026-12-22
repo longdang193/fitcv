@@ -21850,6 +21850,46 @@ def test_disabling_semantic_alignment_preserves_persisted_weights_and_model() ->
     assert reenabled_values["evidence_retrieval.semantic_alignment.required_skill_semantic_weight"] == 0.35
 
 
+def test_reuse_observation_summary_preserves_unknown_overlap() -> None:
+    from datetime import datetime, timezone
+    from fitcv.pipeline import _reuse_anomaly_payload
+    from fitcv_cp.app import _latest_reuse_anomaly_summary
+
+    snapshot = _reuse_anomaly_payload(
+        reuse_metrics={"enrich": {"total_rows": 424, "reused_rows": 4, "fresh_rows": 420, "reuse_rate": 4 / 424}},
+        config={},
+    )
+    event = RunEvent(
+        run_id="r", event_id="e", stage="reuse_anomaly", level="info",
+        message="Low observed reuse rate; eligible prior overlap was not measured",
+        created_at=datetime.now(timezone.utc), payload_json=json.dumps({"output_snapshot": snapshot}),
+    )
+    summary = _latest_reuse_anomaly_summary([event])
+    assert summary["status"] == "observed_low_reuse"
+    assert summary["min_total_rows"] == summary["min_overlap"] == 5
+    assert summary["eligible_prior_overlap_known"] is False
+    assert summary["stages"][0]["eligible_prior_overlap"] is None
+    assert summary["stages"][0]["reused"] == 4
+
+
+def test_legacy_reuse_summary_does_not_claim_historical_overlap() -> None:
+    from datetime import datetime, timezone
+    from fitcv_cp.app import _latest_reuse_anomaly_summary
+
+    snapshot = {"status": "breached", "min_overlap": 5, "reuse_rate_floor": 0.05,
+                "stages": [{"stage_id": "enrich", "total": 424, "reused": 4, "fresh": 420, "reuse_rate": 4 / 424}]}
+    event = RunEvent(
+        run_id="r", event_id="e", stage="reuse_anomaly", level="warning", message="legacy",
+        created_at=datetime.now(timezone.utc), payload_json=json.dumps({"output_snapshot": snapshot}),
+    )
+    summary = _latest_reuse_anomaly_summary([event])
+    assert summary["status"] == "observed_low_reuse"
+    assert summary["eligible_prior_overlap_known"] is False
+    assert summary["min_total_rows"] == 5
+    assert summary["stages"][0]["eligible_prior_overlap"] is None
+    assert json.loads(event.payload_json)["output_snapshot"] == snapshot
+
+
 def test_timeline_ranking_score_results_do_not_count_unscored_as_success():
     ts = datetime.datetime.now(datetime.timezone.utc)
     event = RunEvent(

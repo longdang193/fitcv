@@ -2368,7 +2368,9 @@ def _reuse_anomaly_payload(
     config: dict[str, Any],
 ) -> dict[str, Any] | None:
     guard_cfg = dict((config.get("reuse") or {}).get("anomaly_guard") or {})
-    min_overlap = int(guard_cfg.get("min_overlap", 5) or 5)
+    # The available metrics describe current-run outcomes, not prior eligible
+    # overlap. Preserve the legacy setting as a stage-sample threshold only.
+    min_total_rows = int(guard_cfg.get("min_overlap", 5) or 5)
     floor = float(guard_cfg.get("reuse_rate_floor", 0.05) or 0.05)
     stages: list[dict[str, Any]] = []
     for stage_id, stage_metrics_raw in dict(reuse_metrics or {}).items():
@@ -2389,7 +2391,7 @@ def _reuse_anomaly_payload(
             or 0
         )
         rate = float(stage_metrics.get("reuse_rate") or 0.0)
-        if reused <= 0 or total < min_overlap or rate >= floor:
+        if reused <= 0 or total < min_total_rows or rate >= floor:
             continue
         stages.append(
             {
@@ -2398,17 +2400,18 @@ def _reuse_anomaly_payload(
                 "reused": reused,
                 "fresh": fresh,
                 "reuse_rate": rate,
-                "reason_histogram": {
-                    "exact_fingerprint_match": reused,
-                    "no_reusable_snapshot_match": fresh,
-                },
+                # A fresh execution is not evidence that an eligible prior
+                # snapshot existed or that cache lookup failed.
+                "eligible_prior_overlap": None,
             }
         )
     if not stages:
         return None
     return {
-        "status": "breached",
-        "min_overlap": min_overlap,
+        "status": "observed_low_reuse",
+        "min_overlap": min_total_rows,  # legacy compatibility alias
+        "min_total_rows": min_total_rows,
+        "eligible_prior_overlap_known": False,
         "reuse_rate_floor": floor,
         "stages": stages,
     }
@@ -8392,13 +8395,13 @@ def run_pipeline(
             if reuse_anomaly is not None:
                 reporter.emit(
                     "reuse_anomaly",
-                    "warning",
-                    "Reuse anomaly detected: overlap present but reuse under floor",
+                    "info",
+                    "Low observed reuse rate; eligible prior overlap was not measured",
                     _bounded_event_payload(
                         event_name="reuse_anomaly",
                         event_family="diagnostic",
                         source_stage="cv_generation",
-                        event_status="warning",
+                        event_status="info",
                         output_snapshot=reuse_anomaly,
                     ),
                 )  # type: ignore[union-attr]
