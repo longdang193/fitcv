@@ -4290,3 +4290,39 @@ def test_cv_embedding_snapshot_reuses_jobs_but_not_old_contracts_or_breaker(monk
     assert get(cv_runtime, cfg, text="fresh query") == [1.0]
     assert len(calls) == 3
     assert len(snapshot) == 1
+
+
+def test_immutable_embedding_reuses_cached_vector_and_preserves_list_callers(monkeypatch) -> None:
+    config = {
+        "embedding_backend": "sentence_transformers",
+        "embedding_dimension": 2,
+        "shortlist_embedding_model": "test-norm-model",
+    }
+    contract = evidence_module.build_embedding_contract_fingerprint(config, configured_model="test-norm-model")["fingerprint"]
+    monkeypatch.setattr(evidence_module, "generate_embedding_with_metadata", lambda *_args, **_kwargs: {
+        "embedding": [3.0, 4.0], "backend_id": "sentence_transformers", "contract_fingerprint": contract,
+    })
+    state = evidence_module._semantic_runtime_state()
+    kwargs = dict(config=config, model_name="test-norm-model", runtime_state=state, cache_namespace="job")
+    first = evidence_module._embed_text_cached("norm-test", immutable=True, **kwargs)
+    second = evidence_module._embed_text_cached("norm-test", immutable=True, **kwargs)
+    assert first is second and isinstance(first, tuple)
+    mutable = evidence_module._embed_text_cached("norm-test", **kwargs)
+    assert isinstance(mutable, list)
+    mutable[0] = 100.0
+    assert first == (3.0, 4.0)
+    assert state["job_embedding_fresh_count"] == 1
+    assert state["job_embedding_reused_count"] == 2
+
+
+def test_cosine_norm_cache_preserves_exact_scores_and_is_bounded(monkeypatch) -> None:
+    from collections import OrderedDict
+
+    monkeypatch.setattr(evidence_module, "_SEMANTIC_RUNTIME_EMBEDDING_CACHE_MAX", 2)
+    vectors = [(3.0, 4.0), (1.0, 2.0), (0.0, 0.0), (-1.0, 5.0)]
+    norms = OrderedDict()
+    for first in vectors:
+        for second in vectors:
+            assert evidence_module._cosine_similarity(first, second, norms=norms) == evidence_module._cosine_similarity(list(first), list(second))
+            assert len(norms) <= 2
+    assert all(key == id(vector) for key, (vector, _norm) in norms.items())
