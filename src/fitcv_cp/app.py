@@ -12264,15 +12264,15 @@ def create_app(
 
     @app.get("/runs/{run_id}/stages")
     def get_run_stages(run_id: str) -> dict[str, Any]:
-        detail = _resolve_run_store().get_run_detail(run_id)
-        if detail is None:
+        stages = _resolve_run_store().get_run_stages(run_id)
+        if stages is None:
             raise ApiError(
                 404,
                 "run_not_found",
                 "Run not found.",
                 action="Return to Runs and select an existing Run.",
             )
-        return _data_response(list(detail.get("stages") or []))
+        return _data_response(stages)
 
     @app.get("/runs/{run_id}/jobs")
     def get_run_jobs(

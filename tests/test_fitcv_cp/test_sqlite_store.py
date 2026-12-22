@@ -6382,6 +6382,64 @@ def test_run_detail_projects_input_capabilities_and_integrity_warning() -> None:
     assert detail["integrity_warnings"][0]["code"] == "run_count_mismatch"
 
 
+def test_large_run_detail_uses_only_summary_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    run = _make_run("run-detail-large-artifacts")
+    run.jobs_input_json = json.dumps([{"title": "Analyst", "job_url": "https://example.com/1"}])
+    run.jobs_input_source = "upload"
+    run.jobs_input_manifest_json = json.dumps({"source_filenames": ["jobs.json"]})
+    run.effective_settings_json = json.dumps({"private": "x" * 1000})
+    run.checkpoint_payload_json = json.dumps({"large": "x" * 2_000_000})
+    _insert_run(run)
+
+    original = sqlite_store.get_run(run.run_id)
+    assert original is not None
+    assert original.checkpoint_payload_json == run.checkpoint_payload_json
+
+    def no_full_decode(*_args: Any, **_kwargs: Any) -> Any:
+        pytest.fail("polling must not deserialize the compatibility payload")
+
+    monkeypatch.setattr(sqlite_store, "_pipeline_run_from_json", no_full_decode)
+    detail = sqlite_store.get_run_detail(run.run_id)
+    assert detail is not None
+    assert detail["input"]["jobs_path"] == run.jobs_path
+    assert detail["input"]["jobs_input_source"] == "upload"
+    assert detail["debug_bundle"]["status"] == "available"
+    connection = sqlite_store._sqlite_connection
+
+    @contextlib.contextmanager
+    def no_compatibility_reads(*args: Any, **kwargs: Any) -> Any:
+        with connection(*args, **kwargs) as conn:
+            def authorize(action: int, table: str, column: str, *_unused: Any) -> int:
+                if action == sqlite3.SQLITE_READ and table == "pipeline_runs" and column == "compatibility_json":
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+
+            conn.set_authorizer(authorize)
+            try:
+                yield conn
+            finally:
+                conn.set_authorizer(None)
+
+    monkeypatch.setattr(sqlite_store, "_sqlite_connection", no_compatibility_reads)
+    assert sqlite_store.get_run_stages(run.run_id) == detail["stages"]
+    assert sqlite_store.get_run_stages("missing") is None
+
+
+@pytest.mark.parametrize("legacy_field", ["results_export_json", "effective_settings_json", "cv_generation_debug_json", "stage_artifacts_json", "settings_used_json"])
+def test_run_detail_debug_availability_legacy_fallback(legacy_field: str) -> None:
+    run = _make_run("run-detail-legacy-debug")
+    _insert_run(run)
+    path = Path(sqlite_store._local_sqlite_path())
+    with sqlite_store._sqlite_connection(path) as conn:
+        conn.execute("UPDATE pipeline_runs SET settings_used_json=NULL, compatibility_json=json_set(compatibility_json, ?, ?) WHERE run_id=?", (f"$.{legacy_field}", "\u2003\t", run.run_id))
+        conn.commit()
+    assert sqlite_store.get_run_detail(run.run_id)["debug_bundle"]["status"] == "not_ready"
+    with sqlite_store._sqlite_connection(path) as conn:
+        conn.execute("UPDATE pipeline_runs SET compatibility_json=json_set(compatibility_json, ?, ?) WHERE run_id=?", (f"$.{legacy_field}", "{}", run.run_id))
+        conn.commit()
+    assert sqlite_store.get_run_detail(run.run_id)["debug_bundle"]["status"] == "available"
+
+
 def test_run_detail_summarizes_inputs_and_preserves_artifact_snapshots() -> None:
     run = _make_run("run-detail-input-summary")
     run.jobs_input_json = json.dumps([{"title": "Analyst", "job_url": "https://example.com/1"}])
