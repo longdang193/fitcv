@@ -61,6 +61,7 @@ from fitcv.ranking_contract import (
     SCORE_STATUS_UNSCORED,
     SCORE_STATUS_VALID,
     normalize_score_state,
+    ranking_score_result_counts,
 )
 from fitcv.contracts import (
     build_coverage_fingerprints,
@@ -1817,7 +1818,8 @@ def execute_ranking_stage(
             if str(row.get("ai_score_reuse_status") or "") == "fresh_compute"
         )
         if reporter is not None:
-            reporter.emit("layer3_ai_score", "info", f"AI scored: {len(ai_scores)} jobs")  # type: ignore[union-attr]
+            counts = ranking_score_result_counts(ai_scores)
+            reporter.emit("layer3_ai_score", "info", f"AI scoring finished: {counts['ai_score_valid_count']}/{len(ai_scores)} valid scores")  # type: ignore[union-attr]
         set_span_attributes(
             {
                 "ai_score_candidates": len(ai_score_candidates),

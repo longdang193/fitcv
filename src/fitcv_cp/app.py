@@ -6275,6 +6275,24 @@ def _timeline_stage_summary_message(
                 ("run marked succeeded", payload.get("run_marked_succeeded")),
             ],
         )
+    if event.stage == "layer3_ai_score":
+        # Historical ai_scored_jobs counted all result rows, including failures.
+        total = payload_output.get("ai_score_results_total", payload_output.get("ai_scored_jobs"))
+        valid = payload_output.get("ai_score_valid_count")
+        unscored = payload_output.get("ai_score_unscored_count")
+        invalid = payload_output.get("ai_score_invalid_count")
+        ranking_concurrency = _resolve_concurrency_value(payload_output.get("ranking_concurrency_effective"))
+        if total is not None or ranking_concurrency is not None:
+            return _format_message(
+                "AI scoring results",
+                [
+                    ("jobs", total),
+                    ("valid", valid),
+                    ("unscored", unscored),
+                    ("invalid", invalid),
+                    ("concurrency", ranking_concurrency),
+                ],
+            )
     stage_id = timeline_stage_download_for_event(event.stage)
     if not stage_id:
         return event.message
@@ -6397,22 +6415,6 @@ def _timeline_stage_summary_message(
                     ("skip", distribution.get("skip_count")),
                     ("reused", reuse_metrics.get("reused_ai_scores")),
                     ("fresh", reuse_metrics.get("fresh_ai_scores")),
-                ],
-            )
-    if event.stage == "layer3_ai_score":
-        ai_scored = payload_output.get("ai_scored_jobs")
-        ranking_concurrency = _resolve_concurrency_value(payload_output.get("ranking_concurrency_effective"))
-        details = []
-        if ai_scored is not None:
-            details.append(f"{ai_scored} jobs")
-        if ranking_concurrency is not None:
-            details.append(f"concurrency {ranking_concurrency}")
-        if details:
-            return _format_message(
-                "AI scored",
-                [
-                    ("jobs", ai_scored),
-                    ("concurrency", ranking_concurrency),
                 ],
             )
     if event.stage == "layer4_cv_analysis":

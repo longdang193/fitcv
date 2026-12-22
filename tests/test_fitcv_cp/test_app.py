@@ -21848,3 +21848,24 @@ def test_disabling_semantic_alignment_preserves_persisted_weights_and_model() ->
     assert reenabled_values["evidence_retrieval.semantic_alignment.model"] == "gemini-embedding-001"
     assert reenabled_values["evidence_retrieval.semantic_alignment.required_skill_lexical_weight"] == 0.65
     assert reenabled_values["evidence_retrieval.semantic_alignment.required_skill_semantic_weight"] == 0.35
+
+
+def test_timeline_ranking_score_results_do_not_count_unscored_as_success():
+    ts = datetime.datetime.now(datetime.timezone.utc)
+    event = RunEvent(
+        run_id="r", event_id="e", stage="layer3_ai_score", level="info",
+        message="AI scoring finished: 48/50 valid scores", created_at=ts,
+        payload_json=json.dumps({"output_snapshot": {
+            "ai_scored_jobs": 50,
+            "ai_score_results_total": 50,
+            "ai_score_valid_count": 48,
+            "ai_score_unscored_count": 2,
+            "ai_score_invalid_count": 0,
+            "ranking_concurrency_effective": 4,
+        }}),
+    )
+    message = _timeline_stage_summary_message(event, {})
+    assert "jobs 50" in message and "valid 48" in message and "unscored 2" in message
+    event.payload_json = json.dumps({"output_snapshot": {"ai_scored_jobs": 50}})
+    message = _timeline_stage_summary_message(event, {})
+    assert "AI scoring results" in message and "valid" not in message

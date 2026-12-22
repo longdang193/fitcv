@@ -2071,6 +2071,8 @@ def test_run_pipeline_emits_effective_concurrency_for_enrich_and_ranking_events(
     assert ai_score_event[3]["output_snapshot"]["configured_concurrency"] == 3
     assert ai_score_event[3]["output_snapshot"]["ranking_concurrency_effective"] == 1
     assert ai_score_event[3]["output_snapshot"]["score_state_diagnostics"] == []
+    assert ai_score_event[3]["output_snapshot"]["ai_score_valid_count"] == 1
+    assert ai_score_event[3]["output_snapshot"]["ai_score_results_total"] == 1
     ranking_event = next(event for event in reporter.events if event[0] == "layer3_ranking")
     assert ranking_event[3] is not None
     assert ranking_event[3]["output_snapshot"]["configured_concurrency"] == 3
