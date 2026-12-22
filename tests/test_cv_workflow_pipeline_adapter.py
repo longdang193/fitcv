@@ -130,3 +130,14 @@ def test_workflow_adapter_rejects_unusable_markdown_but_persists_reviewable_mark
     assert _is_persistable_cv_generation_result(invalid_markdown)
     assert not _is_persistable_cv_generation_result(comment_only)
     assert not _is_persistable_cv_generation_result(empty)
+
+
+def test_workflow_adapter_counts_manifest_final_corrections():
+    adapted = _adapt_cv_workflow_result(
+        {"outcome": "review_required", "verdict": "REVISE", "cv_markdown": "# CV\n",
+         "revision_count": 3, "revision_budget": 3,
+         "final_corrections": ["private correction 1", "private correction 2"]},
+        fit_classification="strong",
+    )
+    assert adapted["review_diagnostics"]["correction_count"] == 2
+    assert "private correction" not in str(adapted["review_diagnostics"])

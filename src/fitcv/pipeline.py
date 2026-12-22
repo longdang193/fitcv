@@ -2938,7 +2938,8 @@ def _adapt_cv_workflow_result(
     }
     review_diagnostics = None
     if status == "review_required":
-        corrections = workflow_result.get("corrections")
+        # Runtime manifests use final_corrections; older callers used corrections.
+        corrections = workflow_result.get("final_corrections", workflow_result.get("corrections"))
         raw_reason = str(workflow_result.get("reason") or "")
         allowed_check_errors = {"markdown_empty", "invalid_frontmatter", "missing_document_title", "unresolved_placeholder"}
         review_diagnostics = {

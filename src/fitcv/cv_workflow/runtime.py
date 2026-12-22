@@ -268,6 +268,11 @@ def _invoke_agent(
     if result.status != "succeeded":
         failure = result.failure
         code = str(getattr(failure, "code", "agent_failed") or "agent_failed")
+        if template_composer and code == "parse_error":
+            # The transport retry budget has been exhausted, but malformed JSON
+            # is a correctable composition failure. Spend only a remaining
+            # workflow round with explicit feedback; never validate raw output.
+            raise CvCompositionRejected(f"{prompt_id}:{code}", ["invalid_cv_template_json"])
         if template_composer and result.validation is not None:
             # Expose only stage-owned codes, never a model-supplied reference or source text.
             errors = list(result.validation.errors)

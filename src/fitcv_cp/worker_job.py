@@ -2792,7 +2792,8 @@ def _build_cv_generation_debug_payload(
             record["reranker_fit_label"] = ranking_fit_label
     debug_records = json_safe(debug_records)
     accepted_artifact_events: list[dict[str, Any]] = []
-    for record in debug_records:
+    # Render proof is bound to the canonical content, never its debug preview.
+    for record in source_records:
         artifact_id = str(record.get("cv_version_id") or "").strip()
         if str(record.get("status") or "").strip() != "accepted" or not artifact_id:
             continue

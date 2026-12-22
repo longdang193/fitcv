@@ -1605,3 +1605,35 @@ def test_invalid_structured_revision_keeps_prior_draft_without_a_stale_validator
     assert result["verdict"] == ""
     assert result["check_errors"] == ["unknown_cv_source_ref:projects"]
     assert result["corrections"] == ["Clarify the scope of the reporting work."]
+
+
+def test_structured_composer_parse_failure_is_correctable(monkeypatch):
+    from fitcv.cv_workflow import runtime
+    from fitcv.cv_workflow.graph import CvCompositionRejected
+    from types import SimpleNamespace
+
+    monkeypatch.setattr("fitcv.llm_runtime.execute_llm_task", lambda *_args, **_kwargs: SimpleNamespace(
+        status="failed", failure=SimpleNamespace(code="parse_error"), validation=None,
+    ))
+    monkeypatch.setattr("fitcv.runtime_routing.resolve_llm_routing", lambda *_args, **_kwargs: None)
+    with pytest.raises(CvCompositionRejected) as exc:
+        runtime._invoke_agent("cv_workflow.compose.v3", _base_state(), {}, structured=True)
+    assert exc.value.errors == ["invalid_cv_template_json"]
+
+
+def test_correctable_composer_parse_failure_uses_remaining_round():
+    from fitcv.cv_workflow.graph import CvCompositionRejected
+    calls = []
+    def compose(state):
+        calls.append(state["revision_count"])
+        if len(calls) == 1:
+            raise CvCompositionRejected("cv_workflow.compose.v3:parse_error", ["invalid_cv_template_json"])
+        assert state["check_errors"] == ["invalid_cv_template_json"]
+        return "# Candidate\n\n## Summary\nGrounded content."
+    result = build_cv_workflow(
+        lambda _state: "# Research", compose,
+        lambda _state: {"verdict": "PASS", "corrections": []},
+        markdown_check=lambda *_args: [],
+    ).invoke({**_base_state(), "revision_budget": 2})
+    assert calls == [1, 2]
+    assert result["outcome"] == "accepted"
