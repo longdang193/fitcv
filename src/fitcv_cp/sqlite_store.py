@@ -14444,6 +14444,24 @@ def _positive_int_or_none(value: Any) -> int | None:
     return parsed if parsed >= 1 else None
 
 
+def _read_job_projection_compatibility(conn: sqlite3.Connection, run_id: str) -> dict[str, Any] | None:
+    """Load only the legacy export and ranking configuration inputs for job tables."""
+    row = conn.execute(
+        """SELECT
+               CASE WHEN json_type(compatibility_json, '$.results_export_json') = 'text'
+                    THEN json_extract(compatibility_json, '$.results_export_json') END AS results_export_json,
+               CASE WHEN json_type(compatibility_json, '$.stage_transition_artifacts_json') = 'text'
+                    THEN json_extract(compatibility_json, '$.stage_transition_artifacts_json') END AS stage_transition_artifacts_json,
+               CASE WHEN json_type(compatibility_json, '$.effective_settings_json') = 'text'
+                    THEN json_extract(compatibility_json, '$.effective_settings_json') END AS effective_settings_json,
+               CASE WHEN json_type(compatibility_json, '$.settings_used_json') = 'text'
+                    THEN json_extract(compatibility_json, '$.settings_used_json') END AS settings_used_json
+           FROM pipeline_runs WHERE run_id=?""",
+        (run_id,),
+    ).fetchone()
+    return dict(row) if row is not None else None
+
+
 def _resolve_configured_final_top_n(run_compatibility: dict[str, Any] | None) -> int:
     if isinstance(run_compatibility, dict):
         stage_artifacts = _decode_json_or_none(run_compatibility.get("stage_transition_artifacts_json"))
@@ -14616,9 +14634,7 @@ def _filtered_run_job_rows(
         bookmark_rows = conn.execute(
             "SELECT * FROM bookmarks WHERE run_id=? AND run_job_id IS NOT NULL", (run_id,)
         ).fetchall()
-        run_row = conn.execute(
-            "SELECT compatibility_json FROM pipeline_runs WHERE run_id=?", (run_id,)
-        ).fetchone()
+        run_compatibility = _read_job_projection_compatibility(conn, run_id)
         structured_by_identity = _run_structured_payloads(conn, run_id)
         usable_cv_job_ids = _usable_cv_job_ids(conn, run_id)
         cv_publication_by_job = {
@@ -14632,7 +14648,6 @@ def _filtered_run_job_rows(
             str(result_row["stage_id"])
         ] = result_row
     bookmarks = {str(row["run_job_id"]): dict(row) for row in bookmark_rows}
-    run_compatibility = _decode_json_or_none(run_row["compatibility_json"]) if run_row else None
     configured_final_top_n = _resolve_configured_final_top_n(run_compatibility)
     run_payload = _decode_json_or_none(
         run_compatibility.get("results_export_json")
@@ -15709,10 +15724,7 @@ def _select_run_job_ids_legacy(
         (run_id,),
     ).fetchall()
     structured_by_identity = _run_structured_payloads(conn, run_id)
-    run_row = conn.execute(
-        "SELECT compatibility_json FROM pipeline_runs WHERE run_id=?", (run_id,)
-    ).fetchone()
-    compatibility = _decode_json_or_none(run_row["compatibility_json"]) if run_row else None
+    compatibility = _read_job_projection_compatibility(conn, run_id)
     export_payload = _decode_json_or_none(
         compatibility.get("results_export_json") if isinstance(compatibility, dict) else None
     )
@@ -16033,9 +16045,6 @@ def _hydrate_run_job_ids(
     cv_rows_by_job: dict[str, list[sqlite3.Row]] = {}
     for cv_row in cv_rows:
         cv_rows_by_job.setdefault(str(cv_row["run_job_id"]), []).append(cv_row)
-    run_row = None if selected_context is not None else conn.execute(
-        "SELECT compatibility_json FROM pipeline_runs WHERE run_id=?", (run_id,)
-    ).fetchone()
     source_snapshots_by_id = {
         str(row["run_job_id"]): json.loads(str(row["source_snapshot_json"]))
         for row in jobs
@@ -16076,7 +16085,7 @@ def _hydrate_run_job_ids(
         run_payload = selected_context["run_payload"]
         run_compatibility = selected_context.get("run_compatibility")
     else:
-        run_compatibility = _decode_json_or_none(run_row["compatibility_json"]) if run_row else None
+        run_compatibility = _read_job_projection_compatibility(conn, run_id)
         run_payload = _decode_json_or_none(
             run_compatibility.get("results_export_json")
             if isinstance(run_compatibility, dict)
