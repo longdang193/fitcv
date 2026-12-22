@@ -42,7 +42,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 from fitcv.candidate import (
     converge_candidate_profile_for_runtime,
@@ -796,12 +796,27 @@ def _clamp_score(value: float) -> float:
     return max(0.0, min(float(value), 1.0))
 
 
-def _cosine_similarity(lhs: list[float], rhs: list[float]) -> float:
+def _cosine_similarity(
+    lhs: Sequence[float], rhs: Sequence[float],
+    *, norms: OrderedDict[int, tuple[Sequence[float], float]] | None = None,
+) -> float:
     if not lhs or not rhs or len(lhs) != len(rhs):
         return 0.0
     numerator = sum(left * right for left, right in zip(lhs, rhs, strict=False))
-    lhs_norm = math.sqrt(sum(value * value for value in lhs))
-    rhs_norm = math.sqrt(sum(value * value for value in rhs))
+    def norm(vector: Sequence[float]) -> float:
+        if norms is not None and isinstance(vector, tuple):
+            cached = norms.get(id(vector))
+            if cached is not None and cached[0] is vector:
+                norms.move_to_end(id(vector))
+                return cached[1]
+            result = math.sqrt(sum(value * value for value in vector))
+            # Keep the vector alive with the norm, preventing object-ID reuse.
+            _remember_lru(norms, id(vector), (vector, result), _SEMANTIC_RUNTIME_EMBEDDING_CACHE_MAX)
+            return result
+        return math.sqrt(sum(value * value for value in vector))
+
+    lhs_norm = norm(lhs)
+    rhs_norm = norm(rhs)
     if lhs_norm <= 0.0 or rhs_norm <= 0.0:
         return 0.0
     return _clamp_score(numerator / (lhs_norm * rhs_norm))
@@ -1228,7 +1243,8 @@ def _embed_text_cached(
     model_name: str,
     runtime_state: dict[str, Any],
     cache_namespace: str,
-) -> list[float]:
+    immutable: bool = False,
+) -> Sequence[float]:
     normalized_text = " ".join(str(text).split()).strip()
     if not normalized_text:
         return []
@@ -1265,7 +1281,7 @@ def _embed_text_cached(
             _remember_lru(embedding_cache, cache_key, cached, _SEMANTIC_RUNTIME_EMBEDDING_CACHE_MAX)
     if cached is not None:
         _increment_semantic_count(runtime_state, f"{cache_namespace}_embedding_reused_count")
-        return list(cached.vector)
+        return cached.vector if immutable else list(cached.vector)
 
     rejected = run_state.get("deterministic_input_rejections", {}).get(cache_key)
     if isinstance(rejected, dict):
@@ -1412,7 +1428,7 @@ def _embed_text_cached(
             with _CANDIDATE_EMBEDDING_CACHE_LOCK:
                 _remember_lru(_CANDIDATE_EMBEDDING_CACHE, cache_key, record, _CANDIDATE_EMBEDDING_CACHE_MAX)
     _increment_semantic_count(runtime_state, f"{cache_namespace}_embedding_fresh_count")
-    return list(vector)
+    return vector if immutable else list(vector)
 
 
 def _context_terms(job_context: dict[str, Any]) -> list[str]:
@@ -1585,6 +1601,7 @@ def _semantic_similarity(
         model_name=model_name,
         runtime_state=runtime_state,
         cache_namespace="candidate",
+        immutable=True,
     )
     if not item_vector:
         return None
@@ -1598,10 +1615,11 @@ def _semantic_similarity(
             model_name=model_name,
             runtime_state=runtime_state,
             cache_namespace="job",
+            immutable=True,
         )
         if not job_vector:
             return None
-        score = _cosine_similarity(item_vector, job_vector)
+        score = _cosine_similarity(item_vector, job_vector, norms=runtime_state.get("_embedding_norms"))
         if best_score is None or score > best_score:
             best_score = score
             if match_detail is not None:
@@ -4474,6 +4492,7 @@ def retrieve_evidence_bundle(
     run_state = runtime_state if runtime_state is not None else _semantic_runtime_state()
     runtime_state = _semantic_job_runtime_state(run_state)
     runtime_state["_embedding_requests"] = OrderedDict()
+    runtime_state["_embedding_norms"] = OrderedDict()
 
     def _build_channel_pools() -> dict[str, list[dict[str, Any]]]:
         return {
