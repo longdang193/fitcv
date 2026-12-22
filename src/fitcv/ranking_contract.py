@@ -155,6 +155,19 @@ def is_finite_score(value: Any) -> bool:
     )
 
 
+def ranking_score_result_counts(rows: list[dict[str, Any]]) -> dict[str, int]:
+    """Count normalized score outcomes, not merely returned result rows."""
+    counts = {"valid": 0, "unscored": 0, "invalid": 0}
+    for row in rows:
+        counts[normalize_score_state(row)["score_status"]] += 1
+    return {
+        "ai_score_results_total": len(rows),
+        "ai_score_valid_count": counts["valid"],
+        "ai_score_unscored_count": counts["unscored"],
+        "ai_score_invalid_count": counts["invalid"],
+    }
+
+
 def normalize_score_state(row: Mapping[str, Any]) -> dict[str, Any]:
     """Normalize current and legacy score rows without inventing scores."""
     raw_status = str(row.get("score_status") or "").strip().lower()

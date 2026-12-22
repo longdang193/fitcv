@@ -241,6 +241,7 @@ from fitcv.ranking_contract import (
     build_ranking_cv_handoff,
     fit_label_from_score,
     normalize_score_state,
+    ranking_score_result_counts,
     project_legacy_ranking_aliases,
     resolve_fit_label_for_row,
 )
@@ -5858,18 +5859,20 @@ def run_pipeline(
                 fresh_scoring_count,
             )
             ranked = list(state["ranked"])
+            score_result_counts = ranking_score_result_counts(ai_scores)
             if reporter is not None:
                 reporter.emit(  # type: ignore[union-attr]
                     "layer3_ai_score",
                     "info",
-                    f"AI scored: {len(ai_scores)} jobs",
+                    f"AI scoring finished: {score_result_counts['ai_score_valid_count']}/{len(ai_scores)} valid scores",
                     _bounded_event_payload(
                         event_name="ranking_ai_scored",
                         event_family="summary",
                         source_stage="ranking",
                         event_status="completed",
                         output_snapshot={
-                            "ai_scored_jobs": len(ai_scores),
+                            "ai_scored_jobs": len(ai_scores),  # legacy result-row count
+                            **score_result_counts,
                             "configured_concurrency": ranking_concurrency,
                             "ranking_concurrency_effective": ranking_effective_concurrency,
                             "score_state_diagnostics": _build_ranking_score_state_diagnostics(

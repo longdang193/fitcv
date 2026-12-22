@@ -23,6 +23,7 @@ from fitcv.ranking_contract import (
     canonicalize_ranking_cv_handoff,
     fit_label_from_score,
     normalize_score_state,
+    ranking_score_result_counts,
     resolve_fit_label_for_row,
     validate_weight_contract,
 )
@@ -146,3 +147,17 @@ def test_resolve_fit_label_for_row_recomputes_contradictory_persisted_label() ->
         {"baseline_fit": 0.8, "baseline_fit_label": "skip"}, config
     ) == "strong"
 
+
+
+def test_score_result_counts_separate_valid_unscored_and_invalid():
+    rows = ([{"ai_score": 0.8}] * 48 + [
+        {"score_status": "unscored", "failure_code": "input_budget_exceeded"},
+        {"score_status": "unscored", "failure_code": "input_budget_exceeded"},
+    ])
+    assert ranking_score_result_counts(rows) == {
+        "ai_score_results_total": 50,
+        "ai_score_valid_count": 48,
+        "ai_score_unscored_count": 2,
+        "ai_score_invalid_count": 0,
+    }
+    assert ranking_score_result_counts([{"score_status": "invalid"}])["ai_score_invalid_count"] == 1

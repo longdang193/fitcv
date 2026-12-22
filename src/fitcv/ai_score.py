@@ -659,12 +659,18 @@ def build_ranking_request(
         supporting = [index for index in visible_indices if index not in protected_set]
         job_context = job_payload
         candidate_context = candidate_payload
+        dense_json = False
+
+        def context_text(payload: dict[str, Any]) -> str:
+            if dense_json:
+                return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            return _serialize_payload(payload)
 
         def job_text() -> str:
-            return jd_summary if job_context is None else _serialize_payload(job_context)
+            return jd_summary if job_context is None else context_text(job_context)
 
         def candidate_text_at_budget() -> str:
-            return candidate_text if candidate_context is None else _serialize_payload(candidate_context)
+            return candidate_text if candidate_context is None else context_text(candidate_context)
 
         def render_at(indices: list[int]) -> str:
             return render_prompt(
@@ -689,6 +695,12 @@ def build_ranking_request(
                 if candidate_payload is not None else None
             )
             prompt_cache.clear()
+            if not fits([]):
+                # Removing JSON separator whitespace is lossless. Keep the
+                # configured cap and all mandatory facts before refusing a job.
+                dense_json = True
+                prompt_cache.clear()
+                truncation_steps.append("mandatory_core:dense_json")
             if not fits([]):
                 raise RankingInputBudgetExceeded(
                     f"ranking request mandatory contract exceeds {request_max_chars:,} characters",
