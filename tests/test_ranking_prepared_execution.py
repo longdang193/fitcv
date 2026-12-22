@@ -1,6 +1,5 @@
 """Ranking safety and request reuse through the real request and scoring paths."""
 
-from contextlib import nullcontext
 from threading import Event, Lock
 from types import SimpleNamespace
 
@@ -36,7 +35,7 @@ def _stage(
         candidate_summary="", profile={"skills": ["SQL"]},
         config={"pipeline": {"ai_score_top_n": len(jobs)}}, final_top_n=len(jobs),
         reporter=None, pipeline_store=SimpleNamespace(store_final_ranking=persist or (lambda *_: None)),
-        observe_span=lambda *a, **k: nullcontext(), set_span_attributes=lambda *_: None,
+
         cancellation_check=cancel, cancellation_error_cls=_Cancelled,
         ranking_ai_score_reuse_index={} if reuse is None else reuse,
         build_ai_score_input_fingerprint=fingerprint or ai_score.build_ai_score_input_fingerprint,

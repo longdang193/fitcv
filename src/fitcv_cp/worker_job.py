@@ -79,11 +79,7 @@ from fitcv.pipeline_contracts import (
     build_diagnostic_registry,
     normalize_diagnostic,
 )
-from fitcv.telemetry import (
-    build_langfuse_trace_attributes,
-    observe_span,
-    set_span_attributes,
-)
+from fitcv.trace_context import local_trace_scope
 from fitcv_cp.backend_runtime import resolve_backend_runtime, resolve_backend_runtime_or_active, set_backend_runtime
 from fitcv_cp.sqlite_store import (
     DatabaseSchemaIncompatibleError,
@@ -1425,13 +1421,7 @@ def _execute_single_job_stage7(
     allow_outside_cutoff_export_fallback: bool = False,
 ) -> None:
     load_dotenv_defaults()
-    from fitcv_cp.reporter import (
-        ProcessEventDeliveryLease,
-        acquire_process_event_delivery_loop,
-        release_process_event_delivery_loop,
-    )
 
-    delivery_lease: ProcessEventDeliveryLease | None = None
     runtime = resolve_backend_runtime()
     set_backend_runtime(runtime)
     if str(runtime.sqlite_path or "").strip():
@@ -1440,7 +1430,6 @@ def _execute_single_job_stage7(
         startup_control_plane_database(database_path, candidate_profile_path)
         ensure_control_plane_database(database_path, candidate_profile_path)
     client = None
-    delivery_lease = acquire_process_event_delivery_loop(limit=20)
     now = datetime.datetime.now(datetime.timezone.utc)
     reserved_version_id: str | None = str(cv_version_id or "").strip() or None
     evaluation_id: str | None = None
@@ -1951,11 +1940,6 @@ def _execute_single_job_stage7(
         )
         raise
     finally:
-        release_process_event_delivery_loop(
-            delivery_lease,
-            final_drain=True,
-            shutdown_deadline=time.monotonic() + 5.5,
-        )
         from fitcv.llm_runtime import close_ranking_transport_pool
 
         close_ranking_transport_pool()
@@ -3904,14 +3888,8 @@ def execute_pipeline_run(
 ) -> None:
     load_dotenv_defaults()
     jobs_path = str(_resolve_run_path(jobs_path, config_path=config_path))
-    from fitcv_cp.reporter import (
-        PipelineReporter,
-        ProcessEventDeliveryLease,
-        acquire_process_event_delivery_loop,
-        release_process_event_delivery_loop,
-    )
+    from fitcv_cp.reporter import PipelineReporter
 
-    delivery_lease: ProcessEventDeliveryLease | None = None
     runtime = resolve_backend_runtime()
     set_backend_runtime(runtime)
     database_path: Path | None = None
@@ -3941,29 +3919,7 @@ def execute_pipeline_run(
         except Exception:
             pass
 
-    delivery_lease = acquire_process_event_delivery_loop(limit=20)
-
-    with observe_span(
-        "fitcv.worker_job",
-        attributes={
-            "run_id": run_id,
-            "backend_type": str(runtime.backend_type),
-            **build_langfuse_trace_attributes(
-                trace_name="fitcv.worker_job",
-                session_id=run_id,
-                input_payload={
-                    "run_id": run_id,
-                    "jobs_path": jobs_path,
-                    "config_path": config_path,
-                    "backend_type": str(runtime.backend_type),
-                },
-                metadata={
-                    "scope": "control_plane_worker",
-                    "backend_type": str(runtime.backend_type),
-                },
-            ),
-        },
-    ):
+    with local_trace_scope("fitcv.worker_job", run_id=run_id):
         try:
             current_run_record = get_run(run_id, client=client)
             if current_run_record and current_run_record.cancel_requested_at is not None:
@@ -3980,7 +3936,6 @@ def execute_pipeline_run(
                     _run_cancelled_event(run_id, "Run cancelled before pipeline execution started"),
                     client=client,
                 )
-                set_span_attributes({"run_terminal_status": str(RunStatus.CANCELLED)})
                 return
             # ── Step 1: Claim exclusive attempt ownership & mark running ─────────
             from fitcv_cp.retry_settings import get_run_retry_settings
@@ -4037,12 +3992,6 @@ def execute_pipeline_run(
                     )
                 except Exception as inner:
                     logger.warning("[run_id=%s] Failed to append run_attempt_rejected event: %s", run_id, inner)
-                set_span_attributes(
-                    {
-                        "run_attempt_rejected": True,
-                        "run_attempt_reject_reason": reject_reason,
-                    }
-                )
                 return
 
             update_run_status(
@@ -4087,13 +4036,7 @@ def execute_pipeline_run(
                         lease_controller.assert_owned()
 
             # ── Step 2: Read current row (reads cancel_requested_at + config snapshot)
-            with observe_span(
-                "run.resolve_context",
-                attributes={
-                    "run_id": run_id,
-                    "backend_type": str(runtime.backend_type),
-                },
-            ):
+            with local_trace_scope("run.resolve_context", run_id=run_id):
                 run_record = get_run(run_id, client=client)
                 effective_config: dict[str, Any] | None = None
                 if run_record and run_record.effective_settings_json:
@@ -4133,44 +4076,6 @@ def execute_pipeline_run(
                     except Exception as exc:
                         logger.warning("[run_id=%s] Failed to parse checkpoint payload: %s", run_id, exc)
 
-                set_span_attributes(
-                    {
-                        "run_mode": run_mode,
-                        "next_stage": next_stage,
-                        "has_effective_config": effective_config is not None,
-                        "has_replay_context": replay_context is not None,
-                        "has_checkpoint_payload": checkpoint_payload is not None,
-                        **build_langfuse_trace_attributes(
-                            session_id=run_id,
-                            user_id=str(getattr(run_record, "triggered_by", "") or "").strip() or None,
-                            input_payload={
-                                "run_id": run_id,
-                                "jobs_path": str(getattr(run_record, "jobs_path", "") or jobs_path or ""),
-                                "config_path": str(getattr(run_record, "config_path", "") or config_path or ""),
-                                "run_mode": run_mode,
-                                "next_stage": next_stage if run_mode == "manual_staged" else None,
-                                "jobs_input_source": getattr(run_record, "jobs_input_source", None),
-                                "candidate_profile_source": getattr(run_record, "candidate_profile_source", None),
-                            },
-                            metadata={
-                                "scope": "control_plane_worker",
-                                "backend_type": str(runtime.backend_type),
-                                "trigger_source": getattr(run_record, "trigger_source", None),
-                                "run_mode": run_mode,
-                                "next_stage": next_stage,
-                                "has_effective_config": effective_config is not None,
-                                "has_replay_context": replay_context is not None,
-                                "has_checkpoint_payload": checkpoint_payload is not None,
-                                "jobs_input_source": getattr(run_record, "jobs_input_source", None),
-                                "candidate_profile_source": getattr(run_record, "candidate_profile_source", None),
-                            },
-                            extra_attributes={
-                                "langfuse.user.id": str(getattr(run_record, "triggered_by", "") or "").strip() or None,
-                            },
-                        ),
-                    }
-                )
-
             # ── Step 3: Early-exit if cancellation already requested ──────────────
             if run_record and run_record.cancel_requested_at is not None:
                 logger.info("[run_id=%s] Cancellation already requested — exiting early", run_id)
@@ -4187,7 +4092,6 @@ def execute_pipeline_run(
                     _run_cancelled_event(run_id, "Run cancelled before pipeline execution started"),
                     client=client,
                 )
-                set_span_attributes({"run_terminal_status": str(RunStatus.CANCELLED)})
                 return
 
             # ── Step 4: Run pipeline with cooperative cancellation check ──────────
@@ -4278,15 +4182,7 @@ def execute_pipeline_run(
                 if run_mode == "stage_replay"
                 else next_stage if run_mode == "manual_staged" else None
             )
-            with observe_span(
-                "run.execute_pipeline",
-                attributes={
-                    "run_id": run_id,
-                    "run_mode": run_mode,
-                    "start_stage": pipeline_start_stage,
-                    "stop_after_stage": pipeline_stop_after_stage,
-                },
-            ):
+            with local_trace_scope("run.execute_pipeline", run_id=run_id):
                 summary = run_pipeline(
                     jobs_path=jobs_path,
                     config_path=config_path,
@@ -4504,20 +4400,10 @@ def execute_pipeline_run(
                     ),
                     client=client,
                 )
-                set_span_attributes({
-                    "run_terminal_status": str(RunStatus.AWAITING_CONTINUE),
-                    "paused_after_stage": paused_after_stage,
-                })
                 return
 
             # ── Step 5: Terminalize or park for review ───────────────────────────
-            with observe_span(
-                "run.finalize_status",
-                attributes={
-                    "run_id": run_id,
-                    "run_mode": run_mode,
-                },
-            ):
+            with local_trace_scope("run.finalize_status", run_id=run_id):
                 cv_debug_records = [
                     item for item in list(summary.get("cv_generation_debug_records") or [])
                     if isinstance(item, dict)
@@ -4643,14 +4529,6 @@ def execute_pipeline_run(
                 terminal_revision = getattr(terminal_run, "row_revision", None)
                 finished_at = datetime.datetime.now(datetime.timezone.utc)
                 artifact_snapshot_at = finished_at
-                set_span_attributes(
-                    {
-                        "review_required_total": int(sum(review_reason_counts.values())),
-                        "review_required_remaining": int(pending_review_required),
-                        "review_required_remaining_missing_job_url": int(pending_review_required_missing_job_url),
-                        "run_terminal_status": str(terminal_status),
-                    }
-                )
                 attempt_terminal_persisted = False
                 if lease_controller is not None:
                     lease_controller.assert_owned()
@@ -5076,12 +4954,6 @@ def execute_pipeline_run(
                 reason,
                 exc,
             )
-            set_span_attributes(
-                {
-                    "run_attempt_ownership_lost": True,
-                    "run_attempt_ownership_lost_reason": reason,
-                }
-            )
             try:
                 append_event(
                     RunEvent(
@@ -5122,7 +4994,6 @@ def execute_pipeline_run(
                     return
             logger.info("[run_id=%s] Pipeline cancelled at checkpoint: %s", run_id, exc)
             cancelled_at = datetime.datetime.now(datetime.timezone.utc)
-            set_span_attributes({"run_terminal_status": str(RunStatus.CANCELLED)})
             try:
                 append_event(
                     RunEvent(
@@ -5264,10 +5135,6 @@ def execute_pipeline_run(
                             durable_intent.get("reason"),
                         )
                     else:
-                        set_span_attributes({
-                            "run_terminal_status": str(RunStatus.FAILED),
-                            "run_attempt_failure_intent": True,
-                        })
                         try:
                             append_event(intent_event, client=client)
                         except Exception as event_exc:
@@ -5283,10 +5150,6 @@ def execute_pipeline_run(
                         intent_exc,
                     )
                 return
-            set_span_attributes({
-                "run_terminal_status": str(RunStatus.FAILED),
-                "error.message": str(exc),
-            })
             error_detail_limit = getattr(settings, "error_detail_limit", 2048) if settings is not None else 2048
             classification = classify_exception_for_retry(exc)
             try:
@@ -5400,12 +5263,6 @@ def execute_pipeline_run(
         finally:
             if lease_controller is not None:
                 lease_controller.stop_heartbeat()
-            if delivery_lease is not None:
-                release_process_event_delivery_loop(
-                    delivery_lease,
-                    final_drain=True,
-                    shutdown_deadline=time.monotonic() + 5.5,
-                )
             from fitcv.llm_runtime import close_ranking_transport_pool
 
             close_ranking_transport_pool()

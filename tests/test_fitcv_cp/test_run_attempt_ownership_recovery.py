@@ -110,17 +110,6 @@ def _insert_test_run(
     return run
 
 
-class _NoopDeliveryLoop:
-    def __init__(self, *args, **kwargs) -> None:
-        pass
-
-    def start(self) -> "_NoopDeliveryLoop":
-        return self
-
-    def stop(self, *args, **kwargs) -> None:
-        pass
-
-
 def test_sqlite_store_facade_exports_run_attempt_persistence() -> None:
     assert sqlite_store.claim_run_attempt is run_attempt_store.claim_run_attempt
     assert sqlite_store.renew_run_attempt_lease is run_attempt_store.renew_run_attempt_lease
@@ -241,7 +230,7 @@ def test_quiet_active_worker_renews_liveness_independently_and_stays_alive(
         }
 
     with (
-        patch("fitcv_cp.reporter.ProcessEventDeliveryLoop", _NoopDeliveryLoop),
+
         patch(
             "fitcv_cp.retry_settings.get_run_retry_settings",
             return_value=_retry_settings(lease_seconds=0.35),
@@ -696,7 +685,7 @@ def test_worker_fences_and_aborts_cleanly_after_lost_ownership(
         return {"run_id": run_id, "total_jobs": 1, "passed_filter": 1, "ranked": 1, "cvs_generated": 0}
 
     with (
-        patch("fitcv_cp.reporter.ProcessEventDeliveryLoop", _NoopDeliveryLoop),
+
         patch("fitcv_cp.retry_settings.get_run_retry_settings", return_value=_retry_settings(lease_seconds=60)),
         patch("fitcv_cp.worker_job.run_pipeline", side_effect=_pipeline_losing_ownership),
         patch("fitcv_cp.worker_job.persist_terminal_run_artifact_mirror"),
@@ -796,7 +785,7 @@ def test_concurrent_duplicate_worker_execution_is_prevented(
         return {"run_id": run_id, "total_jobs": 1, "passed_filter": 1, "ranked": 1, "cvs_generated": 0}
 
     with (
-        patch("fitcv_cp.reporter.ProcessEventDeliveryLoop", _NoopDeliveryLoop),
+
         patch("fitcv_cp.retry_settings.get_run_retry_settings", return_value=_retry_settings(lease_seconds=60)),
         patch("fitcv_cp.worker_job.run_pipeline", side_effect=_guarded_pipeline),
         patch("fitcv_cp.worker_job.persist_terminal_run_artifact_mirror"),

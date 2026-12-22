@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import logging
 import os
-import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -69,13 +68,6 @@ def build_app() -> Any:
     set_backend_runtime(runtime)
     redis_url = None if local_mode else os.environ.get("REDIS_URL", "redis://redis:6379/0")
     logger.info("control-plane backend mode: sqlite")
-    from fitcv_cp.reporter import (
-        ProcessEventDeliveryLoop,
-        acquire_process_event_delivery_loop,
-        release_process_event_delivery_loop,
-    )
-
-    delivery_loop = ProcessEventDeliveryLoop(limit=20)
 
     @asynccontextmanager
     async def lifespan(_application: Any) -> AsyncIterator[None]:
@@ -91,18 +83,9 @@ def build_app() -> Any:
             reconcile_abandoned_attempts(_application.state.run_store)
         except Exception as exc:
             logger.warning("Startup run reconciliation failed: %s", exc)
-        delivery_lease = acquire_process_event_delivery_loop(
-            limit=20,
-            loop=delivery_loop,
-        )
         try:
             yield
         finally:
-            release_process_event_delivery_loop(
-                delivery_lease,
-                final_drain=True,
-                shutdown_deadline=time.monotonic() + 5.5,
-            )
             from fitcv.llm_runtime import close_ranking_transport_pool
 
             close_ranking_transport_pool()
@@ -112,10 +95,6 @@ def build_app() -> Any:
         backend_runtime=runtime,
         lifespan=lifespan,
     )
-    if not hasattr(application, "state"):
-        return application
-    application.state.process_event_delivery_loop = delivery_loop
-
     return application
 
 

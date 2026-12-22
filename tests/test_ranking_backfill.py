@@ -1,4 +1,3 @@
-from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -44,7 +43,7 @@ def _stage(
         candidate_summary="", profile={}, config={"pipeline": {"ai_score_top_n": initial}},
         final_top_n=target if target is not None else initial, reporter=None,
         pipeline_store=SimpleNamespace(store_final_ranking=lambda *_a: None),
-        observe_span=lambda *a, **k: nullcontext(), set_span_attributes=lambda *a: None,
+
         cancellation_check=None, cancellation_error_cls=RuntimeError,
         ranking_ai_score_reuse_index=reuse or {},
         build_ai_score_input_fingerprint=lambda job, *a, **k: {"fingerprint": str(job["run_job_id"])},

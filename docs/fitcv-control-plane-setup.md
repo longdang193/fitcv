@@ -202,22 +202,6 @@ docker compose up -d --build redis web worker
 | `start_worker.ps1` | source Windows-safe RQ worker |
 | `docker-compose.yml` | server `redis`, `web`, and `worker` services |
 
-## OpenTelemetry Collector Setup
+## Local run diagnostics
 
-Developer/server mode may export telemetry in addition to persisted run artifacts:
-
-```powershell
-$env:FITCV_OTEL_ENABLED="true"
-$env:FITCV_OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:3000/api/public/otel/v1/traces"
-$env:FITCV_OTEL_SERVICE_NAME="fitcv-control-plane"
-```
-
-This matches the local `start_web.ps1` default for Langfuse. Set
-`FITCV_LANGFUSE_ENABLED="false"` and `FITCV_OTEL_ENABLED="false"` when no local
-collector is available. When no external Langfuse rich-IO sink is configured
-(disabled or missing credentials/base URL), the local app and queue worker skip
-starting a background telemetry delivery polling loop. When configured, one
-process-owned drainer serves each local app or queue worker process with durable
-retries and bounded shutdown final drain.
-
-Exporter failure is non-destructive. Stage artifacts remain authoritative.
+Run events, artifacts, and console logs are persisted locally. External telemetry export has been removed. Legacy exporter environment variables are ignored; remove them from your local configuration when convenient. Historical delivery records remain readable, but are never retried.

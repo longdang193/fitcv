@@ -5,7 +5,6 @@ from fastapi.testclient import TestClient
 
 def test_run_events_exposes_gemini_shortlist_progress_while_first_job_is_blocked(monkeypatch, tmp_path) -> None:
     from concurrent.futures import ThreadPoolExecutor
-    from contextlib import nullcontext
     from threading import Event
 
     from fitcv import evidence, pipeline_stage_runner, shortlist_progress
@@ -23,7 +22,6 @@ def test_run_events_exposes_gemini_shortlist_progress_while_first_job_is_blocked
     run_id = "run-shortlist-progress"
     monkeypatch.setattr("fitcv_cp.app.sqlite_store_module.run_exists", lambda _run_id: True)
     monkeypatch.setattr(shortlist_progress, "HEARTBEAT_SECONDS", 0.02)
-    monkeypatch.setattr("fitcv_cp.reporter.configured_process_event_delivery_sinks", lambda: ())
     provider_entered = Event()
     release_provider = Event()
     waiting_event_persisted = Event()
@@ -69,8 +67,8 @@ def test_run_events_exposes_gemini_shortlist_progress_while_first_job_is_blocked
         future = executor.submit(
             pipeline_stage_runner.execute_shortlist_stage,
             run_id=run_id, state={}, profile={}, passed_jobs=jobs, config=config, vector_top_n=2,
-            reporter=TestReporter(run_id), pipeline_store=MagicMock(), observe_span=lambda *a, **k: nullcontext(),
-            set_span_attributes=lambda _attrs: None, run_vector_search=MagicMock(),
+            reporter=TestReporter(run_id), pipeline_store=MagicMock(),
+            run_vector_search=MagicMock(),
             materialize_scoring_shortlist=MagicMock(), unique_job_urls=MagicMock(),
             raw_shortlist_anomaly_urls=MagicMock(),
         )

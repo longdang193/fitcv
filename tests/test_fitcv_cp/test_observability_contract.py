@@ -6,7 +6,7 @@ domain: observability
 covers:
   - control-plane routing/backend observability emissions
 excludes:
-  - otel exporter plumbing
+  - provider network calls
 tags:
   - fast
   - ci-safe
@@ -108,3 +108,11 @@ def test_submit_run_respects_disabled_observability_toggles(monkeypatch):
     app.submit_run(jobs_path="a", config_path="b", triggered_by="admin")
 
     assert emitted == []
+
+
+def test_data_plane_reports_only_local_event_backend(monkeypatch):
+    from fitcv_cp.data_plane import data_plane_contract_payload
+
+    monkeypatch.setenv("FITCV_TELEMETRY_BACKEND", "otel_json")
+    payload = data_plane_contract_payload({"data_plane": {"telemetry_backend": "langfuse"}})
+    assert payload["telemetry_backend"] == "sqlite_process_events"

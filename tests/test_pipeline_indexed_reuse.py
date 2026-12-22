@@ -539,7 +539,7 @@ def test_run_pipeline_ranking_only_exposes_deferred_reuse_entries(
     assert len(result["_deferred_reusable_stage_entries"]) == 1
 
 
-def test_cv_persistence_survives_reporting_and_diagnostic_callback_failures(
+def test_cv_persistence_survives_reporting_callback_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     db_path = _setup_control_plane_db(tmp_path, monkeypatch)
@@ -589,19 +589,15 @@ def test_cv_persistence_survives_reporting_and_diagnostic_callback_failures(
             raise RuntimeError("reporting unavailable")
 
     reporter.emit.side_effect = fail_cv_result_report
-    with patch(
-        "fitcv.pipeline._emit_cv_generation_item_observation",
-        side_effect=RuntimeError("diagnostics unavailable"),
-    ):
-        result = _run_cv_generation_stage(
-            run_id=run_id,
-            run_job_id=run_job_id,
-            job=copy.deepcopy(job),
-            profile=copy.deepcopy(profile),
-            config=copy.deepcopy(config),
-            mock_workflow=MagicMock(side_effect=fake_workflow),
-            reporter=reporter,
-        )
+    result = _run_cv_generation_stage(
+        run_id=run_id,
+        run_job_id=run_job_id,
+        job=copy.deepcopy(job),
+        profile=copy.deepcopy(profile),
+        config=copy.deepcopy(config),
+        mock_workflow=MagicMock(side_effect=fake_workflow),
+        reporter=reporter,
+    )
 
     persisted_versions = sqlite_store.list_cv_versions(run_job_id)
     assert result["cvs_generated"] == 1

@@ -981,7 +981,6 @@ def _run_shortlisting_condition(
             config=config,
             reporter=stage_adapter,
             pipeline_store=noop_store,
-            set_span_attributes=lambda _attrs: None,
             persist=True,
             capacity=capacity,
         )

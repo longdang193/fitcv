@@ -16,7 +16,6 @@ tags:
 from __future__ import annotations
 
 import json
-from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -321,8 +320,6 @@ def test_shortlist_stage_consumes_vector_envelope_without_persisting_audit() -> 
             embed_and_store_jobs=lambda jobs, config: None,
             store_shortlist=lambda rows, config: stored.append(rows),
         ),
-        observe_span=lambda *args, **kwargs: nullcontext(),
-        set_span_attributes=lambda attributes: None,
         run_vector_search=fake_run_vector_search,
         materialize_scoring_shortlist=lambda rows, jobs: [
             {**jobs[0], **rows[0]}
@@ -406,8 +403,6 @@ def test_shortlist_manifest_is_bounded_while_admission_ledger_is_complete() -> N
             store_shortlist=lambda rows, config: None,
             store_shortlist_admission_ledger=lambda rows, diagnostics, run_id, config: stored_ledger.extend(rows),
         ),
-        observe_span=lambda *args, **kwargs: nullcontext(),
-        set_span_attributes=lambda attributes: None,
         run_vector_search=fake_run_vector_search,
         materialize_scoring_shortlist=lambda rows, jobs: [
             {**next(job for job in jobs if job["job_url"] == row["job_url"]), **row}
@@ -431,7 +426,6 @@ def test_shortlist_manifest_is_bounded_while_admission_ledger_is_complete() -> N
 def test_requirement_aware_shortlist_assesses_evidence_before_admission(monkeypatch) -> None:
     from fitcv.pipeline_stage_runner import execute_shortlist_stage
 
-    captured: dict[str, object] = {}
 
     monkeypatch.setattr(
         "fitcv.pipeline_stage_runner.retrieve_evidence_bundle",
@@ -474,8 +468,6 @@ def test_requirement_aware_shortlist_assesses_evidence_before_admission(monkeypa
             store_shortlist=lambda rows, config: stored.append(rows),
             store_shortlist_admission_ledger=lambda rows, diagnostics, run_id, config: ledger.extend(rows),
         ),
-        observe_span=lambda *args, **kwargs: nullcontext(),
-        set_span_attributes=lambda attributes: captured.update(attributes),
         run_vector_search=lambda *args, **kwargs: pytest.fail("legacy retrieval must not run"),
         materialize_scoring_shortlist=lambda rows, jobs: rows,
         unique_job_urls=lambda rows: [str(row["job_url"]) for row in rows],
@@ -488,7 +480,7 @@ def test_requirement_aware_shortlist_assesses_evidence_before_admission(monkeypa
     assert state["shortlist_admission_manifest"]["assessment_input_fingerprint"]
     assert state["shortlist_diagnostics"]["evaluation_pool_id"]
     assert ledger[0]["shortlist_status"] == "shortlist_admitted"
-    assert captured["shortlist_jobs"] == 1
+    assert len(stored[0]) == 1
 
 
 def test_requirement_aware_shortlist_retrieves_when_requirement_coverage_is_empty(monkeypatch) -> None:
@@ -542,8 +534,6 @@ def test_requirement_aware_shortlist_retrieves_when_requirement_coverage_is_empt
             store_shortlist=lambda rows, config: None,
             store_shortlist_admission_ledger=lambda rows, diagnostics, run_id, config: None,
         ),
-        observe_span=lambda *args, **kwargs: nullcontext(),
-        set_span_attributes=lambda attributes: None,
         run_vector_search=lambda *args, **kwargs: pytest.fail("legacy retrieval must not run"),
         materialize_scoring_shortlist=lambda rows, jobs: rows,
         unique_job_urls=lambda rows: [str(row["job_url"]) for row in rows],
@@ -590,8 +580,6 @@ def test_legacy_shadow_shortlist_is_non_authoritative(monkeypatch) -> None:
             store_shortlist=lambda rows, config: None,
             store_shortlist_admission_ledger=lambda rows, diagnostics, run_id, config: None,
         ),
-        observe_span=lambda *args, **kwargs: nullcontext(),
-        set_span_attributes=lambda attributes: None,
         run_vector_search=lambda _profile, urls, _config, **_kwargs: (
             retrieval_calls.append(list(urls))
             or {
@@ -647,8 +635,6 @@ def test_legacy_shadow_shortlist_reuses_prepared_embeddings_for_overlapping_jobs
             store_shortlist=lambda rows, config: None,
             store_shortlist_admission_ledger=lambda rows, diagnostics, run_id, config: None,
         ),
-        observe_span=lambda *args, **kwargs: nullcontext(),
-        set_span_attributes=lambda attributes: None,
         run_vector_search=lambda _profile, urls, _config, **_kwargs: {
             "production_rows": [{"job_url": urls[0]}],
             "audit_rows": [],
@@ -667,7 +653,6 @@ def test_legacy_shadow_shortlist_reuses_prepared_embeddings_for_overlapping_jobs
 
 
 def test_rule_filter_stage_builds_context_once_and_preserves_full_payload() -> None:
-    from contextlib import nullcontext
     from types import SimpleNamespace
 
     from fitcv.pipeline_stage_runner import execute_rule_filter_stage
@@ -728,8 +713,6 @@ def test_rule_filter_stage_builds_context_once_and_preserves_full_payload() -> N
         },
         reporter=None,
         pipeline_store=pipeline_store,
-        observe_span=lambda *_args, **_kwargs: nullcontext(),
-        set_span_attributes=lambda _attrs: None,
         load_profile_json_text=lambda _text: profile,
         load_profile_yaml=lambda _path: profile,
         flatten_skills=lambda _profile: ["SQL"],

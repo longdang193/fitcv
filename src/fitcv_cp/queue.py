@@ -605,15 +605,12 @@ def run_simple_worker(
     queue_name: str = "fitcv",
     worker_cls: type[object] | None = None,
 ) -> None:
-    """Run one RQ SimpleWorker process owning a single telemetry drainer."""
+    """Run one RQ SimpleWorker process."""
     from rq import SimpleWorker
-
-    from fitcv_cp.reporter import process_event_delivery_owner
 
     conn = redis.from_url(_normalized_redis_url(redis_url))
     queue = Queue(queue_name, connection=conn)
     selected_worker_cls = worker_cls or SimpleWorker
     worker = selected_worker_cls([queue], connection=conn)
-    with process_event_delivery_owner(limit=20):
-        worker.work()
+    worker.work()
 

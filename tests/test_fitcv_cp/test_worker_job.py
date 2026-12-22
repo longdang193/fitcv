@@ -315,30 +315,6 @@ def test_central_synonym_sync_ignores_stale_auto_accept_transition() -> None:
     suggestions = sqlite_store.query_synonym_suggestions(synonym_type="skills")
     assert suggestions["items"][0]["review_status"] == "approved"
 
-def test_pipeline_worker_does_not_start_delivery_before_runtime_ready(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from fitcv_cp import reporter, worker_job
-
-    calls: list[int] = []
-    monkeypatch.setattr(worker_job, "load_dotenv_defaults", lambda: None)
-    monkeypatch.setattr(
-        reporter,
-        "retry_pending_process_event_deliveries",
-        lambda *, limit: calls.append(limit) or 0,
-    )
-    monkeypatch.setattr(
-        worker_job,
-        "resolve_backend_runtime",
-        lambda: (_ for _ in ()).throw(RuntimeError("stop-after-retry")),
-    )
-
-    with pytest.raises(RuntimeError, match="stop-after-retry"):
-        worker_job.execute_pipeline_run("r1", "jobs.json", ".env.yaml")
-    with pytest.raises(RuntimeError, match="stop-after-retry"):
-        worker_job.execute_cv_regenerate_once(run_id="r1", job_url="https://example.com/job")
-
-    assert calls == []
 
 
 @pytest.mark.parametrize(
@@ -2310,7 +2286,7 @@ def test_worker_pipeline_ordinary_path_avoids_duplicate_ranking_preparation_acro
         row["job_url"] for row in ranking_only_summary["checkpoint_payload"]["ranked"]
     ]
 
-def test_worker_reporter_event_includes_telemetry_degraded_payload() -> None:
+def test_worker_reporter_event_omits_retired_export_payload() -> None:
     client = MagicMock()
     client.insert_rows_json.return_value = []
     client.query.return_value.result.return_value = iter([])
@@ -2344,8 +2320,8 @@ def test_worker_reporter_event_includes_telemetry_degraded_payload() -> None:
     matching = [ev for ev in events if str(getattr(ev, "stage", "")) == "pipeline_start"]
     assert matching, "expected pipeline_start event row"
     payload = json.loads(str(getattr(matching[0], "payload_json", "") or "{}"))
-    telemetry_export = dict(payload.get("telemetry_export") or {})
-    assert telemetry_export.get("status") in {"degraded", "disabled"}
+    assert "telemetry_export" not in payload
+    assert "langfuse_rich_io" not in payload
 
 def test_worker_reporter_event_keeps_mirror_state_out_of_canonical_payload() -> None:
     client = MagicMock()
@@ -2381,10 +2357,8 @@ def test_worker_reporter_event_keeps_mirror_state_out_of_canonical_payload() -> 
     matching = [ev for ev in events if str(getattr(ev, "stage", "")) == "pipeline_start"]
     assert matching
     payload = json.loads(str(getattr(matching[0], "payload_json", "") or "{}"))
-    rich = dict(payload.get("langfuse_rich_io") or {})
-    native = dict(payload.get("langfuse_rich_io_native") or {})
-    assert rich.get("status") == "disabled"
-    assert native == {}
+    assert "langfuse_rich_io" not in payload
+    assert "langfuse_rich_io_native" not in payload
 
 def test_worker_persists_cv_generation_debug_json_on_success():
     client = MagicMock()

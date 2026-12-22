@@ -7754,10 +7754,10 @@ def _require_process_event_tables(conn: sqlite3.Connection) -> None:
             conn.execute(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ("
                 "'process_events', 'process_event_integrity_conflicts', "
-                "'process_event_deliveries', 'process_event_migrations')"
+                "'process_event_migrations')"
             ).fetchone()[0]
         )
-        if existing_count == 4:
+        if existing_count == 3:
             return
     elif version != 0:
         raise DatabaseSchemaIncompatibleError(version)
@@ -7807,21 +7807,6 @@ def _ensure_process_event_tables(
             ON process_event_integrity_conflicts(process_type, process_id, recorded_at, conflict_id)
         """,
         """
-        CREATE TABLE IF NOT EXISTS process_event_deliveries (
-            event_id TEXT NOT NULL,
-            sink TEXT NOT NULL,
-            status TEXT NOT NULL,
-            reason TEXT,
-            attempt_count INTEGER NOT NULL DEFAULT 0,
-            updated_at TEXT NOT NULL,
-            next_attempt_at TEXT NOT NULL DEFAULT '',
-            lease_id TEXT,
-            lease_expires_at TEXT,
-            PRIMARY KEY(event_id, sink),
-            FOREIGN KEY(event_id) REFERENCES process_events(event_id)
-        )
-        """,
-        """
         CREATE TABLE IF NOT EXISTS process_event_migrations (
             migration_id TEXT PRIMARY KEY,
             completed_at TEXT NOT NULL,
@@ -7843,20 +7828,6 @@ def _ensure_process_event_tables(
         """,
     ):
         conn.execute(statement)
-    columns = {
-        str(row[1]) for row in conn.execute("PRAGMA table_info(process_event_deliveries)").fetchall()
-    }
-    for column, definition in (
-        ("next_attempt_at", "TEXT NOT NULL DEFAULT ''"),
-        ("lease_id", "TEXT"),
-        ("lease_expires_at", "TEXT"),
-    ):
-        if column not in columns:
-            conn.execute(f"ALTER TABLE process_event_deliveries ADD COLUMN {column} {definition}")
-    conn.execute(
-        "UPDATE process_event_deliveries SET next_attempt_at = updated_at "
-        "WHERE next_attempt_at IS NULL OR next_attempt_at = ''"
-    )
     if migrate_legacy:
         _migrate_legacy_process_events(conn)
 
@@ -7908,7 +7879,6 @@ def _insert_process_event(
     conn: sqlite3.Connection,
     event: ProcessEvent,
     *,
-    delivery_sinks: tuple[str, ...] = (),
     raise_on_conflict: bool = False,
 ) -> str:
     existing = conn.execute(
@@ -7968,16 +7938,6 @@ def _insert_process_event(
             "trace_context_json", "recorded_at", "event_fingerprint"
         )),
     )
-    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    for sink in delivery_sinks:
-        conn.execute(
-            """
-            INSERT OR IGNORE INTO process_event_deliveries(
-                event_id, sink, status, reason, attempt_count, updated_at, next_attempt_at
-            ) VALUES (?, ?, 'pending', NULL, 0, ?, ?)
-            """,
-            (event.event_id, sink, now, now),
-        )
     return "inserted"
 
 
@@ -8238,7 +8198,6 @@ def recover_all_process_event_journals() -> dict[str, int]:
 def append_process_event(
     event: ProcessEvent,
     *,
-    delivery_sinks: tuple[str, ...] = (),
     conn: sqlite3.Connection | None = None,
     raise_on_conflict: bool = False,
 ) -> dict[str, str]:
@@ -8332,7 +8291,7 @@ def append_process_event(
     if conn is not None:
         _require_process_event_tables(conn)
         disposition = _insert_process_event(
-            conn, event, delivery_sinks=delivery_sinks, raise_on_conflict=raise_on_conflict
+            conn, event, raise_on_conflict=raise_on_conflict
         )
         if disposition == "inserted":
             apply_active_stage_event(conn)
@@ -8349,7 +8308,6 @@ def append_process_event(
             disposition = _insert_process_event(
                 local_conn,
                 event,
-                delivery_sinks=delivery_sinks,
                 raise_on_conflict=raise_on_conflict,
             )
             if disposition == "inserted":
@@ -8395,171 +8353,6 @@ def append_process_event(
         "degradation_reason": "none" if disposition != "conflict" else "event_fingerprint_conflict",
         "persistence_backend": "sqlite",
     }
-
-
-def record_process_event_delivery(
-    event_id: str,
-    sink: str,
-    status: str,
-    reason: str | None = None,
-    *,
-    claim_id: str | None = None,
-) -> bool:
-    if status not in {"pending", "delivered", "failed"}:
-        raise ValueError("invalid process event delivery status")
-    db_path = Path(_local_sqlite_path())
-    with _sqlite_connection(db_path) as conn:
-        _require_process_event_tables(conn)
-        now = datetime.datetime.now(datetime.timezone.utc)
-        if claim_id:
-            row = conn.execute(
-                "SELECT attempt_count FROM process_event_deliveries "
-                "WHERE event_id=? AND sink=? AND lease_id=?",
-                (event_id, sink, claim_id),
-            ).fetchone()
-            if row is None:
-                return False
-            next_attempt = now
-            if status == "failed":
-                delay = min(300, 2 ** min(int(row[0]), 8))
-                next_attempt += datetime.timedelta(seconds=delay)
-            updated = conn.execute(
-                """
-                UPDATE process_event_deliveries
-                SET status=?, reason=?, attempt_count=attempt_count+1, updated_at=?,
-                    next_attempt_at=?, lease_id=NULL, lease_expires_at=NULL
-                WHERE event_id=? AND sink=? AND lease_id=?
-                """,
-                (
-                    status, reason, now.isoformat(), next_attempt.isoformat(),
-                    event_id, sink, claim_id,
-                ),
-            ).rowcount
-        else:
-            updated = conn.execute(
-                """
-                INSERT INTO process_event_deliveries(
-                    event_id, sink, status, reason, attempt_count, updated_at, next_attempt_at
-                ) VALUES (?, ?, ?, ?, 1, ?, ?)
-                ON CONFLICT(event_id, sink) DO UPDATE SET
-                    status = excluded.status,
-                    reason = excluded.reason,
-                    attempt_count = process_event_deliveries.attempt_count + 1,
-                    updated_at = excluded.updated_at,
-                    next_attempt_at = excluded.next_attempt_at,
-                    lease_id = NULL,
-                    lease_expires_at = NULL
-                """,
-                (event_id, sink, status, reason, now.isoformat(), now.isoformat()),
-            ).rowcount
-        conn.commit()
-    return bool(updated)
-
-
-def claim_process_event_deliveries(
-    *,
-    limit: int = 20,
-    lease_seconds: int = 30,
-    worker_id: str | None = None,
-    sink: str | None = None,
-) -> list[dict[str, Any]]:
-    db_path = Path(_local_sqlite_path())
-    if not db_path.exists():
-        return []
-    now = datetime.datetime.now(datetime.timezone.utc)
-    lease_until = now + datetime.timedelta(seconds=max(1, int(lease_seconds)))
-    normalized_limit = max(1, min(int(limit), 100))
-    owner = str(worker_id or uuid.uuid4())
-    with _sqlite_connection(db_path) as conn:
-        conn.row_factory = sqlite3.Row
-        _require_process_event_tables(conn)
-        conn.commit()
-        conn.execute("BEGIN IMMEDIATE")
-        sink_clause = " AND d.sink = ?" if sink else ""
-        rows = conn.execute(
-            f"""
-            SELECT e.*, d.sink, d.status AS delivery_status, d.reason AS delivery_reason,
-                   d.attempt_count, d.updated_at, d.next_attempt_at
-            FROM process_event_deliveries d
-            JOIN process_events e ON e.event_id = d.event_id
-            WHERE d.status IN ('pending', 'failed')
-              AND COALESCE(d.next_attempt_at, d.updated_at) <= ?
-              AND (d.lease_id IS NULL OR d.lease_expires_at <= ?)
-              {sink_clause}
-            ORDER BY COALESCE(d.next_attempt_at, d.updated_at), e.recorded_at, e.event_id
-            LIMIT ?
-            """,
-            ((now.isoformat(), now.isoformat(), sink, normalized_limit)
-             if sink else (now.isoformat(), now.isoformat(), normalized_limit)),
-        ).fetchall()
-        claimed: list[dict[str, Any]] = []
-        for row in rows:
-            claim_id = f"{owner}:{uuid.uuid4()}"
-            updated = conn.execute(
-                f"""
-                UPDATE process_event_deliveries
-                SET lease_id=?, lease_expires_at=?
-                WHERE event_id=? AND sink=?
-                  AND status IN ('pending', 'failed')
-                  AND COALESCE(next_attempt_at, updated_at) <= ?
-                  AND (lease_id IS NULL OR lease_expires_at <= ?)
-                """,
-                (
-                    claim_id, lease_until.isoformat(), row["event_id"], row["sink"],
-                    now.isoformat(), now.isoformat(),
-                ),
-            ).rowcount
-            if not updated:
-                continue
-            claimed.append(
-                {
-                    "event": _process_event_from_record(dict(row)),
-                    "sink": str(row["sink"]),
-                    "status": str(row["delivery_status"]),
-                    "reason": row["delivery_reason"],
-                    "attempt_count": int(row["attempt_count"]),
-                    "claim_id": claim_id,
-                }
-            )
-        conn.commit()
-    return claimed
-
-
-def list_pending_process_event_deliveries(
-    *, limit: int = 20
-) -> list[dict[str, Any]]:
-    db_path = Path(_local_sqlite_path())
-    if not db_path.exists():
-        return []
-    with _sqlite_connection(db_path) as conn:
-        conn.row_factory = sqlite3.Row
-        _require_process_event_tables(conn)
-        rows = conn.execute(
-            """
-            SELECT e.*, d.sink, d.status AS delivery_status, d.reason AS delivery_reason,
-                   d.attempt_count, d.updated_at
-            FROM process_event_deliveries d
-            JOIN process_events e ON e.event_id = d.event_id
-            WHERE d.status IN ('pending', 'failed')
-              AND COALESCE(d.next_attempt_at, d.updated_at) <= ?
-              AND (d.lease_id IS NULL OR d.lease_expires_at <= ?)
-            ORDER BY d.updated_at, e.recorded_at, e.event_id
-            LIMIT ?
-            """,
-            (datetime.datetime.now(datetime.timezone.utc).isoformat(),
-             datetime.datetime.now(datetime.timezone.utc).isoformat(),
-             max(1, min(int(limit), 100))),
-        ).fetchall()
-    return [
-        {
-            "event": _process_event_from_record(dict(row)),
-            "sink": str(row["sink"]),
-            "status": str(row["delivery_status"]),
-            "reason": row["delivery_reason"],
-            "attempt_count": int(row["attempt_count"]),
-        }
-        for row in rows
-    ]
 
 
 def get_process_events(
@@ -8629,7 +8422,10 @@ def get_process_events(
                 "SELECT COUNT(*) FROM process_event_integrity_conflicts WHERE process_type=? AND process_id=?",
                 (process_type, process_id),
             ).fetchone()[0])
-        if include_deliveries:
+        # Historical rows remain readable; new databases have no delivery queue.
+        if include_deliveries and conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='process_event_deliveries'"
+        ).fetchone():
             deliveries = [dict(row) for row in conn.execute(
                 "SELECT d.* FROM process_event_deliveries d JOIN process_events e ON e.event_id=d.event_id "
                 "WHERE e.process_type=? AND e.process_id=? ORDER BY d.event_id, d.sink",
