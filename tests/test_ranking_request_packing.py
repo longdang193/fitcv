@@ -195,3 +195,24 @@ def test_unselected_oversized_proof_does_not_spend_the_full_context_budget():
     assert manifest["evidence"]["selected_ids"] == ["late-qualified-proof"]
     assert "Original optional project" in record["request"].prompt
     assert len(json.dumps(record["request_payload"], ensure_ascii=False)) <= budget
+
+
+def test_oversized_mandatory_core_uses_lossless_dense_json_before_rejection():
+    job = {"title": "Engineer", "required_skills": [f"Skill {i}  exact" for i in range(500)]}
+    profile = {"skills": ["Exact  value", "German"]}
+    source = {
+        "job_requirements": json.dumps(job, ensure_ascii=False, sort_keys=True),
+        "candidate_summary": json.dumps(profile, ensure_ascii=False, sort_keys=True),
+        "candidate_evidence": [],
+    }
+    reference = ai_score.build_ranking_request({}, "", [], {}, ranking_input=source, resolved_route=_ROUTE)
+    budget = len(json.dumps(reference["request_payload"], ensure_ascii=False)) - 200
+    record = ai_score.build_ranking_request(
+        {}, "", [], {"pipeline": {"ranking_request_max_chars": budget}},
+        ranking_input=source, resolved_route=_ROUTE,
+    )
+    assert "mandatory_core:dense_json" in record["prompt_truncation_steps"]
+    assert json.dumps(job, ensure_ascii=False, sort_keys=True, separators=(",", ":")) in record["request"].prompt
+    assert json.dumps(profile, ensure_ascii=False, sort_keys=True, separators=(",", ":")) in record["request"].prompt
+    assert len(json.dumps(record["request_payload"], ensure_ascii=False)) <= budget
+    assert record["visibility_manifest"]["mandatory_core_complete"] is True

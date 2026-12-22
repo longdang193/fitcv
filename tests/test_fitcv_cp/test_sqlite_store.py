@@ -6382,6 +6382,95 @@ def test_run_detail_projects_input_capabilities_and_integrity_warning() -> None:
     assert detail["integrity_warnings"][0]["code"] == "run_count_mismatch"
 
 
+def test_large_run_detail_uses_only_summary_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    run = _make_run("run-detail-large-artifacts")
+    run.jobs_input_json = json.dumps([{"title": "Analyst", "job_url": "https://example.com/1"}])
+    run.jobs_input_source = "upload"
+    run.jobs_input_manifest_json = json.dumps({"source_filenames": ["jobs.json"]})
+    run.effective_settings_json = json.dumps({"private": "x" * 1000})
+    run.checkpoint_payload_json = json.dumps({"large": "x" * 2_000_000})
+    _insert_run(run)
+
+    original = sqlite_store.get_run(run.run_id)
+    assert original is not None
+    assert original.checkpoint_payload_json == run.checkpoint_payload_json
+
+    def no_full_decode(*_args: Any, **_kwargs: Any) -> Any:
+        pytest.fail("polling must not deserialize the compatibility payload")
+
+    monkeypatch.setattr(sqlite_store, "_pipeline_run_from_json", no_full_decode)
+    detail = sqlite_store.get_run_detail(run.run_id)
+    assert detail is not None
+    assert detail["input"]["jobs_path"] == run.jobs_path
+    assert detail["input"]["jobs_input_source"] == "upload"
+    assert detail["debug_bundle"]["status"] == "available"
+    connection = sqlite_store._sqlite_connection
+
+    @contextlib.contextmanager
+    def no_compatibility_reads(*args: Any, **kwargs: Any) -> Any:
+        with connection(*args, **kwargs) as conn:
+            def authorize(action: int, table: str, column: str, *_unused: Any) -> int:
+                if action == sqlite3.SQLITE_READ and table == "pipeline_runs" and column == "compatibility_json":
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+
+            conn.set_authorizer(authorize)
+            try:
+                yield conn
+            finally:
+                conn.set_authorizer(None)
+
+    monkeypatch.setattr(sqlite_store, "_sqlite_connection", no_compatibility_reads)
+    assert sqlite_store.get_run_stages(run.run_id) == detail["stages"]
+    assert sqlite_store.get_run_stages("missing") is None
+
+
+@pytest.mark.parametrize("force_legacy", [False, True])
+def test_job_pages_do_not_decode_unrelated_run_artifacts(monkeypatch: pytest.MonkeyPatch, force_legacy: bool) -> None:
+    run = _make_run("run-job-page-large-artifacts")
+    run.jobs_input_json = json.dumps([{"title": "Engineer", "job_url": "https://example.com/1"}])
+    run.jobs_input_manifest_json = json.dumps({"source_filenames": ["jobs.json"]})
+    run.checkpoint_payload_json = json.dumps({"large": "x" * 2_000_000})
+    run.effective_settings_json = json.dumps({"pipeline": {"final_top_n": 7}})
+    _insert_run(run)
+    before = sqlite_store.query_run_jobs(run.run_id)
+    assert before["total"] == 1
+    decode = sqlite_store._decode_json_or_none
+
+    def no_full_decode(raw: Any) -> Any:
+        if isinstance(raw, str):
+            assert '"checkpoint_payload_json"' not in raw
+        return decode(raw)
+
+    monkeypatch.setattr(sqlite_store, "_decode_json_or_none", no_full_decode)
+    if force_legacy:
+        monkeypatch.setattr(sqlite_store, "_run_jobs_projections_ready", lambda *_args: False)
+    after = sqlite_store.query_run_jobs(run.run_id)
+    assert after["total"] == 1
+    assert after["items"][0]["title"] == "Engineer"
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path()), read_only=True) as conn:
+        conn.row_factory = sqlite3.Row
+        projection = sqlite_store._read_job_projection_compatibility(conn, run.run_id)
+    assert projection is not None
+    assert "checkpoint_payload_json" not in projection
+    assert sqlite_store._resolve_configured_final_top_n(projection) == 7
+
+
+@pytest.mark.parametrize("legacy_field", ["results_export_json", "effective_settings_json", "cv_generation_debug_json", "stage_artifacts_json", "settings_used_json"])
+def test_run_detail_debug_availability_legacy_fallback(legacy_field: str) -> None:
+    run = _make_run("run-detail-legacy-debug")
+    _insert_run(run)
+    path = Path(sqlite_store._local_sqlite_path())
+    with sqlite_store._sqlite_connection(path) as conn:
+        conn.execute("UPDATE pipeline_runs SET settings_used_json=NULL, compatibility_json=json_set(compatibility_json, ?, ?) WHERE run_id=?", (f"$.{legacy_field}", "\u2003\t", run.run_id))
+        conn.commit()
+    assert sqlite_store.get_run_detail(run.run_id)["debug_bundle"]["status"] == "not_ready"
+    with sqlite_store._sqlite_connection(path) as conn:
+        conn.execute("UPDATE pipeline_runs SET compatibility_json=json_set(compatibility_json, ?, ?) WHERE run_id=?", (f"$.{legacy_field}", "{}", run.run_id))
+        conn.commit()
+    assert sqlite_store.get_run_detail(run.run_id)["debug_bundle"]["status"] == "available"
+
+
 def test_run_detail_summarizes_inputs_and_preserves_artifact_snapshots() -> None:
     run = _make_run("run-detail-input-summary")
     run.jobs_input_json = json.dumps([{"title": "Analyst", "job_url": "https://example.com/1"}])
@@ -9967,3 +10056,71 @@ def test_list_run_cv_generation_debug_snapshots_respects_recent_limit() -> None:
         limit=2,
     )
     assert [row["run_id"] for row in rows] == ["run-cv-diag-3", "run-cv-diag-2"]
+
+
+def test_stage_progress_tracks_adjudicated_cohorts_not_entire_run() -> None:
+    run_id = "run-stage-progress-cohorts"
+    jobs = [{"title": f"Analyst {i}", "job_url": f"https://example.test/cohort/{i}"} for i in range(10)]
+    _create_normalized_run_with_jobs(run_id, jobs)
+    outcomes = [
+        ("screening", "rejected", "seniority_mismatch"),
+        ("screening", "rejected", "seniority_mismatch"),
+        *[("shortlisting", "skipped", "not_selected_by_shortlist")] * 3,
+        ("ranking", "blocked", "ranking_unavailable"),
+        ("ranking", "skipped", "not_selected_in_final_ranking"),
+        ("cv-generation", "accepted", "accepted"),
+        ("cv-generation", "held", "review_gate_manual_required"),
+        ("cv-generation", "blocked", "generation_failed"),
+    ]
+    blocks = {
+        "enrich": {"status": "completed", "input_counts": {"normalized_jobs": 10}, "output_counts": {"enriched_jobs": 10}},
+        "rule_filter": {"status": "completed", "input_counts": {"enriched_jobs": 10}, "output_counts": {"passed_jobs": 8, "rejected_jobs": 2}},
+        "shortlist": {"status": "completed", "input_counts": {"passed_jobs": 8}, "output_counts": {"scoring_shortlist_jobs": 5}},
+        "ranking": {"status": "partial", "input_counts": {"ranking_inputs": 4, "ai_scores": 4},
+                    "output_counts": {"ranked_jobs": 3, "final_top_n": 30},
+                    "decision_summary": {"valid_count": 3, "unscored_count": 1, "invalid_count": 0},
+                    "admission_manifest": {"counts": {"shortlist_admitted": 5, "ai_score_selected": 4}}},
+        "cv_generation": {"status": "completed", "input_counts": {"analysis_ready_jobs": 3},
+                          "output_counts": {"accepted": 1, "review_required": 1, "generation_failed": 1}},
+    }
+    summary = {
+        "total_jobs": 10, "passed_filter": 8, "ranked": 3, "cvs_generated": 2,
+        "completed_stages": list(blocks), "stage_transition_artifacts": {"stages": blocks},
+        "export_results": [{"job_url": job["job_url"], "job_outcome": {
+            "job_key": f"input:{i}", "stage": stage, "outcome": outcome, "reason_code": reason,
+        }} for i, (job, (stage, outcome, reason)) in enumerate(zip(jobs, outcomes))],
+    }
+    now = datetime.datetime(2026, 12, 22, 12, tzinfo=datetime.timezone.utc)
+    sqlite_store.persist_pipeline_snapshot(run_id, summary, run_status=RunStatus.RUNNING, snapshot_at=now)
+    def read_rows():
+        with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+            return dict((row[0], tuple(row[1:])) for row in conn.execute(
+                """SELECT stage_id, progress_completed, progress_total, passed_count, rejected_count,
+                          review_required_count, skipped_count, status FROM run_stage_executions WHERE run_id=?""", (run_id,),
+            ))
+    rows = read_rows()
+    assert rows["enrichment"][:2] == (10, 10)
+    assert rows["screening"][:2] == (10, 10)
+    assert rows["shortlisting"][:2] == (8, 8)
+    assert rows["ranking"] == (5, 5, 3, 1, 0, 1, "partial")
+    assert rows["cv-generation"] == (3, 3, 1, 1, 1, 0, "succeeded")
+    sqlite_store.persist_pipeline_snapshot(run_id, summary, run_status=RunStatus.RUNNING, snapshot_at=now)
+    assert read_rows() == rows
+
+
+def test_stage_cohort_total_preserves_empty_inputs_and_legacy_fallback() -> None:
+    assert sqlite_store._stage_job_cohort_total("shortlisting", {"input_counts": {"passed_jobs": 0}}, {}, 424) == 0
+    assert sqlite_store._stage_job_cohort_total("ranking", {"input_counts": {"ranking_inputs": True}}, {}, 424) == 424
+    assert sqlite_store._stage_job_cohort_total("cv-generation", {}, {}, 424) == 424
+
+
+def test_failed_ranking_ignores_configured_final_top_n_as_completed_work() -> None:
+    prepared = sqlite_store._prepare_pipeline_snapshot("r", {
+        "total_jobs": 424,
+        "stage_transition_artifacts": {"stages": {"ranking": {
+            "status": "failed", "input_counts": {"ai_scores": 2, "ranking_inputs": 50},
+            "output_counts": {"ranked_jobs": 0, "final_top_n": 30},
+        }}},
+    }, datetime.datetime.now(datetime.timezone.utc))
+    row = prepared["stage_block_updates"][0]
+    assert row[:3] == ("failed", 2, 50)

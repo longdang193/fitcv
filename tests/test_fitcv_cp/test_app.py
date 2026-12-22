@@ -21888,3 +21888,24 @@ def test_legacy_reuse_summary_does_not_claim_historical_overlap() -> None:
     assert summary["min_total_rows"] == 5
     assert summary["stages"][0]["eligible_prior_overlap"] is None
     assert json.loads(event.payload_json)["output_snapshot"] == snapshot
+
+
+def test_timeline_ranking_score_results_do_not_count_unscored_as_success():
+    ts = datetime.datetime.now(datetime.timezone.utc)
+    event = RunEvent(
+        run_id="r", event_id="e", stage="layer3_ai_score", level="info",
+        message="AI scoring finished: 48/50 valid scores", created_at=ts,
+        payload_json=json.dumps({"output_snapshot": {
+            "ai_scored_jobs": 50,
+            "ai_score_results_total": 50,
+            "ai_score_valid_count": 48,
+            "ai_score_unscored_count": 2,
+            "ai_score_invalid_count": 0,
+            "ranking_concurrency_effective": 4,
+        }}),
+    )
+    message = _timeline_stage_summary_message(event, {})
+    assert "jobs 50" in message and "valid 48" in message and "unscored 2" in message
+    event.payload_json = json.dumps({"output_snapshot": {"ai_scored_jobs": 50}})
+    message = _timeline_stage_summary_message(event, {})
+    assert "AI scoring results" in message and "valid" not in message

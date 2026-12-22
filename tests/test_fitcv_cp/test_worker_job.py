@@ -7153,3 +7153,30 @@ def test_worker_determinism_diagnostic_uses_bounded_projection_and_tolerates_non
     assert payload["mismatches"][0]["prior_run_id"] == "r-prior-mismatch"
     assert payload["mismatches"][0]["current_status"] == "accepted"
     assert payload["mismatches"][0]["prior_status"] == "validation_failed"
+
+
+def test_debug_render_telemetry_verifies_canonical_long_markdown(monkeypatch):
+    from types import SimpleNamespace
+    from fitcv.cv_generator import build_markdown_render_proof_identity
+    from fitcv_cp.worker_job import _build_cv_generation_debug_payload
+
+    markdown = "# CV\n" + "Grounded content. " * 400
+    pdf = b"%PDF-1.7\nfixture\n"
+    monkeypatch.setattr("fitcv_cp.worker_job.get_cv_pdf_download", lambda _: {"content": pdf})
+    proof = {
+        **build_markdown_render_proof_identity(markdown, {}),
+        "render_status": "pass", "page_count": 1, "page_fit_status": "pass",
+        "artifact_checksum": hashlib.sha256(pdf).hexdigest(), "content_sha256": hashlib.sha256(markdown.encode()).hexdigest(), "native_page_geometry": "A4",
+        "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0},
+    }
+    payload = json.loads(_build_cv_generation_debug_payload(
+        run_id="run-long-markdown", run_record=SimpleNamespace(), summary={"ranked": 1,
+        "cv_generation_debug_records": [{"status": "accepted", "cv_version_id": "long-cv",
+        "job_url": "https://example.com/job", "markdown_native": True, "markdown_final": markdown,
+        "page_fit_status": "pass", "render_acceptance": proof}]},
+        finished_at=datetime.datetime(2026, 12, 22, tzinfo=datetime.timezone.utc),
+    ))
+    assert payload["debug_records"][0]["markdown_final"] != markdown
+    assert payload["debug_records"][0]["render_proof_status"] == "verified", payload["debug_records"][0]["render_proof_rejection_reason"]
+    assert len(payload["accepted_artifact_events"]) == 1
+    assert payload["accepted_artifact_events"][0]["artifact_pdf_sha256"] == hashlib.sha256(pdf).hexdigest()

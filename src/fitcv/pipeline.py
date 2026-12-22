@@ -241,6 +241,7 @@ from fitcv.ranking_contract import (
     build_ranking_cv_handoff,
     fit_label_from_score,
     normalize_score_state,
+    ranking_score_result_counts,
     project_legacy_ranking_aliases,
     resolve_fit_label_for_row,
 )
@@ -1212,7 +1213,27 @@ def _build_export_results(
             cv_status = "not_attempted"
         else:
             cv_status = "not_applicable"
-        if isinstance(debug_row, dict) and isinstance(debug_row.get("decision_chain"), dict):
+        # Artifact existence and content acceptance are independent. The current
+        # persisted version owns its status even if an older debug attempt disagrees.
+        persisted_status = str((cv_row or {}).get("generation_status") or "").strip()
+        persisted_cv_status = {
+            "generated": "accepted",
+            "review_required": "review_required",
+            "not_validated": "not_validated",
+        }.get(persisted_status)
+        # Legacy rows can lack generation_status. Do not let a review state
+        # from a different version overwrite an existing accepted artifact.
+        persisted_version_id = str((cv_row or {}).get("cv_version_id") or "").strip()
+        debug_version_id = str((debug_row or {}).get("cv_version_id") or "").strip()
+        if persisted_cv_status is None and persisted_version_id and debug_version_id and persisted_version_id != debug_version_id:
+            persisted_cv_status = "accepted"
+        if pipeline_status == "ranked_with_cv" and persisted_cv_status is not None:
+            cv_status = persisted_cv_status
+        if (
+            isinstance(debug_row, dict)
+            and isinstance(debug_row.get("decision_chain"), dict)
+            and (persisted_cv_status is None or debug_row.get("status") == cv_status)
+        ):
             decision_chain = dict(debug_row["decision_chain"])
         else:
             decision_chain = _build_decision_chain(
@@ -1231,6 +1252,8 @@ def _build_export_results(
             )
         truth_source = debug_row if isinstance(debug_row, dict) else analysis_row if isinstance(analysis_row, dict) else cv_row
         truth_status = truth_source.get("status") if isinstance(truth_source, dict) else None
+        if pipeline_status == "ranked_with_cv" and persisted_cv_status is not None:
+            truth_status = persisted_cv_status
         if not str(truth_status or "").strip() and isinstance(cv_row, dict) and cv_row.get("cv_version_id"):
             truth_status = "accepted"
         truth_fields = _deterministic_truth_fields(truth_status)
@@ -1263,7 +1286,11 @@ def _build_export_results(
         elif completed_boundary == "ranking" and pipeline_status == "ranked_no_cv" and debug_row is None:
             pipeline_status = "ranked_for_cv"
         native_status = pipeline_status
-        if pipeline_status == "ranked_no_cv" and cv_status in {
+        if pipeline_status == "ranked_with_cv" and cv_status in {"review_required", "not_validated"}:
+            # Keep ranked_with_cv and download metadata for usable drafts, but
+            # project their content decision as held, never accepted.
+            native_status = cv_status
+        elif pipeline_status == "ranked_no_cv" and cv_status in {
             "review_required",
             "not_validated",
             "validation_failed",
@@ -2941,7 +2968,8 @@ def _adapt_cv_workflow_result(
     }
     review_diagnostics = None
     if status == "review_required":
-        corrections = workflow_result.get("corrections")
+        # Runtime manifests use final_corrections; older callers used corrections.
+        corrections = workflow_result.get("final_corrections", workflow_result.get("corrections"))
         raw_reason = str(workflow_result.get("reason") or "")
         allowed_check_errors = {"markdown_empty", "invalid_frontmatter", "missing_document_title", "unresolved_placeholder"}
         review_diagnostics = {
@@ -5861,18 +5889,20 @@ def run_pipeline(
                 fresh_scoring_count,
             )
             ranked = list(state["ranked"])
+            score_result_counts = ranking_score_result_counts(ai_scores)
             if reporter is not None:
                 reporter.emit(  # type: ignore[union-attr]
                     "layer3_ai_score",
                     "info",
-                    f"AI scored: {len(ai_scores)} jobs",
+                    f"AI scoring finished: {score_result_counts['ai_score_valid_count']}/{len(ai_scores)} valid scores",
                     _bounded_event_payload(
                         event_name="ranking_ai_scored",
                         event_family="summary",
                         source_stage="ranking",
                         event_status="completed",
                         output_snapshot={
-                            "ai_scored_jobs": len(ai_scores),
+                            "ai_scored_jobs": len(ai_scores),  # legacy result-row count
+                            **score_result_counts,
                             "configured_concurrency": ranking_concurrency,
                             "ranking_concurrency_effective": ranking_effective_concurrency,
                             "score_state_diagnostics": _build_ranking_score_state_diagnostics(

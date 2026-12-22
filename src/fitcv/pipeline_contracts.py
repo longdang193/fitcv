@@ -682,6 +682,12 @@ JOB_OUTCOME_STATUS_MAP: Final[dict[str, tuple[str, str, str, str]]] = {
         "review_gate_manual_required",
         "native",
     ),
+    "not_validated": (
+        "held",
+        "cv_generation",
+        "review_gate_manual_required",
+        "native",
+    ),
     "ranked_blocked_by_reranker_fit": (
         "blocked",
         "cv_analysis",

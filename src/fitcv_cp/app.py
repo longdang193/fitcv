@@ -4713,7 +4713,13 @@ def _normalize_results_export_row(row: dict[str, Any]) -> dict[str, Any]:
 
     final_status = str(normalized.get("final_status") or "").strip()
     if not final_status:
-        if pipeline_status == "ranked_with_cv" or has_cv:
+        canonical = normalized.get("job_outcome")
+        canonical_status = canonical.get("stage_status") if isinstance(canonical, dict) else None
+        if canonical_status in {"review_required", "not_validated"}:
+            final_status = canonical_status
+        elif not canonical_status and (cv_status in {"review_required", "not_validated"} or stage_owned_subreason in {"review_required", "not_validated"}):
+            final_status = cv_status if cv_status in {"review_required", "not_validated"} else stage_owned_subreason
+        elif pipeline_status == "ranked_with_cv" or has_cv:
             final_status = "accepted"
         elif pipeline_status in {"ranked_blocked_by_reranker_fit", "ranked_skipped_fit_gate"}:
             final_status = "blocked_by_reranker_fit"
@@ -6285,6 +6291,24 @@ def _timeline_stage_summary_message(
                 ("run marked succeeded", payload.get("run_marked_succeeded")),
             ],
         )
+    if event.stage == "layer3_ai_score":
+        # Historical ai_scored_jobs counted all result rows, including failures.
+        total = payload_output.get("ai_score_results_total", payload_output.get("ai_scored_jobs"))
+        valid = payload_output.get("ai_score_valid_count")
+        unscored = payload_output.get("ai_score_unscored_count")
+        invalid = payload_output.get("ai_score_invalid_count")
+        ranking_concurrency = _resolve_concurrency_value(payload_output.get("ranking_concurrency_effective"))
+        if total is not None or ranking_concurrency is not None:
+            return _format_message(
+                "AI scoring results",
+                [
+                    ("jobs", total),
+                    ("valid", valid),
+                    ("unscored", unscored),
+                    ("invalid", invalid),
+                    ("concurrency", ranking_concurrency),
+                ],
+            )
     stage_id = timeline_stage_download_for_event(event.stage)
     if not stage_id:
         return event.message
@@ -6407,22 +6431,6 @@ def _timeline_stage_summary_message(
                     ("skip", distribution.get("skip_count")),
                     ("reused", reuse_metrics.get("reused_ai_scores")),
                     ("fresh", reuse_metrics.get("fresh_ai_scores")),
-                ],
-            )
-    if event.stage == "layer3_ai_score":
-        ai_scored = payload_output.get("ai_scored_jobs")
-        ranking_concurrency = _resolve_concurrency_value(payload_output.get("ranking_concurrency_effective"))
-        details = []
-        if ai_scored is not None:
-            details.append(f"{ai_scored} jobs")
-        if ranking_concurrency is not None:
-            details.append(f"concurrency {ranking_concurrency}")
-        if details:
-            return _format_message(
-                "AI scored",
-                [
-                    ("jobs", ai_scored),
-                    ("concurrency", ranking_concurrency),
                 ],
             )
     if event.stage == "layer4_cv_analysis":
@@ -12274,15 +12282,15 @@ def create_app(
 
     @app.get("/runs/{run_id}/stages")
     def get_run_stages(run_id: str) -> dict[str, Any]:
-        detail = _resolve_run_store().get_run_detail(run_id)
-        if detail is None:
+        stages = _resolve_run_store().get_run_stages(run_id)
+        if stages is None:
             raise ApiError(
                 404,
                 "run_not_found",
                 "Run not found.",
                 action="Return to Runs and select an existing Run.",
             )
-        return _data_response(list(detail.get("stages") or []))
+        return _data_response(stages)
 
     @app.get("/runs/{run_id}/jobs")
     def get_run_jobs(
