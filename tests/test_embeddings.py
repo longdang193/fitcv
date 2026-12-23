@@ -1633,3 +1633,19 @@ def test_gemini_embedding_uses_os_credential_when_environment_missing(monkeypatc
     monkeypatch.setenv("GEMINI_API_KEY", "explicit-key")
     assert embeddings.generate_embedding_with_metadata("test", {"embedding_backend": "google_gemini", "embedding_model": "gemini-embedding-001"})["available"]
     assert keys[-1] == "explicit-key"
+
+
+def test_gemini_token_count_uses_os_credential_when_environment_missing(monkeypatch) -> None:
+    from types import SimpleNamespace
+    from fitcv import embeddings
+    from fitcv_cp import local_credentials
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setattr(local_credentials, "get_credential", lambda account: "mock-key")
+    keys = []
+    def client(key):
+        keys.append(key)
+        return SimpleNamespace(models=SimpleNamespace(count_tokens=lambda **_: SimpleNamespace(total_tokens=5)))
+    monkeypatch.setattr(embeddings, "_get_gemini_client", client)
+    assert _count_gemini_input_tokens("test", "gemini-embedding-001") == 5
+    assert keys == ["mock-key"]
