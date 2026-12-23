@@ -287,7 +287,7 @@ class EnrichContractFingerprintResult(TypedDict):
 
 RAW_JOB_FINGERPRINT_VERSION = "raw_job_fingerprint_v2"
 ENRICH_RESPONSE_SCHEMA_VERSION = "enrichment_output_v2"
-ENRICH_SKILL_POSTPROCESSING_VERSION = "canonical_skill_entities_v3"
+ENRICH_SKILL_POSTPROCESSING_VERSION = "canonical_skill_entities_v4"
 ENRICH_CONTRACT_VERSION = "enrich_contract_v4"
 FRESH_ENRICHMENT_STATUS = "fresh_enrichment"
 REUSED_CACHED_ENRICHMENT_STATUS = "reused_cached_enrichment"
@@ -310,7 +310,7 @@ _EXPLICIT_REQUIRED_SKILL_HEADING_RE = re.compile(
 )
 _OPTIONAL_SKILL_RE = re.compile(
     r"\b(?:ideal(?:ly|erweise)?|preferred|optional|nice[ -]to[ -]have|bonus"
-    r"|von\s+vorteil|w\u00fcnschenswert|pluspunkt)\b",
+    r"|von\s+vorteil|w\u00fcnschenswert|pluspunkt|vorzugsweise|bestenfalls)\b",
     re.IGNORECASE,
 )
 _ALTERNATIVE_SKILL_RE = re.compile(r"\b(?:or|oder|bzw|alternatively|alternativ)\b|\|", re.IGNORECASE)
@@ -325,6 +325,18 @@ _DESCRIPTION_REQUIREMENT_PREFIX_RE = re.compile(
 )
 _DESCRIPTION_TRAILING_CONTEXT_RE = re.compile(
     r"\s*[-\u2013\u2014]\s*(?:ideally|ideal|idealerweise|preferred)\b.*$",
+    re.IGNORECASE,
+)
+
+
+# Parenthesized examples in a qualification describe alternatives, not
+# independently mandatory skills. Preserve only a complete example list.
+_DESCRIPTION_EXAMPLE_LIST_RE = re.compile(
+    r"\(\s*(?:z\.\s*b\.|zum\s+beispiel|e\.\s*g\.|such\s+as)\s*([^()\r\n]+)\)",
+    re.IGNORECASE,
+)
+_DESCRIPTION_EXAMPLE_SUFFIX_RE = re.compile(
+    r"\s*(?:o\.\s*[äa]\.|oder\s+[äa]hnlich\w*|or\s+similar|etc\.?)\s*$",
     re.IGNORECASE,
 )
 
@@ -695,7 +707,7 @@ def _clean_description_skill_candidate(raw_value: str) -> str:
 
 def _looks_like_description_skill_candidate(candidate: str) -> bool:
     words = re.findall(r"[A-Za-zÀ-ÖØ-öø-ÿ0-9+#./&-]+", candidate)
-    if not words or len(words) > 4:
+    if not words or len(words) > 4 or ". " in candidate or "(" in candidate or ")" in candidate:
         return False
     lowered = candidate.lower()
     if any(
@@ -717,10 +729,27 @@ def _looks_like_description_skill_candidate(candidate: str) -> bool:
     return candidate[0].isupper()
 
 
+def _parse_description_skill_list(value: str, config: dict | None) -> tuple[list[str], list[str], str]:
+    text = _SKILL_SLASH_RE.sub(
+        lambda match: "|" if match.group() == "/" else match.group(), value
+    )
+    parts = [
+        _clean_description_skill_candidate(raw)
+        for raw in _DESCRIPTION_LIST_SPLIT_RE.split(text)
+        if raw.strip()
+    ]
+    candidates = [
+        part for part in parts
+        if _looks_like_description_skill_candidate(part)
+        and _is_allowed_skill_entity(part, _canonicalize_text_item("required_skills", part, config))
+    ]
+    return parts, candidates, text
+
+
 def _description_skill_signals(
     description: str, config: dict | None,
 ) -> tuple[list[str], list[str], set[str]]:
-    """Only explicit additive technical lists can add mandatory skill signals."""
+    """Infer skill signals from complete lists, never fragments of prose."""
     required: list[str] = []
     hints: list[str] = []
     nonmandatory_keys: set[str] = set()
@@ -740,29 +769,40 @@ def _description_skill_signals(
         optional = optional_marker or heading_scope == "optional"
         if not (optional or heading_scope or _DESCRIPTION_REQUIREMENT_MARKER_RE.search(segment)):
             continue
-        skill_text = _SKILL_SLASH_RE.sub(
-            lambda match: "|" if match.group() == "/" else match.group(),
-            body if delimiter else segment,
+        # An optional qualification such as "vorzugsweise ... (z. B. Java,
+        # Kotlin ... )" contains a bounded and useful list even though the
+        # surrounding prose cannot safely be split at commas. Do not harvest
+        # arbitrary examples from company/benefits paragraphs.
+        qualification = optional or heading_scope is not None or bool(
+            _DESCRIPTION_REQUIREMENT_PREFIX_RE.match(segment)
+            or re.match(r"(?:du\s+hast|you\s+have|you\s+bring)\b", segment, re.IGNORECASE)
         )
-        alternative = bool(_ALTERNATIVE_SKILL_RE.search(skill_text))
+        if qualification:
+            for example in _DESCRIPTION_EXAMPLE_LIST_RE.finditer(segment):
+                text = _DESCRIPTION_EXAMPLE_SUFFIX_RE.sub("", example.group(1).strip())
+                example_parts, example_candidates, _ = _parse_description_skill_list(text, config)
+                if example_candidates and len(example_candidates) == len(example_parts):
+                    hints.extend(example_candidates)
+                    nonmandatory_keys.update(
+                        _canonicalize_text_item("required_skills", part, config) for part in example_candidates
+                    )
+
+        skill_text = body if delimiter else segment
+        parts, candidates, normalized_list = _parse_description_skill_list(skill_text, config)
+        alternative = bool(_ALTERNATIVE_SKILL_RE.search(normalized_list))
         required_list = heading_scope == "required" and not (optional or alternative)
-        parts = [
-            _clean_description_skill_candidate(raw)
-            for raw in _DESCRIPTION_LIST_SPLIT_RE.split(skill_text)
-            if raw.strip()
-        ]
-        candidates = [
-            part for part in parts
-            if _looks_like_description_skill_candidate(part)
-            and _is_allowed_skill_entity(part, _canonicalize_text_item("required_skills", part, config))
-        ]
         if len(candidates) != len(parts) or not candidates:
-            # Do not let a scoped list spill through unrelated prose.
+            # A partial comma-separated prose list is not evidence that the
+            # surviving words are skills. In a qualification with an optional
+            # or alternative marker they can only demote an already-extracted
+            # required skill; they cannot create a new preferred skill.
+            if qualification and (optional or alternative):
+                nonmandatory_keys.update(
+                    _canonicalize_text_item("required_skills", part, config) for part in candidates
+                )
             heading_scope = None
-        if not candidates:
             continue
-        # Never turn the surviving fragments of a mixed prose list into hard gates.
-        if required_list and len(candidates) == len(parts):
+        if required_list:
             required.extend(candidates)
         else:
             hints.extend(candidates)
@@ -785,16 +825,16 @@ def _repair_required_skill_signal(
     original_preferred = _text_fact_list(repaired.get("preferred_skills"))
     explicit, hints, nonmandatory_keys = _description_skill_signals(source_description, config)
     explicit_keys = set(_build_canonical_list(explicit, "required_skills", config))
+    demoted_keys = nonmandatory_keys - explicit_keys
+    demoted = [item for item in original_required if _canonicalize_text_item("required_skills", item, config) in demoted_keys]
     required = _dedupe_text_values([
-        *[
-            item for item in original_required
-            if _canonicalize_text_item("required_skills", item, config) not in nonmandatory_keys - explicit_keys
-        ],
+        *[item for item in original_required if item not in demoted],
         *explicit,
     ])
     required_keys = set(_build_canonical_list(required, "required_skills", config))
     preferred = _dedupe_text_values([
         *original_preferred,
+        *demoted,
         *[item for item in hints if _canonicalize_text_item("required_skills", item, config) not in required_keys],
     ])
     for field, entity_field, values, previous in (

@@ -1323,6 +1323,41 @@ def test_merge_scraped_and_enriched_keeps_ambiguous_pipe_list_as_hints() -> None
     assert result["required_skills"] == []
     assert result["preferred_skills"] == ["Excel", "Power BI", "SQL"]
 
+def test_optional_technical_examples_do_not_import_company_prose_as_skills() -> None:
+    from fitcv.enrich import _description_skill_signals, _repair_required_skill_signal
+
+    description = (
+        "Du hast vorzugsweise erste Erfahrungen mit gängigen Programmiersprachen "
+        "(z. B. Java, Kotlin, Python, Typescripto. Ä.) oder bestenfalls auch Cloud Providern "
+        "(z.B. AWS, Azure, GCP) gesammelt.\n"
+        "Du hast Freude an der interdisziplinären Zusammenarbeit und Verantwortung.\n"
+        "Wir sind eine Unternehmensberatung, die Expertise und Erfahrung vereint: "
+        "Cybersecurity, Data Analytics, Cloud, AI und Technology Transformation. "
+        "An unseren Standorten in München, Köln und Zagreb arbeiten wir zusammen."
+    )
+    required, hints, nonmandatory = _description_skill_signals(description, {})
+    assert required == []
+    assert [value.casefold() for value in hints] == ["java", "kotlin", "python", "typescript", "aws", "azure", "gcp"]
+    assert nonmandatory == set(value.casefold() for value in hints)
+    extracted = {"required_skills": ["Python"], "preferred_skills": ["Cloud providers"], "tech_stack": ["AWS", "Azure"]}
+    result = _repair_required_skill_signal(extracted, {}, source_description=description)
+    assert result["required_skills"] == []
+    assert "Python" in result["preferred_skills"]
+    assert "Cloud providers" in result["preferred_skills"]
+    assert result["tech_stack"] == ["AWS", "Azure"]
+    for noise in ("Verantwortung", "Köln", "Data Analytics", "AI"):
+        assert noise not in result["preferred_skills"]
+
+
+def test_partial_optional_prose_does_not_invent_additional_skills() -> None:
+    from fitcv.enrich import _repair_required_skill_signal
+
+    description = "Du hast vorzugsweise Erfahrung mit Java, Python, und Spaß an neuen Aufgaben."
+    result = _repair_required_skill_signal({"required_skills": ["Python"], "preferred_skills": ["Java"]}, {}, source_description=description)
+    assert result["required_skills"] == []
+    assert result["preferred_skills"] == ["Java", "Python"]
+
+
 def test_merge_keeps_disjunctive_experience_mentions_nonmandatory() -> None:
     result = merge_scraped_and_enriched(
         scraped={
