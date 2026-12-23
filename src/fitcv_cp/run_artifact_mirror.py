@@ -22,7 +22,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from fitcv_cp.sqlite_store import get_events, get_run
+from fitcv_cp.sqlite_store import get_all_run_events, get_run
 from fitcv_cp.models import RunEvent, RunStatus
 from fitcv_cp.app_run_support import load_cv_generation_trace_payload
 
@@ -144,7 +144,7 @@ def persist_terminal_run_artifact_mirror(
         return
     if run_record.status not in {RunStatus.SUCCEEDED, RunStatus.FAILED, RunStatus.CANCELLED}:
         return
-    events = list(get_events(run_id))
+    events = get_all_run_events(run_id)
     payloads = build_terminal_run_artifact_payloads(run_record=run_record, events=events)
     mirror_dir = Path("artifacts") / f"live_run_{run_id}"
     mirror_dir.mkdir(parents=True, exist_ok=True)
