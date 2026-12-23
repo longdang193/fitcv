@@ -24,7 +24,9 @@ import {
   exportRunJobsFull,
   generateIdempotencyKey,
   extractRequiredJobSkills,
+  extractJobSkillsDisplay,
 } from "../features/runs/api";
+import { JobSkillChips } from "../features/runs/job-skill-chips";
 import { apiClient, ApiClientError } from "../lib/api-client";
 import { discoverFeatureRoutes, matchRoute } from "../app/route-registry";
 import { parseRunSourceIds, parseRunsRoute } from "../features/runs/route";
@@ -862,6 +864,17 @@ it("guards against invalid or object page parameter serialization in fetchRunJob
     // Test with valid number
     await fetchRunJobs("run-page-test", { page: 3 });
     expect(getSpy).toHaveBeenCalledWith("/runs/run-page-test/jobs?page=3");
+  });
+
+  it("labels technology evidence without converting it into required skills", () => {
+    const item = { skills: [], required_skills: [], skills_display: ["AWS", "Azure"], skills_display_source: "tech_stack" };
+    expect(extractRequiredJobSkills(item)).toEqual([]);
+    expect(extractJobSkillsDisplay(item)).toEqual({ values: ["AWS", "Azure"], source: "tech_stack" });
+    const markup = renderToStaticMarkup(React.createElement(JobSkillChips, { item }));
+    expect(markup).toContain("Technologies mentioned");
+    expect(markup).toContain("AWS");
+    expect(markup).not.toContain("Required");
+    expect(extractJobSkillsDisplay({skills: ["SQL"], skills_display: ["AWS"], skills_display_source: "tech_stack"})).toEqual({values:["SQL"], source:"required_skills"});
   });
 
   it("extracts required skills consistently across canonical fields and evidence fallbacks", () => {

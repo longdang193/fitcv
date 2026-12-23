@@ -10,11 +10,11 @@ import {
   Field,
 } from "../../components";
 import { formatDisplayValue, formatIdentifier, formatTimestamp } from "../../lib/format";
+import { JobSkillChips } from "../runs/job-skill-chips";
 import { parsePipelineResultTitleFilters } from "./title-filters";
 import {
   fetchRun,
   fetchRunJobs,
-  extractRequiredJobSkills,
   fetchRunEvents,
   reconcileRun,
   recoverRunEvents,
@@ -1840,25 +1840,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
     return clean.startsWith("http://") || clean.startsWith("https://") ? clean : "#";
   };
 
-  // Format skills list with prototype 5 + overflow chip
-  const renderSkillChips = (item: RunJobItem) => {
-    const skillsList = extractRequiredJobSkills(item);
-    if (skillsList.length === 0) {
-      return <span style={{ color: "var(--muted)", fontSize: 12 }}>—</span>;
-    }
-    const visible = skillsList.slice(0, 5);
-    const extra = skillsList.length - visible.length;
-    return (
-      <div className="skill-list">
-        {visible.map((s, idx) => (
-          <span key={idx} className="skill-chip">
-            {s}
-          </span>
-        ))}
-        {extra > 0 && <span className="skill-chip">+{extra} more</span>}
-      </div>
-    );
-  };
+  const renderSkillChips = (item: RunJobItem) => <JobSkillChips item={item} />;
 
   // Format job attributes
   const renderJobAttributes = (item: RunJobItem) => {
@@ -2565,7 +2547,7 @@ export const RunDetailPage: React.FC<RunDetailPageProps> = ({ runId, onBack, ini
                           Job &amp; Actions
                         </th>
                         <th>Job Attributes</th>
-                        <th>Required Skills</th>
+                        <th>Skills</th>
                         <th>Pipeline Outcome</th>
                       </tr>
                     </thead>

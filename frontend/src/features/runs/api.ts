@@ -378,6 +378,17 @@ export function extractRequiredJobSkills(item: unknown): string[] {
   return [];
 }
 
+/** Display-only enrichment evidence; never infer mandatory skills from it. */
+export function extractJobSkillsDisplay(item: unknown): { values: string[]; source: "required_skills" | "tech_stack" | "preferred_skills" | null } {
+  const required = extractRequiredJobSkills(item);
+  if (required.length) return { values: required, source: "required_skills" };
+  if (isRecord(item) && (item.skills_display_source === "tech_stack" || item.skills_display_source === "preferred_skills")) {
+    const values = normalizeSkillValues(item.skills_display);
+    if (values.length) return { values, source: item.skills_display_source };
+  }
+  return { values: [], source: null };
+}
+
 export async function fetchRunJobs(
   runId: string,
   params?: {

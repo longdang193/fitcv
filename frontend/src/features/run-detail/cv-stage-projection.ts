@@ -11,7 +11,7 @@ import {
 } from "../runs/types";
 import type { PaginationEnvelope } from "../runs/api";
 import type { RunJobsPaginationMeta } from "../runs/types";
-import { extractRequiredJobSkills } from "../runs/api";
+import { extractJobSkillsDisplay } from "../runs/api";
 
 export const VISIBLE_PIPELINE_STAGES: { stage_id: RunStageId; label: string; ordinal: number }[] = [
   { stage_id: "enrichment", label: "Enrichment", ordinal: 1 },
@@ -473,7 +473,7 @@ function matchesSearchQuery(job: RunJobItem, search: string): boolean {
   const normalized = search.trim().toLowerCase();
   if (!normalized) return true;
   const snapshot = (job.source_snapshot || job.attributes || {}) as Record<string, unknown>;
-  const skills = extractRequiredJobSkills(job);
+  const skills = extractJobSkillsDisplay(job).values;
   const searchable = [
     job.title,
     job.company,

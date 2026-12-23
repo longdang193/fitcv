@@ -4,7 +4,7 @@ import { DataTable, TableColumn, Button, LoadingState } from "../../../component
 import { BookmarkItem } from "../types";
 import { PipelineOutcome } from "../../job-evaluation/components/PipelineOutcome";
 import { formatDisplayValue, formatIdentifier } from "../../../lib/format";
-import { extractRequiredJobSkills } from "../../runs/api";
+import { JobSkillChips } from "../../runs/job-skill-chips";
 
 export interface BookmarksTableProps {
   bookmarks: BookmarkItem[];
@@ -144,25 +144,8 @@ export const BookmarksTable: React.FC<BookmarksTableProps> = ({
     },
     {
       key: "skills",
-      header: "Required Skills",
-      render: (item) => {
-        const skillsList = extractRequiredJobSkills(item);
-        if (skillsList.length === 0) {
-          return <span style={{ color: "var(--muted)", fontSize: 12 }}>—</span>;
-        }
-        const visible = skillsList.slice(0, 5);
-        const extra = skillsList.length - visible.length;
-        return (
-          <div className="skill-list">
-            {visible.map((s, idx) => (
-              <span key={idx} className="skill-chip">
-                {s}
-              </span>
-            ))}
-            {extra > 0 && <span className="skill-chip">+{extra} more</span>}
-          </div>
-        );
-      },
+      header: "Skills",
+      render: (item) => <JobSkillChips item={item} />,
     },
     {
       key: "result_bucket",

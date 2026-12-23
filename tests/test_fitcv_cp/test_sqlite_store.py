@@ -5714,6 +5714,45 @@ def test_query_run_jobs_recovers_required_skills_from_source_snapshot() -> None:
     assert result["items"][0]["skills"] == ["Python", "SQL"]
 
 
+def test_run_jobs_display_optional_evidence_without_promoting_requirements() -> None:
+    from fitcv.enrich import load_run_structured_jobs
+
+    run_id = "run-optional-skills"
+    urls = [f"https://example.test/skill-display/{i}" for i in range(4)]
+    job_ids = _create_normalized_run_with_jobs(run_id, [
+        {"title": f"Job {i}", "job_url": url, "company_name": "Company Source"}
+        for i, url in enumerate(urls)
+    ])
+    load_run_structured_jobs([
+        {"job_url": urls[0], "company_name": "Canonical Company", "required_skills": [], "tech_stack": ["AWS", "Azure"], "preferred_skills": ["Python"]},
+        {"job_url": urls[1], "required_skills": ["SQL"], "tech_stack": ["AWS"]},
+        {"job_url": urls[2], "preferred_skills": ["Rust"]},
+        {"job_url": urls[3], "keywords": ["General"], "required_skills": []},
+    ], run_id, {})
+    sqlite_store.set_bookmark(job_ids[0])
+    rows = {item["run_job_id"]: item for item in sqlite_store.query_run_jobs(run_id, page_size=10)["items"]}
+    assert rows[job_ids[0]]["skills"] == []
+    assert rows[job_ids[0]]["skills_display"] == ["AWS", "Azure"]
+    assert rows[job_ids[0]]["skills_display_source"] == "tech_stack"
+    assert rows[job_ids[0]]["company"] == "Canonical Company"
+    assert rows[job_ids[1]]["skills_display_source"] == "required_skills"
+    assert rows[job_ids[1]]["skills_display"] == ["SQL"]
+    assert rows[job_ids[2]]["skills_display_source"] == "preferred_skills"
+    assert rows[job_ids[3]]["skills_display"] == []
+    bookmark = sqlite_store.query_bookmarks(page_size=10)["items"][0]
+    assert bookmark["skills"] == [] and bookmark["skills_display"] == ["AWS", "Azure"]
+    assert bookmark["company"] == "Canonical Company"
+    for query in ("azure", "canonical company"):
+        assert [x["run_job_id"] for x in sqlite_store.query_run_jobs(run_id, search=query)["items"]] == [job_ids[0]]
+        assert sqlite_store.resolve_job_selection(job_ids, scope="run_jobs", run_id=run_id, search=query)["matched_run_job_ids"] == [job_ids[0]]
+    # A historical search index lacks the new display fields; use read-only
+    # fallback until that run's projection is refreshed by its normal lifecycle.
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+        conn.execute("UPDATE run_jobs SET query_projection_version=1, search_text_normalized=title WHERE run_id=?", (run_id,))
+        conn.commit()
+    assert [x["run_job_id"] for x in sqlite_store.query_run_jobs(run_id, search="azure")["items"]] == [job_ids[0]]
+
+
 def test_query_run_jobs_hydrates_only_requested_page_ids(monkeypatch: pytest.MonkeyPatch) -> None:
     run_id = "run-page-first-hydration"
     _create_normalized_run_with_jobs(
@@ -6411,7 +6450,7 @@ def test_job_pages_do_not_decode_unrelated_run_artifacts(monkeypatch: pytest.Mon
 
     monkeypatch.setattr(sqlite_store, "_decode_json_or_none", no_full_decode)
     if force_legacy:
-        monkeypatch.setattr(sqlite_store, "_run_jobs_projections_ready", lambda *_args: False)
+        monkeypatch.setattr(sqlite_store, "_run_jobs_projections_ready", lambda *_args, **_kwargs: False)
     after = sqlite_store.query_run_jobs(run.run_id)
     assert after["total"] == 1
     assert after["items"][0]["title"] == "Engineer"

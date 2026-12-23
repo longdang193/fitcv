@@ -298,7 +298,8 @@ describe("bookmarks slice and api", () => {
     expect(markup).toContain("RUN-7E4A92C1");
     expect(markup).toContain("Senior Data Product Manager");
     expect(markup).toContain("Job Attributes");
-    expect(markup).toContain("Required Skills");
+    expect(markup).toContain("Skills");
+    expect(markup).toContain("Required");
     expect(markup).toContain("Pipeline Outcome");
     expect(markup).toContain("Evidence");
     expect(markup).toContain("Remove");

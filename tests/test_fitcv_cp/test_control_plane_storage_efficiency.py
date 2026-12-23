@@ -776,7 +776,7 @@ def test_terminal_lifecycle_commit_refreshes_export_projection_atomically(
             "FROM run_jobs JOIN pipeline_runs USING (run_id) WHERE pipeline_runs.run_id=?",
             (run.run_id,),
         ).fetchone()
-    assert projection_version == 1
+    assert projection_version == 2
     assert dirty == 0
     assert revision == before_revision + 1
 
