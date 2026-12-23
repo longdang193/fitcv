@@ -76,6 +76,7 @@ export function matchRoute(hash: string, routes: FeatureRoute[]): FeatureRoute {
     "#/providers": "api-providers",
     "#/settings/llm-configuration": "llm-configuration",
     "#/llm-configuration": "llm-configuration",
+    "#/embedding-configuration": "embedding-configuration",
     "#/settings/synonyms": "synonyms",
     "#/synonyms": "synonyms",
     "#/candidate-profiles": "candidate-profile",

@@ -45,7 +45,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.templating import Jinja2Templates
-from pydantic import BaseModel, ConfigDict, ValidationError as PydanticValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, ValidationError as PydanticValidationError, field_validator, SecretStr
 
 from fitcv.config import (
     apply_cv_compatibility_projection,
@@ -6757,6 +6757,10 @@ class TriggerRequest(BaseModel):
 class SettingUpdate(BaseModel):
     value: Any
     updated_by: str = "admin"
+
+
+class EmbeddingCredentialInput(BaseModel):
+    api_key: SecretStr
 
 
 class PipelineSettingsPatch(BaseModel):
@@ -14397,6 +14401,47 @@ def create_app(
             if _is_recognized_transient_sqlite_error(exc):
                 raise _navigation_storage_unavailable(request, "settings", exc) from exc
             raise
+
+    @app.put("/settings/embedding/credential")
+    def save_embedding_credential(body: EmbeddingCredentialInput) -> dict:
+        from fitcv.embedding_credentials import EMBEDDING_CREDENTIAL_ID
+        from fitcv_cp.local_credentials import set_credential
+
+        secret = body.api_key.get_secret_value().strip()
+        if not secret or len(secret) > 4096:
+            raise ApiError(422, "invalid_embedding_credential", "Enter a valid non-empty embedding API key.")
+        try:
+            set_credential(EMBEDDING_CREDENTIAL_ID, secret)
+        except Exception:
+            raise ApiError(503, "credential_store_failed", "Local credential storage is unavailable.") from None
+        return _data_response({"saved": True})
+
+    @app.delete("/settings/embedding/credential")
+    def remove_embedding_credential() -> dict:
+        from fitcv.embedding_credentials import EMBEDDING_CREDENTIAL_ID
+        from fitcv_cp.local_credentials import delete_credential
+
+        try:
+            delete_credential(EMBEDDING_CREDENTIAL_ID)
+        except Exception:
+            raise ApiError(503, "credential_store_failed", "Local credential storage is unavailable.") from None
+        return _data_response({"removed": True})
+
+    @app.post("/settings/embedding/actions/test")
+    def test_embedding_connection() -> dict:
+        import copy
+        from fitcv_cp.embedding_configuration import test_saved_embedding_connection
+
+        resource = _pipeline_settings_resource(load_active_settings())
+        config = copy.deepcopy(baseline_config)
+        values = resource["values"]
+        # Only the embedding contract belongs in this probe; other settings
+        # do not change the embedding request and are not submitted.
+        apply_settings_to_config(config, {
+            key: value for key, value in values.items()
+            if key.startswith("evidence_retrieval.semantic_alignment.")
+        })
+        return _data_response({**test_saved_embedding_connection(values, config), "revision": resource["revision"]})
 
     @app.get("/settings/pipeline")
     def get_pipeline_settings(request: Request, response: Response) -> dict:

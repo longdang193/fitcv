@@ -21909,3 +21909,42 @@ def test_timeline_ranking_score_results_do_not_count_unscored_as_success():
     event.payload_json = json.dumps({"output_snapshot": {"ai_scored_jobs": 50}})
     message = _timeline_stage_summary_message(event, {})
     assert "AI scoring results" in message and "valid" not in message
+
+
+def test_embedding_configuration_credential_and_probe_are_secret_safe(monkeypatch) -> None:
+    from fitcv.embedding_credentials import EMBEDDING_CREDENTIAL_ID, resolve_gemini_embedding_credential
+    from fitcv_cp import local_credentials, embedding_configuration
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    store = {}
+    monkeypatch.setattr(local_credentials, "get_credential", lambda account: store.get(account, ""))
+    monkeypatch.setattr(local_credentials, "set_credential", lambda account, secret: store.update({account: secret}))
+    monkeypatch.setattr(local_credentials, "delete_credential", lambda account: store.pop(account, None))
+    calls = []
+    def probe(text, config):
+        calls.append((text, config["evidence_retrieval"]["semantic_alignment"]["embedding_backend"]))
+        return {"available": True, "embedding": [0.1] * 768}
+    monkeypatch.setattr(embedding_configuration, "generate_embedding_with_metadata", probe)
+    client = TestClient(_app())
+    root = "/settings/embedding"
+    denied = client.post(root + "/actions/test")
+    assert denied.status_code == 200 and not denied.json()["data"]["verified"]
+    assert not calls
+    secret = "never-return-this-embedding-secret"
+    saved = client.put(root + "/credential", json={"api_key": secret})
+    assert saved.status_code == 200 and secret not in saved.text
+    assert store == {EMBEDDING_CREDENTIAL_ID: secret}
+    assert resolve_gemini_embedding_credential() == (secret, "credential_store")
+    readiness = client.get("/settings/pipeline")
+    assert readiness.json()["data"]["embedding_readiness"]["credential_source"] == "credential_store"
+    assert secret not in readiness.text
+    verified = client.post(root + "/actions/test")
+    assert verified.status_code == 200 and verified.json()["data"]["verified"]
+    assert calls == [("FitCV embedding configuration test.", "google_gemini")]
+    assert secret not in verified.text and "embedding" not in verified.json()["data"]
+    monkeypatch.setattr(embedding_configuration, "generate_embedding_with_metadata", lambda *_: {"available": True, "embedding": [0.2]})
+    assert not client.post(root + "/actions/test").json()["data"]["verified"]
+    assert client.delete(root + "/credential").status_code == 200
+    assert not store
+    monkeypatch.setenv("GEMINI_API_KEY", "env-overrides-saved")
+    assert resolve_gemini_embedding_credential() == ("env-overrides-saved", "environment")

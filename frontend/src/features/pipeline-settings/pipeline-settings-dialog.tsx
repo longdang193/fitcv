@@ -1127,6 +1127,7 @@ export const PipelineSettingsDialog: React.FC<PipelineSettingsDialogProps> = ({
                             <div className="semantic-readiness-details">
                               <p>{semanticReadinessView.readinessSummary}</p>
                               <p>{semanticReadinessView.credentialSummary}</p>
+                              <p>Save changes first, then <a href="#/settings/embedding-configuration">manage and test embedding credentials</a>.</p>
                               <p>{semanticReadinessView.degradationNotice}</p>
                             </div>
                             {semanticReadinessView.offlineScopeNotice && (

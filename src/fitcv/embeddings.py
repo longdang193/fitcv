@@ -455,9 +455,9 @@ def _local_model_token_info(text: str, model_name: str, revision: str | None) ->
 
 def _count_gemini_input_tokens(text: str, model_name: str, *, timeout_ms: int = 20_000) -> int:
     """Use Gemini's model tokenizer so preparation matches provider tokenization."""
-    import os
+    from fitcv.embedding_credentials import resolve_gemini_embedding_credential
 
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    api_key, _source = resolve_gemini_embedding_credential()
     if not api_key:
         raise EmbeddingCredentialMissingError("GEMINI_API_KEY is required for token counting")
     response = _get_gemini_client(api_key).models.count_tokens(
@@ -854,9 +854,9 @@ def _gemini_embedding(
     task_type: str | None = None,
     timeout_ms: int = 20_000,
 ) -> list[float]:
-    import os
+    from fitcv.embedding_credentials import resolve_gemini_embedding_credential
 
-    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    api_key, _source = resolve_gemini_embedding_credential()
     if not api_key:
         raise EmbeddingCredentialMissingError("GEMINI_API_KEY is required for the Google Gemini embedding backend")
     request_config: dict[str, Any] = {
