@@ -27,6 +27,7 @@ class ShortlistProgress:
         self._counts: Mapping[str, Any] = {}
         self._waiting = False
         self._fallback_reported = False
+        self._fallback_reason_reported = False
         self._started_at = time.monotonic()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -64,13 +65,31 @@ class ShortlistProgress:
         finally:
             self._waiting = False
 
-    def lexical_fallback(self) -> None:
-        if not self._fallback_reported:
+    def lexical_fallback(self, reason: Any = None) -> None:
+        if not self._fallback_reported or (reason and not self._fallback_reason_reported):
+            messages = {
+                "embedding_credential_missing": "Embedding credentials are not configured in the active process",
+                "credential_error": "Embedding provider rejected credentials",
+                "configuration_error": "Embedding backend configuration is unavailable",
+                "timeout": "Embedding request timed out",
+                "connection_error": "Embedding provider connection failed",
+                "rate_limited": "Embedding provider rate limited the request",
+                "provider_failure": "Embedding provider request failed",
+                "token_count_unavailable": "Embedding input token counting is unavailable",
+                "embedding_backend_unavailable": "Embedding backend is unavailable",
+            }
+            safe_reason = reason if isinstance(reason, str) and reason in messages else None
+            if self._fallback_reported and not safe_reason:
+                return
             self._fallback_reported = True
+            self._fallback_reason_reported = safe_reason is not None
+            message = "Shortlisting is using lexical fallback for some comparisons"
+            if safe_reason:
+                message += f" ({messages[safe_reason]})"
             self._emit(
-                "shortlist_lexical_fallback", "warning",
-                "Shortlisting is using lexical fallback for some comparisons",
+                "shortlist_lexical_fallback", "warning", message,
                 phase="lexical_fallback",
+                **({"embedding_failure_reason": safe_reason} if safe_reason else {}),
             )
 
     def _heartbeat(self) -> None:

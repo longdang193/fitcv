@@ -279,6 +279,8 @@ def _semantic_retrieval_provenance(bundle: Mapping[str, Any]) -> dict[str, Any]:
         "requested_enabled": bool(alignment.get("requested_enabled")),
         "enabled": bool(alignment.get("enabled")),
         "disabled_reason": alignment.get("disabled_reason"),
+        **({"embedding_failure_reason": alignment["embedding_failure_reason"]}
+           if alignment.get("embedding_failure_reason") else {}),
         "refreshable_degradation": bool(alignment.get("refreshable_degradation")),
         "lexical_fallback_channels": sorted(str(value) for value in alignment.get("lexical_fallback_channels", [])),
         "embedding_backend": {
@@ -470,7 +472,7 @@ def _execute_requirement_aware_shortlist_stage(
     def report_fallback(bundle: Mapping[str, Any]) -> None:
         alignment = bundle.get("semantic_alignment")
         if progress is not None and isinstance(alignment, Mapping) and alignment.get("lexical_fallback_channels"):
-            progress.lexical_fallback()
+            progress.lexical_fallback(alignment.get("embedding_failure_reason"))
 
     def scoped_skill_descriptors(job: dict[str, Any]) -> dict[str, dict[str, dict[str, Any]]]:
         # Only grounded groups can request a qualifier check. Reuse the

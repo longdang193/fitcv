@@ -68,6 +68,10 @@ class EmbeddingInputError(ValueError):
     """The request cannot be represented within the active model input bound."""
 
 
+class EmbeddingCredentialMissingError(RuntimeError):
+    """The active process lacks the credential needed by the backend."""
+
+
 class EmbeddingResponseShapeError(ValueError):
     """Provider response items cannot be unambiguously associated with the request."""
 
@@ -387,6 +391,7 @@ def prepare_embedding_input(
             "failure_reason": failure_reason,
             "failure_scope": failure_scope,
             "failure_type": type(exc).__name__,
+            **({"failure_detail_code": "embedding_credential_missing"} if isinstance(exc, EmbeddingCredentialMissingError) else {}),
         }
     if count > maximum:
         return {
@@ -452,9 +457,9 @@ def _count_gemini_input_tokens(text: str, model_name: str, *, timeout_ms: int = 
     """Use Gemini's model tokenizer so preparation matches provider tokenization."""
     import os
 
-    api_key = os.getenv("GEMINI_API_KEY")
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
-        raise EmbeddingInputError("GEMINI_API_KEY is required for token counting")
+        raise EmbeddingCredentialMissingError("GEMINI_API_KEY is required for token counting")
     response = _get_gemini_client(api_key).models.count_tokens(
         model=model_name, contents=text, config={"http_options": {"timeout": timeout_ms}},
     )
@@ -853,7 +858,7 @@ def _gemini_embedding(
 
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
-        raise RuntimeError("GEMINI_API_KEY is required for the Google Gemini embedding backend")
+        raise EmbeddingCredentialMissingError("GEMINI_API_KEY is required for the Google Gemini embedding backend")
     request_config: dict[str, Any] = {
         "output_dimensionality": dimension,
         "http_options": {"timeout": timeout_ms},
@@ -923,6 +928,7 @@ def generate_embedding_with_metadata(
             "available": False,
             "failure_reason": str(preparation.get("failure_reason") or "empty_input"),
             "failure_scope": str(preparation.get("failure_scope") or "input"),
+            **({"failure_detail_code": preparation["failure_detail_code"]} if preparation.get("failure_detail_code") else {}),
             "input_diagnostics": preparation,
         }
     revision = get_embedding_model_revision(config, selected_model)
@@ -1014,6 +1020,7 @@ def generate_embedding_with_metadata(
             "available": False,
             "failure_reason": failure_reason,
             "failure_scope": failure_scope,
+            **({"failure_detail_code": "embedding_credential_missing"} if isinstance(exc, EmbeddingCredentialMissingError) else {}),
             "input_diagnostics": preparation,
         }
 

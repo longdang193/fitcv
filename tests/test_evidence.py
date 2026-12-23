@@ -23,6 +23,7 @@ import yaml
 
 import fitcv.ai_score as ai_score_module
 from fitcv import evidence as evidence_module
+from fitcv.embeddings import _count_gemini_input_tokens as real_gemini_token_count
 
 
 @pytest.fixture(autouse=True)
@@ -4326,3 +4327,33 @@ def test_cosine_norm_cache_preserves_exact_scores_and_is_bounded(monkeypatch) ->
             assert evidence_module._cosine_similarity(first, second, norms=norms) == evidence_module._cosine_similarity(list(first), list(second))
             assert len(norms) <= 2
     assert all(key == id(vector) for key, (vector, _norm) in norms.items())
+
+
+def test_missing_gemini_credential_reports_precise_fallback_on_every_affected_job(monkeypatch):
+    from fitcv.pipeline_stage_runner import _semantic_retrieval_provenance
+    from fitcv.shortlist_progress import ShortlistProgress
+    from unittest.mock import Mock
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setattr("fitcv.embeddings._count_gemini_input_tokens", real_gemini_token_count)
+    monkeypatch.setattr("fitcv.embeddings._get_gemini_client", Mock(side_effect=AssertionError("no provider calls")))
+    config = {"embedding_backend": "google_gemini", "evidence_retrieval": {
+        "semantic_alignment": {"enabled": True, "model": "gemini-embedding-001", "embedding_dimension": 768},
+    }}
+    profile = _cached_evidence_profile(_cached_evidence_item("ev-credential", ["SQL"], "Built SQL reports"))
+    run_state = evidence_module._semantic_runtime_state()
+    reporter = Mock()
+    progress = ShortlistProgress(reporter, 2, "google_gemini")
+    for title in ("Analyst", "Engineer"):
+        bundle = retrieve_evidence_bundle(profile, {"required_skills": ["SQL"], "job_title": title}, 1,
+                                          config=config, runtime_state=run_state)
+        provenance = _semantic_retrieval_provenance(bundle)
+        assert provenance["requested_enabled"] and not provenance["enabled"]
+        assert provenance["embedding_failure_reason"] == "embedding_credential_missing"
+        assert provenance["refreshable_degradation"]
+        assert provenance["lexical_fallback_channels"]
+        progress.lexical_fallback(provenance["embedding_failure_reason"])
+    assert reporter.emit.call_count == 1
+    assert reporter.emit.call_args.args[3]["embedding_failure_reason"] == "embedding_credential_missing"
+    assert "credentials are not configured" in reporter.emit.call_args.args[2]
+    assert run_state["semantic_backend_failure_count"] == 1

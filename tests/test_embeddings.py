@@ -1002,6 +1002,7 @@ class TestGeminiEmbedding:
         assert unavailable["backend_id"] == GEMINI_EMBEDDING_BACKEND
         assert unavailable["embedding"] is None
         assert unavailable["failure_reason"] == "credential_error"
+        assert unavailable["failure_detail_code"] == "embedding_credential_missing"
 
         with pytest.raises(RuntimeError, match="embedding unavailable"):
             generate_embedding(

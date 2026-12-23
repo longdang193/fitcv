@@ -1295,6 +1295,8 @@ def _embed_text_cached(
         return []
     if run_state.get("semantic_backend_failed"):
         runtime_state["semantic_refreshable_failure"] = bool(run_state.get("semantic_refreshable_failure"))
+        if run_state.get("semantic_backend_failure_reason"):
+            runtime_state["semantic_backend_failure_reason"] = run_state["semantic_backend_failure_reason"]
         return []
 
     semantic = (normalize_embedding_config(config).get("evidence_retrieval") or {}).get("semantic_alignment") or {}
@@ -1383,7 +1385,18 @@ def _embed_text_cached(
             run_state["semantic_backend_failure_count"] = int(
                 run_state.get("semantic_backend_failure_count") or 0
             ) + 1
-            if embedding_result.get("failure_reason") != "cancelled":
+            failure_reason = str(embedding_result.get("failure_reason") or "")
+            if failure_reason != "cancelled":
+                # Preserve only stable, credential-safe classes, not raw provider text.
+                detail = embedding_result.get("failure_detail_code")
+                code = "embedding_credential_missing" if detail == "embedding_credential_missing" else (
+                    failure_reason if failure_reason in {
+                        "credential_error", "configuration_error", "timeout", "connection_error",
+                        "rate_limited", "provider_failure", "token_count_unavailable",
+                    } else "embedding_backend_unavailable"
+                )
+                run_state["semantic_backend_failure_reason"] = code
+                runtime_state["semantic_backend_failure_reason"] = code
                 run_state["semantic_refreshable_failure"] = True
                 runtime_state["semantic_refreshable_failure"] = True
             try:
@@ -4614,6 +4627,8 @@ def retrieve_evidence_bundle(
         or ("embedding_backend_unavailable" if _semantic_backend_failed(runtime_state) and not effective_semantic_enabled else None)
         or ("no_semantic_comparisons_available" if semantic_requested and not effective_semantic_enabled else None),
         "refreshable_degradation": bool(runtime_state.get("semantic_refreshable_failure")),
+        **({"embedding_failure_reason": runtime_state["semantic_backend_failure_reason"]}
+           if unavailable_channels and runtime_state.get("semantic_backend_failure_reason") else {}),
         "semantic_methods": _semantic_methods(
             effective_semantic_enabled,
             unavailable_channels,
