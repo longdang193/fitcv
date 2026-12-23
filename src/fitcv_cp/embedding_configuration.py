@@ -36,4 +36,3 @@ def test_saved_embedding_connection(settings: dict[str, Any], config: dict[str, 
         "invalid_provider_vector": "The provider did not return a valid vector of the configured dimension.",
     }
     return {"verified": False, "detail": details.get(reason, "Embedding test failed. Check provider access or local model files and retry.")}
-

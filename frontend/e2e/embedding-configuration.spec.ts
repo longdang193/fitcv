@@ -48,4 +48,3 @@ test("embedding page safely saves credentials, changes backend and tests saved c
   await expect(page.getByText("sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2", {exact:true})).toBeVisible();
   await expect(page.getByLabel("New API key")).toHaveCount(0);
 });
-
