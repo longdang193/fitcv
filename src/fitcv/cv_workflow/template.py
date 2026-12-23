@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import re
+from calendar import monthrange
 from collections.abc import Mapping, Sequence
 from datetime import date
 from typing import Annotated, Any, TypeVar
@@ -11,7 +12,7 @@ from urllib.parse import quote, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-TEMPLATE_CONTRACT_VERSION = "mycvs-sourced-v1.3"
+TEMPLATE_CONTRACT_VERSION = "mycvs-sourced-v1.4"
 
 RequiredText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
@@ -177,6 +178,54 @@ def _source_date(value: Any) -> str:
     return _line(value)
 
 
+def _certificate_focus_options(record: Mapping[str, Any]) -> list[str]:
+    # Use the same source-only topic policy as the legacy CV generator.
+    from fitcv.cv_generator import _project_certificate_focus
+
+    return _project_certificate_focus(dict(record), limit=None)
+
+
+def _certificate_focus(record: Mapping[str, Any], selection: str) -> str:
+    from fitcv.cv_generator import _normalize_certificate_focus
+
+    authorized = {topic.casefold(): topic for topic in _certificate_focus_options(record)}
+    if not authorized or not selection.strip():
+        return ""
+    # Prefer an exact multiword topic, including punctuation, before splitting.
+    requested = _normalize_certificate_focus([selection])
+    if len(requested) != 1 or requested[0].casefold() not in authorized:
+        requested = _normalize_certificate_focus(selection)
+    selected = list(dict.fromkeys(authorized[topic.casefold()] for topic in requested if topic.casefold() in authorized))
+    return ", ".join(_plain(topic) for topic in selected[:6])
+
+
+def _start_bounds(record: Mapping[str, Any]) -> tuple[date, date] | None:
+    value = _source_date(record.get("start")) or _source_date(record.get("start_date"))
+    if not re.fullmatch(r"(?:19|20)[0-9]{2}(?:-[0-9]{2}(?:-[0-9]{2})?)?", value):
+        return None
+    try:
+        parts = [int(part) for part in value.split("-")]
+        if len(parts) == 1:
+            return date(parts[0], 1, 1), date(parts[0], 12, 31)
+        if len(parts) == 2:
+            year, month = parts
+            return date(year, month, 1), date(year, month, monthrange(year, month)[1])
+        exact = date(*parts)
+        return exact, exact
+    except ValueError:
+        return None
+
+
+def _chronological_experience(rows: list[tuple[_Experience, Mapping[str, Any]]]) -> list[tuple[_Experience, Mapping[str, Any]]]:
+    # The template permits two roles. Reverse only when source dates prove
+    # their order, preserving selection priority for unknown/overlapping dates.
+    if len(rows) == 2:
+        earlier, later = (_start_bounds(record) for _, record in rows)
+        if earlier is not None and later is not None and earlier[1] < later[0]:
+            return list(reversed(rows))
+    return rows
+
+
 def _date_range(record: Mapping[str, Any]) -> str:
     start = _source_date(record.get("start")) or _source_date(record.get("start_date"))
     end = _source_date(record.get("end")) or _source_date(record.get("end_date"))
@@ -252,7 +301,13 @@ class CvSourceCatalog:
         return {section: self.minimum(section) for section in self.records}
 
     def section_policy(self) -> dict[str, Any]:
-        return {"record_minimums": self.selection_minimums(), "disabled_sections": sorted(self.disabled)}
+        return {
+            "record_minimums": self.selection_minimums(),
+            "disabled_sections": sorted(self.disabled),
+            "certificate_focus_topics": {
+                ref: _certificate_focus_options(record) for ref, record in self.records["certificates"].items()
+            },
+        }
 
     def rendered_language_labels(self, profile: Mapping[str, Any]) -> list[str]:
         """Return the exact policy-owned labels rendered into the language block."""
@@ -394,7 +449,7 @@ def render_cv_template(
     section("Education", education)
 
     experience: list[str] = []
-    for item, record in catalog.selected("experience", content.experience, _Experience, 2):
+    for item, record in _chronological_experience(catalog.selected("experience", content.experience, _Experience, 2)):
         title = _plain(catalog.title("experience", record))
         if _line(item.clarifier):
             title += f" — {_plain(item.clarifier)}"
@@ -421,9 +476,10 @@ def render_cv_template(
         title = catalog.title("certificates", record)
         url = _web_url(record.get("url") or record.get("credential_url"))
         certificate_date = _source_date(record.get("date")) or _source_date(record.get("year"))
+        focus = _certificate_focus(record, item.focus)
         certificates.append(_entry(
             _link(title, url) if url else _plain(title), _plain(_first_text(record, "issuer")), _plain(certificate_date),
-            paragraphs=(f"Focus: {_plain(item.focus)}" if _line(item.focus) else "",),
+            paragraphs=(f"Focus: {focus}" if focus else "",),
         ))
     section("Certificates", certificates)
 
