@@ -181,7 +181,7 @@ export interface RunJobItem {
   title: string;
   company: string;
   skills_display?: string[];
-  skills_display_source?: "required_skills" | "tech_stack" | "preferred_skills" | null;
+  skills_display_source?: "required_skills" | "tech_stack" | "preferred_skills" | "unclassified" | null;
   location?: string;
   current_stage_id: string;
   status: JobStageStatus;

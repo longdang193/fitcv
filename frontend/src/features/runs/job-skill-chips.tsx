@@ -3,7 +3,7 @@ import { extractJobSkillsDisplay } from "./api";
 export function JobSkillChips({ item }: { item: unknown }) {
   const { values, source } = extractJobSkillsDisplay(item);
   if (!values.length) return <span style={{ color: "var(--muted)", fontSize: 12 }}>-</span>;
-  const label = source === "required_skills" ? "Required" : source === "tech_stack" ? "Technologies mentioned" : "Preferred";
+  const label = source === "required_skills" ? "Required" : source === "tech_stack" ? "Technologies mentioned" : source === "preferred_skills" ? "Preferred" : "Skills (unclassified)";
   const extra = values.length - 5;
   return (
     <div title={values.join(", ")}>

@@ -894,27 +894,37 @@ it("guards against invalid or object page parameter serialization in fetchRunJob
     ];
     vi.spyOn(apiClient, "get").mockResolvedValueOnce({data: {data: rows, page: {number: 1, size: 10, total_items: 3, total_pages: 1}}, status: 200} as any);
     const result = await fetchRunJobs("run-classified-skills");
-    expect(result.data.map(i => [i.skills, i.required_skills])).toEqual([[[], []], [[], []], [["SQL"], ["SQL"]]]);
+    expect(result.data.map(i => [i.skills, i.required_skills])).toEqual([[[], []], [[], []], [[], []]]);
+    expect(result.data[2].skills_display).toEqual(["SQL"]);
+    expect(result.data[2].skills_display_source).toBe("unclassified");
     const markup = result.data.map(item => renderToStaticMarkup(React.createElement(JobSkillChips, {item})));
     expect(markup[0]).toContain("Technologies mentioned");
     expect(markup[1]).toContain("Preferred");
     expect(markup[0]).not.toContain("Required");
     expect(markup[1]).not.toContain("Required");
-    expect(markup[2]).toContain("Required");
+    expect(markup[2]).toContain("Skills (unclassified)");
+    expect(markup[2]).not.toContain("Required");
   });
 
   it("extracts required skills consistently across canonical fields and evidence fallbacks", () => {
     // 1. From canonical required_skills array
     expect(extractRequiredJobSkills({ required_skills: ["TypeScript", "React"] })).toEqual(["TypeScript", "React"]);
 
-    // 2. From top-level skills fallback
-    expect(extractRequiredJobSkills({ skills: ["Python", "FastAPI"] })).toEqual(["Python", "FastAPI"]);
+    // 2. Generic top-level skills are display-only without source classification
+    expect(extractRequiredJobSkills({ skills: ["Python", "FastAPI"] })).toEqual([]);
+    expect(extractJobSkillsDisplay({ skills: ["Python", "FastAPI"] })).toEqual({values:["Python", "FastAPI"], source:"unclassified"});
+    expect(extractRequiredJobSkills({ skills: ["Python"], skills_display_source: "required_skills" })).toEqual(["Python"]);
 
-    // 3. From evidence.skills (common in bookmarks payload)
-    expect(extractRequiredJobSkills({ evidence: { skills: ["Docker", "Kubernetes"] } })).toEqual(["Docker", "Kubernetes"]);
+    // 3. Generic evidence.skills is display-only too
+    expect(extractRequiredJobSkills({ evidence: { skills: ["Docker", "Kubernetes"] } })).toEqual([]);
+    expect(extractJobSkillsDisplay({ evidence: { skills: ["Docker", "Kubernetes"] } })).toEqual({values:["Docker", "Kubernetes"], source:"unclassified"});
 
-    // 4. From source_snapshot skills
-    expect(extractRequiredJobSkills({ source_snapshot: { skills: ["SQL", "Postgres"] } })).toEqual(["SQL", "Postgres"]);
+    // 4. Generic source_snapshot skills are display-only
+    expect(extractRequiredJobSkills({ source_snapshot: { skills: ["SQL", "Postgres"] } })).toEqual([]);
+    expect(extractJobSkillsDisplay({ source_snapshot: { skills: ["SQL", "Postgres"] } })).toEqual({values:["SQL", "Postgres"], source:"unclassified"});
+    expect(extractRequiredJobSkills({ source_snapshot: { required_skills: ["SQL"] } })).toEqual(["SQL"]);
+    expect(extractRequiredJobSkills({ required_skills_display: ["Azure"] })).toEqual([]);
+    expect(extractJobSkillsDisplay({required_skills_display: ["Azure"]})).toEqual({values:["Azure"], source:"unclassified"});
 
     // 5. From semicolon/newline delimited string
     expect(extractRequiredJobSkills({ required_skills: "AWS; GCP\nTerraform" })).toEqual(["AWS", "GCP", "Terraform"]);

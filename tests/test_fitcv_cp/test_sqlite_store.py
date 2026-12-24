@@ -5717,7 +5717,7 @@ def test_query_run_jobs_recovers_required_skills_from_source_snapshot() -> None:
 def test_run_job_skill_projection_respects_source_classification_and_legacy_rows() -> None:
     project = sqlite_store._project_run_job_skills
     assert project(["Python"], {"skills": ["Python"]}, {}) == {
-        "skills": ["Python"], "skills_display": ["Python"], "skills_display_source": "required_skills",
+        "skills": [], "skills_display": ["Python"], "skills_display_source": "unclassified",
     }
     assert project(["stale"], {"required_skills": [], "skills": ["stale"]}, {}) == {
         "skills": [], "skills_display": [], "skills_display_source": None,
@@ -5731,6 +5731,25 @@ def test_run_job_skill_projection_respects_source_classification_and_legacy_rows
     assert project(["AWS"], {"skills": ["AWS"]}, {"required_skills": [], "tech_stack": ["Azure"]}) == {
         "skills": [], "skills_display": ["Azure"], "skills_display_source": "tech_stack",
     }
+
+
+def test_unclassified_legacy_run_jobs_are_searchable_without_being_required() -> None:
+    run_id = "run-unclassified-skills"
+    job_ids = _create_normalized_run_with_jobs(run_id, [
+        {"title": "Legacy role", "skills": ["Python"]},
+        {"title": "Classified role", "skills": ["SQL"], "skills_display_source": "required_skills"},
+    ])
+    rows = {item["run_job_id"]: item for item in sqlite_store.query_run_jobs(run_id, page_size=10)["items"]}
+    assert rows[job_ids[0]]["skills"] == []
+    assert rows[job_ids[0]]["skills_display"] == ["Python"]
+    assert rows[job_ids[0]]["skills_display_source"] == "unclassified"
+    assert rows[job_ids[1]]["skills"] == ["SQL"]
+    assert rows[job_ids[1]]["skills_display_source"] == "required_skills"
+    sqlite_store.set_bookmark(job_ids[0])
+    bookmark = sqlite_store.query_bookmarks(page_size=10)["items"][0]
+    assert bookmark["skills"] == [] and bookmark["skills_display_source"] == "unclassified"
+    assert [x["run_job_id"] for x in sqlite_store.query_run_jobs(run_id, search="python")["items"]] == [job_ids[0]]
+    assert sqlite_store.resolve_job_selection(job_ids, scope="run_jobs", run_id=run_id, search="python")["matched_run_job_ids"] == [job_ids[0]]
 
 
 def test_run_jobs_display_optional_evidence_without_promoting_requirements() -> None:

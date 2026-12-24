@@ -337,58 +337,67 @@ export async function fetchRunStages(runId: string): Promise<RunStageResource[]>
   return (res.data as any)?.data || res.data;
 }
 
-export function extractJobSkills(item: unknown): string[] {
-  return extractRequiredJobSkills(item);
+type JobSkillsDisplay = { values: string[]; source: "required_skills" | "tech_stack" | "preferred_skills" | "unclassified" | null };
+const NO_SKILLS: JobSkillsDisplay = { values: [], source: null };
+
+function displaySkills(values: unknown, source: NonNullable<JobSkillsDisplay["source"]>): JobSkillsDisplay {
+  const normalized = normalizeSkillValues(values);
+  return normalized.length ? { values: normalized, source } : NO_SKILLS;
 }
 
 /** A classified or explicitly empty scope must not be reinterpreted via generic fields. */
-function classifiedRequiredSkills(scope: Record<string, unknown>): string[] | null {
+function classifiedJobSkills(scope: Record<string, unknown>): JobSkillsDisplay | null {
   const source = scope.skills_display_source;
-  if (source === "tech_stack" || source === "preferred_skills" || source === null) return [];
+  if (source === "tech_stack" || source === "preferred_skills" || source === "unclassified") {
+    return displaySkills(scope.skills_display, source);
+  }
+  if (source === null) return NO_SKILLS;
   const displaySource = scope.required_skills_display_source;
   const requiredValues = [scope.required_skills, scope.required_skills_canonical, scope.must_have_skills];
-  // Legacy enriched-job display may contain technology or keyword fallback, despite its name.
-  if (displaySource === undefined || displaySource === "required_skills" || displaySource === "required_skill_entities") {
+  // The legacy display helper may contain technology or keyword fallback even though its name says required.
+  if (displaySource === "required_skills" || displaySource === "required_skill_entities") {
     requiredValues.push(scope.required_skills_display);
   }
   for (const value of requiredValues) {
-    const skills = normalizeSkillValues(value);
-    if (skills.length > 0) return skills;
+    const display = displaySkills(value, "required_skills");
+    if (display.values.length > 0) return display;
   }
-  if (requiredValues.some(value => value !== undefined && value !== null)) return [];
-  if (source === "required_skills") {
-    const display = normalizeSkillValues(scope.skills_display);
-    return display.length ? display : normalizeSkillValues(scope.skills);
+  const ownsRequired = requiredValues.some(value => value !== undefined && value !== null);
+  if (source === "required_skills" && !ownsRequired) {
+    const display = displaySkills(scope.skills_display, "required_skills");
+    return display.values.length ? display : displaySkills(scope.skills, "required_skills");
   }
-  // Explicit legacy display classification is also evidence that this is not
-  // an unclassified legacy row whose generic skills may be used as required.
-  return displaySource !== undefined || source !== undefined ? [] : null;
+  if (displaySource === "tech_stack" || displaySource === "preferred_skills") {
+    return displaySkills(scope.required_skills_display, displaySource);
+  }
+  if (displaySource === "keywords") return displaySkills(scope.required_skills_display, "unclassified");
+  return ownsRequired || displaySource !== undefined || source !== undefined ? NO_SKILLS : null;
+}
+
+/** Unclassified legacy skills remain visible, but are never promoted to mandatory requirements. */
+export function extractJobSkillsDisplay(item: unknown): JobSkillsDisplay {
+  if (!isRecord(item)) return NO_SKILLS;
+  const scopes = [item, item.evidence, item.source_snapshot, item.attributes, item.job].filter(isRecord);
+  for (const scope of scopes) {
+    const classified = classifiedJobSkills(scope);
+    if (classified !== null) return classified;
+  }
+  for (const scope of scopes) {
+    for (const value of [scope.skills_display, scope.required_skills_display, scope.skills]) {
+      const display = displaySkills(value, "unclassified");
+      if (display.values.length) return display;
+    }
+  }
+  return NO_SKILLS;
 }
 
 export function extractRequiredJobSkills(item: unknown): string[] {
-  if (!isRecord(item)) return [];
-  const scopes = [item, item.evidence, item.source_snapshot, item.attributes, item.job].filter(isRecord);
-  for (const scope of scopes) {
-    const required = classifiedRequiredSkills(scope);
-    if (required !== null) return required;
-  }
-  // Older payloads do not classify skills at all; retain their required-skill fallback.
-  for (const scope of scopes) {
-    const skills = normalizeSkillValues(scope.skills);
-    if (skills.length > 0) return skills;
-  }
-  return [];
+  const display = extractJobSkillsDisplay(item);
+  return display.source === "required_skills" ? display.values : [];
 }
 
-/** Display-only enrichment evidence; never infer mandatory skills from it. */
-export function extractJobSkillsDisplay(item: unknown): { values: string[]; source: "required_skills" | "tech_stack" | "preferred_skills" | null } {
-  const required = extractRequiredJobSkills(item);
-  if (required.length) return { values: required, source: "required_skills" };
-  if (isRecord(item) && (item.skills_display_source === "tech_stack" || item.skills_display_source === "preferred_skills")) {
-    const values = normalizeSkillValues(item.skills_display);
-    if (values.length) return { values, source: item.skills_display_source };
-  }
-  return { values: [], source: null };
+export function extractJobSkills(item: unknown): string[] {
+  return extractRequiredJobSkills(item);
 }
 
 export async function fetchRunJobs(
@@ -431,7 +440,8 @@ export async function fetchRunJobs(
   const page = readPage(payload);
   return {
     data: (payload.data as RunJobItem[]).map((job: any) => {
-      const skills = extractJobSkills(job);
+      const display = extractJobSkillsDisplay(job);
+      const skills = display.source === "required_skills" ? display.values : [];
       const jobData = { ...job };
       delete jobData.rating;
       delete jobData.interest_rating;
@@ -445,6 +455,8 @@ export async function fetchRunJobs(
         ...jobData,
         skills,
         required_skills: skills,
+        skills_display: display.values,
+        skills_display_source: display.source,
       };
     }),
     page: page.number,
