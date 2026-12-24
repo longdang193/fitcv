@@ -1323,6 +1323,123 @@ def test_merge_scraped_and_enriched_keeps_ambiguous_pipe_list_as_hints() -> None
     assert result["required_skills"] == []
     assert result["preferred_skills"] == ["Excel", "Power BI", "SQL"]
 
+def test_optional_technical_examples_do_not_import_company_prose_as_skills() -> None:
+    from fitcv.enrich import _description_skill_signals, _repair_required_skill_signal
+
+    description = (
+        "Du hast vorzugsweise erste Erfahrungen mit gängigen Programmiersprachen "
+        "(z. B. Java, Kotlin, Python, Typescripto. Ä.) oder bestenfalls auch Cloud Providern "
+        "(z.B. AWS, Azure, GCP) gesammelt.\n"
+        "Du hast Freude an der interdisziplinären Zusammenarbeit und Verantwortung.\n"
+        "Wir sind eine Unternehmensberatung, die Expertise und Erfahrung vereint: "
+        "Cybersecurity, Data Analytics, Cloud, AI und Technology Transformation. "
+        "An unseren Standorten in München, Köln und Zagreb arbeiten wir zusammen."
+    )
+    required, hints, nonmandatory = _description_skill_signals(description, {})
+    assert required == []
+    assert [value.casefold() for value in hints] == ["java", "kotlin", "python", "typescript", "aws", "azure", "gcp"]
+    assert nonmandatory == set(value.casefold() for value in hints)
+    extracted = {"required_skills": ["Python"], "preferred_skills": ["Cloud providers"], "tech_stack": ["AWS", "Azure"]}
+    result = _repair_required_skill_signal(extracted, {}, source_description=description)
+    assert result["required_skills"] == []
+    assert "Python" in result["preferred_skills"]
+    assert "Cloud providers" in result["preferred_skills"]
+    assert result["tech_stack"] == ["AWS", "Azure"]
+    for noise in ("Verantwortung", "Köln", "Data Analytics", "AI"):
+        assert noise not in result["preferred_skills"]
+
+
+@pytest.mark.parametrize("description,expected", [
+    ("You have experience with cloud platforms (e.g. AWS, Azure). Our offices (e.g. Berlin, Hamburg) are modern.", ["AWS", "Azure"]),
+    ("Our offices (e.g. Berlin, Hamburg) are modern. Ideally experience with databases (e.g. PostgreSQL, MySQL).", ["PostgreSQL", "MySQL"]),
+    ("You have experience with cloud platforms (e.g. AWS, Azure); we offer benefits (e.g. Gym, Snacks).", ["AWS", "Azure"]),
+    ("You have experience with cloud platforms (e.g. AWS, Azure), and we offer benefits (e.g. Gym, Snacks).", ["AWS", "Azure"]),
+    ("You are familiar with AI tools (e.g. Claude, ChatGPT).Our offices (e.g. Berlin, Hamburg).", ["Claude", "ChatGPT"]),
+    ("Du verfügst über Kenntnisse in Cloud-Tools (z. B. AWS, Azure).Wir bieten Extras (z. B. Gym, Snacks).", ["AWS", "Azure"]),
+    ("Preferred skills: Databases (e.g. SQL, PostgreSQL). Benefits (e.g. Gym, Snacks).", ["SQL", "PostgreSQL"]),
+    ("Preferred skills:\nDatabases (e.g. SQL, PostgreSQL)", ["SQL", "PostgreSQL"]),
+    ("Nice-to-have experience with cloud platforms, but candidates will work with (e.g. Python, Java)", []),
+    ("Ideally experience with clouds (e.g. AWS, Azure), but applicants may visit offices (e.g. Berlin, Hamburg).", ["AWS", "Azure"]),
+    ("You have experience with cloud platforms (e.g. AWS, Azure) and candidates can visit offices (e.g. Berlin, Hamburg).", ["AWS", "Azure"]),
+    ("You have experience with cloud platforms (e.g. AWS, Azure) and the successful applicant will visit offices (e.g. Berlin, Hamburg).", ["AWS", "Azure"]),
+    ("Preferred skills: Cloud platforms (e.g. AWS, Azure); employees receive benefits (e.g. Gym, Snacks).", ["AWS", "Azure"]),
+    ("You have experience with cloud platforms (e.g. AWS, Azure), however candidates may visit offices (e.g. Berlin, Hamburg).", ["AWS", "Azure"]),
+    ("Du hast Erfahrung mit Cloud-Tools (z. B. AWS, Azure), aber Bewerber reisen zu Standorten (z. B. Berlin, Hamburg).", ["AWS", "Azure"]),
+    ("You have experience with cloud platforms (e.g. AWS, Azure) and databases (e.g. MySQL, PostgreSQL).", ["AWS", "Azure", "MySQL", "PostgreSQL"]),
+    ("Preferred skills: Databases (e.g. SQL); cloud platforms (e.g. AWS).", ["SQL", "AWS"]),
+    ("You have experience with clouds (e.g. AWS), but ideally experience with databases (e.g. PostgreSQL).", ["AWS", "PostgreSQL"]),
+    ("You have experience with content management systems (e.g. Typo3, WordPress) and/or design tools (e.g. Adobe Creative Cloud, Canva) is an advantage.", ["Typo3", "WordPress", "Adobe Creative Cloud", "Canva"]),
+    ("You have gained first experience in graphic design and visual communication and are ideally proficient in design tools such as Adobe Creative Suite (e.g. Photoshop, Illustrator, InDesign, Premiere Pro).", ["Photoshop", "Illustrator", "InDesign", "Premiere Pro"]),
+    ("Optional benefits: membership (e.g. Gym, Snacks).", []),
+])
+def test_skill_examples_do_not_inherit_qualification_across_sentences(description: str, expected: list[str]) -> None:
+    from fitcv.enrich import _description_skill_signals, _repair_required_skill_signal
+
+    required, hints, nonmandatory = _description_skill_signals(description, {})
+    assert required == []
+    assert hints == expected
+    assert nonmandatory == {item.casefold() for item in expected}
+    result = _repair_required_skill_signal({"required_skills": ["Berlin", "Gym"]}, {}, source_description=description)
+    assert result["required_skills"] == ["Berlin", "Gym"]
+
+
+def test_contrast_examples_cannot_demote_model_extracted_required_skills() -> None:
+    from fitcv.enrich import _repair_required_skill_signal
+
+    description = "Nice-to-have experience with cloud platforms, but candidates will work with (e.g. Python, Java)"
+    result = _repair_required_skill_signal({"required_skills": ["Python", "Java"]}, {}, source_description=description)
+    assert result["required_skills"] == ["Python", "Java"]
+    assert result["preferred_skills"] == []
+
+
+@pytest.mark.parametrize("description,expected", [
+    ("Preferred: Python, but candidates should communicate clearly", ["Python"]),
+    ("Preferred: Python, SQL, but we offer benefits (e.g. Gym, Snacks).", ["Python", "SQL"]),
+    ("Preferred: Python, SQL. Our offices (e.g. Berlin, Hamburg).", ["Python", "SQL"]),
+    ("Preferred skills:\nPython, but candidates should communicate clearly", ["Python"]),
+    ("Experience: Java or Python, but candidates should communicate clearly", ["Java", "Python"]),
+    ("You will visit offices (e.g. Berlin, Hamburg). Preferred: Python, SQL.", ["Python", "SQL"]),
+    ("Preferred: Erfahrungen mit IT-Service-Management oder Ticketsystemen sind ein Plus, aber Bewerber sollen klar kommunizieren.", []),
+    ("Erfahrung mit SAP und/oder IBP ist ein Plus, aber Bewerber sollen klar kommunizieren.", []),
+    ("Preferred: Python, but candidates will visit offices (e.g. Berlin, Hamburg).", ["Python"]),
+    ("Experience with Java or Python, but candidates should communicate clearly", ["Java", "Python"]),
+    ("Preferred: Python, an unrelated phrase that is too long to represent a skill, but candidates should communicate clearly", []),
+])
+def test_complete_local_optional_skill_lists_are_retained_without_model_skills(description: str, expected: list[str]) -> None:
+    from fitcv.enrich import _repair_required_skill_signal
+
+    result = _repair_required_skill_signal({"required_skills": [], "preferred_skills": []}, {}, source_description=description)
+    assert result["required_skills"] == []
+    assert result["preferred_skills"] == expected
+
+
+def test_complete_local_optional_list_respects_explicit_required_evidence() -> None:
+    from fitcv.enrich import _repair_required_skill_signal
+
+    description = "Preferred: Python, SQL, but candidates should communicate clearly\nRequired skills: SQL"
+    result = _repair_required_skill_signal({"required_skills": ["Python", "SQL"]}, {}, source_description=description)
+    assert result["required_skills"] == ["SQL"]
+    assert result["preferred_skills"] == ["Python"]
+
+
+def test_semicolon_delimited_required_skill_list_is_not_split_into_prose_clauses() -> None:
+    from fitcv.enrich import _description_skill_signals
+
+    required, hints, nonmandatory = _description_skill_signals("Required skills: Python; SQL; Terraform", {})
+    assert required == ["Python", "SQL", "Terraform"]
+    assert hints == []
+    assert nonmandatory == set()
+
+
+def test_partial_optional_prose_does_not_invent_additional_skills() -> None:
+    from fitcv.enrich import _repair_required_skill_signal
+
+    description = "Du hast vorzugsweise Erfahrung mit Java, Python, und Spaß an neuen Aufgaben."
+    result = _repair_required_skill_signal({"required_skills": ["Python"], "preferred_skills": ["Java"]}, {}, source_description=description)
+    assert result["required_skills"] == []
+    assert result["preferred_skills"] == ["Java", "Python"]
+
+
 def test_merge_keeps_disjunctive_experience_mentions_nonmandatory() -> None:
     result = merge_scraped_and_enriched(
         scraped={
