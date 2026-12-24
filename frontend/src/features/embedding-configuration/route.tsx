@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Button, StatusBadge } from "../../components";
+import { Button, ErrorState, LoadingState, Notice, StatusBadge } from "../../components";
 import { apiClient, getApiErrorMessage } from "../../lib/api-client";
 import {
   SEMANTIC_ALIGNMENT_ENABLED_KEY as ENABLED,
@@ -20,11 +20,11 @@ export const EmbeddingConfigurationPage: React.FC = () => {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [draft, setDraft] = useState<Record<string, any>>({});
   const [key, setKey] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
   const [feedback, setFeedback] = useState("");
   const [verified, setVerified] = useState<boolean | null>(null);
-  const apply = (data: Settings) => { setSettings(data); setDraft(data.values); setVerified(null); };
+  const apply = (data: Settings) => { setSettings(data); setDraft(data.values); setKey(""); setVerified(null); };
   const load = async () => {
     const result = await apiClient.get<{ data: Settings }>("/settings/pipeline");
     apply(result.data.data);
@@ -41,7 +41,18 @@ export const EmbeddingConfigurationPage: React.FC = () => {
   const savedReadiness = settings ? deriveSemanticReadinessView({values: settings.values, serverData: settings, capabilities}) : null;
   const mode = inferEmbeddingMode(draft);
   const source = settings?.embedding_readiness?.credential_source;
-  const canTest = Boolean(settings && !dirty && draft[ENABLED] !== false && !settings.embedding_readiness?.degradation_reason);
+  const credentialConfigured = source === "credential_store" && settings?.embedding_readiness?.credential_configured === true;
+  const credentialUnavailable = source === "credential_store_unavailable";
+  const credentialPending = savedReadiness?.mode !== "online";
+  const canTest = Boolean(settings && !dirty && savedReadiness?.enabled &&
+    (savedReadiness.mode === "online" || savedReadiness.mode === "offline") &&
+    !settings.embedding_readiness?.degradation_reason);
+  const updateDraft = (values: Record<string, any>) => {
+    setDraft(values); setKey(""); setError(""); setFeedback(""); setVerified(null);
+  };
+  const discard = () => {
+    if (settings) updateDraft(settings.values);
+  };
   const save = () => void perform(async () => {
     if (!settings) return;
     const invalid = validateSemanticEmbeddingCombination(draft, capabilities);
@@ -50,13 +61,12 @@ export const EmbeddingConfigurationPage: React.FC = () => {
     apply(result.data.data); setFeedback("Embedding settings saved.");
   });
   const saveCredential = () => void perform(async () => {
-    // Never echo, store in browser storage, or add credential text to settings patches.
     try { await apiClient.put("/settings/embedding/credential", { api_key: key }); }
     finally { setKey(""); }
-    await load(); setFeedback("Embedding credential saved in local OS credential storage.");
+    await load(); setFeedback("API key saved.");
   });
   const removeCredential = () => void perform(async () => {
-    await apiClient.delete("/settings/embedding/credential"); await load(); setFeedback("Saved embedding credential removed.");
+    await apiClient.delete("/settings/embedding/credential"); await load(); setFeedback("Saved API key removed.");
   });
   const test = () => void perform(async () => {
     if (!settings || !canTest) return;
@@ -64,44 +74,63 @@ export const EmbeddingConfigurationPage: React.FC = () => {
     if (result.data.data.revision !== settings.revision) { await load(); throw new Error("Settings changed. Review and test again."); }
     setVerified(result.data.data.verified); setFeedback(result.data.data.detail);
   });
-  return <div className="content-container" style={{display:"flex", flexDirection:"column", gap:20}}>
-    <div className="page-head"><div><p className="eyebrow">Settings</p><h2>Embedding Configuration</h2>
-      <p>Configure and verify semantic evidence retrieval for job-to-profile matching.</p></div>
-      <Button disabled={busy} onClick={() => void perform(load)}>Reload</Button></div>
-    {error && <p role="alert">{error}</p>}
-    {!settings ? <p>{busy ? "Loading Embedding Configuration…" : "Configuration could not be loaded."}</p> : <>
-      <section className="card" style={{padding:20, display:"grid", gap:12}} aria-label="Saved embedding readiness">
-        <h3>Saved configuration readiness</h3>
-        {savedReadiness && <><StatusBadge status={savedReadiness.badgeStatus} label={savedReadiness.badgeLabel} />
-          <p>{savedReadiness.readinessSummary}</p><p>{savedReadiness.degradationNotice}</p></>}
-        <p>Readiness is checked without contacting providers. Run an explicit test to verify current connectivity and vector dimensions; the test uses only fixed sample text, not your profile or job data.</p>
-        <Button disabled={busy || !canTest} onClick={test}>Test saved configuration</Button>
-        {verified !== null && <StatusBadge status={verified ? "success" : "warn"} label={verified ? "Test passed" : "Test failed"} />}
-        {dirty && <p>Save your changes before testing.</p>}
+
+  return <div className="content-container">
+    <div className="page-head embedding-page-head">
+      <div><p className="eyebrow">Application</p><h2>Embedding Configuration</h2>
+        <p>Configure and verify semantic evidence retrieval for job-to-profile matching.</p></div>
+      <Button disabled={busy} onClick={() => void perform(load)}>Reload</Button>
+    </div>
+    {!settings ? (busy ? <LoadingState message="Loading Embedding Configuration..." />
+      : <ErrorState title="Failed to load Embedding Configuration" message={error || "Configuration could not be loaded."} actionLabel="Retry" onRetry={() => void perform(load)} />)
+      : <div className="embedding-stack">
+      {error && <Notice variant="error">{error}</Notice>}
+      {feedback && <Notice variant={verified === false ? "warn" : "success"}>{feedback}</Notice>}
+      <section className="section-card embedding-section" aria-labelledby="embedding-model-title">
+        <h3 id="embedding-model-title">Embedding Model</h3>
+        <p className="embedding-copy">Choose the embedding backend used to compare job requirements with candidate-profile evidence.</p>
+        <div className="embedding-line">
+          <div className="embedding-field-copy"><strong>Semantic Alignment</strong><small>Use embeddings for semantic matching in the pipeline.</small></div>
+          <label className="switch"><input type="checkbox" aria-label="Enable semantic alignment" checked={draft[ENABLED] !== false} disabled={busy} onChange={event => updateDraft({...draft,[ENABLED]:event.target.checked})} /><span className="track" /></label>
+        </div>
+        <label className="field-group embedding-field">
+          <span className="field-label">Embedding Backend</span>
+          <select className="field-input" value={mode} disabled={busy || !capabilities.modeEditable} onChange={event => updateDraft(applyEmbeddingModeChange(draft,event.target.value as "online" | "offline", capabilities))}>
+            <option value="online">Google Gemini (online)</option><option value="offline">Sentence Transformers (offline)</option>
+            {mode !== "online" && mode !== "offline" && <option value={mode}>Unsupported / test-only</option>}
+          </select>
+        </label>
+        <div className="embedding-fields">
+          <div className="field-group"><span className="field-label" id="embedding-model-label">Model</span><div className="field-input embedding-model embedding-readonly" aria-labelledby="embedding-model-label">{String(draft[MODEL] || "Not configured")}</div></div>
+          <div className="field-group"><span className="field-label" id="embedding-dimension-label">Vector Dimension</span><div className="field-input embedding-model embedding-readonly" aria-labelledby="embedding-dimension-label">{String(draft[DIMENSION] || "Not configured")}</div></div>
+        </div>
+        <p className="field-hint embedding-hint">{mode === "offline" ? "Uses locally available model files; no model download during a run. Model and dimensions are fixed." : "Model and dimensions are fixed by the supported backend contract."}</p>
+        {savedReadiness?.schemaLockNotice && <Notice variant="info">{savedReadiness.schemaLockNotice}</Notice>}
+        <div className="embedding-row"><span className="field-hint">{dirty ? "Unsaved changes. Save before testing." : "No unsaved changes."}</span>
+          <div className="embedding-actions"><Button disabled={busy || !dirty} onClick={discard}>Discard</Button><Button variant="primary" disabled={busy || !dirty} onClick={save}>Save embedding settings</Button></div></div>
       </section>
-      <section className="card" style={{padding:20, display:"grid", gap:12}} aria-label="Embedding model settings">
-        <h3>Embedding model</h3>
-        <label><input type="checkbox" checked={draft[ENABLED] !== false} disabled={busy} onChange={event => {setDraft({...draft,[ENABLED]:event.target.checked});setVerified(null);}} /> Enable semantic alignment</label>
-        <label htmlFor="embedding-mode">Embedding backend</label>
-        <select id="embedding-mode" value={mode} disabled={busy || !capabilities.modeEditable} onChange={event => {setDraft(applyEmbeddingModeChange(draft,event.target.value as "online" | "offline", capabilities));setVerified(null);}}>
-          <option value="online">Google Gemini (online)</option><option value="offline">Sentence Transformers (offline)</option>
-          {mode !== "online" && mode !== "offline" && <option value={mode}>Unsupported / test-only</option>}
-        </select>
-        <dl><dt>Model</dt><dd>{String(draft[MODEL] || "Not configured")}</dd><dt>Vector dimension</dt><dd>{String(draft[DIMENSION] || "Not configured")}</dd></dl>
-        <p>Model and dimensions follow the supported backend contract. Offline mode uses locally available model files and does not download them during a run.</p>
-        <Button variant="primary" disabled={busy || !dirty} onClick={save}>Save embedding settings</Button>
-      </section>
-      {mode === "online" && <section className="card" style={{padding:20, display:"grid", gap:12}} aria-label="Gemini embedding credential">
-        <h3>Google Gemini API key</h3>
-        <p>{source === "environment" ? "Configured by GEMINI_API_KEY environment variable (takes precedence)." : source === "credential_store" ? "Configured in local OS credential storage." : source === "credential_store_unavailable" ? "Local credential storage is unavailable. Configure GEMINI_API_KEY in the runtime environment or repair local credential storage." : "No embedding API key configured."}</p>
-        <label htmlFor="embedding-key">New API key</label>
-        <input id="embedding-key" type="password" autoComplete="new-password" value={key} disabled={busy} onChange={event => setKey(event.target.value)} />
-        <p>Keys are stored in the OS credential store, never returned or shown. Existing GEMINI_API_KEY environment configuration has priority over the saved key.</p>
-        <div style={{display:"flex",gap:10,flexWrap:"wrap"}}><Button variant="primary" disabled={busy || !key.trim() || dirty} onClick={saveCredential}>Save credential</Button><Button disabled={busy || dirty} onClick={removeCredential}>Remove saved credential</Button></div>
+      {mode === "online" && <section className="section-card embedding-section" aria-labelledby="embedding-credential-title">
+        <div className="embedding-row"><h3 id="embedding-credential-title">Google Gemini API Key</h3><StatusBadge status={credentialPending ? "neutral" : credentialConfigured ? "success" : "warn"} label={credentialPending ? "Save backend first" : credentialUnavailable ? "Unavailable" : credentialConfigured ? "Configured" : "Not configured"} /></div>
+        <p className="embedding-copy">{credentialPending ? "Save the online backend before managing the API key." : credentialUnavailable ? "Secure credential storage is unavailable. Retry after it becomes available." : credentialConfigured ? "API key configured. You can replace or remove it at any time." : "No API key configured. Add a key to enable online embeddings."}</p>
+        <label className="field-group embedding-field"><span className="field-label">New API Key</span>
+          <input className="field-input" type="password" autoComplete="new-password" value={key} disabled={busy || dirty || credentialUnavailable || credentialPending} onChange={event => setKey(event.target.value)} placeholder="Enter API key" />
+          <small className="field-hint">Your key is stored securely on this device and is never displayed after saving.</small>
+        </label>
+        <div className="embedding-actions"><Button disabled={busy || dirty || !credentialConfigured} onClick={removeCredential}>Remove saved credential</Button><Button variant="primary" disabled={busy || !key.trim() || dirty || credentialUnavailable || credentialPending} onClick={saveCredential}>Save credential</Button></div>
       </section>}
-      {feedback && <p role="status">{feedback}</p>}
-      <p>Semantic match weights and remaining pipeline settings are shared with <a href="#/settings/pipeline">Pipeline Settings</a>.</p>
-    </>}
+      {savedReadiness && <section className="section-card embedding-section" aria-labelledby="embedding-readiness-title">
+        <div className="embedding-row"><h3 id="embedding-readiness-title">Saved Configuration Readiness</h3>
+          <StatusBadge status={verified === true ? "success" : verified === false ? "warn" : savedReadiness.badgeStatus} label={verified === true ? "Test passed" : verified === false ? "Test failed" : savedReadiness.badgeLabel} /></div>
+        <p className="embedding-copy">{savedReadiness.modeLabel} · {savedReadiness.model} · {savedReadiness.dimension ?? "Unknown"} dimensions</p>
+        {verified === null ? <Notice variant={savedReadiness.badgeStatus === "warn" ? "warn" : "info"}>{savedReadiness.readinessSummary}</Notice>
+          : <Notice variant={verified ? "success" : "warn"}>{verified ? "Connection and vector dimensions verified." : "Verification failed. Review the error and retry."}</Notice>}
+        {savedReadiness.offlineScopeNotice && <p className="field-hint embedding-hint">{savedReadiness.offlineScopeNotice}</p>}
+        <div className="embedding-row embedding-test-row"><p className="embedding-copy embedding-field-copy">{dirty ? "Save or discard model changes before testing the saved configuration." : "Test connectivity and vector dimensions using fixed sample text, not your profile or job data."}</p>
+          <Button disabled={busy || !canTest} onClick={test}>Test saved configuration</Button></div>
+        {savedReadiness.enabled && !settings.embedding_readiness?.degradation_reason && <p className="field-hint embedding-hint">If embeddings are unavailable, affected comparisons fall back to lexical retrieval.</p>}
+      </section>}
+      <p className="embedding-footer">Semantic match weights and other retrieval rules remain in <a href="#/settings/pipeline">Pipeline Settings</a>.</p>
+    </div>}
   </div>;
 };
 

@@ -3048,3 +3048,32 @@ dialog.native-dialog.pipeline-settings-dialog {
     padding: 12px;
   }
 }
+
+/* Embedding Configuration — layout only, using the existing FitCV primitives. */
+.embedding-page-head { gap: 16px; }
+.embedding-stack { display: grid; gap: 16px; }
+.embedding-section { padding: 20px; display: grid; gap: 14px; min-width: 0; }
+.embedding-section h3 { margin: 0; }
+.embedding-copy { margin: 0; color: var(--muted); font-size: 13px; }
+.embedding-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; min-width: 0; }
+.embedding-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+.embedding-fields { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 1fr); gap: 12px; }
+.embedding-fields .field-group, .embedding-field { margin-bottom: 0; min-width: 0; }
+.embedding-model { overflow-wrap: anywhere; white-space: normal; display: flex; align-items: center; }
+.embedding-readonly { background: var(--surface-2); color: var(--muted); }
+.embedding-field-copy { min-width: 0; flex: 1; }
+.embedding-line { padding: 12px 14px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.embedding-line strong { font-size: 14px; }
+.embedding-line small { display: block; color: var(--muted); font-size: 12px; margin-top: 2px; }
+.embedding-hint, .embedding-footer { margin: 0; }
+.embedding-footer { color: var(--muted); font-size: 12px; }
+.embedding-footer a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+
+@media (max-width: 640px) {
+  .embedding-section { padding: 16px; }
+  .embedding-fields { grid-template-columns: 1fr; }
+  .embedding-actions { justify-content: flex-start; }
+  .embedding-row { align-items: flex-start; }
+  .embedding-test-row > .embedding-field-copy { flex-basis: 100%; }
+  .embedding-test-row > .btn { width: 100%; }
+}

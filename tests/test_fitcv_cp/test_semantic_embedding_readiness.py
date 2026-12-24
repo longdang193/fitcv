@@ -61,7 +61,8 @@ def test_offline_readiness_distinguishes_files_present_from_verified_loading(
 
 
 def test_online_readiness_redacts_configured_credential(monkeypatch) -> None:
-    monkeypatch.setenv("GEMINI_API_KEY", "secret-embedding-key-should-never-leak")
+    monkeypatch.setenv("GEMINI_API_KEY", "backend-test-only")
+    monkeypatch.setattr("fitcv_cp.local_credentials.get_credential", lambda _: "secret-embedding-key-should-never-leak")
     settings = {
         "evidence_retrieval.semantic_alignment.embedding_backend": "google_gemini",
         "evidence_retrieval.semantic_alignment.model": "gemini-embedding-001",
@@ -76,3 +77,8 @@ def test_online_readiness_redacts_configured_credential(monkeypatch) -> None:
     assert payload["ready"] is False
     assert payload["status_label"] == "Credential Configured · Unverified"
     assert "secret-embedding-key-should-never-leak" not in serialized
+    assert "backend-test-only" not in serialized
+    monkeypatch.setattr("fitcv_cp.local_credentials.get_credential", lambda _: "")
+    missing = build_semantic_embedding_readiness(settings)
+    assert not missing["credential_configured"]
+    assert missing["degradation_reason"] == "embedding_credential_missing"

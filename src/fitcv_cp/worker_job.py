@@ -1306,6 +1306,7 @@ def _run_langgraph_regeneration(
         _run_cv_workflow_generation,
     )
 
+    config = {**config, "_embedding_credential_store_only": True}
     target_manual = target_record.get("manual_selection")
     is_manual_selection = isinstance(target_manual, dict) and target_manual.get("selected") is True
     if ranking_cv_handoff is None and not is_manual_selection:
@@ -4147,6 +4148,7 @@ def execute_pipeline_run(
                     reuse_snapshots=compatibility_reuse_snapshots,
                     stage_progress_callback=_stage_progress_callback if run_mode == "run_all" else None,
                     defer_reuse_publication=True,
+                    embedding_credential_store_only=True,
                 )
 
             deferred_reuse_entries = summary.pop("_deferred_reusable_stage_entries", [])

@@ -17,7 +17,9 @@ def test_saved_embedding_connection(settings: dict[str, Any], config: dict[str, 
     # Never submit the candidate profile or job data for a configuration probe.
     reason = "provider_failure"
     try:
-        result = generate_embedding_with_metadata("FitCV embedding configuration test.", config)
+        result = generate_embedding_with_metadata(
+            "FitCV embedding configuration test.", {**config, "_embedding_credential_store_only": True}
+        )
         verified = bool(result.get("available")) and validate_embedding_vector(
             result.get("embedding"), expected_dimension=readiness["dimension"]
         ) is not None

@@ -80,8 +80,10 @@ For a linked Git worktree that does not contain its own `.env`, explicitly set
 web or worker processes. This loads missing process environment values from that
 file instead of the current directory's `.env`, without copying secrets or
 searching parent directories. Existing environment values take precedence. For
-Gemini embeddings, Settings > Pipeline displays credential readiness without
-contacting the provider; missing credentials cause a visible lexical fallback.
+Gemini embeddings, use Settings > Embedding Configuration to save and test the
+API key. Managed runs and their connection test use the saved key; environment
+credentials are reserved for direct backend tests/CLI use. Missing credentials
+cause a visible lexical fallback. Configure the key in the UI before running.
 
 The launcher reads backend and frontend ports from `config/dev-server.json` and
 waits for the backend `/healthz` response before starting Vite or printing the

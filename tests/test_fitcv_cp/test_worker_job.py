@@ -540,7 +540,8 @@ def test_langgraph_regeneration_reuses_validated_ranking_handoff(force_regenerat
     }
     captured: dict[str, Any] = {}
 
-    def prepare(rows, *_args, **_kwargs):
+    def prepare(rows, _profile, config):
+        assert config["_embedding_credential_store_only"] is True
         captured["ranked_job"] = rows[0]
         return [prepared], []
 
@@ -2906,6 +2907,7 @@ def test_worker_records_cv_generation_failure_after_ranking():
     ]
     assert checkpoint["checkpoint_payload_json"] == mock_run.checkpoint_payload_json
     assert mock_run_pipeline.call_args.kwargs["defer_reuse_publication"] is True
+    assert mock_run_pipeline.call_args.kwargs["embedding_credential_store_only"] is True
     mock_store_reuse.assert_not_called()
     mock_update_progress.assert_not_called()
 

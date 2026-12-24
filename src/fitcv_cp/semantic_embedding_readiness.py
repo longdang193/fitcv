@@ -107,7 +107,7 @@ def build_semantic_embedding_readiness(settings: dict[str, Any]) -> dict[str, An
     if mode == "online":
         from fitcv.embedding_credentials import resolve_gemini_embedding_credential
 
-        secret, credential_source = resolve_gemini_embedding_credential()
+        secret, credential_source = resolve_gemini_embedding_credential(allow_environment=False)
         configured = bool(secret)
         payload.update(
             credential_configured=configured,

@@ -7260,7 +7260,8 @@ def test_pipeline_settings_can_save_canonical_embedding_model() -> None:
 
 
 def test_pipeline_settings_includes_credential_safe_embedding_readiness(monkeypatch) -> None:
-    monkeypatch.setenv("GEMINI_API_KEY", "configured-secret-value")
+    monkeypatch.setenv("GEMINI_API_KEY", "backend-test-only")
+    monkeypatch.setattr("fitcv_cp.local_credentials.get_credential", lambda _: "configured-secret-value")
     response = TestClient(_app()).get("/settings/pipeline")
 
     assert response.status_code == 200
@@ -21915,13 +21916,14 @@ def test_embedding_configuration_credential_and_probe_are_secret_safe(monkeypatc
     from fitcv.embedding_credentials import EMBEDDING_CREDENTIAL_ID, resolve_gemini_embedding_credential
     from fitcv_cp import local_credentials, embedding_configuration
 
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "backend-test-only")
     store = {}
     monkeypatch.setattr(local_credentials, "get_credential", lambda account: store.get(account, ""))
     monkeypatch.setattr(local_credentials, "set_credential", lambda account, secret: store.update({account: secret}))
     monkeypatch.setattr(local_credentials, "delete_credential", lambda account: store.pop(account, None))
     calls = []
     def probe(text, config):
+        assert config["_embedding_credential_store_only"] is True
         calls.append((text, config["evidence_retrieval"]["semantic_alignment"]["embedding_backend"]))
         return {"available": True, "embedding": [0.1] * 768}
     monkeypatch.setattr(embedding_configuration, "generate_embedding_with_metadata", probe)
@@ -21934,7 +21936,7 @@ def test_embedding_configuration_credential_and_probe_are_secret_safe(monkeypatc
     saved = client.put(root + "/credential", json={"api_key": secret})
     assert saved.status_code == 200 and secret not in saved.text
     assert store == {EMBEDDING_CREDENTIAL_ID: secret}
-    assert resolve_gemini_embedding_credential() == (secret, "credential_store")
+    assert resolve_gemini_embedding_credential(allow_environment=False) == (secret, "credential_store")
     readiness = client.get("/settings/pipeline")
     assert readiness.json()["data"]["embedding_readiness"]["credential_source"] == "credential_store"
     assert secret not in readiness.text
@@ -21946,5 +21948,6 @@ def test_embedding_configuration_credential_and_probe_are_secret_safe(monkeypatc
     assert not client.post(root + "/actions/test").json()["data"]["verified"]
     assert client.delete(root + "/credential").status_code == 200
     assert not store
-    monkeypatch.setenv("GEMINI_API_KEY", "env-overrides-saved")
-    assert resolve_gemini_embedding_credential() == ("env-overrides-saved", "environment")
+    assert not client.get("/settings/pipeline").json()["data"]["embedding_readiness"]["credential_configured"]
+    assert not client.post(root + "/actions/test").json()["data"]["verified"]
+    assert resolve_gemini_embedding_credential() == ("backend-test-only", "environment")
