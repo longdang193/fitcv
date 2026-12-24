@@ -28,7 +28,7 @@ def test_full_cv_uses_the_canonical_template_and_profile_contact_facts() -> None
         "experiences": [{"role": "Analyst", "company": "Example Transit", "location": "Berlin", "start": "2023", "end": 2024}],
         "projects": [{"name": "Transit Dashboard", "url": "https://github.com/avery/transit", "start": "2025"}],
         "certifications": [{"name": "Analytics Certificate", "issuer": "Example Institute",
-                            "url": "https://example.test/credentials/1", "year": 2025}],
+                            "url": "https://example.test/credentials/1", "year": 2025, "focus_topics": ["SQL and validation"]}],
         "languages": [
             {"name": "English", "level": "C1"},
             {"name": "German", "level": "B1"},
@@ -414,3 +414,36 @@ def test_project_legacy_duration_requires_a_complete_calendar_date_or_range(dura
 
 def test_header_only_draft_does_not_pass_when_selected_sections_have_no_content():
     assert check_template_markdown("# Avery\n") == ["mycvs_no_content_sections"]
+
+
+def test_certificate_focus_uses_only_source_topics_and_never_credential_title():
+    profile = {"name": "Candidate", "certifications": [
+        {"name": "Machine Learning", "issuer": "Example", "evidence": [{"kind": "certification_proof", "text": "Machine Learning"}]},
+        {"name": "Statistics", "focus_topics": ["Bayesian statistics", "SQL and validation"]},
+    ]}
+    content = CvTemplateContent.model_validate({"summary": "Summary.", "certificates": [
+        {"source_ref": "certificates-1", "focus": "Machine learning"},
+        {"source_ref": "certificates-2", "focus": "bayesian statistics, unsupported topic"},
+    ]})
+    markdown = render_cv_template(content, profile)
+    assert "**Machine Learning**" in markdown
+    assert "**Statistics**" in markdown
+    assert "Focus: Bayesian statistics" in markdown
+    assert markdown.count("Focus:") == 1
+    assert "unsupported topic" not in markdown
+    assert CvSourceCatalog(profile).section_policy()["certificate_focus_topics"]["certificates-1"] == []
+
+
+@pytest.mark.parametrize("later_start, expected", [("2021-09", True), ("2019", False), ("2021-99", False), ("", False)])
+def test_experience_chronology_uses_only_unambiguous_source_dates(later_start, expected):
+    profile = {"name": "Candidate", "experiences": [
+        {"role": "First", "start": "2019-06", "end": "2021-06"},
+        {"role": "Second", "start": later_start, "end": "2023-09"},
+    ]}
+    content = CvTemplateContent.model_validate({"summary": "Summary.", "experience": [
+        {"source_ref": "experience-1", "bullets": ["First owned bullet"]},
+        {"source_ref": "experience-2", "bullets": ["Second owned bullet"]},
+    ]})
+    markdown = render_cv_template(content, profile)
+    assert (markdown.index("**Second**") < markdown.index("**First**")) == expected
+    assert (markdown.index("Second owned bullet") < markdown.index("First owned bullet")) == expected

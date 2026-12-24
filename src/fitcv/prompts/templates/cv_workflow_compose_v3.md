@@ -8,7 +8,7 @@ Use the canonical candidate profile and verified supporting evidence as factual 
 - Education: choose supported relevant subjects (prefer two to five). Set include_thesis or include_gpa only when relevant; FitCV uses the recorded values or omits them.
 - Experience: at most two most relevant roles, with at most three bullets per role and an optional context line for verified scope.
 - Projects: at most three relevant projects. In problem, explain who needs it, what unmet need exists, and why it matters, rather than describing the implementation. Use at most three keywords and three bullets per project. Show what you did, how, and any verified evaluation or practical value.
-- Certificates: at most three, with a separate focus field when credible topics are available.
+- Certificates: at most three. For focus, choose only exact topics listed for that certificate source_ref in certificate_focus_topics; use comma-separated topics. Omit focus when the list is empty; never infer topics from the certificate title.
 - Skills: use supported, relevant terms in business, programming and tools. Do not add a language skill; FitCV supplies recorded languages separately.
 - For each material achievement, include supported contribution, method/tool, evidence/scale, and impact when available. Never fabricate facts or metrics. Omit a dimension only when the supplied evidence does not support it or stating it would mislead. Omit empty fields and optional irrelevant details instead of writing placeholders. An enabled source-backed section’s minimum takes priority; choose the most relevant real records.
 - Use plain text in each string, including bullet text. Do not prefix bullet items with punctuation denoting a Markdown list.
