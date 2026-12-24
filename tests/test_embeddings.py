@@ -995,6 +995,7 @@ class TestGeminiEmbedding:
         assert 0 < calls[0]["config"]["http_options"]["timeout"] <= 20_000
 
     def test_missing_api_key_falls_back_or_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("fitcv_cp.local_credentials.get_credential", lambda _account: "")
         monkeypatch.delenv("GEMINI_API_KEY", raising=False)
         config = {"embedding_backend": GEMINI_EMBEDDING_BACKEND, "embedding_model": GEMINI_EMBEDDING_MODEL}
 
@@ -1612,3 +1613,39 @@ def test_cancelled_request_does_not_dispatch_after_claiming_capacity(monkeypatch
             cancellation_signal=cancelled,
         )
     assert released == [True]
+
+
+def test_gemini_embedding_uses_os_credential_when_environment_missing(monkeypatch) -> None:
+    from types import SimpleNamespace
+    from fitcv import embeddings
+    from fitcv_cp import local_credentials
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setattr(local_credentials, "get_credential", lambda account: "mock-key")
+    keys = []
+    def client(key):
+        keys.append(key)
+        return SimpleNamespace(models=SimpleNamespace(embed_content=lambda **_: SimpleNamespace(embeddings=[SimpleNamespace(values=[0.1] * 768)])))
+    monkeypatch.setattr(embeddings, "_get_gemini_client", client)
+    result = embeddings.generate_embedding_with_metadata("test", {"embedding_backend": "google_gemini", "embedding_model": "gemini-embedding-001"})
+    assert result["available"] is True
+    assert keys == ["mock-key"]
+    monkeypatch.setenv("GEMINI_API_KEY", "explicit-key")
+    assert embeddings.generate_embedding_with_metadata("test", {"embedding_backend": "google_gemini", "embedding_model": "gemini-embedding-001"})["available"]
+    assert keys[-1] == "explicit-key"
+
+
+def test_gemini_token_count_uses_os_credential_when_environment_missing(monkeypatch) -> None:
+    from types import SimpleNamespace
+    from fitcv import embeddings
+    from fitcv_cp import local_credentials
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setattr(local_credentials, "get_credential", lambda account: "mock-key")
+    keys = []
+    def client(key):
+        keys.append(key)
+        return SimpleNamespace(models=SimpleNamespace(count_tokens=lambda **_: SimpleNamespace(total_tokens=5)))
+    monkeypatch.setattr(embeddings, "_get_gemini_client", client)
+    assert _count_gemini_input_tokens("test", "gemini-embedding-001") == 5
+    assert keys == ["mock-key"]

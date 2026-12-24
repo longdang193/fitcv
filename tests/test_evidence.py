@@ -4335,6 +4335,7 @@ def test_missing_gemini_credential_reports_precise_fallback_on_every_affected_jo
     from unittest.mock import Mock
 
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setattr("fitcv_cp.local_credentials.get_credential", lambda _account: "")
     monkeypatch.setattr("fitcv.embeddings._count_gemini_input_tokens", real_gemini_token_count)
     monkeypatch.setattr("fitcv.embeddings._get_gemini_client", Mock(side_effect=AssertionError("no provider calls")))
     config = {"embedding_backend": "google_gemini", "evidence_retrieval": {
