@@ -75,6 +75,14 @@ source-mode UI and inline execution, install frontend dependencies
 missing. The browser URLs are `http://127.0.0.1:8000` for backend checks and
 `http://127.0.0.1:5173` for Vite.
 
+For a linked Git worktree that does not contain its own `.env`, explicitly set
+`$env:FITCV_DOTENV_PATH = 'C:\path\to\trusted-checkout\.env'` before launching
+web or worker processes. This loads missing process environment values from that
+file instead of the current directory's `.env`, without copying secrets or
+searching parent directories. Existing environment values take precedence. For
+Gemini embeddings, Settings > Pipeline displays credential readiness without
+contacting the provider; missing credentials cause a visible lexical fallback.
+
 The launcher reads backend and frontend ports from `config/dev-server.json` and
 waits for the backend `/healthz` response before starting Vite or printing the
 app URL. It refuses to start when either configured port is occupied; an
