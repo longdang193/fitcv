@@ -298,12 +298,25 @@ describe("bookmarks slice and api", () => {
     expect(markup).toContain("RUN-7E4A92C1");
     expect(markup).toContain("Senior Data Product Manager");
     expect(markup).toContain("Job Attributes");
-    expect(markup).toContain("Required Skills");
+    expect(markup).toContain("Skills");
+    expect(markup).toContain("Skills (unclassified)");
+    expect(markup).not.toContain("Required");
     expect(markup).toContain("Pipeline Outcome");
     expect(markup).toContain("Evidence");
     expect(markup).toContain("Remove");
     expect(markup).not.toContain("Application Interest");
     expect(markup).toContain("+1 more");
+  });
+
+  it("renders explicitly optional bookmark skills even when generic legacy fields are present", () => {
+    const item: BookmarkItem = {bookmark_id:"bm-opt", run_id:"run-opt", run_job_id:"job-opt", bookmarked_at:"2026-08-30T10:00:00Z", title:"Engineer", company:"Acme", skills:["stale generic"], required_skills:[], skills_display:["Azure"], skills_display_source:"preferred_skills", evidence:{skills:["stale evidence"]}};
+    const markup = renderToStaticMarkup(React.createElement(BookmarksTable, {
+      bookmarks:[item], loading:false, page:1, pageSize:20, total:1, onPageChange:()=>{}, selectedJobIds:[], onToggleSelectJob:()=>{}, onToggleSelectAll:()=>{}, onRemoveSingle:()=>{}, onInspectEvidence:()=>{}, onSelectRun:()=>{},
+    }));
+    expect(markup).toContain("Preferred");
+    expect(markup).toContain("Azure");
+    expect(markup).not.toContain("stale generic");
+    expect(markup).not.toContain("stale evidence");
   });
 
   it("normalizes canonical nested pagination for bookmarks", async () => {

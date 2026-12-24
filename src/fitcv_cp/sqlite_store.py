@@ -10832,7 +10832,7 @@ def create_run_bundle(
                         source_url, title, company, location, work_mode, language, seniority,
                         role_family, domain, skills_json,
                         ai_score, score_status, search_text_normalized, title_sort_key, query_projection_version
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)""",
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 2)""",
                     (
                         run_job_id,
                         run.run_id,
@@ -12316,6 +12316,7 @@ def query_bookmarks(
         for internal_col in ("search_text_normalized", "title_sort_key", "query_projection_version"):
             item.pop(internal_col, None)
         for key in (
+            "company",
             "location",
             "work_mode",
             "language",
@@ -12323,6 +12324,8 @@ def query_bookmarks(
             "role_family",
             "domain",
             "skills",
+            "skills_display",
+            "skills_display_source",
             "stage_id",
             "status",
             "outcome_code",
@@ -12354,7 +12357,7 @@ def resolve_job_selection(
         raise ValueError("selection_required")
     if len(selected) > 5000:
         raise ValueError("selection_too_large")
-    clauses, params = _bookmark_filter_sql(search=search, stage=stage, result=result)
+    clauses, params = _bookmark_filter_sql(search="", stage=stage, result=result)
     if scope == "bookmarks":
         from_sql = "bookmarks b JOIN run_jobs j ON j.run_job_id=b.run_job_id"
     elif scope == "run_jobs" and run_id:
@@ -12368,13 +12371,30 @@ def resolve_job_selection(
     params.extend(selected)
     path = database_path or Path(_local_sqlite_path())
     with _sqlite_connection(path) as conn:
-        matched = {
-            str(row[0])
-            for row in conn.execute(
-                f"SELECT j.run_job_id FROM {from_sql} WHERE {' AND '.join(clauses)}",
-                params,
-            ).fetchall()
-        }
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            f"SELECT j.run_job_id, j.run_id FROM {from_sql} WHERE {' AND '.join(clauses)}",
+            params,
+        ).fetchall()
+        normalized_search = search.strip().casefold()
+        if normalized_search:
+            ids_by_run: dict[str, list[str]] = {}
+            for row in rows:
+                ids_by_run.setdefault(str(row["run_id"]), []).append(str(row["run_job_id"]))
+            matched = set()
+            for matched_run, ids in ids_by_run.items():
+                for item in _hydrate_run_job_ids(conn, matched_run, ids, stage=stage):
+                    searchable = _build_run_job_search_text(
+                        title=item.get("title"), company=item.get("company"),
+                        location=item.get("location"), work_mode=item.get("work_mode"),
+                        language=item.get("language"), seniority=item.get("seniority"),
+                        role_family=item.get("role_family"), domain=item.get("domain"),
+                        skills=item.get("skills_display", []),
+                    ) + " " + str(item.get("outcome_code") or "").casefold() + " " + str(item.get("reason_code") or "").casefold()
+                    if normalized_search in searchable:
+                        matched.add(str(item["run_job_id"]))
+        else:
+            matched = {str(row["run_job_id"]) for row in rows}
     matched_ids = [value for value in selected if value in matched]
     excluded_ids = [value for value in selected if value not in matched]
     return {
@@ -13648,6 +13668,69 @@ def _normalise_job_skill_values(value: Any) -> list[str]:
     return normalized
 
 
+def _project_run_job_skills(
+    raw_skills: Any, source_snapshot: Any, canonical: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Required skills stay separate from optional technology evidence."""
+    required = _normalise_job_skill_values(canonical.get("required_skills_canonical"))
+    if not required:
+        required = _normalise_job_skill_values(canonical.get("required_skills"))
+    canonical_owns_required = any(canonical.get(field) is not None for field in ("required_skills_canonical", "required_skills"))
+    snapshot = source_snapshot if isinstance(source_snapshot, dict) else {}
+    source_classification = snapshot.get("skills_display_source", "")
+    legacy_display_source = snapshot.get("required_skills_display_source", "")
+    owns_required = False
+    if not required and not canonical_owns_required and source_classification in ("", "required_skills"):
+        explicit_fields = ["required_skills", "required_skills_canonical", "must_have_skills"]
+        if legacy_display_source in ("required_skills", "required_skill_entities"):
+            explicit_fields.append("required_skills_display")
+        for field in explicit_fields:
+            required = _normalise_job_skill_values(snapshot.get(field))
+            if required:
+                break
+        owns_required = any(snapshot.get(field) is not None for field in explicit_fields)
+        if not required and not owns_required and source_classification == "required_skills":
+            required = (_normalise_job_skill_values(snapshot.get("skills_display"))
+                        or _normalise_job_skill_values(snapshot.get("skills"))
+                        or _normalise_job_skill_values(raw_skills))
+    if required:
+        return {"skills": required, "skills_display": required, "skills_display_source": "required_skills"}
+    technology = _normalise_job_skill_values(canonical.get("tech_stack"))
+    if technology:
+        return {"skills": [], "skills_display": technology, "skills_display_source": "tech_stack"}
+    preferred = _normalise_job_skill_values(canonical.get("preferred_skills_canonical")) or _normalise_job_skill_values(canonical.get("preferred_skills"))
+    if preferred:
+        return {"skills": [], "skills_display": preferred, "skills_display_source": "preferred_skills"}
+    # Labelled optional fields in a legacy source snapshot remain optional.
+    if source_classification in ("tech_stack", "preferred_skills", "unclassified"):
+        optional = _normalise_job_skill_values(snapshot.get("skills_display"))
+        if optional:
+            return {"skills": [], "skills_display": optional, "skills_display_source": source_classification}
+    if legacy_display_source in ("tech_stack", "preferred_skills", "keywords"):
+        optional = _normalise_job_skill_values(snapshot.get("required_skills_display"))
+        if optional:
+            return {"skills": [], "skills_display": optional, "skills_display_source": "unclassified" if legacy_display_source == "keywords" else legacy_display_source}
+    # skills_json was historically populated from several generic and explicit
+    # fields. Without source classification it cannot attest mandatory status.
+    if not canonical_owns_required and not owns_required and source_classification == "" and legacy_display_source == "":
+        unclassified = (_normalise_job_skill_values(snapshot.get("skills_display"))
+                        or _normalise_job_skill_values(snapshot.get("required_skills_display"))
+                        or _normalise_job_skill_values(snapshot.get("skills"))
+                        or _normalise_job_skill_values(raw_skills))
+        if unclassified:
+            return {"skills": [], "skills_display": unclassified, "skills_display_source": "unclassified"}
+    return {"skills": [], "skills_display": [], "skills_display_source": None}
+
+
+def _project_run_job_company(canonical: Mapping[str, Any], source_snapshot: Any) -> Any:
+    return canonical.get("company_name") or (source_snapshot.get("company_name") if isinstance(source_snapshot, dict) else None)
+
+
+# Version two adds labelled enrichment evidence and company_name to search.
+# Retain the fast unfiltered selector for already-projected historical runs.
+_RUN_JOB_SEARCH_PROJECTION_VERSION = 2
+
+
 _RUN_JOB_NON_EXPORT_FIELDS = frozenset({
     "source_snapshot_json",
     "skills_json",
@@ -13699,22 +13782,7 @@ def _compute_run_job_projection_fields(
     canonical: Mapping[str, Any],
     export_row: Mapping[str, Any],
 ) -> dict[str, Any]:
-    skills = _normalise_job_skill_values(raw_skills)
-    if not skills:
-        skills = _normalise_job_skill_values(canonical.get("required_skills_canonical"))
-    if not skills:
-        skills = _normalise_job_skill_values(canonical.get("required_skills"))
-    if not skills and isinstance(source_snapshot, dict):
-        for field_name in (
-            "skills",
-            "required_skills",
-            "required_skills_display",
-            "required_skills_canonical",
-            "must_have_skills",
-        ):
-            skills = _normalise_job_skill_values(source_snapshot.get(field_name))
-            if skills:
-                break
+    skill_fields = _project_run_job_skills(raw_skills, source_snapshot, canonical)
     effective = dict(job_fields)
     actual_location = canonical.get("actual_location")
     canonical_location = canonical.get("location")
@@ -13725,6 +13793,7 @@ def _compute_run_job_projection_fields(
             if str(actual_location.get(field_name) or "").strip()
         ) or None
     for field_name, value in {
+        "company": _project_run_job_company(canonical, source_snapshot),
         "location": canonical_location,
         "work_mode": canonical.get("location_type"),
         "language": _language_display(canonical.get("language_requirements")),
@@ -13747,7 +13816,7 @@ def _compute_run_job_projection_fields(
             seniority=effective.get("seniority"),
             role_family=effective.get("role_family"),
             domain=effective.get("domain"),
-            skills=skills,
+            skills=skill_fields["skills_display"],
         ),
         "title_sort_key": str(effective.get("title") or "").casefold(),
     }
@@ -13830,7 +13899,7 @@ def _compute_run_job_projection_updates(
             proj["score_status"],
             proj["search_text_normalized"],
             proj["title_sort_key"],
-            1,
+            _RUN_JOB_SEARCH_PROJECTION_VERSION,
         )
         current_tuple = (
             row[12],
@@ -13952,7 +14021,7 @@ def _refresh_run_job_query_projections_in_conn(
                 conn.executemany(
                     """UPDATE run_jobs
                        SET ai_score=?, score_status=?, search_text_normalized=?, title_sort_key=?,
-                           query_projection_version=1
+                           query_projection_version=2
                        WHERE run_job_id=?""",
                     updates,
                 )
@@ -13999,7 +14068,7 @@ def _refresh_run_job_query_projections_in_conn(
         conn.executemany(
             """UPDATE run_jobs
                SET ai_score=?, score_status=?, search_text_normalized=?, title_sort_key=?,
-                   query_projection_version=1
+                   query_projection_version=2
                WHERE run_job_id=?""",
             updates,
         )
@@ -14530,15 +14599,7 @@ def _filtered_run_job_rows(
                 or exported_cv_analysis.get("experience_evidence_summary")
                 or {},
             }
-        if not skills:
-            skills = _normalise_job_skill_values(canonical.get("required_skills_canonical"))
-        if not skills:
-            skills = _normalise_job_skill_values(canonical.get("required_skills"))
-        if not skills and isinstance(source_snapshot, dict):
-            for field_name in ("skills", "required_skills", "required_skills_display", "required_skills_canonical", "must_have_skills"):
-                skills = _normalise_job_skill_values(source_snapshot.get(field_name))
-                if skills:
-                    break
+        skill_fields = _project_run_job_skills(skills, source_snapshot, canonical)
         job_fields = {
             key: job_row[key]
             for key in job_row.keys()
@@ -14553,6 +14614,7 @@ def _filtered_run_job_rows(
                 if str(actual_location.get(field_name) or "").strip()
             ) or None
         canonical_fields = {
+            "company": _project_run_job_company(canonical, source_snapshot),
             "location": canonical_location,
             "work_mode": canonical.get("location_type"),
             "language": _language_display(canonical.get("language_requirements")),
@@ -14572,7 +14634,7 @@ def _filtered_run_job_rows(
             for value in (
                 job_fields["title"], job_fields["company"], job_fields["location"], job_fields["work_mode"],
                 job_fields["language"], job_fields["seniority"], job_fields["role_family"], job_fields["domain"],
-                " ".join(str(item) for item in skills), outcome_code, reason_code,
+                " ".join(str(item) for item in skill_fields["skills_display"]), outcome_code, reason_code,
             )
         ).casefold()
         if normalized_search and normalized_search not in searchable:
@@ -14609,7 +14671,7 @@ def _filtered_run_job_rows(
                 "termination_context": cv_state.get("termination_context"),
                 "last_attempt_error": cv_state.get("last_attempt_error"),
                 "source_snapshot": source_snapshot,
-                "skills": skills,
+                **skill_fields,
                 "ai_score": score_state["ai_score"],
                 "score_status": score_state["score_status"],
                 "baseline_rank": ranking_manual["baseline_rank"],
@@ -14653,7 +14715,7 @@ def _filtered_run_job_rows(
     return filtered, totals
 
 
-def _run_jobs_projections_ready(conn: sqlite3.Connection, run_id: str) -> bool:
+def _run_jobs_projections_ready(conn: sqlite3.Connection, run_id: str, *, search: bool = False) -> bool:
     run_row = conn.execute(
         "SELECT projected_structured_count, results_export_dirty FROM pipeline_runs WHERE run_id=?",
         (run_id,),
@@ -14664,8 +14726,8 @@ def _run_jobs_projections_ready(conn: sqlite3.Connection, run_id: str) -> bool:
         return False
     if (
         conn.execute(
-            "SELECT 1 FROM run_jobs WHERE run_id=? AND query_projection_version < 1 LIMIT 1",
-            (run_id,),
+            "SELECT 1 FROM run_jobs WHERE run_id=? AND query_projection_version < ? LIMIT 1",
+            (run_id, _RUN_JOB_SEARCH_PROJECTION_VERSION if search else 1),
         ).fetchone()
         is not None
     ):
@@ -15467,7 +15529,7 @@ def _select_run_job_ids(
         raise ValueError("result_bucket must be all, passed, rejected, or skipped")
     if sort not in {"score_desc", "title_asc"}:
         raise ValueError("sort must be score_desc or title_asc")
-    if _run_jobs_projections_ready(conn, run_id):
+    if _run_jobs_projections_ready(conn, run_id, search=bool(search.strip())):
         return _select_run_job_ids_sql(
             conn,
             run_id,
@@ -15610,15 +15672,7 @@ def _select_run_job_ids_legacy(
             canonical,
             export_row,
         )
-        if not skills:
-            skills = _normalise_job_skill_values(canonical.get("required_skills_canonical"))
-        if not skills:
-            skills = _normalise_job_skill_values(canonical.get("required_skills"))
-        if not skills and isinstance(source_snapshot, dict):
-            for field_name in ("skills", "required_skills", "required_skills_display", "required_skills_canonical", "must_have_skills"):
-                skills = _normalise_job_skill_values(source_snapshot.get(field_name))
-                if skills:
-                    break
+        skill_fields = _project_run_job_skills(skills, source_snapshot, canonical)
         job_fields = {
             key: job_row[key]
             for key in job_row.keys()
@@ -15633,6 +15687,7 @@ def _select_run_job_ids_legacy(
                 if str(actual_location.get(field_name) or "").strip()
             ) or None
         for field_name, value in {
+            "company": _project_run_job_company(canonical, source_snapshot),
             "location": canonical_location,
             "work_mode": canonical.get("location_type"),
             "language": _language_display(canonical.get("language_requirements")),
@@ -15649,7 +15704,7 @@ def _select_run_job_ids_legacy(
             for value in (
                 job_fields["title"], job_fields["company"], job_fields["location"], job_fields["work_mode"],
                 job_fields["language"], job_fields["seniority"], job_fields["role_family"], job_fields["domain"],
-                " ".join(str(item) for item in skills), outcome_code, reason_code,
+                " ".join(str(item) for item in skill_fields["skills_display"]), outcome_code, reason_code,
             )
         ).casefold()
         if selected_category in totals:
@@ -15942,19 +15997,13 @@ def _hydrate_run_job_ids(
             canonical,
             export_row,
         )
-        if not skills:
-            skills = _normalise_job_skill_values(canonical.get("required_skills_canonical")) or _normalise_job_skill_values(canonical.get("required_skills"))
-        if not skills and isinstance(source_snapshot, dict):
-            for field_name in ("skills", "required_skills", "required_skills_display", "required_skills_canonical", "must_have_skills"):
-                skills = _normalise_job_skill_values(source_snapshot.get(field_name))
-                if skills:
-                    break
+        skill_fields = _project_run_job_skills(skills, source_snapshot, canonical)
         job_fields = {key: job_row[key] for key in job_row.keys() if key not in _RUN_JOB_NON_EXPORT_FIELDS}
         actual_location = canonical.get("actual_location")
         canonical_location = canonical.get("location")
         if not canonical_location and isinstance(actual_location, dict):
             canonical_location = actual_location.get("raw_text") or ", ".join(str(actual_location.get(field_name)).strip() for field_name in ("city", "region", "country") if str(actual_location.get(field_name) or "").strip()) or None
-        for field_name, value in {"location": canonical_location, "work_mode": canonical.get("location_type"), "language": _language_display(canonical.get("language_requirements")), "seniority": canonical.get("seniority"), "role_family": canonical.get("job_family"), "domain": canonical.get("domain")}.items():
+        for field_name, value in {"company": _project_run_job_company(canonical, source_snapshot), "location": canonical_location, "work_mode": canonical.get("location_type"), "language": _language_display(canonical.get("language_requirements")), "seniority": canonical.get("seniority"), "role_family": canonical.get("job_family"), "domain": canonical.get("domain")}.items():
             if not job_fields.get(field_name) and value not in (None, "", [], {}):
                 job_fields[field_name] = value
         bookmark = bookmarks.get(run_job_id)
@@ -15981,7 +16030,7 @@ def _hydrate_run_job_ids(
             "termination_reason": cv_state.get("termination_reason"),
             "termination_context": cv_state.get("termination_context"),
             "last_attempt_error": cv_state.get("last_attempt_error"),
-            "source_snapshot": source_snapshot, "skills": skills,
+            "source_snapshot": source_snapshot, **skill_fields,
             "ai_score": score_state["ai_score"],
             "score_status": score_state["score_status"],
             "baseline_rank": ranking_manual["baseline_rank"],
