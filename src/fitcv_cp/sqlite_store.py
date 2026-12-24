@@ -8581,14 +8581,7 @@ def update_run_mapping_suggestions(
     )
 
 
-def get_events(run_id: str, *_compat_args: Any, **_compat_kwargs: Any) -> list[RunEvent]:
-    page = get_process_events(
-        "pipeline",
-        run_id,
-        limit=500,
-        include_deliveries=False,
-        include_conflicts=False,
-    )
+def _legacy_run_event_rows(page: dict[str, Any]) -> list[RunEvent]:
     return [
         RunEvent(
             run_id=event.process_id,
@@ -8601,6 +8594,35 @@ def get_events(run_id: str, *_compat_args: Any, **_compat_kwargs: Any) -> list[R
         )
         for event in page["events"]
     ]
+
+
+def get_events(run_id: str, *_compat_args: Any, **_compat_kwargs: Any) -> list[RunEvent]:
+    page = get_process_events(
+        "pipeline", run_id, limit=500, include_deliveries=False, include_conflicts=False,
+    )
+    return _legacy_run_event_rows(page)
+
+
+def get_all_run_events(run_id: str) -> list[RunEvent]:
+    """Export all committed events using the same read-only cursor as the UI."""
+    events: list[RunEvent] = []
+    cursor: str | None = None
+    while True:
+        page = get_process_events(
+            "pipeline", run_id, limit=500, cursor=cursor, direction="after",
+            include_deliveries=False, include_conflicts=False,
+        )
+        events.extend(_legacy_run_event_rows(page))
+        next_cursor = page.get("next_cursor")
+        if not next_cursor:
+            # Canonical reads count pending journal entries but do not expose
+            # uncommitted bodies. Never force recovery from a read/export path.
+            if page.get("pending_recovery_count") and len(events) < int(page.get("total_count") or 0):
+                logger.warning("[run_id=%s] Event export contains committed events; journal recovery remains pending", run_id)
+            return events
+        if next_cursor == cursor:
+            raise RuntimeError("run_event_export_cursor_not_advanced")
+        cursor = str(next_cursor)
 
 
 def get_run_retry_state_events(

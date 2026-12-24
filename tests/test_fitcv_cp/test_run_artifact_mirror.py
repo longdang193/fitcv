@@ -143,7 +143,7 @@ def test_persist_terminal_run_artifact_mirror_writes_review_and_synonym_files(tm
     run = _make_succeeded_run()
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("fitcv_cp.run_artifact_mirror.get_run", lambda run_id: run)
-    monkeypatch.setattr("fitcv_cp.run_artifact_mirror.get_events", lambda run_id: [])
+    monkeypatch.setattr("fitcv_cp.run_artifact_mirror.get_all_run_events", lambda run_id: [])
 
     persist_terminal_run_artifact_mirror(run_id=run.run_id)
 
@@ -181,3 +181,42 @@ def test_artifact_bundle_matches_endpoint_payloads_for_review_and_synonym_export
             response = client.get(route)
             assert response.status_code == 200
             assert bundle_payloads[filename] == json.loads(response.content)
+
+
+def test_terminal_event_mirror_paginates_all_committed_events_without_recovering_journal(tmp_path, monkeypatch, caplog):
+    from fitcv_cp import sqlite_store
+    from fitcv_cp.models import build_process_event
+
+    run = _make_succeeded_run()
+    database = tmp_path / "mirror.sqlite3"
+    monkeypatch.setattr(sqlite_store, "_local_sqlite_path", lambda: str(database))
+    monkeypatch.setattr(sqlite_store, "_local_event_history_dir", lambda: tmp_path / "journal")
+    monkeypatch.setattr("fitcv_cp.run_artifact_mirror.get_run", lambda _: run)
+    monkeypatch.chdir(tmp_path)
+    timestamp = datetime.datetime(2026, 12, 1, tzinfo=datetime.timezone.utc)
+    # Deliberately insert out of order with equal timestamps at the page boundary.
+    expected = [f"event-{i:04d}" for i in range(685)]
+    with sqlite_store._sqlite_connection(database) as conn:
+        sqlite_store._ensure_control_plane_schema(conn)
+        for event_id in reversed(expected):
+            sqlite_store._insert_process_event(conn, build_process_event(
+                process_type="pipeline", process_id=run.run_id, operation="step",
+                state="recorded", level="info", message=event_id, event_id=event_id,
+                recorded_at=timestamp,
+            ))
+        conn.commit()
+    pending = build_process_event(
+        process_type="pipeline", process_id=run.run_id, operation="step", state="recorded",
+        level="warning", message="journal pending", event_id="pending-event", recorded_at=timestamp,
+    )
+    sqlite_store._write_process_event_journal(pending)
+    journal = sqlite_store._process_event_journal_file(pending)
+    assert journal.exists()
+    assert len(sqlite_store.get_events(run.run_id)) == 500
+
+    persist_terminal_run_artifact_mirror(run_id=run.run_id)
+    exported = json.loads((tmp_path / "artifacts" / f"live_run_{run.run_id}" / "events.json").read_text(encoding="utf-8"))
+    assert [event["event_id"] for event in exported] == expected
+    assert journal.exists()
+    assert sqlite_store.get_process_events("pipeline", run.run_id)["pending_recovery_count"] == 1
+    assert "journal recovery remains pending" in caplog.text

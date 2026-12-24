@@ -1185,7 +1185,7 @@ def test_worker_persists_terminal_artifact_mirror_for_succeeded_run(tmp_path: Pa
             patch("fitcv_cp.worker_job._get_bq", return_value=client), \
             patch("fitcv_cp.worker_job.get_run", return_value=run_record), \
             patch("fitcv_cp.run_artifact_mirror.get_run", return_value=run_record), \
-            patch("fitcv_cp.run_artifact_mirror.get_events", return_value=events), \
+            patch("fitcv_cp.run_artifact_mirror.get_all_run_events", return_value=events), \
             patch("fitcv_cp.worker_job.update_run_results_export"), \
             patch("fitcv_cp.worker_job.update_run_cv_generation_debug"), \
             patch("fitcv_cp.worker_job.update_run_stage_transition_artifacts"), \
