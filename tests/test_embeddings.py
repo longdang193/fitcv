@@ -1649,3 +1649,34 @@ def test_gemini_token_count_uses_os_credential_when_environment_missing(monkeypa
     monkeypatch.setattr(embeddings, "_get_gemini_client", client)
     assert _count_gemini_input_tokens("test", "gemini-embedding-001") == 5
     assert keys == ["mock-key"]
+
+
+def test_managed_embedding_never_uses_backend_test_key(monkeypatch) -> None:
+    from types import SimpleNamespace
+    from fitcv import embeddings
+    from fitcv_cp import local_credentials
+
+    monkeypatch.setenv("GEMINI_API_KEY", "backend-test-key")
+    monkeypatch.setattr(local_credentials, "get_credential", lambda _: "ui-key")
+    # Exercise both real credential lookup paths rather than the autouse tokenizer stub.
+    monkeypatch.setattr(embeddings, "_count_gemini_input_tokens", _count_gemini_input_tokens)
+    keys = []
+    def client(key):
+        keys.append(key)
+        return SimpleNamespace(models=SimpleNamespace(
+            count_tokens=lambda **_: SimpleNamespace(total_tokens=5),
+            embed_content=lambda **_: SimpleNamespace(embeddings=[SimpleNamespace(values=[0.1] * 768)]),
+        ))
+    monkeypatch.setattr(embeddings, "_get_gemini_client", client)
+    config = {"embedding_backend": "google_gemini", "embedding_model": "gemini-embedding-001", "_embedding_credential_store_only": True}
+    assert embeddings.generate_embedding_with_metadata("fixture", config)["available"]
+    assert keys == ["ui-key", "ui-key"]
+    keys.clear()
+    monkeypatch.setattr(local_credentials, "get_credential", lambda _: "")
+    missing = embeddings.generate_embedding_with_metadata("fixture", config)
+    assert not missing["available"]
+    assert missing["failure_reason"] == "credential_error"
+    assert missing["failure_detail_code"] == "embedding_credential_missing"
+    assert keys == []
+    assert embeddings.generate_embedding_with_metadata("fixture", {**config, "_embedding_credential_store_only": False})["available"]
+    assert keys == ["backend-test-key", "backend-test-key"]

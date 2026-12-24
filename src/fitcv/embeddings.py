@@ -334,6 +334,7 @@ def prepare_embedding_input(
         return {"text": "", "truncated": False, "failure_reason": "empty_input"}
     backend = get_embedding_backend(config)
     selected_model = str(model_name or get_shortlist_embedding_model(config))
+    credential_options = {"allow_environment": False} if config.get("_embedding_credential_store_only") else {}
     try:
         if backend == GEMINI_EMBEDDING_BACKEND:
             deadline = (
@@ -341,7 +342,7 @@ def prepare_embedding_input(
                 else time.monotonic() + _embedding_request_timeout(config)
             )
             count = _run_bounded_embedding_call(
-                lambda: _count_gemini_input_tokens(normalized, selected_model, timeout_ms=_remaining_timeout_ms(deadline)),
+                lambda: _count_gemini_input_tokens(normalized, selected_model, timeout_ms=_remaining_timeout_ms(deadline), **credential_options),
                 deadline=deadline,
                 cancellation_signal=config.get("_embedding_cancellation_event"),
             )
@@ -367,7 +368,7 @@ def prepare_embedding_input(
                 )
                 if backend == GEMINI_EMBEDDING_BACKEND:
                     count = _run_bounded_embedding_call(
-                        lambda: _count_gemini_input_tokens(normalized, selected_model, timeout_ms=_remaining_timeout_ms(deadline)),
+                        lambda: _count_gemini_input_tokens(normalized, selected_model, timeout_ms=_remaining_timeout_ms(deadline), **credential_options),
                         deadline=deadline,
                         cancellation_signal=config.get("_embedding_cancellation_event"),
                     )
@@ -453,13 +454,13 @@ def _local_model_token_info(text: str, model_name: str, revision: str | None) ->
     return len(tokenizer.encode(text, add_special_tokens=True)), maximum
 
 
-def _count_gemini_input_tokens(text: str, model_name: str, *, timeout_ms: int = 20_000) -> int:
+def _count_gemini_input_tokens(text: str, model_name: str, *, timeout_ms: int = 20_000, allow_environment: bool = True) -> int:
     """Use Gemini's model tokenizer so preparation matches provider tokenization."""
     from fitcv.embedding_credentials import resolve_gemini_embedding_credential
 
-    api_key, _source = resolve_gemini_embedding_credential()
+    api_key, _source = resolve_gemini_embedding_credential(allow_environment=allow_environment)
     if not api_key:
-        raise EmbeddingCredentialMissingError("GEMINI_API_KEY is required for token counting")
+        raise EmbeddingCredentialMissingError("Embedding credential is required for token counting")
     response = _get_gemini_client(api_key).models.count_tokens(
         model=model_name, contents=text, config={"http_options": {"timeout": timeout_ms}},
     )
@@ -483,6 +484,8 @@ def _is_retryable_embedding_error(error: Exception) -> bool:
 
 def _classify_embedding_error(error: Exception) -> tuple[str, str]:
     """Return a stable failure reason and scope for provider or preparation errors."""
+    if isinstance(error, EmbeddingCredentialMissingError):
+        return "credential_error", "backend"
     if isinstance(error, ImportError):
         return "configuration_error", "backend"
     status = getattr(error, "status_code", None) or getattr(error, "code", None)
@@ -853,12 +856,13 @@ def _gemini_embedding(
     *,
     task_type: str | None = None,
     timeout_ms: int = 20_000,
+    allow_environment: bool = True,
 ) -> list[float]:
     from fitcv.embedding_credentials import resolve_gemini_embedding_credential
 
-    api_key, _source = resolve_gemini_embedding_credential()
+    api_key, _source = resolve_gemini_embedding_credential(allow_environment=allow_environment)
     if not api_key:
-        raise EmbeddingCredentialMissingError("GEMINI_API_KEY is required for the Google Gemini embedding backend")
+        raise EmbeddingCredentialMissingError("Embedding credential is required for the Google Gemini embedding backend")
     request_config: dict[str, Any] = {
         "output_dimensionality": dimension,
         "http_options": {"timeout": timeout_ms},
@@ -946,6 +950,7 @@ def generate_embedding_with_metadata(
                 get_embedding_dimension(config, backend),
                 task_type=task_type,
                 timeout_ms=_remaining_timeout_ms(deadline),
+                **({"allow_environment": False} if config.get("_embedding_credential_store_only") else {}),
             )
         else:
             provider_call = lambda: _sentence_transformer_embedding(normalized_text, selected_model, revision)

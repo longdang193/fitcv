@@ -5189,9 +5189,12 @@ def test_run_pipeline_passes_job_dicts_to_embeddings_and_urls_to_vector_search(
     mock_build_feat.return_value = [job]
     mock_rank.return_value = []
 
-    result = run_pipeline("data/sample_jobs.json", config_path=".env.yaml", stop_after_stage="ranking")
+    result = run_pipeline("data/sample_jobs.json", config_path=".env.yaml", stop_after_stage="ranking", embedding_credential_store_only=True)
 
     embed_jobs_arg = mock_embed_jobs.call_args.args[0]
+    assert mock_embed_jobs.call_args.args[1]["_embedding_credential_store_only"] is True
+    assert mock_vec.call_args.args[2]["_embedding_credential_store_only"] is True
+    assert "_embedding_credential_store_only" not in config
     vector_urls_arg = mock_vec.call_args.args[1]
     assert len(embed_jobs_arg) == 1
     assert embed_jobs_arg[0]["job_url"] == job["job_url"]

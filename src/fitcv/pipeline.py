@@ -5077,6 +5077,7 @@ def run_pipeline(
     reuse_snapshots: dict[str, Any] | None = None,
     stage_progress_callback: Callable[[dict[str, Any]], None] | None = None,
     defer_reuse_publication: bool = False,
+    embedding_credential_store_only: bool = False,
 ) -> dict[str, Any]:
     """Run the full FitCV candidate pipeline end-to-end.
 
@@ -5118,6 +5119,8 @@ def run_pipeline(
     # Capture the complete settings snapshot at run entry. Control-plane settings
     # updates then affect a later run instead of changing consumers mid-execution.
     config = _capture_run_config(config, config_path)
+    if embedding_credential_store_only:
+        config["_embedding_credential_store_only"] = True
     if cancellation_check is not None:
         config["_embedding_cancellation_event"] = cancellation_check
     pipeline_store = PipelineStore(
