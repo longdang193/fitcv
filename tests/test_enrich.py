@@ -1392,6 +1392,36 @@ def test_contrast_examples_cannot_demote_model_extracted_required_skills() -> No
     assert result["preferred_skills"] == []
 
 
+@pytest.mark.parametrize("description,expected", [
+    ("Preferred: Python, but candidates should communicate clearly", ["Python"]),
+    ("Preferred: Python, SQL, but we offer benefits (e.g. Gym, Snacks).", ["Python", "SQL"]),
+    ("Preferred: Python, SQL. Our offices (e.g. Berlin, Hamburg).", ["Python", "SQL"]),
+    ("Preferred skills:\nPython, but candidates should communicate clearly", ["Python"]),
+    ("Experience: Java or Python, but candidates should communicate clearly", ["Java", "Python"]),
+    ("You will visit offices (e.g. Berlin, Hamburg). Preferred: Python, SQL.", ["Python", "SQL"]),
+    ("Preferred: Erfahrungen mit IT-Service-Management oder Ticketsystemen sind ein Plus, aber Bewerber sollen klar kommunizieren.", []),
+    ("Erfahrung mit SAP und/oder IBP ist ein Plus, aber Bewerber sollen klar kommunizieren.", []),
+    ("Preferred: Python, but candidates will visit offices (e.g. Berlin, Hamburg).", ["Python"]),
+    ("Experience with Java or Python, but candidates should communicate clearly", ["Java", "Python"]),
+    ("Preferred: Python, an unrelated phrase that is too long to represent a skill, but candidates should communicate clearly", []),
+])
+def test_complete_local_optional_skill_lists_are_retained_without_model_skills(description: str, expected: list[str]) -> None:
+    from fitcv.enrich import _repair_required_skill_signal
+
+    result = _repair_required_skill_signal({"required_skills": [], "preferred_skills": []}, {}, source_description=description)
+    assert result["required_skills"] == []
+    assert result["preferred_skills"] == expected
+
+
+def test_complete_local_optional_list_respects_explicit_required_evidence() -> None:
+    from fitcv.enrich import _repair_required_skill_signal
+
+    description = "Preferred: Python, SQL, but candidates should communicate clearly\nRequired skills: SQL"
+    result = _repair_required_skill_signal({"required_skills": ["Python", "SQL"]}, {}, source_description=description)
+    assert result["required_skills"] == ["SQL"]
+    assert result["preferred_skills"] == ["Python"]
+
+
 def test_semicolon_delimited_required_skill_list_is_not_split_into_prose_clauses() -> None:
     from fitcv.enrich import _description_skill_signals
 

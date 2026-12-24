@@ -287,7 +287,7 @@ class EnrichContractFingerprintResult(TypedDict):
 
 RAW_JOB_FINGERPRINT_VERSION = "raw_job_fingerprint_v2"
 ENRICH_RESPONSE_SCHEMA_VERSION = "enrichment_output_v2"
-ENRICH_SKILL_POSTPROCESSING_VERSION = "canonical_skill_entities_v6"
+ENRICH_SKILL_POSTPROCESSING_VERSION = "canonical_skill_entities_v7"
 ENRICH_CONTRACT_VERSION = "enrich_contract_v4"
 FRESH_ENRICHMENT_STATUS = "fresh_enrichment"
 REUSED_CACHED_ENRICHMENT_STATUS = "reused_cached_enrichment"
@@ -365,6 +365,12 @@ _DESCRIPTION_QUALIFICATION_PREFIX_RE = re.compile(
     r"(?:du\s+(?:hast|bringst|bist\s+vertraut\s+mit|verfügst\s+über)|"
     r"you\s+(?:have|bring|are\s+familiar\s+with|possess|know)|"
     r"familiarity\s+with|proficiency\s+in)\b",
+    re.IGNORECASE,
+)
+# Remaining qualification prose is not a standalone skill list item. The
+# local-list fallback is intentionally more conservative than demotion.
+_DESCRIPTION_LOCAL_QUALIFIER_RE = re.compile(
+    r"\b(?:experiences?|erfahrungen?|ein\s+plus|an\s+advantage|is\s+beneficial)\b",
     re.IGNORECASE,
 )
 _DESCRIPTION_OPTIONAL_SKILL_HEADING_RE = re.compile(
@@ -811,6 +817,7 @@ def _is_skill_qualification_prefix(prefix: str, inherited_scope: str | None) -> 
     )
     return scoped_heading or bool(
         _DESCRIPTION_REQUIREMENT_PREFIX_RE.match(prefix)
+        or (delimiter and _DESCRIPTION_REQUIREMENT_PREFIX_RE.fullmatch(heading.strip() + " "))
         or _DESCRIPTION_QUALIFICATION_PREFIX_RE.match(prefix)
         or (_OPTIONAL_SKILL_RE.search(prefix) and _DESCRIPTION_REQUIREMENT_MARKER_RE.search(prefix))
     )
@@ -842,9 +849,8 @@ def _description_skill_signals(
         has_examples = bool(_DESCRIPTION_EXAMPLE_LIST_RE.search(segment))
         if not list_qualification and not has_examples:
             continue
-        # Qualification scope is local to the example's own clause. Do not
-        # parse the independent clauses as new generic skill lists: that
-        # would promote short prose fragments into extra hint candidates.
+        # Qualification scope is local to the example's own clause. Only
+        # complete, independently qualified lists can supply new hints.
         clauses = None
         if has_examples:
             clauses = list(_description_qualification_clauses(segment))
@@ -868,10 +874,10 @@ def _description_skill_signals(
         alternative = bool(_ALTERNATIVE_SKILL_RE.search(normalized_list))
         required_list = heading_scope == "required" and not (optional or alternative)
         if len(candidates) != len(parts) or not candidates:
-            # A partial comma-separated prose list is not evidence that the
-            # surviving words are skills. In a qualification with an optional
-            # or alternative marker they can only demote an already-extracted
-            # required skill; they cannot create a new preferred skill.
+            # A segment mixing a complete optional list with unrelated prose
+            # may fail the whole-list check. Recheck each qualified clause;
+            # only complete local lists may contribute new preferred skills.
+            # Partial lists can only demote already-extracted requirements.
             if optional or alternative:
                 if clauses is None:
                     clauses = list(_description_qualification_clauses(segment))
@@ -880,11 +886,31 @@ def _description_skill_signals(
                     if not _is_skill_qualification_prefix(clause, local_scope):
                         continue
                     local_heading, local_delimiter, local_body = clause.partition(":")
-                    _, local_candidates, local_text = _parse_description_skill_list(local_body if local_delimiter else clause, config)
+                    local_parts, local_candidates, local_text = _parse_description_skill_list(local_body if local_delimiter else clause, config)
                     local_optional = bool(_OPTIONAL_SKILL_RE.search(clause)) or (
                         _is_optional_skill_heading(local_heading) if local_delimiter else local_scope == "optional"
                     )
                     if local_optional or _ALTERNATIVE_SKILL_RE.search(local_text):
+                        # Only a heading or removable requirement prefix gives
+                        # this fallback a standalone list structure. A short
+                        # capitalized qualification sentence is not itself a
+                        # skill, even if the generic candidate filter accepts it.
+                        if local_delimiter:
+                            standalone_list = _is_skill_qualification_prefix(local_heading + ":", None)
+                        else:
+                            standalone_list = local_scope is not None or bool(
+                                _DESCRIPTION_REQUIREMENT_PREFIX_RE.match(clause.strip())
+                            )
+                        if (
+                            standalone_list and local_candidates
+                            and len(local_candidates) == len(local_parts)
+                            and not any(
+                                _OPTIONAL_SKILL_RE.search(part) or _DESCRIPTION_REQUIREMENT_MARKER_RE.search(part)
+                                or _DESCRIPTION_LOCAL_QUALIFIER_RE.search(part)
+                                for part in local_candidates
+                            )
+                        ):
+                            hints.extend(local_candidates)
                         nonmandatory_keys.update(
                             _canonicalize_text_item("required_skills", part, config) for part in local_candidates
                         )
