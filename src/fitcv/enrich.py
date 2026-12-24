@@ -287,7 +287,7 @@ class EnrichContractFingerprintResult(TypedDict):
 
 RAW_JOB_FINGERPRINT_VERSION = "raw_job_fingerprint_v2"
 ENRICH_RESPONSE_SCHEMA_VERSION = "enrichment_output_v2"
-ENRICH_SKILL_POSTPROCESSING_VERSION = "canonical_skill_entities_v5"
+ENRICH_SKILL_POSTPROCESSING_VERSION = "canonical_skill_entities_v6"
 ENRICH_CONTRACT_VERSION = "enrich_contract_v4"
 FRESH_ENRICHMENT_STATUS = "fresh_enrichment"
 REUSED_CACHED_ENRICHMENT_STATUS = "reused_cached_enrichment"
@@ -341,12 +341,21 @@ _DESCRIPTION_EXAMPLE_SUFFIX_RE = re.compile(
 )
 
 
-# Split independent prose sentences while keeping abbreviations, examples,
-# version numbers and semicolon-delimited technical lists intact.
+# Contrast introduces a new proposition regardless of its subject. For
+# additive/alternative conjunctions and semicolons, reset only at a likely
+# independent clause, not at a coordinated technical noun phrase or list.
+_DESCRIPTION_CLAUSE_SUBJECT = (
+    r"(?:we|our|you|your|they|their|wir|unser\w*|du|dein\w*|sie|ihr\w*"
+    r"|candidates?|applicants?|employees?|employers?|colleagues?|customers?"
+    r"|bewerber\w*|mitarbeit\w*|besch\u00e4ftigte\w*)\b"
+    r"|(?:(?!(?:and|or|und|oder)\b)[\w-]+\s+){1,5}(?:will|would|can|could|may|might|must|shall|should|"
+    r"offers?|provides?|receives?|includes?|"
+    r"wird|werden|kann|k\u00f6nnen|muss|m\u00fcssen|bietet|bieten)\b"
+)
 _DESCRIPTION_CLAUSE_BOUNDARY_RE = re.compile(
     r"[.!?](?=\s|$|(?:you|your|we|our|the|this|what|how|benefits|perks|location|about|du|dein\w*|wir|unser\w*|das|die|ihr\w*|vorteile)\b)"
-    r"|;(?=\s*(?:we|our|you|wir|unser\w*|du|sie)\b)"
-    r"|\b(?:and|but|und|aber)\s+(?=(?:we|our|you|wir|unser\w*|du|sie)\b)",
+    r"|\b(?:but|aber|sondern|however|jedoch|hingegen|whereas)\b[\s,]*"
+    rf"|(?:;\s*|\b(?:and|or|und|oder)\s+)(?=(?:{_DESCRIPTION_CLAUSE_SUBJECT}))",
     re.IGNORECASE,
 )
 _DESCRIPTION_ABBREVIATION_RE = re.compile(
@@ -368,14 +377,15 @@ _DESCRIPTION_OPTIONAL_SKILL_HEADING_RE = re.compile(
 def _description_qualification_clauses(segment: str) -> Iterator[tuple[str, bool]]:
     """Yield source clauses plus a flag to clear inherited heading scope."""
     # Preserve offsets while ignoring punctuation inside parentheses and
-    # common example abbreviations. No example text is altered.
-    masked = re.sub(r"\([^()]*\)", lambda m: " " * len(m.group()), segment)
+    # common example abbreviations. Use a non-whitespace placeholder for
+    # parentheses so a subject lookahead cannot span an example.
+    masked = re.sub(r"\([^()]*\)", lambda m: "\0" * len(m.group()), segment)
     masked = _DESCRIPTION_ABBREVIATION_RE.sub(lambda m: " " * len(m.group()), masked)
     start = 0
     for boundary in _DESCRIPTION_CLAUSE_BOUNDARY_RE.finditer(masked):
-        end = boundary.end()
-        yield segment[start:end], start != 0
-        start = end
+        if boundary.start() > start:
+            yield segment[start:boundary.start()], start != 0
+        start = boundary.end()
     if start < len(segment):
         yield segment[start:], start != 0
 

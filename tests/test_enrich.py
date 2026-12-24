@@ -1358,6 +1358,18 @@ def test_optional_technical_examples_do_not_import_company_prose_as_skills() -> 
     ("Du verfügst über Kenntnisse in Cloud-Tools (z. B. AWS, Azure).Wir bieten Extras (z. B. Gym, Snacks).", ["AWS", "Azure"]),
     ("Preferred skills: Databases (e.g. SQL, PostgreSQL). Benefits (e.g. Gym, Snacks).", ["SQL", "PostgreSQL"]),
     ("Preferred skills:\nDatabases (e.g. SQL, PostgreSQL)", ["SQL", "PostgreSQL"]),
+    ("Nice-to-have experience with cloud platforms, but candidates will work with (e.g. Python, Java)", []),
+    ("Ideally experience with clouds (e.g. AWS, Azure), but applicants may visit offices (e.g. Berlin, Hamburg).", ["AWS", "Azure"]),
+    ("You have experience with cloud platforms (e.g. AWS, Azure) and candidates can visit offices (e.g. Berlin, Hamburg).", ["AWS", "Azure"]),
+    ("You have experience with cloud platforms (e.g. AWS, Azure) and the successful applicant will visit offices (e.g. Berlin, Hamburg).", ["AWS", "Azure"]),
+    ("Preferred skills: Cloud platforms (e.g. AWS, Azure); employees receive benefits (e.g. Gym, Snacks).", ["AWS", "Azure"]),
+    ("You have experience with cloud platforms (e.g. AWS, Azure), however candidates may visit offices (e.g. Berlin, Hamburg).", ["AWS", "Azure"]),
+    ("Du hast Erfahrung mit Cloud-Tools (z. B. AWS, Azure), aber Bewerber reisen zu Standorten (z. B. Berlin, Hamburg).", ["AWS", "Azure"]),
+    ("You have experience with cloud platforms (e.g. AWS, Azure) and databases (e.g. MySQL, PostgreSQL).", ["AWS", "Azure", "MySQL", "PostgreSQL"]),
+    ("Preferred skills: Databases (e.g. SQL); cloud platforms (e.g. AWS).", ["SQL", "AWS"]),
+    ("You have experience with clouds (e.g. AWS), but ideally experience with databases (e.g. PostgreSQL).", ["AWS", "PostgreSQL"]),
+    ("You have experience with content management systems (e.g. Typo3, WordPress) and/or design tools (e.g. Adobe Creative Cloud, Canva) is an advantage.", ["Typo3", "WordPress", "Adobe Creative Cloud", "Canva"]),
+    ("You have gained first experience in graphic design and visual communication and are ideally proficient in design tools such as Adobe Creative Suite (e.g. Photoshop, Illustrator, InDesign, Premiere Pro).", ["Photoshop", "Illustrator", "InDesign", "Premiere Pro"]),
     ("Optional benefits: membership (e.g. Gym, Snacks).", []),
 ])
 def test_skill_examples_do_not_inherit_qualification_across_sentences(description: str, expected: list[str]) -> None:
@@ -1369,6 +1381,15 @@ def test_skill_examples_do_not_inherit_qualification_across_sentences(descriptio
     assert nonmandatory == {item.casefold() for item in expected}
     result = _repair_required_skill_signal({"required_skills": ["Berlin", "Gym"]}, {}, source_description=description)
     assert result["required_skills"] == ["Berlin", "Gym"]
+
+
+def test_contrast_examples_cannot_demote_model_extracted_required_skills() -> None:
+    from fitcv.enrich import _repair_required_skill_signal
+
+    description = "Nice-to-have experience with cloud platforms, but candidates will work with (e.g. Python, Java)"
+    result = _repair_required_skill_signal({"required_skills": ["Python", "Java"]}, {}, source_description=description)
+    assert result["required_skills"] == ["Python", "Java"]
+    assert result["preferred_skills"] == []
 
 
 def test_semicolon_delimited_required_skill_list_is_not_split_into_prose_clauses() -> None:
