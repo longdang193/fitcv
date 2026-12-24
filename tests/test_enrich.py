@@ -1349,6 +1349,37 @@ def test_optional_technical_examples_do_not_import_company_prose_as_skills() -> 
         assert noise not in result["preferred_skills"]
 
 
+@pytest.mark.parametrize("description,expected", [
+    ("You have experience with cloud platforms (e.g. AWS, Azure). Our offices (e.g. Berlin, Hamburg) are modern.", ["AWS", "Azure"]),
+    ("Our offices (e.g. Berlin, Hamburg) are modern. Ideally experience with databases (e.g. PostgreSQL, MySQL).", ["PostgreSQL", "MySQL"]),
+    ("You have experience with cloud platforms (e.g. AWS, Azure); we offer benefits (e.g. Gym, Snacks).", ["AWS", "Azure"]),
+    ("You have experience with cloud platforms (e.g. AWS, Azure), and we offer benefits (e.g. Gym, Snacks).", ["AWS", "Azure"]),
+    ("You are familiar with AI tools (e.g. Claude, ChatGPT).Our offices (e.g. Berlin, Hamburg).", ["Claude", "ChatGPT"]),
+    ("Du verfügst über Kenntnisse in Cloud-Tools (z. B. AWS, Azure).Wir bieten Extras (z. B. Gym, Snacks).", ["AWS", "Azure"]),
+    ("Preferred skills: Databases (e.g. SQL, PostgreSQL). Benefits (e.g. Gym, Snacks).", ["SQL", "PostgreSQL"]),
+    ("Preferred skills:\nDatabases (e.g. SQL, PostgreSQL)", ["SQL", "PostgreSQL"]),
+    ("Optional benefits: membership (e.g. Gym, Snacks).", []),
+])
+def test_skill_examples_do_not_inherit_qualification_across_sentences(description: str, expected: list[str]) -> None:
+    from fitcv.enrich import _description_skill_signals, _repair_required_skill_signal
+
+    required, hints, nonmandatory = _description_skill_signals(description, {})
+    assert required == []
+    assert hints == expected
+    assert nonmandatory == {item.casefold() for item in expected}
+    result = _repair_required_skill_signal({"required_skills": ["Berlin", "Gym"]}, {}, source_description=description)
+    assert result["required_skills"] == ["Berlin", "Gym"]
+
+
+def test_semicolon_delimited_required_skill_list_is_not_split_into_prose_clauses() -> None:
+    from fitcv.enrich import _description_skill_signals
+
+    required, hints, nonmandatory = _description_skill_signals("Required skills: Python; SQL; Terraform", {})
+    assert required == ["Python", "SQL", "Terraform"]
+    assert hints == []
+    assert nonmandatory == set()
+
+
 def test_partial_optional_prose_does_not_invent_additional_skills() -> None:
     from fitcv.enrich import _repair_required_skill_signal
 
