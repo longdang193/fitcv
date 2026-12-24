@@ -13672,23 +13672,44 @@ def _project_run_job_skills(
     raw_skills: Any, source_snapshot: Any, canonical: Mapping[str, Any]
 ) -> dict[str, Any]:
     """Required skills stay separate from optional technology evidence."""
-    required = _normalise_job_skill_values(raw_skills)
-    if not required:
-        required = _normalise_job_skill_values(canonical.get("required_skills_canonical"))
+    required = _normalise_job_skill_values(canonical.get("required_skills_canonical"))
     if not required:
         required = _normalise_job_skill_values(canonical.get("required_skills"))
-    if not required and isinstance(source_snapshot, dict):
-        for field in ("skills", "required_skills", "required_skills_display", "required_skills_canonical", "must_have_skills"):
-            required = _normalise_job_skill_values(source_snapshot.get(field))
+    canonical_owns_required = any(canonical.get(field) is not None for field in ("required_skills_canonical", "required_skills"))
+    snapshot = source_snapshot if isinstance(source_snapshot, dict) else {}
+    source_classification = snapshot.get("skills_display_source", "unclassified")
+    legacy_display_source = snapshot.get("required_skills_display_source", "unclassified")
+    if not required and not canonical_owns_required and source_classification not in ("tech_stack", "preferred_skills", None):
+        explicit_fields = ["required_skills", "required_skills_canonical", "must_have_skills"]
+        if legacy_display_source in ("unclassified", "required_skills", "required_skill_entities"):
+            explicit_fields.append("required_skills_display")
+        for field in explicit_fields:
+            required = _normalise_job_skill_values(snapshot.get(field))
             if required:
                 break
+        owns_required = any(snapshot.get(field) is not None for field in explicit_fields)
+        if not required and not owns_required and source_classification == "required_skills":
+            required = _normalise_job_skill_values(snapshot.get("skills_display"))
+        if not required and not owns_required and legacy_display_source in ("unclassified", "required_skills", "required_skill_entities"):
+            required = _normalise_job_skill_values(raw_skills) or _normalise_job_skill_values(snapshot.get("skills"))
     if required:
         return {"skills": required, "skills_display": required, "skills_display_source": "required_skills"}
     technology = _normalise_job_skill_values(canonical.get("tech_stack"))
     if technology:
         return {"skills": [], "skills_display": technology, "skills_display_source": "tech_stack"}
     preferred = _normalise_job_skill_values(canonical.get("preferred_skills_canonical")) or _normalise_job_skill_values(canonical.get("preferred_skills"))
-    return {"skills": [], "skills_display": preferred, "skills_display_source": "preferred_skills" if preferred else None}
+    if preferred:
+        return {"skills": [], "skills_display": preferred, "skills_display_source": "preferred_skills"}
+    # Labelled optional fields in a legacy source snapshot remain optional.
+    if source_classification in ("tech_stack", "preferred_skills"):
+        optional = _normalise_job_skill_values(snapshot.get("skills_display"))
+        if optional:
+            return {"skills": [], "skills_display": optional, "skills_display_source": source_classification}
+    if legacy_display_source in ("tech_stack", "preferred_skills"):
+        optional = _normalise_job_skill_values(snapshot.get("required_skills_display"))
+        if optional:
+            return {"skills": [], "skills_display": optional, "skills_display_source": legacy_display_source}
+    return {"skills": [], "skills_display": [], "skills_display_source": None}
 
 
 def _project_run_job_company(canonical: Mapping[str, Any], source_snapshot: Any) -> Any:

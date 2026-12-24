@@ -874,7 +874,33 @@ it("guards against invalid or object page parameter serialization in fetchRunJob
     expect(markup).toContain("Technologies mentioned");
     expect(markup).toContain("AWS");
     expect(markup).not.toContain("Required");
-    expect(extractJobSkillsDisplay({skills: ["SQL"], skills_display: ["AWS"], skills_display_source: "tech_stack"})).toEqual({values:["SQL"], source:"required_skills"});
+    expect(extractJobSkillsDisplay({skills: ["SQL"], skills_display: ["AWS"], skills_display_source: "tech_stack"})).toEqual({values:["AWS"], source:"tech_stack"});
+  });
+
+  it("does not recover mandatory skills from generic or stale fields on an explicitly optional row", () => {
+    const item = { skills: ["stale generic"], required_skills: [], skills_display: ["AWS"], skills_display_source: "tech_stack",
+      evidence: { skills: ["stale evidence"] }, source_snapshot: { required_skills: ["stale required"], skills: ["stale source"] } };
+    expect(extractRequiredJobSkills(item)).toEqual([]);
+    expect(extractJobSkillsDisplay(item)).toEqual({values:["AWS"], source:"tech_stack"});
+    expect(extractRequiredJobSkills({required_skills: [], skills: ["generic"]})).toEqual([]);
+    expect(extractRequiredJobSkills({required_skills_display: ["Docker"], required_skills_display_source: "tech_stack"})).toEqual([]);
+  });
+
+  it("preserves optional skill classification through fetchRunJobs and the shared run-table skill chips", async () => {
+    const rows = [
+      {skills: [], skills_display: ["AWS"], skills_display_source: "tech_stack", source_snapshot: {skills: ["AWS"]}},
+      {skills: ["Rust"], required_skills: [], skills_display: ["Rust"], skills_display_source: "preferred_skills"},
+      {source_snapshot: {skills: ["SQL"]}},
+    ];
+    vi.spyOn(apiClient, "get").mockResolvedValueOnce({data: {data: rows, page: {number: 1, size: 10, total_items: 3, total_pages: 1}}, status: 200} as any);
+    const result = await fetchRunJobs("run-classified-skills");
+    expect(result.data.map(i => [i.skills, i.required_skills])).toEqual([[[], []], [[], []], [["SQL"], ["SQL"]]]);
+    const markup = result.data.map(item => renderToStaticMarkup(React.createElement(JobSkillChips, {item})));
+    expect(markup[0]).toContain("Technologies mentioned");
+    expect(markup[1]).toContain("Preferred");
+    expect(markup[0]).not.toContain("Required");
+    expect(markup[1]).not.toContain("Required");
+    expect(markup[2]).toContain("Required");
   });
 
   it("extracts required skills consistently across canonical fields and evidence fallbacks", () => {

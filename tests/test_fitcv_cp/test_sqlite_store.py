@@ -5714,13 +5714,32 @@ def test_query_run_jobs_recovers_required_skills_from_source_snapshot() -> None:
     assert result["items"][0]["skills"] == ["Python", "SQL"]
 
 
+def test_run_job_skill_projection_respects_source_classification_and_legacy_rows() -> None:
+    project = sqlite_store._project_run_job_skills
+    assert project(["Python"], {"skills": ["Python"]}, {}) == {
+        "skills": ["Python"], "skills_display": ["Python"], "skills_display_source": "required_skills",
+    }
+    assert project(["stale"], {"required_skills": [], "skills": ["stale"]}, {}) == {
+        "skills": [], "skills_display": [], "skills_display_source": None,
+    }
+    assert project(["stale"], {"skills": ["stale"], "skills_display": ["Rust"], "skills_display_source": "preferred_skills"}, {}) == {
+        "skills": [], "skills_display": ["Rust"], "skills_display_source": "preferred_skills",
+    }
+    assert project(["AWS"], {"required_skills_display": ["AWS"], "required_skills_display_source": "tech_stack"}, {}) == {
+        "skills": [], "skills_display": ["AWS"], "skills_display_source": "tech_stack",
+    }
+    assert project(["AWS"], {"skills": ["AWS"]}, {"required_skills": [], "tech_stack": ["Azure"]}) == {
+        "skills": [], "skills_display": ["Azure"], "skills_display_source": "tech_stack",
+    }
+
+
 def test_run_jobs_display_optional_evidence_without_promoting_requirements() -> None:
     from fitcv.enrich import load_run_structured_jobs
 
     run_id = "run-optional-skills"
     urls = [f"https://example.test/skill-display/{i}" for i in range(4)]
     job_ids = _create_normalized_run_with_jobs(run_id, [
-        {"title": f"Job {i}", "job_url": url, "company_name": "Company Source"}
+        {"title": f"Job {i}", "job_url": url, "company_name": "Company Source", **({"skills": ["stale generic skill"]} if i == 0 else {})}
         for i, url in enumerate(urls)
     ])
     load_run_structured_jobs([
@@ -5745,12 +5764,16 @@ def test_run_jobs_display_optional_evidence_without_promoting_requirements() -> 
     for query in ("azure", "canonical company"):
         assert [x["run_job_id"] for x in sqlite_store.query_run_jobs(run_id, search=query)["items"]] == [job_ids[0]]
         assert sqlite_store.resolve_job_selection(job_ids, scope="run_jobs", run_id=run_id, search=query)["matched_run_job_ids"] == [job_ids[0]]
+    assert sqlite_store.query_run_jobs(run_id, search="stale generic skill")["items"] == []
+    assert sqlite_store.resolve_job_selection(job_ids, scope="run_jobs", run_id=run_id, search="stale generic skill")["matched_run_job_ids"] == []
     # A historical search index lacks the new display fields; use read-only
     # fallback until that run's projection is refreshed by its normal lifecycle.
     with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
         conn.execute("UPDATE run_jobs SET query_projection_version=1, search_text_normalized=title WHERE run_id=?", (run_id,))
         conn.commit()
     assert [x["run_job_id"] for x in sqlite_store.query_run_jobs(run_id, search="azure")["items"]] == [job_ids[0]]
+    assert sqlite_store.query_run_jobs(run_id, search="stale generic skill")["items"] == []
+    assert sqlite_store.resolve_job_selection(job_ids, scope="run_jobs", run_id=run_id, search="stale generic skill")["matched_run_job_ids"] == []
 
 
 def test_query_run_jobs_hydrates_only_requested_page_ids(monkeypatch: pytest.MonkeyPatch) -> None:
