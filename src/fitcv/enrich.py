@@ -375,7 +375,8 @@ _DESCRIPTION_LOCAL_QUALIFIER_RE = re.compile(
 )
 _DESCRIPTION_OPTIONAL_SKILL_HEADING_RE = re.compile(
     r"(?:preferred|optional|nice[ -]to[ -]have|bonus|wünschenswert|von\s+vorteil)"
-    r"(?:\s+(?:technical\s+)?(?:skills|qualifications|requirements|kenntnisse))?",
+    r"(?:\s+(?:technical\s+)?(?:skills|qualifications|requirements|kenntnisse))?"
+    r"|ideally|idealerweise",
     re.IGNORECASE,
 )
 

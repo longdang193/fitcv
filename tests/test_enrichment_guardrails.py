@@ -36,12 +36,50 @@ def test_optional_or_alternative_source_terms_never_become_independent_gates(des
     assert {occ.category for occ in build_requirement_occurrences(result)} <= {"preferred"}
 
 
-def test_explicit_additive_source_keeps_real_requirements_and_optional_context():
-    raw = job_with("Required skills:\n- Python\n- SQL\nIdeally:\n- Excel or Power BI")
+@pytest.mark.parametrize("heading", ["Ideally", "Idealerweise"])
+def test_explicit_additive_source_keeps_real_requirements_and_optional_context(heading):
+    raw = job_with(f"Required skills:\n- Python\n- SQL\n{heading}:\n- Excel or Power BI")
     normalized = normalize_job(raw)
     result = enrich.merge_scraped_and_enriched(normalized, {}, {})
     assert result["required_skills"] == ["Python", "SQL"]
     assert result["preferred_skills"] == ["Excel", "Power BI"]
+
+
+@pytest.mark.parametrize("heading", ["Ideally", "Idealerweise"])
+def test_optional_heading_scope_is_replaced_by_next_heading(heading):
+    raw = job_with(f"{heading}:\n- Python\n- SQL\nRequired skills:\n- SQL\nBenefits:\n- Gym\n- Snacks")
+    result = enrich.merge_scraped_and_enriched(normalize_job(raw), {}, {})
+    assert result["required_skills"] == ["SQL"]
+    assert result["preferred_skills"] == ["Python"]
+
+
+@pytest.mark.parametrize("heading", ["Our benefits", "Ideally prepared for interviews", "Idealerweise im Homeoffice"])
+def test_non_skill_headings_do_not_inherit_optional_scope(heading):
+    raw = job_with(f"Required skills:\n- Python\n{heading}:\n- Berlin\n- Hamburg")
+    result = enrich.merge_scraped_and_enriched(normalize_job(raw), {}, {})
+    assert result["required_skills"] == ["Python"]
+    assert result["preferred_skills"] == []
+
+
+def test_older_cached_optional_heading_is_repaired_on_reuse(monkeypatch, tmp_path):
+    job = normalize_job(job_with("Required skills:\n- Python\nIdeally:\n- Excel or Power BI"))
+    fingerprint = enrich.build_raw_job_fingerprint(job)["fingerprint"]
+    contract = enrich.build_enrich_contract_fingerprint({}, resolved_route=_ROUTE)["fingerprint"]
+    monkeypatch.setenv("FITCV_CP_SQLITE_PATH", str(tmp_path / "optional-heading.sqlite3"))
+    row = enrich.merge_scraped_and_enriched(job, {
+        "raw_job_fingerprint": fingerprint,
+        "enrich_contract_fingerprint": contract,
+    }, {})
+    # Simulate the missing preferred facts persisted by the old postprocessor.
+    for key in ("preferred_skills", "preferred_skills_canonical", "preferred_skill_entities"):
+        row[key] = []
+    assert enrich.load_structured_jobs([row], {}) == 1
+    restored = enrich.lookup_reusable_structured_jobs(
+        [job], {}, raw_job_fingerprints={job["job_url"]: fingerprint}, enrich_contract_fingerprint=contract,
+    )[job["job_url"]]
+    assert restored["required_skills"] == ["Python"]
+    assert restored["preferred_skills"] == ["Excel", "Power BI"]
+    assert restored["enrich_reuse_status"] == enrich.REUSED_CACHED_ENRICHMENT_STATUS
 
 
 @pytest.mark.parametrize("separator", [" \u2022 ", "\n- "])
