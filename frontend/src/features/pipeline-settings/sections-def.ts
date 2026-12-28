@@ -414,12 +414,12 @@ export const PIPELINE_SECTIONS: PipelineSectionDef[] = [
         title: "Factor Weights",
         badge: "Read-only · Diagnostic / Reserved",
         defaultOpen: false,
-        description: "Structured-fit diagnostic/reserved values. These weights inform structured-fit diagnostics and do not affect the current holistic final score.",
+        description: "Structured-fit diagnostic weights do not directly determine the final score. The active ranking policy separately applies a bounded adjustment for confirmed unmet required languages.",
         fields: [
           {
             key: "ranking_policy.structured_factor_weights.must_have_match",
             label: "Must-have Match",
-            description: "Required skills and qualifications. Missing essentials reduce the final score.",
+            description: "Required skills and qualifications; diagnostic only.",
             type: "readonly",
             min: 0,
             max: 1,
@@ -469,7 +469,7 @@ export const PIPELINE_SECTIONS: PipelineSectionDef[] = [
           {
             key: "ranking_policy.structured_factor_weights.language_fit",
             label: "Language Fit",
-            description: "Alignment with required and preferred languages.",
+            description: "Alignment with required and preferred languages; the confirmed required-language adjustment is separate.",
             type: "readonly",
             min: 0,
             max: 1,
