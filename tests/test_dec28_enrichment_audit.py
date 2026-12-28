@@ -122,3 +122,14 @@ def test_school_marks_are_not_language_proficiency():
     ]}
     result = _apply_structured_normalization(model, {})
     assert result["language_requirements"] == []
+
+
+
+def test_source_company_attribution_persists_in_local_run_payload() -> None:
+    from fitcv.enrich import _map_to_run_structured_jobs_row
+
+    proof = {"source": "direct_employer_host_own_source_quote_and_named_provider", "source_quote": "At IONOS", "apply_hostname": "jobs.ionos.de", "donor_job_url": "https://example.test/verified"}
+    mapped = _map_to_run_structured_jobs_row({"job_url": "https://example.test/record", "company_name": "IONOS", "company_name_attribution": proof}, "run")
+    assert mapped["company_name"] == "IONOS" and mapped["company_name_attribution"] == proof
+    assert mapped["company_name_attribution"] is not proof
+    assert "company_name_attribution" not in _map_to_run_structured_jobs_row({"job_url": "https://example.test/other", "company_name": ""}, "run")

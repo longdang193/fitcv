@@ -2524,6 +2524,8 @@ def merge_scraped_and_enriched(
         "run_job_id":         scraped.get("run_job_id"),
         "title":              scraped.get("title", ""),
         "company_name":       scraped.get("company_name", ""),
+        **({"company_name_attribution": dict(scraped["company_name_attribution"])}
+           if isinstance(scraped.get("company_name_attribution"), dict) else {}),
         "company_id":         scraped.get("company_id", ""),
         "location":           scraped.get("location", ""),
         "source_location":    source_location,
@@ -3461,6 +3463,9 @@ def _map_to_run_structured_jobs_row(
     )
     if row.get("run_job_id") not in (None, ""):
         mapped["run_job_id"] = row["run_job_id"]
+    # The local run payload can retain source attribution without changing the table schema.
+    if isinstance(row.get("company_name_attribution"), dict):
+        mapped["company_name_attribution"] = dict(row["company_name_attribution"])
     return mapped
 
 
