@@ -217,7 +217,7 @@ def _shortlist_assessment_policy(config: Mapping[str, Any]) -> tuple[dict[str, A
     else:
         policy_fingerprint = compile_semantic_policy(settings)["policy_fingerprint"]
     return {
-        "assessment_version": "per_evidence_v10",
+        "assessment_version": "per_evidence_v11",
         "strategy": resolve_retrieval_strategy(settings),
         "top_k": 3,
         "experience_evidence_mode": resolve_experience_evidence_mode(settings),
@@ -457,7 +457,7 @@ def _execute_requirement_aware_shortlist_stage(
         if cancellation_check is not None and cancellation_check():
             raise cancellation_error_cls("Cancelled during evidence retrieval")
 
-    retrieval_config = dict(config)
+    retrieval_config = {**config, "_shortlist_assessment": True}
     if cancellation_check is not None:
         retrieval_config["_embedding_cancellation_event"] = cancellation_check
     if progress is not None and progress.reporter is not None:
@@ -607,7 +607,43 @@ def _execute_requirement_aware_shortlist_stage(
         rows = assessment_rows(
             items, allowed_occurrence_ids=allowed_occurrence_ids, scoped_descriptors=scoped_skill_descriptors(job)
         )
-        responsibility_support = bundle.get("responsibility_support")
+        # Assess optional skills separately from the required-skill retrieval
+        # channels, so preference evidence never becomes mandatory support.
+        identity = str(job.get("canonical_job_identity") or job.get("job_url") or job.get("source_job_id") or "").strip()
+        preferred_descriptors = []
+        for occurrence in build_requirement_occurrences(job, job_identity=identity):
+            if (occurrence.category != "preferred" or occurrence.source_requirement_id == "language"
+                or occurrence.child_occurrence_ids
+                or (allowed_occurrence_ids is not None and occurrence.occurrence_id not in allowed_occurrence_ids)):
+                continue
+            for descriptor in build_required_skill_descriptors({"required_skills": [occurrence.source_wording]}, config):
+                preferred_descriptors.append({
+                    **descriptor,
+                    "source_requirement_id": occurrence.occurrence_id,
+                    "requirement_type": "preferred_skill",
+                    "requirement_priority": "nice_to_have",
+                    "qualifiers": {**(descriptor.get("qualifiers") or {}), **occurrence.qualifiers},
+                })
+        if preferred_descriptors:
+            for item in evidence_projection.get("items") or []:
+                if not isinstance(item, dict):
+                    continue
+                optional_assessments = {}
+                for descriptor in preferred_descriptors:
+                    assessment = _assess_requirement_support(item, descriptor, config)
+                    if assessment.get("canonical_match"):
+                        optional_assessments[descriptor["source_requirement_id"]] = assessment
+                if optional_assessments:
+                    rows.extend(assessment_rows([
+                        {**item, "requirement_assessments": optional_assessments}
+                    ], allowed_occurrence_ids=allowed_occurrence_ids))
+        requirement_support = bundle.get("requirement_support")
+        responsibility_support = (
+            requirement_support.get("responsibility") if isinstance(requirement_support, Mapping) else None
+        )
+        if not isinstance(responsibility_support, Mapping):
+            # Older external adapters used the former top-level shape.
+            responsibility_support = bundle.get("responsibility_support")
         if not isinstance(responsibility_support, Mapping):
             return rows
         # Canonical support was computed with this run's policy before any
@@ -808,6 +844,8 @@ def _execute_requirement_aware_shortlist_stage(
         max_attempts=max_attempts,
         ai_capacity=int(ai_capacity) if ai_capacity is not None else None,
         candidate_profile_terms=flatten_rankable_skills(profile),
+        candidate_profile=profile,
+        fallback_config=config,
         capacity=(
             capacity
             if capacity is not None
@@ -887,6 +925,8 @@ def _execute_requirement_aware_shortlist_stage(
                 "shortlist_extraction_confidence": row.get("shortlist_extraction_confidence"),
                 "shortlist_uncertainty_reasons": row.get("shortlist_uncertainty_reasons"),
                 "shortlist_raw_profile_match_count": row.get("shortlist_raw_profile_match_count"),
+                "shortlist_fallback_signals": row.get("shortlist_fallback_signals"),
+                "objective_credential_review": row.get("objective_credential_review", False),
             },
             "exclusion_reason": row.get("exclusion_reason"),
             "shortlist_strategy": "core_pareto_evidence_v1",
@@ -907,6 +947,7 @@ def _execute_requirement_aware_shortlist_stage(
         "evaluation_pool_size": len(rows),
         "effective_ai_capacity": decision["effective_ai_capacity"],
         "uncertain_rescue_count": decision["uncertain_rescue_count"],
+        "degraded_selection": decision["degraded_selection"],
         "evaluation_pool_id": decision["evaluation_pool_id"],
         "decision_fingerprint": decision["decision_fingerprint"],
         "assessment_fingerprint": decision["assessment_fingerprint"],
@@ -937,10 +978,17 @@ def _execute_requirement_aware_shortlist_stage(
         "coverage_reuse_rejections": coverage_reuse_rejections,
         "historical_coverage_by_job": historical_coverage_by_job,
         "reassessment_callback_supported": reassess_fn is not None,
+        "degraded_selection": decision["degraded_selection"],
         "counts": {"eligible": len(rows), "admitted": len(admitted), "not_admitted": len(rows) - len(admitted)},
         "rows": ledger_rows,
     }
     if reporter is not None:
+        if decision["degraded_selection"]["fallback_used"]:
+            reporter.emit(
+                "shortlist_degraded_selection", "warning",
+                "Shortlisting used profile relevance fallback because semantic retrieval or core coverage was incomplete",
+                decision["degraded_selection"],
+            )
         reporter.emit("layer3_shortlist", "info", f"Requirement-aware shortlist: {len(admitted)} admitted")  # type: ignore[union-attr]
     return admitted, "", {}, {}
 

@@ -1775,3 +1775,64 @@ def test_shortlist_semantic_policy_identity_ignores_fingerprint_metadata():
     assert fingerprint({"semantic_policy": explicit}) == compiled["policy_fingerprint"]
     explicit["maps"] = {**explicit["maps"], "skill": {"pg": "PostgreSQL"}}
     assert fingerprint({"semantic_policy": explicit}) != compiled["policy_fingerprint"]
+
+
+
+def test_real_shortlist_assesses_plain_duty_and_optional_skill_separately():
+    from fitcv.contracts import build_requirement_occurrences
+    profile = {
+        "schema_version": "candidate-profile.v2",
+        "skills": ["SQL"],
+        "_projected_evidence_pool": [{
+            "schema_version": "candidate-evidence.v1", "evidence_id": "dashboard-proof",
+            "kind": "project", "source_section": "projects", "parent_id": "project-1",
+            "text": "Developed dashboards to monitor campaign performance using SQL.",
+            "scoring_context": "Developed dashboards to monitor campaign performance using SQL.",
+            "skills": ["SQL"], "title": "Dashboard project", "name": "Dashboard project",
+        }],
+    }
+    job = {"job_url": "job:analytics", "title": "Analytics internship", "responsibilities": ["Develop dashboards"], "preferred_skills": ["SQL", "Kubernetes"]}
+    state = {}
+    result, *_ = pipeline_stage_runner._execute_requirement_aware_shortlist_stage(
+        run_id="plain-duty-support", state=state, profile=profile, passed_jobs=[job],
+        config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}, "evidence_retrieval": {"semantic_alignment": {"enabled": False}}},
+        reporter=None, pipeline_store=object(), persist=False,
+    )
+    by_word = {row["source_wording"]: row for row in result[0]["coverage"]["states"]}
+    assert by_word["Develop dashboards"]["state"] == "S"
+    assert by_word["Develop dashboards"]["evidence_ids"] == ["dashboard-proof"]
+    assert by_word["SQL"]["state"] == "S" and by_word["SQL"]["category"] == "preferred"
+    assert by_word["Kubernetes"]["state"] == "U"  # unknown is not a negative review
+    assert set(row["occurrence_id"] for row in by_word.values()) == {occ.occurrence_id for occ in build_requirement_occurrences(job)}
+    assert result[0]["coverage"]["required"]["total"] == 0
+
+
+
+def test_degraded_shortlist_with_missing_credential_mock_uses_relevance(monkeypatch):
+    from fitcv import evidence as evidence_module
+    from unittest.mock import Mock
+    # No credential access or actual Gemini client/request in this test.
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setattr("fitcv_cp.local_credentials.get_credential", lambda _account: "")
+    monkeypatch.setattr("fitcv.embeddings._count_gemini_input_tokens", lambda text, *_args, **_kwargs: len(text.split()))
+    monkeypatch.setattr("fitcv.embeddings._get_gemini_client", Mock(side_effect=AssertionError("no provider calls")))
+    provider = Mock(return_value={"embedding": None, "failure_scope": "backend", "failure_reason": "credential_error", "failure_detail_code": "embedding_credential_missing", "backend_id": "google_gemini"})
+    monkeypatch.setattr(evidence_module, "generate_embedding_with_metadata", provider)
+    profile = {"schema_version":"candidate-profile.v2", "skills":["Python", "SQL"], "search_preferences":{"role_families":["analytics"], "target_role":"data analyst"},
+               "_projected_evidence_pool":[{"evidence_id":"proof", "kind":"project", "skills":["Python", "SQL"], "text":"Built Python and SQL reports", "scoring_context":"Built Python and SQL reports"}]}
+    jobs = [{"job_url":"a-unrelated", "title":"Hairdresser", "responsibilities":["Style hair"]},
+            {"job_url":"z-analytics", "title":"Automation & Data Analytics intern", "job_family":"analytics", "responsibilities":["Use Python and SQL in an analytical workflow"], "enrich_reuse_status":"enrichment_fallback"}]
+    state = {}
+    admitted, *_ = pipeline_stage_runner._execute_requirement_aware_shortlist_stage(
+        run_id="mock-missing-credential", state=state, profile=profile, passed_jobs=jobs,
+        config={"pipeline":{"vector_search_top_n":1,"shortlist_strategy":"core_pareto_evidence_v1"}, "embedding_backend":"google_gemini", "evidence_retrieval":{"semantic_alignment":{"enabled":True,"model":"gemini-embedding-001","embedding_dimension":768}}},
+        reporter=None, pipeline_store=object(), persist=False,
+    )
+    assert [row["job_url"] for row in admitted] == ["z-analytics"]
+    assert 0 < provider.call_count <= 1
+    diag = state["shortlist_diagnostics"]["degraded_selection"]
+    assert diag["fallback_used"] and diag["semantic_fallback_jobs"] == 2
+    ledger = state["shortlist_admission_manifest"]["rows"]
+    assert ledger[0]["admission_reason"] == "within_degraded_relevance_cutoff"
+    assert ledger[0]["coverage"]["shortlist_fallback_signals"]["role_fit"] == 1.0
+    assert all(row["coverage"]["coverage_fingerprints"]["components"]["retrieval_policy"]["observed_semantic_provenance"]["embedding_failure_reason"] == "embedding_credential_missing" for row in ledger)

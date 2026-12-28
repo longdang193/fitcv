@@ -63,6 +63,7 @@ from fitcv.contracts import (
     REQUIRED_SKILL_SUPPORT_CHANNEL,
     RESPONSIBILITY_ALIGNMENT_CHANNEL,
     ROLE_ALIGNMENT_CHANNEL,
+    build_requirement_occurrences,
 )
 from fitcv.embeddings import (
     SEMANTIC_EMBEDDING_BACKENDS,
@@ -3924,6 +3925,10 @@ def _responsibility_support_map(
     config: dict[str, Any] | None = None,
 ) -> dict[str, list[str]]:
     support: dict[str, list[str]] = {}
+    if not entities:
+        return support
+    # Reuse the same fragment extraction across every duty in this job.
+    fragments_by_item = [(item, _support_fragments(item, config)) for item in items]
     for entity in entities:
         requirement_id = str(
             entity.get("source_requirement_id")
@@ -3939,7 +3944,7 @@ def _responsibility_support_map(
         ).strip()
         if not requirement_id or not requirement_text:
             continue
-        for item in items:
+        for item, fragments in fragments_by_item:
             evidence_id = str(item.get("evidence_id") or "").strip()
             direct_support = any(
                 _assess_responsibility_support(
@@ -3948,7 +3953,7 @@ def _responsibility_support_map(
                     item,
                     config,
                 )["verified_support"]
-                for fragment in _support_fragments(item)
+                for fragment in fragments
             )
             if evidence_id and direct_support:
                 support.setdefault(requirement_id, []).append(evidence_id)
@@ -4489,6 +4494,17 @@ def retrieve_evidence_bundle(
         config,
     )
     responsibility_entities = list(coerced_job_context.get("responsibility_entities") or [])
+    if isinstance(job_context, dict) and (config or {}).get("_shortlist_assessment"):
+        # Shortlist coverage is keyed by the exact occurrence contract, not the
+        # often-absent enrichment responsibility entity list. This covers plain
+        # strings and explicit duty occurrences without changing stored jobs.
+        identity = str(job_context.get("canonical_job_identity") or job_context.get("job_url") or job_context.get("source_job_id") or "").strip()
+        responsibility_entities = [
+            {"id": duty.occurrence_id, "text": duty.source_wording}
+            for duty in build_requirement_occurrences(job_context, job_identity=identity)
+            if duty.category == "duties" and not duty.child_occurrence_ids and not duty.qualifiers
+        ]
+        coerced_job_context["responsibility_entities"] = responsibility_entities
     canonical_responsibility_support = _annotate_responsibility_support(
         base_items,
         responsibility_entities,
@@ -4603,8 +4619,8 @@ def retrieve_evidence_bundle(
     selected_evidence = list(selection_result["selected_evidence"])
     responsibility_support = {
         "canonical": canonical_responsibility_support,
-        "pool": _responsibility_support_map(merged_pool, responsibility_entities),
-        "selected": _responsibility_support_map(selected_evidence, responsibility_entities),
+        "pool": _responsibility_support_map(merged_pool, responsibility_entities, config),
+        "selected": _responsibility_support_map(selected_evidence, responsibility_entities, config),
         "requirement_ids": sorted(
             str(entity.get("source_requirement_id") or entity.get("requirement_instance_id") or entity.get("id") or "").strip()
             for entity in responsibility_entities

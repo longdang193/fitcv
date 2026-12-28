@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from typing import Any, Callable, Iterable, Iterator, Mapping
 
 from fitcv.contracts import (
@@ -19,7 +19,7 @@ from fitcv.contracts import (
 COVERAGE_STATES = frozenset({"S", "P", "E", "U"})
 ADMISSION_CAPACITY = 50
 DEFAULT_MAX_ASSESSMENT_ATTEMPTS = 2
-SHORTLIST_POLICY_VERSION = "shortlist_policy_v3"
+SHORTLIST_POLICY_VERSION = "shortlist_policy_v4"
 SUPPORT_TIER_LABELS = {
     0: "positive_support",
     1: "unresolved",
@@ -1496,12 +1496,21 @@ def _extract_exclusion_reasons(row: Mapping[str, Any]) -> list[str]:
     return reasons
 
 
+def _has_objective_credential_review(row: Mapping[str, Any]) -> bool:
+    return any(
+        isinstance(mark, Mapping) and mark.get("code") == "objective_credential_review"
+        for field in ("rule_filter_marks", "marks")
+        for mark in (row.get(field) or [])
+    )
+
+
 def _is_hard_screening_excluded(row: Mapping[str, Any]) -> bool:
     """Return True if an authoritative Screening hard constraint excluded this job."""
     if (
         row.get("confirmed_eligibility_failed") is True
         or row.get("screening_confirmed_exclusion") is True
         or _norm(row.get("eligibility_decision")) == "reject"
+        or "objective_credential_conflict" in {_norm(reason) for reason in _extract_exclusion_reasons(row)}
     ):
         return True
     excluded = bool(
@@ -1663,12 +1672,12 @@ def _unrepresented_required_bullets(text: str, core_wording: list[str]) -> list[
     return unmatched if len(observed) > len(core_tokens) else []
 
 
-def _raw_profile_pattern(terms: Iterable[str]) -> re.Pattern[str] | None:
+def _raw_profile_pattern(terms: Iterable[str], *, limit: int = 120) -> re.Pattern[str] | None:
     normalized = sorted({
         " ".join(term.casefold().split())
         for term in terms
         if isinstance(term, str) and 2 <= len(term.strip()) <= 80
-    }, key=lambda value: (-len(value), value))[:120]
+    }, key=lambda value: (-len(value), value))[:limit]
     if not normalized:
         return None
     alternatives = "|".join(re.escape(term).replace(r"\ ", r"[ \t]+") for term in normalized)
@@ -1717,6 +1726,139 @@ def _stamp_extraction_confidence(
         if reasons and profile_pattern is not None
         else 0
     )
+
+
+def _shortlist_fallback_context(
+    profile: Mapping[str, Any], terms: Iterable[str], config: Mapping[str, Any],
+) -> dict[str, Any]:
+    from fitcv.candidate import infer_role_family
+    from fitcv.semantic_snapshot import compile_semantic_policy, resolve_semantic_value
+
+    policy = config.get("semantic_policy")
+    if not isinstance(policy, Mapping):
+        policy = compile_semantic_policy(config)
+    preferences = profile.get("search_preferences") or {}
+    def role(value: object) -> str:
+        return _norm(resolve_semantic_value(value, "role_family", policy))
+    target_role = str(preferences.get("target_role") or "")
+    target_families = {role(value) for value in preferences.get("role_families") or [] if value}
+    if target_role:
+        target_families.add(role(infer_role_family(target_role, config=dict(config))))
+    target_families.discard("")
+    related_families = set()
+    neighbors = (config.get("role_taxonomy") or {}).get("role_family_neighbors") or {}
+    for family, values in neighbors.items():
+        canonical = role(family)
+        resolved = {role(value) for value in values} if isinstance(values, (list, tuple)) else set()
+        if canonical in target_families:
+            related_families.update(resolved)
+        elif resolved & target_families:
+            related_families.add(canonical)
+    historical_families = {
+        role(value.get("name")) if isinstance(value, Mapping) else role(value)
+        for value in profile.get("role_families") or []
+        if not isinstance(value, Mapping) or str(value.get("support_status") or "supported") == "supported"
+    }
+    concrete_terms = {str(value).strip().casefold() for value in terms if str(value).strip()}
+    supported = {resolve_semantic_value(value, "skill", policy) for value in concrete_terms}
+    aliases = dict((policy.get("maps") or {}).get("skill") or {})
+    lexical_terms = concrete_terms | supported | {str(alias) for alias, target in aliases.items() if target in supported}
+    # Title words appearing in several independent profile skills or the
+    # declared role preferences provide a weak relevance signal, never proof.
+    tokens = Counter(token for value in concrete_terms for token in set(re.findall(r"[^\W_]+", value)))
+    target_tokens = set(re.findall(r"[^\W_]+", " ".join([target_role, *sorted(target_families)]).casefold()))
+    stop = {"and", "the", "for", "with", "from", "und", "der", "die", "das", "microsoft", "google", "skills", "work", "working"}
+    title_tokens = {word for word, count in tokens.items() if count >= 2} | target_tokens
+    title_tokens = {word for word in title_tokens if (len(word) >= 3 or word in {"ai", "ml", "bi", "ki"}) and word not in stop}
+    return {
+        "policy": policy, "role": role, "target_families": target_families,
+        "related_families": related_families, "historical_families": historical_families,
+        "pattern": _raw_profile_pattern(lexical_terms, limit=512), "title_tokens": title_tokens,
+        "config": dict(config),
+    }
+
+
+def _shortlist_fallback_signals(row: Mapping[str, Any], context: Mapping[str, Any], raw_description: str | None) -> dict[str, Any]:
+    from fitcv.candidate import infer_role_family
+    from fitcv.semantic_snapshot import resolve_semantic_value
+
+    title = str(row.get("title") or row.get("job_title") or "")
+    explicit = row.get("job_family") or row.get("role_family")
+    family = context["role"](explicit or infer_role_family(title, config=context["config"]))
+    # Prefer the declared family, but retain an independently inferred title
+    # family (e.g. "business analytics") when enrichment used a custom label.
+    title_family = context["role"](infer_role_family(title, config=context["config"]))
+    inferred_family = context["role"](infer_role_family(str(explicit or "").replace("_", " "), config=context["config"]))
+    families = {family, title_family, inferred_family} - {""}
+    role_fit = 1.0 if families & context["target_families"] else (
+        0.75 if families & context["related_families"] else 0.55 if families & context["historical_families"] else 0.0
+    )
+    title_hits = sorted(set(re.findall(r"[^\W_]+", title.casefold())) & context["title_tokens"])
+    family_hits = sorted(set(re.findall(r"[^\W_]+", family)) & context["title_tokens"])
+    pattern = context["pattern"]
+    def lexical_matches(value: str) -> set[str]:
+        if pattern is None:
+            return set()
+        return {resolve_semantic_value(" ".join(match.group().split()), "skill", context["policy"]) for match in pattern.finditer(value.casefold())}
+    coverage = row.get("coverage") or row.get("coverage_summary") or {}
+    core = [state for state in coverage.get("states") or [] if isinstance(state, Mapping) and not state.get("compound_child") and state.get("category") in {"required", "duties"}]
+    scope_hits = lexical_matches(" ".join(str(state.get("source_wording") or "") for state in core))
+    raw_hits = lexical_matches(str(raw_description or row.get("raw_description") or row.get("description") or row.get("description_cleaned") or "")[:_RAW_JD_CHAR_LIMIT])
+    positive = sum(1.0 if state.get("state") == "S" else 0.5 if state.get("state") == "P" else 0.0 for state in core)
+    preferred = coverage.get("preferred") or {}
+    preferred_positive = min(1.0, (int(preferred.get("supported") or 0) + 0.5 * int(preferred.get("partial") or 0)) / 3)
+    # An enriched compound family (e.g. business_analytics) may be a useful
+    # adjacent role even without a configured alias. Require corroboration by
+    # title AND candidate skills, not merely a generic shared family word.
+    if not role_fit and (scope_hits or raw_hits):
+        title_words = set(re.findall(r"[^\W_]+", title.casefold()))
+        if any(
+            family.endswith("_" + target) and set(target.split("_")) <= title_words
+            for target in context["target_families"]
+        ):
+            role_fit = 0.65
+    # Raw overlap is deliberately weaker than role/title fit, scoped overlaps
+    # and verified positive evidence. Unknown states are not negative evidence.
+    # Non-descriptive postings (e.g. open-ended internship titles) can still
+    # have a meaningful enriched family. Require more than a generic single word.
+    family_signal = 0.8 if len(family_hits) >= 2 else 0.0
+    title_signal = max(min(1.0, len(title_hits) / 3), family_signal)
+    role_or_title = max(role_fit, 0.7 * title_signal)
+    score = (
+        0.40 * role_or_title + 0.12 * title_signal
+        + 0.20 * min(1.0, len(scope_hits) / 4)
+        + 0.10 * min(1.0, len(raw_hits) / 6)
+        + 0.15 * min(1.0, positive / 4) + 0.03 * preferred_positive
+        - 0.15 * min(2, int(coverage.get("confirmed_critical_gaps") or 0))
+    )
+    return {
+        "score": round(score, 6), "role_fit": role_fit, "job_family": family, "title_family": title_family,
+        "title_terms": title_hits, "family_terms": family_hits, "inferred_family": inferred_family,
+        "scoped_matched_skills": sorted(scope_hits), "raw_matched_skills": sorted(raw_hits),
+        "observed_core_support_weight": positive,
+    }
+
+
+def _degraded_shortlist_selection(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    semantic_fallback_count = 0
+    high_unknown_count = 0
+    for row in rows:
+        provenance = row.get("semantic_retrieval_provenance") or {}
+        if isinstance(provenance, Mapping) and provenance.get("requested_enabled") and (not provenance.get("enabled") or provenance.get("lexical_fallback_channels")):
+            semantic_fallback_count += 1
+        coverage = row.get("coverage") or row.get("coverage_summary") or {}
+        core_metrics = [coverage.get(category) or {} for category in ("required", "duties")]
+        total = sum(int(metric.get("total") or 0) for metric in core_metrics)
+        unknown = sum(int(metric.get("unknown") or 0) for metric in core_metrics)
+        if not total or unknown * 2 >= total:
+            high_unknown_count += 1
+    count = len(rows)
+    reasons = []
+    if count and semantic_fallback_count * 2 >= count:
+        reasons.append("semantic_retrieval_degraded")
+    if count and high_unknown_count * 2 >= count:
+        reasons.append("majority_core_coverage_unresolved")
+    return {"enabled": bool(reasons), "reasons": reasons, "semantic_fallback_jobs": semantic_fallback_count, "high_unknown_core_jobs": high_unknown_count, "evaluated_jobs": count}
 
 
 def _reserve_uncertain_slot(ordered: list[dict[str, Any]], ai_cutoff: int) -> dict[str, Any] | None:
@@ -1960,6 +2102,8 @@ def select_requirement_aware_jobs(
     capacity: int = ADMISSION_CAPACITY,
     ai_capacity: int | None = None,
     candidate_profile_terms: Iterable[str] = (),
+    candidate_profile: Mapping[str, Any] | None = None,
+    fallback_config: Mapping[str, Any] | None = None,
     raw_descriptions_by_url: Mapping[str, str] | None = None,
     reassess_fn: Callable[[dict[str, Any], list[dict[str, Any]], int], Any] | None = None,
     max_attempts: int = DEFAULT_MAX_ASSESSMENT_ATTEMPTS,
@@ -2005,7 +2149,13 @@ def select_requirement_aware_jobs(
             separators=(",", ":"),
         ).encode("utf-8")
     ).hexdigest()
-    profile_pattern = _raw_profile_pattern(candidate_profile_terms)
+    profile_terms = list(candidate_profile_terms)
+    profile_pattern = _raw_profile_pattern(profile_terms)
+    degradation = _degraded_shortlist_selection(eligible_rows)
+    use_fallback = degradation["enabled"] and candidate_profile is not None
+    degradation["fallback_used"] = use_fallback
+    fallback_context = (_shortlist_fallback_context(candidate_profile, profile_terms, fallback_config or {})
+                        if use_fallback and candidate_profile is not None else {})
     fronts = build_pareto_fronts(eligible_rows)
     with_front: list[dict[str, Any]] = []
     for front_number, front in enumerate(fronts, start=1):
@@ -2013,17 +2163,26 @@ def select_requirement_aware_jobs(
             tier_index, tier_label = _support_tier(row)
             row["pareto_front"] = front_number
             row["support_tier"] = tier_label
+            row["objective_credential_review"] = _has_objective_credential_review(row)
             raw_url = str(row.get("source_job_url") or row.get("job_url") or "").strip()
             _stamp_extraction_confidence(row, profile_pattern, (raw_descriptions_by_url or {}).get(raw_url))
             uncertain = row["shortlist_extraction_confidence"] == "uncertain"
             # Retain exact coverage/fit diagnostics while protecting clean
             # positive evidence from an apparently perfect incomplete extract.
-            row["_admission_order"] = (max(tier_index, int(uncertain)), uncertain)
+            if use_fallback:
+                signals = _shortlist_fallback_signals(row, fallback_context, (raw_descriptions_by_url or {}).get(raw_url))
+                row["shortlist_fallback_signals"] = signals
+                # Explicit reviewed negatives still rank below unresolved rows;
+                # uncertainty alone must never demote a relevant uncertain job
+                # behind irrelevant jobs whose extraction merely looked clean.
+                row["_admission_order"] = (tier_index == 2, -signals["score"], tier_index, uncertain)
+            else:
+                row["_admission_order"] = (max(tier_index, int(uncertain)), uncertain)
             with_front.append(row)
 
     ordered_eligible = sorted(with_front, key=lambda row: (*row.pop("_admission_order"), *_sort_key(row)))
     effective_ai_capacity = max(0, min(capacity, capacity if ai_capacity is None else ai_capacity))
-    rescued = _reserve_uncertain_slot(ordered_eligible, effective_ai_capacity)
+    rescued = None if use_fallback else _reserve_uncertain_slot(ordered_eligible, effective_ai_capacity)
     admitted = ordered_eligible[:capacity]
     admitted_ids = {id(row) for row in admitted}
     for rank, row in enumerate(ordered_eligible, start=1):
@@ -2031,7 +2190,7 @@ def select_requirement_aware_jobs(
         row["admitted"] = id(row) in admitted_ids
         row["admission_reason"] = (
             "uncertain_raw_profile_match_reserve" if row is rescued else
-            "within_core_coverage_cutoff" if row["admitted"] else None
+            ("within_degraded_relevance_cutoff" if use_fallback else "within_core_coverage_cutoff") if row["admitted"] else None
         )
         row["exclusion_reason"] = None if row["admitted"] else "capacity_exceeded"
 
@@ -2067,6 +2226,7 @@ def select_requirement_aware_jobs(
             for key in (
                 "canonical_job_identity", "job_url", "admitted", "admission_rank", "pareto_front", "support_tier",
                 "admission_reason", "exclusion_reason", "shortlist_extraction_confidence", "shortlist_uncertainty_reasons",
+                "shortlist_fallback_signals", "objective_credential_review",
             )
         }
         for row in ordered
@@ -2077,6 +2237,7 @@ def select_requirement_aware_jobs(
         "admission_capacity": capacity,
         "effective_ai_capacity": effective_ai_capacity,
         "uncertain_rescue_count": int(rescued is not None),
+        "degraded_selection": degradation,
         "rows": ordered,
         "admitted": admitted,
         "non_admitted": [row for row in ordered if not row["admitted"]],

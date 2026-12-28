@@ -1919,3 +1919,54 @@ def test_shortlist_does_not_carry_obsolete_source_excerpt_into_clean_assessment(
     _stamp_extraction_confidence(row, None, "Required qualifications:\n- Python")
     assert row["shortlist_extraction_confidence"] == "no_uncertainty_signal"
     assert "shortlist_unverified_source_clauses" not in row
+
+
+
+def test_degraded_profile_fallback_preserves_capacity_and_hard_conflicts():
+    coverage = build_coverage_summary([{"category":"duties", "state":"U", "source_wording":"Some unassessed task"}])
+    rows = [
+        {"job_url":"a-unrelated", "title":"Cashier", "coverage":coverage},
+        {"job_url":"z-target", "title":"Data analyst", "job_family":"analytics", "coverage":coverage, "enrich_reuse_status":"enrichment_fallback", "description":"Apply SQL and Python", "rule_filter_marks":[{"code":"objective_credential_review"}]},
+        {"job_url":"b-adjacent", "title":"Market analytics assistant", "coverage":coverage, "description":"Apply Python and SQL"},
+        {"job_url":"c-conflict", "title":"Data scientist", "job_family":"analytics", "coverage":coverage, "description":"Apply SQL and Python", "rejection_reasons":["objective_credential_conflict"]},
+    ]
+    kwargs = {"capacity":2, "candidate_profile_terms":["SQL","Python","market analytics"], "candidate_profile":{"search_preferences":{"role_families":["analytics"],"target_role":"data analyst"}}}
+    first = select_requirement_aware_jobs(rows, **kwargs)
+    second = select_requirement_aware_jobs(list(reversed(rows)), **kwargs)
+    expected = ["z-target", "b-adjacent"]
+    assert [row["job_url"] for row in first["admitted"]] == expected
+    assert [row["job_url"] for row in second["admitted"]] == expected
+    assert first["decision_fingerprint"] == second["decision_fingerprint"]
+    assert first["degraded_selection"]["fallback_used"]
+    assert first["admitted"][0]["objective_credential_review"]
+    assert next(row for row in first["rows"] if row["job_url"]=="c-conflict")["exclusion_reason"] == "hard_screening_exclusion"
+    assert all(row["coverage"]["unknown_rate"] == 1.0 for row in first["admitted"])
+
+
+
+def test_degraded_selection_recovers_open_ended_internship_from_role_family_alias():
+    coverage = build_coverage_summary([{"category":"duties", "state":"U", "source_wording":"Own a project"}])
+    rows = [
+        {"job_url":"a-unrelated", "title":"Hotel service", "coverage":coverage},
+        {"job_url":"z-builder", "title":"Build your own internship", "job_family":"AI engineering", "coverage":coverage},
+    ]
+    result = select_requirement_aware_jobs(rows, capacity=1,
+        candidate_profile_terms=["machine learning", "agentic AI", "prompt engineering"],
+        candidate_profile={"search_preferences":{"role_families":["ml_engineering"]}},
+        fallback_config={"role_taxonomy":{"canonical_role_by_alias":{"ai engineer":"machine learning engineer"}, "role_family_by_role":{"machine learning engineer":"ml_engineering"}}},
+    )
+    assert result["admitted"][0]["job_url"] == "z-builder"
+    assert result["admitted"][0]["shortlist_fallback_signals"]["inferred_family"] == "ml_engineering"
+
+
+
+def test_compound_family_fallback_requires_title_and_skill_corroboration():
+    coverage = build_coverage_summary([{"category":"duties", "state":"U", "source_wording":"Some unassessed task"}])
+    rows = [
+        {"job_url":"lab", "title":"Laboratory analytics", "job_family":"laboratory_analytics", "description":"Operate lab instruments", "coverage":coverage},
+        {"job_url":"business", "title":"Business analytics", "job_family":"business_analytics", "description":"Use Python and SQL", "coverage":coverage},
+    ]
+    result=select_requirement_aware_jobs(rows, capacity=1, candidate_profile_terms=["SQL", "Python"], candidate_profile={"search_preferences":{"role_families":["analytics"]}})
+    assert result["admitted"][0]["job_url"] == "business"
+    assert result["admitted"][0]["shortlist_fallback_signals"]["role_fit"] == 0.65
+    assert result["non_admitted"][0]["shortlist_fallback_signals"]["role_fit"] == 0.0
