@@ -1562,7 +1562,7 @@ def build_settings_page_spec() -> dict[str, Any]:
                 {
                     "id": "ranking-weights",
                     "title": "Structured Factor Weights",
-                    "helper": "Structured-fit diagnostic/reserved values. These weights inform structured-fit diagnostics and do not affect the current holistic final score.",
+                    "helper": "Structured-fit diagnostic weights do not directly determine the final score. The active ranking policy separately applies a bounded adjustment for confirmed unmet required languages.",
                     "submit_kind": "group",
                     "submit_slug": "ranking-weights",
                     "read_only": True,
@@ -2203,7 +2203,7 @@ def pipeline_settings_projection(
                 {
                     "title": "Factor Weights",
                     "badge": "Read-only · Diagnostic / Reserved",
-                    "description": "Structured-fit diagnostic/reserved values. These weights inform structured-fit diagnostics and do not affect the current holistic final score.",
+                    "description": "Structured-fit diagnostic weights do not directly determine the final score. The active ranking policy separately applies a bounded adjustment for confirmed unmet required languages.",
                     "rows": [row(key, kind="readonly") for key in RANKING_GROUPS["ranking-weights"]],
                 },
                 {"title": "Fit Labels", "rows": [

@@ -1191,7 +1191,7 @@ def test_preference_fit_weights_group_has_three_keys() -> None:
 def test_ranking_weight_copy_matches_runtime_semantics():
     schema_by_key = {entry["key"]: entry for entry in SETTINGS_SCHEMA}
     assert "structured-fit diagnostic/reserved" in schema_by_key["ranking_policy.structured_factor_weights.title_relevance"]["description"].lower()
-    assert "does not affect the current holistic final score" in schema_by_key["ranking_policy.structured_factor_weights.title_relevance"]["description"].lower()
+    assert "does not directly determine the final score" in schema_by_key["ranking_policy.structured_factor_weights.title_relevance"]["description"].lower()
     assert schema_by_key["ranking_policy.structured_factor_weights.declared_preference_fit"]["label"] == (
         "Structured Weight: Declared Preference Fit"
     )

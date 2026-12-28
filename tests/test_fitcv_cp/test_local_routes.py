@@ -1061,7 +1061,7 @@ def test_settings_surfaces_move_shared_retrieval_and_enforce_readonly_factor_wei
     assert "declared_preference_component_weights" not in ranking
     assert "Factor Weights" in ranking
     assert "diagnostic" in ranking.lower()
-    assert "holistic final score" in ranking.lower()
+    assert "confirmed unmet required languages" in ranking.lower()
     assert 'data-manage-row="factor-weights"' not in ranking
     assert 'data-setting-key="ranking_policy.structured_factor_weights.must_have_match"' not in ranking
     assert 'data-setting-value="ranking_policy.structured_factor_weights.must_have_match"' in ranking
