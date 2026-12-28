@@ -7554,8 +7554,8 @@ def _encode_filter_json(value: Any) -> str:
 def _pipeline_run_to_json(run: PipelineRun) -> str:
     payload = dataclasses.asdict(run)
     payload["status"] = run.status.value
-    # Backward-compat alias for legacy artifact readers.
-    payload["stage_artifacts_json"] = run.stage_transition_artifacts_json
+    # Persist one canonical stage artifact. The deserializer still accepts the
+    # legacy stage_artifacts_json alias for historical rows.
     for field_name in (
         "created_at",
         "started_at",
@@ -10069,9 +10069,12 @@ def _apply_run_status_in_conn(
 
     compat_assignments: list[str] = []
     compat_params: list[Any] = []
+    canonical_stage_artifact_updated = False
     if status in {RunStatus.FAILED, RunStatus.CANCELLED}:
         raw_stage_artifacts = conn.execute(
-            "SELECT json_extract(compatibility_json, '$.stage_transition_artifacts_json') FROM pipeline_runs WHERE run_id=?",
+            """SELECT COALESCE(NULLIF(json_extract(compatibility_json, '$.stage_transition_artifacts_json'), ''),
+                               json_extract(compatibility_json, '$.stage_artifacts_json'))
+               FROM pipeline_runs WHERE run_id=?""",
             (run_id,),
         ).fetchone()[0]
         terminal_stage_artifacts = _terminalize_stage_transition_artifacts(raw_stage_artifacts, status)
@@ -10084,11 +10087,10 @@ def _apply_run_status_in_conn(
             [
                 "'$.stage_transition_artifacts_json'",
                 "?",
-                "'$.stage_artifacts_json'",
-                "?",
             ]
         )
-        compat_params.extend([terminal_stage_artifacts, terminal_stage_artifacts])
+        compat_params.append(terminal_stage_artifacts)
+        canonical_stage_artifact_updated = True
     if ranked_value is not None:
         compat_assignments.extend(["'$.ranked'", "?"])
         compat_params.append(ranked_value)
@@ -10154,8 +10156,7 @@ def _apply_run_status_in_conn(
         ])
         compat_params.append(field_value)
         if field_name == "stage_transition_artifacts_json":
-            compat_assignments.extend(["'$.stage_artifacts_json'", "?"])
-            compat_params.append(field_value)
+            canonical_stage_artifact_updated = True
 
     settings_used = compat_json_updates.get("settings_used_json")
     effective_settings = compat_json_updates.get("effective_settings_json")
@@ -10182,7 +10183,9 @@ def _apply_run_status_in_conn(
         extra_params.append(hashlib.sha256(str(effective_settings or "{}").encode("utf-8")).hexdigest())
 
     compat_sql = (
-        f", compatibility_json = json_set(compatibility_json, {', '.join(compat_assignments)})"
+        (f", compatibility_json = json_remove(json_set(compatibility_json, {', '.join(compat_assignments)}), '$.stage_artifacts_json')"
+         if canonical_stage_artifact_updated
+         else f", compatibility_json = json_set(compatibility_json, {', '.join(compat_assignments)})")
         if compat_assignments
         else ""
     )
@@ -12265,8 +12268,13 @@ def _bookmark_filter_sql(
     clauses: list[str] = []
     params: list[Any] = []
     if search.strip():
-        clauses.append("(j.title LIKE ? COLLATE NOCASE OR COALESCE(j.company, '') LIKE ? COLLATE NOCASE)")
-        params.extend([f"%{search.strip()}%", f"%{search.strip()}%"])
+        clauses.append(
+            "(j.title LIKE ? COLLATE NOCASE OR COALESCE(NULLIF(j.company, ''), "
+            "json_extract(j.source_snapshot_json, '$.company_name'), "
+            "json_extract(j.source_snapshot_json, '$.companyName'), '') LIKE ? COLLATE NOCASE "
+            "OR j.search_text_normalized LIKE ? COLLATE NOCASE)"
+        )
+        params.extend([f"%{search.strip()}%"] * 3)
     if stage:
         clauses.append(
             "EXISTS (SELECT 1 FROM run_job_stage_results sr WHERE sr.run_job_id = j.run_job_id AND sr.stage_id = ?)"
@@ -12836,14 +12844,11 @@ def _apply_run_compatibility_field_in_conn(
     job_result_revision_delta: int = 0,
 ) -> PersistenceResult:
     _validate_pipeline_runs_json_field_name(field_name)
-    assignments = [
-        f"compatibility_json = json_set(compatibility_json, '$.{field_name}', ?"
-        + (", '$.stage_artifacts_json', ?" if field_name == "stage_transition_artifacts_json" else "")
-        + ")"
-    ]
-    params: list[Any] = [value]
+    json_update = f"json_set(compatibility_json, '$.{field_name}', ?)"
     if field_name == "stage_transition_artifacts_json":
-        params.append(value)
+        json_update = f"json_remove({json_update}, '$.stage_artifacts_json')"
+    assignments = [f"compatibility_json = {json_update}"]
+    params: list[Any] = [value]
     if field_name == "settings_used_json":
         assignments.append("settings_used_json = ?")
         params.append(value)
@@ -13745,7 +13750,10 @@ def _project_run_job_skills(
 
 
 def _project_run_job_company(canonical: Mapping[str, Any], source_snapshot: Any) -> Any:
-    return canonical.get("company_name") or (source_snapshot.get("company_name") if isinstance(source_snapshot, dict) else None)
+    return canonical.get("company_name") or (
+        source_snapshot.get("company_name") or source_snapshot.get("companyName") or source_snapshot.get("company")
+        if isinstance(source_snapshot, dict) else None
+    )
 
 
 # Version two adds labelled enrichment evidence and company_name to search.
@@ -14321,6 +14329,14 @@ def _score_state_for_job(*payloads: Any) -> dict[str, Any]:
     return normalize_score_state(merged)
 
 
+def _ranking_score_state(job_results: Mapping[str, sqlite3.Row], *payloads: Any) -> dict[str, Any]:
+    ranking = job_results.get("ranking")
+    evidence = _json_dict(ranking["evidence_json"]) if ranking is not None else {}
+    if "ai_score" in evidence or "score_status" in evidence:
+        return normalize_score_state(evidence)
+    return _score_state_for_job(*payloads)
+
+
 def _positive_int_or_none(value: Any) -> int | None:
     if isinstance(value, bool) or value is None:
         return None
@@ -14332,18 +14348,31 @@ def _positive_int_or_none(value: Any) -> int | None:
 
 
 def _read_job_projection_compatibility(conn: sqlite3.Connection, run_id: str) -> dict[str, Any] | None:
-    """Load only the legacy export and ranking configuration inputs for job tables."""
+    """Project only the export ledger and scalar cutoff, not the full artifact/settings blobs."""
     row = conn.execute(
-        """SELECT
-               CASE WHEN json_type(compatibility_json, '$.results_export_json') = 'text'
-                    THEN json_extract(compatibility_json, '$.results_export_json') END AS results_export_json,
-               CASE WHEN json_type(compatibility_json, '$.stage_transition_artifacts_json') = 'text'
-                    THEN json_extract(compatibility_json, '$.stage_transition_artifacts_json') END AS stage_transition_artifacts_json,
-               CASE WHEN json_type(compatibility_json, '$.effective_settings_json') = 'text'
-                    THEN json_extract(compatibility_json, '$.effective_settings_json') END AS effective_settings_json,
-               CASE WHEN json_type(compatibility_json, '$.settings_used_json') = 'text'
-                    THEN json_extract(compatibility_json, '$.settings_used_json') END AS settings_used_json
-           FROM pipeline_runs WHERE run_id=?""",
+        """WITH payload AS MATERIALIZED (
+               SELECT json_extract(compatibility_json, '$.results_export_json') AS results_export_json,
+                      COALESCE(NULLIF(json_extract(compatibility_json, '$.stage_transition_artifacts_json'), ''),
+                               json_extract(compatibility_json, '$.stage_artifacts_json')) AS stage_artifacts,
+                      json_extract(compatibility_json, '$.effective_settings_json') AS effective_settings,
+                      json_extract(compatibility_json, '$.settings_used_json') AS settings_used
+               FROM pipeline_runs WHERE run_id=?
+           )
+           SELECT results_export_json,
+                  CASE WHEN json_valid(stage_artifacts) THEN
+                      COALESCE(json_extract(stage_artifacts, '$.artifacts.stages.ranking.output_counts.final_top_n'),
+                               json_extract(stage_artifacts, '$.stages.ranking.output_counts.final_top_n'))
+                  END AS stage_final_top_n,
+                  CASE WHEN json_valid(effective_settings) THEN
+                      COALESCE(json_extract(effective_settings, '$.pipeline.final_top_n'),
+                               json_extract(effective_settings, '$."pipeline.final_top_n"'))
+                  END AS effective_final_top_n,
+                  CASE WHEN json_valid(settings_used) THEN
+                      COALESCE(json_extract(settings_used, '$.pipeline.final_top_n'),
+                               json_extract(settings_used, '$.effective_settings.pipeline.final_top_n'),
+                               json_extract(settings_used, '$."pipeline.final_top_n"'))
+                  END AS settings_final_top_n
+           FROM payload""",
         (run_id,),
     ).fetchone()
     return dict(row) if row is not None else None
@@ -14351,6 +14380,10 @@ def _read_job_projection_compatibility(conn: sqlite3.Connection, run_id: str) ->
 
 def _resolve_configured_final_top_n(run_compatibility: dict[str, Any] | None) -> int:
     if isinstance(run_compatibility, dict):
+        for projected_key in ("stage_final_top_n", "effective_final_top_n", "settings_final_top_n"):
+            top_n = _positive_int_or_none(run_compatibility.get(projected_key))
+            if top_n is not None:
+                return top_n
         stage_artifacts = _decode_json_or_none(run_compatibility.get("stage_transition_artifacts_json"))
         if isinstance(stage_artifacts, dict):
             artifacts_root = stage_artifacts.get("artifacts") if isinstance(stage_artifacts.get("artifacts"), dict) else stage_artifacts
@@ -14419,6 +14452,27 @@ def _has_usable_manual_cv_inputs(
     return bool(has_title and has_requirements)
 
 
+def _ranking_stage_projection(
+    job_results: Mapping[str, sqlite3.Row], export_row: Mapping[str, Any] | Any,
+    fallback_evidence: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    ranking = job_results.get("ranking")
+    evidence = _json_dict(ranking["evidence_json"]) if ranking is not None else {}
+    export = export_row if isinstance(export_row, Mapping) else {}
+    scores = export.get("scores") if isinstance(export.get("scores"), Mapping) else {}
+    # The ranker's decision, not a later CV analysis, owns its label and score.
+    label = (evidence.get("ranking_fit_label") or scores.get("fit_label") or scores.get("baseline_fit_label")
+             or (fallback_evidence or {}).get("ranking_fit_label"))
+    ranking_score = evidence.get("ranking_score")
+    if ranking_score is None:
+        ranking_score = scores.get("final_score", scores.get("baseline_fit"))
+    result = {"ranking_fit_label": label, "ranking_score": ranking_score}
+    for key in ("ranking_score_reasoning", "ranking_key_risks", "required_language_gap_fraction", "language_penalty", "objective_credential_marks"):
+        if key in evidence:
+            result[key] = evidence[key]
+    return result
+
+
 def _extract_run_job_ranking_and_manual_state(
     *,
     job_row: sqlite3.Row,
@@ -14433,14 +14487,18 @@ def _extract_run_job_ranking_and_manual_state(
 ) -> dict[str, Any]:
     export = export_row if isinstance(export_row, Mapping) else {}
     export_scores = export.get("scores") if isinstance(export.get("scores"), Mapping) else {}
+    ranking_result = job_results.get("ranking")
+    ranking_evidence = _json_dict(ranking_result["evidence_json"]) if ranking_result is not None else {}
     baseline_rank = (
-        _positive_int_or_none(export_scores.get("baseline_rank"))
+        _positive_int_or_none(ranking_evidence.get("baseline_rank"))
+        or _positive_int_or_none(export_scores.get("baseline_rank"))
         or _positive_int_or_none(export.get("rank"))
         or _positive_int_or_none(canonical.get("baseline_rank"))
         or _positive_int_or_none(source_snapshot.get("baseline_rank") if isinstance(source_snapshot, Mapping) else None)
     )
     final_rank = (
-        _positive_int_or_none(export_scores.get("final_rank"))
+        _positive_int_or_none(ranking_evidence.get("final_rank"))
+        or _positive_int_or_none(export_scores.get("final_rank"))
         or _positive_int_or_none(export.get("rank"))
         or _positive_int_or_none(canonical.get("final_rank"))
         or _positive_int_or_none(source_snapshot.get("final_rank") if isinstance(source_snapshot, Mapping) else None)
@@ -14598,7 +14656,8 @@ def _filtered_run_job_rows(
             allow_legacy_url_fallback=True,
         )
         export_row = _identity_payload_for_job(export_by_identity, job_identity)
-        score_state = _score_state_for_job(
+        score_state = _ranking_score_state(
+            job_results,
             source_snapshot,
             canonical,
             export_row,
@@ -14696,6 +14755,7 @@ def _filtered_run_job_rows(
                 **skill_fields,
                 "ai_score": score_state["ai_score"],
                 "score_status": score_state["score_status"],
+                **_ranking_stage_projection(job_results, export_row, selected_evidence),
                 "baseline_rank": ranking_manual["baseline_rank"],
                 "final_rank": ranking_manual["final_rank"],
                 "final_top_n": ranking_manual["final_top_n"],
@@ -15485,11 +15545,15 @@ def _select_run_job_ids_sql(
         where_params.append(result_bucket)
 
     where_sql = " AND ".join(where_clauses)
-    order_sql = (
-        "j.title COLLATE NOCASE ASC, j.run_job_id ASC"
-        if sort == "title_asc"
-        else "(j.ai_score IS NULL) ASC, j.ai_score DESC, j.title_sort_key ASC, COALESCE(j.source_url, '') ASC, j.run_job_id ASC"
-    )
+    ranking_join_sql = ""
+    score_order = "(j.ai_score IS NULL) ASC, j.ai_score DESC, j.title_sort_key ASC, COALESCE(j.source_url, '') ASC, j.run_job_id ASC"
+    if sort == "score_desc" and stage in {None, "all", "ranking", "cv-analysis", "cv-generation"}:
+        # The ranking evidence is indexed by (run_job_id, stage_id), so no
+        # large compatibility blob is loaded just to order a page.
+        ranking_join_sql = "LEFT JOIN run_job_stage_results rr ON rr.run_job_id=j.run_job_id AND rr.stage_id='ranking'"
+        rank = "CASE WHEN json_type(rr.evidence_json, '$.final_rank')='integer' AND json_extract(rr.evidence_json, '$.final_rank') > 0 THEN json_extract(rr.evidence_json, '$.final_rank') END"
+        score_order = f"({rank} IS NULL) ASC, {rank} ASC, {score_order}"
+    order_sql = "j.title COLLATE NOCASE ASC, j.run_job_id ASC" if sort == "title_asc" else score_order
     try:
         if limit is None:
             rows = conn.execute(
@@ -15497,6 +15561,7 @@ def _select_run_job_ids_sql(
                     SELECT j.run_job_id
                     FROM run_jobs j
                     {stage_join_sql}
+                    {ranking_join_sql}
                     WHERE {where_sql}
                     ORDER BY {order_sql}""",
                 (*stage_params, *where_params),
@@ -15520,6 +15585,7 @@ def _select_run_job_ids_sql(
                 SELECT j.run_job_id
                 FROM run_jobs j
                 {stage_join_sql}
+                {ranking_join_sql}
                 WHERE {where_sql}
                 ORDER BY {order_sql}
                 LIMIT ? OFFSET ?""",
@@ -15637,7 +15703,7 @@ def _select_run_job_ids_legacy(
     )
     normalized_search = search.strip().casefold()
     selected_ids: list[str] = []
-    sort_fields: dict[str, tuple[float | None, str, str]] = {}
+    sort_fields: dict[str, tuple[int | None, float | None, str, str]] = {}
     totals = {"passed": 0, "rejected": 0, "skipped": 0}
     for job_row in jobs:
         run_job_id = str(job_row["run_job_id"])
@@ -15689,7 +15755,8 @@ def _select_run_job_ids_legacy(
             allow_legacy_url_fallback=True,
         )
         export_row = _identity_payload_for_job(export_by_identity, job_identity)
-        score_state = _score_state_for_job(
+        score_state = _ranking_score_state(
+            job_results,
             source_snapshot,
             canonical,
             export_row,
@@ -15742,7 +15809,12 @@ def _select_run_job_ids_legacy(
         if result_bucket not in {None, "all"} and selected_category != result_bucket:
             continue
         selected_ids.append(run_job_id)
+        ranked_stage = job_results.get("ranking")
+        rank = None
+        if ranked_stage is not None and stage in {None, "all", "ranking", "cv-analysis", "cv-generation"}:
+            rank = _positive_int_or_none(_json_dict(ranked_stage["evidence_json"]).get("final_rank"))
         sort_fields[run_job_id] = (
+            rank,
             score_state["ai_score"],
             str(job_fields.get("title") or "").casefold(),
             str(job_fields.get("source_url") or job_fields.get("job_url") or ""),
@@ -15751,9 +15823,12 @@ def _select_run_job_ids_legacy(
         selected_ids.sort(
             key=lambda job_id: (
                 sort_fields[job_id][0] is None,
-                -(sort_fields[job_id][0] or 0.0) if sort_fields[job_id][0] is not None else 0.0,
-                sort_fields[job_id][1],
+                sort_fields[job_id][0] or 0,
+                sort_fields[job_id][1] is None,
+                -(sort_fields[job_id][1] or 0.0) if sort_fields[job_id][1] is not None else 0.0,
                 sort_fields[job_id][2],
+                sort_fields[job_id][3],
+                job_id,
             )
         )
     totals["cv_outcomes"] = cv_outcomes
@@ -16014,7 +16089,8 @@ def _hydrate_run_job_ids(
             allow_legacy_url_fallback=True,
         )
         export_row = _identity_payload_for_job(export_by_identity, job_identity)
-        score_state = _score_state_for_job(
+        score_state = _ranking_score_state(
+            job_results,
             source_snapshot,
             canonical,
             export_row,
@@ -16055,6 +16131,7 @@ def _hydrate_run_job_ids(
             "source_snapshot": source_snapshot, **skill_fields,
             "ai_score": score_state["ai_score"],
             "score_status": score_state["score_status"],
+            **_ranking_stage_projection(job_results, export_row, selected_evidence),
             "baseline_rank": ranking_manual["baseline_rank"],
             "final_rank": ranking_manual["final_rank"],
             "final_top_n": ranking_manual["final_top_n"],
@@ -16066,7 +16143,6 @@ def _hydrate_run_job_ids(
             "reason_code": selected_result["reason_code"] if selected_result is not None else None,
             "evidence": selected_evidence, "result_bucket": selected_category,
             "recommendation": selected_evidence.get("recommendation"),
-            "ranking_fit_label": selected_evidence.get("ranking_fit_label"),
             "experience_evidence_summary": selected_evidence.get(
                 "experience_evidence_summary"
             ) or {},

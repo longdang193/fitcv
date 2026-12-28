@@ -220,6 +220,13 @@ export interface RunJobItem {
   final_artifact_evidence?: Record<string, unknown> | null;
   stage_summaries?: Array<{ stage_id: RunStageId; status: string }>;
   ai_score?: number | null;
+  ranking_score?: number | null;
+  ranking_fit_label?: string | null;
+  ranking_score_reasoning?: string | null;
+  ranking_key_risks?: string[];
+  language_penalty?: number | null;
+  required_language_gap_fraction?: number | null;
+  objective_credential_marks?: unknown[];
   score_status?: ScoreStatus | string | null;
   failure_code?: string | null;
   baseline_rank?: number | null;

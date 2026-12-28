@@ -380,6 +380,15 @@ describe("CV Stage Projection (CV Analysis + CV Generation -> CV Generation)", (
     });
   });
 
+  it("keeps adjusted final ranking order rather than re-sorting raw AI scores", () => {
+    const jobs = [
+      jobRow("a", { ai_score: 0.91, ranking_score: 0.81, final_rank: 2, title: "Alpha" }),
+      jobRow("b", { ai_score: 0.85, ranking_score: 0.85, final_rank: 1, title: "Beta" }),
+    ];
+    const page = buildMergedCvJobsPage(jobs, [], { page: 1, pageSize: 1, sort: "score_desc", resultBucket: "all" });
+    expect(page.response.data.map(j => j.run_job_id)).toEqual(["b"]);
+  });
+
   it("maps active+terminal coexistence and mixed review/failed to Partial and enforces mutually exclusive counters", () => {
     const jobs = [
       jobRow("j1", { status: "running", result_bucket: null }),

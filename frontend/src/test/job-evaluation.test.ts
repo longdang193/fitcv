@@ -41,6 +41,20 @@ describe("job evaluation slice and api", () => {
 
 
 
+  it("shows authoritative ranking fit, adjusted score and required-language risk separately", () => {
+    const markup = renderToStaticMarkup(React.createElement(PipelineOutcome, { item: {
+      result_bucket: "passed", status: "passed", final_rank: 2, ranking_fit_label: "stretch",
+      ai_score: 0.85, ranking_score: 0.75, language_penalty: 0.1,
+      ranking_key_risks: ["Very good German required", "Other risk"],
+    }}));
+    expect(markup).toContain("Rank #2");
+    expect(markup).toContain("Ranking fit: stretch");
+    expect(markup).toContain("Ranking score: 0.75");
+    expect(markup).toContain("AI: 0.85");
+    expect(markup).toContain("language −0.10");
+    expect(markup).toContain("Very good German required");
+  });
+
   it("sets and clears job bookmark via PUT/DELETE endpoints", async () => {
     const putSpy = vi.spyOn(apiClient, "put").mockResolvedValueOnce({
       data: {

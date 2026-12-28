@@ -532,8 +532,17 @@ export function buildMergedCvJobsPage(
       if (titleA !== titleB) return titleA.localeCompare(titleB);
       return String(a.run_job_id).localeCompare(String(b.run_job_id));
     }
-    const scoreA = typeof a.ai_score === "number" && Number.isFinite(a.ai_score) ? a.ai_score : null;
-    const scoreB = typeof b.ai_score === "number" && Number.isFinite(b.ai_score) ? b.ai_score : null;
+    // The ranker's final order may include confirmed language-fit penalties.
+    // Do not re-sort it by the raw holistic AI score when merging CV stages.
+    const rankA = typeof a.final_rank === "number" && a.final_rank > 0 ? a.final_rank : null;
+    const rankB = typeof b.final_rank === "number" && b.final_rank > 0 ? b.final_rank : null;
+    if (rankA !== null && rankB === null) return -1;
+    if (rankA === null && rankB !== null) return 1;
+    if (rankA !== null && rankB !== null && rankA !== rankB) return rankA - rankB;
+    const effectiveA = a.ranking_score ?? a.ai_score;
+    const effectiveB = b.ranking_score ?? b.ai_score;
+    const scoreA = typeof effectiveA === "number" && Number.isFinite(effectiveA) ? effectiveA : null;
+    const scoreB = typeof effectiveB === "number" && Number.isFinite(effectiveB) ? effectiveB : null;
     if (scoreA === null && scoreB !== null) return 1;
     if (scoreA !== null && scoreB === null) return -1;
     if (scoreA !== null && scoreB !== null && scoreA !== scoreB) return scoreB - scoreA;

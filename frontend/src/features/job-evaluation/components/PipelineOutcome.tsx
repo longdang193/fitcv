@@ -132,6 +132,11 @@ export const PipelineOutcome: React.FC<PipelineOutcomeProps> = ({
       ? ((item as any).baseline_rank as number)
       : null;
   const finalTopN = typeof (item as any).final_top_n === "number" ? ((item as any).final_top_n as number) : null;
+  const rankingLabel = item.ranking_fit_label || evidence.ranking_fit_label;
+  const adjustedScore = typeof item.ranking_score === "number" && Number.isFinite(item.ranking_score) ? item.ranking_score : null;
+  const rawScore = typeof item.ai_score === "number" && Number.isFinite(item.ai_score) ? item.ai_score : null;
+  const languagePenalty = typeof item.language_penalty === "number" && item.language_penalty > 0 ? item.language_penalty : null;
+  const risks = Array.isArray(item.ranking_key_risks) ? item.ranking_key_risks.filter((risk): risk is string => typeof risk === "string" && Boolean(risk.trim())) : [];
   const outsideTopN = Boolean((item as any).outside_final_top_n);
   const rankAndManualMeta = (
     <>
@@ -141,6 +146,15 @@ export const PipelineOutcome: React.FC<PipelineOutcomeProps> = ({
           {outsideTopN && finalTopN ? ` (outside Top ${finalTopN})` : ""}
         </span>
       )}
+      {rankingLabel && <span className="rank-context">Ranking fit: {rankingLabel}</span>}
+      {adjustedScore !== null && (
+        <span className="rank-context" title={typeof item.ranking_score_reasoning === "string" ? item.ranking_score_reasoning : undefined}>
+          Ranking score: {adjustedScore.toFixed(2)}
+          {rawScore !== null && rawScore !== adjustedScore ? ` (AI: ${rawScore.toFixed(2)})` : ""}
+          {languagePenalty !== null ? ` · language −${languagePenalty.toFixed(2)}` : ""}
+        </span>
+      )}
+      {risks.length > 0 && <span className="outcome-reason" title={risks.join("\n")}>Risk: {risks[0]}{risks.length > 1 ? ` (+${risks.length - 1} more)` : ""}</span>}
       {isManuallySelected && (
         <div className="manual-cv-audit" data-manual-selection="true">
           <StatusBadge status="info" label="Manually selected" />

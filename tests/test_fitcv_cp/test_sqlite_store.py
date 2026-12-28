@@ -5780,6 +5780,7 @@ def test_run_jobs_display_optional_evidence_without_promoting_requirements() -> 
     bookmark = sqlite_store.query_bookmarks(page_size=10)["items"][0]
     assert bookmark["skills"] == [] and bookmark["skills_display"] == ["AWS", "Azure"]
     assert bookmark["company"] == "Canonical Company"
+    assert sqlite_store.query_bookmarks(search="Canonical Company", page_size=10)["total"] == 1
     for query in ("azure", "canonical company"):
         assert [x["run_job_id"] for x in sqlite_store.query_run_jobs(run_id, search=query)["items"]] == [job_ids[0]]
         assert sqlite_store.resolve_job_selection(job_ids, scope="run_jobs", run_id=run_id, search=query)["matched_run_job_ids"] == [job_ids[0]]
@@ -10247,3 +10248,69 @@ def test_legacy_cv_review_identity_resolves_only_exact_run_job_version(monkeypat
         conn.execute("UPDATE run_jobs SET source_url=? WHERE run_job_id=?", ("https://example.test/a", second_id))
         conn.commit()
     assert sqlite_store.lookup_cv_debug_job_identities(run_id, [(job_id, "legacy-version")]) == {}
+
+
+
+def test_stage_artifact_has_single_canonical_copy_and_terminalizes_legacy_alias() -> None:
+    run = _make_run("run-single-stage-artifact")
+    artifact = json.dumps({"status": "running", "artifacts": {"stages": {"ranking": {"output_counts": {"final_top_n": 30}}}}, "padding": "x" * 10000})
+    run.stage_transition_artifacts_json = artifact
+    _insert_run(run)
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+        raw = json.loads(conn.execute("SELECT compatibility_json FROM pipeline_runs WHERE run_id=?", (run.run_id,)).fetchone()[0])
+        assert raw["stage_transition_artifacts_json"] == artifact
+        assert "stage_artifacts_json" not in raw
+        # A historical alias-only run remains readable and survives terminal update.
+        conn.execute("UPDATE pipeline_runs SET compatibility_json=json_set(json_remove(compatibility_json, '$.stage_transition_artifacts_json'), '$.stage_artifacts_json', ?) WHERE run_id=?", (artifact, run.run_id))
+        conn.commit()
+    assert sqlite_store.get_run(run.run_id).stage_transition_artifacts_json == artifact
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path()), read_only=True) as conn:
+        conn.row_factory = sqlite3.Row
+        projection = sqlite_store._read_job_projection_compatibility(conn, run.run_id)
+    assert sqlite_store._resolve_configured_final_top_n(projection) == 30
+    assert "stage_transition_artifacts_json" not in projection
+    sqlite_store.update_run_status(run.run_id, RunStatus.FAILED, error_message="fixture")
+    stored = json.loads(sqlite_store.get_run(run.run_id).stage_transition_artifacts_json)
+    assert stored["status"] == "failed" and stored["padding"] == "x" * 10000
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+        raw = json.loads(conn.execute("SELECT compatibility_json FROM pipeline_runs WHERE run_id=?", (run.run_id,)).fetchone()[0])
+        assert "stage_artifacts_json" not in raw
+    replacement = json.dumps({"artifacts": {"stages": {"ranking": {"output_counts": {"final_top_n": 15}}}}})
+    sqlite_store.update_run_stage_transition_artifacts(run.run_id, replacement)
+    assert sqlite_store.get_run(run.run_id).stage_transition_artifacts_json == replacement
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+        raw = json.loads(conn.execute("SELECT compatibility_json FROM pipeline_runs WHERE run_id=?", (run.run_id,)).fetchone()[0])
+        assert "stage_artifacts_json" not in raw
+
+
+@pytest.mark.parametrize("force_legacy", [False, True])
+def test_ranking_final_order_and_stage_owned_fit_projection(monkeypatch: pytest.MonkeyPatch, force_legacy: bool) -> None:
+    run = _make_run("run-ranked-language-order")
+    run.results_export_json = json.dumps({"results": [
+        {"job_url": "https://example.com/a", "scores": {"ai_score": 0.9, "score_status": "valid", "final_score": 0.8, "final_rank": 2}},
+        {"job_url": "https://example.com/b", "scores": {"ai_score": 0.85, "score_status": "valid", "final_score": 0.85, "final_rank": 1}},
+    ]})
+    bundle = sqlite_store.create_run_bundle(run, input_resource={"original_filename": "jobs.json"}, jobs=[
+        {"title": "Alpha", "job_url": "https://example.com/a", "company_name": "Verified Co"},
+        {"title": "Beta", "job_url": "https://example.com/b"},
+    ])
+    first, second = bundle["run_job_ids"]
+    with sqlite_store._sqlite_connection(Path(sqlite_store._local_sqlite_path())) as conn:
+        for job, rank, ai, score, penalty in ((first, 2, 0.9, 0.8, 0.1), (second, 1, 0.85, 0.85, 0.0)):
+            evidence = {"final_rank": rank, "baseline_rank": rank, "ai_score": ai, "ranking_score": score,
+                        "ranking_fit_label": "strong", "language_penalty": penalty, "ranking_key_risks": ["German proficiency"] if penalty else []}
+            conn.execute("INSERT INTO run_job_stage_results(run_job_id,stage_id,status,outcome_code,reason_code,evidence_json) VALUES(?, 'ranking','passed','ranked','ranked',?)", (job,json.dumps(evidence)))
+            conn.execute("UPDATE run_jobs SET current_stage_id='ranking' WHERE run_job_id=?", (job,))
+        # Simulate the old canonical company misprojection while preserving source evidence.
+        conn.execute("UPDATE run_jobs SET company=NULL WHERE run_job_id=?", (first,))
+        conn.commit()
+    if force_legacy:
+        monkeypatch.setattr(sqlite_store, "_run_jobs_projections_ready", lambda *_args, **_kwargs: False)
+    items = sqlite_store.query_run_jobs(run.run_id, stage="ranking", sort="score_desc", page_size=20)["items"]
+    assert [item["run_job_id"] for item in items] == [second, first]
+    assert items[1]["ranking_fit_label"] == "strong"
+    assert items[1]["ranking_score"] == 0.8 and items[1]["ai_score"] == 0.9
+    assert items[1]["ranking_key_risks"] == ["German proficiency"] and items[1]["language_penalty"] == 0.1
+    sqlite_store.set_bookmark(first)
+    bookmarks = sqlite_store.query_bookmarks(search="Verified Co", page_size=20)
+    assert bookmarks["total"] == 1 and bookmarks["items"][0]["run_job_id"] == first
