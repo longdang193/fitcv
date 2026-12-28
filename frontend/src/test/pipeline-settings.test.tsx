@@ -916,7 +916,8 @@ describe("Pipeline Settings Dialog & Feature Suite", () => {
       const factorGroup = ranking.groups.find((g) => g.title === "Factor Weights")!;
       expect(factorGroup.fields.every((f) => f.type === "readonly")).toBe(true);
       expect(factorGroup.description?.toLowerCase()).toContain("diagnostic");
-      expect(factorGroup.description?.toLowerCase()).toContain("holistic final score");
+      expect(factorGroup.description?.toLowerCase()).toContain("confirmed unmet required languages");
+      expect(factorGroup.description?.toLowerCase()).toContain("bounded adjustment");
 
       const markup = renderToStaticMarkup(
         React.createElement(PipelineSettingsDialog, {
