@@ -2647,9 +2647,9 @@ def test_structured_normalization_reduces_duplicate_languages_deterministically(
     assert result["language_requirements"] == [
         {
             "language": "German",
-            "expected_level": "b2",
+            "expected_level": "unspecified",
             "requirement_type": "preferred",
-            "extraction_status": "complete",
+            "extraction_status": "partial",
             "evidence": [
                 {"source_field": "description", "text": "German preferred"},
             ],

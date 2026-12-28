@@ -18,6 +18,7 @@ lifecycle:
 
 import hashlib
 import re
+from html.parser import HTMLParser
 from typing import Any, Mapping
 
 from fitcv.ingest import build_source_location, snake_case_keys
@@ -32,14 +33,68 @@ def normalize_whitespace(text: str) -> str:
     return _WHITESPACE_RE.sub(" ", text).strip()
 
 
+class _DescriptionHTMLParser(HTMLParser):
+    """Preserve actual paragraph/list boundaries without inserting inline spaces."""
+
+    _BLOCK_TAGS = frozenset({"br", "p", "div", "li", "ul", "ol", "h1", "h2", "h3", "h4", "h5", "h6", "section", "article", "tr", "td", "th", "blockquote", "pre", "hr"})
+    _SKIP_TAGS = frozenset({"script", "style", "template", "head"})
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self._skipped: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in self._SKIP_TAGS:
+            self._skipped.append(tag)
+        elif not self._skipped and tag in self._BLOCK_TAGS:
+            self.parts.append("\n")
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+        self.handle_endtag(tag)
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._skipped:
+            if self._skipped[-1] == tag:
+                self._skipped.pop()
+        elif tag in self._BLOCK_TAGS:
+            self.parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if not self._skipped:
+            self.parts.append(data)
+
+    def text(self) -> str:
+        return "\n".join(text for line in "".join(self.parts).splitlines() if (text := normalize_whitespace(line)))
+
+
+def _nonspace_text(text: str) -> str:
+    return _WHITESPACE_RE.sub("", text)
+
+
 def get_enrichment_source_description(job: Mapping[str, Any]) -> str:
-    """Use original scraper layout only when its text matches the normalized description."""
+    """Prefer source layout when it preserves the same non-whitespace text.
+
+    Scraped LinkedIn plain text sometimes joins bullet/heading boundaries. Use
+    the accompanying HTML only if its visible text agrees character-for-character
+    (ignoring whitespace) with the plain description. Never add HTML-only facts.
+    """
     description = job.get("description")
     if not isinstance(description, str):
         return str(description or "")
     original = job.get("_enrichment_source_description")
     if isinstance(original, str) and normalize_whitespace(original) == normalize_whitespace(description):
-        return original
+        # Original plain text, or a previously known layout with unchanged tokens.
+        description = original
+    html = job.get("descriptionHtml") or job.get("description_html")
+    if isinstance(html, str) and html and description:
+        parser = _DescriptionHTMLParser()
+        parser.feed(html)
+        parser.close()
+        visible = parser.text()
+        if visible and _nonspace_text(visible) == _nonspace_text(description):
+            return visible
     return description
 
 
@@ -334,7 +389,7 @@ def normalize_job(job: dict[str, Any]) -> dict[str, Any]:
     if "description" in result:
         extracted_description = result["description"]
         original = get_enrichment_source_description({
-            "description": extracted_description,
+            **result,
             "_enrichment_source_description": job.get("_enrichment_source_description"),
         })
         result["description"] = normalize_whitespace(str(result["description"]))

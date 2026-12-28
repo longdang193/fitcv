@@ -22,9 +22,30 @@ FIELD DEFINITIONS:
   Only emit concrete technical skills, tools, technologies, methods, frameworks, platforms, libraries, or technical competencies.
   Do not collapse specific concepts into broad umbrella canonicals. For example, do not map prompt engineering or vector databases to genai.
   One raw phrase may produce multiple entities when it clearly contains multiple distinct skills.
+- required_skills and preferred_skills: distinguish technical competence from
+  qualifications. Never copy language proficiency, a university enrollment, a
+  role label such as "Students", or a bare fragment into either skills list.
+  Scope requirements locally: e.g. "Excel or Google Sheets; Python or SQL is
+  advantageous" is a required Excel/Sheets alternative and an optional Python/SQL
+  alternative, not four mandatory skills or a second preferred copy of Excel.
+  An optional experience criterion with example industries/employers ("ideally
+  experience in a dynamic environment, e.g. consulting, banking or startups")
+  is ONE preference; preserve the complete criterion, not standalone skills.
+- language_requirements: use the English name of the language (German, English,
+  Spanish, etc.), keep required versus preferred wording and copy the exact quote.
+  Emit a CEFR expected_level only when the source explicitly states that level;
+  use unspecified for qualitative wording such as fluent, very good or confident,
+  and record qualitative_level without guessing a CEFR equivalent. If languages
+  are alternatives ("Deutsch und/oder Spanisch"), retain the same full OR quote
+  for each alternative. School marks in a language subject are not a spoken or
+  written language requirement unless the description says so separately.
 - qualifications, education, certifications, and employment_constraints: emit only
   mandatory facts explicitly stated in the description; keep them separate from
   technical skills.
+  Include explicit enrollment/placement prerequisites, maximum and minimum
+  experience, compulsory school/student internship conditions, and start/duration
+  requirements when stated. Keep an OR alternative as one choice, not independent
+  hard gates (e.g. "current student or relevant interest").
 - mandatory_clauses: emit one record for every mandatory fact, including required
   skills, qualifications, education, certifications, language requirements, and
   employment constraints. Copy a short exact source_text quote; never invent a

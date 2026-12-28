@@ -61,6 +61,14 @@ from fitcv.llm_runtime import (
     project_llm_runtime_evidence,
 )
 from fitcv.normalize import get_enrichment_source_description
+from fitcv.language_requirements import (
+    canonical_language_name,
+    explicit_language_level,
+    is_language_skill_fragment,
+    language_alternative_group,
+    qualitative_language_level,
+    school_subject_evidence_only,
+)
 from fitcv.runtime_routing import LlmRouting, resolve_llm_routing
 from fitcv.pipeline_stages.common import extract_job_url, job_identity_index_keys
 from fitcv.prompts import get_prompt_definition, render_prompt
@@ -510,7 +518,7 @@ def _is_allowed_skill_entity(raw_text: str, canonical: str) -> bool:
     canonical_lower = canonical.strip().lower()
     if not raw_lower or not canonical_lower:
         return False
-    if canonical_lower in _LANGUAGE_CANONICALS:
+    if canonical_language_name(canonical_lower).casefold() in _LANGUAGE_CANONICALS:
         return False
     if canonical_lower in _NON_SKILL_CANONICAL_EXACT:
         return False
@@ -932,6 +940,68 @@ def _text_fact_list(value: Any) -> list[str]:
     return [item.strip() for item in value if isinstance(item, str) and item.strip()] if isinstance(value, list) else []
 
 
+_METADATA_ROLE_WORDS = frozenset({"student", "students", "studierende", "studierender", "studierendes", "werkstudent", "werkstudenten", "intern", "interns", "praktikant", "praktikanten"})
+_SKILL_CONFIDENCE_PREFIX = re.compile(r"^(?:confident(?:\s+use)?\s+(?:in|of|with)|proficie[nc]\w*\s+in|sicherer\s+umgang\s+mit|gute\s+kenntnisse\s+(?:in|mit))\s+", re.I)
+_SKILL_OPTIONAL_SUFFIX = re.compile(r"\s+(?:skills?\s+(?:are|is)\s+(?:advantageous|preferred|a\s+plus)|kenntnisse\s+(?:sind\s+)?(?:von\s+vorteil|wünschenswert)|von\s+vorteil|wünschenswert|is\s+a\s+plus)$", re.I)
+_EXPERIENCE_ENVIRONMENT = re.compile(r"\b(?:dynamisch\w*\s+umfeld|dynamic\s+environment|beruflich\w*\s+umfeld|business\s+environment)\b", re.I)
+
+
+def _technical_skill_key(value: str, config: dict | None) -> str:
+    text = _SKILL_CONFIDENCE_PREFIX.sub("", value.strip())
+    text = _SKILL_OPTIONAL_SUFFIX.sub("", text)
+    return _canonicalize_text_item("required_skills", text, config)
+
+
+def _collapse_optional_experience_examples(values: list[str], description: str) -> list[str]:
+    """Keep a single optional experience criterion, not four example industries."""
+    result = list(values)
+    for match in _DESCRIPTION_EXAMPLE_LIST_RE.finditer(description):
+        # A domain example list is not a technical skill list. Restrict this
+        # repair to explicit optional experience in an environment and require
+        # the listed raw skills to correspond to actual examples.
+        prefix = description[max(0, match.start() - 260):match.start()]
+        prefix = re.split(r"[.!?;\n]", prefix)[-1].strip()
+        if not (_OPTIONAL_SKILL_RE.search(prefix) and _EXPERIENCE_ENVIRONMENT.search(prefix)
+                and re.search(r"\b(?:erfahrung\w*|experience)\b", prefix, re.I)):
+            continue
+        examples = {comparison_key(part) for part in re.split(r",|\s+(?:or|oder)\s+", match.group(1)) if part.strip()}
+        matched = [item for item in result if comparison_key(item) in examples]
+        if len(matched) >= 2:
+            result = [item for item in result if item not in matched]
+            result.append(f"{prefix} {match.group(0)}")
+    return _dedupe_text_values(result)
+
+
+def _clean_skill_values(
+    required: list[str], preferred: list[str], language_requirements: list[dict[str, Any]],
+    required_entities: list[Any], config: dict | None, *, source_description: str = "",
+) -> tuple[list[str], list[str]]:
+    def eligible(value: str) -> bool:
+        return comparison_key(value) not in _METADATA_ROLE_WORDS and not is_language_skill_fragment(value, language_requirements)
+
+    required = [value for value in required if eligible(value)]
+    preferred = [value for value in preferred if eligible(value)]
+    required_keys = {_technical_skill_key(value, config) for value in required}
+    # Model-extracted entities retain exact sub-concepts of required phrases
+    # such as Excel OR Google Sheets. They must not count again as preferred.
+    for entity in required_entities:
+        if isinstance(entity, Mapping) and eligible(str(entity.get("raw_text") or "")):
+            for key in (entity.get("raw_text"), entity.get("canonical")):
+                if isinstance(key, str) and key.strip() and any(
+                    re.search(rf"(?<!\w){re.escape(comparison_key(key))}(?!\w)", comparison_key(item)) or
+                    _technical_skill_key(key, config) == _technical_skill_key(item, config)
+                    for item in required
+                ):
+                    required_keys.add(_technical_skill_key(key, config))
+    preferred = _collapse_optional_experience_examples(preferred, source_description)
+    # Preserve the shorter, already-present concept when its optional-scope
+    # suffix duplicates another preferred value, e.g. SQL / SQL skills are advantageous.
+    preferred_keys = {_technical_skill_key(value, config) for value in preferred if not _SKILL_OPTIONAL_SUFFIX.search(value)}
+    preferred = [value for value in preferred if _technical_skill_key(value, config) not in required_keys
+                 and not (_SKILL_OPTIONAL_SUFFIX.search(value) and _technical_skill_key(value, config) in preferred_keys)]
+    return _dedupe_text_values(required), _dedupe_text_values(preferred)
+
+
 def _repair_required_skill_signal(
     row: dict[str, Any], config: dict | None, *, source_description: str = "",
 ) -> dict[str, Any]:
@@ -947,11 +1017,25 @@ def _repair_required_skill_signal(
         *explicit,
     ])
     required_keys = set(_build_canonical_list(required, "required_skills", config))
+    def new_hint(item: str) -> bool:
+        if _canonicalize_text_item("required_skills", item, config) in required_keys:
+            return False
+        key = comparison_key(_SKILL_OPTIONAL_SUFFIX.sub("", item))
+        # Avoid appending fragments of an already retained complete preference
+        # (restored HTML boundaries may expose more candidate hint fragments).
+        return bool(key) and not any(re.search(rf"(?<!\w){re.escape(key)}(?!\w)", comparison_key(existing))
+                                     for existing in original_preferred)
+
     preferred = _dedupe_text_values([
         *original_preferred,
         *demoted,
-        *[item for item in hints if _canonicalize_text_item("required_skills", item, config) not in required_keys],
+        *[item for item in hints if new_hint(item)],
     ])
+    language_requirements = repaired.get("language_requirements") or []
+    required, preferred = _clean_skill_values(
+        required, preferred, language_requirements, repaired.get("required_skill_entities") or [], config,
+        source_description=source_description,
+    )
     for field, entity_field, values, previous in (
         ("required_skills", "required_skill_entities", required, original_required),
         ("preferred_skills", "preferred_skill_entities", preferred, original_preferred),
@@ -960,7 +1044,10 @@ def _repair_required_skill_signal(
         entities = repaired.get(entity_field)
         entities = list(entities) if isinstance(entities, list) else []
         if values != previous or (values and not entities):
-            entities = _build_skill_entities(values, field, config)
+            entities = [entity for entity in entities if isinstance(entity, Mapping)
+                        and any(comparison_key(entity.get("raw_text", "")) in comparison_key(value) for value in values)
+                        and not is_language_skill_fragment(str(entity.get("raw_text") or ""), language_requirements)]
+            entities = _build_skill_entities(values, field, config, raw_entities=entities)
         canonical = _text_fact_list(repaired.get(canonical_field))
         if values != previous:
             canonical = _dedupe_canonical_values(_build_canonical_list(values, field, config))
@@ -968,7 +1055,19 @@ def _repair_required_skill_signal(
             canonical = _canonical_from_entities(_normalise_skill_entities(entities, config=config))
             if not canonical and values:
                 canonical = _dedupe_canonical_values(_build_canonical_list(values, field, config))
+        entities = [entity for entity in entities if isinstance(entity, Mapping)
+                    and not is_language_skill_fragment(str(entity.get("raw_text") or ""), language_requirements)
+                    and comparison_key(entity.get("raw_text", "")) not in _METADATA_ROLE_WORDS]
         repaired.update({field: values, entity_field: entities, canonical_field: canonical})
+    surviving_values = [*repaired["required_skills"], *repaired["preferred_skills"]]
+    surviving_entities = [*repaired.get("required_skill_entities", []), *repaired.get("preferred_skill_entities", [])]
+    surviving_aliases = {comparison_key(value) for value in surviving_values}
+    surviving_aliases.update(comparison_key(entity.get("raw_text", "")) for entity in surviving_entities)
+    existing_suggestions = [suggestion for suggestion in repaired.get("mapping_suggestions") or []
+                            if isinstance(suggestion, Mapping) and comparison_key(suggestion.get("alias", "")) in surviving_aliases]
+    built = _build_mapping_suggestions(entities=surviving_entities)
+    known_pairs = {(item.get("alias"), item.get("canonical")) for item in existing_suggestions}
+    repaired["mapping_suggestions"] = [*existing_suggestions, *(item for item in built if (item.get("alias"), item.get("canonical")) not in known_pairs)]
     return repaired
 
 
@@ -1136,6 +1235,7 @@ class ActualLocationOutput(_BaseModel):
 class LanguageRequirementOutput(_BaseModel):
     language: str | None = None
     expected_level: str | None = None
+    qualitative_level: str | None = None
     requirement_type: str | None = None
     evidence: list[ExtractionEvidenceOutput] = _Field(default_factory=list)
 
@@ -1263,13 +1363,27 @@ def _canonical_language_requirements(value: Any) -> list[dict[str, Any]]:
         language = _fact_text(item.get("language"))
         if language is None:
             continue
+        language = canonical_language_name(language)
         language_key = comparison_key(language)
+        evidence = _canonical_evidence(item.get("evidence"))
+        if school_subject_evidence_only(evidence):
+            continue
         requirement_type_raw = comparison_key(item.get("requirement_type", "unspecified"))
         expected_level_raw = comparison_key(item.get("expected_level", "unspecified"))
         is_valid_type = requirement_type_raw in _LANGUAGE_REQUIREMENT_RANK
         is_valid_level = expected_level_raw in _LANGUAGE_LEVEL_RANK
         requirement_type = requirement_type_raw if is_valid_type else "unspecified"
         expected_level = expected_level_raw if is_valid_level else "unspecified"
+        qualitative = qualitative_language_level(evidence, language)
+        # Do not silently convert qualitative proficiency into an exact CEFR
+        # threshold on the model's authority alone. The evaluator can treat
+        # the source wording conservatively without fabricating a level.
+        if expected_level not in {"unspecified", "native"} and not explicit_language_level(evidence, language, expected_level):
+            expected_level = "unspecified"
+            is_valid_level = is_valid_level and qualitative != "unspecified"
+        if expected_level == "native" and qualitative != "native":
+            expected_level = "unspecified"
+            is_valid_level = False
         group = grouped.setdefault(
             (language_key, requirement_type),
             {
@@ -1286,8 +1400,8 @@ def _canonical_language_requirements(value: Any) -> list[dict[str, Any]]:
             group["requirement_type"] = requirement_type
         if _LANGUAGE_LEVEL_RANK[expected_level] > _LANGUAGE_LEVEL_RANK[group["expected_level"]]:
             group["expected_level"] = expected_level
-        group["invalid"] = bool(group["invalid"] or not is_valid_type or not is_valid_level)
-        group["evidence"].extend(_canonical_evidence(item.get("evidence")))
+        group["invalid"] = bool(group["invalid"] or not is_valid_type or not is_valid_level or item.get("extraction_status") == "partial")
+        group["evidence"].extend(evidence)
 
     canonical: list[dict[str, Any]] = []
     for language_key, requirement_type in sorted(grouped, key=lambda item: (item[0], item[1])):
@@ -1296,16 +1410,23 @@ def _canonical_language_requirements(value: Any) -> list[dict[str, Any]]:
             (item["source_field"], item["text"]): item
             for item in group["evidence"]
         }
+        unique_evidence = [evidence_by_key[key] for key in sorted(evidence_by_key)]
+        qualitative = qualitative_language_level(unique_evidence, group["language"])
         canonical.append(
             {
                 "language": group["language"],
                 "expected_level": group["expected_level"],
                 "requirement_type": group["requirement_type"],
                 "extraction_status": "partial" if group["invalid"] else "complete",
-                "evidence": [evidence_by_key[key] for key in sorted(evidence_by_key)],
+                "evidence": unique_evidence,
+                **({"qualitative_level": qualitative} if qualitative != "unspecified" else {}),
                 "extraction_version": LANGUAGE_REQUIREMENT_EXTRACTION_VERSION,
             }
         )
+    for indices in language_alternative_group(canonical):
+        identifier = hashlib.sha256("\0".join(canonical[index]["language"] for index in indices).encode("utf-8")).hexdigest()[:16]
+        for index in indices:
+            canonical[index]["alternative_group_id"] = identifier
     return canonical
 
 
@@ -1313,21 +1434,8 @@ def _remove_language_requirements_from_skills(
     values: list[str],
     language_requirements: list[dict[str, Any]],
 ) -> list[str]:
-    language_keys = {
-        comparison_key(requirement.get("language", ""))
-        for requirement in language_requirements
-        if comparison_key(requirement.get("language", ""))
-    }
-    filtered: list[str] = []
-    for value in values:
-        value_key = comparison_key(value)
-        if any(
-            value_key == language_key or value_key.startswith(f"{language_key} ")
-            for language_key in language_keys
-        ):
-            continue
-        filtered.append(value)
-    return filtered
+    return [value for value in values if not is_language_skill_fragment(value, language_requirements)]
+
 
 class EnrichmentOutput(_BaseModel):
     """Structured extraction output normalized into stage-owned field semantics."""
@@ -1435,7 +1543,22 @@ def _canonical_mandatory_clause_records(
                    if isinstance(item.get("source_requirement_id"), str) and item["source_requirement_id"].strip() else {}),
             }
         )
+    # Cached legacy payloads can already contain generated generic fallback
+    # records. Remove only an identifiable generated duplicate of a richer,
+    # explicitly supplied source quote; do not discard independent facts.
+    explicit_quotes = {
+        comparison_key(span["text"]) for record in records if record.get("occurrence_id")
+        for span in record["source_spans"]
+    }
+    records = [record for record in records if not (
+        record["clause_type"] == "mandatory" and not record.get("occurrence_id")
+        and record["clause_id"] == hashlib.sha256(f"mandatory\0{record['value']}".encode("utf-8")).hexdigest()[:16]
+        and record["normalized_value"] in explicit_quotes
+    )]
     seen = {str(record["normalized_value"]) for record in records}
+    # A translated/expanded group value may differ from its original quote.
+    # Do not generate a second flat mandatory fact from that same quote.
+    seen.update(comparison_key(span["text"]) for record in records for span in record["source_spans"])
     for value in fallback_values or []:
         normalized = _normalize_text_item(value)
         if not normalized or comparison_key(normalized) in seen:
@@ -1458,7 +1581,9 @@ def _canonical_mandatory_clause_records(
 
 def _source_quote_pattern(text: str) -> re.Pattern[str]:
     """Do not anchor a standalone requirement such as R inside another word."""
-    pattern = re.escape(text)
+    # Match whitespace runs, not absent boundaries, so HTML-derived newlines
+    # can anchor a quote copied with spaces while R never matches inside a word.
+    pattern = r"\s+".join(re.escape(part) for part in re.split(r"\s+", text))
     if re.match(r"\w", text[0]):
         pattern = r"(?<!\w)" + pattern
     if re.match(r"\w", text[-1]):
@@ -1479,6 +1604,7 @@ def _attach_mandatory_clause_spans(
     clauses: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     source = str(description or "")
+    child_ids = {str(child) for clause in clauses for child in clause.get("child_occurrence_ids") or []}
     attached: list[dict[str, Any]] = []
     supplied_span_ids: set[int] = set()
     for clause in clauses:
@@ -1492,6 +1618,25 @@ def _attach_mandatory_clause_spans(
                 spans.append({**span_record, "start": None, "end": None})
                 continue
             text = str(span_record.get("text") or record.get("value") or "").strip()
+            # Repair a provider's child quote which accidentally includes the
+            # leading conjunction. That token belongs to the parent relation,
+            # not this child's evidence. Never strip a connector outside a group.
+            if str(record.get("occurrence_id") or record.get("clause_id")) in child_ids:
+                trimmed = re.sub(r"^(?:and|or|und|oder|bzw\.|beziehungsweise)\s+", "", text, flags=re.I)
+                if trimmed and trimmed != text:
+                    start = span_record.get("start")
+                    end = span_record.get("end")
+                    if type(start) is int and type(end) is int and 0 <= start <= end <= len(source):
+                        original_pattern = _source_quote_pattern(text)
+                        if _source_quote_matches_at(original_pattern, source, start, end):
+                            # Derive the new exact offset from the same witnessed occurrence.
+                            original = source[start:end]
+                            trimmed_match = _source_quote_pattern(trimmed).search(original)
+                            if trimmed_match is not None:
+                                span_record["start"] = start + trimmed_match.start()
+                                span_record["end"] = start + trimmed_match.end()
+                    text = trimmed
+                    span_record["text"] = trimmed
             supplied_start = span_record.get("start")
             supplied_end = span_record.get("end")
             supplied_matches = False
@@ -1506,6 +1651,8 @@ def _attach_mandatory_clause_spans(
                 located = pattern.search(source) if pattern is not None else None
                 start, end = located.span() if located is not None else (None, None)
             attached_span = {**span_record, "source_field": "description", "start": start, "end": end}
+            if start is not None and end is not None:
+                attached_span["text"] = source[start:end]
             spans.append(attached_span)
             if supplied_matches:
                 supplied_span_ids.add(id(attached_span))
@@ -1517,7 +1664,7 @@ def _attach_mandatory_clause_spans(
 
 
 _COMPOUND_CONNECTOR_GAP = re.compile(
-    r"[\s,;()\[\]{}]*(?:(and|und|sowie|as\s+well\s+as|(?<=\s)&(?=\s)|or|oder)[\s,;()\[\]{}]*)?",
+    r"[\s,;()\[\]{}]*(?:(bzw\.|beziehungsweise|and|und|sowie|as\s+well\s+as|(?<=\s)&(?=\s)|or|oder)[\s,;()\[\]{}]*(?:(?:hast|have|hold|bringst)\s+)?)?(?:(?:der|des|dem|den|die|das)\s+)?",
     re.IGNORECASE,
 )
 
@@ -1543,10 +1690,11 @@ def _source_compound_operator(source: str, spans: list[tuple[int, int]]) -> str 
             # Leading commas may belong to a conventional list (A, B and C).
             # A bare separator after a conjunction (A and B, C) does not
             # establish whether the next child belongs to the same group.
-            if operator is not None or separator.strip() != ",":
+            if operator is not None or not re.fullmatch(r",\s*(?:(?:der|des|dem|den|die|das)\s*)?", separator.strip(), re.I):
                 return None
             continue
-        found = "OR" if connector.casefold() in {"or", "oder"} else "AND"
+        normalized_connector = re.sub(r"\s+", "", connector.casefold())
+        found = "OR" if normalized_connector in {"or", "oder", "bzw.", "beziehungsweise"} else "AND"
         if operator is not None and found != operator:
             return None
         operator = found
@@ -1658,6 +1806,7 @@ def _validate_grounded_clause_graph(
                     invalid.add(node)
                 continue
             span["start"], span["end"] = recovered
+            span["text"] = source[recovered[0]:recovered[1]]
             grounded = True
         if not grounded:
             invalid.add(node)
@@ -1858,6 +2007,7 @@ _EXTRACTION_SCHEMA = """\
     {
       "language": "language name",
       "expected_level": "a1 | a2 | b1 | b2 | c1 | c2 | native | unspecified",
+      "qualitative_level": "basic | good | very_good | fluent | business_fluent | confident | native | unspecified",
       "requirement_type": "required | preferred | unspecified",
       "evidence": [{"source_field": "description | title | provider_component", "text": "short quote"}]
     }
@@ -2011,7 +2161,7 @@ def build_raw_job_fingerprint(job: dict[str, Any]) -> RawJobFingerprintResult:
         ),
     }
     # Preserve cache keys where the old fingerprint already covered the prompt.
-    prompt_description = _normalize_fingerprint_text(job.get("description"))
+    prompt_description = _normalize_fingerprint_text(get_enrichment_source_description(job))
     if prompt_description != payload["description_cleaned"]:
         payload["prompt_description"] = prompt_description
     sector = _normalize_fingerprint_text(job.get("sector"))
@@ -2171,6 +2321,11 @@ def parse_extraction_response(response_text: str, config: dict | None = None) ->
     parsed["domain_raw"] = raw.get("domain") if isinstance(raw.get("domain"), str) else None
     parsed["job_family_raw"] = raw.get("job_family") if isinstance(raw.get("job_family"), str) else None
 
+    parsed["language_requirements"] = _canonical_language_requirements(raw.get("language_requirements"))
+    for field in ("required_skills", "preferred_skills"):
+        parsed[field] = _remove_language_requirements_from_skills(
+            list(parsed.get(field) or []), parsed["language_requirements"]
+        )
     required_skill_entities = _build_skill_entities(
         list(parsed.get("required_skills") or []),
         "required_skills",
@@ -2207,9 +2362,6 @@ def parse_extraction_response(response_text: str, config: dict | None = None) ->
     parsed["domain_mapping_suggestions"] = domain_mapping_suggestions
     parsed["role_family_mapping_suggestions"] = role_family_mapping_suggestions
     parsed["actual_location"] = _canonical_actual_location(raw.get("actual_location"))
-    parsed["language_requirements"] = _canonical_language_requirements(
-        raw.get("language_requirements")
-    )
     parsed["mandatory_clauses"] = _canonical_mandatory_clause_records(
         parsed.get("mandatory_clauses"),
         [
@@ -2346,12 +2498,7 @@ def merge_scraped_and_enriched(
         enriched.get("actual_location"),
         source_location,
     )
-    raw_language_requirements = enriched.get("language_requirements")
-    language_requirements = (
-        raw_language_requirements
-        if isinstance(raw_language_requirements, list)
-        else []
-    )
+    language_requirements = _canonical_language_requirements(enriched.get("language_requirements"))
     source_description = get_enrichment_source_description(scraped)
     # Check the model's extracted components before filling gaps from the scraper.
     # A cached negative provenance decision cannot be upgraded by the merged echo.
