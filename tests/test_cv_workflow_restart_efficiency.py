@@ -104,11 +104,11 @@ def test_invalid_mycvs_never_calls_validator_or_renderer(cv_run, monkeypatch):
     monkeypatch.setattr("fitcv.cv_generator.render_cv_native_acceptance", unexpected_render)
     result = runtime.run_cv_workflow(**kwargs)
     assert result["outcome"] == "review_required"
-    assert result["termination_reason"] == "budget_exhausted"
+    assert result["termination_reason"] == "revision_no_change"
     assert not result["verdict"]
     assert result["check_errors"] == ["mycvs_summary_over_50_words:51"]
     assert result["pdf_status"] == "failed"
-    assert calls == ["research", "compose", "compose", "compose"]
+    assert calls == ["research", "compose", "compose"]
 
 
 def test_workflow_uses_pipeline_section_toggles_and_completes_minimum_before_validator(cv_run, monkeypatch):

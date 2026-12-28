@@ -2910,6 +2910,11 @@ def _adapt_cv_workflow_result(
     }
     markdown = "" if insufficient_evidence else str(workflow_result.get("cv_markdown") or "")
     checks = list(workflow_result.get("check_errors") or [])
+    if outcome == "accepted" and workflow_result.get("template_contract") and (
+        workflow_result.get("validated_cv_sha256") != hashlib.sha256(markdown.encode("utf-8")).hexdigest()
+    ):
+        outcome, verdict, raw_reason = "not_validated", "", "validator_draft_checksum_mismatch"
+        workflow_result = {**workflow_result, "reason": raw_reason, "termination_reason": raw_reason}
     pdf_status = str(workflow_result.get("pdf_status") or "not_started")
     status = (
         "generation_failed" if insufficient_evidence
@@ -3004,6 +3009,7 @@ def _adapt_cv_workflow_result(
         "evidence_used": list(selected_evidence or []),
         "gap_summary": dict(gap_summary or {}),
         "quality_warnings": list(workflow_result.get("warnings") or []),
+        "application_requirements": list(workflow_result.get("application_requirements") or []),
         "pdf_status": pdf_status,
         "render_acceptance": dict(workflow_result.get("render_acceptance") or {}),
         "page_fit_status": (workflow_result.get("render_acceptance") or {}).get("page_fit_status"),
@@ -3027,8 +3033,8 @@ def _adapt_cv_workflow_result(
             )
             else None
         ),
-        "llm_runtime_observations": [],
-        "cv_generation_trace": None,
+        "llm_runtime_observations": list(workflow_result.get("llm_runtime_observations") or []),
+        "cv_generation_trace": workflow_result.get("cv_generation_trace"),
     }
 
 
@@ -6745,7 +6751,7 @@ def run_pipeline(
                 "stretch"
                 if fit == "stretch" and bool(cv)
                 else "manual_required"
-                if canonical_status == "review_required" and bool(cv)
+                if (canonical_status == "review_required" or canonical_result.get("application_requirements")) and bool(cv)
                 else "approved"
                 if canonical_status == "accepted" and bool(cv)
                 else "none"

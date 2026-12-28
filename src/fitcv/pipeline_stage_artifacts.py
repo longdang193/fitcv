@@ -1000,6 +1000,13 @@ def build_cv_generation_stage_block(
         for record in cv_analysis_results
         if str(record.get("status") or "") == "ready_for_generation"
     ]
+    # The current workflow starts directly from the ranking handoff. Legacy
+    # analysis records may be absent; count actual generation entries rather
+    # than incorrectly displaying zero inputs for a completed run.
+    direct_workflow_records = [
+        record for record in cv_generation_debug_records if record.get("markdown_native") is True
+    ]
+    generation_input_records = ready_records or direct_workflow_records
     runtime_observations = [
         dict(observation)
         for record in cv_generation_debug_records
@@ -1034,7 +1041,7 @@ def build_cv_generation_stage_block(
         stage_id="cv_generation",
         status="failed" if shared_failures else "completed",
         input_counts={
-            "analysis_ready_jobs": len(ready_records),
+            "analysis_ready_jobs": len(generation_input_records),
         },
         output_counts={
             "accepted": cv_status_counts["accepted_count"],
@@ -1048,7 +1055,8 @@ def build_cv_generation_stage_block(
             "debug_records_captured": cv_status_counts["debug_records_captured"],
             "item_failure_total": len(item_failures) - len(shared_failures),
             "shared_failure_total": len(shared_failures),
-            "analysis_ready_jobs_total": len(ready_records),
+            "analysis_ready_jobs_total": len(generation_input_records),
+            "analysis_ready_source": "legacy_cv_analysis" if ready_records else "direct_generation_handoff",
             "quality_metrics": cv_generation_quality_metrics,
             "reuse_metrics": cv_generation_reuse_metrics,
             "cv_generation_model": cv_generation_model_summarizer(

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+
 from collections.abc import Callable, Mapping
 from typing import Any, Literal, TypedDict
 
@@ -38,6 +40,11 @@ class CvWorkflowState(TypedDict, total=False):
     warnings: list[str]
     research_warnings: list[str]
     validator_warnings: list[str]
+    application_requirements: list[str]
+    validated_draft_sha256: str
+    composition_unchanged: bool
+    termination_reason: str
+    workflow_steps: list[dict[str, Any]]
     check_errors: list[str]
     composition_errors: list[str]
     composition_error: str
@@ -89,8 +96,12 @@ def build_cv_workflow(
     checkpointer: Any | None = None,
     markdown_check: Callable[[str, list[str] | None], list[str]] | None = None,
     require_clean_markdown_for_validator: bool = False,
+    stop_on_unchanged_draft: bool = False,
 ):
     """Compile the deterministic Researcher -> Composer -> Validator graph."""
+
+    def step(state: CvWorkflowState, stage: str, **facts: Any) -> dict[str, Any]:
+        return {"workflow_steps": [*state.get("workflow_steps", []), {"stage": stage, **facts}]}
 
     def research_node(state: CvWorkflowState) -> dict[str, Any]:
         result = researcher(dict(state))
@@ -99,10 +110,11 @@ def build_cv_workflow(
             warnings = _strings(result.get("warnings"))
             if not review:
                 raise ValueError("researcher returned empty Markdown")
-            return {"job_review": review, "research_warnings": warnings, "warnings": warnings}
+            return {"job_review": review, "research_warnings": warnings, "warnings": warnings,
+                    **step(state, "researcher", status="completed")}
         if not isinstance(result, str) or not result.strip():
             raise ValueError("researcher returned empty Markdown")
-        return {"job_review": result.strip(), "research_warnings": []}
+        return {"job_review": result.strip(), "research_warnings": [], **step(state, "researcher", status="completed")}
 
     def compose_node(state: CvWorkflowState) -> dict[str, Any]:
         revision_count = int(state.get("revision_count") or 0) + 1
@@ -117,12 +129,22 @@ def build_cv_workflow(
                 "revision_count": revision_count,
                 "composition_errors": exc.errors,
                 "composition_error": str(exc),
+                "composition_unchanged": False,
+                **step(state, "composer", status="rejected", round=revision_count),
             }
         if not isinstance(result, str):
             raise ValueError("composer returned non-text output")
+        markdown = result.strip()
+        unchanged = (
+            stop_on_unchanged_draft and bool(state.get("cv_markdown"))
+            and markdown == state.get("cv_markdown")
+        )
         return {
-            "cv_markdown": result.strip(), "revision_count": revision_count,
+            "cv_markdown": markdown, "revision_count": revision_count,
             "composition_errors": [], "composition_error": "",
+            "composition_unchanged": unchanged,
+            **step(state, "composer", status="unchanged" if unchanged else "completed", round=revision_count,
+                   draft_sha256=hashlib.sha256(markdown.encode("utf-8")).hexdigest()),
         }
 
     def checks_node(state: CvWorkflowState) -> dict[str, Any]:
@@ -134,6 +156,11 @@ def build_cv_workflow(
         return {"check_errors": checker(str(state.get("cv_markdown") or ""), list(state.get("required_sections") or []))}
 
     def validate_node(state: CvWorkflowState) -> dict[str, Any]:
+        if state.get("composition_unchanged"):
+            # The exact prior draft did not change; a second opinion cannot resolve
+            # an already identified defect. Keep its explicit feedback, never promote.
+            return {"termination_reason": "revision_no_change",
+                    **step(state, "validator", status="skipped_unchanged", round=state.get("revision_count"))}
         if state.get("composition_errors") or (require_clean_markdown_for_validator and state.get("check_errors")):
             # A failed local gate already prevents acceptance. Do not spend a model
             # call reviewing this draft or carry a verdict from an older revision.
@@ -141,7 +168,10 @@ def build_cv_workflow(
                 "verdict": "",
                 "corrections": _strings(state.get("corrections")) if state.get("composition_errors") else [],
                 "validator_warnings": [],
+                "application_requirements": [],
+                "validated_draft_sha256": "",
                 "warnings": _strings(state.get("research_warnings")),
+                **step(state, "validator", status="skipped_check_failure", round=state.get("revision_count")),
             }
         raw = validator(dict(state))
         if not isinstance(raw, Mapping):
@@ -153,15 +183,23 @@ def build_cv_workflow(
         if verdict == "REVISE" and not corrections:
             raise ValueError("validator REVISE verdict requires corrections")
         validator_warnings = _strings(raw.get("warnings"))
-        warnings = list(dict.fromkeys([*_strings(state.get("warnings")), *validator_warnings]))
+        application_requirements = _strings(raw.get("application_requirements"))
+        # Do not publish obsolete findings from earlier, superseded drafts.
+        warnings = list(dict.fromkeys([*_strings(state.get("research_warnings")), *validator_warnings, *application_requirements]))
         return {
             "verdict": verdict,
             "corrections": corrections,
             "validator_warnings": validator_warnings,
+            "application_requirements": application_requirements,
+            "validated_draft_sha256": hashlib.sha256(str(state.get("cv_markdown") or "").encode("utf-8")).hexdigest(),
             "warnings": warnings,
+            **step(state, "validator", status="completed", round=state.get("revision_count"),
+                   verdict=verdict, correction_count=len(corrections)),
         }
 
     def route_after_validation(state: CvWorkflowState) -> str:
+        if state.get("composition_unchanged"):
+            return "review_required"
         budget = int(state.get("revision_budget", DEFAULT_MAX_ROUNDS))
         has_budget = int(state.get("revision_count") or 0) < budget
         needs_revision = (

@@ -141,3 +141,24 @@ def test_workflow_adapter_counts_manifest_final_corrections():
     )
     assert adapted["review_diagnostics"]["correction_count"] == 2
     assert "private correction" not in str(adapted["review_diagnostics"])
+
+
+
+def test_workflow_adapter_requires_checksum_bound_template_validation():
+    import hashlib
+    markdown = "# CV\n## Summary\nVerified content.\n"
+    result = {
+        "outcome": "accepted", "verdict": "PASS", "cv_markdown": markdown, "check_errors": [],
+        "template_contract": "mycvs-sourced-v1.4", "validated_cv_sha256": hashlib.sha256(markdown.encode()).hexdigest(),
+        "application_requirements": ["Provide enrollment evidence."],
+        "llm_runtime_observations": [{"contract_version": "llm_runtime_observation_v1"}],
+        "cv_generation_trace": {"workflow_steps": [{"stage": "validator"}]},
+    }
+    valid = _adapt_cv_workflow_result(result, fit_classification="strong")
+    assert valid["status"] == "accepted"
+    assert valid["application_requirements"] == ["Provide enrollment evidence."]
+    assert valid["cv_generation_trace"]["workflow_steps"] == [{"stage": "validator"}]
+    assert len(valid["llm_runtime_observations"]) == 1
+    changed = _adapt_cv_workflow_result({**result, "cv_markdown": markdown + "Changed."}, fit_classification="strong")
+    assert changed["status"] == "not_validated"
+    assert changed["termination_reason"] == "validator_draft_checksum_mismatch"

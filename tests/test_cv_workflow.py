@@ -1637,3 +1637,41 @@ def test_correctable_composer_parse_failure_uses_remaining_round():
     ).invoke({**_base_state(), "revision_budget": 2})
     assert calls == [1, 2]
     assert result["outcome"] == "accepted"
+
+
+
+def test_unchanged_revision_stops_without_revalidating_or_approving():
+    calls = []
+    def validator(_state):
+        calls.append("validator")
+        return {"verdict": "REVISE", "corrections": ["Remove unsupported claim"], "warnings": []}
+    result = build_cv_workflow(
+        lambda _state: "# Research",
+        lambda _state: "# Candidate\n\n## Summary\nSame unsupported draft.",
+        validator,
+        stop_on_unchanged_draft=True,
+    ).invoke(_base_state())
+    assert result["outcome"] == "review_required"
+    assert result["termination_reason"] == "revision_no_change"
+    assert result["revision_count"] == 2
+    assert calls == ["validator"]
+    assert result["corrections"] == ["Remove unsupported claim"]
+    assert result["workflow_steps"][-1]["status"] == "skipped_unchanged"
+
+
+def test_last_draft_warnings_and_application_prerequisites_are_distinct():
+    drafts = iter(["# Candidate\n\n## Summary\nOld draft.", "# Candidate\n\n## Summary\nNew draft."])
+    results = iter([
+        {"verdict": "REVISE", "corrections": ["Fix text"], "warnings": ["Old inaccurate warning"]},
+        {"verdict": "PASS", "corrections": [], "warnings": ["New advisory"],
+         "application_requirements": ["Confirm work authorization separately"]},
+    ])
+    result = build_cv_workflow(
+        lambda _state: {"job_review": "# Research", "warnings": ["Research warning"]},
+        lambda _state: next(drafts), lambda _state: next(results),
+    ).invoke(_base_state())
+    assert result["outcome"] == "accepted"
+    assert result["warnings"] == ["Research warning", "New advisory", "Confirm work authorization separately"]
+    assert result["application_requirements"] == ["Confirm work authorization separately"]
+    import hashlib
+    assert result["validated_draft_sha256"] == hashlib.sha256(result["cv_markdown"].encode()).hexdigest()

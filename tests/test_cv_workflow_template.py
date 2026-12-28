@@ -24,11 +24,12 @@ def test_full_cv_uses_the_canonical_template_and_profile_contact_facts() -> None
         "education": [{
             "degree": "Master of Science in Analytics", "institution": "Example University", "location": "Berlin",
             "start": 2024, "end": "Present", "thesis": "Public transit reliability", "gpa": 1.5,
+            "subjects": ["Statistics", "Data modelling"],
         }],
         "experiences": [{"role": "Analyst", "company": "Example Transit", "location": "Berlin", "start": "2023", "end": 2024}],
         "projects": [{"name": "Transit Dashboard", "url": "https://github.com/avery/transit", "start": "2025"}],
         "certifications": [{"name": "Analytics Certificate", "issuer": "Example Institute",
-                            "url": "https://example.test/credentials/1", "year": 2025}],
+                            "url": "https://example.test/credentials/1", "year": 2025, "focus_topics": ["SQL and validation"]}],
         "languages": [
             {"name": "English", "level": "C1"},
             {"name": "German", "level": "B1"},
@@ -82,7 +83,7 @@ GPA: 1.5
 
 ## Experience
 
-**Analyst — Transport reporting**
+**Analyst**
   : **Example Transit, Berlin**
   : **2023 – 2024**
 
@@ -157,7 +158,7 @@ def test_selects_first_bounded_entries_without_truncating_the_summary() -> None:
     })
     result = render_cv_template(content, {
         "name": "Avery",
-        "education": [{"degree": "M. Sc."}],
+        "education": [{"degree": "M. Sc.", "subjects": [f"subject {i}" for i in range(6)]}],
         "experiences": [{"title": f"Role {i}"} for i in range(4)],
         "projects": [{"name": f"Project {i}"} for i in range(4)],
         "certificates": [{"name": f"Certificate {i}"} for i in range(4)],
@@ -414,3 +415,43 @@ def test_project_legacy_duration_requires_a_complete_calendar_date_or_range(dura
 
 def test_header_only_draft_does_not_pass_when_selected_sections_have_no_content():
     assert check_template_markdown("# Avery\n") == ["mycvs_no_content_sections"]
+
+
+
+def test_source_owned_subjects_certificate_focus_and_experience_chronology() -> None:
+    profile = {
+        "name": "Avery",
+        "education": [{"degree": "Master of Science", "field": "Operations Research",
+                       "evidence": [{"kind": "course", "title": "Data Mining", "text": "Data Mining"}]}],
+        "experiences": [
+            {"role": "Older official title", "start": "2019-06"},
+            {"role": "Recent official title", "start": "2021-09"},
+        ],
+        "certifications": [
+            {"name": "Power BI", "evidence": [{"kind": "certification_proof", "title": "Power BI"}]},
+            {"name": "Data course", "focus_topics": ["SQL", "Data validation"]},
+        ],
+        "skills": [{"name": "DAX"}],
+    }
+    content = CvTemplateContent.model_validate({
+        "summary": "M.Sc.-Studentin in Operations Research mit Erfahrung.",
+        "education": [{"source_ref": "education-1", "subjects": ["Operations Research", "data mining", "DAX"]}],
+        "experience": [
+            {"source_ref": "experience-1", "clarifier": "Reporting scope"},
+            {"source_ref": "experience-2", "context": "Verified scope"},
+        ],
+        "certificates": [
+            {"source_ref": "certificates-1", "focus": "Power BI, DAX"},
+            {"source_ref": "certificates-2", "focus": "SQL, DAX and Data validation"},
+        ],
+    })
+    output = render_cv_template(content, profile)
+    assert "M.Sc.-Studium in Operations Research mit Erfahrung." in output
+    assert "Relevant subjects: Data Mining" in output
+    assert "Relevant subjects: Operations Research" not in output
+    assert output.index("**Recent official title**") < output.index("**Older official title**")
+    assert "Reporting scope" in output and "**Older official title - Reporting scope**" not in output
+    assert output.count("Focus:") == 1 and "Focus: SQL, Data validation" in output
+    assert "DAX" not in output
+    english = render_cv_template(CvTemplateContent(summary="M.Sc. student in Analytics."), {"name": "Avery"})
+    assert "M.Sc. student in Analytics." in english

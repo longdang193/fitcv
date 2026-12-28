@@ -2822,6 +2822,8 @@ def _cv_writer_contract_fingerprints(config: dict[str, Any]) -> dict[str, str]:
 
 def prepare_cv_generation_fingerprint_contract(config: dict[str, Any]) -> dict[str, Any]:
     """Snapshot run-level writer, template, validation and routing inputs once."""
+    from fitcv.cv_workflow.runtime import cv_workflow_contract_fingerprints
+
     template_path = Path(_resolve_template_path(config))
     try:
         template_fingerprint = hashlib.sha256(template_path.read_bytes()).hexdigest()
@@ -2850,6 +2852,7 @@ def prepare_cv_generation_fingerprint_contract(config: dict[str, Any]) -> dict[s
         "section_policy_version": str(section_policy.get("version") or ""),
         "skill_provenance_version": SKILL_PROVENANCE_VERSION,
         **writer_contract,
+        "workflow_contract_fingerprints": cv_workflow_contract_fingerprints(config),
         "prompt_version": get_cv_generation_prompt_version(config),
         "template_path": str(template_path),
         "template_fingerprint": template_fingerprint,

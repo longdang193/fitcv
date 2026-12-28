@@ -5161,27 +5161,46 @@ def _validate_rendered_pdf_content(
     }
 
 
-def _validate_markdown_rendered_pdf_content(extracted_text: str, expected_visible_text: str) -> dict[str, Any]:
-    raw_visible = str(extracted_text or "")
-    visible = _normalize_rendered_text_for_match(raw_visible)
-    dehyphenated_visible = _normalize_rendered_text_for_match(
-        re.sub(r"(?<=[a-z])-(?:\r?\n)+(?=[a-z])", "", raw_visible, flags=re.IGNORECASE)
-    )
-    visible_texts = (visible, dehyphenated_visible)
+def _validate_markdown_rendered_pdf_content(
+    extracted_text: str, expected_visible_text: str, *, alternate_extracted_text: str | None = None,
+) -> dict[str, Any]:
+    """Check every expected phrase against normal or content-stream PDF reading order.
+
+    PDF column extraction can interleave fields which are visually separate. The
+    renderer may supply a second ``pdftotext -raw`` extraction for that case; it
+    must still contain every phrase, and is not a relaxation of the body check.
+    """
+    def normalize(raw: str) -> str:
+        return _normalize_rendered_text_for_match(re.sub(r"(?<=[a-z])(?=[A-Z])", " ", raw))
+
+    expected_lines = expected_visible_text.splitlines()
+    expected_header = next((line for line in expected_lines if line.strip()), "")
+    def fix_name_tracking(raw: str) -> str:
+        # Letter-spacing in a visual document title can fragment a name in text
+        # extraction (LO N G DA N G). Repair only a first line with exactly the
+        # same non-space characters as the expected document title.
+        lines = raw.splitlines()
+        for index, line in enumerate(lines):
+            if not line.strip():
+                continue
+            if re.sub(r"\s+", "", line).casefold() == re.sub(r"\s+", "", expected_header).casefold():
+                lines[index] = expected_header
+            break
+        return "\n".join(lines)
+
+    visible_texts: list[str] = []
+    for extraction in (extracted_text, alternate_extracted_text):
+        if extraction is None:
+            continue
+        raw = fix_name_tracking(str(extraction))
+        visible_texts.extend((normalize(raw), normalize(re.sub(r"(?<=[a-z])-(?:\r?\n)+(?=[a-z])", "", raw, flags=re.IGNORECASE))))
     expected_phrases: set[tuple[str, ...]] = set()
-    for line in expected_visible_text.splitlines():
-        words = re.findall(
-            r"[^\W_]+",
-            _normalize_rendered_text_for_match(re.sub(r"(?<=[a-z])(?=[A-Z])", " ", line)),
-            flags=re.UNICODE,
-        )
+    for line in expected_lines:
+        words = re.findall(r"[^\W_]+", normalize(line), flags=re.UNICODE)
         if not words:
             continue
         width = min(3, len(words))
-        expected_phrases.update(
-            tuple(words[index : index + width])
-            for index in range(len(words) - width + 1)
-        )
+        expected_phrases.update(tuple(words[index : index + width]) for index in range(len(words) - width + 1))
 
     def phrase_is_visible(phrase: tuple[str, ...]) -> bool:
         pattern = r"(?<!\w)" + r"[\W_]+".join(re.escape(word) for word in phrase) + r"(?!\w)"
@@ -5734,6 +5753,20 @@ def render_cv_native_acceptance(
                     visibility = _validate_markdown_rendered_pdf_content(
                         extracted_text, pandoc_visible_text or ""
                     )
+                    if visibility["status"] == "fail":
+                        # Column interleaving is an extraction-order issue, not
+                        # absent visual text. Pay for the raw retry only on a miss.
+                        try:
+                            raw_extraction = subprocess.run(
+                                ["pdftotext", "-raw", str(pdf_path), "-"],
+                                check=True, capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", cwd=work_dir, timeout=30,
+                            ).stdout
+                            visibility = _validate_markdown_rendered_pdf_content(
+                                extracted_text, pandoc_visible_text or "", alternate_extracted_text=raw_extraction,
+                            )
+                        except (OSError, subprocess.SubprocessError):
+                            pass
                 except (OSError, subprocess.SubprocessError, ValueError):
                     pass
             elif extracted_text is not None and structured_cv is not None:
@@ -5750,7 +5783,7 @@ def render_cv_native_acceptance(
                 {
                     # Reference layout comparison is optional diagnostics; PDF generation
                     # and page acceptance determine whether the artifact itself is usable.
-                    "render_status": "pass",
+                    "render_status": "fail" if markdown_native and visibility.get("status") == "fail" else "pass",
                     "renderer_status": "rendered",
                     "page_count": page_count,
                     "page_geometry": page_geometry,
@@ -5761,6 +5794,8 @@ def render_cv_native_acceptance(
                     **visibility,
                 }
             )
+            if markdown_native and visibility.get("status") == "fail":
+                result["diagnostic_code"] = "pdf_expected_text_missing"
             if reference_path is not None and reference_path.is_file():
                 try:
                     reference_validation = _validate_pdf_against_reference(

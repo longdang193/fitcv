@@ -5720,3 +5720,21 @@ def test_bullet_fallback_uses_writer_evidence_reference_order() -> None:
 
     assert merged[0]["bullets"] == [first]
     assert merged[0]["_bullet_evidence"] == {first: ["ev-first"]}
+
+
+
+def test_markdown_pdf_visibility_uses_symmetric_camelcase_and_alternate_order():
+    from fitcv.cv_generator import _validate_markdown_rendered_pdf_content
+    expected = "LONG DANG\nFitCV Evidence-Grounded Job Matching and Tailored CVs\nDataCamp BigQuery PowerPoint\nIntegrated sales data to assess performance."
+    interleaved = "LO N G DA N G\nFitCV Evidence-Grounded Job Data analysis Matching and Tailored CVs\nDataCamp BigQuery PowerPoint\nIntegrated sales data to assess performance."
+    stream_order = "LO N G DA N G\nFitCV Evidence-Grounded Job\nMatching and Tailored CVs\nData analysis\nDataCamp BigQuery PowerPoint\nIntegrated sales data to assess performance."
+    bad = _validate_markdown_rendered_pdf_content(interleaved, expected)
+    assert bad["expected_text_status"] == "fail"
+    fixed = _validate_markdown_rendered_pdf_content(interleaved, expected, alternate_extracted_text=stream_order)
+    assert fixed["expected_text_status"] == "pass"
+    assert fixed["record_visibility_status"] == "pass"
+    missing = "Integrated sales data to assess performance."
+    failed = _validate_markdown_rendered_pdf_content(interleaved.replace(missing, ""), expected,
+                                                     alternate_extracted_text=stream_order.replace(missing, ""))
+    assert failed["status"] == "fail"
+    assert any("sales data" in error for error in failed["expected_text_errors"])

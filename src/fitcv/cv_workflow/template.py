@@ -11,7 +11,7 @@ from urllib.parse import quote, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-TEMPLATE_CONTRACT_VERSION = "mycvs-sourced-v1.3"
+TEMPLATE_CONTRACT_VERSION = "mycvs-sourced-v1.4"
 
 RequiredText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
@@ -167,6 +167,64 @@ _SelectionT = TypeVar("_SelectionT", bound=_Selection)
 
 def _first_text(record: Mapping[str, Any], *keys: str) -> str:
     return next((value for key in keys if (value := _line(record.get(key)))), "")
+
+
+def _record_topics(record: Mapping[str, Any], *, certificate: bool) -> list[str]:
+    """Only record-local course/focus facts, never inferred skills or the record title."""
+    keys = ("focus_topics", "focus") if certificate else ("subjects", "courses", "coursework", "relevant_subjects")
+    values: list[str] = []
+    for key in keys:
+        raw = record.get(key)
+        candidates = raw if isinstance(raw, (list, tuple)) else [raw]
+        for candidate in candidates:
+            if isinstance(candidate, Mapping):
+                candidate = _first_text(candidate, "name", "title", "text")
+            if text := _line(candidate):
+                values.append(text)
+    if certificate:
+        detail = _first_text(record, "details", "description")
+        if match := re.match(r"^Focus\s*:\s*(.+)$", detail, re.IGNORECASE):
+            values.extend(re.split(r"[,;]", match.group(1)))
+    for evidence in record.get("evidence") or []:
+        if not isinstance(evidence, Mapping) or _line(evidence.get("kind")).casefold() not in {"course", "seminar"}:
+            continue
+        if text := _first_text(evidence, "title", "text"):
+            values.append(text)
+    unique = {_line(value).casefold(): _line(value) for value in values if _line(value)}
+    return list(unique.values())
+
+
+def _select_record_topics(requested: Sequence[str], available: Sequence[str], limit: int) -> list[str]:
+    lookup = {_line(value).casefold(): value for value in available}
+    chosen: list[str] = []
+    for value in requested:
+        canonical = lookup.get(_line(value).casefold())
+        if canonical and canonical not in chosen:
+            chosen.append(canonical)
+    return _items(chosen, limit)
+
+
+def _certificate_topics(requested: str, record: Mapping[str, Any]) -> list[str]:
+    available = _record_topics(record, certificate=True)
+    # First try the exact recorded subject; preserve titles containing conjunctions.
+    candidates = [requested] if _line(requested).casefold() in {v.casefold() for v in available} else re.split(r"\s*[,;]\s*|\s+(?:and|und)\s+", requested, flags=re.IGNORECASE)
+    return _select_record_topics(candidates, available, 6)
+
+
+def _neutral_summary(value: Any) -> str:
+    # German gendered degree-status nouns are not profile facts. Preserve the
+    # rest of the narrative and use neutral course-status language at the start.
+    text = _line(value)
+    text = re.sub(r"^M\.\s*Sc\.\s*(?:-\s*Student(?:in)?|Studentin)\b", "M.Sc.-Studium", text)
+    text = re.sub(r"^Masterstudent(?:in)?\b", "Masterstudium", text)
+    text = re.sub(r"^(M\.Sc\.-Studium|Masterstudium)\s+der\b", r"\1 in", text, flags=re.IGNORECASE)
+    return text
+
+
+def _start_key(record: Mapping[str, Any]) -> tuple[int, int, int]:
+    value = _source_date(record.get("start")) or _source_date(record.get("start_date")) or _first_text(record, "date_range")
+    match = re.match(r"^(\d{4})(?:-(\d{1,2}))?(?:-(\d{1,2}))?", value)
+    return (int(match[1]), int(match[2] or 0), int(match[3] or 0)) if match else (0, 0, 0)
 
 
 def _source_date(value: Any) -> str:
@@ -365,7 +423,7 @@ def render_cv_template(
     catalog = catalog if catalog is not None else CvSourceCatalog(profile)
     blocks = [f"# {_plain(name)}", *_contact_blocks(profile)]
     if "summary" not in catalog.disabled:
-        blocks.extend(["## Summary", _plain(content.summary)])
+        blocks.extend(["## Summary", _plain(_neutral_summary(content.summary))])
 
     def section(heading: str, rows: list[str]) -> None:
         if rows:
@@ -378,7 +436,7 @@ def render_cv_template(
         if field and field.casefold() not in degree.casefold():
             degree += f" in {field}"
         degree = re.sub(r"^master of science\b", "M. Sc.", degree, flags=re.IGNORECASE)
-        subjects = _items(item.subjects, 5)
+        subjects = _select_record_topics(item.subjects, _record_topics(record, certificate=False), 5)
         thesis = _first_text(record, "thesis", "thesis_title") if item.include_thesis else ""
         gpa_value = record.get("gpa")
         gpa = _line(str(gpa_value)) if item.include_gpa and type(gpa_value) in (str, int, float) else ""
@@ -394,13 +452,14 @@ def render_cv_template(
     section("Education", education)
 
     experience: list[str] = []
-    for item, record in catalog.selected("experience", content.experience, _Experience, 2):
+    for item, record in sorted(
+        catalog.selected("experience", content.experience, _Experience, 2),
+        key=lambda pair: _start_key(pair[1]), reverse=True,
+    ):
         title = _plain(catalog.title("experience", record))
-        if _line(item.clarifier):
-            title += f" — {_plain(item.clarifier)}"
         experience.append(_entry(
             title, _location(_first_text(record, "company", "organization"), _first_text(record, "location")),
-            _plain(_date_range(record)), paragraphs=(_plain(item.context),), bullets=item.bullets,
+            _plain(_date_range(record)), paragraphs=(_plain(item.context or item.clarifier),), bullets=item.bullets,
         ))
     section("Experience", experience)
 
@@ -423,7 +482,7 @@ def render_cv_template(
         certificate_date = _source_date(record.get("date")) or _source_date(record.get("year"))
         certificates.append(_entry(
             _link(title, url) if url else _plain(title), _plain(_first_text(record, "issuer")), _plain(certificate_date),
-            paragraphs=(f"Focus: {_plain(item.focus)}" if _line(item.focus) else "",),
+            paragraphs=(f"Focus: {', '.join(topics)}" if (topics := _certificate_topics(item.focus, record)) else "",),
         ))
     section("Certificates", certificates)
 

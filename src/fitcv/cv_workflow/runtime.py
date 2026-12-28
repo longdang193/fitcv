@@ -76,6 +76,7 @@ class ValidationVerdict(BaseModel):
     verdict: Literal["PASS", "REVISE", "REVIEW_REQUIRED"]
     corrections: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+    application_requirements: list[str] = Field(default_factory=list)
 
     @field_validator("verdict", mode="before")
     @classmethod
@@ -84,7 +85,7 @@ class ValidationVerdict(BaseModel):
             return value.strip().upper()
         return value
 
-    @field_validator("corrections", "warnings", mode="before")
+    @field_validator("corrections", "warnings", "application_requirements", mode="before")
     @classmethod
     def normalize_feedback_list(cls, value: Any) -> list[str]:
         if value is None:
@@ -166,12 +167,14 @@ def _invoke_agent(
     transport_pool: Any = None,
     cancellation_callback: Callable[[], None] | None = None,
     source_catalog: CvSourceCatalog | None = None,
+    runtime_observations: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     from fitcv.llm_runtime import (
         LlmAdapterResponse,
         LlmTaskRequest,
         LlmValidationResult,
         execute_llm_task,
+        project_llm_runtime_evidence,
     )
     from fitcv.runtime_routing import resolve_llm_routing
 
@@ -204,7 +207,7 @@ def _invoke_agent(
                 **source_catalog.section_policy(),
                 "rendered_language_labels": source_catalog.rendered_language_labels(profile),
             }, ensure_ascii=False)
-        instructions = "Return only a JSON object with verdict, corrections, and warnings."
+        instructions = "Return only a JSON object with verdict, corrections, warnings, and application_requirements."
     else:
         instructions = "Return only the requested Markdown artifact."
     rendered = render_prompt(prompt_id, values)
@@ -263,6 +266,15 @@ def _invoke_agent(
     if cancellation_callback is not None:
         execute_kwargs["cancellation_callback"] = cancellation_callback
     result = execute_llm_task(request, **execute_kwargs)
+    if runtime_observations is not None:
+        runtime_observations.append({
+            "contract_version": "llm_runtime_observation_v1",
+            "scope_key": str(state.get("job_id") or ""),
+            "invocation_index": len(runtime_observations) + 1,
+            "prompt_id": prompt_id,
+            "revision_count": state.get("revision_count", 0),
+            "evidence": project_llm_runtime_evidence(result),
+        })
     if cancellation_callback is not None:
         cancellation_callback()
     if result.status != "succeeded":
@@ -457,6 +469,7 @@ def build_runtime_workflow(
     cancellation_callback: Callable[[], None] | None = None,
     validator_checkpoint: dict[str, Any] | None = None,
     source_catalog: CvSourceCatalog | None = None,
+    runtime_observations: list[dict[str, Any]] | None = None,
 ):
     from fitcv.llm_runtime import get_llm_transport_pool
 
@@ -469,6 +482,8 @@ def build_runtime_workflow(
         else {}
     )
 
+    observation_kwargs = {"runtime_observations": runtime_observations} if runtime_observations is not None else {}
+
     def researcher(state: dict[str, Any]) -> dict[str, Any]:
         if cancellation_callback is not None:
             cancellation_callback()
@@ -479,6 +494,7 @@ def build_runtime_workflow(
                 adapter=adapter,
                 transport_pool=transport_pool,
                 **invoke_cancel_kwargs,
+                **observation_kwargs,
             )
             if cancellation_callback is not None:
                 cancellation_callback()
@@ -514,6 +530,7 @@ def build_runtime_workflow(
             adapter=adapter,
             transport_pool=transport_pool,
             **invoke_cancel_kwargs,
+            **observation_kwargs,
         )
         if cancellation_callback is not None:
             cancellation_callback()
@@ -556,6 +573,7 @@ def build_runtime_workflow(
             adapter=adapter,
             transport_pool=transport_pool,
             **invoke_cancel_kwargs,
+            **observation_kwargs,
         )
         if cancellation_callback is not None:
             cancellation_callback()
@@ -572,7 +590,26 @@ def build_runtime_workflow(
         researcher, composer, validator, checkpointer=checkpointer,
         markdown_check=check_template_markdown if use_template else None,
         require_clean_markdown_for_validator=use_template,
+        stop_on_unchanged_draft=use_template,
     )
+
+
+def cv_workflow_contract_fingerprints(config: dict[str, Any]) -> dict[str, str]:
+    """Version actual workflow prompts, template and validation for both reuse layers."""
+    prompt_dir = Path(__file__).resolve().parents[1] / "prompts" / "templates"
+    prompt_ids = _workflow_prompt_ids(config)
+    prompt_hashes = {
+        prompt_id: hashlib.sha256(get_prompt_definition(prompt_id).template_path.read_bytes()).hexdigest()
+        for prompt_id in prompt_ids
+    }
+    if _uses_template_contract(config):
+        prompt_hashes["template_contract"] = TEMPLATE_CONTRACT_VERSION
+    prompt_hashes.update({
+        name: hashlib.sha256((prompt_dir / filename).read_bytes()).hexdigest()
+        for name, filename in _cv_prompt_resource_files(config).items()
+    })
+    prompt_hashes["verification_contract"] = "cv_workflow_verification_v2"
+    return prompt_hashes
 
 
 def _workflow_fingerprint(
@@ -588,18 +625,7 @@ def _workflow_fingerprint(
     source_url: str,
     source_label: str,
 ) -> str:
-    prompt_dir = Path(__file__).resolve().parents[1] / "prompts" / "templates"
-    prompt_ids = _workflow_prompt_ids(config)
-    prompt_hashes = {
-        prompt_id: hashlib.sha256(get_prompt_definition(prompt_id).template_path.read_bytes()).hexdigest()
-        for prompt_id in prompt_ids
-    }
-    if _uses_template_contract(config):
-        prompt_hashes["template_contract"] = TEMPLATE_CONTRACT_VERSION
-    prompt_hashes.update({
-        name: hashlib.sha256((prompt_dir / filename).read_bytes()).hexdigest()
-        for name, filename in _cv_prompt_resource_files(config).items()
-    })
+    prompt_hashes = cv_workflow_contract_fingerprints(config)
     payload = {
         "job_id": job_id,
         "job_title": job_title,
@@ -611,7 +637,7 @@ def _workflow_fingerprint(
         "evidence_selection_summary": evidence_selection_summary,
         "requirement_context": requirement_context,
         "config": config,
-        "prompt_ids": prompt_ids,
+        "prompt_ids": _workflow_prompt_ids(config),
         "prompt_hashes": prompt_hashes,
         "revision_budget": _max_rounds(config),
     }
@@ -755,6 +781,8 @@ def run_cv_workflow(
                 _has_usable_cv_content(markdown)
                 and bool(job_review.strip())
                 and manifest.get("cv_sha256") == hashlib.sha256(markdown.encode("utf-8")).hexdigest()
+                and (not use_template or manifest.get("outcome") != "accepted"
+                     or manifest.get("validated_cv_sha256") == manifest.get("cv_sha256"))
                 and manifest.get("job_review_sha256") == hashlib.sha256(job_review.encode("utf-8")).hexdigest()
             )
             if manifest.get("input_fingerprint") == fingerprint and integrity_ok:
@@ -809,8 +837,10 @@ def run_cv_workflow(
 
     transport_pool = transport_pool or get_llm_transport_pool()
     try:
+        runtime_observations: list[dict[str, Any]] = []
         workflow_kwargs: dict[str, Any] = {
             "adapter": adapter,
+            "runtime_observations": runtime_observations,
             "artifact_dir": destination,
             "input_fingerprint": fingerprint,
             "attempt_id": attempt_id,
@@ -862,6 +892,8 @@ def run_cv_workflow(
             and previous_manifest.get("input_fingerprint") == fingerprint
             and checksum == previous_manifest.get("cv_sha256")
             and previous_manifest.get("outcome") in {"accepted", "review_required", "not_validated"}
+            and (not use_template or previous_manifest.get("outcome") != "accepted"
+                 or previous_manifest.get("validated_cv_sha256") == checksum)
         ):
             manifest = {**previous_manifest, "last_attempt_error": str(exc), "reused": False}
             if manifest.get("pdf_status") not in {"accepted", "generated"}:
@@ -915,6 +947,7 @@ def run_cv_workflow(
                 "input_fingerprint": fingerprint,
                 "attempt_id": attempt_id,
                 "cv_sha256": checksum,
+                **({"validated_cv_sha256": checksum} if retained_outcome == "accepted" else {}),
                 "revision_count": revision_count,
                 "revision_budget": _max_rounds(config),
                 "pdf_status": "pending",
@@ -934,6 +967,8 @@ def run_cv_workflow(
             "input_fingerprint": fingerprint,
             "attempt_id": attempt_id,
             "cv_sha256": checksum,
+            **({"validated_cv_sha256": checksum} if checksum and retained_outcome == "accepted" else {}),
+            "llm_runtime_observations": runtime_observations,
             "revision_count": int((latest_stages.get("composer") or {}).get("revision_count") or 0),
             "revision_budget": _max_rounds(config),
             "pdf_status": pdf_status,
@@ -956,14 +991,22 @@ def run_cv_workflow(
     if usable:
         markdown = composed_markdown.rstrip() + "\n" if use_template else _append_validator_feedback(composed_markdown, result)
     outcome = str(result.get("outcome") or "review_required")
+    draft_checksum = hashlib.sha256(composed_markdown.encode("utf-8")).hexdigest() if usable else ""
+    final_checksum = hashlib.sha256(markdown.encode("utf-8")).hexdigest() if usable else ""
+    if use_template and outcome == "accepted" and result.get("validated_draft_sha256") != draft_checksum:
+        # Never publish a PASS carried over from a different draft, including a
+        # checkpoint or an unexpectedly changed final composer output.
+        outcome = "not_validated"
+        result = {**result, "verdict": "", "termination_reason": "validator_draft_checksum_mismatch"}
     verdict = str(result.get("verdict") or "").strip().upper()
     revision_count = int(result.get("revision_count") or 0)
     revision_budget = int(result.get("revision_budget") or _max_rounds(config))
     termination_reason = (
         "validator_pass" if outcome == "accepted"
         else "validator_review_required" if verdict == "REVIEW_REQUIRED"
+        else str(result["termination_reason"]) if result.get("termination_reason")
         else "budget_exhausted" if outcome == "review_required" and revision_count >= revision_budget
-        else str(result.get("termination_reason") or "review_required")
+        else "review_required"
     )
     if result.get("outcome") == "review_required" and markdown:
         corrections = [
@@ -1003,8 +1046,12 @@ def run_cv_workflow(
         "warnings": list(result.get("warnings") or []),
         "research_warnings": list(result.get("research_warnings") or []),
         "validator_warnings": list(result.get("validator_warnings") or []),
+        "application_requirements": list(result.get("application_requirements") or []),
+        "cv_generation_trace": {"trace_schema_version": "cv_workflow_trace_v1", "workflow_steps": list(result.get("workflow_steps") or [])},
+        "llm_runtime_observations": runtime_observations,
         "final_corrections": list(result.get("corrections") or []),
-        "cv_sha256": hashlib.sha256(markdown.encode("utf-8")).hexdigest() if usable else "",
+        "cv_sha256": final_checksum,
+        **({"validated_cv_sha256": final_checksum} if use_template and outcome == "accepted" else {}),
         "job_review_sha256": hashlib.sha256(job_review.encode("utf-8")).hexdigest() if job_review else "",
         "pdf_status": "pending" if usable else "failed",
         "pdf_sha256": "",

@@ -699,10 +699,11 @@ def _cv_review_state(
     fit_classification: str | None,
     generation_status: str,
     has_content: bool,
+    has_application_requirements: bool = False,
 ) -> str:
     if fit_classification == "stretch" and has_content:
         return "stretch"
-    if generation_status == "review_required" and has_content:
+    if (generation_status == "review_required" or has_application_requirements) and has_content:
         return "manual_required"
     if generation_status == "generated" and has_content:
         return "approved"
@@ -1652,6 +1653,7 @@ def _execute_single_job_stage7(
             fit_classification=persisted_fit_classification,
             generation_status=generation_status,
             has_content=content is not None,
+            has_application_requirements=bool(generation.get("application_requirements")),
         )
         submission_clearance = (
             "eligible"
