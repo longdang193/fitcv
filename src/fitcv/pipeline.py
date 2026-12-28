@@ -6644,6 +6644,18 @@ def run_pipeline(
         ) -> tuple[bool, dict[str, Any] | None, str | None]:
             latency_ms = int((time.monotonic() - cv_generation_started_monotonic) * 1000)
             canonical_result = cast(dict[str, Any], generation_state.get("canonical_result") or {})
+            from fitcv.screening_prerequisites import objective_prerequisite_confirmation_messages
+
+            objective_requirements = objective_prerequisite_confirmation_messages(job, profile)
+            application_requirements = list(dict.fromkeys([
+                *[item for item in canonical_result.get("application_requirements") or [] if isinstance(item, str)],
+                *objective_requirements,
+            ]))
+            if application_requirements:
+                canonical_result["application_requirements"] = application_requirements
+                warnings = list(canonical_result.get("quality_warnings") or [])
+                warnings.extend(item for item in application_requirements if item not in warnings)
+                canonical_result["quality_warnings"] = warnings
             cv_generation_input_fingerprint = str(
                 cv_generation_input_fingerprint
                 or canonical_result.get("cv_generation_input_fingerprint")
@@ -6706,6 +6718,10 @@ def run_pipeline(
                 original_outcome=canonical_status,
                 render_acceptance=render_acceptance,
             )
+            if application_requirements:
+                envelope = json.loads(str(version.get("quality_warnings_json") or "{}"))
+                envelope["application_requirements"] = application_requirements
+                version["quality_warnings_json"] = json.dumps(envelope, sort_keys=True)
             version["generation_status"] = (
                 "generated" if canonical_status == "accepted" else canonical_status
             )
@@ -6773,10 +6789,12 @@ def run_pipeline(
                 version["pdf_content_blob"] = pdf_content
             version["pdf_error_message"] = pdf_error_message
             review_state = (
-                "stretch"
+                "manual_required"
+                if application_requirements and bool(cv)
+                else "stretch"
                 if fit == "stretch" and bool(cv)
                 else "manual_required"
-                if (canonical_status == "review_required" or canonical_result.get("application_requirements")) and bool(cv)
+                if canonical_status == "review_required" and bool(cv)
                 else "approved"
                 if canonical_status == "accepted" and bool(cv)
                 else "none"

@@ -274,3 +274,21 @@ def test_dated_duplicate_does_not_lose_freshness_to_undated_named_mirror():
     assert kept[0]["company_name_attribution"]["source"] == "verified_same_requisition_named_provider"
     assert kept[0]["published_at"] == "2023-04-13"
     assert apply_pre_enrichment_global_filters(kept, {"global_job_filters.max_age_days": 30})["rejected"][0]["reasons"] == ["job_too_stale"]
+
+
+
+def test_objective_prerequisite_confirmation_blocks_submission_not_cv_content():
+    from fitcv.screening_prerequisites import objective_prerequisite_confirmation_messages
+    from fitcv_cp.worker_job import _cv_review_state
+    from fitcv.shortlist_selection import is_explicit_student_or_entry_level_role
+
+    job = _source_job("Pflichtpraktikum Marketing", "Nachweis eines Pflichtpraktikums erforderlich")
+    marks = assess_objective_prerequisites(job, _profile())
+    job["marks"] = marks
+    requirements = objective_prerequisite_confirmation_messages(job, _profile())
+    assert len(requirements) == 1 and "Pflichtpraktikum" in requirements[0]
+    for fit in ("strong", "stretch"):
+        assert _cv_review_state(fit_classification=fit, generation_status="generated", has_content=True, has_application_requirements=True) == "manual_required"
+    assert objective_prerequisite_confirmation_messages(_source_job("Internship", "Fluent German required"), _profile()) == []
+    assert not is_explicit_student_or_entry_level_role(_job("Oberarzt (m/w/d) Intern im Zentrum", seniority="senior", experience_level="Internship"))
+    assert is_explicit_student_or_entry_level_role(_job("Data Science Intern"))

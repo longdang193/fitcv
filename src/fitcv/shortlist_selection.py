@@ -76,10 +76,6 @@ _HARD_SCREENING_DISPOSITIONS = frozenset(
 _HARD_SCREENING_STATUSES = frozenset(
     {"excluded", "hard_excluded", "hard_exclusion", "rejected", "failed"}
 )
-_EARLY_CAREER_ROLE_PATTERN = re.compile(
-    r"\b(?:student|working[\s_-]+student|werkstudent|intern(?:ship)?|entry[\s_-]+level|graduate)\b",
-    re.IGNORECASE,
-)
 _DERIVED_COVERAGE_FIELDS = (
     "coverage",
     "coverage_summary",
@@ -97,11 +93,9 @@ _DERIVED_COVERAGE_FIELDS = (
 
 def is_explicit_student_or_entry_level_role(job: Mapping[str, Any]) -> bool:
     """Return True when explicit job metadata identifies a student or entry-level role."""
-    role_text = " ".join(
-        str(job.get(field) or "")
-        for field in ("title", "job_title", "role_category", "employment_category", "contract_type", "experience_level")
-    ).replace("_", " ")
-    return bool(_EARLY_CAREER_ROLE_PATTERN.search(role_text))
+    from fitcv.rule_filter import is_explicit_early_career_role
+
+    return is_explicit_early_career_role(job)
 
 
 def shadow_rejected_derived_coverage(

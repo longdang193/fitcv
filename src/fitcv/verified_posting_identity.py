@@ -13,7 +13,7 @@ import unicodedata
 from collections import defaultdict
 from collections.abc import Mapping
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit
+from urllib.parse import SplitResult, parse_qsl, urlencode, urlsplit
 
 
 _SPACE = re.compile(r"\s+")
@@ -38,7 +38,7 @@ def _key(value: object) -> str:
     return _text(value).casefold()
 
 
-def _url(value: object):
+def _url(value: object) -> SplitResult | None:
     try:
         parsed = urlsplit(str(value or "").strip())
     except ValueError:

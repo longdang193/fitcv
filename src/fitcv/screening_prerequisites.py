@@ -21,7 +21,7 @@ _SCHOOL_ROLE = re.compile(r"\bschülerpraktikum\b|\bschool\s+(?:pupil|student)\s
 _SCHOOL_CONDITION = re.compile(r"\b(?:schulzeit|schulferien|school\s+holidays|currently\s+attend\w*\s+school)\b", re.I)
 _OPTIONAL = re.compile(r"\b(?:preferred|desirable|optional|ideally|nice\s+to\s+have|wünschenswert|idealerweise|von vorteil|plus)\b", re.I)
 _AMBIGUOUS_ALT = re.compile(r"\b(?:or|oder)\b(?!\s+(?:a\s+)?related\s+(?:field|discipline)\b)", re.I)
-_MANDATORY_INTERNSHIP = re.compile(r"\bmandatory internship\b|\bcompulsory internship\b|\bpflichtpraktikum\b", re.I)
+_MANDATORY_INTERNSHIP = re.compile(r"\bmandatory internship\b|\bcompulsory internship\b|\bpflichtpraktik(?:um(?:s)?|a)\b", re.I)
 _MANDATORY_INTERNSHIP_PROOF = re.compile(
     r"\b(?:prescribed|required|proof|confirmation|regulations|must|curricul\w*|"
     r"nachweis|vorgeschrieben|prüfungsordnung|studienordnung|pflichtpraktikum)\b", re.I
@@ -244,3 +244,31 @@ def assess_objective_prerequisites(
             and not re.search(r"pflichtpraktikum\s*(?:/|oder|or)\s*(?:freiwillig|voluntary)|(?:freiwillig|voluntary)\w*\s+(?:praktikum|internship)\s*(?:/|oder|or)", source, re.I)):
         add("mandatory_internship", title, detail="University-mandated internship status is not confirmed for the explicitly labelled mandatory internship.")
     return list(result.values())
+
+
+def objective_prerequisite_confirmation_messages(
+    job: Mapping[str, Any], candidate_profile: Mapping[str, Any] | None,
+) -> list[str]:
+    """Keep objectively unresolved application prerequisites separate from CV text quality.
+
+    Recompute on the exact candidate snapshot so manual regeneration and the automatic
+    workflow have the same clearance rule; explicit screening marks cover inputs whose
+    extracted source was narrowed in the downstream handoff. No language fit is evaluated.
+    """
+    marks = list(assess_objective_prerequisites(job, candidate_profile))
+    for key in ("marks", "rule_filter_marks", "objective_credential_marks"):
+        value = job.get(key)
+        if isinstance(value, list):
+            marks.extend(dict(mark) for mark in value if isinstance(mark, Mapping))
+    messages: list[str] = []
+    for mark in marks:
+        if mark.get("code") not in {"objective_credential_review", "objective_credential_conflict"}:
+            continue
+        detail = mark.get("details")
+        quote = str(detail.get("source_quote") or "").strip() if isinstance(detail, Mapping) else ""
+        message = str(mark.get("message") or "Confirm objective job prerequisite.").strip()
+        if quote:
+            message += " Source requirement: " + quote
+        if message and message not in messages:
+            messages.append(message)
+    return messages

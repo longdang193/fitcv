@@ -701,9 +701,11 @@ def _cv_review_state(
     has_content: bool,
     has_application_requirements: bool = False,
 ) -> str:
+    if has_application_requirements and has_content:
+        return "manual_required"
     if fit_classification == "stretch" and has_content:
         return "stretch"
-    if (generation_status == "review_required" or has_application_requirements) and has_content:
+    if generation_status == "review_required" and has_content:
         return "manual_required"
     if generation_status == "generated" and has_content:
         return "approved"
@@ -1649,11 +1651,17 @@ def _execute_single_job_stage7(
             )
             or None
         )
+        from fitcv.screening_prerequisites import objective_prerequisite_confirmation_messages
+
+        application_requirements = list(dict.fromkeys([
+            *[item for item in generation.get("application_requirements") or [] if isinstance(item, str)],
+            *objective_prerequisite_confirmation_messages(job, profile),
+        ]))
         review_state = _cv_review_state(
             fit_classification=persisted_fit_classification,
             generation_status=generation_status,
             has_content=content is not None,
-            has_application_requirements=bool(generation.get("application_requirements")),
+            has_application_requirements=bool(application_requirements),
         )
         submission_clearance = (
             "eligible"
@@ -1661,6 +1669,8 @@ def _execute_single_job_stage7(
             and review_state in {"none", "approved"}
             else "blocked"
         )
+        warnings = list(generation.get("warnings") or [])
+        warnings.extend(item for item in application_requirements if item not in warnings)
         final_cv_evidence = build_final_cv_evidence_envelope(
             artifact_version_id=reserved_version_id,
             content_checksum=content_checksum,
@@ -1675,8 +1685,10 @@ def _execute_single_job_stage7(
             ),
             trim_count=generation.get("trim_count", generation.get("trim_attempt_count", 0)),
             outcome=generation.get("outcome"),
-            warnings=generation.get("warnings"),
+            warnings=warnings,
         )
+        if application_requirements:
+            final_cv_evidence["application_requirements"] = application_requirements
         if effective_manual_selection is not None:
             final_cv_evidence["manual_selection"] = {
                 **effective_manual_selection,
