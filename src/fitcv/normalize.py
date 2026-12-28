@@ -22,6 +22,7 @@ from html.parser import HTMLParser
 from typing import Any, Mapping
 
 from fitcv.ingest import build_source_location, snake_case_keys
+from fitcv.verified_posting_identity import consolidate_verified_postings
 
 # ── whitespace ────────────────────────────────────────────────────────────────
 
@@ -150,11 +151,7 @@ def _description_hash(description: str) -> str:
 
 
 def deduplicate_near_duplicates(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Remove near-duplicates: same company_id + title + description hash.
-
-    Mindrift posts the same JD in Berlin, Cologne, and Hamburg with different
-    job_urls. This groups them and keeps only the first occurrence.
-    """
+    """Remove near-duplicates while preserving material location variants."""
     seen: set[tuple[str, str, str]] = set()
     result: list[dict[str, Any]] = []
     for job in jobs:
@@ -162,7 +159,8 @@ def deduplicate_near_duplicates(jobs: list[dict[str, Any]]) -> list[dict[str, An
         if key not in seen:
             seen.add(key)
             result.append(job)
-    return result
+    kept, _ = consolidate_verified_postings(list(enumerate(result)))
+    return kept
 
 
 def _near_duplicate_key(job: dict[str, Any]) -> tuple[str, str, str]:
@@ -239,7 +237,7 @@ def normalize_batch_with_exclusions(
         seen_identities.add(identity)
         exact_kept_indices.add(input_index)
 
-    final_kept: list[dict[str, Any]] = []
+    indexed_kept: list[tuple[int, dict[str, Any]]] = []
     seen_keys: set[tuple[str, str, str]] = set()
     for input_index, job in enumerate(normalized):
         if input_index not in exact_kept_indices:
@@ -253,8 +251,10 @@ def normalize_batch_with_exclusions(
             })
             continue
         seen_keys.add(key)
-        final_kept.append(job)
+        indexed_kept.append((input_index, job))
 
+    final_kept, cross_provider_excluded = consolidate_verified_postings(indexed_kept)
+    excluded.extend(cross_provider_excluded)
     excluded.sort(key=lambda row: int(row.get("input_index", 0)))
     return final_kept, excluded
 

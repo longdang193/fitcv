@@ -1,0 +1,246 @@
+"""Conservative screening checks for source-backed objective prerequisites.
+
+These are not a general fit evaluator: no skills, languages, inferred
+qualifications or field similarity are grounds for rejection here.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping
+from typing import Any
+
+
+_SPACE = re.compile(r"\s+")
+_ACTIVE = {"present", "current", "ongoing", "now", "seit", "heute", "laufend", "in progress", "bis heute"}
+_DOCTORATE = re.compile(r"\b(?:ph\.?\s*d\.?|doctorat(?:e|al)|doktorand(?:in)?|promotion)\b", re.I)
+_UNIVERSITY = re.compile(r"\b(?:master|bachelor|m\.?\s*sc\.?|b\.?\s*sc\.?|m\.?\s*a\.?|b\.?\s*a\.?)\b", re.I)
+_PHD_ENROLMENT = re.compile(r"\b(?:ph\.?\s*d\.?|doctoral)\s+(?:student|candidate)\b|\b(?:doktorand(?:in)?|promovierend[eern]*)\b", re.I)
+_PHD_YEAR_STAGE = re.compile(r"\b(?:in (?:your|the) (?:third|3rd) year or later|(?:at least|minimum) (?:the )?third year)\b", re.I)
+_SCHOOL_ROLE = re.compile(r"\bschülerpraktikum\b|\bschool\s+(?:pupil|student)\s+internship\b", re.I)
+_SCHOOL_CONDITION = re.compile(r"\b(?:schulzeit|schulferien|school\s+holidays|currently\s+attend\w*\s+school)\b", re.I)
+_OPTIONAL = re.compile(r"\b(?:preferred|desirable|optional|ideally|nice\s+to\s+have|wünschenswert|idealerweise|von vorteil|plus)\b", re.I)
+_AMBIGUOUS_ALT = re.compile(r"\b(?:or|oder)\b(?!\s+(?:a\s+)?related\s+(?:field|discipline)\b)", re.I)
+_MANDATORY_INTERNSHIP = re.compile(r"\bmandatory internship\b|\bcompulsory internship\b|\bpflichtpraktikum\b", re.I)
+_MANDATORY_INTERNSHIP_PROOF = re.compile(
+    r"\b(?:prescribed|required|proof|confirmation|regulations|must|curricul\w*|"
+    r"nachweis|vorgeschrieben|prüfungsordnung|studienordnung|pflichtpraktikum)\b", re.I
+)
+_WORK_PERMIT = re.compile(r"\b(?:work permit|right to work|work authori[sz]ation|arbeitserlaubnis|arbeitsgenehmigung)\b", re.I)
+# Only unqualified *total professional experience* upper bounds are directly
+# comparable with the dated professional record; sector-specific caps are not.
+_TOTAL_EXP_CAP = re.compile(
+    r"(?:less than|fewer than|no more than|at most|up to|maximum(?: of)?)\s+"
+    r"(?P<amount>\d+|one|two|three|four|five)\s+years?\s+(?:of\s+)?(?:professional|work)\s+experience[.!]?",
+    re.I,
+)
+_ANY_EXP_CAP = re.compile(r"\b(?:up to|less than|fewer than|maximum(?: of)?|bis zu|maximal|höchstens)\s+(?:\d+|one|two|three|four|five|eins|zwei|drei|vier|fünf)\s+(?:years?|jahr\w*)\s+(?:of\s+)?(?:work\s+experience|professional\s+experience|arbeitserfahrung|berufserfahrung)\b", re.I)
+_NUMBER_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5}
+
+# Explicit, narrow credentials. A missing credential in a profile is uncertainty
+# (review), not proof the candidate does not hold it.
+_CREDENTIAL_RULES = (
+    ("pharmacy_second_state_exam", re.compile(r"\b(?:2\.|zweites?|second)\s*(?:staats\s*examen|state\s+exam(?:ination)?)\b", re.I), re.compile(r"\b(?:2\.|zweites?|second)\s*(?:staats\s*examen|state\s+exam(?:ination)?)\b", re.I)),
+    ("law_degree", re.compile(r"\b(?:abgeschlossen\w*\s+juristisches\s+studium|completed\s+law\s+degree|degree\s+in\s+law)\b", re.I), re.compile(r"\b(?:law|juris doctor|ll\.?\s*[bm]\.?|rechtswissenschaft\w*|juristisches?\s+studium|jura)\b", re.I)),
+    ("speech_therapy_qualification", re.compile(r"\b(?:abgeschlossen\w*\s+(?:berufs)?ausbildung\s+als\s+logopäd\w*|qualified\s+speech\s+(?:and\s+language\s+)?therapist)\b", re.I), re.compile(r"\b(?:logopäd\w*|speech\s+(?:and\s+language\s+)?therap\w*)\b", re.I)),
+    ("legal_professional_training", re.compile(r"\babgeschlossen\w*\s+(?:berufs)?ausbildung\s+als\s+rechtsanwaltsfachangestellte\w*\b", re.I), re.compile(r"\b(?:rechtsanwaltsfachangestellte\w*|rechtsfachwirt\w*)\b", re.I)),
+)
+
+
+def _text(value: object) -> str:
+    return _SPACE.sub(" ", str(value or "")).strip()
+
+
+def _rows(profile: Mapping[str, Any], key: str, alternative: str = "") -> list[Mapping[str, Any]]:
+    entries = profile.get(key)
+    if entries is None and alternative:
+        entries = profile.get(alternative)
+    return [entry for entry in entries if isinstance(entry, Mapping)] if isinstance(entries, list) else []
+
+
+def _active_study(profile: Mapping[str, Any]) -> tuple[bool, bool, list[str]]:
+    """Return known active doctorate, known university stage, and active level labels."""
+    levels = []
+    current_doctorate = False
+    current_university = False
+    for entry in _rows(profile, "education"):
+        degree = _text(entry.get("degree"))
+        status = _text(entry.get("end") or entry.get("end_date") or entry.get("status")).casefold()
+        if status not in _ACTIVE:
+            # Missing/ambiguous doctorate dates leave concurrent enrolment open.
+            if _DOCTORATE.search(degree) and not re.fullmatch(r"\d{4}(?:-\d{2}(?:-\d{2})?)?", status):
+                levels.append("")
+            continue
+        levels.append(degree)
+        current_doctorate |= bool(_DOCTORATE.search(degree))
+        current_university |= bool(_UNIVERSITY.search(degree))
+    return current_doctorate, current_university, levels
+
+
+def _month_ordinal(value: Any) -> int | None:
+    # Exclude year-only/imprecise and ongoing records: use a conservative lower
+    # bound from completed, dated professional records only.
+    match = re.fullmatch(r"(\d{4})-(\d{2})(?:-\d{2})?", _text(value))
+    if not match or not 1 <= int(match.group(2)) <= 12:
+        return None
+    return int(match.group(1)) * 12 + int(match.group(2)) - 1
+
+
+def _professional_months_lower_bound(profile: Mapping[str, Any]) -> int:
+    periods: set[int] = set()
+    for entry in _rows(profile, "experiences", "experience"):
+        label = " ".join(_text(entry.get(k)) for k in ("role", "title", "employment_type", "type"))
+        if re.search(r"\b(?:intern(?:ship)?|praktikant|volunteer|student|apprentice|trainee)\b", label, re.I):
+            continue
+        if not _text(entry.get("company") or entry.get("employer")) or not label.strip():
+            continue
+        start = _month_ordinal(entry.get("start") or entry.get("start_date"))
+        end = _month_ordinal(entry.get("end") or entry.get("end_date"))
+        if start is not None and end is not None and 0 < end - start <= 12 * 80:
+            # Dates at month precision establish all intervening months, not the
+            # start/end partial month. Union removes overlapping roles.
+            periods.update(range(start + 1, end))
+    return len(periods)
+
+
+def _credential_evidence(profile: Mapping[str, Any], pattern: re.Pattern[str], *, allow_certifications: bool = True) -> bool:
+    for entry in _rows(profile, "education"):
+        end = _text(entry.get("end") or entry.get("end_date"))
+        if end and end.casefold() not in _ACTIVE and pattern.search(" ".join(_text(entry.get(k)) for k in ("degree", "field"))):
+            return True
+    return allow_certifications and any(pattern.search(_text(entry.get("name") or entry.get("title"))) for entry in _rows(profile, "certifications"))
+
+
+def _source_quotes(job: Mapping[str, Any]) -> list[tuple[str, bool, bool]]:
+    """Return exact source anchors, their verification status, and OR-parent status.
+
+    Re-check literal source presence even for verified metadata. Unverified
+    extraction spans which can be independently located permit review only.
+    """
+    source = _text(job.get("description_cleaned") or job.get("description")).casefold()
+    rows = job.get("mandatory_clauses")
+    if not source or not isinstance(rows, list):
+        return []
+    result = []
+    child_ids = {
+        str(child_id)
+        for row in rows if isinstance(row, Mapping) and row.get("compound_operator") == "OR"
+        for child_id in (row.get("child_occurrence_ids") or [])
+    }
+    for row in rows:
+        if not isinstance(row, Mapping) or row.get("required") is not True:
+            continue
+        if row.get("compound_child") or str(row.get("occurrence_id") or "") in child_ids:
+            continue
+        if row.get("clause_type") not in {"education", "qualification", "employment_constraint", "certification", "experience"}:
+            continue
+        spans = row.get("source_spans")
+        if not isinstance(spans, list):
+            continue
+        for span in spans:
+            if not isinstance(span, Mapping) or span.get("source_field") != "description":
+                continue
+            quote = _text(span.get("text"))
+            if not quote or quote.casefold() not in source or _OPTIONAL.search(quote):
+                continue
+            # A preferred/optional qualifier immediately preceding an extracted
+            # quote must not turn into a source-proven requirement.
+            idx = source.find(quote.casefold())
+            if re.search(r"(?:ideally|preferred|optional|desirable|idealerweise|wünschenswert|von vorteil)\s*[:–-]?\s*$", source[max(0, idx-40):idx], re.I):
+                continue
+            end = idx + len(quote.casefold())
+            if re.match(r"\s*(?:is|are)?\s*(?:not required|not necessary|not a requirement|nicht erforderlich|nicht notwendig|kein muss|optional|preferred|wünschenswert)", source[end:end+45], re.I):
+                continue
+            result.append((quote, row.get("source_grounding") == "verified", row.get("compound_operator") == "OR"))
+    return result
+
+
+def assess_objective_prerequisites(
+    job: Mapping[str, Any], candidate_profile: Mapping[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Identify known conflicts and review-only unknown objective prerequisites.
+
+    Candidate profile absence is unknown. A known current degree-stage conflict
+    or dated *total* professional experience beyond a literal employer cap can
+    be rejected. Missing licenses, mandatory internship proof and authorization
+    remain review-only. Language and transferable subject relevance are excluded.
+    """
+    if candidate_profile is None:
+        return []
+    profile = candidate_profile
+    result: dict[str, dict[str, Any]] = {}
+    doctorate, university, levels = _active_study(profile)
+    unknown_active_level = any(not (_DOCTORATE.search(level) or _UNIVERSITY.search(level)) for level in levels)
+    title = _text(job.get("title") or job.get("job_title"))
+    prefs = profile.get("preferences") or profile.get("search_preferences") or {}
+    prefs = prefs if isinstance(prefs, Mapping) else {}
+
+    def add(requirement: str, quote: str, *, conflict: bool = False, detail: str = "Confirm prerequisite against the candidate profile.") -> None:
+        code = "objective_credential_conflict" if conflict else "objective_credential_review"
+        previous = result.get(requirement)
+        if previous is not None and (not conflict or previous["code"] == code):
+            return
+        result[requirement] = {
+            "code": code,
+            "message": detail,
+            "details": {"requirement": requirement, "source_quote": quote, "assessment": "conflict" if conflict else "unknown"},
+        }
+
+    quotes = _source_quotes(job)
+    phd_context = any(_PHD_ENROLMENT.search(quote) for quote, _, _ in quotes)
+    for quote, verified, is_or in quotes:
+        ambiguous_alternative = is_or or bool(_AMBIGUOUS_ALT.search(quote))
+        if _PHD_ENROLMENT.search(quote) and not ambiguous_alternative and not doctorate:
+            conflict = verified and university and not unknown_active_level
+            add("current_doctorate_enrolment", quote, conflict=conflict,
+                detail="Required current doctoral enrolment conflicts with the documented active degree stage." if conflict else "Current doctoral enrolment is not confirmed.")
+        if phd_context and doctorate and _PHD_YEAR_STAGE.search(quote):
+            add("current_doctorate_year", quote, detail="Required year of doctoral enrolment is not confirmed.")
+        if _SCHOOL_ROLE.search(title) and _SCHOOL_CONDITION.search(quote):
+            conflict = verified and (university or doctorate) and not unknown_active_level
+            add("current_school_enrolment", quote, conflict=conflict,
+                detail="Required school-pupil internship conflicts with the documented active university stage." if conflict else "Current school-pupil status is not confirmed.")
+        if not ambiguous_alternative:
+            for requirement, requirement_pattern, profile_pattern in _CREDENTIAL_RULES:
+                if requirement == "pharmacy_second_state_exam" and not re.search(r"pharmaz|pharmazeut|pharmac", quote + " " + title, re.I):
+                    continue
+                if requirement_pattern.search(quote) and not _credential_evidence(profile, profile_pattern, allow_certifications=requirement != "law_degree"):
+                    add(requirement, quote, detail="A specific required credential is not confirmed in the profile.")
+            if _WORK_PERMIT.search(quote) and prefs.get("work_authorized") is not True:
+                add("work_authorization", quote, detail="Required work authorization is not confirmed by the profile.")
+            cap_match = _TOTAL_EXP_CAP.fullmatch(quote)
+            if cap_match:
+                amount = cap_match.group("amount").casefold()
+                bound_months = 12 * (int(amount) if amount.isdigit() else _NUMBER_WORDS[amount])
+                months = _professional_months_lower_bound(profile)
+                exclusive = quote.casefold().startswith(("less than", "fewer than"))
+                if verified and (months > bound_months or (exclusive and months >= bound_months)):
+                    add("maximum_total_professional_experience", quote, conflict=True,
+                        detail=f"Documented non-overlapping professional experience is at least {months} months, incompatible with the employer's total-experience cap.")
+                elif not verified or not _rows(profile, "experiences", "experience") or any(
+                    _month_ordinal(entry.get("start") or entry.get("start_date")) is None
+                    or _month_ordinal(entry.get("end") or entry.get("end_date")) is None
+                    for entry in _rows(profile, "experiences", "experience")
+                ):
+                    add("maximum_total_professional_experience", quote,
+                        detail="Exact total professional experience is not confirmed against the employer's cap.")
+        # Alternatives between study and examination regulations do not make
+        # the internship voluntary. Only a genuinely different internship
+        # option prevents the mandatory requirement from being marked.
+        if (_MANDATORY_INTERNSHIP.search(quote) and _MANDATORY_INTERNSHIP_PROOF.search(quote)
+                and prefs.get("mandatory_internship") is not True
+                and not re.search(r"\b(?:voluntary|freiwillig\w*|optional|thesis|abschlussarbeit)\b", quote, re.I)
+                and not is_or):
+            add("mandatory_internship", quote, detail="University-mandated internship status or required proof is not confirmed.")
+        if _ANY_EXP_CAP.search(quote) and not _TOTAL_EXP_CAP.fullmatch(quote):
+            add("maximum_scoped_professional_experience", quote,
+                detail="An experience cap has a specific or ambiguous scope; confirm the relevant experience rather than counting all professional history.")
+    # An explicitly labelled mandatory internship is itself a source fact, but
+    # mixed internship/thesis/voluntary roles are not treated as mandatory.
+    source = _text(job.get("description_cleaned") or job.get("description"))
+    if (prefs.get("mandatory_internship") is not True and _MANDATORY_INTERNSHIP.search(title)
+            and not re.search(r"\b(?:or|oder)\b|/|\(pflicht-\)", title, re.I)
+            and _MANDATORY_INTERNSHIP.search(source)
+            and not re.search(r"pflichtpraktikum\s*(?:/|oder|or)\s*(?:freiwillig|voluntary)|(?:freiwillig|voluntary)\w*\s+(?:praktikum|internship)\s*(?:/|oder|or)", source, re.I)):
+        add("mandatory_internship", title, detail="University-mandated internship status is not confirmed for the explicitly labelled mandatory internship.")
+    return list(result.values())

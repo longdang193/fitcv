@@ -1,0 +1,245 @@
+"""Conservative cross-provider posting consolidation and employer attribution.
+
+A shared posting URL/requisition is necessary (not just similar copy) to
+consolidate. Original provider records remain in the intake ledger; only one
+representative continues to the paid enrichment stage.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import unicodedata
+from collections import defaultdict
+from collections.abc import Mapping
+from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit
+
+
+_SPACE = re.compile(r"\s+")
+# A scraped bulleted list and the same flattened HTML content can differ in
+# line breaks, bullet glyphs and an omitted decorative ampersand. Retain all
+# letters/digits and other punctuation (e.g. C++ versus C#).
+_FORMATTING = re.compile(r"[\s\u2022\u2023\u25cf\u25e6\u2043&]+")
+_LOCALE_REQ = re.compile(r"^/(?:[a-z]{2}|global)/[a-z]{2}/jobs?/([0-9]+)(?:/[^/]+)?/?$", re.I)
+_POSTING_PATH = re.compile(r"/(?:jobs?|viewjob|detailed-view|job-detail|job-opening|vacanc(?:y|ies)|positions?)/[^/]+", re.I)
+_REQ_QUERY_KEYS = {"jk", "jobid", "job_id", "reqid", "req_id", "requisitionid", "positionid", "gh_jid"}
+_TRACKING_QUERY_KEYS = {"ref", "trk", "trackingid", "gh_src"}
+_CAREER_HOST_PREFIXES = {"jobs", "career", "careers", "karriere"}
+_CITY_ALIASES = {"munich": "münchen", "cologne": "köln", "nuremberg": "nürnberg", "frankfurt am main": "frankfurt"}
+_COUNTRY_ALIASES = {"deutschland": "de", "germany": "de", "de": "de", "austria": "at", "österreich": "at", "at": "at", "switzerland": "ch", "schweiz": "ch", "ch": "ch", "united states": "us", "usa": "us", "us": "us", "united kingdom": "gb", "uk": "gb", "gb": "gb", "canada": "ca", "france": "fr", "italy": "it", "italia": "it", "nederland": "nl", "netherlands": "nl", "poland": "pl", "spain": "es"}
+
+
+def _text(value: object) -> str:
+    return _SPACE.sub(" ", unicodedata.normalize("NFKC", str(value or ""))).strip()
+
+
+def _key(value: object) -> str:
+    return _text(value).casefold()
+
+
+def _url(value: object):
+    try:
+        parsed = urlsplit(str(value or "").strip())
+    except ValueError:
+        return None
+    if parsed.scheme.casefold() not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
+        return None
+    try:
+        if parsed.port not in (None, 80 if parsed.scheme.casefold() == "http" else 443):
+            return None
+    except ValueError:
+        return None
+    return parsed
+
+
+def _domain_is(host: str, domain: str) -> bool:
+    return host == domain or host.endswith("." + domain)
+
+
+def posting_target(value: object) -> str | None:
+    """Return a posting-specific target key, never a generic careers home page."""
+    url = _url(value)
+    if url is None:
+        return None
+    host = url.hostname.casefold()
+    path = url.path.rstrip("/")
+    query = [(k, v) for k, v in parse_qsl(url.query, keep_blank_values=False)]
+    if _domain_is(host, "linkedin.com"):
+        job_id = re.fullmatch(r"/jobs/view/(?:[^/]*-)?(\d+)", path)
+        if job_id:
+            return f"linkedin:job:{job_id.group(1)}"
+    if _domain_is(host, "indeed.com") and path.casefold() == "/viewjob":
+        query_ids = [v for k, v in query if k.casefold() == "jk"]
+        if len(query_ids) == 1:
+            return f"indeed:job:{query_ids[0]}"
+    # Locale aliases sharing the exact same host and numeric requisition path
+    # (e.g. /de/de/job/112513/title vs /global/en/job/112513). Do not use an
+    # employer name or a number found at arbitrary URL positions as identity.
+    locale_req = _LOCALE_REQ.fullmatch(path)
+    if locale_req:
+        return f"{host}:job:{locale_req.group(1)}"
+    target_query = tuple(sorted((k, v) for k, v in query if k.casefold() not in _TRACKING_QUERY_KEYS and not k.casefold().startswith("utm_")))
+    if not (_POSTING_PATH.search(path) or any(k.casefold() in _REQ_QUERY_KEYS for k, _ in target_query)):
+        return None
+    return f"{host}{path}?{urlencode(target_query)}"
+
+
+def _target_keys(job: Mapping[str, Any]) -> set[str]:
+    return {key for field in ("job_url", "apply_url") if (key := posting_target(job.get(field))) is not None}
+
+
+def _locality(job: Mapping[str, Any]) -> tuple[str, str]:
+    source = job.get("source_location")
+    source = source if isinstance(source, Mapping) else {}
+    raw_parts = [_key(part) for part in str(source.get("raw_text") or job.get("location") or "").split(",") if _key(part)]
+    city = _key(source.get("city_raw") or (raw_parts[0] if raw_parts else ""))
+    if city.startswith("greater ") and city.endswith(" area"):
+        city = city[8:-5].strip()
+    city = _CITY_ALIASES.get(city, city)
+    country = _key(source.get("country_raw") or (raw_parts[-1] if len(raw_parts) > 1 and raw_parts[-1] in _COUNTRY_ALIASES else ""))
+    return city, _COUNTRY_ALIASES.get(country, country)
+
+
+def _compatible_locality(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
+    left_city, left_country = _locality(left)
+    right_city, right_country = _locality(right)
+    return bool(left_city and left_city == right_city and (not left_country or not right_country or left_country == right_country))
+
+
+def _compatible_mode(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
+    def mode(row: Mapping[str, Any]) -> str:
+        value = _key(row.get("work_type"))
+        return {"remote": "remote", "hybrid": "hybrid", "onsite": "onsite", "on-site": "onsite"}.get(value, "")
+    a, b = mode(left), mode(right)
+    return not a or not b or a == b
+
+
+def _desc_key(job: Mapping[str, Any]) -> str:
+    body = _FORMATTING.sub("", _key(job.get("description")))
+    return hashlib.sha256(body.encode("utf-8")).hexdigest() if body else ""
+
+
+def _company_compatible(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
+    a, b = _key(left.get("company_name")), _key(right.get("company_name"))
+    return not a or not b or a == b
+
+
+def _representative_score(job: Mapping[str, Any]) -> tuple[bool, str, bool, bool]:
+    # Prefer known publication dates first, preventing an undated mirror from
+    # bypassing freshness, then identified employer and direct application link.
+    date = str(job.get("published_at") or "")[:10]
+    date = date if re.fullmatch(r"\d{4}-\d{2}-\d{2}", date) else ""
+    return bool(date), date, bool(_text(job.get("company_name"))), bool(job.get("apply_url"))
+
+
+def _attributed_employer(job: dict[str, Any], donors: list[dict[str, Any]]) -> None:
+    """Fill name only if employer-branded direct host, source quote, and named donor agree."""
+    if _text(job.get("company_name")):
+        return
+    url = _url(job.get("apply_url"))
+    if url is None or posting_target(job.get("apply_url")) is None:
+        return
+    labels = url.hostname.casefold().split(".")
+    if len(labels) != 3 or labels[0] not in _CAREER_HOST_PREFIXES:
+        return
+    employer_label = labels[1]
+    if employer_label in {"indeed", "linkedin", "join", "workday", "myworkdayjobs", "greenhouse", "lever", "adzuna", "workingstudentjobs"}:
+        return
+    body = _text(job.get("description"))
+    for donor in donors:
+        name = _text(donor.get("company_name"))
+        if not name or _key(name) != employer_label or not _compatible_locality(job, donor):
+            continue
+        # No guessing from domain alone: employer must identify itself in the
+        # actual JD, plus named duplicate-title/location source corroboration.
+        anchor = re.search(r"\b(?:at|about|über|bei)\s+" + re.escape(name) + r"\b", body, re.I)
+        if anchor is None:
+            continue
+        job["company_name"] = name
+        job["company_name_attribution"] = {
+            "source": "direct_employer_host_own_source_quote_and_named_provider",
+            "source_quote": anchor.group(0),
+            "apply_hostname": url.hostname,
+            "donor_job_url": donor.get("job_url"),
+        }
+        return
+
+
+def consolidate_verified_postings(
+    indexed_jobs: list[tuple[int, dict[str, Any]]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return deterministic surviving normalized inputs and duplicate ledger rows."""
+    # Copy to avoid changing caller's raw inputs or standalone dedupe contract.
+    items = [(i, dict(job)) for i, job in indexed_jobs]
+    by_title: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for _, job in items:
+        if _text(job.get("company_name")):
+            by_title[_key(job.get("title") or job.get("job_title"))].append(job)
+    for _, job in items:
+        _attributed_employer(job, by_title.get(_key(job.get("title") or job.get("job_title")), []))
+
+    groups: list[list[tuple[int, dict[str, Any]]]] = []
+    # Target/title/body lookups are linear in row and source size. Pairwise
+    # checks only occur among postings already sharing verified identity.
+    seen: dict[tuple[str, str, str], list[int]] = defaultdict(list)
+    target_matches: dict[int, str] = {}
+    for index, job in items:
+        keys = _target_keys(job)
+        title = _key(job.get("title") or job.get("job_title"))
+        body = _desc_key(job)
+        provider = _key(job.get("source_provider"))
+        candidates = sorted({group for target in keys for group in seen.get((target, title, body), [])}) if provider and title and body else []
+        selected = None
+        for group_index in candidates:
+            members = groups[group_index]
+            # All members need compatible source metadata; a blank employer
+            # cannot bridge two conflicting named employers.
+            if not all(_company_compatible(job, member) and _compatible_locality(job, member) and _compatible_mode(job, member) for _, member in members):
+                continue
+            shared = sorted(keys.intersection(set.intersection(*(_target_keys(member) for _, member in members))))
+            providers = {_key(member.get("source_provider")) for _, member in members}
+            if not shared or not any(p and p != provider for p in providers):
+                continue
+            selected = group_index
+            target_matches[group_index] = shared[0]
+            break
+        if selected is None:
+            selected = len(groups)
+            groups.append([])
+        groups[selected].append((index, job))
+        if provider and title and body:
+            for target in keys:
+                group_ids = seen[(target, title, body)]
+                if selected not in group_ids:
+                    group_ids.append(selected)
+
+    kept: list[tuple[int, dict[str, Any]]] = []
+    excluded: list[dict[str, Any]] = []
+    for group_index, group in enumerate(groups):
+        rep_index, rep = max(group, key=lambda member: (_representative_score(member[1]), -member[0]))
+        # A verified common target/body/locality and mutually compatible names
+        # prove the same employer even if the dated representative lacks it.
+        if len(group) > 1 and not _text(rep.get("company_name")):
+            donor = next((member for _, member in group if _text(member.get("company_name"))), None)
+            if donor is not None:
+                rep["company_name"] = donor["company_name"]
+                rep["company_name_attribution"] = {
+                    "source": "verified_same_requisition_named_provider",
+                    "matching_target": target_matches[group_index],
+                    "donor_job_url": donor.get("job_url"),
+                }
+        kept.append((rep_index, rep))
+        for index, duplicate in group:
+            if index != rep_index:
+                excluded.append({
+                    **duplicate,
+                    "input_index": index,
+                    "dedupe_reason": "near_duplicate_job_posting",
+                    "dedupe_match_kind": "verified_cross_provider_target",
+                    "dedupe_matching_target": target_matches[group_index],
+                    "duplicate_of_job_url": rep.get("job_url"),
+                    "duplicate_of_run_job_id": rep.get("run_job_id"),
+                })
+    kept.sort(key=lambda member: member[0])
+    return [job for _, job in kept], sorted(excluded, key=lambda entry: int(entry["input_index"]))

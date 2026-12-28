@@ -54,6 +54,7 @@ from fitcv.embeddings import build_embedding_contract_fingerprint, get_embedding
 from fitcv.shortlist_progress import ShortlistProgress
 from fitcv.rule_filter import (
     SHORTLIST_ELIGIBILITY_POLICY_VERSION,
+    resolve_global_prefilter_settings,
     shortlist_filter_disposition,
 )
 from fitcv.ranking_contract import (
@@ -1040,11 +1041,7 @@ def execute_enrich_stage(
     normalized = list(state["normalized"])
     raw_jobs = list(state["raw_jobs"])
     with local_trace_scope("pipeline.enrich", run_id=run_id):
-        raw_global = config.get("global_job_filters", {})
-        global_settings = (
-            {f"global_job_filters.{k}": v for k, v in raw_global.items()}
-            if raw_global else None
-        )
+        global_settings = resolve_global_prefilter_settings(config)
         pre_filter = apply_pre_enrichment_global_filters(normalized, global_settings)
         pre_filter_passed_urls: set[str] = set(pre_filter["passed"])
         surviving_normalized = [
@@ -1215,6 +1212,7 @@ def execute_rule_filter_stage(
             profile["preferences"],
             config,
             candidate_fit_context=candidate_fit_context,
+            candidate_profile=profile,
         )
         combined_filter_result = {
             "passed": filter_result["passed"],

@@ -22,7 +22,7 @@ import re
 from dataclasses import dataclass
 from functools import lru_cache
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Mapping
 
 from fitcv.contracts import is_suppressed_mandatory_alias, suppressed_mandatory_clause_aliases
 from fitcv.fit_factors import (
@@ -31,6 +31,7 @@ from fitcv.fit_factors import (
     compile_fit_factor_evaluator,
 )
 from fitcv.semantic_snapshot import compile_semantic_policy, resolve_semantic_value
+from fitcv.screening_prerequisites import assess_objective_prerequisites
 
 
 logger = logging.getLogger(__name__)
@@ -385,6 +386,8 @@ def _get_selected_rule_filter_codes(config: dict[str, Any] | None) -> set[str]:
         if isinstance(rule_filter_cfg, dict)
         else None
     )
+    if config is not None and "rule_filter.selected_filters" in config:
+        selected_filters = config["rule_filter.selected_filters"]
     if not isinstance(selected_filters, list) or not selected_filters:
         return set(DEFAULT_SELECTED_RULE_FILTERS)
 
@@ -672,6 +675,25 @@ def check_domain_preference(job: dict[str, Any], prefs: dict[str, Any]) -> bool:
 
 # ── pre-enrichment global filter orchestrator ─────────────────────────────────
 
+def resolve_global_prefilter_settings(config: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Resolve frozen managed-run (flat) and CLI (nested) global filter settings.
+
+    Flattened control-plane values take precedence when both forms are present;
+    unrelated configuration never silently enables a disabled filter.
+    """
+    config = config or {}
+    nested = config.get("global_job_filters")
+    settings = {
+        f"global_job_filters.{key}": value
+        for key, value in (nested.items() if isinstance(nested, Mapping) else ())
+        if key in {"max_age_days", "applications_count_max"}
+    }
+    for key in ("global_job_filters.max_age_days", "global_job_filters.applications_count_max"):
+        if key in config:
+            settings[key] = config[key]
+    return settings
+
+
 def apply_pre_enrichment_global_filters(
     jobs: list[dict[str, Any]],
     global_settings: dict[str, Any] | None,
@@ -686,6 +708,7 @@ def apply_pre_enrichment_global_filters(
 
     When global_settings is None or empty, all jobs pass (filters disabled).
     """
+    global_settings = resolve_global_prefilter_settings(global_settings)
     if not global_settings:
         return {
             "passed": [str(j.get("job_url", "")) for j in jobs],
@@ -712,6 +735,39 @@ def apply_pre_enrichment_global_filters(
 
 # ── orchestrator ──────────────────────────────────────────────────────────────
 
+# Bare German "intern" means internal, not an internship. Only a clear role
+# pattern (or explicit contract/experience metadata) overrides inferred seniority.
+_EARLY_CAREER_WORDS = re.compile(
+    r"\b(?:working[\s_-]+student|student(?:ische[rn]?)?|werkstudent(?:in)?|"
+    r"internship|praktik(?:um|ant(?:in)?)|entry[\s_-]+level|graduate)\b", re.I
+)
+_ENGLISH_INTERN_ROLE = re.compile(
+    r"(?:^intern(?:\s+(?:[a-z][a-z-]+)|\s*[-–—:/,(]|$)|"
+    r"\b(?:marketing|engineering|research|finance|software|data|product|sales|business|"
+    r"operations|strategy|design|analyst|technical|graduate|ai|science|summer|sdr)\s+intern\b)", re.I
+)
+_GERMAN_INTERNAL_TITLE = re.compile(
+    r"(?:[-–—]\s*intern\s*$|\bintern\s+(?:im|in der|in den|für|bei)\b|"
+    r"\b(?:oberarzt|facharzt|chefarzt|arzt|geräteführer|fahrer)\b)", re.I
+)
+
+
+def is_explicit_early_career_role(job: Mapping[str, Any]) -> bool:
+    """Identify a genuine early-career job; share the guard with recall logic."""
+    title = str(job.get("title") or job.get("job_title") or "").replace("_", " ").strip()
+    metadata = " ".join(
+        str(job.get(field) or "") for field in
+        ("role_category", "employment_category", "experience_level")
+    ).replace("_", " ")
+    if _EARLY_CAREER_WORDS.search(title):
+        return True
+    if _GERMAN_INTERNAL_TITLE.search(title):
+        return False
+    if _EARLY_CAREER_WORDS.search(metadata) or re.fullmatch(r"\s*intern\s*", metadata, re.I):
+        return True
+    return bool(_ENGLISH_INTERN_ROLE.search(title))
+
+
 def apply_rule_filters(
     jobs: list[dict[str, Any]],
     prefs: dict[str, Any],
@@ -719,6 +775,7 @@ def apply_rule_filters(
     global_settings: dict[str, Any] | None = None,
     *,
     candidate_fit_context: CandidateFitContext | None = None,
+    candidate_profile: Mapping[str, Any] | None = None,
 ) -> dict[str, list]:
     """Apply deterministic policy checks and optional eligibility factors."""
     job_urls = [str(job.get("job_url") or "").strip() for job in jobs]
@@ -796,13 +853,11 @@ def apply_rule_filters(
                 )
             )
 
-        role_category_text = " ".join(
-            str(job.get(field) or "")
-            for field in ("title", "job_title", "role_category", "employment_category", "experience_level")
-        ).casefold().replace("_", " ")
-        early_career_category = bool(
-            re.search(r"\b(?:student|intern(?:ship)?|entry[ -]+level|graduate)\b", role_category_text)
-        )
+        early_career_category = is_explicit_early_career_role(job)
+        for prerequisite in assess_objective_prerequisites(job, candidate_profile):
+            marks.append(prerequisite)
+            if prerequisite["code"] == "objective_credential_conflict" and prerequisite["code"] not in reasons:
+                reasons.append(prerequisite["code"])
         for reason_code, check_fn in checks:
             if check_fn(job, prefs):
                 continue

@@ -1,0 +1,276 @@
+"""Regression tests for the actual December 28 intake/screening audit findings."""
+
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+import pytest
+
+from fitcv.normalize import normalize_batch_with_exclusions
+from fitcv.pipeline_stage_runner import execute_enrich_stage, execute_rule_filter_stage
+from fitcv.rule_filter import (
+    apply_pre_enrichment_global_filters,
+    apply_rule_filters,
+    is_explicit_early_career_role,
+    resolve_global_prefilter_settings,
+)
+from fitcv.screening_prerequisites import assess_objective_prerequisites
+from fitcv.verified_posting_identity import posting_target
+
+
+def _job(title="Data analysis internship", **overrides):
+    return {"job_url": "https://example.test/jobs/a", "title": title, "seniority": "entry", "location_type": "onsite", "job_family": "analytics", **overrides}
+
+
+def _profile(**overrides):
+    return {
+        "preferences": {"seniority_target": "junior"},
+        "education": [
+            {"degree": "Master of Science", "field": "Business Analytics", "start": "2024-10", "end": "Present"},
+            {"degree": "Bachelor's Degree", "field": "International Business", "start": "2015-09", "end": "2019-09"},
+        ],
+        "experiences": [
+            {"company": "A", "role": "Analyst", "start": "2019-06", "end": "2021-06"},
+            {"company": "B", "role": "Analyst", "start": "2021-09", "end": "2023-09"},
+        ],
+        **overrides,
+    }
+
+
+def _clause(quote, *, required=True, verified=True, kind="qualification", **extra):
+    return {"required": required, "clause_type": kind, "source_grounding": "verified" if verified else "unverified", "source_spans": [{"source_field": "description", "text": quote}], **extra}
+
+
+def _screen(job, profile=None):
+    profile = _profile() if profile is None else profile
+    return apply_rule_filters([job], profile.get("preferences", {}), candidate_profile=profile)
+
+
+def _source_job(title, quote, **clause_overrides):
+    return _job(title, description_cleaned=quote, mandatory_clauses=[_clause(quote, **clause_overrides)])
+
+
+def _paired_jobs():
+    return [
+        {"source": "linkedin", "sourceJobId": "4504788398", "run_job_id": "r1", "job_url": "https://de.linkedin.com/jobs/view/ai-internship-4504788398", "title": "Praktikant KI", "description": "Build models. Learn tools.", "location": "Neu-Isenburg, Hesse, Germany", "company_name": "Acme", "contract_type": "Full-time"},
+        {"source": "workingstudentjobs", "sourceJobId": "local-id", "run_job_id": "r2", "job_url": "https://www.workingstudentjobs.de/jobs/acme-123", "apply_url": "https://www.linkedin.com/jobs/view/4504788398?trk=mirror", "title": "Praktikant KI", "description": "• Build models. • Learn tools.", "location": "Neu-Isenburg, Hessen, DE", "company_name": "Acme", "contract_type": "Internship", "published_at": "2026-12-28"},
+    ]
+
+
+def test_frozen_flat_global_settings_override_nested_and_reject_before_enrichment():
+    older = (datetime.now(timezone.utc) - timedelta(days=40)).date().isoformat()
+    jobs = [_job(job_url="stale", published_at=older), _job(job_url="active", applications_count_int=300), _job(job_url="unknown")]
+    config = {"global_job_filters": {"max_age_days": 90, "applications_count_max": 500}, "global_job_filters.max_age_days": 30, "global_job_filters.applications_count_max": 200}
+    resolved = resolve_global_prefilter_settings(config)
+    assert resolved == {"global_job_filters.max_age_days": 30, "global_job_filters.applications_count_max": 200}
+    direct = apply_pre_enrichment_global_filters(jobs, config)
+    assert direct["passed"] == ["unknown"]
+    assert {row["job_url"]: row["reasons"] for row in direct["rejected"]} == {"stale": ["job_too_stale"], "active": ["applications_count_exceeded"]}
+    assert apply_pre_enrichment_global_filters(jobs, {"pipeline": {"anything": True}})["passed"] == ["stale", "active", "unknown"]
+    called = []
+    state = {"normalized": jobs, "raw_jobs": jobs}
+    def fake_enrich(normalized, *_args, **_kwargs):
+        called.extend(normalized)
+        return normalized, []
+    execute_enrich_stage(run_id="synthetic", state=state, config=config, reporter=None, pipeline_store=SimpleNamespace(load_run_structured_jobs=lambda *_: None), cancellation_check=None, cancellation_error_cls=RuntimeError, enrich_jobs_with_reuse=fake_enrich, apply_pre_enrichment_global_filters=apply_pre_enrichment_global_filters, fresh_enrichment_status="fresh", reused_cached_enrichment_status="cached")
+    assert [row["job_url"] for row in called] == ["unknown"]
+    assert state["pre_filter_rejected_jobs"] == direct["rejected"]
+
+
+@pytest.mark.parametrize("title", ["Oberarzt (m/w/d) Intern im Zentrum", "Zweiwegebaggerfahrer (m/w/d) – intern", "IT-Projektleiter - intern"])
+def test_german_internal_title_is_not_english_internship(title):
+    job = _job(title, seniority="senior", experience_level="Internship")
+    assert not is_explicit_early_career_role(job)
+    assert _screen(job)["rejected"][0]["reasons"] == ["seniority_mismatch"]
+
+
+@pytest.mark.parametrize("title", ["Intern Data Analyst", "AI Intern (m/f/d)", "Data Science Intern", "Werkstudent:in Datenanalyse", "Praktikant*in im Einkauf", "Graduate Sales Associate"])
+def test_explicit_early_career_title_remains_protected(title):
+    assert is_explicit_early_career_role(_job(title))
+    assert _screen(_job(title, seniority="senior"))["passed"]
+
+
+def test_exact_linkedin_target_cross_provider_keeps_one_and_preserves_input_lineage():
+    jobs = _paired_jobs()
+    kept, excluded = normalize_batch_with_exclusions(jobs)
+    assert [row["run_job_id"] for row in kept] == ["r2"]
+    assert len(excluded) == 1 and excluded[0]["input_index"] == 0
+    assert excluded[0]["duplicate_of_run_job_id"] == "r2"
+    assert excluded[0]["dedupe_match_kind"] == "verified_cross_provider_target"
+    assert excluded[0]["dedupe_matching_target"] == "linkedin:job:4504788398"
+    assert jobs[0]["description"] == "Build models. Learn tools."
+
+
+def test_same_employer_requisition_locale_variants_merge_but_distinct_ids_do_not():
+    jobs = _paired_jobs()
+    jobs[0].update(job_url="https://source.example.test/jobs/1", apply_url="https://careers.allianz.com/de/de/job/112513/Working-Student-Real-Assets", location="Munich, Germany")
+    jobs[1].update(job_url="https://mirror.example.test/jobs/2", apply_url="https://careers.allianz.com/global/en/job/112513", location="München, Deutschland")
+    assert posting_target(jobs[0]["apply_url"]) == posting_target(jobs[1]["apply_url"])
+    assert len(normalize_batch_with_exclusions(jobs)[0]) == 1
+    jobs[1]["apply_url"] = "https://careers.allianz.com/global/en/job/112514"
+    assert len(normalize_batch_with_exclusions(jobs)[0]) == 2
+
+
+@pytest.mark.parametrize("field,value", [("location", "Berlin, DE"), ("location", "Neu-Isenburg, United States"), ("company_name", "Other Employer"), ("description", "Build models and sell products."), ("source", "linkedin")])
+def test_posting_identity_preserves_material_variations(field, value):
+    jobs = _paired_jobs()
+    jobs[1][field] = value
+    assert len(normalize_batch_with_exclusions(jobs)[0]) == 2
+
+
+def test_generic_careers_home_is_not_a_requisition_identifier():
+    jobs = _paired_jobs()
+    for i, job in enumerate(jobs):
+        job.update(job_url=f"https://site{i}.example.test/jobs/{i}", apply_url="https://acme.example.test/careers", description="Same generic posting", location="Berlin, DE")
+    assert posting_target(jobs[0]["apply_url"]) is None
+    assert len(normalize_batch_with_exclusions(jobs)[0]) == 2
+
+
+def test_safe_employer_attribution_requires_source_name_official_host_and_named_donor():
+    jobs = [
+        {"source_provider": "workingstudentjobs", "source_job_id": "a", "job_url": "https://wsj.example.test/jobs/a", "title": "Working Student Domain Operations", "description": "At IONOS, build web solutions.", "location": "Karlsruhe, DE", "company_name": "IONOS", "company_id": "provider-ionos"},
+        {"source_provider": "indeed", "source_job_id": "b", "job_url": "https://de.indeed.com/viewjob?jk=b", "title": "Working Student Domain Operations", "description": "At IONOS, grow Europe’s cloud team.", "location": "Karlsruhe, Deutschland", "company_name": "", "apply_url": "https://jobs.ionos.de/career/all-jobs/detailed-view/5089407101"},
+    ]
+    kept, excluded = normalize_batch_with_exclusions(jobs)
+    assert not excluded and len(kept) == 2
+    mirror = kept[1]
+    assert mirror["company_name"] == "IONOS"
+    assert mirror["company_name_attribution"]["source_quote"] == "At IONOS"
+    assert mirror.get("company_id") != "provider-ionos"
+    assert not jobs[1]["company_name"]
+    jobs[1]["description"] = "The leading generic tech firm."
+    assert not normalize_batch_with_exclusions(jobs)[0][1].get("company_name")
+
+
+def test_source_verified_current_phd_stage_conflict_and_unknown_review():
+    quote = "a PhD student in Economics or a related field"
+    job = _source_job("PhD Economics Internship", quote, kind="education")
+    result = _screen(job)
+    assert result["rejected"][0]["reasons"] == ["objective_credential_conflict"]
+    detail = result["rejected"][0]["marks"][0]["details"]
+    assert detail["requirement"] == "current_doctorate_enrolment"
+    assert detail["source_quote"] == quote
+    unknown = _screen(job, _profile(education=[]))
+    assert unknown["passed_records"][0]["marks"][0]["code"] == "objective_credential_review"
+    possible = _profile(education=[*_profile()["education"], {"degree":"PhD", "field":"Economics"}])
+    assert _screen(job, possible)["passed"]
+
+
+def test_source_alternatives_and_preferred_or_unverified_requirement_do_not_hard_gate():
+    quote = "a PhD student or a master's student"
+    job = _source_job("Research Internship", quote, kind="education", compound_operator="OR")
+    assert _screen(job)["passed"]
+    quote = "a PhD student in Economics"
+    unverified = _source_job("Research Internship", quote, kind="education", verified=False)
+    assert _screen(unverified)["passed_records"][0]["marks"][0]["code"] == "objective_credential_review"
+    for description in ("Only a Bachelor's student wanted.", "Ideally: " + quote, quote + " is not required"):
+        bad = {**unverified, "description_cleaned": description, "mandatory_clauses": [_clause(quote, kind="education")]}
+        assert _screen(bad)["passed_records"][0]["marks"] == []
+
+
+def test_pharmacy_credential_absence_is_review_and_general_related_degree_is_not_gate():
+    q = "Abgeschlossenes 2. Staatsexamen der Fachrichtung Pharmazie"
+    job = _source_job("Pharmaziepraktikant", q, kind="education")
+    assert _screen(job)["passed_records"][0]["marks"][0]["details"]["requirement"] == "pharmacy_second_state_exam"
+    q = "Degree in business, analytics or related discipline"
+    assert _screen(_source_job("Business Analyst", q, kind="education"))["passed_records"][0]["marks"] == []
+
+
+def test_mandatory_internship_and_work_authorization_unconfirmed_review_not_reject():
+    quote = "A mandatory internship prescribed by your university's study or examination regulations."
+    job = _source_job("Mandatory internship", quote, kind="employment_constraint")
+    assert _screen(job)["passed_records"][0]["marks"][0]["details"]["requirement"] == "mandatory_internship"
+    quote = "A work permit for Germany."
+    job = _source_job("Build your own Internship", quote, kind="employment_constraint")
+    assert _screen(job)["passed_records"][0]["marks"][0]["details"]["requirement"] == "work_authorization"
+    assert _screen(job, _profile(preferences={"seniority_target": "junior", "work_authorized": True}))["passed_records"][0]["marks"] == []
+
+
+def test_school_pupil_role_with_source_anchored_condition_excludes_current_university_student():
+    q = "In deiner Schulzeit musst du ein 2-3 wöchiges Praktikum absolvieren oder du möchtest die Schulferien für ein Praktikum nutzen."
+    job = _source_job("Schülerpraktikum in der IT", q, kind="education", compound_operator="OR")
+    assert _screen(job)["rejected"][0]["marks"][0]["details"]["requirement"] == "current_school_enrolment"
+
+
+def test_total_professional_cap_uses_nonoverlap_and_does_not_count_scoped_cap_as_total():
+    q = "Less than two years of professional experience"
+    job = _source_job("Trainee – Commercial graduate", q)
+    result = _screen(job)
+    assert result["rejected"][0]["marks"][0]["details"]["requirement"] == "maximum_total_professional_experience"
+    overlapping = _profile(experiences=[{"company": "A", "role": "Analyst", "start": "2020-01", "end": "2021-06"}, {"company": "B", "role": "Analyst", "start": "2020-03", "end": "2021-06"}])
+    assert _screen(job, overlapping)["passed"]
+    unknown = _screen(job, _profile(experiences=[]))
+    assert unknown["passed_records"][0]["marks"][0]["code"] == "objective_credential_review"
+    q = "Up to three years of work experience in a startup, consulting, venture capital, or similar field"
+    assert _screen(_source_job("Associate Strategy", q))["passed_records"][0]["marks"][0]["details"]["requirement"] == "maximum_scoped_professional_experience"
+
+
+def test_german_language_clause_not_reclassified_as_objective_credential():
+    quote = "Fließende Deutschkenntnisse auf C1-Niveau erforderlich"
+    job = _source_job("Data Analyst", quote)
+    assert assess_objective_prerequisites(job, _profile(languages=[{"name": "German", "level": "B1"}])) == []
+    assert _screen(job)["passed"]
+
+
+def test_screening_entry_receives_run_profile_and_preserves_conflict_and_review_records():
+    rejected = _source_job("PhD Economics Internship", "a PhD student in Economics or a related field", kind="education")
+    uncertain = _source_job("Research Internship", "A mandatory internship prescribed by your university's study or examination regulations", kind="employment_constraint")
+    uncertain["job_url"] = "https://example.test/jobs/b"
+    state = {"pre_filter_rejected_jobs": [], "enriched": [rejected, uncertain]}
+    records = []
+    profile = _profile()
+    execute_rule_filter_stage(run_id="synthetic", state=state, config={"runtime_inputs": {"candidate_profile_json": "fixture"}}, reporter=None, pipeline_store=SimpleNamespace(load_candidate_profile=lambda *_: None, store_filter_results=lambda result, *_: records.append(result)), load_profile_json_text=lambda _: profile, load_profile_yaml=lambda _: profile, flatten_skills=lambda _: [], apply_rule_filters=apply_rule_filters)
+    assert records[0]["rejected"][0]["reasons"] == ["objective_credential_conflict"]
+    assert state["passed_jobs"][0]["marks"][0]["code"] == "objective_credential_review"
+    assert [row["job_url"] for row in state["recall_safe_evaluation_pool"]] == [uncertain["job_url"]]
+
+
+def test_production_pipeline_stops_after_real_prefilter_and_objective_screen(monkeypatch, tmp_path):
+    """Use production run_pipeline, with only external enrichment/persistence mocked."""
+    import json
+    from fitcv import pipeline
+
+    present = datetime.now(timezone.utc).date().isoformat()
+    stale = (datetime.now(timezone.utc) - timedelta(days=40)).date().isoformat()
+    path = tmp_path / "jobs.json"
+    path.write_text(json.dumps([
+        {"source": "linkedin", "sourceJobId": "123", "jobUrl": "https://example.test/jobs/a", "title": "Old posting", "publishedAt": stale, "description": "Old posting."},
+        {"source": "linkedin", "sourceJobId": "124", "jobUrl": "https://example.test/jobs/b", "title": "PhD Economics Internship", "publishedAt": present, "description": "a PhD student in Economics or a related field"},
+        {"source": "linkedin", "sourceJobId": "125", "jobUrl": "https://example.test/jobs/c", "title": "Data Analyst", "publishedAt": present, "description": "Analyze data."},
+    ]), encoding="utf-8")
+    seen = []
+    def fake_enrich(jobs, _config, **_kwargs):
+        seen.extend(job["job_url"] for job in jobs)
+        enriched = []
+        for job in jobs:
+            row = {**job, "seniority": "entry", "location_type": "onsite", "job_family": "analytics", "description_cleaned": job["description"], "mandatory_clauses": []}
+            if row["title"].startswith("PhD"):
+                row["mandatory_clauses"] = [_clause(row["description"], kind="education")]
+            enriched.append(row)
+        return enriched, []
+    for name in ("load_raw_jobs", "load_candidate_profile", "load_structured_jobs", "load_run_structured_jobs"):
+        monkeypatch.setattr(pipeline, name, lambda *_args, **_kwargs: None)
+    results = []
+    monkeypatch.setattr(pipeline, "store_filter_results", lambda result, *_args, **_kwargs: results.append(result))
+    monkeypatch.setattr(pipeline, "_enrich_jobs_with_reuse", fake_enrich)
+    monkeypatch.setattr(pipeline, "load_profile_json_text", lambda _: _profile())
+    monkeypatch.setattr(pipeline, "flatten_skills", lambda _: [])
+    summary = pipeline.run_pipeline(str(path), config={"global_job_filters.max_age_days": 30, "runtime_inputs": {"candidate_profile_json": "fixture"}, "pipeline": {"vector_search_top_n": 1, "final_top_n": 1}}, run_id="offline-fixture", run_job_ids=["r1", "r2", "r3"], stop_after_stage="rule_filter")
+    assert summary["last_completed_stage"] == "rule_filter"
+    assert seen == ["https://example.test/jobs/b", "https://example.test/jobs/c"]
+    assert results[0]["passed"] == ["https://example.test/jobs/c"]
+    assert {row["job_url"]: row["reasons"] for row in results[0]["rejected"]} == {
+        "https://example.test/jobs/a": ["job_too_stale"],
+        "https://example.test/jobs/b": ["objective_credential_conflict"],
+    }
+
+
+def test_dated_duplicate_does_not_lose_freshness_to_undated_named_mirror():
+    jobs = _paired_jobs()
+    jobs[1].update(company_name="", published_at="2023-04-13")
+    kept, excluded = normalize_batch_with_exclusions(jobs)
+    assert len(kept) == len(excluded) == 1
+    assert kept[0]["run_job_id"] == "r2"
+    assert kept[0]["company_name"] == "Acme"
+    assert kept[0]["company_name_attribution"]["source"] == "verified_same_requisition_named_provider"
+    assert kept[0]["published_at"] == "2023-04-13"
+    assert apply_pre_enrichment_global_filters(kept, {"global_job_filters.max_age_days": 30})["rejected"][0]["reasons"] == ["job_too_stale"]

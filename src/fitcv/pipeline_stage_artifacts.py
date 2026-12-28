@@ -326,6 +326,11 @@ def build_normalize_stage_block(
                 "dedupe_reason": dedupe_reason_label_resolver(
                     str(job.get("dedupe_reason") or ""),
                 ),
+                **{
+                    field: job[field]
+                    for field in ("dedupe_match_kind", "dedupe_matching_target", "duplicate_of_job_url", "duplicate_of_run_job_id")
+                    if job.get(field)
+                },
             }
             if job_sample_builder(job)
             else None,

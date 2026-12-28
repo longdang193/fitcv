@@ -252,6 +252,7 @@ from fitcv.rule_filter import (
     DEFAULT_SELECTED_RULE_FILTERS,
     apply_pre_enrichment_global_filters,
     apply_rule_filters,
+    resolve_global_prefilter_settings,
     shortlist_filter_disposition,
     store_filter_results,
 )
@@ -5274,11 +5275,7 @@ def run_pipeline(
         if PIPELINE_STAGE_SEQUENCE.index(start_stage) <= PIPELINE_STAGE_SEQUENCE.index("enrich"):
             with local_trace_scope("pipeline.enrich", run_id=run_id):
                 enrich_concurrency = _enrich_stage_concurrency(config)
-                raw_global = config.get("global_job_filters", {})
-                global_settings = (
-                    {f"global_job_filters.{k}": v for k, v in raw_global.items()}
-                    if raw_global else None
-                )
+                global_settings = resolve_global_prefilter_settings(config)
                 pre_filter = apply_pre_enrichment_global_filters(normalized, global_settings)
                 pre_filter_passed_urls: set[str] = set(pre_filter["passed"])
                 surviving_normalized = [
@@ -5382,6 +5379,7 @@ def run_pipeline(
                     profile["preferences"],
                     config,
                     candidate_fit_context=candidate_fit_context,
+                    candidate_profile=profile,
                 )
                 combined_filter_result = {
                     "passed": filter_result["passed"],
