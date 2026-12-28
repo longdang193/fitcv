@@ -57,7 +57,7 @@ from fitcv.rule_filter import (
     shortlist_filter_disposition,
 )
 from fitcv.ranking_contract import (
-    AI_ONLY_RANKING_ORDER_VERSION,
+    ranking_order_for_policy,
     SCORE_STATUS_INVALID,
     SCORE_STATUS_UNSCORED,
     SCORE_STATUS_VALID,
@@ -1844,7 +1844,7 @@ def execute_ranking_stage(
         ranked = rank_jobs(
             ranking_inputs,
             top_n=final_top_n,
-            ranking_order_version=AI_ONLY_RANKING_ORDER_VERSION,
+            ranking_order_version=ranking_order_for_policy(config.get("ranking_policy") or dict(config.get("ranking_contract") or {}).get("ranking_policy") or {}),
         )
         # Keep a single explicit, additive boundary into Stage 7.
         handoffs = []

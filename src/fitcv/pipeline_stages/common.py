@@ -305,6 +305,8 @@ def ranking_row_sample(row: Mapping[str, Any]) -> dict[str, Any] | None:
         "effective_domains": effective_preferences_dict.get("domains"),
         "preference_sources": row.get("preference_sources"),
         "baseline_fit": row.get("baseline_fit"),
+        "required_language_gap_fraction": row.get("required_language_gap_fraction"),
+        "language_penalty": row.get("language_penalty"),
         "baseline_fit_label": row.get("baseline_fit_label"),
         "baseline_rank": row.get("baseline_rank"),
         "final_rank": row.get("final_rank"),

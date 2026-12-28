@@ -3826,7 +3826,7 @@ def test_build_stage_transition_artifacts_reports_six_feature_ranking_contract()
     assert decision_summary["effective_structured_factor_weights"] == _minimal_config()["ranking_contract"]["effective_structured_factor_weights"]
     assert decision_summary["normalizer_version"] == "absolute-fit-v1"
     assert decision_summary["zero_weight_features"] == ["structured_fit"]
-    assert decision_summary["contributing_features"] == ["holistic_ai_fit"]
+    assert decision_summary["contributing_features"] == ["holistic_ai_fit", "required_language_gap_penalty"]
     assert ranking_block["inputs_sample"][0]["normalized_factors"]["must_have_match"]["value"] == pytest.approx(1.0)
     assert ranking_block["inputs_sample"][0]["normalized_factors"]["declared_preference_fit"]["value"] == pytest.approx(1.0)
     assert ranking_block["inputs_sample"][0]["ranking_input_diagnostics"]["selected_evidence_ids"] == ["ev-1"]

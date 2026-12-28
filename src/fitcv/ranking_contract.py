@@ -68,6 +68,14 @@ AI_COMPATIBILITY_RANKING_ORDER_VERSION = "ai-compatibility-v1"
 # New Stage 6 runs use the holistic AI score directly. Keep the existing order
 # versions readable so historical personalized rows remain compatible.
 AI_ONLY_RANKING_ORDER_VERSION = "ai-only-finite-ai-score-fingerprint-url-v1"
+AI_LANGUAGE_ADJUSTED_RANKING_ORDER_VERSION = "ai-language-penalty-fingerprint-url-v1"
+LANGUAGE_ADJUSTED_BASELINE_MODE = "holistic_ai_with_language_penalty"
+
+
+def ranking_order_for_policy(policy: Mapping[str, Any]) -> str:
+    return (AI_LANGUAGE_ADJUSTED_RANKING_ORDER_VERSION
+            if policy.get("active_baseline_mode") == LANGUAGE_ADJUSTED_BASELINE_MODE
+            else AI_ONLY_RANKING_ORDER_VERSION)
 RANKING_SCORE_CONTRACT_VERSION = "ranking_score_v1"
 RANKING_DECISION_ENVELOPE_VERSION = "ranking_decision_envelope_v1"
 RANKING_CV_HANDOFF_VERSION = "ranking_cv_handoff_v1"
@@ -135,10 +143,12 @@ def resolve_fit_label_for_row(
         return None
     ranking_policy = dict(config.get("ranking_policy") or {})
     baseline_weights = dict(ranking_policy.get("baseline_weights") or {})
-    if normalized.get("baseline_fit") is None and baseline_weights == {
+    if (normalized.get("baseline_fit") is None
+        and ranking_policy.get("active_baseline_mode") != LANGUAGE_ADJUSTED_BASELINE_MODE
+        and baseline_weights == {
         "holistic_ai_fit": 1.0,
         "structured_fit": 0.0,
-    }:
+    }):
         normalized["baseline_fit"] = score_state.get("ai_score")
     raw_score = normalized.get("baseline_fit")
     if not is_finite_score(raw_score):
@@ -360,13 +370,23 @@ def _exact_weight_map(value: Any, keys: tuple[str, ...], label: str) -> dict[str
 
 def validate_ranking_policy(policy: Mapping[str, Any]) -> dict[str, Any]:
     validated = _mapping(policy, "ranking_policy")
-    _exact_keys(validated, RANKING_POLICY_KEYS, "ranking_policy")
+    mode = validated.get("active_baseline_mode")
+    expected_keys = RANKING_POLICY_KEYS | (
+        {"required_language_gap_max_penalty"}
+        if mode == LANGUAGE_ADJUSTED_BASELINE_MODE or "required_language_gap_max_penalty" in validated else set()
+    )
+    _exact_keys(validated, expected_keys, "ranking_policy")
     if validated["policy_version"] != "ranking-v2":
         raise ValueError("ranking_policy.policy_version must be ranking-v2")
     if validated["normalizer_version"] != "absolute-fit-v1":
         raise ValueError("ranking_policy.normalizer_version must be absolute-fit-v1")
-    if validated["active_baseline_mode"] != "holistic_ai_only":
-        raise ValueError("ranking_policy.active_baseline_mode must be holistic_ai_only")
+    if mode not in {"holistic_ai_only", LANGUAGE_ADJUSTED_BASELINE_MODE}:
+        raise ValueError("ranking_policy.active_baseline_mode must be holistic_ai_only or holistic_ai_with_language_penalty")
+    if "required_language_gap_max_penalty" in validated:
+        penalty = _unit_float(validated["required_language_gap_max_penalty"], "ranking_policy.required_language_gap_max_penalty")
+        if penalty > 0.10:
+            raise ValueError("ranking_policy.required_language_gap_max_penalty must not exceed 0.10")
+        validated["required_language_gap_max_penalty"] = penalty
 
     validated["baseline_weights"] = _exact_weight_map(
         validated["baseline_weights"], BASELINE_WEIGHT_IDS, "ranking_policy.baseline_weights"
@@ -684,7 +704,7 @@ def build_ranking_contract_context(
         "factor_ids": list(STRUCTURED_FACTOR_IDS),
         "normalizer_ids": NORMALIZER_IDS,
         "eligibility_policy_fingerprint": str(eligibility_policy_fingerprint),
-        "ranking_order_version": RANKING_ORDER_VERSION,
+        "ranking_order_version": ranking_order_for_policy(validated),
         "ranking_score_contract_version": RANKING_SCORE_CONTRACT_VERSION,
         "ranking_decision_envelope_version": RANKING_DECISION_ENVELOPE_VERSION,
         "legacy_adapter_version": LEGACY_ADAPTER_VERSION,
@@ -693,7 +713,7 @@ def build_ranking_contract_context(
         "ranking_policy": validated,
         "effective_structured_factor_weights": effective,
         "ranking_contract_fingerprint": _canonical_fingerprint(fingerprint_payload),
-        "ranking_order_version": RANKING_ORDER_VERSION,
+        "ranking_order_version": ranking_order_for_policy(validated),
         "ranking_score_contract_version": RANKING_SCORE_CONTRACT_VERSION,
         "ranking_decision_envelope_version": RANKING_DECISION_ENVELOPE_VERSION,
         "legacy_adapter_version": LEGACY_ADAPTER_VERSION,
@@ -707,6 +727,7 @@ def build_baseline_result(
     context: Mapping[str, Any],
     holistic_score_status: str | None = None,
     holistic_failure_code: str | None = None,
+    required_language_gap_fraction: float | None = None,
 ) -> dict[str, Any]:
     policy = _mapping(context.get("ranking_policy"), "ranking_contract.ranking_policy")
     defaults = _mapping(policy["missing_value_defaults"], "ranking_policy.missing_value_defaults")
@@ -751,8 +772,17 @@ def build_baseline_result(
     baseline_weights = _mapping(policy["baseline_weights"], "ranking_policy.baseline_weights")
     baseline_fit = None
     label = None
+    language_penalty = 0.0
+    gap_fraction = (_unit_float(required_language_gap_fraction, "required_language_gap_fraction")
+                    if required_language_gap_fraction is not None else 0.0)
     if not holistic_missing:
-        if context.get("ranking_order_version") == AI_ONLY_RANKING_ORDER_VERSION:
+        if policy.get("active_baseline_mode") == LANGUAGE_ADJUSTED_BASELINE_MODE:
+            # Never penalty-score a disabled or hard-gated language factor. Only a
+            # confirmed required gap can lower the independently obtained AI score.
+            if "language_fit" in effective:
+                language_penalty = min(float(holistic_value), float(policy["required_language_gap_max_penalty"]) * gap_fraction)
+            baseline_fit = max(0.0, float(holistic_value) - language_penalty)
+        elif context.get("ranking_order_version") == AI_ONLY_RANKING_ORDER_VERSION:
             baseline_fit = float(holistic_value)
         else:
             baseline_fit = (
@@ -767,6 +797,8 @@ def build_baseline_result(
         "failure_code": score_state["failure_code"],
         "structured_fit": structured_fit,
         "baseline_fit": baseline_fit,
+        "required_language_gap_fraction": gap_fraction,
+        "language_penalty": language_penalty,
         "baseline_fit_label": label,
         "baseline_mode": policy["active_baseline_mode"],
         "normalized_factors": normalized_factors,

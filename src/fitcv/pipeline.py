@@ -212,6 +212,7 @@ from fitcv.ranking import (
     compute_must_have_match,
     compute_declared_preference_fit_details,
     compute_seniority_fit,
+    ranking_seniority_for_job,
     compute_title_relevance,
     rank_jobs,
     store_final_ranking,
@@ -244,6 +245,8 @@ from fitcv.ranking_contract import (
     ranking_score_result_counts,
     project_legacy_ranking_aliases,
     resolve_fit_label_for_row,
+    ranking_order_for_policy,
+    LANGUAGE_ADJUSTED_BASELINE_MODE,
 )
 from fitcv.rule_filter import (
     DEFAULT_SELECTED_RULE_FILTERS,
@@ -1326,11 +1329,19 @@ def _build_export_results(
                 if isinstance(analysis_row, dict)
                 else None
             ),
-            "ranking_fit_label": (
-                str(analysis_row.get("ranking_fit_label") or "").strip() or None
-                if isinstance(analysis_row, dict)
-                else None
-            ),
+            "ranking_fit_label": ranking_fit_label,
+            "ranking_score": score_source.get("baseline_fit"),
+            "ai_score": score_source.get("ai_score"),
+            "baseline_rank": score_source.get("baseline_rank"),
+            "final_rank": score_source.get("final_rank") or score_source.get("baseline_rank"),
+            "ranking_score_reasoning": score_source.get("score_reasoning"),
+            "ranking_key_risks": list(score_source.get("key_risks") or []),
+            "required_language_gap_fraction": score_source.get("required_language_gap_fraction"),
+            "language_penalty": score_source.get("language_penalty"),
+            "objective_credential_marks": [
+                mark for mark in rule_filter_marks
+                if str(mark.get("code") or "") in {"objective_credential_review", "objective_credential_conflict"}
+            ],
             "experience_evidence_summary": (
                 dict(analysis_row.get("experience_evidence_summary") or {})
                 if isinstance(analysis_row, dict)
@@ -1745,10 +1756,10 @@ def _build_stage_policy_fingerprint(config: Mapping[str, Any], *, stage: str) ->
             {
                 "stage": "ranking",
                 "match_mode": policy.match_mode,
-                "ranking_policy": dict(cfg.get("ranking") or {}),
+                "ranking_policy": dict(cfg.get("ranking_policy") or {}),
                 "eligibility_policy": dict(cfg.get("eligibility_policy") or {}),
                 "ranking_score_contract_version": RANKING_SCORE_CONTRACT_VERSION,
-                "ranking_order_version": AI_ONLY_RANKING_ORDER_VERSION,
+                "ranking_order_version": ranking_order_for_policy(cfg.get("ranking_policy") or {}),
             }
         )
     if stage_name == "cv_generation":
@@ -4691,6 +4702,13 @@ def _build_stage_transition_artifacts(
         for feature_name, weight in baseline_weights.items()
         if float(weight) > 0.0
     ]
+    if ranking_policy.get("active_baseline_mode") == LANGUAGE_ADJUSTED_BASELINE_MODE:
+        penalty = float(ranking_policy.get("required_language_gap_max_penalty") or 0.0)
+        retained = dict(ranking_contract.get("effective_structured_factor_weights") or {})
+        if penalty > 0 and "language_fit" in retained:
+            contributing_features.append("required_language_gap_penalty")
+        else:
+            zero_weight_features.append("required_language_gap_penalty")
     cv_status_counts = {
         "ranked_jobs_total": len(ranked),
         "debug_records_captured": len(cv_generation_debug_records),
@@ -4953,8 +4971,8 @@ def build_ranking_features(
             if identity_key.startswith("url:"):
                 shortlist_by_url.setdefault(identity_key, []).append(row)
     ranking_context = dict(config.get("ranking_contract") or {})
-    ranking_context["ranking_order_version"] = AI_ONLY_RANKING_ORDER_VERSION
     ranking_policy = dict(ranking_context.get("ranking_policy") or {})
+    ranking_context["ranking_order_version"] = ranking_order_for_policy(ranking_policy)
     if not ranking_policy:
         raise ValueError("ranking-v2 requires config.ranking_contract")
     candidate_skills = flatten_rankable_skills(profile)
@@ -5011,15 +5029,19 @@ def build_ranking_features(
             or ranking_source.get("required_skills")
             or []
         )
-        must_have_match = compute_must_have_match(required_skills, candidate_skills, config)
+        must_have_match = compute_must_have_match(
+            required_skills, candidate_skills, config,
+            required_skill_entities=ranking_source.get("required_skill_entities"),
+        )
         title_relevance = compute_title_relevance(
             extract_job_title(ranking_source),
             str(effective_preferences.get("target_role") or "") or None,
             job_family=str(ranking_source.get("job_family") or "") or None,
+            preferred_role_families=effective_preferences.get("role_families") or [],
             config=config,
         )
         seniority_fit = compute_seniority_fit(
-            str(ranking_source.get("seniority") or "") or None,
+            ranking_seniority_for_job(ranking_source),
             str(effective_preferences.get("seniority_target") or "") or None,
             config,
         )
@@ -5029,6 +5051,10 @@ def build_ranking_features(
             config,
         )
         fit_factor_results = dict(ranking_source.get("fit_factor_results") or {})
+        language_result = dict(fit_factor_results.get("language_fit") or {})
+        language_evaluation = dict(language_result.get("evaluation") or {})
+        language_gap = (dict(language_evaluation.get("evidence") or {}).get("required_language_gap_fraction")
+                        if language_result.get("ranking_enabled") is True else None)
         structured_factors = {
             "must_have_match": must_have_match,
             "title_relevance": title_relevance,
@@ -5043,6 +5069,7 @@ def build_ranking_features(
             context=ranking_context,
             holistic_score_status=score_state["score_status"],
             holistic_failure_code=score_state["failure_code"],
+            required_language_gap_fraction=language_gap,
         )
 
         feature: dict[str, Any] = {

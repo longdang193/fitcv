@@ -25,6 +25,10 @@ import re
 import unicodedata
 from typing import Any, Callable, Literal, TypedDict, cast
 
+from fitcv.language_requirements import (
+    canonical_language_name, explicit_language_level, language_alternative_group, qualitative_language_level,
+)
+
 FactorId = Literal["location_fit", "language_fit"]
 EvaluationStatus = Literal["pass", "fail", "unknown", "not_applicable"]
 PolicyMode = Literal["disabled", "ranking_only", "gate_required"]
@@ -36,7 +40,7 @@ ELIGIBILITY_POLICY_VERSION = "eligibility-v1"
 ACTUAL_LOCATION_EXTRACTION_VERSION = "actual-location-extraction-v1"
 LANGUAGE_REQUIREMENT_EXTRACTION_VERSION = "language-requirement-extraction-v1"
 LOCATION_FIT_EVALUATOR_VERSION = "location-fit-evaluator-v1"
-LANGUAGE_FIT_EVALUATOR_VERSION = "language-fit-evaluator-v2"
+LANGUAGE_FIT_EVALUATOR_VERSION = "language-fit-evaluator-v3"
 LOCATION_FIT_NORMALIZER_VERSION = "location-fit-normalizer-v1"
 LANGUAGE_FIT_NORMALIZER_VERSION = "language-fit-normalizer-v1"
 
@@ -318,7 +322,7 @@ def build_candidate_fit_context(
         if not isinstance(raw_entry, dict):
             diagnostic_codes.append("candidate_language_entry_malformed")
             continue
-        language = _display_text(raw_entry.get("name", ""))
+        language = canonical_language_name(raw_entry.get("name", ""))
         language_key = _comparison_key(language)
         if not language_key:
             diagnostic_codes.append("candidate_language_name_missing")
@@ -461,6 +465,44 @@ def evaluate_location_fit(
     )
 
 
+def _qualitative_truth(level: str, qualifier: str) -> str:
+    """Interpret only defensible extremes, not exact CEFR equivalence.
+
+    Good/confident at intermediate proficiency is ambiguous. Explicit CEFR
+    requirements are assessed separately and take precedence over this policy.
+    """
+    if level not in _LEVEL_ORDER:
+        return "unknown"
+    if qualifier == "native":
+        return "met" if level == "native" else "unknown" if level == "c2" else "unmet"
+    if qualifier in {"fluent", "business_fluent", "very_good", "confident"}:
+        if level in {"c1", "c2", "native"}:
+            return "met"
+        if level in {"a1", "a2"} or (level == "b1" and qualifier in {"fluent", "business_fluent", "very_good"}):
+            return "unmet"
+        return "unknown"
+    if qualifier == "good":
+        return "met" if level in {"b2", "c1", "c2", "native"} else "unknown"
+    if qualifier == "basic":
+        return "met"
+    return "unknown"
+
+
+def _verified_expected_language_level(row: dict[str, Any], language: str) -> str:
+    expected = _comparison_key(row.get("expected_level", "unspecified"))
+    evidence = row.get("evidence")
+    if not evidence:
+        return expected  # legacy typed requirements with no source quote
+    levels = [level for level in _LEVEL_ORDER if level != "native" and explicit_language_level(evidence, language, level)]
+    if len(levels) == 1:
+        return levels[0]
+    if len(levels) > 1:
+        return "unspecified"  # do not invent a minimum for ambiguous ranges
+    if expected == "native" and qualitative_language_level(evidence, language) == "native":
+        return "native"
+    return "unspecified"
+
+
 def _language_truth(
     requirement: Any,
     candidate_context: CandidateFitContext,
@@ -470,33 +512,93 @@ def _language_truth(
     requirement_type = _comparison_key(requirement.get("requirement_type", "unspecified"))
     if requirement_type not in _REQUIREMENT_TYPES:
         requirement_type = "unspecified"
-    language = _display_text(requirement.get("language", ""))
-    expected_level = _comparison_key(requirement.get("expected_level", "unspecified"))
+    language = canonical_language_name(requirement.get("language", ""))
+    expected_level = _verified_expected_language_level(requirement, language)
     extraction_status = _comparison_key(requirement.get("extraction_status", "unknown"))
     if extraction_status != "complete" or not language:
         return "unknown", requirement_type, language
     if expected_level not in {*_LEVEL_ORDER, "unspecified"}:
         return "unknown", requirement_type, language
-
+    # Generic references to additional/other languages cannot establish a gap.
+    if _comparison_key(language) in {
+        "other languages", "other language", "additional foreign language", "foreign language",
+        "second european language", "another language", "weitere sprachen", "weitere sprachkenntnisse",
+        "fremdsprachen", "weitere fremdsprache",
+    }:
+        return "unknown", requirement_type, language
     capabilities = {
-        _comparison_key(capability["language"]): capability
+        _comparison_key(canonical_language_name(capability["language"])): capability
         for capability in candidate_context.get("language_capabilities", [])
     }
     capability = capabilities.get(_comparison_key(language))
     if capability is None:
-        truth = (
-            "unmet"
-            if candidate_context.get("language_inventory_status") == "complete"
-            else "unknown"
-        )
+        truth = "unmet" if candidate_context.get("language_inventory_status") == "complete" else "unknown"
         return truth, requirement_type, language
-    if expected_level == "unspecified":
-        return "met", requirement_type, language
     candidate_level = capability["level"]
     if candidate_level == "unknown":
         return "unknown", requirement_type, language
-    truth = "met" if _LEVEL_ORDER[candidate_level] >= _LEVEL_ORDER[expected_level] else "unmet"
+    if expected_level == "unspecified":
+        qualitative = qualitative_language_level(requirement.get("evidence"), language)
+        truth = _qualitative_truth(candidate_level, qualitative)
+        # A bare preferred language without a proficiency qualifier is a
+        # stated preference, not an unverified minimum. Presence is sufficient.
+        if qualitative == "unspecified" and requirement_type == "preferred":
+            truth = "met"
+    else:
+        truth = "met" if _LEVEL_ORDER[candidate_level] >= _LEVEL_ORDER[expected_level] else "unmet"
     return truth, requirement_type, language
+
+
+def _group_language_truths(requirements: list[Any], context: CandidateFitContext) -> list[dict[str, Any]]:
+    """Count explicitly alternative languages once, preserve all source members.
+
+    OR is inferred only from shared source evidence, never from mere list order.
+    Overlapping alternatives are kept indeterminate rather than collapsing
+    a potentially conjunctive expression into a single permissive OR.
+    """
+    rows = [item if isinstance(item, dict) else {} for item in requirements]
+    alternatives = language_alternative_group(rows)
+    unique_alternatives = list(dict.fromkeys(alternatives))
+    ambiguous: set[int] = set()
+    for index, first in enumerate(unique_alternatives):
+        for second in unique_alternatives[index + 1:]:
+            if set(first) & set(second):
+                ambiguous.update(first)
+                ambiguous.update(second)
+    groups: list[set[int]] = [{i} for i in range(len(rows))]
+    for alternative in unique_alternatives:
+        if ambiguous.intersection(alternative):
+            continue
+        groups = [g for g in groups if not g.intersection(alternative)]
+        groups.append(set(alternative))
+    outcomes: list[dict[str, Any]] = []
+    for group in sorted(groups, key=min):
+        members = []
+        for index in sorted(group):
+            row = rows[index]
+            truth, requirement_type, language = _language_truth(row, context)
+            if index in ambiguous:
+                truth = "unknown"
+            members.append({
+                "language": language,
+                "requirement_type": requirement_type,
+                "truth": truth,
+                "expected_level": _verified_expected_language_level(row, language),
+                "qualitative_level": qualitative_language_level(row.get("evidence"), language),
+                "evidence": row.get("evidence") or [],
+            })
+        if len(members) == 1:
+            outcomes.append(members[0])
+        else:
+            truths = {member["truth"] for member in members}
+            truth = "met" if "met" in truths else "unknown" if "unknown" in truths else "unmet"
+            outcomes.append({
+                "language": " / ".join(member["language"] for member in members),
+                "requirement_type": members[0]["requirement_type"],
+                "truth": truth,
+                "alternative_members": members,
+            })
+    return outcomes
 
 
 def evaluate_language_fit(
@@ -509,11 +611,8 @@ def evaluate_language_fit(
     rules = _require_mapping(normalization, "language_fit.normalization")
     if not isinstance(language_requirements, list):
         return _factor_evaluation(
-            factor_id="language_fit",
-            status="unknown",
-            score=None,
-            confidence=0.0,
-            reason_code="language_requirements_unknown",
+            factor_id="language_fit", status="unknown", score=None,
+            confidence=0.0, reason_code="language_requirements_unknown",
             evidence={"diagnostic": "language_requirements_malformed"},
         )
     if not language_requirements:
@@ -527,40 +626,28 @@ def evaluate_language_fit(
                 {"deferred_language_aliases": deferred_language_aliases} if deferred_language_aliases else {}
             )},
         )
-
     weights = _require_mapping(rules["requirement_weights"], "requirement_weights")
-    outcomes: list[dict[str, str | float]] = []
+    outcomes = _group_language_truths(language_requirements, candidate_context)
     weighted_score = 0.0
     total_weight = 0.0
-    required_unmet = False
+    required_unmet_count = required_count = 0
     required_unknown = False
     confirmed_count = 0
-    for requirement in language_requirements:
-        truth, requirement_type, language = _language_truth(requirement, candidate_context)
+    for outcome in outcomes:
+        truth = outcome["truth"]
+        requirement_type = outcome["requirement_type"]
         weight = _bounded_number(weights[requirement_type], f"requirement_weights.{requirement_type}")
         value_key = "unknown_value" if truth == "unknown" else truth
         value = _bounded_number(rules[value_key], f"language_fit.normalization.{value_key}")
         weighted_score += weight * value
         total_weight += weight
-        if truth != "unknown":
-            confirmed_count += 1
-        required_unmet = required_unmet or (
-            requirement_type == "required" and truth == "unmet"
-        )
-        required_unknown = required_unknown or (
-            requirement_type == "required" and truth == "unknown"
-        )
-        outcomes.append(
-            {
-                "language": language,
-                "requirement_type": requirement_type,
-                "truth": truth,
-                "weight": weight,
-                "value": value,
-            }
-        )
-
-    if required_unmet:
+        confirmed_count += int(truth != "unknown")
+        if requirement_type == "required":
+            required_count += 1
+            required_unmet_count += int(truth == "unmet")
+            required_unknown = required_unknown or truth == "unknown"
+        outcome.update(weight=weight, value=value)
+    if required_unmet_count:
         status: EvaluationStatus = "fail"
         reason_code = "language_required_unmet"
     elif required_unknown:
@@ -572,17 +659,20 @@ def evaluate_language_fit(
     else:
         status = "pass"
         reason_code = "language_requirements_satisfied"
-    score = weighted_score / total_weight if total_weight > 0.0 else None
     outcomes.sort(key=lambda item: (_comparison_key(item["language"]), str(item["requirement_type"])))
+    # Unknown required groups remain in the denominator to avoid punishing
+    # absence of evidence; deferred aliases are not presumed to be gaps.
     return _factor_evaluation(
-        factor_id="language_fit",
-        status=status,
-        score=score,
-        confidence=confirmed_count / len(language_requirements),
-        reason_code=reason_code,
-        evidence={"requirements": outcomes, **(
-            {"deferred_language_aliases": deferred_language_aliases} if deferred_language_aliases else {}
-        )},
+        factor_id="language_fit", status=status,
+        score=weighted_score / total_weight if total_weight > 0 else None,
+        confidence=confirmed_count / len(outcomes), reason_code=reason_code,
+        evidence={
+            "requirements": outcomes,
+            "required_group_count": required_count,
+            "required_unmet_group_count": required_unmet_count,
+            "required_language_gap_fraction": required_unmet_count / required_count if required_count else 0.0,
+            **({"deferred_language_aliases": deferred_language_aliases} if deferred_language_aliases else {}),
+        },
     )
 
 

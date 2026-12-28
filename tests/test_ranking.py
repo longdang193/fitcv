@@ -710,3 +710,65 @@ def test_ranking_feature_join_uses_dispatch_slot_without_inventing_an_identity()
         ("sql-fp", "SQL Analyst", 1, 0.21), ("python-fp", "Python Engineer", 3, 0.79),
     ]
     assert all("_ranking_shortlist_position" not in row for row in features)
+
+
+def test_atomized_skills_and_explicit_alternatives_remain_diagnostic() -> None:
+    assert compute_must_have_match(["Proficiency in Microsoft Excel"], ["Excel"]) == 1.0
+    assert compute_must_have_match(["MS Office", "Excel", "PowerPoint", "Word"], ["microsoft excel", "microsoft powerpoint"]) == 0.5
+    assert compute_must_have_match(["SQL and Excel"], ["Excel"]) == 0.5
+    assert compute_must_have_match(["Excel or Google Sheets"], ["microsoft excel"]) == 1.0
+    assert compute_must_have_match(["Sicherer Umgang mit MS Office, insbesondere PowerPoint und Excel"],
+        ["microsoft excel", "microsoft powerpoint"], required_skill_entities=[
+            {"canonical": "ms office", "raw_text": "MS Office"},
+            {"canonical": "microsoft powerpoint", "raw_text": "PowerPoint"},
+            {"canonical": "microsoft excel", "raw_text": "Excel"},
+        ]) == pytest.approx(2/3)
+    assert compute_seniority_fit("entry", "junior") == 1.0
+    assert compute_title_relevance("Build your own internship", "Data Analyst", job_family="ai engineering", preferred_role_families=["ml_engineering"]) == 0.75
+
+
+def test_bounded_language_penalty_changes_rank_without_gating() -> None:
+    policy = _ranking_v2_policy()
+    policy.update(active_baseline_mode="holistic_ai_with_language_penalty", required_language_gap_max_penalty=0.1)
+    eligibility = {"factors": {"location_fit": {"mode": "ranking_only"}, "language_fit": {"mode": "ranking_only"}}}
+    context = ranking_contract.build_ranking_contract_context(policy, eligibility_policy=eligibility, eligibility_policy_fingerprint="e")
+    assert context["ranking_order_version"] == ranking_contract.AI_LANGUAGE_ADJUSTED_RANKING_ORDER_VERSION
+    def baseline(score, gap, context_override=context):
+        return ranking_contract.build_baseline_result(holistic_ai_fit=score, structured_factors={"language_fit": 0.0, "must_have_match": 0.0}, context=context_override, required_language_gap_fraction=gap)
+    missing = baseline(0.72, None)
+    assert missing["baseline_fit"] == pytest.approx(.72)
+    assert missing["language_penalty"] == 0.0
+    gap = baseline(0.76, 1.0)
+    assert gap["holistic_ai_fit"] == .76
+    assert gap["baseline_fit"] == pytest.approx(.66)
+    assert gap["baseline_fit_label"] == "stretch"
+    assert gap["language_penalty"] == .1
+    assert baseline(0.76, .5)["baseline_fit"] == pytest.approx(.71)
+    assert baseline(None, 1.0)["baseline_fit"] is None
+    assert baseline(.02, 1.0)["baseline_fit"] == 0.0
+    jobs = [{**missing, "raw_job_fingerprint": "a", "job_url": "a"}, {**gap, "raw_job_fingerprint": "b", "job_url": "b"}]
+    assert [row["job_url"] for row in rank_jobs(jobs, 2)] == ["a", "b"]
+    legacy = ranking_contract.build_ranking_contract_context(_ranking_v2_policy(), eligibility_policy=eligibility, eligibility_policy_fingerprint="e")
+    assert baseline(.76, 1.0, legacy)["baseline_fit"] == .76
+    disabled = ranking_contract.build_ranking_contract_context(policy, eligibility_policy={"factors": {"location_fit": {"mode": "ranking_only"}, "language_fit": {"mode": "disabled"}}}, eligibility_policy_fingerprint="e")
+    assert baseline(.76, 1.0, disabled)["baseline_fit"] == .76
+    with pytest.raises(ValueError, match="must not exceed"):
+        ranking_contract.validate_ranking_policy({**policy, "required_language_gap_max_penalty": .5})
+
+
+def test_authoritative_score_fields_export_ranked_and_outside_cutoff() -> None:
+    from fitcv.pipeline import _build_export_results
+    policy = _ranking_v2_policy()
+    ranked = {"job_url":"https://example.com/1", "run_job_id":"r1", "title":"Data analyst", "ai_score":.8, "baseline_fit":.7, "baseline_rank":1, "final_rank":1, "score_status":"valid", "key_risks":["Required language gap"], "score_reasoning":"Relevant analytics", "language_penalty":.1, "required_language_gap_fraction":1.0}
+    outside = {**ranked, "job_url":"https://example.com/2", "run_job_id":"r2", "title":"Adjacent role", "ai_score":.69, "baseline_fit":.64, "baseline_rank":2, "final_rank":2, "language_penalty":.05, "required_language_gap_fraction":.5}
+    jobs = [ranked, outside]
+    artifacts = {"stages":{}}
+    _build_export_results(raw_jobs=jobs, enriched=jobs, deduplicated_jobs=[], pre_filter_rejected=[], candidate_filter_rejected=[], passed_jobs=jobs, raw_shortlist=jobs, shortlist_for_scoring=jobs, ranking_inputs=jobs, ranked=[ranked], cv_analysis_results=[], cv_results=[], cv_generation_debug_records=[], vector_search_top_n=2, run_id="run-rank", stage_transition_artifacts=artifacts, config={"ranking_policy":policy}, completed_boundary="ranking")
+    records = {record["job_url"]:record for stage in artifacts["stages"].values() for record in stage.get("outcome_evidence_records",[])}
+    assert records[ranked["job_url"]]["ranking_fit_label"] == "strong"
+    assert records[outside["job_url"]]["ranking_fit_label"] == "stretch"
+    assert records[outside["job_url"]]["final_rank"] == 2
+    assert records[ranked["job_url"]]["ai_score"] == .8
+    assert records[ranked["job_url"]]["ranking_score"] == .7
+    assert records[ranked["job_url"]]["ranking_key_risks"] == ["Required language gap"]
+    assert records[ranked["job_url"]]["language_penalty"] == .1

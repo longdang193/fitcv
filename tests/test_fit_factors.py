@@ -413,3 +413,50 @@ def test_evaluate_fit_factors_aggregates_one_symmetric_artifact() -> None:
     assert result["eligibility_decision"] == "reject"
     assert result["eligibility_reason_codes"] == ["language_required_unmet"]
     assert result["eligibility_policy_fingerprint"] == fingerprint_eligibility_policy(policy)
+def test_localized_language_qualitative_and_grouped_alternatives() -> None:
+    context = build_candidate_fit_context({"languages": [
+        {"name": "English", "level": "C1"}, {"name": "Deutsch", "level": "B1"},
+    ]}, valid_work_modes=[])
+    def req(language, text, kind="required", level="unspecified"):
+        return {"language": language, "expected_level": level, "requirement_type": kind,
+                "extraction_status": "complete", "evidence": [{"text": text}]}
+    rules = ELIGIBILITY_POLICY["factors"]["language_fit"]["normalization"]
+    result = evaluate_language_fit([
+        req("Englisch", "Englisch fließend in Wort und Schrift"),
+        req("Spanisch", "Spanisch- und/oder Deutschkenntnisse von Vorteil", "preferred"),
+        req("Deutsch", "Spanisch- und/oder Deutschkenntnisse von Vorteil", "preferred"),
+    ], context, rules)
+    assert result["status"] == "pass"
+    assert result["score"] == pytest.approx(1.0)
+    assert result["evidence"]["required_language_gap_fraction"] == 0
+    assert len(result["evidence"]["requirements"]) == 2
+    result = evaluate_language_fit([
+        req("German", "Sehr gute Deutschkenntnisse in Wort und Schrift"),
+        req("Englisch", "Fluent English"),
+    ], context, rules)
+    assert result["status"] == "fail"
+    assert result["evidence"]["required_language_gap_fraction"] == pytest.approx(0.5)
+    german = next(x for x in result["evidence"]["requirements"] if x["language"] == "German")
+    assert german["expected_level"] == "unspecified" and german["qualitative_level"] == "very_good"
+    assert german["evidence"][0]["text"].startswith("Sehr gute")
+    for vague in ("Deutsch erforderlich", "Gute Deutschkenntnisse", "Du schreibst sicher auf Deutsch"):
+        result = evaluate_language_fit([req("Deutsch", vague)], context, rules)
+        assert result["status"] == "unknown"
+        assert result["evidence"]["required_language_gap_fraction"] == 0
+    either = "German or English at C1 level"
+    result = evaluate_language_fit([
+        req("German", either, level="c1"), req("English", either, level="c1"),
+    ], context, rules)
+    assert result["status"] == "pass"
+    assert result["evidence"]["required_group_count"] == 1
+    both = "German and English at C1 level"
+    result = evaluate_language_fit([
+        req("German", both, level="c1"), req("English", both, level="c1"),
+    ], context, rules)
+    assert result["status"] == "fail"
+    assert result["evidence"]["required_group_count"] == 2
+
+    inferred = evaluate_language_fit([req("Deutsch", "Deutsch erforderlich", level="c1")], context, rules)
+    assert inferred["status"] == "unknown"
+    generic = evaluate_language_fit([req("Additional foreign language", "Additional foreign language required")], context, rules)
+    assert generic["status"] == "unknown"

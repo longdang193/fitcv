@@ -45,7 +45,12 @@ def _canonical_role_family(value: str | None, config: dict[str, Any] | None = No
     policy = (config or {}).get("semantic_policy")
     if not isinstance(policy, dict):
         policy = compile_semantic_policy(config or {})
-    return resolve_semantic_value(value, "role_family", policy)
+    canonical = resolve_semantic_value(value, "role_family", policy)
+    known_aliases = {"ai engineering": "ml_engineering", "ai_engineering": "ml_engineering",
+                     "machine learning engineering": "ml_engineering", "machine_learning_engineering": "ml_engineering",
+                     "data analytics": "analytics", "data_analytics": "analytics",
+                     "business intelligence": "analytics", "business_intelligence": "analytics"}
+    return known_aliases.get(canonical, canonical)
 
 def _domain_neighbors(config: dict[str, Any] | None = None) -> dict[str, frozenset[str]]:
     raw_neighbors = (config or {}).get("domain_neighbors")
@@ -82,30 +87,116 @@ def _role_family_neighbors(config: dict[str, Any] | None = None) -> dict[str, fr
 
 # ── feature computation ───────────────────────────────────────────────────────
 
+# Narrow aliases for tools observed in canonical candidate inventories. Broad
+# suites are deliberately not aliases for an individual application.
+_SKILL_TOOL_ALIASES = {
+    "excel": "microsoft excel", "ms excel": "microsoft excel", "microsoft excel": "microsoft excel",
+    "powerpoint": "microsoft powerpoint", "ms powerpoint": "microsoft powerpoint", "microsoft powerpoint": "microsoft powerpoint",
+    "word": "microsoft word", "ms word": "microsoft word", "microsoft word": "microsoft word",
+    "ms office": "microsoft office", "microsoft office": "microsoft office",
+    "power bi": "microsoft power bi", "microsoft power bi": "microsoft power bi",
+    "office 365": "microsoft 365", "microsoft 365": "microsoft 365",
+}
+_SKILL_CLAUSE_PREFIX = re.compile(
+    r"^(?:proficiency in|knowledge of|experience (?:with|in|using)|"
+    r"(?:strong|good|basic|advanced) (?:knowledge of|skills? in)|"
+    r"(?:sicher\w*|gut\w*)\s+umgang\s+mit|(?:gut\w*|grundlegend\w*)\s+kenntnisse\s+in)\s+",
+    re.I,
+)
+_SKILL_CONJUNCTION = re.compile(r"\s*(?:,|\band\b|\bund\b|\bparticularly\b|\bespecially\b|\binsbesondere\b)\s*", re.I)
+_SKILL_ALTERNATIVE = re.compile(r"\s+(?:(?:and|und)\s*/\s*)?(?:or|oder)\s+", re.I)
+
+
+def ranking_skill_key(value: Any, policy: dict[str, Any]) -> str:
+    text = " ".join(str(value or "").casefold().split())
+    text = _SKILL_CLAUSE_PREFIX.sub("", text).strip(" .;,")
+    return _SKILL_TOOL_ALIASES.get(text, resolve_semantic_value(text, "skill", policy))
+
+
+def _mentions_skill(text: str, atom: str) -> bool:
+    if not atom:
+        return False
+    names = {atom, *(name for name, canonical in _SKILL_TOOL_ALIASES.items() if canonical == atom)}
+    return any(re.search(rf"(?<![\w+#]){re.escape(name)}(?![\w+#])", text, re.I) for name in names)
+
+
 def compute_must_have_match(
     job_skills: list[str],
     candidate_skills: list[str],
     config: dict[str, Any] | None = None,
+    *,
+    required_skill_entities: list[dict[str, Any]] | None = None,
 ) -> float:
-    """Compute ratio of required skills matched by the candidate.
+    """Diagnostic skill presence, not a proof of qualification or tenure.
 
-    - Uses the synonym map via config (or default if None) for canonical matching.
-    - If job has no required skills, returns 0.5 (neutral, no penalty).
-    - If candidate has no skills but job does, returns 0.0.
+    Use source-backed atoms when available, retain unresolved prose clauses,
+    and score explicit alternatives once instead of requiring both options.
     """
     if not job_skills:
         return 0.5
     if not candidate_skills:
         return 0.0
-
     policy = (config or {}).get("semantic_policy")
     if not isinstance(policy, dict):
         policy = compile_semantic_policy(config or {})
-    reqs = {resolve_semantic_value(skill, "skill", policy) for skill in job_skills}
-    cands = {resolve_semantic_value(skill, "skill", policy) for skill in candidate_skills}
+    cands = {ranking_skill_key(skill, policy) for skill in candidate_skills}
+    entities = [
+        (ranking_skill_key(entity.get("canonical") or entity.get("raw_text"), policy),
+         ranking_skill_key(entity.get("raw_text"), policy))
+        for entity in required_skill_entities or []
+        if isinstance(entity, dict) and (entity.get("canonical") or entity.get("raw_text"))
+    ]
+    direct_units: set[str] = set()
+    alternative_units: set[tuple[tuple[str, ...], ...]] = set()
+    def atoms_for_clause(clause: str) -> set[str]:
+        clause_atom = ranking_skill_key(clause, policy)
+        if clause_atom in cands:
+            return {clause_atom}
+        bound = {atom for atom, raw in entities if _mentions_skill(clause, atom) or _mentions_skill(clause, raw)}
+        # Split only explicit conjunctions. Keep unrepresented fragments in the
+        # denominator instead of treating a single matching atom as the whole
+        # clause. A missing atom is diagnostic, not a hard eligibility finding.
+        parts = [part for part in _SKILL_CONJUNCTION.split(clause) if part.strip()]
+        if len(parts) > 1:
+            return set().union(*(atoms_for_clause(part) for part in parts))
+        return bound or ({clause_atom} if clause_atom else set())
+    for clause in job_skills:
+        alternatives = _SKILL_ALTERNATIVE.split(str(clause))
+        if len(alternatives) > 1:
+            # Keep grouped in the denominator once; each alternative can contain
+            # multiple required atoms and receives only its supported fraction.
+            groups = tuple(sorted(tuple(sorted(atoms_for_clause(part))) for part in alternatives if part.strip()))
+            if groups:
+                alternative_units.add(groups)
+        else:
+            direct_units.update(atoms_for_clause(str(clause)))
+    denominator = len(direct_units) + len(alternative_units)
+    if not denominator:
+        return 0.5
+    matched = len(direct_units & cands) + sum(
+        max((len(set(group) & cands) / len(group) for group in groups if group), default=0.0)
+        for groups in alternative_units
+    )
+    return matched / denominator
 
-    matched = len(reqs & cands)
-    return matched / len(reqs)
+
+def ranking_seniority_for_job(job: dict[str, Any]) -> str | None:
+    """Use explicit internship role evidence rather than generic junior enum.
+
+    Do not turn a trainee or heterogeneous student/intern posting into an
+    internship based solely on a source-board experience label.
+    """
+    seniority = str(job.get("seniority") or "").casefold() or None
+    if seniority not in {None, "entry", "junior", "jr", "intern"}:
+        return seniority
+    title = str(job.get("title") or job.get("job_title") or "").casefold()
+    if re.search(r"\b(?:trainee|working\s+student|werkstudent\w*)\b", title):
+        return seniority
+    internship_title = re.search(r"\b(?:internship|intern|\w*praktikant\w*|\w*praktikum)\b", title)
+    contract = str(job.get("contract_type") or "").casefold()
+    if internship_title or contract == "internship":
+        return "intern"
+    return seniority
 
 
 def compute_seniority_fit(
@@ -129,9 +220,13 @@ def compute_seniority_fit(
         # Fallback if config is missing
         ladder = ["intern", "entry", "associate", "mid", "senior", "lead", "manager", "director"]
 
+    aliases = {"junior": "entry", "jr": "entry", "sr": "senior"}
+    aliases.update((config or {}).get("seniority", {}).get("aliases", {}))
+    job_level = str(job_seniority).casefold()
+    target_level = str(target_seniority).casefold()
     try:
-        job_idx = ladder.index(job_seniority.lower())
-        tgt_idx = ladder.index(target_seniority.lower())
+        job_idx = ladder.index(aliases.get(job_level, job_level))
+        tgt_idx = ladder.index(aliases.get(target_level, target_level))
     except ValueError:
         return 0.5
 
@@ -149,6 +244,7 @@ def compute_title_relevance(
     *,
     job_family: str | None = None,
     config: dict[str, Any] | None = None,
+    preferred_role_families: list[str] | None = None,
 ) -> float:
     """Compute semantic role alignment between target role and job title.
 
@@ -159,12 +255,22 @@ def compute_title_relevance(
         return 0.5
 
     target_family = infer_role_family(candidate_target_role, config=config)
-    resolved_job_family = infer_role_family(job_title, explicit_family=job_family, config=config)
+    resolved_job_family = _canonical_role_family(
+        infer_role_family(job_title, explicit_family=job_family, config=config), config
+    )
+    # Canonical title evidence can recover a known role when the enriched
+    # explicit family is an unrecognized/free-text taxonomy value.
+    title_family = infer_role_family(job_title, config=config)
+    known_families = {"analytics", "data_science", "data_engineering", "ml_engineering"}
+    if resolved_job_family not in known_families and title_family in known_families:
+        resolved_job_family = str(title_family)
+    target_family = _canonical_role_family(target_family, config)
+    preferred = {_canonical_role_family(value, config) for value in preferred_role_families or []}
     neighbors = _role_family_neighbors(config)
     if target_family and resolved_job_family:
         if target_family == resolved_job_family:
             return 1.0
-        if resolved_job_family in neighbors.get(target_family, frozenset()):
+        if resolved_job_family in neighbors.get(target_family, frozenset()) or resolved_job_family in preferred:
             return 0.75
         return 0.0
 

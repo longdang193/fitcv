@@ -13,7 +13,8 @@
 ranking_policy:
   policy_version: ranking-v2
   normalizer_version: absolute-fit-v1
-  active_baseline_mode: holistic_ai_only
+  active_baseline_mode: holistic_ai_with_language_penalty
+  required_language_gap_max_penalty: 0.10
   baseline_weights:
     holistic_ai_fit: 1.0
     structured_fit: 0.0

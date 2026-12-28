@@ -59,6 +59,7 @@ from fitcv.evidence import (
     select_ranking_evidence,
 )
 from fitcv.candidate import flatten_rankable_skills
+from fitcv.ranking import compute_must_have_match, ranking_skill_key
 from fitcv.contracts import (
     is_preferred_job_language,
     is_suppressed_mandatory_alias,
@@ -495,6 +496,8 @@ def _bound_candidate_summary(value: Any) -> tuple[str, bool, dict[str, Any], lis
         "certifications",
         "years_experience",
         "target_role",
+        "target_role_families",
+        "seniority_target",
     )
     bounded_payload = {
         key: payload[key]
@@ -935,7 +938,14 @@ def build_ranking_input_diagnostics(
         "omitted_evidence_ids": omitted_ids,
         "omitted_evidence_count": omitted_count,
         "candidate_skill_count": candidate_skill_count,
+        # Compatibility field: this has always been a display sample, not the
+        # number of skills transmitted to the scorer.
         "visible_candidate_skills": visible_candidate_skills,
+        "visible_candidate_skills_is_sample": len(visible_candidate_skills) < candidate_skill_count,
+        "candidate_skill_count_in_prompt": (
+            max(0, candidate_skill_count - int(dict(((request_record or {}).get("visibility_manifest") or {}).get("candidate") or {}).get("omitted_record_counts", {}).get("skills", 0)))
+            if "skills" in dict(((request_record or {}).get("visibility_manifest") or {}).get("candidate") or {}).get("model_visible_fields", []) else None
+        ),
         "bounded_requirement_ids": [
             str(value)
             for value in list(metadata.get("requirement_ids") or [])[:RANKING_MAX_REQUIREMENT_IDS]
@@ -1173,15 +1183,23 @@ def build_ranking_job_input(
     for bucket, values in enumerate((required_canonical, technology_canonical, preferred_canonical)):
         for value in values:
             priority_keys.setdefault(value, bucket)
+    for entity in job.get("required_skill_entities") or []:
+        if isinstance(entity, dict):
+            canonical = ranking_skill_key(entity.get("canonical") or entity.get("raw_text"), policy)
+            if canonical:
+                priority_keys[canonical] = 0
     prioritized_candidate_skills = sorted(
         all_candidate_skills,
-        key=lambda skill: (priority_keys.get(_canonical_skill(skill, policy), 3), all_candidate_skills.index(skill)),
+        key=lambda skill: min(priority_keys.get(_canonical_skill(skill, policy), 3),
+                              priority_keys.get(ranking_skill_key(skill, policy), 3)),
     )
     required_skills = all_required_skills
     candidate_skills = prioritized_candidate_skills
-    candidate_skill_keys = {_canonical_skill(skill, policy) for skill in all_candidate_skills}
-    matched_skills = [skill for skill, canonical in zip(all_required_skills, required_canonical, strict=False) if canonical in candidate_skill_keys]
-    missing_skills = [skill for skill, canonical in zip(all_required_skills, required_canonical, strict=False) if canonical not in candidate_skill_keys]
+    matched_skills = [skill for skill in all_required_skills if compute_must_have_match(
+        [skill], all_candidate_skills, {"semantic_policy": policy},
+        required_skill_entities=job.get("required_skill_entities"),
+    ) == 1.0]
+    missing_skills = [skill for skill in all_required_skills if skill not in matched_skills]
     all_candidate_languages = [
         {"name": _bounded_text(item.get("name"), RANKING_TERM_MAX_CHARS), "level": _bounded_text(item.get("level"), RANKING_TERM_MAX_CHARS)}
         for item in list(profile.get("languages") or [])
@@ -1444,6 +1462,8 @@ def build_ranking_job_input(
         "skills": candidate_skills,
         "years_experience": profile.get("years_experience"),
         "target_role": str((profile.get("preferences") or {}).get("target_role") or ""),
+        "target_role_families": _bounded_values((profile.get("preferences") or {}).get("role_families"), limit=12),
+        "seniority_target": _bounded_text((profile.get("preferences") or {}).get("seniority_target"), RANKING_TERM_MAX_CHARS),
         "languages": languages,
         "employment": employment,
         **({"projects": all_candidate_projects} if all_candidate_projects else {}),
