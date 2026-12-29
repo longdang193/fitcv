@@ -302,6 +302,79 @@ def test_exact_live_phd_field_and_year_alternatives_do_not_remove_credential():
     assert _screen(optional)["passed"]
 
 
+def _live_phd_field_or_job():
+    """Exact source anchoring and child geometry from live Zalando source 241."""
+    quote = "a PhD student in Economics or a related field, in your third year or later"
+    return _job("PhD Economics Internship", description_cleaned=quote, mandatory_clauses=[
+        _clause(quote, kind="education", occurrence_id="edu-1",
+                value="PhD student in Economics or a related field, in the third year or later",
+                compound_operator="OR", child_occurrence_ids=["edu-1a", "edu-1b"]),
+        _clause("in Economics", kind="education", occurrence_id="edu-1a",
+                value="PhD student in Economics", compound_child=True),
+        _clause("a related field", kind="education", occurrence_id="edu-1b",
+                value="PhD student in a related field", compound_child=True),
+        _clause("in your third year or later", kind="education", occurrence_id="edu-2",
+                value="At least in the third year of the PhD"),
+    ])
+
+
+def test_live_phd_field_or_requires_shared_doctoral_enrolment():
+    job = _live_phd_field_or_job()
+    result = _screen(job)
+    mark = result["rejected"][0]["marks"][0]
+    assert mark["code"] == "objective_credential_conflict"
+    assert mark["details"]["requirement"] == "current_doctorate_enrolment"
+    assert mark["details"]["source_quote"] == job["description_cleaned"]
+    no_profile = _screen(job, _profile(education=[]))
+    assert no_profile["passed_records"][0]["marks"][0]["code"] == "objective_credential_review"
+    possible = _profile(education=[*_profile()["education"], {"degree": "PhD", "field": "Economics"}])
+    assert _screen(job, possible)["passed_records"][0]["marks"][0]["code"] == "objective_credential_review"
+    current_phd = _profile(education=[{"degree": "PhD", "field": "Economics", "end": "Present"}])
+    assert _screen(job, current_phd)["passed_records"][0]["marks"][0]["details"]["requirement"] == "current_doctorate_year"
+
+
+@pytest.mark.parametrize("shape", ["master", "split", "extra_or", "trailing", "preceding", "multi_span", "missing", "unknown", "preferred", "unverified_parent", "negated"])
+def test_doctoral_or_does_not_invent_proof_for_other_or_incomplete_alternatives(shape):
+    job = _live_phd_field_or_job()
+    parent, first, second, _ = job["mandatory_clauses"]
+    if shape == "master":
+        quote = "a PhD student in Economics or a master's student"
+        job["description_cleaned"] = quote
+        parent["source_spans"][0]["text"] = quote
+        second["source_spans"][0]["text"] = "a master's student"
+        second["value"] = "Master's student"
+    elif shape == "split":
+        parent["source_spans"][0]["text"] = "a PhD student in Economics"
+    elif shape == "extra_or":
+        quote = job["description_cleaned"] + " or equivalent industry experience"
+        job["description_cleaned"] = quote
+        parent["source_spans"][0]["text"] = quote
+    elif shape == "trailing":
+        job["description_cleaned"] += " or equivalent industry experience"
+    elif shape == "preceding":
+        job["description_cleaned"] = "A master's student or " + job["description_cleaned"]
+    elif shape == "multi_span":
+        job["description_cleaned"] += ". Applicants with a master's degree are welcome."
+        second["source_spans"].append({"source_field": "description", "text": "a master's degree"})
+    elif shape == "missing":
+        job["mandatory_clauses"].remove(second)
+    elif shape == "unknown":
+        second["source_grounding"] = "unverified"
+    elif shape == "preferred":
+        job["description_cleaned"] = "Ideally: " + job["description_cleaned"]
+    elif shape == "unverified_parent":
+        parent["source_grounding"] = "unverified"
+    elif shape == "negated":
+        job["description_cleaned"] += " is not required"
+    result = _screen(job)
+    assert result["passed"]
+    marks = result["passed_records"][0]["marks"]
+    if shape == "unverified_parent":
+        assert marks[0]["code"] == "objective_credential_review"
+    else:
+        assert not marks
+
+
 def test_fos_school_placement_requires_school_stage_and_title_only_is_review():
     job = _source_job("FOS-Praktikant (m/w/d) – Marketing", "Praxisplatz für Dein FOS-Jahrespraktikum", kind="employment_constraint")
     assert _screen(job)["rejected"][0]["reasons"] == ["objective_credential_conflict"]

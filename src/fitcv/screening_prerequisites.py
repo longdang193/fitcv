@@ -22,6 +22,12 @@ _SCHOOL_ROLE = re.compile(r"\bschülerpraktikum\b|\bfos[- ]praktik\w*|\bschool\s
 _SCHOOL_CONDITION = re.compile(r"\b(?:schulzeit|schulferien|school\s+holidays|currently\s+attend\w*\s+school|fachoberschule|fos[- ]jahrespraktikum)\b", re.I)
 _OPTIONAL = re.compile(r"\b(?:preferred|desirable|optional|ideally|nice\s+to\s+have|wünschenswert|idealerweise|von vorteil|plus)\b", re.I)
 _AMBIGUOUS_ALT = re.compile(r"\b(?:or|oder)\b(?!\s+(?:a\s+)?related\s+(?:field|discipline)\b)", re.I)
+_PHD_FIELD_ALTERNATIVE = re.compile(
+    r"(?:you\s+are\s+)?(?:an?\s+)?(?:ph\.?\s*d\.?|doctoral)\s+(?:student|candidate)"
+    r"\s+in\s+[^,;.!?/:]+\s+or\s+(?:a\s+)?related\s+(?:field|discipline)"
+    r"(?:,?\s+in\s+(?:your|the)\s+(?:third|3rd)\s+year\s+or\s+later)?[.!]?", re.I
+)
+_YEAR_ALTERNATIVE = re.compile(r"\bor\s+later\b|\boder\s+später\b", re.I)
 _MANDATORY_INTERNSHIP = re.compile(r"\bmandatory internship\b|\bcompulsory internship\b|\bpflichtpraktik(?:um(?:s)?|a|ant(?:in|:in|\*in)?)\b", re.I)
 _MANDATORY_INTERNSHIP_PROOF = re.compile(
     r"\b(?:prescribed|required|proof|confirmation|regulations|must|curricul\w*|"
@@ -112,8 +118,51 @@ def _credential_evidence(profile: Mapping[str, Any], pattern: re.Pattern[str], *
     return allow_certifications and any(pattern.search(_text(entry.get("name") or entry.get("title"))) for entry in _rows(profile, "certifications"))
 
 
-def _source_quotes(job: Mapping[str, Any]) -> list[tuple[str, bool, bool]]:
-    """Return exact source anchors, their verification status, and OR-parent status.
+def _source_proves_shared_doctoral_status(
+    quote: str, row: Mapping[str, Any], children: Mapping[str, Mapping[str, Any]],
+    source: str, quote_start: int,
+) -> bool:
+    """An OR can vary the academic field while keeping PhD enrolment mandatory.
+
+    Only allow this narrow exception when the literal parent quote independently
+    establishes doctoral status and covers every verified direct alternative.
+    Model child values alone are not source evidence; missing or wider branches
+    leave the OR ambiguous.
+    """
+    without_year = _YEAR_ALTERNATIVE.sub("", quote)
+    if not _PHD_FIELD_ALTERNATIVE.fullmatch(quote) or _AMBIGUOUS_ALT.search(without_year):
+        return False
+    child_ids = row.get("child_occurrence_ids")
+    if not isinstance(child_ids, list) or len(set(map(str, child_ids))) < 2:
+        return False
+    parent_quote = quote.casefold()
+    for child_id in child_ids:
+        child = children.get(str(child_id))
+        if not child or child.get("source_grounding") != "verified" or child.get("required") is not True:
+            return False
+        spans = child.get("source_spans")
+        if not isinstance(spans, list) or not spans or not all(
+            isinstance(span, Mapping) and span.get("source_field") == "description"
+            and _text(span.get("text")) and _text(span.get("text")).casefold() in parent_quote
+            for span in spans
+        ):
+            return False
+        # A conflicting explicit alternative in the parsed meaning must not be
+        # silently ignored, even when its source anchor was too narrowly split.
+        value = _text(child.get("value"))
+        if _UNIVERSITY.search(value) and not _PHD_ENROLMENT.search(value):
+            return False
+    # Guard truncated quotations when a disjunction continues immediately
+    # before or after the captured parent.
+    quote_end = quote_start + len(parent_quote)
+    before, after = source[max(0, quote_start-45):quote_start], source[quote_end:quote_end+45]
+    if re.search(r"\b(?:or|oder)\s*$|/\s*$", before) or re.match(r"\s*[,;.]?\s*(?:or\b|oder\b|alternatively\b|/)", after):
+        return False
+    return True
+
+
+def _source_quotes(job: Mapping[str, Any]) -> list[tuple[str, bool, bool, bool]]:
+    """Return source anchors, verification, OR-parent, and shared-PhD proof status.
 
     Re-check literal source presence even for verified metadata. Unverified
     extraction spans which can be independently located permit review only.
@@ -123,6 +172,8 @@ def _source_quotes(job: Mapping[str, Any]) -> list[tuple[str, bool, bool]]:
     if not source or not isinstance(rows, list):
         return []
     result = []
+    children = {str(row.get("occurrence_id")): row for row in rows
+                if isinstance(row, Mapping) and row.get("occurrence_id")}
     child_ids = {
         str(child_id)
         for row in rows if isinstance(row, Mapping) and row.get("compound_operator") == "OR"
@@ -152,7 +203,11 @@ def _source_quotes(job: Mapping[str, Any]) -> list[tuple[str, bool, bool]]:
             end = idx + len(quote.casefold())
             if re.match(r"\s*(?:is|are)?\s*(?:not required|not necessary|not a requirement|nicht erforderlich|nicht notwendig|kein muss|optional|preferred|wünschenswert)", source[end:end+45], re.I):
                 continue
-            result.append((quote, row.get("source_grounding") == "verified", row.get("compound_operator") == "OR"))
+            is_or = row.get("compound_operator") == "OR"
+            shared_phd = is_or and _source_proves_shared_doctoral_status(
+                quote, row, children, source, idx
+            )
+            result.append((quote, row.get("source_grounding") == "verified", is_or, shared_phd))
     return result
 
 
@@ -188,12 +243,12 @@ def assess_objective_prerequisites(
         }
 
     quotes = _source_quotes(job)
-    phd_context = any(_PHD_ENROLMENT.search(quote) for quote, _, _ in quotes)
-    for quote, verified, is_or in quotes:
+    phd_context = any(_PHD_ENROLMENT.search(quote) for quote, _, _, _ in quotes)
+    for quote, verified, is_or, shared_phd in quotes:
         ambiguous_alternative = is_or or bool(_AMBIGUOUS_ALT.search(quote))
         # "or a related field" and "third year or later" are alternatives
         # within the required PhD status, not alternatives to that status.
-        phd_alternative = is_or or bool(_AMBIGUOUS_ALT.search(re.sub(r"\bor\s+later\b|\boder\s+später\b", "", quote, flags=re.I)))
+        phd_alternative = (is_or and not shared_phd) or bool(_AMBIGUOUS_ALT.search(_YEAR_ALTERNATIVE.sub("", quote)))
         if _PHD_ENROLMENT.search(quote) and not phd_alternative and not doctorate:
             conflict = verified and university and not unknown_active_level
             add("current_doctorate_enrolment", quote, conflict=conflict,
@@ -254,7 +309,7 @@ def assess_objective_prerequisites(
         # Do not silently assume that the applicant wants to restart study.
         add("new_degree_program_intent", title, detail="This is a new degree program, not a regular junior vacancy; confirm that the candidate wants this study path.")
     months = {"januar": 1, "februar": 2, "märz": 3, "april": 4, "mai": 5, "juni": 6, "juli": 7, "august": 8, "september": 9, "oktober": 10, "november": 11, "dezember": 12}
-    for quote, verified, is_or in quotes:
+    for quote, verified, is_or, _ in quotes:
         start = re.fullmatch(r"(?:start|studienstart|ausbildungsbeginn)\s*:\s*(" + "|".join(months) + r")\s+(20\d{2})(?:\s*\([^)]*\))?", quote, re.I)
         if verified and not is_or and start:
             now = datetime.now(timezone.utc)
