@@ -6,8 +6,8 @@ from collections import defaultdict
 from collections.abc import Mapping
 from typing import Any
 
-from fitcv.evidence import _assess_requirement_support, _parse_requirement_qualifiers
-from fitcv.requirement_source_blocks import complete_group_scope, source_attested_skill_mode, project_required_skill_entities
+from fitcv.evidence import _assess_requirement_support, _parse_requirement_qualifiers, source_attested_skill_value_matches
+from fitcv.requirement_source_blocks import complete_group_scope, exact_clause_quote, source_attested_skill_mode, project_required_skill_entities
 from fitcv.rule_filter import canonicalize_skill
 from fitcv.source_clause_context import source_clause_context, strip_source_bullet
 
@@ -44,7 +44,7 @@ def _literal_skill_anchor(clause, wording):
     anchor = _wording(clause.get("skill_text"))
     if not anchor:
         return None
-    matches = list(re.finditer(r"(?<!\w)" + re.escape(anchor) + r"(?!\w)", wording))
+    matches = list(re.finditer(r"(?<![\w+#])" + re.escape(anchor) + r"(?![\w+#])", wording))
     if len(matches) != 1:
         return None
     match = matches[0]
@@ -162,7 +162,8 @@ class StructuralSkillProof:
         if not self.index:
             return
         projected = defaultdict(set)
-        if source_attested_skill_mode(job):
+        source_attested = source_attested_skill_mode(job)
+        if source_attested:
             for entity in project_required_skill_entities(job):
                 if entity.get("proof_role") == "source_projection":
                     projected[entity["source_requirement_id"]].add(str(entity.get("raw_text") or ""))
@@ -173,6 +174,11 @@ class StructuralSkillProof:
             if (clause.get("clause_type") not in {"required_skill", "technical", "qualification", "mandatory"}
                     or clause.get("scope_kind") in {"job_condition", "application_instruction"}):
                 continue
+            if source_attested:
+                source = str(job.get("description_cleaned") or job.get("description") or "")
+                quote = exact_clause_quote(clause, source)
+                if quote is None or not source_attested_skill_value_matches(job, clause, quote, self.config):
+                    continue
             residual = _SKILL_PREFIX.sub("", wording)
             qualified = residual != wording or bool(clause.get("qualifiers"))
             skill = canonicalize_skill(residual, self.config)

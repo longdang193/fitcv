@@ -79,7 +79,7 @@ from fitcv.embeddings import (
 from fitcv.ranking import _normalize_text, _role_family_neighbors, infer_role_family
 from fitcv.rule_filter import canonicalize_skill
 from fitcv.requirement_source_blocks import (
-    compound_shared_scope_unverified, complete_group_scope, literal_skill_mention,
+    compound_shared_scope_unverified, complete_group_scope, exact_clause_quote, literal_skill_mention,
     SOURCE_ATTESTED_SCOPE_REVISION, source_attested_skill_mode, verified_skill_leaves,
 )
 
@@ -681,6 +681,54 @@ def _typed_skill_canonical(requirement: str, canonical: str, config: dict[str, A
     return canonicalize_skill(chosen or requirement, config)
 
 
+def source_attested_skill_value_matches(job, leaf, quote, config=None):
+    """Treat the exact source witness, not provider paraphrase, as proof identity.
+
+    Accept orthographic normalization, trusted whole-skill aliases, and the
+    literal shared prefix/suffix of a verified compound parent. Never let a
+    matching anchor establish a different extracted value or invented scope.
+    """
+    def wording(value):
+        return " ".join(str(value or "").casefold().split()).rstrip(" .!?;")
+
+    def neutral_subject(value):
+        return re.sub(r"^(?:you are|you have|du bist|du hast|sie sind|sie haben)\s+", "", wording(value))
+
+    value = wording(leaf.get("value") or quote)
+    witness = wording(quote)
+    if not value or not witness:
+        return False
+    if value == witness or neutral_subject(value) == neutral_subject(witness):
+        return True
+
+    # Whole-string taxonomy aliases are authorized configuration, not a
+    # fuzzy semantic rewrite. Restrict this to a bare source skill.
+    anchor = wording(leaf.get("skill_text") or _strip_requirement_qualifiers(quote))
+    if witness == anchor and canonicalize_skill(value, config) == canonicalize_skill(witness, config):
+        return True
+
+    if not leaf.get("compound_child"):
+        return False
+    oid = str(leaf.get("occurrence_id") or "")
+    description = str(job.get("description_cleaned") or job.get("description") or "")
+    clauses = {
+        str(c.get("occurrence_id")): c for c in job.get("mandatory_clauses") or []
+        if isinstance(c, dict) and c.get("occurrence_id") and c.get("source_grounding") == "verified"
+    }
+    parents = [c for c in clauses.values() if oid in (c.get("child_occurrence_ids") or [])]
+    if len(parents) != 1 or exact_clause_quote(parents[0], description) is None:
+        return False
+    parent = parents[0]
+    direct = [clauses.get(str(cid)) for cid in parent.get("child_occurrence_ids") or []]
+    if not direct or any(c is None or exact_clause_quote(c, description) is None for c in direct):
+        return False
+    parent_span = parent["source_spans"][0]
+    spans = [c["source_spans"][0] for c in direct]
+    prefix = description[parent_span["start"]:min(s["start"] for s in spans)]
+    suffix = description[max(s["end"] for s in spans):parent_span["end"]]
+    return value in {wording(prefix + quote), wording(quote + suffix), wording(prefix + quote + suffix)}
+
+
 def build_required_skill_descriptors(
     job_context: dict[str, Any],
     config: dict[str, Any] | None = None,
@@ -757,6 +805,8 @@ def build_required_skill_descriptors(
     if source_attested:
         source = str(job_context.get("description_cleaned") or job_context.get("description") or "")
         for leaf, quote in verified_skill_leaves(job_context):
+            if not source_attested_skill_value_matches(job_context, leaf, quote, config):
+                continue
             occurrence_id = str(leaf["occurrence_id"])
             hint = str(leaf.get("skill_text") or "").strip()
             if hint and not literal_skill_mention(quote, hint):

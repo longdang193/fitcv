@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from fitcv.requirement_source_blocks import source_attested_skill_mode, source_blocks, unquoted_candidate_block_ids
+from fitcv.requirement_source_blocks import exact_clause_quote, source_attested_skill_mode, source_blocks, unquoted_candidate_block_ids
 from fitcv.config import (
     DEFAULT_RANKING_REQUEST_MAX_CHARS,
     get_prompt_replacement,
@@ -1332,8 +1332,21 @@ def build_ranking_job_input(
         for skill in all_candidate_skills
         if _canonical_skill(skill, policy) in mandatory_skill_keys
     }
+    job_clause_input = job.get("mandatory_clauses")
+    if source_attested:
+        # Keep ranking advisory, but never feed a mismatched model label as
+        # the mandatory skill. The exact source witness remains authoritative,
+        # with shared scope carried by the verified parent graph.
+        source = str(job.get("description_cleaned") or job.get("description") or "")
+        job_clause_input = []
+        for raw in job.get("mandatory_clauses") or []:
+            if (isinstance(raw, dict) and raw.get("source_grounding") == "verified"
+                    and raw.get("clause_type") in {"required_skill", "technical"}
+                    and (quote := exact_clause_quote(raw, source)) is not None):
+                raw = {**raw, "value": quote, "normalized_value": " ".join(quote.casefold().split())}
+            job_clause_input.append(raw)
     job_mandatory_clauses = mandatory_clause_records(
-        job.get("mandatory_clauses"),
+        job_clause_input,
         (
             ("qualification", job.get("qualifications")),
             ("education", job.get("education_requirements") or job.get("education")),
