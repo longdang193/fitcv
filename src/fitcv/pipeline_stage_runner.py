@@ -219,7 +219,7 @@ def _shortlist_assessment_policy(config: Mapping[str, Any]) -> tuple[dict[str, A
     else:
         policy_fingerprint = compile_semantic_policy(settings)["policy_fingerprint"]
     return {
-        "assessment_version": "per_evidence_v13",
+        "assessment_version": "per_evidence_v14",
         "strategy": resolve_retrieval_strategy(settings),
         "top_k": 3,
         "experience_evidence_mode": resolve_experience_evidence_mode(settings),
@@ -597,21 +597,155 @@ def _execute_requirement_aware_shortlist_stage(
 
     # Match only complete, unqualified enrollment statements on verified
     # education leaves. The source span must independently say the same thing.
+    student_label = r"student(?:in|:in|/in|\*in)?"
+    enrolled_label = r"(?:eingeschriebene|immatrikulierte)(?:r|:r|/r|\*r)?"
+    university = r"(?:hochschule|universit\u00e4t|uni)"
     enrollment_pattern = re.compile(
-        r"(?:currently enrolled (?:university student|at a university)|"
+        r"(?:currently enrolled (?:university student|student|as a student|in a degree program(?:me)?|"
+        r"at a (?:university|college)(?: or (?:university|college))?)|"
         r"(?:currently )?enrolled university student|"
-        r"(?:eingeschriebene:r|eingeschriebener|eingeschriebene|immatrikulierter|immatrikulierte:r|immatrikulierte) "
-        r"(?:student:in|studentin|student)|"
-        r"(?:aktuell )?an einer (?:hochschule|universit\u00e4t) (?:immatrikuliert|eingeschrieben)(?: sein)?|"
-        r"(?:aktuelle )?immatrikulation an einer (?:hochschule|universit\u00e4t))",
+        r"currently enrolled at a university; any field of study (?:is eligible|can apply)|"
+        rf"{enrolled_label} {student_label}(?: an einer {university}(?: oder {university})?| \(universit\u00e4t oder hochschule\))?|"
+        r"eingeschriebene studentin oder eingeschriebener student|"
+        rf"als {student_label} eingeschrieben sein|"
+        r"als studentin oder student eingeschrieben sein|"
+        rf"immatrikulation als {student_label}|"
+        rf"(?:aktuell )?an einer {university}(?:(?: oder |/ ?){university})? "
+        r"(?:immatrikuliert|eingeschrieben)(?: sein)?|"
+        rf"(?:aktuelle )?immatrikulation an einer {university}(?: oder {university})?|"
+        rf"immatrikuliert an einer {university}|"
+        r"laufendes studium|"
+        r"(?:du befindest dich )?im studium, (?:egal welcher fachrichtung|fachrichtung beliebig)|"
+        r"sind sie im moment immatrikuliert\?)",
         re.IGNORECASE,
     )
 
     def simple_enrollment_statement(value: Any) -> bool:
         text = " ".join(str(value or "").split()).casefold().rstrip(".")
         text = re.sub(r"^(?:du bist|sie sind|you are) ", "", text)
-        text = re.sub(r" \(m/w/d\)$", "", text)
+        text = re.sub(r" \((?:m/w/d|w/m/d|d/m/w|alle geschlechter)\)$", "", text)
         return bool(enrollment_pattern.fullmatch(text))
+
+    def enrollment_span_is_unqualified(
+        span: Mapping[str, Any], source: str, independent_clauses: list[Mapping[str, Any]],
+    ) -> bool:
+        start, end = span.get("start"), span.get("end")
+        if (span.get("source_field") != "description"
+            or type(start) is not int or type(end) is not int
+            or not 0 <= start < end <= len(source)
+            or source[start:end] != span.get("text")
+            or not simple_enrollment_statement(span.get("text"))):
+            return False
+        # A verified literal fragment is not necessarily the complete clause.
+        # Reject immediate additional scope (discipline, minimum future study,
+        # full-time, location, etc.) unless explicitly preferred or illustrative.
+        # A trailing keyword check cannot establish positive polarity: e.g.
+        # "there is no need to be [currently enrolled in a degree program]"
+        # and "a full-time [currently enrolled student]". Accept only a
+        # complete neutral/affirmative lead-in on the source line, not an
+        # arbitrary truncated substring with unknown left-hand scope.
+        preceding, _, prefix = source[:start].rpartition("\n")
+        bullet = r"^\s*(?:(?:[-*\u2022\u25aa\u25cf]|\d+[.)])\s*)?"
+        prefix = re.sub(bullet, "", prefix.casefold()).strip()
+        heading = (r"(?:qualifikation(?:en)?|anforderungen|(?:dein|ihr) profil|your profile|"
+                   r"(?:required |minimum )?qualifications|(?:mandatory |minimum )?requirements)\s*:\s*")
+        affirmative = (r"(?:(?:du bist|sie sind|du musst|sie m\u00fcssen|you are|you must be|"
+                       r"(?:applicants|candidates) must be|must be|we are looking for|we seek)\s*)?"
+                       r"(?:(?:a|an)\s*)?")
+        if not re.fullmatch(rf"(?:{heading})?{affirmative}", prefix):
+            return False
+
+        # Keep obvious optional-section headings from inheriting a mandatory
+        # typed leaf merely because its bullet starts on the following line.
+        # Stop at the next section boundary, not a random optional word in a
+        # previous bullet. This only inspects local source layout.
+        optional_heading = (r"(?:preferred|preferably|desirable|optional|nice[ -]to[ -]have|a plus|"
+                            r"ideally|idealerweise|vorzugsweise|w\u00fcnschenswert(?:e)?|von vorteil|"
+                            r"nice[ -]to[ -]haves|wunschprofil|not required|not necessary|nicht erforderlich|keine voraussetzung)"
+                            r"(?:\s+(?:qualifications|requirements|skills|experience|kenntnisse|qualifikationen|anforderungen))?\s*:?")
+        unsafe_scope = re.compile(
+            r"\b(?:not|no|nicht|kein\w*|optional|preferred|preferably|ideally|idealerweise|"
+            r"vorzugsweise|nice[ -]to[ -]have|full[- ]time|part[- ]time|vollzeit|doctoral|phd)\b",
+        )
+        for previous in reversed(preceding.splitlines()):
+            previous = previous.strip().casefold()
+            if not previous:
+                continue
+            if re.fullmatch(optional_heading, previous):
+                return False
+            if previous.endswith(":") or re.match(heading, previous):
+                if unsafe_scope.search(previous):
+                    return False
+                break
+            if re.match(r"^[-*\u2022\u25aa\u25cf]\s*|^\d+[.)]\s+", previous):
+                continue
+            # A non-list line that is not a standalone section label may
+            # be a wrapped lead-in. Fail closed on obvious modality/scope.
+            if not previous.endswith((".", "!", "?")) and unsafe_scope.search(previous):
+                return False
+            break
+        line_tail, _, following = source[end:].partition("\n")
+        tail = line_tail.strip().casefold()
+        # Cleaned descriptions may wrap a qualifier onto the following line.
+        # Let the existing suffix proof checks see that continuation, but do
+        # not read another normal bullet, paragraph, or section as part of
+        # this requirement. In particular, a bare next-line parenthesis or
+        # "with at least ..." cannot turn a scoped fragment into generic proof.
+        next_line = following.split("\n", 1)[0].strip().casefold()
+        continuation = re.match(
+            r"^(?:[,(;]|\b(?:with|mit|and|und|or|oder|for|fuer|f\u00fcr|"
+            r"at least|minimum|mindestens|noch|not required|not necessary|nicht erforderlich|"
+            r"optional|preferred|preferably|ideally|idealerweise|vorzugsweise|remaining|"
+            r"full[- ]time|part[- ]time|vollzeit|in (?:a|an|one of|einem|einer)|im bereich|an einer)\b)",
+            next_line,
+        )
+        separate_heading = next_line.endswith(":") or re.match(
+            r"^(?:preferred|optional|desirable)\s+(?:qualifications|requirements|skills)\s*:", next_line,
+        )
+        if continuation and not separate_heading and (not tail.strip(".!?") or not tail.startswith((".", "!", "?"))):
+            tail = " ".join(part for part in (tail.strip(".!?"), next_line) if part)
+        tail = re.sub(r"^\((?:m/w/d|w/m/d|d/m/w|alle geschlechter)\)\s*", "", tail)
+        if not tail or tail.startswith((".", "!", "?")):
+            return not bool(re.match(r"^\.?\s*(?:is not required|not necessary|nicht erforderlich)\b", tail))
+        if re.search(r"\b(?:but must|aber muss|zwingend erforderlich)\b", tail):
+            return False
+        # A separate, source-backed conjunct remains a different requirement
+        # (e.g. active enrollment AND a university-mandated internship). Do
+        # not make proof of the first depend on satisfaction of the second.
+        # Enrollment-related continuation cannot use this exception.
+        conjunct = re.fullmatch(r"(?:und|and)\s+(.+)", tail.rstrip(".!?"))
+        if conjunct and not re.search(r"enrol|immatrikul|eingeschrie|semester|studier", conjunct[1]):
+            for other in independent_clauses:
+                for other_span in other.get("source_spans") or []:
+                    if not isinstance(other_span, Mapping) or other_span.get("source_field") != "description":
+                        continue
+                    a, b = other_span.get("start"), other_span.get("end")
+                    if (type(a) is int and type(b) is int and end <= a < b <= len(source)
+                        and source[a:b] == other_span.get("text")
+                        and source[a:b].strip().rstrip(".!?").casefold() == conjunct[1]
+                        and source[end:a].strip().casefold() in {"und", "and"}):
+                        return True
+        # A preference marker alone does not establish that the remaining
+        # clause is optional. Only accept a complete, simple preference/example
+        # phrase; additional conjuncts, clauses and scope markers need their
+        # own evidence rather than inheriting the generic enrollment proof.
+        suffix = tail.rstrip(".!?").strip()
+        preference = re.fullmatch(
+            r"(?:,|[-\u2013\u2014])\s*(?:(?:ideally|idealerweise|vorzugsweise|gern|zum beispiel|for example)\b|z\.\s*b\.)"
+            r"\s+([^,;.!?()\d]+)", suffix,
+        )
+        extra_scope = re.compile(
+            r"\b(?:and|und|but|aber|with|mit|for|fuer|für|must|muss|müssen|minimum|mindestens|"
+            r"semester\w*|remaining|noch|required|erforderlich|verpflichtend|full[- ]time|vollzeit)\b",
+        )
+        if preference:
+            return not bool(extra_scope.search(preference[1]))
+        optional_conjunct = re.fullmatch(
+            r",\s*and ([^,;.!?()\d]{1,80}) is (?:an advantage|preferred|optional)", suffix,
+        )
+        if optional_conjunct:
+            return not bool(extra_scope.search(optional_conjunct[1]))
+        return bool(re.fullmatch(r";\s*any field of study (?:is eligible|can apply)", suffix))
 
     def enrollment_assessment_rows(job: Mapping[str, Any], allowed_occurrence_ids: set[str] | None) -> list[dict[str, Any]]:
         active_evidence = [item for item in evidence_projection.get("items") or []
@@ -631,9 +765,19 @@ def _execute_requirement_aware_shortlist_stage(
                 or (allowed_occurrence_ids is not None and occurrence.occurrence_id not in allowed_occurrence_ids)):
                 continue
             spans = c.get("source_spans") or []
-            if not spans or not all(isinstance(s, Mapping) and s.get("source_field") == "description"
-                       and isinstance(s.get("start"), int) and isinstance(s.get("end"), int)
-                       and s["end"] > s["start"] and simple_enrollment_statement(s.get("text")) for s in spans):
+            source_text = job.get("description_cleaned") or job.get("description")
+            independent_clauses = [
+                other for other_id, other in clauses.items()
+                if other_id != occurrence.occurrence_id and other_id not in children
+                and other.get("source_grounding") == "verified"
+                and other.get("required") is True
+                and other.get("clause_type") in {"employment_constraint", "qualification", "required_skill", "certification"}
+                and not other.get("compound_child")
+            ]
+            if not isinstance(source_text, str) or not spans or not all(
+                isinstance(s, Mapping) and enrollment_span_is_unqualified(s, source_text, independent_clauses)
+                for s in spans
+            ):
                 continue
             for item in active_evidence:
                 rows.append({"occurrence_id": occurrence.occurrence_id, "requirement_id": occurrence.occurrence_id,

@@ -2,6 +2,7 @@ from pathlib import Path
 from collections import OrderedDict
 from copy import deepcopy
 
+import pytest
 import yaml
 
 from fitcv import evidence
@@ -154,7 +155,7 @@ def test_active_university_enrollment_has_parent_provenance_and_no_scope_guessin
                  required=True, source_grounding="verified", source_spans=[{"source_field": "description", "start": 0,
                  "end": len(source or wording), "text": source or wording}])
         c.update(kw)
-        return _job("source-" + wording, "Data internship", [c])
+        return _job("source-" + wording, "Data internship", [c], description_cleaned=source or wording)
     cases = [job("Currently enrolled university student"),
              job("Eingeschriebene:r Student:in", "Du bist eingeschriebene:r Student:in"),
              job("Currently enrolled university student", "You are currently enrolled university student in engineering"),
@@ -179,3 +180,150 @@ def test_active_university_enrollment_has_parent_provenance_and_no_scope_guessin
     inactive = deepcopy(profile)
     inactive["education"][0]["end"] = "2025-01"
     assert not any(item.get("kind") == "education_enrollment" for item in evidence.project_candidate_evidence(inactive))
+
+
+
+def test_verified_independent_education_leaf_suppresses_only_legacy_string_projection():
+    text = "Eingeschriebener Student (m/w/d)"
+    clause = _clause("edu-1", text, clause_type="education", source_spans=[
+        {"source_field": "description", "text": text, "start": 0, "end": len(text)}
+    ])
+    job = _job("enroll-duplicate", "Data internship", [clause], description_cleaned=text, education=[text])
+    admitted, _ = _run(_profile(), [job])
+    assert [(s["occurrence_id"], s["state"]) for s in admitted[0]["coverage"]["states"]] == [("edu-1", "S")]
+    assert len(build_requirement_occurrences(job)) == 1
+
+    # Legacy structured evidence with its own identity or scope is not a
+    # duplicate merely because it shares wording.
+    structured = deepcopy(job)
+    structured["education"] = [{"occurrence_id": "independent", "value": text, "qualifiers": {"minimum_semester": 3}}]
+    assert len(build_requirement_occurrences(structured)) == 2
+
+    qualified = deepcopy(job)
+    qualified["mandatory_clauses"][0]["qualifiers"] = {"minimum_semester": 3}
+    assert len(build_requirement_occurrences(qualified)) == 2
+    unverified = deepcopy(job)
+    unverified["mandatory_clauses"][0]["source_grounding"] = "unverified"
+    assert not build_requirement_occurrences(unverified)
+
+    forged = deepcopy(job)
+    forged["description_cleaned"] = "Not currently enrolled."
+    admitted, _ = _run(_profile(), [forged])
+    assert not any(s["state"] == "S" for s in admitted[0]["coverage"]["states"])
+
+
+def test_local_candidate_vector_reuse_preserves_comparison_accounting(monkeypatch):
+    calls = []
+    def cached(text, **kw):
+        calls.append((kw["cache_namespace"], text))
+        return [1.0, 0.0]
+    monkeypatch.setattr(evidence, "_embed_text_cached", cached)
+    state = evidence._semantic_runtime_state()
+    state["_semantic_candidate_vectors"] = OrderedDict()
+    state["_semantic_query_vectors"] = OrderedDict()
+    for _ in range(10):
+        detail = {}
+        assert evidence._semantic_similarity(job_texts=["SQL"], item_text="proof", config={},
+            model_name="mock", runtime_state=state, match_detail=detail) == 1.0
+        assert detail["matched_query_text"] == "SQL"
+    assert calls == [("candidate", "proof"), ("job", "SQL")]
+    assert state["candidate_embedding_reused_count"] == state["job_embedding_reused_count"] == 9
+
+
+
+def test_structural_alias_keeps_same_text_in_distinct_categories_or_source_spans():
+    text = "Completed state examination"
+    clause = _clause("qual-1", text, clause_type="qualification", source_spans=[
+        {"source_field": "description", "text": text, "start": 0, "end": len(text)}
+    ])
+    duplicate = _job("structural", "Intern", [clause], qualifications=[text])
+    assert len(build_requirement_occurrences(duplicate)) == 1
+    duplicate["certifications"] = [text]
+    assert len(build_requirement_occurrences(duplicate)) == 2
+    other = deepcopy(clause)
+    other["occurrence_id"] = "qual-2"
+    other["source_spans"][0].update(start=len(text)+1, end=2*len(text)+1)
+    duplicate["mandatory_clauses"].append(other)
+    assert len(build_requirement_occurrences(duplicate)) == 3
+
+
+
+def test_unqualified_enrollment_variants_and_truncated_scope_use_literal_source():
+    cases = [
+        ("Currently enrolled in a degree program", "laufendes Studium", "laufendes Studium, z. B. BWL oder Informatik", "S"),
+        ("Immatrikulierte*r Student*in", "Du bist immatrikulierte*r Student*in", "Du bist immatrikulierte*r Student*in", "S"),
+        ("Currently enrolled at a university or college", "Du bist aktuell an einer Hochschule oder Universität immatrikuliert", "Du bist aktuell an einer Hochschule oder Universität immatrikuliert, idealerweise in BWL", "S"),
+        ("Currently enrolled university student", "Currently enrolled university student", "Currently enrolled university student (Business; law is an advantage).", "U"),
+        ("Immatrikulierte*r Student*in", "Du bist immatrikulierte*r Student*in", "Du bist immatrikulierte*r Student*in mit dem Schwerpunkt Online Marketing", "U"),
+        ("Eingeschriebener Student", "Du bist eingeschriebener Student", "Du bist eingeschriebener Student und studierst noch mindestens 2 Semester.", "U"),
+        ("Eingeschriebener Student", "Du bist eingeschriebener Student", "Idealerweise: Du bist eingeschriebener Student", "U"),
+        ("Currently enrolled university student", "Currently enrolled university student", "Currently enrolled university student is not required.", "U"),
+        ("Currently enrolled university student", "Currently enrolled university student", "Not Currently enrolled university student.", "U"),
+        ("Currently enrolled in a degree program", "Currently enrolled in a degree program", "Currently enrolled in a degree program, ideally in engineering, with at least two semesters remaining.", "U"),
+        ("Currently enrolled in a degree program", "Currently enrolled in a degree program", "Currently enrolled in a degree program, ideally in engineering and with at least two semesters remaining.", "U"),
+        ("Eingeschriebener Student", "Du bist eingeschriebener Student", "Du bist eingeschriebener Student, idealerweise in BWL, mit mindestens zwei verbleibenden Semestern.", "U"),
+        ("Currently enrolled university student", "Currently enrolled university student", "Currently enrolled university student; any field of study can apply; minimum two semesters remaining.", "U"),
+        ("Currently enrolled university student", "Currently enrolled university student", "Currently enrolled university student, and full-time enrollment is required, experience is preferred.", "U"),
+        ("Currently enrolled in a degree program", "Currently enrolled in a degree program", "Currently enrolled in a degree program, ideally in engineering.", "S"),
+        ("Currently enrolled university student", "Currently enrolled university student", "Currently enrolled university student, and full-time enrollment is required and experience is preferred.", "U"),
+        ("Currently enrolled university student", "Currently enrolled university student", "Currently enrolled university student, and experience is preferred.", "S"),
+        ("Currently enrolled university student", "Currently enrolled university student", "Currently enrolled university student; any field of study can apply.", "S"),
+        ("Currently enrolled in a degree program", "currently enrolled in a degree program", "There is no need to be currently enrolled in a degree program.", "U"),
+        ("Currently enrolled student", "currently enrolled student", "You do not have to be a currently enrolled student.", "U"),
+        ("Currently enrolled student", "currently enrolled student", "Preferably a currently enrolled student.", "U"),
+        ("Currently enrolled student", "currently enrolled student", "We are looking for a full-time currently enrolled student.", "U"),
+        ("Currently enrolled student", "currently enrolled student", "Applicants must be a doctoral currently enrolled student.", "U"),
+        ("Currently enrolled student", "Currently enrolled student", "Preferred qualifications:\n- SQL\n- Currently enrolled student", "U"),
+        ("Currently enrolled student", "Currently enrolled student", "Preferably:\nCurrently enrolled student", "U"),
+        ("Currently enrolled student", "Currently enrolled student", "Not required:\nCurrently enrolled student", "U"),
+        ("Currently enrolled student", "Currently enrolled student", "Full-time enrollment:\nCurrently enrolled student", "U"),
+        ("Currently enrolled student", "Currently enrolled student", "Currently enrolled student\n(preferred but not required)", "U"),
+        ("Currently enrolled student", "Currently enrolled student", "Currently enrolled student\nwith at least two semesters remaining", "U"),
+        ("Currently enrolled student", "Currently enrolled student", "Currently enrolled student.\n(not required)", "U"),
+        ("Currently enrolled student", "Currently enrolled student", "Currently enrolled student\nMinimum two semesters remaining", "U"),
+        ("Currently enrolled student", "Currently enrolled student", "Currently enrolled student\nand must remain enrolled for two semesters", "U"),
+        ("Currently enrolled student", "Currently enrolled student", "Currently enrolled student\n- SQL skills", "S"),
+        ("Currently enrolled student", "Currently enrolled student", "Currently enrolled student\nYour responsibilities:\nImprove data quality", "S"),
+        ("Currently enrolled student", "Currently enrolled student", "Currently enrolled student\nPreferred qualifications: SQL", "S"),
+        ("Currently enrolled student", "Currently enrolled student", "Currently enrolled student\n\nwith a separate paragraph", "S"),
+        ("Currently enrolled student", "Currently enrolled student", "Currently enrolled student\n(m/w/d)", "S"),
+        ("Currently enrolled student", "currently enrolled student", "You do not have to be a\ncurrently enrolled student.", "U"),
+        ("Currently enrolled student", "currently enrolled student", "Applicants must be a full-time\ncurrently enrolled student.", "U"),
+        ("Currently enrolled student", "currently enrolled student", "You must be a currently enrolled student.", "S"),
+        ("Currently enrolled student", "currently enrolled student", "We are looking for a currently enrolled student.", "S"),
+        ("Currently enrolled in a degree program", "laufendes Studium", "Qualifikation: laufendes Studium, z. B. BWL oder Informatik", "S"),
+        ("Currently enrolled student", "Currently enrolled student", "Required qualifications:\n- SQL\n- Currently enrolled student", "S"),
+        ("Eingeschriebener Student", "eingeschriebener Student", "- Du bist eingeschriebener Student.", "S"),
+    ]
+    jobs = []
+    for i, (wording, quote, source, _) in enumerate(cases):
+        start = source.index(quote)
+        clause = _clause("edu", wording, clause_type="education", source_spans=[
+            {"source_field": "description", "text": quote, "start": start, "end": start+len(quote)}
+        ])
+        jobs.append(_job(f"variant-{i}", "Data intern", [clause], description_cleaned=source))
+    admitted, _ = _run(_profile(), jobs)
+    states = {row["job_url"]: row["coverage"]["states"][0]["state"] for row in admitted}
+    assert [states[f"variant-{i}"] for i in range(len(cases))] == [case[-1] for case in cases]
+
+
+
+@pytest.mark.parametrize("separator", [" ", "\n"])
+def test_separate_verified_conjunct_does_not_invalidate_enrollment_atom(separator):
+    quote = "Du bist an einer Hochschule eingeschrieben"
+    internship = "musst ein mindestens 4 Monate langes Pflichtpraktikum absolvieren"
+    source = f"{quote}{separator}und {internship}."
+    first = _clause("edu", "An einer Hochschule eingeschrieben sein", clause_type="education", source_spans=[
+        {"source_field": "description", "text": quote, "start": 0, "end": len(quote)}
+    ])
+    start = source.index(internship)
+    second = _clause("internship", internship, clause_type="employment_constraint", source_spans=[
+        {"source_field": "description", "text": internship, "start": start, "end": start+len(internship)}
+    ])
+    job = _job("conjunct", "Data internship", [first, second], description_cleaned=source)
+    admitted, _ = _run(_profile(), [job])
+    states = {s["occurrence_id"]: s["state"] for s in admitted[0]["coverage"]["states"]}
+    assert states == {"edu": "S", "internship": "U"}
+    job["mandatory_clauses"].pop()
+    admitted, _ = _run(_profile(), [job])
+    assert admitted[0]["coverage"]["states"][0]["state"] == "U"

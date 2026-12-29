@@ -2279,13 +2279,13 @@ def test_semantic_runtime_embedding_cache_evicts_oldest_entry(monkeypatch) -> No
     first_key = evidence_module.build_embedding_request_identity(
         config, "job summary 0", role="query", model_name="test-model"
     )
-    for index in range(evidence_module._SEMANTIC_RUNTIME_EMBEDDING_CACHE_MAX + 1):
+    for index in range(evidence_module._SEMANTIC_RUN_VECTOR_CACHE_MAX + 1):
         evidence_module._embed_text_cached(
             f"job summary {index}", config=config, model_name="test-model",
             runtime_state=state, cache_namespace="job",
         )
 
-    assert len(state["embedding_cache"]) == evidence_module._SEMANTIC_RUNTIME_EMBEDDING_CACHE_MAX
+    assert len(state["embedding_cache"]) == evidence_module._SEMANTIC_RUN_VECTOR_CACHE_MAX
     assert first_key not in state["embedding_cache"]
     config = {
         "embedding_backend": "google_gemini",
@@ -4111,6 +4111,7 @@ def test_embedding_cache_promotion_respects_run_limit_and_returns_an_isolated_ve
     contract = evidence_module.build_embedding_contract_fingerprint(cfg, configured_model="fake")["fingerprint"]
     monkeypatch.setattr(evidence_module, "_CANDIDATE_EMBEDDING_CACHE", evidence_module.OrderedDict())
     monkeypatch.setattr(evidence_module, "_SEMANTIC_RUNTIME_EMBEDDING_CACHE_MAX", 2)
+    monkeypatch.setattr(evidence_module, "_SEMANTIC_RUN_VECTOR_CACHE_MAX", 2)
     calls = []
 
     def provider(text, _config, model_name=None):
@@ -4175,6 +4176,47 @@ def test_retrieval_memoizes_prepared_embedding_requests_without_leaking_query_in
     assert contract_inputs == ["sql", "sql"]
     assert runtime["job_embedding_fresh_count"] == 2
     assert runtime["job_embedding_reused_count"] >= 4
+
+
+def test_prepared_embedding_requests_reused_across_jobs_and_bounded_by_contract(monkeypatch):
+    monkeypatch.setattr(evidence_module, "_CANDIDATE_EMBEDDING_CACHE", evidence_module.OrderedDict())
+    profile = _cached_evidence_profile(_cached_evidence_item("ev-1", ["SQL"], "SQL reporting"))
+    prepared = []
+    calls = []
+    original = evidence_module._prepare_evidence_embedding_request
+
+    def prepare(text, config, model_name, role):
+        prepared.append((role, text))
+        return original(text, config, model_name, role)
+
+    def embed(text, config, model_name=None):
+        calls.append(text)
+        contract = evidence_module.build_embedding_contract_fingerprint(config, configured_model=model_name)
+        return {"embedding": [1.0], "backend_id": "sentence_transformers",
+                "contract_fingerprint": contract["fingerprint"]}
+
+    monkeypatch.setattr(evidence_module, "_prepare_evidence_embedding_request", prepare)
+    monkeypatch.setattr(evidence_module, "generate_embedding_with_metadata", embed)
+    state = evidence_module._semantic_runtime_state()
+    cfg = {"evidence_retrieval": {"semantic_alignment": {"enabled": True,
+        "embedding_backend": "sentence_transformers", "embedding_dimension": 1,
+        "model": "fake", "query_instruction": "original"}}}
+    job = {"required_skills": ["SQL"]}
+    first = retrieve_evidence_bundle(profile, job, top_k=2, config=cfg, runtime_state=state)
+    before = len(prepared), len(calls)
+    second = retrieve_evidence_bundle(profile, job, top_k=2, config=cfg, runtime_state=state)
+    assert (len(prepared), len(calls)) == before
+    # Fresh/reused telemetry differs; the selected data and proof must not.
+    assert [{k: v for k, v in item.items() if k != "semantic_alignment"} for item in first["selected_evidence"]] == [
+        {k: v for k, v in item.items() if k != "semantic_alignment"} for item in second["selected_evidence"]
+    ]
+    assert first["semantic_alignment"]["match_provenance"] == second["semantic_alignment"]["match_provenance"]
+    cfg["evidence_retrieval"]["semantic_alignment"]["query_instruction"] = "changed"
+    retrieve_evidence_bundle(profile, job, top_k=2, config=cfg, runtime_state=state)
+    assert len(prepared) > before[0] and len(calls) > before[1]
+    assert any("changed" in text for text in calls)
+    assert evidence_module._run_vector_cache_limit(3072) == 512
+    assert evidence_module._run_vector_cache_limit(768) == 2048
 
 
 @pytest.mark.parametrize("valid", [True, False])

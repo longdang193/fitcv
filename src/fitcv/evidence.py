@@ -176,6 +176,11 @@ DEFAULT_HIGHLIGHTS_PER_PROJECT = 2
 DEFAULT_STACK_LINES_PER_PROJECT = 2
 _CANDIDATE_EMBEDDING_CACHE_MAX = 512
 _SEMANTIC_RUNTIME_EMBEDDING_CACHE_MAX = 512
+# A run commonly retains hundreds of shared document vectors plus thousands
+# of query vectors. Give the LRU room for recurring job texts without making
+# the per-job memo or process-wide candidate cache unbounded.
+_SEMANTIC_RUN_VECTOR_CACHE_MAX = 2048
+_SEMANTIC_RUN_REQUEST_CACHE_MAX = 2048
 _CANDIDATE_EMBEDDING_CACHE: OrderedDict[str, "_CachedEvidenceEmbedding"] = OrderedDict()
 _CANDIDATE_EMBEDDING_CACHE_LOCK = threading.Lock()
 _INFLIGHT_EMBEDDINGS: dict[str, Future["_EvidenceEmbeddingOutcome"]] = {}
@@ -1124,6 +1129,7 @@ def _semantic_runtime_state(
 ) -> dict[str, Any]:
     return {
         "embedding_cache": OrderedDict(),
+        "_prepared_embedding_requests": OrderedDict(),
         "_inherited_embedding_cache": inherited_embedding_cache,
         "deterministic_input_rejections": OrderedDict(),
         "semantic_backend_id": None,
@@ -1262,6 +1268,15 @@ def _remember_lru(cache: OrderedDict[Any, Any], key: Any, value: Any, limit: int
         cache.popitem(last=False)
 
 
+def _run_vector_cache_limit(dimension: int) -> int:
+    # Bound the increase in resident vector data to the default 768-dimension
+    # budget. Higher-dimensional models retain at least the original limit.
+    return max(_SEMANTIC_RUNTIME_EMBEDDING_CACHE_MAX, min(
+        _SEMANTIC_RUN_VECTOR_CACHE_MAX,
+        (_SEMANTIC_RUN_VECTOR_CACHE_MAX * 768) // max(1, dimension),
+    ))
+
+
 def _prepare_evidence_embedding_request(
     text: str, config: dict[str, Any], model_name: str, role: str
 ) -> _EvidenceEmbeddingRequest | None:
@@ -1304,17 +1319,18 @@ def _embed_text_cached(
         return []
     run_state = _semantic_run_state(runtime_state)
     role = "document" if cache_namespace == "candidate" else "query"
-    # This identity cache exists only within one retrieval call, whose config
-    # is fixed; the vector caches still use the full cross-run request identity.
+    # Reuse prepared identities across jobs only within the exact embedding
+    # contract (including instruction, role and vector-space revision). Direct
+    # standalone callers without a fixed contract continue to prepare locally.
     requests = runtime_state.get("_embedding_requests")
-    request_key = (role, model_name, normalized_text)
+    request_key = (runtime_state.get("_embedding_request_scope"), role, model_name, normalized_text)
     request = requests.get(request_key) if requests is not None else None
     if request is None:
         request = _prepare_evidence_embedding_request(normalized_text, config, model_name, role)
         if request is None:
             return []
         if requests is not None:
-            _remember_lru(requests, request_key, request, _SEMANTIC_RUNTIME_EMBEDDING_CACHE_MAX)
+            _remember_lru(requests, request_key, request, _SEMANTIC_RUN_REQUEST_CACHE_MAX)
     else:
         requests.move_to_end(request_key)
     cache_key = request.key
@@ -1332,7 +1348,7 @@ def _embed_text_cached(
                 if cached is not None:
                     _CANDIDATE_EMBEDDING_CACHE.move_to_end(cache_key)
         if cached is not None:
-            _remember_lru(embedding_cache, cache_key, cached, _SEMANTIC_RUNTIME_EMBEDDING_CACHE_MAX)
+            _remember_lru(embedding_cache, cache_key, cached, _run_vector_cache_limit(request.expected_dimension))
     if cached is not None:
         _increment_semantic_count(runtime_state, f"{cache_namespace}_embedding_reused_count")
         return cached.vector if immutable else list(cached.vector)
@@ -1490,7 +1506,7 @@ def _embed_text_cached(
         # Validate once at the provider boundary. Both process-local caches
         # share immutable storage; callers continue to receive their own list.
         record = _CachedEvidenceEmbedding(vector, response_contract)
-        _remember_lru(embedding_cache, cache_key, record, _SEMANTIC_RUNTIME_EMBEDDING_CACHE_MAX)
+        _remember_lru(embedding_cache, cache_key, record, _run_vector_cache_limit(request.expected_dimension))
         if cache_namespace == "candidate":
             with _CANDIDATE_EMBEDDING_CACHE_LOCK:
                 _remember_lru(_CANDIDATE_EMBEDDING_CACHE, cache_key, record, _CANDIDATE_EMBEDDING_CACHE_MAX)
@@ -1662,14 +1678,22 @@ def _semantic_similarity(
 ) -> float | None:
     if not item_text or not job_texts:
         return None
-    item_vector = _embed_text_cached(
-        item_text,
-        config=config,
-        model_name=model_name,
-        runtime_state=runtime_state,
-        cache_namespace="candidate",
-        immutable=True,
-    )
+    candidate_cache = runtime_state.get("_semantic_candidate_vectors")
+    candidate_key = (model_name, item_text)
+    item_vector = candidate_cache.get(candidate_key) if candidate_cache is not None else None
+    if item_vector is not None:
+        _increment_semantic_count(runtime_state, "candidate_embedding_reused_count")
+    else:
+        item_vector = _embed_text_cached(
+            item_text,
+            config=config,
+            model_name=model_name,
+            runtime_state=runtime_state,
+            cache_namespace="candidate",
+            immutable=True,
+        )
+        if item_vector and candidate_cache is not None:
+            _remember_lru(candidate_cache, candidate_key, item_vector, _SEMANTIC_RUNTIME_EMBEDDING_CACHE_MAX)
     if not item_vector:
         return None
     best_score: float | None = None
@@ -4615,9 +4639,15 @@ def retrieve_evidence_bundle(
         semantic_disabled_reason = "non_semantic_embedding_backend"
     run_state = runtime_state if runtime_state is not None else _semantic_runtime_state()
     runtime_state = _semantic_job_runtime_state(run_state)
-    runtime_state["_embedding_requests"] = OrderedDict()
+    if semantic_settings["enabled"] and config is not None:
+        contract = build_embedding_contract_fingerprint(config, configured_model=str(semantic_settings["model"]))
+        runtime_state["_embedding_request_scope"] = (
+            contract["fingerprint"], bool(config.get("_embedding_instruction_applied")),
+        )
+        runtime_state["_embedding_requests"] = run_state.setdefault("_prepared_embedding_requests", OrderedDict())
     runtime_state["_embedding_norms"] = OrderedDict()
     runtime_state["_semantic_query_vectors"] = OrderedDict()
+    runtime_state["_semantic_candidate_vectors"] = OrderedDict()
 
     def _build_channel_pools() -> dict[str, list[dict[str, Any]]]:
         return {
