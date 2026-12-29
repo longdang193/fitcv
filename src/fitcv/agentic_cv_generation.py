@@ -48,7 +48,8 @@ from fitcv.config import (
     get_cv_renderer_strategy,
 )
 from fitcv.contracts import FINAL_ARTIFACT_CONTRACT_VERSION, TRACE_CONTRACT_VERSION
-from fitcv.requirement_source_blocks import source_attested_skill_mode, source_skill_requirement_contexts
+from fitcv.requirement_source_blocks import source_attested_skill_mode
+from fitcv.cv_requirement_support import generation_requirement_support, skill_requirement_tree
 from fitcv.rule_filter import canonicalize_skill
 from fitcv.section_policy import meaningful_certification_rows, resolve_mycvs_v1_policy
 from fitcv.runtime_routing import resolve_cv_generation_routing_snapshot
@@ -797,6 +798,15 @@ def build_cv_content_plan(
 
     support_by_evidence: dict[str, list[str]] = {}
     requirement_groups: dict[str, str] = {}
+    source_attested = source_attested_skill_mode(job)
+    root_summaries, leaf_links, root_of = generation_requirement_support(
+        analysis_record, job, [str(item.get("evidence_id") or item.get("claim_id") or "") for item in evidence],
+    ) if source_attested else ([], {}, {})
+    for occurrence_id, evidence_ids in leaf_links.items():
+        requirement_groups[occurrence_id] = root_of[occurrence_id]
+        for evidence_id in evidence_ids:
+            support_by_evidence.setdefault(evidence_id, []).append(occurrence_id)
+    coverage = [row for row in coverage if str(row.get("occurrence_id") or row.get("source_requirement_id") or "") not in root_of]
     for row in coverage:
         if str(row.get("selected_support") or "").strip().lower() != "verified":
             continue
@@ -892,6 +902,8 @@ def build_cv_content_plan(
         for row in coverage
         if str(row.get("selected_support") or "").strip().lower() != "verified"
     ]
+    unsupported.extend({"requirement": row["occurrence_id"], "status": row["state"]}
+                       for row in root_summaries if row["state"] != "S")
     gap_summary = dict(analysis_record.get("gap_summary") or {})
     audit_sources = []
     for item in evidence:
@@ -1083,10 +1095,14 @@ def build_cv_content_plan(
             "approved_evidence_ids": list(approved_evidence_ids),
             "selected_record_ids": selected_record_ids,
             "unsupported_requirement_refs": [item["requirement"] for item in unsupported if item["requirement"]],
+            **({"source_attested_requirement_states": root_summaries} if source_attested else {}),
         },
         "approved_evidence_ids": approved_evidence_ids,
         "approved_claims": approved_claims,
-        "supported_requirements": sorted({req for item in approved_claims for req in item["supports_requirements"]}),
+        "supported_requirements": sorted(
+            {req for item in approved_claims for req in item["supports_requirements"] if req not in root_of}
+            | {row["occurrence_id"] for row in root_summaries if row["state"] == "S"}
+        ),
         "target_section": "full_document",
         "space_budget": {
             "max_summary_lines": DEFAULT_MAX_SUMMARY_LINES,
@@ -1400,11 +1416,13 @@ def _empty_repair_attempt() -> RepairAttempt:
 
 def _build_requirement_priorities(job: dict[str, Any]) -> list[dict[str, Any]]:
     priorities: list[dict[str, Any]] = []
-    requirements = source_skill_requirement_contexts(job) if source_attested_skill_mode(job) else list(job.get("required_skills") or [])
+    source_attested = source_attested_skill_mode(job)
+    requirements = skill_requirement_tree(job)[1] if source_attested else list(job.get("required_skills") or [])
     for index, requirement in enumerate(requirements):
         priorities.append(
             {
-                "requirement": str(requirement),
+                "requirement": requirement.source_wording if source_attested else str(requirement),
+                **({"occurrence_id": requirement.occurrence_id} if source_attested else {}),
                 "priority": "primary" if index < 2 else "secondary",
                 "target_sections": ["experience", "skills"],
             }
@@ -1424,7 +1442,7 @@ def _build_generation_ready_analysis(
         if str(item.get("evidence_id") or item.get("claim_id") or "")
     ]
     source_attested = source_attested_skill_mode(job)
-    required_skills = source_skill_requirement_contexts(job) if source_attested else [str(skill) for skill in list(job.get("required_skills") or []) if str(skill)]
+    required_skills = [str(skill) for skill in list(job.get("required_skills") or []) if str(skill)]
     requirement_priorities = _build_requirement_priorities(job)
     hold_reason = str(
         (analysis_record.get("outcome_reason") or analysis_record.get("error") or {}).get("message") or ""
@@ -1434,15 +1452,12 @@ def _build_generation_ready_analysis(
     selected_claim_ids = list(allowed_claim_ids)
     claim_support = {claim_id: [] for claim_id in selected_claim_ids}
     if source_attested:
-        for row in analysis_record.get("requirement_coverage") or []:
-            if row.get("selected_support") != "verified" or not row.get("source_requirement_id"):
-                continue
-            requirement = str(row.get("requirement") or "")
-            for claim_id in row.get("supporting_evidence_ids") or []:
-                if claim_id in claim_support and requirement and requirement not in claim_support[claim_id]:
-                    claim_support[claim_id].append(requirement)
-        supported_count = len(set(required_skills) & {r for rs in claim_support.values() for r in rs})
-        unsupported_requirements_count = len(required_skills) - supported_count
+        summaries, links, _ = generation_requirement_support(analysis_record, job, allowed_claim_ids)
+        for occurrence_id, evidence_ids in links.items():
+            for claim_id in evidence_ids:
+                claim_support[claim_id].append(occurrence_id)
+        supported_count = sum(row["state"] == "S" for row in summaries)
+        unsupported_requirements_count = len(summaries) - supported_count
     else:
         supported_count = len(required_skills) if selected_claim_ids else 0
     return {
@@ -1496,7 +1511,7 @@ def _build_generation_ready_analysis(
         "content_plan": build_cv_content_plan(analysis_record, job, config, profile),
     }
 
-def _augmented_gap_summary_from_analysis(analysis_record: dict[str, Any]) -> dict[str, Any]:
+def _augmented_gap_summary_from_analysis(analysis_record: dict[str, Any], job: dict[str, Any] | None = None) -> dict[str, Any]:
     gap_summary = dict(analysis_record.get("gap_summary") or {})
     do_not_claim = [str(item) for item in list(analysis_record.get("do_not_claim") or []) if str(item)]
     requirement_coverage = [
@@ -1504,6 +1519,14 @@ def _augmented_gap_summary_from_analysis(analysis_record: dict[str, Any]) -> dic
         for item in list(analysis_record.get("requirement_coverage") or [])
         if isinstance(item, dict)
     ]
+    job = job or analysis_record.get("job_snapshot") or {}
+    if source_attested_skill_mode(job):
+        selected = [str(item.get("evidence_id") or item.get("claim_id") or "") for item in analysis_record.get("evidence_payload") or []]
+        roots, _, root_of = generation_requirement_support(analysis_record, job, selected)
+        requirement_coverage = [row for row in requirement_coverage
+                                if str(row.get("occurrence_id") or row.get("source_requirement_id") or "") not in root_of]
+        requirement_coverage.extend({**row, "selected_support": "verified" if row["state"] == "S" else "relevant_unverified"}
+                                    for row in roots)
     section_confidence_hints = dict(analysis_record.get("section_confidence_hints") or {})
     if do_not_claim:
         gap_summary["do_not_claim"] = do_not_claim
@@ -3905,7 +3928,7 @@ def _generate_fresh_from_analysis(
         evidence_payload,
         evidence_used,
     )
-    gap_summary = _augmented_gap_summary_from_analysis(analysis_record)
+    gap_summary = _augmented_gap_summary_from_analysis(analysis_record, job)
     fit = str(fit_classification or "skip")
     evidence_selection_summary = dict(analysis_record.get("evidence_selection_summary") or {})
     preserve_historical_plan = bool(
