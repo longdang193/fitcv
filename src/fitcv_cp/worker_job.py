@@ -1675,7 +1675,7 @@ def _execute_single_job_stage7(
             and review_state in {"none", "approved"}
             else "blocked"
         )
-        warnings = list(generation.get("warnings") or [])
+        warnings = list(generation.get("quality_warnings") or generation.get("warnings") or [])
         warnings.extend(item["message"] for item in assessments if item["message"] not in warnings)
         final_cv_evidence = build_final_cv_evidence_envelope(
             artifact_version_id=reserved_version_id,

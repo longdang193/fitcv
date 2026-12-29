@@ -2770,6 +2770,7 @@ def test_run_pipeline_routes_through_agentic_late_stage_when_enabled(
             assert failure == {"status": "generation_failed", "code": "proof_packet_too_large",
                                "facts": {"prompt_id": "cv_workflow.compose.v3", "prompt_bytes": 700000, "limit_bytes": 655360}}
             assert result["cv_generation_debug_records"][0]["last_attempt_failure"] == failure
+            assert "Regeneration failed (proof_packet_too_large); previous CV retained." in json.loads(stored_version["quality_warnings_json"])["warnings"]
         assert result["cv_generation_debug_records"][0]["status"] == (
             "accepted" if workflow_outcome == "accepted" else expected_status
         )
