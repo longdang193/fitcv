@@ -8,6 +8,17 @@
     </div>
     <span class="badge badge-info">{{ hitl_review_queue.actions_count }} action(s) logged</span>
   </div>
+  {% if hitl_review_queue.technical_validation_pending %}
+  <div class="meta" style="padding:0.6rem 0.7rem;border:1px solid var(--border);border-radius:0.55rem;margin-bottom:0.75rem">
+    <strong>{{ hitl_review_queue.technical_validation_pending|length }} CV(s) require technical validation retry.</strong>
+    These drafts are not eligible for human content approval or review closure. Retry validation before treating them as accepted.
+    <ul>
+      {% for item in hitl_review_queue.technical_validation_pending %}
+      <li>{{ item.job_title or "Unknown title" }} ({{ item.termination_reason or "not validated" }})</li>
+      {% endfor %}
+    </ul>
+  </div>
+  {% endif %}
   <form id="hitl-batch-form" method="post" action="/admin/runs/{{ run.run_id }}/cv-review-batch-action" style="display:flex;flex-direction:column;gap:0.55rem;margin-bottom:0.85rem">
     <div style="display:flex;align-items:center;gap:0.6rem;flex-wrap:wrap">
       <span class="enr-select-shell"><select name="action" class="enr-toolbar-select enr-select-caret">

@@ -2491,9 +2491,9 @@ def _build_hitl_closure_summary(run: PipelineRun, queue: dict[str, Any] | None =
         resolution_totals[resolution] = resolution_totals.get(resolution, 0) + 1
     pending_total = int(queue_payload.get("pending_count") or 0)
     review_required_total = int(queue_payload.get("total_review_required") or 0)
-    all_terminal = bool(queue_items) and pending_total == 0
     accepted_cv_total = int(queue_payload.get("accepted_cv_total") or 0)
     technical_validation_pending_count = len(queue_payload.get("technical_validation_pending") or [])
+    all_terminal = bool(queue_items) and pending_total == 0 and technical_validation_pending_count == 0
     requires_no_accepted_ack = all_terminal and accepted_cv_total <= 0
     closure_mode = "incomplete"
     if all_terminal:
@@ -12917,6 +12917,7 @@ def create_app(
             status = "pending"
         uncertainties = [value for value in list((item or {}).get("uncertainties") or []) if isinstance(value, dict)]
         pending = bool((item or {}).get("pending"))
+        technical_validation_pending = status == "not_validated"
         review_revision = _canonical_cv_review_revision(
             review_item_id=(item or {}).get("review_item_id"),
             status=status,
@@ -12934,7 +12935,8 @@ def create_app(
             "status": status,
             "review_item_id": (item or {}).get("review_item_id"),
             "review_revision": review_revision,
-            "reason_code": (item or {}).get("reason_code") or (item or {}).get("reason"),
+            "reason_code": "validator_retry_required" if technical_validation_pending else (item or {}).get("reason_code") or (item or {}).get("reason"),
+            "technical_validation_pending": technical_validation_pending,
             "uncertainties": uncertainties,
             "resolution_key": next(
                 (
@@ -16585,6 +16587,7 @@ def create_app(
             _is_hitl_review_pending_state(run)
             and int(queue_state.get("total_review_required") or 0) > 0
             and int(queue_state.get("pending_count") or 0) == 0
+            and not queue_state.get("technical_validation_pending")
         ):
             closure_summary = _build_hitl_closure_summary(updated_run, queue=queue_state)
             now = datetime.datetime.now(datetime.timezone.utc)
@@ -16927,6 +16930,7 @@ def create_app(
             _is_hitl_review_pending_state(run)
             and int(queue_state.get("total_review_required") or 0) > 0
             and int(queue_state.get("pending_count") or 0) == 0
+            and not queue_state.get("technical_validation_pending")
         ):
             closure_summary = _build_hitl_closure_summary(updated_run, queue=queue_state)
             finished_at = datetime.datetime.now(datetime.timezone.utc)

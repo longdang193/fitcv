@@ -83,6 +83,7 @@ export interface CvReviewResource {
   final_artifact_evidence?: CvQualityWarningsEnvelope | null;
   cv_version?: CvVersionResource | null;
   refresh_required?: boolean;
+  technical_validation_pending?: boolean;
 }
 
 export type CvReviewAction = "RESOLVE_WITH_ANSWER" | "CONFIRM_OMIT" | "OVERRIDE_BLOCK";
