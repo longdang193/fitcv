@@ -45,6 +45,13 @@ _PROMPT_REGISTRY: dict[str, PromptDefinition] = {
         template_path=_TEMPLATES_DIR / "enrich_extraction_v1.md",
         summary="Structured JD extraction prompt for the enrich stage.",
     ),
+    "enrich.extraction.source_attested.v2": PromptDefinition(
+        prompt_id="enrich.extraction.source_attested.v2",
+        stage_id="enrich",
+        version="v2",
+        template_path=_TEMPLATES_DIR / "enrich_extraction_source_attested_v2.md",
+        summary="Experimental source-block-attested extraction; explicit opt-in for evaluation.",
+    ),
     "ranking.ai_score.v1": PromptDefinition(
         prompt_id="ranking.ai_score.v1",
         stage_id="ranking",

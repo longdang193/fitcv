@@ -182,6 +182,7 @@ from fitcv.evidence import (
     snapshot_evidence_embedding_cache,
 )
 from fitcv.fit_factors import build_candidate_fit_context, recover_ranking_language_factor
+from fitcv.requirement_source_blocks import source_attested_skill_mode
 from fitcv.ingest import load_raw_jobs, parse_jobs_file, prepare_raw_rows
 from fitcv.pipeline_stage_runner import (
     _execute_requirement_aware_shortlist_stage,
@@ -5077,7 +5078,10 @@ def build_ranking_features(
             or ranking_source.get("required_skills")
             or []
         )
-        must_have_match = compute_must_have_match(
+        # No flat must-have ratio for experimental source-attested jobs:
+        # use the existing missing-factor default rather than presenting a
+        # keyword hit as proof of the complete qualified source requirement.
+        must_have_match = None if source_attested_skill_mode(ranking_source) else compute_must_have_match(
             required_skills, candidate_skills, config,
             required_skill_entities=ranking_source.get("required_skill_entities"),
         )

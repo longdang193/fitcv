@@ -6,7 +6,8 @@ from collections import defaultdict
 from collections.abc import Mapping
 from typing import Any
 
-from fitcv.evidence import _assess_requirement_support, _parse_requirement_qualifiers
+from fitcv.evidence import _assess_requirement_support, _parse_requirement_qualifiers, source_attested_skill_value_matches
+from fitcv.requirement_source_blocks import complete_group_scope, exact_clause_quote, source_attested_skill_mode, project_required_skill_entities
 from fitcv.rule_filter import canonicalize_skill
 from fitcv.source_clause_context import source_clause_context, strip_source_bullet
 
@@ -17,6 +18,49 @@ _OFFICE = re.compile(
     r"(?:(?:excel|power ?point|word)(?:(?:, ?| and | und |, and )(?:excel|power ?point|word))*)?\)?", re.I,
 )
 _OFFICE_COMPONENTS = ("Microsoft Excel", "Microsoft PowerPoint", "Microsoft Word")
+
+# Source hints nominate an atomic concept, never prove the whole clause.
+# A preference, example, negation, or independent conjunction requires
+# faithful decomposition before a single anchor can be used as evidence.
+_UNSAFE_SKILL_SCOPE = re.compile(
+    r"\b(?:and|or|und|oder|not|no|without|nicht|kein\w*|ohne|optional|preferred|"
+    r"ideally|idealerweise|wünschenswert|von vorteil|interest|interesse|"
+    r"for example|zum beispiel|such as|nice[ -]to[ -]have)\b|\bz\.\s*b\.",
+    re.I,
+)
+
+
+_SKILL_ASSERTION_CUE = re.compile(
+    r"\b(?:experience|knowledge|familiarity|proficiency|skills?|competence|"
+    r"erfahrung\w*|kenntnisse?|umgang|beherrsch\w*|praxis)\b",
+    re.I,
+)
+_DIRECT_SKILL_PREPOSITION = re.compile(r"\b(?:with|in|of|using|mit|von)(?:\s+(?:the|der|dem|den))?\s*$", re.I)
+
+
+def _literal_skill_anchor(clause, wording):
+    if clause.get("scope_kind") not in {None, "candidate"} or clause.get("clause_type") != "required_skill":
+        return None
+    anchor = _wording(clause.get("skill_text"))
+    if not anchor:
+        return None
+    matches = list(re.finditer(r"(?<![\w+#])" + re.escape(anchor) + r"(?![\w+#])", wording))
+    if len(matches) != 1:
+        return None
+    match = matches[0]
+    residual = wording[:match.start()] + " " + wording[match.end():]
+    if _UNSAFE_SKILL_SCOPE.search(residual):
+        return None
+    # In a longer sentence, a literal mention alone is not a technical
+    # requirement (e.g. "we sell Python courses"). Require a skill assertion
+    # linked directly to the anchor, and leave the larger scope unverified.
+    if wording != anchor and not (
+        _SKILL_ASSERTION_CUE.search(residual)
+        and (_DIRECT_SKILL_PREPOSITION.search(wording[:match.start()])
+             or _SKILL_ASSERTION_CUE.fullmatch(wording[match.end():].strip()))
+    ):
+        return None
+    return anchor
 
 
 def _wording(value: Any) -> str:
@@ -69,7 +113,8 @@ def standalone_clause_quotes(job: Mapping[str, Any]):
         office_quote = _office_identity(re.sub(r"^(?:du bist|you are) ", "", _wording(quote_text)))
         list_member = bool(office_quote and re.search(r"(?:,\s*sowie|,\s*as well as)$", prefix)
                            and not re.search(r"\b(?:not|no|without|optional|preferred|kein\w*|nicht|ohne|idealerweise|w\u00fcnschenswert)\b", prefix))
-        if prefix not in {"", "du bist", "you are"} and not list_member:
+        if (prefix not in {"", "du bist", "you are"} and not list_member
+                and not (span.get("source_block_id") and complete_group_scope(source, start, end))):
             continue
         quote_ends_sentence = str(span["text"]).rstrip().endswith((".", "!"))
         if str(span["text"]).rstrip().endswith("?") or re.match(
@@ -89,7 +134,11 @@ def standalone_clause_quotes(job: Mapping[str, Any]):
             text = text.replace("start: ", "start ")
             text = re.sub(r"^vertrag: für (\d+) monate$", r"praktikumsdauer von \1 monaten", text)
             return _SKILL_PREFIX.sub("proficiency: ", text)
-        if identity(value) == identity(quote) or (office_quote is not None and _office_identity(_SKILL_PREFIX.sub("", value)) == office_quote):
+        if (identity(value) == identity(quote)
+                or (office_quote is not None and _office_identity(_SKILL_PREFIX.sub("", value)) == office_quote)
+                or _literal_skill_anchor(c, quote) is not None
+                or (c.get("scope_kind") == "candidate" and office_quote is not None)
+                or (c.get("scope_kind") == "job_condition" and _ATTESTED_JOB_LABEL.fullmatch(quote))):
             yield c, re.sub(r"^(?:du bist|you are) ", "", quote).replace("start: ", "start ") if not quote.startswith("vertrag: ") else value
 
 
@@ -112,20 +161,50 @@ class StructuralSkillProof:
         skip_ids = set(skip_ids)
         if not self.index:
             return
+        projected = defaultdict(set)
+        source_attested = source_attested_skill_mode(job)
+        if source_attested:
+            for entity in project_required_skill_entities(job):
+                if entity.get("proof_role") == "source_projection":
+                    projected[entity["source_requirement_id"]].add(str(entity.get("raw_text") or ""))
         for clause, wording in standalone_clause_quotes(job):
             oid = clause["occurrence_id"]
             if oid in skip_ids or (allowed_ids is not None and oid not in allowed_ids):
                 continue
-            if clause.get("clause_type") not in {"required_skill", "technical", "qualification", "mandatory"}:
+            if (clause.get("clause_type") not in {"required_skill", "technical", "qualification", "mandatory"}
+                    or clause.get("scope_kind") in {"job_condition", "application_instruction"}):
                 continue
+            if source_attested:
+                source = str(job.get("description_cleaned") or job.get("description") or "")
+                quote = exact_clause_quote(clause, source)
+                if quote is None or not source_attested_skill_value_matches(job, clause, quote, self.config):
+                    continue
             residual = _SKILL_PREFIX.sub("", wording)
             qualified = residual != wording or bool(clause.get("qualifiers"))
             skill = canonicalize_skill(residual, self.config)
             office = _office_identity(residual)
+            hint = clause.get("skill_text")
+            if not hint and len(projected[oid]) == 1:
+                # A uniquely linked literal projection may nominate an anchor,
+                # but the complete source wording still controls proof.
+                hint = next(iter(projected[oid]))
+            anchor = _literal_skill_anchor({**clause, "skill_text": hint}, wording)
             if office is not None:
+                # The complete verified suite clause itself attests the
+                # requested suite; individual components are only partial.
                 named = [s for s in _OFFICE_COMPONENTS if s.split()[-1].casefold() in office[1]]
                 skills = [canonicalize_skill(s, self.config) for s in (named or _OFFICE_COMPONENTS)]
-                qualified = True  # A component does not prove the suite.
+                qualified = True
+            elif hint:
+                # Fail safely on malformed provider hints instead of silently
+                # treating a normalized or translated claim as full support.
+                if anchor is None:
+                    continue
+                canonical_anchor = canonicalize_skill(anchor, self.config)
+                if canonical_anchor not in self.index:
+                    continue
+                skills = [canonical_anchor]
+                qualified = wording != anchor or bool(clause.get("qualifiers"))
             elif skill in self.index and residual and not re.search(r"\b(?:and|or|und|oder|not|no|nicht|kein\w*)\b", residual):
                 skills = [skill]
             else:
@@ -152,18 +231,31 @@ _JOB_CONDITION = re.compile(
 )
 
 
+_ATTESTED_JOB_LABEL = re.compile(
+    r"(?:arbeitsort:\s*(?:vor ort|remote|hybrid)|work location:\s*(?:on-site|onsite|remote|hybrid)|"
+    r"(?:start(?:datum)?|arbeitsbeginn|start date)(?::\s*|\s+)"
+    r"(?:ab sofort|immediately|as soon as possible|(?:frühestens )?(?:ab )?"
+    r"(?:\d{1,2}\.\d{1,2}\.\d{4}|(?:januar|februar|märz|april|mai|juni|juli|august|"
+    r"september|oktober|november|dezember) \d{4}))|"
+    r"(?:umfang|dauer|duration):\s*\d+(?:(?:\s*[-–]\s*| oder | or )\d+)? (?:monate|months)|"
+    r"(?:arbeitszeit|working time):\s*(?:vollzeit|teilzeit|full-time|part-time|\d+(?:-\d+)? (?:stunden|hours)/(?:woche|week)))",
+    re.I,
+)
+
 def _condition_qualifiers_match(clause, wording):
     qualifiers = clause.get("qualifiers") or {}
     if not qualifiers:
         return True
-    duration = re.fullmatch(r"(?:praktikumsdauer von |internship duration of )(\d+) (?:monaten|months)", wording)
+    duration = re.fullmatch(r"(?:praktikumsdauer von |internship duration of |(?:umfang|dauer|duration):\s*)(\d+) (?:monaten|monate|months)", wording)
     return bool(duration and qualifiers == {"duration": {"months": int(duration[1]), "comparator": "eq"}})
 
 
 def project_job_conditions(job, states):
     conditions = {c["occurrence_id"]: wording for c, wording in standalone_clause_quotes(job)
                   if c.get("clause_type") == "employment_constraint" and _condition_qualifiers_match(c, wording)
-                  and _JOB_CONDITION.fullmatch(wording)}
+                  and (_JOB_CONDITION.fullmatch(wording) or (
+                      c.get("scope_kind") == "job_condition" and _ATTESTED_JOB_LABEL.fullmatch(wording)
+                  ))}
     return [
         {**row, "category": "job_condition", "source_category": row["category"],
          "candidate_availability": "unknown", "assessment_complete": True,

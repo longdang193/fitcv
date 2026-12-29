@@ -30,6 +30,10 @@ from datetime import datetime, timezone
 from typing import Iterator, Any, Callable, Mapping, NotRequired, TypedDict
 
 from pydantic import BaseModel as _BaseModel, Field as _Field, ValidationError as _ValidationError
+from fitcv.requirement_source_blocks import (
+    complete_group_scope, quote_matches, render_source_blocks, source_blocks, unique_match, unquoted_candidate_block_ids,
+    SOURCE_ATTESTED_SKILL_MODE, source_attested_skill_mode, project_required_skill_entities, noncandidate_source_spans,
+)
 from fitcv.config import (
     get_enrich_extraction_model,
     get_prompt_replacement,
@@ -1612,6 +1616,7 @@ def _canonical_mandatory_clause_records(
                     "text": span_text,
                     "start": start,
                     "end": end,
+                    **({"source_block_id": raw_span["source_block_id"]} if isinstance(raw_span.get("source_block_id"), str) else {}),
                 }
             )
         if not source_spans:
@@ -1629,6 +1634,7 @@ def _canonical_mandatory_clause_records(
                     "text": source_text,
                     "start": start,
                     "end": end,
+                    **({"source_block_id": item["source_block_id"]} if isinstance(item.get("source_block_id"), str) else {}),
                 }
             ]
         clause_id = _normalize_text_item(item.get("clause_id")) or hashlib.sha256(
@@ -1654,6 +1660,8 @@ def _canonical_mandatory_clause_records(
                 **({"compound_operator": operator} if operator else {}),
                 **({"child_occurrence_ids": children} if children or operator else {}),
                 **({"qualifiers": dict(qualifiers)} if isinstance(qualifiers, Mapping) else {}),
+                **({"skill_text": item["skill_text"].strip()} if isinstance(item.get("skill_text"), str) and item["skill_text"].strip() else {}),
+                **({"scope_kind": item["scope_kind"]} if item.get("scope_kind") in ("candidate", "job_condition", "application_instruction") else {}),
                 **({"source_requirement_id": item["source_requirement_id"]}
                    if isinstance(item.get("source_requirement_id"), str) and item["source_requirement_id"].strip() else {}),
             }
@@ -1703,16 +1711,41 @@ _NEGATED_REQUIREMENT_RE = re.compile(
 _IDEAL_HOURS_RE = re.compile(r"^(?:Arbeitszeit|Working hours)\s*:\s*(?:idealerweise|ideally)\b[^;!?\n]+[.!]?\s*$", re.I)
 
 
-def _dedupe_grounded_fallbacks(clauses: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _dedupe_grounded_fallbacks(
+    clauses: list[dict[str, Any]], *, source_attested: bool = False,
+) -> list[dict[str, Any]]:
     # The punctuation-tolerant check requires the richer occurrence to have
     # passed exact source-span and graph grounding. Never let a model's
     # unverified companion erase a real source-backed fallback.
     verified = {(_fallback_clause_key(str(c["value"])), c.get("required")) for c in clauses
                 if c.get("occurrence_id") and c.get("source_grounding") == "verified"}
+    # In the experimental route, an identifiable generated fallback may cite
+    # just the inner wording of an already verified occurrence. Exact source
+    # containment (not semantic/fuzzy similarity) establishes redundancy.
+    root_ranges = []
+    if source_attested:
+        for c in clauses:
+            if not c.get("occurrence_id") or c.get("source_grounding") != "verified" or c.get("compound_child"):
+                continue
+            root_ranges.extend((span["start"], span["end"], c.get("required"))
+                               for span in c.get("source_spans") or []
+                               if span.get("source_field") == "description"
+                               and type(span.get("start")) is int and type(span.get("end")) is int)
+
+    def contained(c):
+        spans = c.get("source_spans") or []
+        if not source_attested or c.get("source_grounding") != "verified" or len(spans) != 1:
+            return False
+        span = spans[0]
+        if span.get("source_field") != "description" or type(span.get("start")) is not int or type(span.get("end")) is not int:
+            return False
+        return any(start <= span["start"] < span["end"] <= end and required == c.get("required")
+                   for start, end, required in root_ranges)
+
     return [c for c in clauses if not (
         c.get("clause_type") == "mandatory" and not c.get("occurrence_id") and not c.get("compound_operator")
         and c.get("clause_id") == hashlib.sha256(f"mandatory\0{c['value']}".encode("utf-8")).hexdigest()[:16]
-        and (_fallback_clause_key(str(c["value"])), c.get("required")) in verified
+        and ((_fallback_clause_key(str(c["value"])), c.get("required")) in verified or contained(c))
     )]
 
 
@@ -1768,9 +1801,13 @@ def _source_quote_matches_at(pattern: re.Pattern[str], source: str, start: int, 
 def _attach_mandatory_clause_spans(
     description: str,
     clauses: list[dict[str, Any]],
+    *,
+    source_attested: bool = False,
 ) -> list[dict[str, Any]]:
     source = str(description or "")
     child_ids = {str(child) for clause in clauses for child in clause.get("child_occurrence_ids") or []}
+    blocks = source_blocks(source)
+    noncandidate = noncandidate_source_spans(source, blocks) if source_attested else None
     attached: list[dict[str, Any]] = []
     supplied_span_ids: set[int] = set()
     for clause in clauses:
@@ -1811,10 +1848,36 @@ def _attach_mandatory_clause_spans(
                 0 <= supplied_start <= supplied_end <= len(source)
             ):
                 supplied_matches = _source_quote_matches_at(pattern, source, supplied_start, supplied_end)
+            block_id = span_record.get("source_block_id")
+            block = blocks.get(block_id) if isinstance(block_id, str) else None
             if supplied_matches:
                 start, end = supplied_start, supplied_end
+                # A persisted/explicit exact offset is authoritative; never
+                # let a conflicting provider block move it to another quote.
+                if block is not None and not block.start <= start < block.end:
+                    block = None
+                    span_record.pop("source_block_id", None)
             else:
-                located = pattern.search(source) if pattern is not None else None
+                located = None
+                if pattern is not None and block is not None:
+                    located = unique_match(quote_matches(pattern, source, block=block))
+                    if located is not None:
+                        supplied_matches = True  # explicit source-block witness
+                if located is None and pattern is not None:
+                    # Unique global quotes recover omitted/mistyped block IDs.
+                    # Legacy compound children without a block may provisionally
+                    # anchor outside a parent; graph validation resolves them.
+                    if block_id is None and str(record.get("occurrence_id") or record.get("clause_id")) in child_ids:
+                        located = pattern.search(source)
+                    else:
+                        located = unique_match(quote_matches(pattern, source))
+                    if located is not None:
+                        span_record.pop("source_block_id", None)
+                        if block_id is not None:
+                            actual = next((b for b in blocks.values() if b.start <= located.start() < b.end), None)
+                            if actual is not None:
+                                span_record["source_block_id"] = actual.block_id
+                                supplied_matches = True
                 start, end = located.span() if located is not None else (None, None)
             attached_span = {**span_record, "source_field": "description", "start": start, "end": end}
             if start is not None and end is not None:
@@ -1824,8 +1887,35 @@ def _attach_mandatory_clause_spans(
                 supplied_span_ids.add(id(attached_span))
         record["source_spans"] = spans
         record["source_grounding"] = "verified" if any(span["start"] is not None for span in spans) else "unverified"
+        if (noncandidate is not None and record.get("required") is True
+                and record.get("clause_type") in {"required_skill", "technical", "qualification", "mandatory"}
+                and record.get("scope_kind") not in {"job_condition", "application_instruction"}
+                and spans and all(type(span.get("start")) is int and type(span.get("end")) is int
+                                  and noncandidate(span["start"], span["end"]) for span in spans)):
+            # Explicit employer/optional section context is relevance, not a
+            # candidate requirement. Retain the source citation for auditing.
+            record["required"] = False
+            record["qualifiers"] = {**(record.get("qualifiers") or {}), "source_modality": "noncandidate_context"}
         attached.append(record)
-    _validate_grounded_clause_graph(attached, source, supplied_span_ids)
+    _validate_grounded_clause_graph(attached, source, supplied_span_ids, source_attested=source_attested)
+    for record in attached:
+        # The provider need not manufacture stable identifiers for standalone
+        # source-backed facts. Missing IDs otherwise prevent the typed routes
+        # and duplicate-safe flat projection from recognizing the same fact.
+        if (record.get("source_grounding") == "verified" and not record.get("occurrence_id")
+                and not record.get("compound_operator") and not record.get("child_occurrence_ids")
+                # Generated compatibility fallbacks must retain their legacy
+                # identity so exact duplicate suppression can still remove them.
+                and not (record.get("clause_type") == "mandatory"
+                         and record.get("clause_id") == hashlib.sha256(f"mandatory\0{record['value']}".encode("utf-8")).hexdigest()[:16])
+                and (source_attested or record.get("scope_kind") or any(span.get("source_block_id") for span in record["source_spans"]))):
+            anchored = [(span["start"], span["end"]) for span in record["source_spans"]
+                        if type(span.get("start")) is int and type(span.get("end")) is int]
+            identity = json.dumps({
+                "type": record["clause_type"], "value": record["normalized_value"],
+                "source_offsets": anchored, "qualifiers": record.get("qualifiers") or {},
+            }, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+            record["occurrence_id"] = "req-source:" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:20]
     return attached
 
 
@@ -1869,6 +1959,7 @@ def _source_compound_operator(source: str, spans: list[tuple[int, int]]) -> str 
 
 def _validate_grounded_clause_graph(
     clauses: list[dict[str, Any]], source: str, supplied_span_ids: set[int],
+    *, source_attested: bool = False,
 ) -> None:
     """Reject an invalid connected group without promoting its children to standalone facts."""
     grouped: dict[str, list[dict[str, Any]]] = {}
@@ -1944,29 +2035,25 @@ def _validate_grounded_clause_graph(
             if span.get("source_field") != "description":
                 continue
             existing = bounds(span)
-            if existing is not None and enclosed(*existing):
-                grounded = True
-                continue
             if id(span) in supplied_span_ids:
                 # The provider anchored this exact quote at a valid but
                 # different occurrence. Never silently move that citation.
+                if existing is not None and enclosed(*existing):
+                    grounded = True
+                    continue
                 invalid.add(node)
                 break
             quote = str(span.get("text") or "").strip()
             if not quote:
                 continue
             pattern = _source_quote_pattern(quote)
-            recovered = None
-            for left, right in parent_scopes[0]:
-                cursor = left
-                while (match := pattern.search(source, cursor, right)) is not None:
-                    if enclosed(*match.span()):
-                        recovered = match.span()
-                        break
-                    # A second parent can select an overlapping occurrence.
-                    cursor = match.start() + 1
-                if recovered is not None:
-                    break
+            recovered_matches = {
+                match.span()
+                for left, right in parent_scopes[0]
+                for match in quote_matches(pattern, source, start=left, end=right)
+                if enclosed(*match.span())
+            }
+            recovered = next(iter(recovered_matches)) if len(recovered_matches) == 1 else None
             if recovered is None:
                 if existing is not None:
                     invalid.add(node)
@@ -1977,6 +2064,7 @@ def _validate_grounded_clause_graph(
         if not grounded:
             invalid.add(node)
 
+    attested_parent_bounds: dict[str, tuple[int, int]] = {}
     for node, child_ids in edges.items():
         if node in invalid or any(child in invalid for child in child_ids):
             continue
@@ -1987,6 +2075,10 @@ def _validate_grounded_clause_graph(
             if parent_bounds is None:
                 continue
             left, right = parent_bounds
+            if (node not in referenced and (source_attested or parent_span.get("source_block_id"))
+                    and not complete_group_scope(source, left, right)):
+                observed.add(None)
+                continue
             child_spans = [
                 {
                     offsets
@@ -1996,7 +2088,11 @@ def _validate_grounded_clause_graph(
                 for child in child_ids
             ]
             if all(len(matches) == 1 for matches in child_spans):
-                observed.add(_source_compound_operator(source, [next(iter(matches)) for matches in child_spans]))
+                operator = _source_compound_operator(source, [next(iter(matches)) for matches in child_spans])
+                observed.add(operator)
+                if source_attested and operator == parent["compound_operator"]:
+                    # Keep a deterministic exact witness, not provider-supplied parent wording.
+                    attested_parent_bounds[node] = min((left, right), attested_parent_bounds.get(node, (left, right)))
             elif all(child_spans):
                 observed.add(None)
         if observed != {parent["compound_operator"]}:
@@ -2014,6 +2110,11 @@ def _validate_grounded_clause_graph(
             clause["occurrence_id"] = occurrence_id
             if occurrence_id in invalid:
                 clause["source_grounding"] = "unverified"
+            elif occurrence_id in attested_parent_bounds:
+                # Only canonicalize after the whole connected graph has passed validation.
+                left, right = attested_parent_bounds[occurrence_id]
+                clause["value"] = source[left:right]
+                clause["normalized_value"] = comparison_key(clause["value"])
 
 
 def _apply_structured_normalization(
@@ -2199,9 +2300,43 @@ _MANDATORY_GROUP_GROUNDING_INSTRUCTIONS = (
 )
 
 
-def _effective_extraction_schema() -> str:
-    """Return the exact static schema block passed to the extraction renderer."""
-    return f"{_EXTRACTION_SCHEMA}\n{_MANDATORY_GROUP_GROUNDING_INSTRUCTIONS}"
+SOURCE_ATTESTED_PROMPT_ID = "enrich.extraction.source_attested.v2"
+_SOURCE_ATTESTATION_SCHEMA_FIELDS = """\
+      "source_text": "complete exact source clause (or full constituent for a child), without block labels",
+      "source_block_id": "B1, B2, etc.; block where the quote begins, omit if unavailable",
+      "scope_kind": "candidate | job_condition | application_instruction",
+      "skill_text": "exact concrete skill token or phrase inside a required_skill leaf's source_text; omit otherwise","""
+_SOURCE_ATTESTATION_INSTRUCTIONS = (
+    "The description has numbered source blocks. Cite source_block_id at the start of each exact quotation; "
+    "do not copy [B1] labels into the quote. Include the connective's full constituent (verb, object and modifiers), "
+    "not just a noun: for 'Bachelor-Abschluss oder befindest dich aktuell im Master-Studium', "
+    "quote 'Bachelor-Abschluss' and 'befindest dich aktuell im Master-Studium'. "
+    "If shared scope, examples, slash alternatives, negation, or mixed connectors cannot be split faithfully, "
+    "retain one complete unsplit clause; never invent a logical group or promote isolated words. "
+    "Scope_kind describes the role of the clause, not candidate eligibility. "
+    "Only name skill_text when a single concrete skill anchor appears literally inside the complete skill clause. "
+    "Flat skill entities are relevance hints and may be linked to a source occurrence by the application; "
+    "they are not independent mandatory facts. Preserve a whole candidate requirement, its proficiency, "
+    "examples, and alternatives in mandatory_clauses, rather than emitting example tools as distinct mandatory skills. "
+    "Supply qualifiers only where the source quote supports them, and preserve the original wording in value "
+    "rather than translating or dropping modality, experience level, duration, discipline or other conditions. "
+    "Before returning, walk every line in each candidate requirement zone in order. Retain all distinct source "
+    "facts, including previous experience, soft qualifications, and constraints that you cannot type confidently; "
+    "use a complete unsplit qualification or mandatory clause instead of omitting it. "
+    "Use the identical parent/standalone value wherever a compatibility flat list repeats that fact; "
+    "do not paraphrase it differently, and do not duplicate grouped child records."
+)
+
+
+def _effective_extraction_schema(*, source_attested: bool = False) -> str:
+    """Return the exact schema and instructions used by the selected prompt."""
+    schema = _EXTRACTION_SCHEMA
+    instructions = _MANDATORY_GROUP_GROUNDING_INSTRUCTIONS
+    if source_attested:
+        schema = schema.replace('      "source_text": "short exact quote from the description",',
+                                _SOURCE_ATTESTATION_SCHEMA_FIELDS)
+        instructions = instructions.removesuffix("Supply qualifiers only where the source quote supports them.") + _SOURCE_ATTESTATION_INSTRUCTIONS
+    return f"{schema}\n{instructions}"
 
 
 def build_extraction_prompt(
@@ -2221,12 +2356,13 @@ def build_extraction_prompt(
     """
     metadata_block = json.dumps(scraped_metadata, ensure_ascii=False, indent=2)
     prompt_id = get_enrich_extraction_prompt_id(config)
+    source_attested = prompt_id == SOURCE_ATTESTED_PROMPT_ID
     rendered = render_prompt(
         prompt_id,
         {
             "metadata_block": metadata_block,
-            "extraction_schema": _effective_extraction_schema(),
-            "description": description,
+            "extraction_schema": _effective_extraction_schema(source_attested=source_attested),
+            "description": render_source_blocks(description) if source_attested else description,
         },
         replacement_text=get_prompt_replacement("enrich_extraction", config),
     )
@@ -2257,7 +2393,7 @@ def get_enrich_prompt_provenance(config: dict[str, Any] | None = None) -> dict[s
         template_text = ""
     replacement = get_prompt_replacement("enrich_extraction", config)
     effective_prompt_sha256 = hashlib.sha256(
-        json.dumps({"template": template_text, "replacement": replacement, "extraction_schema": _effective_extraction_schema()}, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        json.dumps({"template": template_text, "replacement": replacement, "extraction_schema": _effective_extraction_schema(source_attested=prompt_id == SOURCE_ATTESTED_PROMPT_ID)}, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
     return {
         "prompt_id": definition.prompt_id,
@@ -2681,6 +2817,8 @@ def merge_scraped_and_enriched(
     location_description_backed = enriched.get("actual_location_description_backed") is not False and (
         _has_description_backed_location(enriched.get("actual_location"), source_description)
     )
+    source_attested = (get_enrich_extraction_prompt_id(cfg) == SOURCE_ATTESTED_PROMPT_ID
+                       or source_attested_skill_mode(enriched))
     mandatory_clauses = _attach_mandatory_clause_spans(
         source_description,
         _canonical_mandatory_clause_records(
@@ -2692,9 +2830,10 @@ def merge_scraped_and_enriched(
                 *_text_fact_list(enriched.get("employment_constraints")),
             ],
         ),
+        source_attested=source_attested,
     )
 
-    mandatory_clauses = _grounded_clause_modalities(_dedupe_grounded_fallbacks(mandatory_clauses))
+    mandatory_clauses = _grounded_clause_modalities(_dedupe_grounded_fallbacks(mandatory_clauses, source_attested=source_attested))
     nonrequired_keys = {_fallback_clause_key(str(clause["value"])) for clause in mandatory_clauses if clause.get("required") is False}
     merged: dict[str, Any] = {
         # ── scraped fields ────────────────────────────────────────────
@@ -2819,18 +2958,36 @@ def merge_scraped_and_enriched(
         merged, config, source_description=source_description
     )
     _apply_job_semantic_snapshot(merged, merged, cfg)
+    if source_attested:
+        merged["required_skill_proof_mode"] = SOURCE_ATTESTED_SKILL_MODE
+        merged["required_skill_entities"] = project_required_skill_entities(merged)
     valid_skill_aliases = {comparison_key(value) for field in ("required_skills", "preferred_skills") for value in merged[field]}
     valid_skill_aliases.update(comparison_key(entity.get("raw_text", "")) for field in ("required_skill_entities", "preferred_skill_entities") for entity in merged[field] if isinstance(entity, Mapping))
     merged["mapping_suggestions"] = [suggestion for suggestion in merged["mapping_suggestions"] if isinstance(suggestion, Mapping) and comparison_key(suggestion.get("alias", "")) in valid_skill_aliases]
-    merged["enrichment_diagnostics"] = _enrichment_coverage_diagnostics(source_description, mandatory_clauses)
+    merged["enrichment_diagnostics"] = _enrichment_coverage_diagnostics(
+        source_description, mandatory_clauses,
+        source_attested=source_attested,
+    )
     return merged
 
 
 _REQUIREMENT_HEADING_RE = re.compile(r"(?:^|\n)\s*(?:dein profil|ihr profil|deine qualifikationen|qualifikationen|anforderungen|das bringst du mit|das bringen sie mit|was du mitbringst|requirements|qualifications|your profile|what you bring)\s*[:\n]", re.I)
 
 
-def _enrichment_coverage_diagnostics(description: str, clauses: list[dict[str, Any]]) -> list[str]:
-    if not description or any(clause.get("required") is True for clause in clauses):
+def _enrichment_coverage_diagnostics(
+    description: str, clauses: list[dict[str, Any]], *, source_attested: bool = False,
+) -> list[str]:
+    if not description:
+        return []
+    fresh = source_attested or any(
+        clause.get("scope_kind") or any(span.get("source_block_id") for span in clause.get("source_spans", []))
+        for clause in clauses
+    )
+    if fresh:
+        gaps = unquoted_candidate_block_ids(description, clauses, require_complete=source_attested)
+        if gaps:
+            return [f"coverage_warning:unquoted_candidate_blocks:{','.join(gaps)}"]
+    if any(clause.get("required") is True for clause in clauses):
         return []
     if _REQUIREMENT_HEADING_RE.search(description):
         return ["coverage_warning:requirement_section_without_mandatory_clauses"]
@@ -2887,6 +3044,7 @@ def _cached_structured_row_to_enriched_payload(row: dict[str, Any]) -> dict[str,
         "raw_job_fingerprint": row.get("raw_job_fingerprint"),
         "enrich_contract_fingerprint": row.get("enrich_contract_fingerprint"),
         "enrich_reuse_status": row.get("enrich_reuse_status"),
+        **({"required_skill_proof_mode": row["required_skill_proof_mode"]} if row.get("required_skill_proof_mode") else {}),
     }
 
 
@@ -3045,9 +3203,24 @@ def lookup_reusable_structured_jobs(
                 },
                 config,
             )
-            if not grounded.issubset(_verified_clause_identities(merged_row)):
-                # Older caches may have grounded the text but not checked its operator.
-                continue
+            missing_grounded = grounded - _verified_clause_identities(merged_row)
+            if missing_grounded:
+                if not source_attested_skill_mode(merged_row):
+                    continue
+                # Preserve exact cache reuse when the only missing records
+                # are generated fallback duplicates that the new verified
+                # source roots supersede. Any real source/graph degradation
+                # still requires fresh enrichment.
+                old_missing = [clause for clause in cached_payload.get("mandatory_clauses") or []
+                               if isinstance(clause, dict)
+                               and str(clause.get("occurrence_id") or clause.get("clause_id") or "") in missing_grounded]
+                deduped = _dedupe_grounded_fallbacks(
+                    [*(merged_row.get("mandatory_clauses") or []), *old_missing], source_attested=True,
+                )
+                if len(old_missing) != len(missing_grounded) or missing_grounded.intersection(
+                    _verified_clause_identities({"mandatory_clauses": deduped})
+                ):
+                    continue
             if _is_semantically_blank_enrichment_row(merged_row):
                 continue
             reusable_rows[job_url] = merged_row
@@ -3662,6 +3835,8 @@ def _map_to_run_structured_jobs_row(
         mapped["company_name_attribution"] = dict(row["company_name_attribution"])
     if row.get("enrichment_diagnostics"):
         mapped["enrichment_diagnostics"] = list(row["enrichment_diagnostics"])
+    if row.get("required_skill_proof_mode"):
+        mapped["required_skill_proof_mode"] = row["required_skill_proof_mode"]
     return mapped
 
 

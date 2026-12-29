@@ -33,6 +33,8 @@ from fitcv.contracts import (
     validate_stage_6_to_7_handoff,
 )
 from fitcv.enrich import normalize_experience_bounds
+from fitcv.requirement_source_blocks import exact_clause_quote, source_attested_skill_mode, source_skill_requirement_contexts
+from fitcv.cv_requirement_support import generation_requirement_support, skill_requirement_tree
 from fitcv.evidence import (
     _assess_requirement_support,
     _assess_responsibility_support,
@@ -187,12 +189,17 @@ def build_analysis_input_summary(job: dict[str, Any]) -> dict[str, Any]:
     if not required_skills:
         required_skills = list(job.get("required_skills") or [])
 
+    relevance_hints = required_skills if source_attested_skill_mode(job) else []
+    if source_attested_skill_mode(job):
+        required_skills = source_skill_requirement_contexts(job)
+
     preferred_skills = list(job.get("preferred_skills_canonical") or [])
     if not preferred_skills:
         preferred_skills = list(job.get("preferred_skills") or [])
 
     summary = {
         "required_skills": required_skills,
+        "skill_relevance_hints": relevance_hints,
         "preferred_skills": preferred_skills,
         "responsibilities": list(job.get("responsibilities") or []),
         "job_family": str(job.get("job_family") or ""),
@@ -497,6 +504,157 @@ def build_experience_evidence_summary(
         "gaps": gaps,
     }
 
+def _scoped_cv_requirement_decisions(job, requirement_coverage, evidence, config):
+    """Project exact compound proof into prewriting gaps and questions.
+
+    Retain leaf coverage for claim provenance and human resolution. A failed
+    OR alternative is not independently mandatory when another path suffices.
+    For an unresolved group, a professional gap blocks AND if any child
+    requires it, and OR only if every possible child requires it.
+    """
+    summary = build_experience_evidence_summary(
+        requirement_coverage=requirement_coverage, evidence=evidence, config=config,
+    )
+    if not source_attested_skill_mode(job) or not any(
+        c.get("compound_operator") for c in job.get("mandatory_clauses") or [] if isinstance(c, dict)
+    ):
+        return summary, requirement_coverage
+
+    # Stage 5 candidate proof is not the Stage 7 writing budget. Retain its
+    # exact scoped evidence for the decision view; the content plan separately
+    # checks which evidence was actually selected and approved.
+    evidence_ids = {str(item.get("evidence_id") or "") for item in evidence}
+    for state in (job.get("clause_coverage") or {}).get("states") or []:
+        evidence_ids.update(str(eid) for eid in state.get("evidence_ids") or [])
+    analysis = {"requirement_coverage": requirement_coverage}
+    states, links, root_of = generation_requirement_support(analysis, job, evidence_ids)
+    occurrences, roots = skill_requirement_tree(job)
+    by_id = {row.occurrence_id: row for row in occurrences}
+    compound_roots = {r.occurrence_id for r in roots if r.child_occurrence_ids}
+    if not compound_roots:
+        return summary, requirement_coverage
+    root_states = {row["occurrence_id"]: row["state"] for row in states}
+
+    # A verified candidate answer can resolve a current leaf even if the
+    # original Stage 5 snapshot was unresolved. Use the same scoped evaluator
+    # rather than treating an answer about one leaf as proof of all siblings.
+    resolved = {str(row.get("resolution_id") or "") for row in requirement_coverage
+                if row.get("resolution_action") == "RESOLVE_WITH_ANSWER" and row.get("selected_support") == "verified"}
+    if resolved:
+        fresh_job = {k: v for k, v in job.items() if k != "clause_coverage"}
+        fresh_states, fresh_links, _ = generation_requirement_support(analysis, fresh_job, evidence_ids | resolved)
+        for row in fresh_states:
+            if row["state"] == "S":
+                root_states[row["occurrence_id"]] = "S"
+        links = {oid: list(dict.fromkeys([*links.get(oid, []), *fresh_links.get(oid, [])]))
+                 for oid in set(links) | set(fresh_links)}
+
+    def satisfied(oid):
+        if oid in root_states:
+            return root_states[oid] == "S"
+        row = by_id.get(oid)
+        if row is None:
+            return False
+        if not row.child_occurrence_ids:
+            return bool(links.get(oid))
+        if row.qualifiers.get("parts") or row.qualifiers.get("required_parts"):
+            return False
+        checks = [satisfied(child) for child in row.child_occurrence_ids]
+        return any(checks) if row.compound_operator == "OR" else all(checks)
+
+    inactive, alternative_context = set(), {}
+    def visit(oid, covered=False, alternative=None):
+        row = by_id.get(oid)
+        if row is None:
+            return
+        if row.child_occurrence_ids:
+            covered = covered or satisfied(oid)
+            if row.compound_operator == "OR":
+                alternative = row.source_wording
+            for child in row.child_occurrence_ids:
+                visit(child, covered, alternative)
+        else:
+            if covered:
+                inactive.add(oid)
+            elif alternative:
+                alternative_context[oid] = alternative
+
+    def occurrence_id(row):
+        return str(row.get("occurrence_id") or row.get("source_requirement_id") or "")
+
+    def descriptor_id(row):
+        return str(row.get("requirement_instance_id") or row.get("requirement_id") or row.get("source_requirement_id") or "")
+
+    for oid in compound_roots:
+        visit(oid)
+    managed = {oid for oid, root in root_of.items() if root in compound_roots}
+    managed_refs = {descriptor_id(row): occurrence_id(row) for row in requirement_coverage
+                    if occurrence_id(row) in managed}
+    professional = summary["professional_experience"]
+    gaps_by_leaf = {
+        managed_refs[ref] for ref in professional["unverified_requirement_ids"]
+        if ref in managed_refs
+    }
+
+    source = str(job.get("description_cleaned") or job.get("description") or "")
+    clauses = {str(c.get("occurrence_id")): c for c in job.get("mandatory_clauses") or []
+               if isinstance(c, dict) and c.get("occurrence_id") and c.get("source_grounding") == "verified"}
+
+    def has_shared_experience_scope(oid, children):
+        parent = clauses.get(oid)
+        direct = [clauses.get(child) for child in children]
+        if (not parent or exact_clause_quote(parent, source) is None
+                or not direct or any(c is None or exact_clause_quote(c, source) is None for c in direct)):
+            return False
+        span = parent["source_spans"][0]
+        child_spans = [c["source_spans"][0] for c in direct]
+        shared_text = source[span["start"]:min(c["start"] for c in child_spans)] + " " + source[max(c["end"] for c in child_spans):span["end"]]
+        policy = experience_requirement_policy(shared_text)
+        return policy["experience_shaped"] and not policy["explicit_project_acceptance"]
+
+    def blocked(oid):
+        if satisfied(oid):
+            return False
+        row = by_id.get(oid)
+        if row is None or not row.child_occurrence_ids:
+            return oid in gaps_by_leaf
+        checks = [blocked(child) for child in row.child_occurrence_ids]
+        if row.compound_operator == "OR":
+            # Preserve an existing professional gap when the exact shared
+            # source prefix/suffix requires experience across every branch.
+            return all(checks) or (any(checks) and has_shared_experience_scope(oid, row.child_occurrence_ids))
+        return any(checks)
+
+    original_gaps = summary["gaps"]
+    professional["unverified_requirement_ids"] = [
+        ref for ref in professional["unverified_requirement_ids"] if ref not in managed_refs
+    ]
+    summary["gaps"] = [gap for gap in original_gaps if gap["requirement_id"] not in managed_refs]
+    for root in roots:
+        oid = root.occurrence_id
+        if oid not in compound_roots or not blocked(oid):
+            continue
+        leaf_gaps = [gap for gap in original_gaps
+                     if root_of.get(managed_refs.get(gap["requirement_id"], "")) == oid
+                     and managed_refs[gap["requirement_id"]] not in inactive]
+        professional["unverified_requirement_ids"].append(oid)
+        summary["gaps"].append({
+            "requirement_id": oid, "requirement": root.source_wording,
+            "reasons": list(dict.fromkeys(reason for gap in leaf_gaps for reason in gap.get("reasons", []))),
+            "evidence_ids": list(dict.fromkeys(eid for gap in leaf_gaps for eid in gap.get("evidence_ids", []))),
+        })
+    summary["source_attested_compound_states"] = [
+        {**row, "state": root_states[row["occurrence_id"]]} for row in states
+        if row["occurrence_id"] in compound_roots
+    ]
+    questions = [
+        {**row, "alternative_requirement_context": alternative_context[occurrence_id(row)]}
+        if occurrence_id(row) in alternative_context else row
+        for row in requirement_coverage if occurrence_id(row) not in inactive
+    ]
+    return summary, questions
+
+
 def resolve_ranked_job_fit(
     job: dict[str, Any],
     config: dict[str, Any],
@@ -722,7 +880,7 @@ def build_cv_analysis_record(
         section_confidence_hints=section_confidence_hints,
         error=error,
     )
-    resolved_uncertainties = list(uncertainties or _build_requirement_uncertainties(
+    resolved_uncertainties = list(uncertainties if uncertainties is not None else _build_requirement_uncertainties(
         list(requirement_coverage or []),
         evidence_selection_summary,
         requirement_resolutions,
@@ -807,7 +965,12 @@ def _build_requirement_uncertainties(
                 reason=f"requirement_support_{status}",
                 requirement_instance_id=requirement_ref,
                 affected_fact=str(item.get("requirement") or item.get("canonical_skill") or requirement_ref),
-                question=f"Can you confirm experience with {item.get('requirement') or item.get('canonical_skill') or requirement_ref}?",
+                question=(
+                    f"Alternative within {item['alternative_requirement_context']}: can you confirm experience with "
+                    f"{item.get('requirement') or item.get('canonical_skill') or requirement_ref}?"
+                    if item.get("alternative_requirement_context") else
+                    f"Can you confirm experience with {item.get('requirement') or item.get('canonical_skill') or requirement_ref}?"
+                ),
                 recommended_disposition=disposition,
                 evidence_ids=list(item.get("supporting_evidence_ids") or item.get("pool_supporting_evidence_ids") or []),
                 candidate_profile_id=candidate_profile_id,
@@ -1500,6 +1663,8 @@ def _rebuild_reused_record(
         evidence_selection_summary=dict(reusable_record.get("evidence_selection_summary") or {}),
         gap_summary=reusable_record.get("gap_summary"),
         requirement_coverage=list(reusable_record.get("requirement_coverage") or []),
+        **({"experience_evidence_summary": reusable_record.get("experience_evidence_summary"),
+            "uncertainties": reusable_record.get("uncertainties")} if source_attested_skill_mode(job) else {}),
         section_confidence_hints=dict(reusable_record.get("section_confidence_hints") or {}),
         do_not_claim=list(reusable_record.get("do_not_claim") or []),
         fit_classification=fit_classification,
@@ -1765,7 +1930,7 @@ def analyze_ranked_job(
             job.get("years_experience_max"),
         )
         gap_summary = compute_gap(
-            required_skills=job.get("required_skills") or [],
+            required_skills=[] if source_attested_skill_mode(job) else job.get("required_skills") or [],
             candidate_skills=_candidate_skill_names(profile),
             years_experience_min=normalized_years_bounds["min"],
             years_experience_max=normalized_years_bounds["max"],
@@ -1790,10 +1955,12 @@ def analyze_ranked_job(
             requirement_resolutions=requirement_resolutions,
             years_candidate=profile_years_experience,
         )
-        experience_evidence_summary = build_experience_evidence_summary(
-            requirement_coverage=requirement_coverage,
-            evidence=evidence,
-            config=config,
+        experience_evidence_summary, uncertainty_coverage = _scoped_cv_requirement_decisions(
+            job, requirement_coverage, evidence, config,
+        )
+        uncertainties = _build_requirement_uncertainties(
+            uncertainty_coverage, evidence_selection_summary, requirement_resolutions,
+            candidate_profile_id=candidate_profile_id, candidate_profile_revision=candidate_profile_revision,
         )
         should_surface_loose = loose_experience_review
         mandatory_professional_gap = (
@@ -1815,6 +1982,7 @@ def analyze_ranked_job(
                 gap_summary=gap_summary,
                 requirement_coverage=requirement_coverage,
                 experience_evidence_summary=experience_evidence_summary,
+                uncertainties=uncertainties,
                 section_confidence_hints=_build_section_confidence_hints(evidence, gap_summary),
                 do_not_claim=missing_skills,
                 fit_classification=fit_classification,
@@ -1842,6 +2010,7 @@ def analyze_ranked_job(
             evidence_payload=evidence,
             evidence_selection_summary=evidence_selection_summary,
             experience_evidence_summary=experience_evidence_summary,
+            uncertainties=uncertainties,
             gap_summary=gap_summary,
             requirement_coverage=requirement_coverage,
             section_confidence_hints=_build_section_confidence_hints(evidence, gap_summary),

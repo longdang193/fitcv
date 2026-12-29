@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from fitcv.requirement_source_blocks import exact_clause_quote, literal_skill_mention, source_attested_skill_mode, source_blocks, unquoted_candidate_block_ids
 from fitcv.config import (
     DEFAULT_RANKING_REQUEST_MAX_CHARS,
     get_prompt_replacement,
@@ -89,7 +90,7 @@ RANKING_MAX_REQUIREMENT_IDS = 32
 _RESOLVED_RANKING_REQUEST_KEY = "_resolved_ranking_request"
 # Keep requirements, fallback source text, skills/languages, eligibility facts,
 # and the profile's explicit mandatory facts intact. These fields are only background.
-_RANKING_OPTIONAL_JOB_FIELDS = ("preferred_skills", "seniority", "job_family", "domain", "unverified_source_clauses")
+_RANKING_OPTIONAL_JOB_FIELDS = ("preferred_skills", "seniority", "job_family", "domain", "unverified_source_clauses", "skill_relevance_hints")
 _RANKING_OPTIONAL_CANDIDATE_FIELDS = ("employment", "projects", "achievements")
 
 
@@ -1173,7 +1174,7 @@ def build_ranking_job_input(
             if bounded_span:
                 record["source_span"] = bounded_span
             if isinstance(raw, dict):
-                for key in ("occurrence_id", "compound_operator", "child_occurrence_ids", "compound_child", "qualifiers"):
+                for key in ("occurrence_id", "compound_operator", "child_occurrence_ids", "compound_child", "qualifiers", "scope_kind", "skill_text"):
                     if raw.get(key):
                         record[key] = raw[key]
             records.append(record)
@@ -1188,7 +1189,14 @@ def build_ranking_job_input(
     canonical_evidence_pool = profile.get("_projected_evidence_pool")
     if not isinstance(canonical_evidence_pool, list):
         canonical_evidence_pool = project_candidate_evidence(profile)
+    source_attested = source_attested_skill_mode(job)
     required_values = list(job.get("required_skills_canonical") or job.get("required_skills") or [])
+    technology_values = list(job.get("tech_stack_canonical") or job.get("tech_stack") or [])
+    relevance_hints = list(dict.fromkeys([*required_values, *technology_values])) if source_attested else []
+    if source_attested:
+        # The structured clauses below are the authoritative mandatory facts.
+        # Avoid handing the ranking model a second, flattened list of them.
+        required_values, technology_values = [], []
     all_required_skills, required_canonical = canonical_values(
         required_values,
         limit=max(8, len(required_values)),
@@ -1203,7 +1211,6 @@ def build_ranking_job_input(
             continue
         candidate_skill_keys_seen.add(canonical)
         all_candidate_skills.append(display)
-    technology_values = list(job.get("tech_stack_canonical") or job.get("tech_stack") or [])
     all_technology_requirements, technology_canonical = canonical_values(
         technology_values,
         limit=max(8, len(technology_values)),
@@ -1221,7 +1228,10 @@ def build_ranking_job_input(
         if isinstance(entity, dict):
             canonical = ranking_skill_key(entity.get("canonical") or entity.get("raw_text"), policy)
             if canonical:
-                priority_keys[canonical] = 0
+                if source_attested:
+                    priority_keys.setdefault(canonical, 2)
+                else:
+                    priority_keys[canonical] = 0
     prioritized_candidate_skills = sorted(
         all_candidate_skills,
         key=lambda skill: min(priority_keys.get(_canonical_skill(skill, policy), 3),
@@ -1271,6 +1281,7 @@ def build_ranking_job_input(
     job_context_terms = [
         *all_required_skills,
         *all_technology_requirements,
+        *relevance_hints,
         *preferred_skills,
         *list(job.get("responsibilities") or []),
         str(job.get("title") or ""),
@@ -1321,8 +1332,23 @@ def build_ranking_job_input(
         for skill in all_candidate_skills
         if _canonical_skill(skill, policy) in mandatory_skill_keys
     }
+    job_clause_input = job.get("mandatory_clauses")
+    if source_attested:
+        # Keep ranking advisory, but never feed a mismatched model label as
+        # the mandatory skill. The exact source witness remains authoritative,
+        # with shared scope carried by the verified parent graph.
+        source = str(job.get("description_cleaned") or job.get("description") or "")
+        job_clause_input = []
+        for raw in job.get("mandatory_clauses") or []:
+            if (isinstance(raw, dict) and raw.get("source_grounding") == "verified"
+                    and raw.get("clause_type") in {"required_skill", "technical"}
+                    and (quote := exact_clause_quote(raw, source)) is not None):
+                raw = {**raw, "value": quote, "normalized_value": " ".join(quote.casefold().split())}
+                if raw.get("skill_text") and not literal_skill_mention(quote, str(raw["skill_text"])):
+                    raw.pop("skill_text", None)
+            job_clause_input.append(raw)
     job_mandatory_clauses = mandatory_clause_records(
-        job.get("mandatory_clauses"),
+        job_clause_input,
         (
             ("qualification", job.get("qualifications")),
             ("education", job.get("education_requirements") or job.get("education")),
@@ -1467,24 +1493,52 @@ def build_ranking_job_input(
         "location": {"location_type": str(job.get("location_type") or ""), "actual_location": job.get("actual_location") or job.get("location") or None},
         "years_experience_min": job.get("years_experience_min"),
         "years_experience_max": job.get("years_experience_max"),
-        "skill_coverage": {
-            "matched": matched_skills[:8],
-            "missing": missing_skills[:8],
-            "matched_count": len(matched_skills),
-            "required_count": len(all_required_skills),
-        },
+        **({
+            "skill_relevance_hints": _bounded_values(relevance_hints, limit=24),
+            "skill_scope_note": "Skill relevance hints are not independent mandatory requirements or proof. Use source-attested mandatory clauses with their logical operators and qualifiers.",
+        } if source_attested else {
+            "skill_coverage": {
+                "matched": matched_skills[:8],
+                "missing": missing_skills[:8],
+                "matched_count": len(matched_skills),
+                "required_count": len(all_required_skills),
+            },
+        }),
         **{
             key: _bounded_text(job.get(key), RANKING_TERM_MAX_CHARS)
             for key in ("experience_level", "contract_type", "company_name")
             if _bounded_text(job.get(key), RANKING_TERM_MAX_CHARS)
         },
     }
-    if job.get("shortlist_extraction_confidence") == "uncertain":
+    # Reuse the existing bounded ranking review channel. Missing candidate-zone
+    # source blocks are NOT asserted to be mandatory requirements, and never
+    # gate screening. Ranking receives the actual source words as review data.
+    raw_clauses = [row for row in job.get("mandatory_clauses") or [] if isinstance(row, dict)]
+    fresh_source = any(row.get("scope_kind") or any(span.get("source_block_id") for span in row.get("source_spans", [])
+                                                   if isinstance(span, dict)) for row in raw_clauses)
+    review_source = str(job.get("description_cleaned") or job.get("description") or raw_jd_text)
+    if source_attested or fresh_source or any(str(w).startswith("coverage_warning:unquoted_candidate_blocks:")
+                           for w in job.get("enrichment_diagnostics") or []):
+        block_ids = unquoted_candidate_block_ids(review_source, raw_clauses, require_complete=source_attested)
+    else:
+        block_ids = []
+    if job.get("shortlist_extraction_confidence") == "uncertain" or block_ids:
+        reasons = bounded(job.get("shortlist_uncertainty_reasons"), limit=4)
+        source_clauses = _bounded_values(job.get("shortlist_unverified_source_clauses"), limit=2, item_chars=220)
+        if block_ids:
+            reasons = ["unquoted_candidate_source_blocks", *reasons][:4]
+            blocks = source_blocks(review_source)
+            # Do not cut a clause in the middle and detach its qualifiers.
+            reviewed_texts = [review_source[blocks[block_id].start:blocks[block_id].end].strip()
+                              for block_id in block_ids if blocks[block_id].end - blocks[block_id].start <= 350]
+            source_clauses = list(dict.fromkeys([*reviewed_texts, *source_clauses]))[:4]
         requirements["extraction_uncertainty"] = {
             "status": "incomplete_or_unverified",
-            "reasons": bounded(job.get("shortlist_uncertainty_reasons"), limit=4),
+            "reasons": reasons,
+            **({"unquoted_candidate_block_count": len(block_ids),
+                "source_review_note": "Unverified source context only; assess its modality and scope. Do not treat every line as mandatory or language as an eligibility gate."}
+               if block_ids else {}),
         }
-        source_clauses = _bounded_values(job.get("shortlist_unverified_source_clauses"), limit=2, item_chars=220)
         if source_clauses:
             requirements["unverified_source_clauses"] = source_clauses
     if is_enrichment_fallback and not fallback_unusable:

@@ -16,6 +16,7 @@ from fitcv.contracts import (
     validate_coverage_fingerprints,
 )
 
+from fitcv.requirement_source_blocks import SOURCE_ATTESTED_SCOPE_REVISION, source_attested_skill_mode
 from fitcv.shortlist_structural_proof import project_job_conditions
 from fitcv.shortlist_non_core import (
     project_ranking_language_scope,
@@ -2372,7 +2373,7 @@ def shortlist_assessment_job_inputs(job: Mapping[str, Any], identity: str) -> di
     """The job-side values used by evidence retrieval and requirement adaptation."""
     fields = (
         "raw_job_fingerprint", "job_family", "domain",
-        "required_skill_entities", "required_skills_canonical",
+        "required_skill_entities", "required_skills_canonical", "required_skill_proof_mode",
         "preferred_skill_entities", "preferred_skills_canonical", "responsibility_entities",
         "language_requirements", "required_languages", "languages",
         "education_requirements", "required_education", "education",
@@ -2390,6 +2391,7 @@ def shortlist_assessment_job_inputs(job: Mapping[str, Any], identity: str) -> di
         "job_context": {
             "title": job.get("title") or job.get("job_title") or "",
             **{field: job[field] for field in fields if job.get(field)},
+            **({"source_attested_scope_revision": SOURCE_ATTESTED_SCOPE_REVISION} if source_attested_skill_mode(job) else {}),
             **({"ranking_language_factor": job["fit_factor_results"]["language_fit"]}
                if isinstance(job.get("fit_factor_results"), Mapping)
                and isinstance(job["fit_factor_results"].get("language_fit"), Mapping) else {}),

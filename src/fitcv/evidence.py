@@ -78,6 +78,10 @@ from fitcv.embeddings import (
 )
 from fitcv.ranking import _normalize_text, _role_family_neighbors, infer_role_family
 from fitcv.rule_filter import canonicalize_skill
+from fitcv.requirement_source_blocks import (
+    compound_shared_scope_unverified, complete_group_scope, exact_clause_quote, literal_skill_mention,
+    SOURCE_ATTESTED_SCOPE_REVISION, source_attested_skill_mode, verified_skill_leaves,
+)
 
 
 def bounded_term_values(
@@ -677,6 +681,54 @@ def _typed_skill_canonical(requirement: str, canonical: str, config: dict[str, A
     return canonicalize_skill(chosen or requirement, config)
 
 
+def source_attested_skill_value_matches(job, leaf, quote, config=None):
+    """Treat the exact source witness, not provider paraphrase, as proof identity.
+
+    Accept orthographic normalization, trusted whole-skill aliases, and the
+    literal shared prefix/suffix of a verified compound parent. Never let a
+    matching anchor establish a different extracted value or invented scope.
+    """
+    def wording(value):
+        return " ".join(str(value or "").casefold().split()).rstrip(" .!?;")
+
+    def neutral_subject(value):
+        return re.sub(r"^(?:you are|you have|du bist|du hast|sie sind|sie haben)\s+", "", wording(value))
+
+    value = wording(leaf.get("value") or quote)
+    witness = wording(quote)
+    if not value or not witness:
+        return False
+    if value == witness or neutral_subject(value) == neutral_subject(witness):
+        return True
+
+    # Whole-string taxonomy aliases are authorized configuration, not a
+    # fuzzy semantic rewrite. Restrict this to a bare source skill.
+    anchor = wording(leaf.get("skill_text") or _strip_requirement_qualifiers(quote))
+    if witness == anchor and canonicalize_skill(value, config) == canonicalize_skill(witness, config):
+        return True
+
+    if not leaf.get("compound_child"):
+        return False
+    oid = str(leaf.get("occurrence_id") or "")
+    description = str(job.get("description_cleaned") or job.get("description") or "")
+    clauses = {
+        str(c.get("occurrence_id")): c for c in job.get("mandatory_clauses") or []
+        if isinstance(c, dict) and c.get("occurrence_id") and c.get("source_grounding") == "verified"
+    }
+    parents = [c for c in clauses.values() if oid in (c.get("child_occurrence_ids") or [])]
+    if len(parents) != 1 or exact_clause_quote(parents[0], description) is None:
+        return False
+    parent = parents[0]
+    direct = [clauses.get(str(cid)) for cid in parent.get("child_occurrence_ids") or []]
+    if not direct or any(c is None or exact_clause_quote(c, description) is None for c in direct):
+        return False
+    parent_span = parent["source_spans"][0]
+    spans = [c["source_spans"][0] for c in direct]
+    prefix = description[parent_span["start"]:min(s["start"] for s in spans)]
+    suffix = description[max(s["end"] for s in spans):parent_span["end"]]
+    return value in {wording(prefix + quote), wording(quote + suffix), wording(prefix + quote + suffix)}
+
+
 def build_required_skill_descriptors(
     job_context: dict[str, Any],
     config: dict[str, Any] | None = None,
@@ -730,8 +782,12 @@ def build_required_skill_descriptors(
             for canonical in canonical_skills
         ]
 
+    source_attested = source_attested_skill_mode(job_context)
     prepared: list[tuple[str, str, dict[str, Any], str]] = []
-    for original, canonical, source_requirement_id in pairs:
+    # Flat extracted concepts are retrieval hints in the experimental mode,
+    # regardless of whether a provider guessed a source ID. Only the exact
+    # source-attested clause can create an assessable descriptor.
+    for original, canonical, source_requirement_id in (() if source_attested else pairs):
         canonical_skill = _typed_skill_canonical(original, canonical or original, config)
         if not canonical_skill:
             continue
@@ -745,13 +801,50 @@ def build_required_skill_descriptors(
             )
         )
 
-    for leaf in job_context.get("mandatory_clauses") or []:
+    scoped_ids: set[str] = set()
+    if source_attested:
+        source = str(job_context.get("description_cleaned") or job_context.get("description") or "")
+        for leaf, quote in verified_skill_leaves(job_context):
+            if not source_attested_skill_value_matches(job_context, leaf, quote, config):
+                continue
+            occurrence_id = str(leaf["occurrence_id"])
+            hint = str(leaf.get("skill_text") or "").strip()
+            if hint and not literal_skill_mention(quote, hint):
+                continue
+            anchor = hint or _strip_requirement_qualifiers(quote)
+            canonical = canonicalize_skill(anchor, config)
+            if not canonical:
+                continue
+            requirement = str(leaf.get("value") or quote).strip()
+            span = leaf["source_spans"][0]
+            is_bare = " ".join(quote.casefold().split()).rstrip(".!?") == " ".join(anchor.casefold().split()).rstrip(".!?")
+            if not leaf.get("compound_child"):
+                # The existing structural assessor handles longer standalone
+                # skill claims and suite components against their full source.
+                if not is_bare or not complete_group_scope(source, span["start"], span["end"]):
+                    continue
+            else:
+                # A child within a valid group inherits the parent's scope.
+                # If that shared scope isn't represented by typed qualifiers,
+                # a bare matching candidate skill is partial, never full.
+                if not is_bare or compound_shared_scope_unverified(job_context, occurrence_id):
+                    scoped_ids.add(occurrence_id)
+            qualifiers = {**_parse_requirement_qualifiers(quote), **_parse_requirement_qualifiers(requirement),
+                          **(leaf.get("qualifiers") or {})}
+            prepared.append((requirement, canonical, qualifiers, occurrence_id))
+
+    for leaf in (() if source_attested else job_context.get("mandatory_clauses") or []):
         if (
             not isinstance(leaf, dict)
             or leaf.get("source_grounding") != "verified"
             or leaf.get("required") is False
             or leaf.get("compound_operator")
             or leaf.get("clause_type") not in {"required_skill", "technical"}
+            # Newly extracted source-anchored standalone facts are matched by
+            # StructuralSkillProof against the complete clause and exact skill
+            # anchor. Keep the ordinary path for legacy and compound leaves.
+            or leaf.get("scope_kind") in {"job_condition", "application_instruction"}
+            or (leaf.get("skill_text") and not leaf.get("compound_child"))
         ):
             continue
         requirement = str(leaf.get("value") or "").strip()
@@ -821,6 +914,8 @@ def build_required_skill_descriptors(
             descriptor["source_requirement_id"] = str(group["source_requirement_id"])
         if qualifiers:
             descriptor["qualifiers"] = qualifiers
+        if group["source_requirement_id"] in scoped_ids:
+            descriptor["shared_source_scope_unverified"] = True
         instance_id = _requirement_instance_id(
             canonical_skill=canonical_skill,
             requirement=requirement,
@@ -1062,6 +1157,11 @@ def build_cv_analysis_input_fingerprint(
         "baseline_fit": job_context.get("baseline_fit") if isinstance(job_context, dict) else None,
         "baseline_fit_label": str(job_context.get("baseline_fit_label") or "") if isinstance(job_context, dict) else "",
         "score_status": str(job_context.get("score_status") or "") if isinstance(job_context, dict) else "",
+        **({
+            "required_skill_proof_mode": job_context["required_skill_proof_mode"],
+            "source_skill_clauses": list(job_context.get("mandatory_clauses") or []),
+            "source_attested_scope_revision": SOURCE_ATTESTED_SCOPE_REVISION,
+        } if isinstance(job_context, dict) and source_attested_skill_mode(job_context) else {}),
         "requirement_descriptors": [
             {
                 key: value
@@ -3985,6 +4085,10 @@ def _assess_requirement_support(
         assessment["qualified_support"] = False
         if assessment["qualifier_status"] == "supported":
             assessment["qualifier_status"] = "unverified"
+    if descriptor.get("shared_source_scope_unverified") and assessment["qualified_support"]:
+        assessment["qualified_support"] = False
+        assessment["qualifier_status"] = "unverified"
+        assessment["shared_source_scope_unverified"] = True
     assessment["professional_evidence_required"] = professional_evidence_required
     assessment["experience_gap_reasons"] = policy["gap_reasons"] if professional_evidence_required else []
     return assessment
