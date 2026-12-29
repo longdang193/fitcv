@@ -186,15 +186,33 @@ def attested_cefr_range_minimum(evidence: Any, language: str) -> str | None:
 
 
 def attested_cefr_range_is_preferred(evidence: Any, language: str) -> bool:
-    """An explicitly optional single-language range must not become a gap."""
-    quotes = [quote for quote in _wording(evidence) if language_mentioned(quote, language)]
-    return bool(quotes) and all(
-        re.search(r"\b(?:preferred|optional|advantageous|nice[ -]to[ -]have|a\s+plus|an\s+advantage|"
-                  r"von\s+vorteil|w[uü]nschenswert|ideally|idealerweise)\b", quote, re.I)
-        and not re.search(r"\b(?:required|mandatory|must|must[ -]have|erforderlich|zwingend|voraussetzung)\b", quote, re.I)
-        and len(_mentioned_languages(quote)) <= 1
-        for quote in quotes
-    ) and attested_cefr_range_minimum(evidence, language) is not None
+    """Require optional wording directly attached to the quoted language range."""
+    if attested_cefr_range_minimum(evidence, language) is None:
+        return False
+    lang = _language_expression(language)
+    range_phrase = (
+        rf"(?:{lang}{_CEFR_PREFIX}{_CEFR_RANGE}\s*\)?(?:\s*[- ]?\s*(?:Niveau|level))?"
+        rf"|{_CEFR_RANGE}{_CEFR_SUFFIX}{lang})"
+    )
+    preferred = (r"\b(?:preferred|optional|advantageous|nice[ -]to[ -]have|a\s+plus|an\s+advantage|"
+                 r"von\s+vorteil|w[uü]nschenswert|ideally|idealerweise)\b")
+    mandatory = (r"\b(?:required|mandatory|essential|compulsory|must|must[ -]have|"
+                 r"erforderlich|zwingend|voraussetzung|notwendig|unabdingbar)\b")
+    clauses = [
+        clause for quote in _wording(evidence)
+        for clause in re.split(r"[;\n]|\.(?:\s+|$)", quote)
+        if language_mentioned(clause, language)
+    ]
+    return bool(clauses) and all(
+        len(_mentioned_languages(clause)) <= 1
+        and not re.search(mandatory, clause, re.I)
+        and re.search(
+            rf"{preferred}\s*[:\-]?\s*{range_phrase}"
+            rf"|{range_phrase}\s*[,:(\-]?\s*(?:(?:is|are|ist|sind|would be|wäre)\s+)?{preferred}",
+            clause, re.I,
+        )
+        for clause in clauses
+    )
 
 
 def qualitative_language_level(evidence: Any, language: str) -> str:

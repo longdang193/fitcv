@@ -238,3 +238,24 @@ def test_explicit_optionality_not_promoted_by_model(quote):
         evidence = result["fit_factor_results"]["language_fit"]["evaluation"]["evidence"]
         assert evidence["required_language_gap_fraction"] == 0
         assert evidence["required_group_count"] == 0
+
+
+@pytest.mark.parametrize("quote", [
+    "German B2/C1 essential; prior experience with Python preferred",
+    "German B2/C1; Python preferred",
+    "German B2/C1 and experience with Python preferred",
+])
+def test_unrelated_preference_does_not_downgrade_required_range(quote):
+    req = requirement(quote, kind="required")
+    merged = merge_scraped_and_enriched({"description": quote}, {"language_requirements": [req]})
+    assert merged["language_requirements"][0]["requirement_type"] == "required"
+    for row in [req, merged["language_requirements"][0]]:
+        result, *_ = factors([row])
+        assert result["fit_factor_results"]["language_fit"]["evaluation"]["evidence"]["required_language_gap_fraction"] == 1
+
+
+def test_satisfied_extracted_language_alternative_remains_met():
+    result, *_ = factors([requirement("German B2/C1 or English C1")], german="B2")
+    evaluation = result["fit_factor_results"]["language_fit"]["evaluation"]
+    assert evaluation["status"] == "pass"
+    assert evaluation["evidence"]["required_language_gap_fraction"] == 0

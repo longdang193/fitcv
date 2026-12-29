@@ -585,7 +585,8 @@ def _group_language_truths(requirements: list[Any], context: CandidateFitContext
             row = rows[index]
             truth, requirement_type, language = _language_truth(row, context)
             if index in ambiguous or (
-                len(group) == 1 and has_language_alternative(row.get("evidence"), language)
+                len(group) == 1 and truth == "unmet"
+                and has_language_alternative(row.get("evidence"), language)
             ):
                 # A source disjunction requires an assessed peer; do not make
                 # an omitted/ambiguously grouped alternative a confirmed gap.
