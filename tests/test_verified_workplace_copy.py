@@ -122,6 +122,134 @@ def test_same_provider_copy_preserves_material_word_boundaries():
     _check_preserved(rows)
 
 
+@pytest.mark.parametrize("suffix", [
+    "bzw. Berlin",
+    "beziehungsweise Berlin",
+    "sowie Berlin",
+    "wahlweise Berlin",
+    "und auch Berlin",
+    "– alternativ Berlin",
+    "(alternativ Berlin)",
+    "as well as Berlin",
+])
+def test_same_provider_copy_preserves_alternative_workplace_wording(suffix):
+    rows = _pair()
+    for row in rows:
+        row["description"] = row["description"].replace("Unterföhring", f"Unterföhring {suffix}")
+    _check_preserved(rows)
+
+
+@pytest.mark.parametrize("field,left,right", [
+    ("salary", "€1,500.00/mo", "€2,500.00/mo"),
+    ("employment_type", "Part-time", "Full-time"),
+    ("job_type", "Temporary", "Permanent"),
+    ("employmentType", "Part-time", "Full-time"),
+    ("jobType", "Temporary", "Permanent"),
+])
+def test_same_provider_copy_preserves_conflicting_populated_material_metadata(field, left, right):
+    rows = _pair()
+    rows[0][field] = left
+    rows[1][field] = right
+    _check_preserved(rows)
+
+
+def test_same_provider_copy_allows_unobserved_optional_metadata_and_matching_salary():
+    rows = _pair()
+    rows[0].update(salary="€1,500.00/mo", employment_type="Part-time")
+    rows[1]["salary"] = "€1,500.00/mo"
+    for fn in (deduplicate_records, normalize_batch_with_exclusions):
+        kept, excluded = fn(rows)
+        assert len(kept) == len(excluded) == 1
+
+
+def _cross_provider_ag_pair():
+    body = "The student will support product management processes and monitor results. " * 7
+    return [
+        {
+            "source": "linkedin", "id": "123", "sourceJobId": "123",
+            "jobUrl": "https://de.linkedin.com/jobs/view/portfolio-123",
+            "title": "Portfolio Student", "description": body, "descriptionStatus": "full",
+            "location": "Berlin, Germany", "companyName": "Acme",
+        },
+        {
+            "source": "indeed", "id": "x", "sourceJobId": "x",
+            "jobUrl": "https://de.indeed.com/viewjob?jk=x",
+            "title": "Portfolio Student", "description": body, "descriptionStatus": "full",
+            "location": "Berlin, Germany", "companyName": "Acme AG",
+            "applyUrl": "https://careers.acme.com/jobs/123",
+        },
+    ]
+
+
+def test_cross_provider_ag_copy_preserves_material_word_boundaries():
+    rows = _cross_provider_ag_pair()
+    rows[0]["description"] += "No SQL experience required."
+    rows[1]["description"] += "NoSQL experience required."
+    _check_preserved(rows)
+
+
+def test_cross_provider_ag_copy_accepts_source_html_recovered_boundaries():
+    rows = _cross_provider_ag_pair()
+    body = rows[0]["description"]
+    rows[0]["description"] = body + "Your responsibilitiesAssist with reporting."
+    rows[0]["descriptionHtml"] = f"<p>{body}</p><h2>Your responsibilities</h2><p>Assist with reporting.</p>"
+    rows[1]["description"] = body + "Your responsibilities Assist with reporting."
+    for fn in (deduplicate_records, normalize_batch_with_exclusions):
+        kept, excluded = fn(rows)
+        assert len(kept) == len(excluded) == 1
+
+
+def test_cross_provider_ag_copy_rejects_unverified_layout_and_html_that_changes_body():
+    rows = _cross_provider_ag_pair()
+    body = rows[0]["description"]
+    rows[0]["description"] = body + "No SQL experience required."
+    rows[1]["description"] = body + "NoSQL experience required."
+    # Raw internal-looking layout metadata must not substitute for actual
+    # source boundaries, nor may HTML introduce or remove non-space text.
+    rows[0]["_enrichment_source_description"] = rows[1]["description"]
+    rows[1]["descriptionHtml"] = f"<p>{body}No SQL experience optional.</p>"
+    _check_preserved(rows)
+
+
+def test_cross_provider_ag_copy_allows_only_layout_whitespace_and_case():
+    rows = _cross_provider_ag_pair()
+    rows[0]["description"] += "SQL experience required."
+    rows[1]["description"] += "SQL experience required."
+    rows[1]["description"] = rows[1]["description"].upper().replace("PRODUCT MANAGEMENT", "PRODUCT\n  MANAGEMENT")
+    for fn in (deduplicate_records, normalize_batch_with_exclusions):
+        kept, excluded = fn(rows)
+        assert len(kept) == len(excluded) == 1
+
+
+@pytest.mark.parametrize("field,left,right", [
+    ("salary", "€1,500.00/mo", "€2,500.00/mo"),
+    ("employment_type", "Part-time", "Full-time"),
+    ("contractType", "Internship", "Working Student"),
+])
+def test_cross_provider_ag_copy_preserves_conflicting_material_metadata(field, left, right):
+    rows = _cross_provider_ag_pair()
+    rows[0][field] = left
+    rows[1][field] = right
+    _check_preserved(rows)
+
+
+def test_fetch_exact_alias_to_workplace_copy_preserves_final_reference_and_largest_bound():
+    rows = _pair()
+    rows[0]["applicationsCount"] = "30 applicants"
+    alias = deepcopy(rows[0])
+    alias["jobUrl"] += "-tracked"
+    alias["applicationsCount"] = "Over 200 applicants"
+    kept, excluded = deduplicate_records([*rows, alias])
+    assert [row["sourceJobId"] for row in kept] == ["official"]
+    assert {row["duplicateOf"] for row in excluded} == {"workingstudentjobs:official"}
+    assert len(excluded) == 2
+    assert kept[0]["applicationsCount"] == "Over 200 applicants"
+    assert kept[0]["applications_count_bound_source_url"] == alias["jobUrl"]
+    normalized, _ = normalize_batch_with_exclusions(kept)
+    assert normalized[0]["applications_count_lower_bound"] == 201
+    assert normalized[0]["applications_count_bound_source_url"] == alias["jobUrl"]
+
+
 def test_three_identical_body_rows_never_force_unverified_pair():
     rows = _pair()
     other = deepcopy(rows[1])

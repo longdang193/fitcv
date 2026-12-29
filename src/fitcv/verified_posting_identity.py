@@ -175,10 +175,31 @@ def _attributed_employer(job: dict[str, Any], donors: list[dict[str, Any]]) -> N
 
 
 def _exact_copy_body(job: Mapping[str, Any]) -> str:
-    # Do not erase punctuation or meaningful variants. Only layout whitespace
-    # and case are disregarded, and boilerplate-only snippets cannot qualify.
-    body = _SPACE.sub("", _key(job.get("description")))
-    return hashlib.sha256(body.encode("utf-8")).hexdigest() if len(body) >= 300 else ""
+    # Normalization can recover block boundaries from matching source HTML.
+    # This validated layout repairs joined headings/list items, without
+    # treating every whitespace omission ("No SQL" versus "NoSQL") as equal.
+    plain = _key(job.get("description"))
+    layout = _key(job.get("_enrichment_source_description"))
+    body = layout if layout and _SPACE.sub("", layout) == _SPACE.sub("", plain) else plain
+    return hashlib.sha256(body.encode("utf-8")).hexdigest() if len(_SPACE.sub("", body)) >= 300 else ""
+
+
+def _compatible_material_metadata(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
+    # Probable copies lack a shared requisition ID. Explicit differences in
+    # employment or remuneration must therefore keep them separate. Missing
+    # optional metadata is not, by itself, a conflicting observation.
+    for fields in (
+        ("contract_type", "contractType"),
+        ("experience_level", "experienceLevel"),
+        ("employment_type", "employmentType"),
+        ("job_type", "jobType"),
+        ("salary",),
+    ):
+        a = {_key(left.get(field)) for field in fields} - {""}
+        b = {_key(right.get(field)) for field in fields} - {""}
+        if a and b and len(a | b) > 1:
+            return False
+    return True
 
 
 def _company_legal_name(job: Mapping[str, Any]) -> str:
@@ -214,6 +235,8 @@ def _exact_copy_pair(left: Mapping[str, Any], right: Mapping[str, Any]) -> str |
     if not _same_legal_company(left, right):
         return None
     if not _exact_copy_locality(left, right) or not _compatible_mode(left, right):
+        return None
+    if not _compatible_material_metadata(left, right):
         return None
     a, b = _direct_posting_target(left), _direct_posting_target(right)
     if bool(a) == bool(b):
@@ -316,7 +339,16 @@ def _shared_workplace_quote(left: Mapping[str, Any], right: Mapping[str, Any]) -
         if any(re.search(r"(?<![\w-])" + re.escape(name) + r"(?![\w-])", body, re.I) for name in other_names):
             return None
         suffix = body[match.end() + len(city):]
-        if re.match(r"\s*(?:/|,|&|oder\b|or\b|and\b|und\b\s+(?:in\b|bei\b|am\b))", suffix, re.I) or re.match(r"\s+und\s+[A-ZÄÖÜ]", suffix):
+        # A second location can follow conjunctions and common German
+        # alternative markers ("bzw.", "wahlweise"), not just "oder".
+        # Leave ordinary prose such as "und gestalte die Zukunft" intact.
+        if re.match(
+            r"\s*(?:[/,&;(]|(?:[-–—]\s*)?(?:oder|or|and|bzw|beziehungsweise|"
+            r"sowie|alternativ|wahlweise|alternatively|also)\b|"
+            r"as\s+well\s+as\b|und\s+(?:in|bei|am|auch|alternativ|wahlweise)\b)",
+            suffix,
+            re.I,
+        ) or re.match(r"\s+und\s+[A-ZÄÖÜ]", suffix):
             return None
         found.append(body[match.start():match.end() + len(city)])
     return found[0] if _key(found[0]) == _key(found[1]) else None
@@ -337,6 +369,8 @@ def _site_copy_pair(left: Mapping[str, Any], right: Mapping[str, Any]) -> tuple[
     if not _compatible_mode(left, right) or not _nearby_source_locations(left, right):
         return None
     if any(_key(left.get(field)) != _key(right.get(field)) for field in ("contract_type", "experience_level")):
+        return None
+    if not _compatible_material_metadata(left, right):
         return None
     a, b = _official_employer_target(left), _official_employer_target(right)
     if bool(a) == bool(b):
