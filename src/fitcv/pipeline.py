@@ -6712,7 +6712,9 @@ def run_pipeline(
             canonical_result = cast(dict[str, Any], generation_state.get("canonical_result") or {})
             from fitcv.screening_prerequisites import objective_prerequisite_confirmation_messages
 
-            from fitcv.application_clearance import assess_application_requirements, application_requirement_fields
+            from fitcv.application_clearance import (
+                assess_application_requirements, application_requirement_fields, update_application_warnings,
+            )
 
             objective_requirements = objective_prerequisite_confirmation_messages(job, profile)
             assessments = assess_application_requirements(
@@ -6720,14 +6722,15 @@ def run_pipeline(
                 [item for key in ("application_requirements", "application_informational_warnings")
                  for item in canonical_result.get(key) or [] if isinstance(item, str)],
                 objective_requirements,
+                candidate_profile=profile,
             )
             application_fields = application_requirement_fields(assessments)
             application_requirements = application_fields["application_requirements"]
             canonical_result.update(application_fields)
             if assessments:
-                warnings = list(canonical_result.get("quality_warnings") or [])
-                warnings.extend(item["message"] for item in assessments if item["message"] not in warnings)
-                canonical_result["quality_warnings"] = warnings
+                canonical_result["quality_warnings"] = update_application_warnings(
+                    list(canonical_result.get("quality_warnings") or []), assessments,
+                )
             cv_generation_input_fingerprint = str(
                 cv_generation_input_fingerprint
                 or canonical_result.get("cv_generation_input_fingerprint")

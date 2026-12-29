@@ -1653,13 +1653,16 @@ def _execute_single_job_stage7(
         )
         from fitcv.screening_prerequisites import objective_prerequisite_confirmation_messages
 
-        from fitcv.application_clearance import assess_application_requirements, application_requirement_fields
+        from fitcv.application_clearance import (
+            assess_application_requirements, application_requirement_fields, update_application_warnings,
+        )
 
         assessments = assess_application_requirements(
             job,
             [item for key in ("application_requirements", "application_informational_warnings")
              for item in generation.get(key) or [] if isinstance(item, str)],
             objective_prerequisite_confirmation_messages(job, profile),
+            candidate_profile=profile,
         )
         application_fields = application_requirement_fields(assessments)
         application_requirements = application_fields["application_requirements"]
@@ -1675,8 +1678,9 @@ def _execute_single_job_stage7(
             and review_state in {"none", "approved"}
             else "blocked"
         )
-        warnings = list(generation.get("quality_warnings") or generation.get("warnings") or [])
-        warnings.extend(item["message"] for item in assessments if item["message"] not in warnings)
+        warnings = update_application_warnings(
+            list(generation.get("quality_warnings") or generation.get("warnings") or []), assessments,
+        )
         final_cv_evidence = build_final_cv_evidence_envelope(
             artifact_version_id=reserved_version_id,
             content_checksum=content_checksum,
