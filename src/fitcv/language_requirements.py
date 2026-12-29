@@ -36,7 +36,7 @@ def canonical_language_name(value: Any) -> str:
 def _language_expression(language: str) -> str:
     aliases = _ALIASES.get(canonical_language_name(language).casefold(), (language,))
     alternatives = "|".join(re.escape(alias) for alias in sorted(aliases, key=len, reverse=True))
-    return rf"(?<!\w)(?:{alternatives})(?:kenntnisse|sprachkenntnisse|sprachig\w*|e[rnms]?|er)?(?!\w)"
+    return rf"(?<!\w)(?:{alternatives})(?:kenntnis(?:se[n]?)?|sprachkenntnis(?:se[n]?)?|sprachig\w*|e[rnms]?|er)?(?!\w)"
 
 
 def _wording(evidence: Any) -> list[str]:
@@ -59,8 +59,16 @@ _QUALITATIVE_PATTERNS = (
 _QUALITATIVE_RANK = {name: 7 - i for i, (name, _) in enumerate(_QUALITATIVE_PATTERNS)}
 
 
+def language_mentioned(text: str, language: str) -> bool:
+    return bool(language and re.search(_language_expression(language), text, re.I))
+
+
 def _mentioned_languages(text: str) -> set[str]:
     return {name for name in _ALIASES if re.search(_language_expression(name), text, re.I)}
+
+
+def multiple_languages_mentioned(text: str) -> bool:
+    return len(_mentioned_languages(text)) > 1
 
 
 def _coordinated_language_quote(text: str, language: str) -> bool:
@@ -157,6 +165,8 @@ def is_language_skill_fragment(value: str, language_requirements: Sequence[Mappi
     text = " ".join(value.split())
     if not language_requirements:
         return False
+    if re.fullmatch(r"(?:ihre|deine|your)\s+(?:deutsch|englisch|german|english)", text, re.I):
+        return any(language_mentioned(text, str(req.get("language") or "")) for req in language_requirements)
     if text.casefold() in {"schrift", "in schrift", "in wort", "wort und schrift", "written", "spoken"}:
         return any(text.casefold() in q.casefold() for r in language_requirements for q in _wording(r.get("evidence")))
     for requirement in language_requirements:

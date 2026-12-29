@@ -66,6 +66,8 @@ from fitcv.language_requirements import (
     explicit_language_level,
     is_language_skill_fragment,
     language_alternative_group,
+    language_mentioned,
+    multiple_languages_mentioned,
     qualitative_language_level,
     school_subject_evidence_only,
 )
@@ -295,8 +297,8 @@ class EnrichContractFingerprintResult(TypedDict):
 
 RAW_JOB_FINGERPRINT_VERSION = "raw_job_fingerprint_v2"
 ENRICH_RESPONSE_SCHEMA_VERSION = "enrichment_output_v2"
-ENRICH_SKILL_POSTPROCESSING_VERSION = "canonical_skill_entities_v7"
-ENRICH_CONTRACT_VERSION = "enrich_contract_v4"
+ENRICH_SKILL_POSTPROCESSING_VERSION = "canonical_skill_entities_v8"
+ENRICH_CONTRACT_VERSION = "enrich_contract_v5"
 FRESH_ENRICHMENT_STATUS = "fresh_enrichment"
 REUSED_CACHED_ENRICHMENT_STATUS = "reused_cached_enrichment"
 ENRICHMENT_FALLBACK_STATUS = "enrichment_fallback"
@@ -940,7 +942,7 @@ def _text_fact_list(value: Any) -> list[str]:
     return [item.strip() for item in value if isinstance(item, str) and item.strip()] if isinstance(value, list) else []
 
 
-_METADATA_ROLE_WORDS = frozenset({"student", "students", "studierende", "studierender", "studierendes", "werkstudent", "werkstudenten", "intern", "interns", "praktikant", "praktikanten"})
+_METADATA_ROLE_WORDS = frozenset({"student", "students", "studierende", "studierender", "studierendes", "werkstudent", "werkstudenten", "intern", "interns", "praktikant", "praktikanten", "skills", "your skills", "deine skills"})
 _SKILL_CONFIDENCE_PREFIX = re.compile(r"^(?:confident(?:\s+use)?\s+(?:in|of|with)|proficie[nc]\w*\s+in|sicherer\s+umgang\s+mit|gute\s+kenntnisse\s+(?:in|mit))\s+", re.I)
 _SKILL_OPTIONAL_SUFFIX = re.compile(r"\s+(?:skills?\s+(?:are|is)\s+(?:advantageous|preferred|a\s+plus)|kenntnisse\s+(?:sind\s+)?(?:von\s+vorteil|wünschenswert)|von\s+vorteil|wünschenswert|is\s+a\s+plus)$", re.I)
 _EXPERIENCE_ENVIRONMENT = re.compile(r"\b(?:dynamisch\w*\s+umfeld|dynamic\s+environment|beruflich\w*\s+umfeld|business\s+environment)\b", re.I)
@@ -1036,6 +1038,32 @@ def _repair_required_skill_signal(
         required, preferred, language_requirements, repaired.get("required_skill_entities") or [], config,
         source_description=source_description,
     )
+    required_skill_quotes = [str(span.get("text") or "") for clause in repaired.get("mandatory_clauses") or []
+                             if clause.get("required") is True and clause.get("source_grounding") == "verified"
+                             and clause.get("clause_type") == "required_skill" and not clause.get("compound_operator")
+                             for span in clause.get("source_spans", []) if span.get("start") is not None]
+    # The required OR alternatives belong in the required graph, not in the
+    # optional skills list merely because alternatives aren't flat requirements.
+    def duplicates_required_quote(value: str) -> bool:
+        key = _technical_skill_key(value, config)
+        # A plain named concept may be nested inside a verified required
+        # phrase, e.g. KPI-Definition and Performance-Messung. Keep a separate
+        # optional occurrence if the source explicitly states one elsewhere.
+        for quote in required_skill_quotes:
+            if _OPTIONAL_SKILL_RE.search(quote):
+                continue
+            exact = key == _technical_skill_key(quote, config)
+            atom = len(value.split()) <= 3 and bool(_source_quote_pattern(value).search(quote))
+            if not exact and not atom:
+                continue
+            distinct_preferred = any(_source_quote_pattern(value).search(line) and _OPTIONAL_SKILL_RE.search(line)
+                                     and not _source_quote_pattern(quote).search(line)
+                                     for line in source_description.splitlines())
+            if not distinct_preferred:
+                return True
+        return False
+
+    preferred = [value for value in preferred if not duplicates_required_quote(value)]
     for field, entity_field, values, previous in (
         ("required_skills", "required_skill_entities", required, original_required),
         ("preferred_skills", "preferred_skill_entities", preferred, original_preferred),
@@ -1352,7 +1380,73 @@ def _canonical_actual_location(
     }
 
 
-def _canonical_language_requirements(value: Any) -> list[dict[str, Any]]:
+def _ground_language_quotes(evidence: list[dict[str, str]], language: str, source: str) -> tuple[list[dict[str, str]], bool]:
+    """Use exact description quotations. Only repair an elided/coordinated quote
+    when a unique, closely corresponding source clause explicitly names language.
+    If evidence is unanchored, retain the requirement as partial, without inventing
+    proficiency or asserting a quotation which wasn't in the source.
+    """
+    if not source:
+        return evidence, False
+    grounded: list[dict[str, str]] = []
+    incomplete = False
+    for item in evidence:
+        quote = item["text"]
+        if item["source_field"] != "description":
+            grounded.append(item)
+            continue
+        matches = list(_source_quote_pattern(quote).finditer(source)) if quote else []
+        if matches:
+            match = matches[0]
+            exact = match.group(0)
+            # A quoted bare second conjunct may have lost the shared modifier.
+            # Expand only to a short source clause containing both languages,
+            # bounded by punctuation or a line break, and with an identifiable
+            # qualitative modifier for this language.
+            if len(matches) == 1 and qualitative_language_level(exact, language) == "unspecified":
+                left = max(source.rfind(char, 0, match.start()) for char in ".!?;\n") + 1
+                ends = [i for char in ".!?;\n" if (i := source.find(char, match.end())) >= 0]
+                right = min(ends) if ends else len(source)
+                candidate = source[left:right].strip()
+                if (len(candidate) <= 500 and multiple_languages_mentioned(candidate)
+                        and re.search(r"\b(?:und|and|oder|or|sowie)\b", candidate, re.I)
+                        and qualitative_language_level(candidate, language) != "unspecified"):
+                    exact = candidate
+            grounded.append({"source_field": "description", "text": exact})
+            continue
+        # A source-supported coordinated clause may elide the shared German
+        # suffix or split the English/German quote. Compare significant stem
+        # tokens and demand exactly one matching source segment; do not use a
+        # generic fuzzy match across the whole job.
+        original_tokens = set(re.findall(r"\w{4,}", comparison_key(quote)))
+        candidates: list[str] = []
+        for raw in re.split(r"[;\n]|[.!?](?=\s|$)", source):
+            candidate = raw.strip()
+            if not candidate or len(candidate) > 500 or not language_mentioned(candidate, language):
+                continue
+            if not multiple_languages_mentioned(candidate) or not re.search(r"\b(?:und|and|oder|or|sowie)\b", candidate, re.I):
+                continue
+            # Coordinate only explicitly language-related evidence, requiring
+            # the same qualification/knowledge wording in addition to the name.
+            stems = set(re.findall(r"\w{4,}", comparison_key(candidate)))
+            common = original_tokens & stems
+            comparable = (
+                len(common) >= 2 and len(common) / max(1, len(original_tokens)) >= 0.5
+            ) or (len(common) >= 1 and re.search(r"(?:kenntnis|kommunizier|kommunikationsst|fluenc|language skills)", quote, re.I)
+                  and re.search(r"(?:kenntnis|kommunizier|kommunikationsst|fluenc|language skills)", candidate, re.I)
+                  and any(re.search(r"\b" + re.escape(token) + r"\b", candidate, re.I)
+                          for token in original_tokens if token not in {"deutsch", "englisch", "english", "german"}))
+            if comparable:
+                candidates.append(candidate)
+        candidates = list(dict.fromkeys(candidates))
+        if len(candidates) == 1:
+            grounded.append({"source_field": "description", "text": candidates[0]})
+        else:
+            incomplete = True
+    return grounded, incomplete
+
+
+def _canonical_language_requirements(value: Any, *, source_description: str = "") -> list[dict[str, Any]]:
     if not isinstance(value, list):
         return []
     grouped: dict[tuple[str, str], dict[str, Any]] = {}
@@ -1366,6 +1460,7 @@ def _canonical_language_requirements(value: Any) -> list[dict[str, Any]]:
         language = canonical_language_name(language)
         language_key = comparison_key(language)
         evidence = _canonical_evidence(item.get("evidence"))
+        evidence, incomplete_evidence = _ground_language_quotes(evidence, language, source_description)
         if school_subject_evidence_only(evidence):
             continue
         requirement_type_raw = comparison_key(item.get("requirement_type", "unspecified"))
@@ -1400,7 +1495,7 @@ def _canonical_language_requirements(value: Any) -> list[dict[str, Any]]:
             group["requirement_type"] = requirement_type
         if _LANGUAGE_LEVEL_RANK[expected_level] > _LANGUAGE_LEVEL_RANK[group["expected_level"]]:
             group["expected_level"] = expected_level
-        group["invalid"] = bool(group["invalid"] or not is_valid_type or not is_valid_level or item.get("extraction_status") == "partial")
+        group["invalid"] = bool(group["invalid"] or incomplete_evidence or not is_valid_type or not is_valid_level or item.get("extraction_status") == "partial")
         group["evidence"].extend(evidence)
 
     canonical: list[dict[str, Any]] = []
@@ -1459,6 +1554,13 @@ class EnrichmentOutput(_BaseModel):
     years_experience_max: int | float | None = None
     actual_location: ActualLocationOutput | None = None
     language_requirements: list[LanguageRequirementOutput] = _Field(default_factory=list)
+
+
+def _fallback_clause_key(value: str) -> str:
+    # Model flat companions often add a sentence-ending full stop (or a colon)
+    # not present in the typed value. This key is only used for identifiable
+    # generic fallback records, never for distinct explicit occurrences.
+    return re.sub(r"\s+", " ", re.sub(r":(?=\s)|[.!?]+$", " ", comparison_key(value))).strip()
 
 
 def _canonical_mandatory_clause_records(
@@ -1577,6 +1679,57 @@ def _canonical_mandatory_clause_records(
         )
         seen.add(comparison_key(normalized))
     return records
+
+
+_PREFERRED_CLAUSE_SUFFIX_RE = re.compile(
+    r"(?:\b(?:sind?|ist|are|is)\s+(?:von Vorteil|w[uü]nschenswert|advantageous|preferred|a plus)|\b(?:von Vorteil|w[uü]nschenswert|nice to have))\s*[.!]?\s*$", re.I,
+)
+_NEGATED_REQUIREMENT_RE = re.compile(
+    r"^(?:Du ben[oö]tigst keine\b[^;.!?]+|(?:No|Keine)\s+[^;.!?]+\s+(?:is required|are required|erforderlich))\s*[.!]?\s*$", re.I,
+)
+_IDEAL_HOURS_RE = re.compile(r"^(?:Arbeitszeit|Working hours)\s*:\s*(?:idealerweise|ideally)\b[^;!?\n]+[.!]?\s*$", re.I)
+
+
+def _dedupe_grounded_fallbacks(clauses: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    # The punctuation-tolerant check requires the richer occurrence to have
+    # passed exact source-span and graph grounding. Never let a model's
+    # unverified companion erase a real source-backed fallback.
+    verified = {(_fallback_clause_key(str(c["value"])), c.get("required")) for c in clauses
+                if c.get("occurrence_id") and c.get("source_grounding") == "verified"}
+    return [c for c in clauses if not (
+        c.get("clause_type") == "mandatory" and not c.get("occurrence_id") and not c.get("compound_operator")
+        and c.get("clause_id") == hashlib.sha256(f"mandatory\0{c['value']}".encode("utf-8")).hexdigest()[:16]
+        and (_fallback_clause_key(str(c["value"])), c.get("required")) in verified
+    )]
+
+
+def _grounded_clause_modalities(clauses: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep exact source-backed facts but never enforce a clear standalone preference/negation.
+
+    Do not demote a compound child or mixed sentence; those require a faithful
+    graph/qualifier, not a local regex interpretation.
+    """
+    child_ids = {str(child) for clause in clauses for child in clause.get("child_occurrence_ids", [])}
+    for clause in clauses:
+        if (clause.get("source_grounding") != "verified" or clause.get("required") is not True
+                or clause.get("compound_operator") or str(clause.get("occurrence_id") or clause.get("clause_id")) in child_ids):
+            continue
+        quotes = [str(span.get("text") or "").strip() for span in clause.get("source_spans", []) if span.get("start") is not None]
+        if not quotes or len(quotes) != 1:
+            continue
+        quote = quotes[0]
+        # Avoid broad demotion of an independent requirement preceding an optional example.
+        if re.search(r"[;\n]|\b(?:but|aber|mindestens|minimum|at least|required as well)\b", quote, re.I):
+            continue
+        reason = None
+        if _NEGATED_REQUIREMENT_RE.fullmatch(quote):
+            reason = "explicitly_not_required"
+        elif _PREFERRED_CLAUSE_SUFFIX_RE.search(quote) or _IDEAL_HOURS_RE.fullmatch(quote):
+            reason = "explicit_preference"
+        if reason:
+            clause["required"] = False
+            clause["qualifiers"] = {**(clause.get("qualifiers") or {}), "source_modality": reason}
+    return clauses
 
 
 def _source_quote_pattern(text: str) -> re.Pattern[str]:
@@ -2387,17 +2540,27 @@ def _semantic_skill_values(
     entity_field: str,
 ) -> list[str] | None:
     raw_values = enriched.get(raw_field)
-    if isinstance(raw_values, list):
-        return [str(value) for value in raw_values if str(value or "").strip()]
+    if not isinstance(raw_values, list):
+        return None
     entities = enriched.get(entity_field)
     if not isinstance(entities, list):
-        return None
-    values = [
-        str(entity.get("raw_text"))
-        for entity in entities
-        if isinstance(entity, dict) and str(entity.get("raw_text") or "").strip()
-    ]
-    return values or None
+        entities = []
+    source = str(enriched.get("description_cleaned") or "")
+    values: list[str] = []
+    for raw in raw_values:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        # A provider's atomic entity must be witnessed by both the original
+        # requirement and the source description. The approved policy resolves
+        # its alias; model-proposed translations remain mapping suggestions.
+        atoms = [str(entity["raw_text"]) for entity in entities if isinstance(entity, Mapping)
+                 and isinstance(entity.get("raw_text"), str) and entity["raw_text"].strip()
+                 and _is_allowed_skill_entity(str(entity["raw_text"]), str(entity.get("canonical") or ""))
+                 and _source_quote_pattern(str(entity["raw_text"])).search(raw)
+                 and (not source or _source_quote_pattern(str(entity["raw_text"])).search(source))]
+        values.extend(atoms or [raw])
+    return _dedupe_text_values(values)
+
 
 def _apply_job_semantic_snapshot(
     merged: dict[str, Any],
@@ -2467,7 +2630,7 @@ def _apply_job_semantic_snapshot(
                     ),
                 }
                 for entity in existing
-                if isinstance(entity, dict)
+                if isinstance(entity, dict) and str(entity.get("raw_text") or "").strip().lower() in canonical_by_raw
             ]
 
 def merge_scraped_and_enriched(
@@ -2498,8 +2661,8 @@ def merge_scraped_and_enriched(
         enriched.get("actual_location"),
         source_location,
     )
-    language_requirements = _canonical_language_requirements(enriched.get("language_requirements"))
     source_description = get_enrichment_source_description(scraped)
+    language_requirements = _canonical_language_requirements(enriched.get("language_requirements"), source_description=source_description)
     # Check the model's extracted components before filling gaps from the scraper.
     # A cached negative provenance decision cannot be upgraded by the merged echo.
     location_description_backed = enriched.get("actual_location_description_backed") is not False and (
@@ -2518,6 +2681,8 @@ def merge_scraped_and_enriched(
         ),
     )
 
+    mandatory_clauses = _grounded_clause_modalities(_dedupe_grounded_fallbacks(mandatory_clauses))
+    nonrequired_keys = {_fallback_clause_key(str(clause["value"])) for clause in mandatory_clauses if clause.get("required") is False}
     merged: dict[str, Any] = {
         # ── scraped fields ────────────────────────────────────────────
         "job_url":            scraped.get("job_url", ""),
@@ -2543,10 +2708,10 @@ def merge_scraped_and_enriched(
         "actual_location":     actual_location,
         "actual_location_description_backed": location_description_backed,
         "language_requirements": language_requirements,
-        "qualifications": _text_fact_list(enriched.get("qualifications")),
-        "education": _text_fact_list(enriched.get("education")),
-        "certifications": _text_fact_list(enriched.get("certifications")),
-        "employment_constraints": _text_fact_list(enriched.get("employment_constraints")),
+        "qualifications": [value for value in _text_fact_list(enriched.get("qualifications")) if _fallback_clause_key(value) not in nonrequired_keys],
+        "education": [value for value in _text_fact_list(enriched.get("education")) if _fallback_clause_key(value) not in nonrequired_keys],
+        "certifications": [value for value in _text_fact_list(enriched.get("certifications")) if _fallback_clause_key(value) not in nonrequired_keys],
+        "employment_constraints": [value for value in _text_fact_list(enriched.get("employment_constraints")) if _fallback_clause_key(value) not in nonrequired_keys],
         "mandatory_clauses": mandatory_clauses,
         "location_type_raw":    enriched.get("location_type_raw"),
         "location_type":        enriched.get("location_type"),
@@ -2641,7 +2806,22 @@ def merge_scraped_and_enriched(
         merged, config, source_description=source_description
     )
     _apply_job_semantic_snapshot(merged, merged, cfg)
+    valid_skill_aliases = {comparison_key(value) for field in ("required_skills", "preferred_skills") for value in merged[field]}
+    valid_skill_aliases.update(comparison_key(entity.get("raw_text", "")) for field in ("required_skill_entities", "preferred_skill_entities") for entity in merged[field] if isinstance(entity, Mapping))
+    merged["mapping_suggestions"] = [suggestion for suggestion in merged["mapping_suggestions"] if isinstance(suggestion, Mapping) and comparison_key(suggestion.get("alias", "")) in valid_skill_aliases]
+    merged["enrichment_diagnostics"] = _enrichment_coverage_diagnostics(source_description, mandatory_clauses)
     return merged
+
+
+_REQUIREMENT_HEADING_RE = re.compile(r"(?:^|\n)\s*(?:dein profil|ihr profil|deine qualifikationen|qualifikationen|anforderungen|das bringst du mit|das bringen sie mit|was du mitbringst|requirements|qualifications|your profile|what you bring)\s*[:\n]", re.I)
+
+
+def _enrichment_coverage_diagnostics(description: str, clauses: list[dict[str, Any]]) -> list[str]:
+    if not description or any(clause.get("required") is True for clause in clauses):
+        return []
+    if _REQUIREMENT_HEADING_RE.search(description):
+        return ["coverage_warning:requirement_section_without_mandatory_clauses"]
+    return ["coverage_warning:no_mandatory_clauses_extracted"] if len(description) >= 300 else []
 
 
 def _parse_json_field(raw_value: Any) -> Any:
@@ -3002,9 +3182,10 @@ def _enrich_result_to_row(
                 retryable=True,
             )
         )
-    merged = merge_scraped_and_enriched(job, parsed, config)
+    actual_model = getattr(result.provenance, "model", "")
+    merged = merge_scraped_and_enriched(job, {**parsed, **({"enrichment_model": actual_model} if actual_model else {})}, config)
     if diagnostics:
-        merged["enrichment_diagnostics"] = diagnostics
+        merged["enrichment_diagnostics"] = [*(merged.get("enrichment_diagnostics") or []), *diagnostics]
     if _is_semantically_blank_enrichment_row(merged):
         raise EnrichRuntimeError(
             LlmRuntimeFailure(
@@ -3466,6 +3647,8 @@ def _map_to_run_structured_jobs_row(
     # The local run payload can retain source attribution without changing the table schema.
     if isinstance(row.get("company_name_attribution"), dict):
         mapped["company_name_attribution"] = dict(row["company_name_attribution"])
+    if row.get("enrichment_diagnostics"):
+        mapped["enrichment_diagnostics"] = list(row["enrichment_diagnostics"])
     return mapped
 
 

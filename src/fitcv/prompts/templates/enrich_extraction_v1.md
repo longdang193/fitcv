@@ -53,6 +53,13 @@ FIELD DEFINITIONS:
   record and quote each alternative or conjunct in a separate child record. Use
   unique occurrence IDs and link the children from the parent. Do not copy those
   grouped children into the flat required lists. Omit the operator and child IDs on leaves.
+  Before returning, review every explicit applicant requirement line, including
+  introductory education/student/thesis restrictions and logistics. Never emit a
+  required clause for solely advantageous, desired, ideal, or explicitly
+  not-required facts. A requirement of at least one named tool is an OR graph;
+  do not duplicate its children as optional skills. Preserve the shortest exact
+  source phrase, including shared language qualifiers in full. An empty clause
+  list means no source-stated mandatory requirements, not an incomplete review.
 
 Return ONLY a valid JSON object matching this schema. No markdown, no explanation.
 Every schema key must be present in the response.
