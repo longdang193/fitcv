@@ -80,6 +80,7 @@ from fitcv.semantic_snapshot import (
     build_semantic_snapshot,
     compile_semantic_policy,
     project_canonical,
+    runtime_semantic_map,
 )
 
 logger = logging.getLogger(__name__)
@@ -124,7 +125,7 @@ def _build_normalization_policy(config: dict | None) -> NormalizationPolicy:
         semantic_policy = compile_semantic_policy(cfg)
     maps = semantic_policy.get("maps")
     semantic_maps = maps if isinstance(maps, dict) else {}
-    skill_synonyms = semantic_maps.get("skill")
+    skill_synonyms = runtime_semantic_map(semantic_policy, "skill")
     domain_alias_map = semantic_maps.get("domain")
     role_family_alias_map = semantic_maps.get("role_family")
     role_taxonomy = cfg.get("role_taxonomy")

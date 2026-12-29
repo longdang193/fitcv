@@ -64,7 +64,7 @@ def test_compile_semantic_policy_flattens_chains_and_rejects_cycles_and_collisio
 
     assert policy["schema_version"] == "semantic_policy_v2"
     assert policy["resolver_contract_version"] == "semantic_resolver_v2"
-    assert {key: policy["maps"]["skill"][key] for key in ("a", "b")} == {"a": "c", "b": "c"}
+    assert policy["maps"]["skill"] == {"a": "c", "b": "c"}
     assert project_canonical(snapshot, "must_have_skills") == ["c"]
     with pytest.raises(ValueError, match="cycle"):
         compile_semantic_policy(_config(skill_synonyms={"a": "b", "b": "a"}))
@@ -277,7 +277,9 @@ def test_runtime_semantic_consumers_do_not_read_raw_maps_or_duplicate_variants()
 
 def test_exact_skill_defaults_and_explicit_policy_precedence():
     policy = compile_semantic_policy({})
-    aliases = policy["maps"]["skill"]
+    from fitcv.semantic_snapshot import runtime_semantic_map
+    assert policy["maps"]["skill"] == {}
+    aliases = runtime_semantic_map(policy, "skill")
     assert aliases["excel"] == "microsoft excel"
     assert aliases["ms excel"] == "microsoft excel"
     assert aliases["ms-office (excel)"] == "microsoft excel"
@@ -287,9 +289,11 @@ def test_exact_skill_defaults_and_explicit_policy_precedence():
     assert "office" not in aliases and "word" not in aliases and "data science" not in aliases
     assert "excel or powerpoint" not in aliases and "data engineering" not in aliases
     configured = compile_semantic_policy({"skill_synonyms": {"EXCEL": "spreadsheet tool", "Microsoft PowerPoint": "powerpoint"}})
-    assert configured["maps"]["skill"]["excel"] == "spreadsheet tool"
-    assert configured["maps"]["skill"]["microsoft powerpoint"] == "powerpoint"
-    assert configured["maps"]["skill"].get("powerpoint", "powerpoint") == "powerpoint"
+    assert configured["maps"]["skill"] == {"excel": "spreadsheet tool", "microsoft powerpoint": "powerpoint"}
+    effective = runtime_semantic_map(configured, "skill")
+    assert effective["excel"] == "spreadsheet tool"
+    assert effective["microsoft powerpoint"] == "powerpoint"
+    assert effective.get("powerpoint", "powerpoint") == "powerpoint"
     assert configured["policy_fingerprint"] != policy["policy_fingerprint"]
 
 

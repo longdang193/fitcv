@@ -55,6 +55,7 @@ from fitcv.semantic_snapshot import (
     build_semantic_snapshot,
     compile_semantic_policy,
     project_alias_equivalence,
+    runtime_semantic_map,
 )
 from fitcv.contracts import (
     ANALYSIS_CHANNEL_IDS,
@@ -2354,8 +2355,7 @@ def _semantic_skill_alias_index(
 ) -> tuple[dict[str, Any], dict[str, list[str]]] | None:
     if not isinstance(semantic_policy, dict):
         return None
-    maps = semantic_policy.get("maps")
-    skill_map = maps.get("skill") if isinstance(maps, dict) else None
+    skill_map = runtime_semantic_map(semantic_policy, "skill")
     if not isinstance(skill_map, dict):
         return None
     aliases_by_canonical: dict[str, list[str]] = {}

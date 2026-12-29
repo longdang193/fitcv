@@ -1759,7 +1759,7 @@ def _shortlist_fallback_context(
     profile: Mapping[str, Any], terms: Iterable[str], config: Mapping[str, Any],
 ) -> dict[str, Any]:
     from fitcv.candidate import infer_role_family
-    from fitcv.semantic_snapshot import compile_semantic_policy, resolve_semantic_value
+    from fitcv.semantic_snapshot import compile_semantic_policy, resolve_semantic_value, runtime_semantic_map
 
     policy = config.get("semantic_policy")
     if not isinstance(policy, Mapping):
@@ -1788,7 +1788,7 @@ def _shortlist_fallback_context(
     }
     concrete_terms = {str(value).strip().casefold() for value in terms if str(value).strip()}
     supported = {resolve_semantic_value(value, "skill", policy) for value in concrete_terms}
-    aliases = dict((policy.get("maps") or {}).get("skill") or {})
+    aliases = dict(runtime_semantic_map(policy, "skill"))
     bilingual = {alias: resolve_semantic_value(skill, "skill", policy)
                  for alias, skill in _FALLBACK_SKILL_ALIASES.items()
                  if resolve_semantic_value(skill, "skill", policy) in supported}

@@ -100,6 +100,10 @@ def semantic_policy_content_fingerprint(policy: Mapping[str, Any]) -> str:
         key: policy.get(key)
         for key in ("schema_version", "resolver_contract_version", "maps")
     }
+    # Keep historical policy fingerprints stable; new runtime policy records
+    # include the separately derived effective built-ins in their fingerprint.
+    if "runtime_skill_map" in policy:
+        payload["runtime_skill_map"] = policy["runtime_skill_map"]
     # The resolver consumes explicit alias values as-is, so preserve case here.
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
@@ -137,7 +141,7 @@ def _compile_skill_map(configured: object) -> dict[str, str]:
 
 def compile_semantic_policy(config: Mapping[str, object]) -> dict[str, Any]:
     maps = {
-        "skill": _compile_skill_map(config.get("skill_synonyms")),
+        "skill": _compile_map(config.get("skill_synonyms"), "skill"),
         "domain": _compile_map(config.get("domain_alias_map"), "domain"),
         "role_family": _compile_map(config.get("role_family_alias_map"), "role_family"),
     }
@@ -145,6 +149,10 @@ def compile_semantic_policy(config: Mapping[str, object]) -> dict[str, Any]:
         "schema_version": SEMANTIC_POLICY_SCHEMA_VERSION,
         "resolver_contract_version": SEMANTIC_RESOLVER_CONTRACT_VERSION,
         "maps": maps,
+        # The editor and approval workflow read only explicit policy maps.
+        # Runtime resolution may use vetted defaults without persisting them as
+        # user approvals or exposing them as existing explicit mappings.
+        "runtime_skill_map": _compile_skill_map(maps["skill"]),
     }
     return {**payload, "policy_fingerprint": semantic_policy_content_fingerprint(payload)}
 
@@ -164,10 +172,17 @@ def _normalized_list(values: object, taxonomy: str) -> list[str] | None:
     return sorted({normalized for value in values if (normalized := _normalize(value, taxonomy))})
 
 
+def runtime_semantic_map(policy: Mapping[str, Any], taxonomy: str) -> Mapping[str, str]:
+    if taxonomy == "skill" and isinstance(policy.get("runtime_skill_map"), Mapping):
+        return policy["runtime_skill_map"]
+    maps = policy.get("maps")
+    mapped = maps.get(taxonomy) if isinstance(maps, Mapping) else None
+    return mapped if isinstance(mapped, Mapping) else {}
+
+
 def _resolve_value(value: str, taxonomy: str, policy: Mapping[str, Any]) -> str:
     _resolver_contract_version(policy)
-    maps = policy.get("maps")
-    taxonomy_map = maps.get(taxonomy) if isinstance(maps, Mapping) else None
+    taxonomy_map = runtime_semantic_map(policy, taxonomy)
     return str(taxonomy_map.get(value, value)) if isinstance(taxonomy_map, Mapping) else value
 
 def resolve_semantic_value(value: object, taxonomy: str, policy: Mapping[str, Any]) -> str:
@@ -273,8 +288,7 @@ def project_alias_equivalence(
     subject_kind = snapshot.get("subject_kind")
     contracts = _FIELD_CONTRACTS.get(subject_kind) if subject_kind in _FIELD_CONTRACTS else None
     taxonomy = contracts.get(field, ("", ""))[0] if contracts else ""
-    maps = policy.get("maps")
-    taxonomy_map = maps.get(taxonomy) if isinstance(maps, Mapping) else {}
+    taxonomy_map = runtime_semantic_map(policy, taxonomy)
     result: dict[str, list[str]] = {}
     for value in canonical_values:
         aliases = {str(value)}

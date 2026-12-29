@@ -31,7 +31,7 @@ from fitcv.fit_factors import (
     compile_fit_factor_evaluator,
 )
 from fitcv.normalize import parse_applications_count, parse_applications_count_lower_bound
-from fitcv.semantic_snapshot import compile_semantic_policy, resolve_semantic_value
+from fitcv.semantic_snapshot import compile_semantic_policy, resolve_semantic_value, runtime_semantic_map
 from fitcv.screening_prerequisites import assess_objective_prerequisites
 
 
@@ -365,8 +365,7 @@ def get_skill_synonyms(config: dict[str, Any] | None) -> dict[str, str]:
     policy = (config or {}).get("semantic_policy")
     if not isinstance(policy, dict):
         policy = compile_semantic_policy(config or {"skill_synonyms": _FALLBACK_SKILL_SYNONYMS})
-    maps = policy.get("maps")
-    skill_map = maps.get("skill") if isinstance(maps, dict) else None
+    skill_map = runtime_semantic_map(policy, "skill")
     return dict(skill_map) if isinstance(skill_map, dict) else dict(_FALLBACK_SKILL_SYNONYMS)
 
 def _get_preferred_domains(prefs: dict[str, Any]) -> list[str]:
