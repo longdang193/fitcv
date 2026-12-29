@@ -1689,6 +1689,9 @@ def _execute_single_job_stage7(
         )
         if application_requirements:
             final_cv_evidence["application_requirements"] = application_requirements
+        retained_attempt = generation.get("last_attempt_failure")
+        if isinstance(retained_attempt, dict):
+            final_cv_evidence["last_attempt_failure"] = retained_attempt
         if effective_manual_selection is not None:
             final_cv_evidence["manual_selection"] = {
                 **effective_manual_selection,
@@ -1815,10 +1818,11 @@ def _execute_single_job_stage7(
                 run_id=run_id,
                 event_id=str(uuid.uuid4()),
                 stage=succeeded_stage if generation_succeeded else failed_stage,
-                level="info" if generation_succeeded else "error",
+                level="warning" if isinstance(retained_attempt, dict) else "info" if generation_succeeded else "error",
                 message=(
-                    succeeded_message
-                    if generation_succeeded
+                    "Previous CV retained after regeneration failed."
+                    if isinstance(retained_attempt, dict)
+                    else succeeded_message if generation_succeeded
                     else f"{failed_message_prefix}: {generation_status}"
                 ),
                 created_at=datetime.datetime.now(datetime.timezone.utc),
@@ -1833,6 +1837,7 @@ def _execute_single_job_stage7(
                         "generation_status": terminal.get("generation_status"),
                         "content_checksum": terminal.get("content_checksum"),
                         "review_state": review_state,
+                        **({"last_attempt_failure": retained_attempt} if isinstance(retained_attempt, dict) else {}),
                         **(
                             {
                                 "error_code": (

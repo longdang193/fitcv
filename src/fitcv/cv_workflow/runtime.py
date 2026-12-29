@@ -948,6 +948,7 @@ def run_cv_workflow(
                 **manifest,
                 "cv_markdown": markdown,
                 "llm_runtime_observations": runtime_observations,
+                "prior_artifact_retained": True,
                 "reused": False,
             }
         pdf_status = "not_started"

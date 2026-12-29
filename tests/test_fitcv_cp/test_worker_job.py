@@ -7026,6 +7026,28 @@ def test_execute_manual_cv_generation_unranked_preserves_artifacts_and_handles_p
         assert sqlite_store.get_cv_download("cv-unranked-pdfpersistfail")["content"].decode("utf-8") == v3["cv_markdown"]
         assert len(versions_after_pdf_persistence_failure) == 3
 
+        def _fake_failed_regeneration(**kwargs):
+            return {**_fake_workflow_success(**kwargs), "prior_artifact_retained": True,
+                    "last_attempt_error_code": "proof_packet_too_large",
+                    "last_attempt_error_facts": {"prompt_id": "cv_workflow.compose.v3", "prompt_bytes": 700000, "limit_bytes": 655360}}
+
+        with patch("fitcv.pipeline.retrieve_evidence_bundle", side_effect=RuntimeError("retrieval unavailable")), \
+             patch("fitcv.pipeline.run_cv_workflow", side_effect=_fake_failed_regeneration):
+            execute_manual_cv_generation(
+                run_id="run-worker-unranked", run_job_id="rj-unranked-1", job_url=unranked_snapshot["job_url"],
+                reason="Regeneration guard test", actor="operator", cv_version_id="cv-unranked-retained",
+                idempotency_key="idem-unranked-retained", action_id="act-unranked-retained",
+            )
+        versions_retained = sqlite_store.list_cv_versions("rj-unranked-1")
+        retained = next(v for v in versions_retained if v["version_id"] == "cv-unranked-retained")
+        assert retained["generation_status"] == "generated"
+        assert retained["cv_generation_reuse_status"] == "retained_prior_artifact"
+        assert retained["cv_markdown"] == v3["cv_markdown"]
+        assert retained["quality_warnings"]["last_attempt_failure"]["facts"]["prompt_bytes"] == 700000
+        projected_job = sqlite_store.get_run_job("run-worker-unranked", "rj-unranked-1")
+        assert projected_job["latest_cv_attempt_status"] == "generation_failed"
+        assert projected_job["last_attempt_error"] == "proof_packet_too_large"
+        assert projected_job["capabilities"]["download_md"] is True
         assert len(sqlite_store.list_cv_versions("rj-top-1")) == 1
         run_after = sqlite_store.get_run("run-worker-unranked")
         assert json.loads(run_after.results_export_json) == export_payload

@@ -16523,6 +16523,7 @@ def _cv_projection(
             "revision_count",
             "revision_budget",
             "manual_selection",
+            "last_attempt_failure",
         ):
             if raw_quality_warnings.get(field) is not None:
                 quality_warnings[field] = raw_quality_warnings[field]
@@ -16681,6 +16682,12 @@ def _cv_publication_state_from_rows(
     termination_context = selected_quality.get("termination_context")
     termination_reason = selected_quality.get("termination_reason")
     latest_attempt_error = None
+    latest_attempt_status = latest_status
+    if rows and selected_version_id == str(rows[0]["version_id"]):
+        retained_attempt = selected_quality.get("last_attempt_failure")
+        if isinstance(retained_attempt, dict) and retained_attempt.get("status") == "generation_failed":
+            latest_attempt_status = "generation_failed"
+            latest_attempt_error = str(retained_attempt.get("code") or "later_attempt_failed_preserved_previous")
     if (
         selected_version_id
         and rows
@@ -16710,7 +16717,7 @@ def _cv_publication_state_from_rows(
     return {
         "current_cv_version_id": selected_version_id,
         "latest_cv_generation_status": latest_status,
-        "latest_cv_attempt_status": latest_status,
+        "latest_cv_attempt_status": latest_attempt_status,
         "content_quality": {
             "generated": "validated",
             "pdf_failed": "validated",
@@ -18229,6 +18236,7 @@ def attach_cv_pdf_retry(
                 "verdict",
                 "revision_count",
                 "revision_budget",
+                "last_attempt_failure",
             ):
                 if quality.get(field) is not None:
                     evidence[field] = quality[field]
