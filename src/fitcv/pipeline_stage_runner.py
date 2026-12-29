@@ -1097,9 +1097,12 @@ def _execute_requirement_aware_shortlist_stage(
             # Read raw layout from that same input, never another posting.
             raw_descriptions_by_url.setdefault(url, description)
     ai_capacity = (config.get("pipeline") or {}).get("ai_score_top_n")
+    from fitcv.verified_posting_identity import provisional_posting_conflicts
+
     decision = select_requirement_aware_jobs(
         rows,
         raw_descriptions_by_url=raw_descriptions_by_url,
+        posting_conflicts=provisional_posting_conflicts(list(state.get("normalized") or [])),
         reassess_fn=reassess_fn,
         raise_if_cancelled=raise_if_cancelled,
         max_attempts=max_attempts,

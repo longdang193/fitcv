@@ -199,22 +199,31 @@ def _exact_copy_body(job: Mapping[str, Any]) -> str:
     return hashlib.sha256(body.encode("utf-8")).hexdigest() if len(_SPACE.sub("", body)) >= 300 else ""
 
 
-def _compatible_material_metadata(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
-    # Probable copies lack a shared requisition ID. Explicit differences in
-    # employment or remuneration must therefore keep them separate. Missing
-    # optional metadata is not, by itself, a conflicting observation.
-    for fields in (
-        ("contract_type", "contractType"),
-        ("experience_level", "experienceLevel"),
-        ("employment_type", "employmentType"),
-        ("job_type", "jobType"),
-        ("salary",),
-    ):
+_MATERIAL_METADATA_FIELDS = (
+    ("contract_type", "contractType"),
+    ("experience_level", "experienceLevel"),
+    ("employment_type", "employmentType"),
+    ("job_type", "jobType"),
+    ("salary",),
+)
+
+
+def _material_metadata_conflicts(left: Mapping[str, Any], right: Mapping[str, Any]) -> list[dict[str, Any]]:
+    conflicts = []
+    for fields in _MATERIAL_METADATA_FIELDS:
         a = {_key(left.get(field)) for field in fields} - {""}
         b = {_key(right.get(field)) for field in fields} - {""}
         if a and b and len(a | b) > 1:
-            return False
-    return True
+            conflicts.append({"field": fields[0], "observations": [
+                {"job_url": job.get("job_url"), "values": sorted({_text(job.get(field)) for field in fields} - {""})}
+                for job in (left, right)
+            ]})
+    return conflicts
+
+
+def _compatible_material_metadata(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
+    # Missing optional metadata is not itself a conflicting observation.
+    return not _material_metadata_conflicts(left, right)
 
 
 def _company_legal_name(job: Mapping[str, Any]) -> str:
@@ -242,7 +251,7 @@ def _direct_posting_target(job: Mapping[str, Any]) -> str | None:
     return None
 
 
-def _exact_copy_pair(left: Mapping[str, Any], right: Mapping[str, Any]) -> str | None:
+def _exact_copy_target(left: Mapping[str, Any], right: Mapping[str, Any]) -> str | None:
     # One direct posting and one provider-only mirror; never turn two known
     # different requisitions into one just because their descriptions match.
     if {_key(left.get("source_provider")), _key(right.get("source_provider"))} != {"linkedin", "indeed"}:
@@ -251,8 +260,6 @@ def _exact_copy_pair(left: Mapping[str, Any], right: Mapping[str, Any]) -> str |
         return None
     if not _exact_copy_locality(left, right) or not _compatible_mode(left, right):
         return None
-    if not _compatible_material_metadata(left, right):
-        return None
     a, b = _direct_posting_target(left), _direct_posting_target(right)
     if bool(a) == bool(b):
         return None
@@ -260,6 +267,51 @@ def _exact_copy_pair(left: Mapping[str, Any], right: Mapping[str, Any]) -> str |
     if _text(missing.get("apply_url")) and posting_target(missing.get("apply_url")) != posting_target(missing.get("job_url")):
         return None
     return a or b
+
+
+def _exact_copy_pair(left: Mapping[str, Any], right: Mapping[str, Any]) -> str | None:
+    if not _compatible_material_metadata(left, right):
+        return None
+    return _exact_copy_target(left, right)
+
+
+def provisional_posting_conflicts(jobs: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """One-to-one probable copies with conflicting source metadata.
+
+    Do not merge records, decide which observation is true, or change screening.
+    Existing exact-copy identity predicates are reused for one shortlist slot.
+    """
+    buckets: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
+    for job in jobs:
+        key = (_company_legal_name(job), _key(job.get("title") or job.get("job_title")), _exact_copy_body(job))
+        if all(key):
+            buckets[key].append(job)
+    by_url = {}
+    for pair in buckets.values():
+        if len(pair) != 2:
+            continue
+        left, right = sorted(pair, key=lambda row: str(row.get("job_url") or ""))
+        urls = [str(row.get("job_url") or "") for row in (left, right)]
+        if not all(urls) or urls[0] == urls[1]:
+            continue
+        target = _exact_copy_target(left, right)
+        if not target:
+            continue
+        conflicts = _material_metadata_conflicts(left, right)
+        if not conflicts:
+            continue
+        direct = left if _direct_posting_target(left) else right
+        group_id = hashlib.sha256("\0".join([target, *urls]).encode("utf-8")).hexdigest()[:20]
+        summary = {
+            "group_id": f"probable-conflict:{group_id}",
+            "status": "possible_duplicate_conflicting_metadata",
+            "source_job_urls": urls,
+            "direct_posting_url": direct.get("apply_url"),
+            "conflicting_fields": conflicts,
+        }
+        for url in urls:
+            by_url[url] = summary
+    return by_url
 
 
 def _source_record(job: Mapping[str, Any]) -> Mapping[str, Any]:

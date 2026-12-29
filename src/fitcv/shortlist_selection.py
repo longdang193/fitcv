@@ -26,7 +26,7 @@ from fitcv.shortlist_non_core import (
 COVERAGE_STATES = frozenset({"S", "P", "E", "U"})
 ADMISSION_CAPACITY = 50
 DEFAULT_MAX_ASSESSMENT_ATTEMPTS = 2
-SHORTLIST_POLICY_VERSION = "shortlist_policy_v5"
+SHORTLIST_POLICY_VERSION = "shortlist_policy_v6"
 SUPPORT_TIER_LABELS = {
     0: "positive_support",
     1: "unresolved",
@@ -2160,6 +2160,7 @@ def select_requirement_aware_jobs(
     candidate_profile: Mapping[str, Any] | None = None,
     fallback_config: Mapping[str, Any] | None = None,
     raw_descriptions_by_url: Mapping[str, str] | None = None,
+    posting_conflicts: Mapping[str, Mapping[str, Any]] | None = None,
     reassess_fn: Callable[[dict[str, Any], list[dict[str, Any]], int], Any] | None = None,
     max_attempts: int = DEFAULT_MAX_ASSESSMENT_ATTEMPTS,
     raise_if_cancelled: Callable[[], None] | None = None,
@@ -2237,9 +2238,29 @@ def select_requirement_aware_jobs(
 
     ordered_eligible = sorted(with_front, key=lambda row: (*row.pop("_admission_order"), *_sort_key(row)))
     effective_ai_capacity = max(0, min(capacity, capacity if ai_capacity is None else ai_capacity))
-    rescued = None if use_fallback else _reserve_uncertain_slot(ordered_eligible, effective_ai_capacity)
-    admitted = ordered_eligible[:capacity]
+    # Both sources remain evaluated; only one member of a corroborated
+    # conflict group can occupy a shortlist slot. The highest-ranked eligible
+    # member represents the group, not a resolution of the metadata conflict.
+    representatives: dict[str, str] = {}
+    quota_candidates, deferred = [], []
+    for prior_rank, row in enumerate(ordered_eligible, start=1):
+        url = str(row.get("job_url") or "")
+        conflict = (posting_conflicts or {}).get(url)
+        group_id = str((conflict or {}).get("group_id") or "")
+        if not group_id:
+            quota_candidates.append(row)
+            continue
+        representative = representatives.setdefault(group_id, url)
+        row["coverage"] = {**(row.get("coverage") or {}), "provisional_posting_conflict": {
+            **conflict, "representative_job_url": representative,
+            "quota_deferred": representative != url, "pre_quota_rank": prior_rank,
+        }}
+        (deferred if representative != url else quota_candidates).append(row)
+    rescued = None if use_fallback else _reserve_uncertain_slot(quota_candidates, effective_ai_capacity)
+    admitted = quota_candidates[:capacity]
+    ordered_eligible = [*quota_candidates, *deferred]
     admitted_ids = {id(row) for row in admitted}
+    deferred_ids = {id(row) for row in deferred}
     for rank, row in enumerate(ordered_eligible, start=1):
         row["admission_rank"] = rank
         row["admitted"] = id(row) in admitted_ids
@@ -2247,7 +2268,9 @@ def select_requirement_aware_jobs(
             "uncertain_raw_profile_match_reserve" if row is rescued else
             ("within_degraded_relevance_cutoff" if use_fallback else "within_core_coverage_cutoff") if row["admitted"] else None
         )
-        row["exclusion_reason"] = None if row["admitted"] else "capacity_exceeded"
+        row["exclusion_reason"] = (None if row["admitted"] else
+                                   "provisional_posting_conflict" if id(row) in deferred_ids else
+                                   "capacity_exceeded")
 
     hard_excluded_rows.sort(key=lambda row: str(row.get("canonical_job_identity") or row.get("job_url") or ""))
     for row in hard_excluded_rows:
