@@ -11,6 +11,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from fitcv.cv_workflow.checks import check_markdown, check_template_markdown
+from fitcv.cv_workflow.proof_packet import MAX_CV_PROMPT_BYTES, compact_cv_profile, compact_json, cv_prompt_proof_packet
 from fitcv.cv_workflow.graph import (
     DEFAULT_MAX_ROUNDS,
     CvCompositionRejected,
@@ -131,6 +132,10 @@ def _prompt_values(
         state_sections if isinstance(state_sections, list)
         else resolve_effective_cv_section_names(config, candidate_profile)
     )
+    evidence, selection_summary, requirement_context = cv_prompt_proof_packet(
+        state.get("selected_evidence", []), state.get("evidence_selection_summary", {}),
+        state.get("requirement_context", {}),
+    )
     values = {
         "title": state.get("job_title", ""),
         "description": state.get("job_description", ""),
@@ -145,9 +150,9 @@ def _prompt_values(
         "corrections": state.get("corrections", []),
         "revision_count": state.get("revision_count", 0),
         "required_sections": required_sections,
-        "selected_evidence": json.dumps(state.get("selected_evidence", []), ensure_ascii=False, indent=2, default=str),
-        "evidence_selection_summary": json.dumps(state.get("evidence_selection_summary", {}), ensure_ascii=False, indent=2, default=str),
-        "requirement_context": json.dumps(state.get("requirement_context", {}), ensure_ascii=False, indent=2, default=str),
+        "selected_evidence": compact_json(evidence),
+        "evidence_selection_summary": compact_json(selection_summary),
+        "requirement_context": compact_json(requirement_context),
         "job_source_url": state.get("job_source_url", ""),
         "job_source_label": state.get("job_source_label", ""),
     }
@@ -187,9 +192,7 @@ def _invoke_agent(
         values["cv_content_schema"] = _CV_SOURCE_SELECTION_SCHEMA
         profile = {key: value for key, value in values["candidate_profile"].items() if key not in _FIXED_PROFILE_KEYS}
         source_catalog = source_catalog if source_catalog is not None else CvSourceCatalog(profile, config)
-        values["candidate_profile"] = json.dumps(
-            source_catalog.prompt_profile(profile), ensure_ascii=False, default=str, separators=(",", ":"),
-        )
+        values["candidate_profile"] = compact_json(compact_cv_profile(source_catalog.prompt_profile(profile)))
         values["section_policy"] = json.dumps(source_catalog.section_policy())
         # Keep the draft body even when Summary is disabled; never echo contact
         # details or either form of the independently rendered languages block.
@@ -203,6 +206,7 @@ def _invoke_agent(
         if prompt_id == _STRUCTURED_VALIDATOR_PROMPT:
             profile = values["candidate_profile"]
             source_catalog = source_catalog if source_catalog is not None else CvSourceCatalog(profile, config)
+            values["candidate_profile"] = compact_json(compact_cv_profile(profile))
             values["section_policy"] = json.dumps({
                 **source_catalog.section_policy(),
                 "rendered_language_labels": source_catalog.rendered_language_labels(profile),
@@ -211,6 +215,8 @@ def _invoke_agent(
     else:
         instructions = "Return only the requested Markdown artifact."
     rendered = render_prompt(prompt_id, values)
+    if len(rendered.text.encode("utf-8")) > MAX_CV_PROMPT_BYTES:
+        raise CvWorkflowTechnicalError(f"{prompt_id}:proof_packet_too_large")
     request = LlmTaskRequest(
         routing_part="cv_generation_structured_write",
         prompt=rendered.text,
@@ -608,7 +614,7 @@ def cv_workflow_contract_fingerprints(config: dict[str, Any]) -> dict[str, str]:
         name: hashlib.sha256((prompt_dir / filename).read_bytes()).hexdigest()
         for name, filename in _cv_prompt_resource_files(config).items()
     })
-    prompt_hashes["verification_contract"] = "cv_workflow_verification_v2"
+    prompt_hashes["verification_contract"] = "cv_workflow_verification_v3_compact_proof"
     return prompt_hashes
 
 
@@ -785,7 +791,16 @@ def run_cv_workflow(
                      or manifest.get("validated_cv_sha256") == manifest.get("cv_sha256"))
                 and manifest.get("job_review_sha256") == hashlib.sha256(job_review.encode("utf-8")).hexdigest()
             )
-            if manifest.get("input_fingerprint") == fingerprint and integrity_ok:
+            retry_technical_validation = (
+                manifest.get("outcome") == "not_validated"
+                and manifest.get("termination_reason") == "validator_technical_failure"
+                and manifest.get("pdf_status") != "pending"
+                and bool(manifest.get("error"))
+            )
+            # A completed technical failure is retryable on the next explicit
+            # workflow invocation, from the independently checksum-verified
+            # composer checkpoint. A pending render still resumes rendering.
+            if manifest.get("input_fingerprint") == fingerprint and integrity_ok and not retry_technical_validation:
                 if manifest.get("outcome") in {"accepted", "review_required", "not_validated"}:
                     render = dict(manifest.get("render_acceptance") or {})
                     if manifest.get("pdf_status") == "accepted" and pdf_proof_valid(
@@ -967,6 +982,7 @@ def run_cv_workflow(
             "input_fingerprint": fingerprint,
             "attempt_id": attempt_id,
             "cv_sha256": checksum,
+            "job_review_sha256": hashlib.sha256(job_review.encode("utf-8")).hexdigest() if job_review else "",
             **({"validated_cv_sha256": checksum} if checksum and retained_outcome == "accepted" else {}),
             "llm_runtime_observations": runtime_observations,
             "revision_count": int((latest_stages.get("composer") or {}).get("revision_count") or 0),

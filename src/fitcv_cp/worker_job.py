@@ -4393,6 +4393,9 @@ def execute_pipeline_run(
                     pending_review_required += 1
                     if not str(record.get("job_url") or "").strip():
                         pending_review_required_missing_job_url += 1
+                summary["technical_validation_pending"] = sum(
+                    1 for record in cv_debug_records if record.get("status") == "not_validated"
+                )
                 summary["review_required_total"] = int(sum(review_reason_counts.values()))
                 summary["review_required_auto_accepted"] = int(auto_accepted_count)
                 summary["review_required_remaining"] = int(pending_review_required)
@@ -4557,6 +4560,7 @@ def execute_pipeline_run(
                             payload_json=json.dumps(
                                 {
                                     "review_required_total": int(sum(review_reason_counts.values())),
+                                    "technical_validation_pending": summary["technical_validation_pending"],
                                     "auto_accepted": int(auto_accepted_count),
                                     "remaining": int(pending_review_required),
                                     "remaining_missing_job_url": int(pending_review_required_missing_job_url),

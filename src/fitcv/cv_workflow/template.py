@@ -310,7 +310,15 @@ class CvSourceCatalog:
         return {section: self.minimum(section) for section in self.records}
 
     def section_policy(self) -> dict[str, Any]:
-        return {"record_minimums": self.selection_minimums(), "disabled_sections": sorted(self.disabled)}
+        return {
+            "record_minimums": self.selection_minimums(),
+            "disabled_sections": sorted(self.disabled),
+            "certificate_allowed_focus_topics": [
+                {"certificate": self.title("certificates", record),
+                 "allowed_topics": _record_topics(record, certificate=True)}
+                for record in self.records["certificates"].values()
+            ],
+        }
 
     def rendered_language_labels(self, profile: Mapping[str, Any]) -> list[str]:
         """Return the exact policy-owned labels rendered into the language block."""

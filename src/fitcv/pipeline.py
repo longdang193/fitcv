@@ -8234,6 +8234,8 @@ def run_pipeline(
                     "acceptance_review_failure": {
                         "accepted": generation_quality.get("accepted"),
                         "review_required": generation_quality.get("review_required"),
+                        "not_validated": generation_quality.get("not_validated"),
+                        "not_validated_rate": generation_quality.get("not_validated_rate"),
                         "validation_failed": generation_quality.get("validation_failed"),
                         "generation_failed": generation_quality.get("generation_failed"),
                         "persistence_failed": generation_quality.get("persistence_failed"),
@@ -8245,6 +8247,13 @@ def run_pipeline(
                             + int(generation_quality.get("persistence_failed") or 0),
                             int(generation_quality.get("total_attempted") or 0),
                         ),
+                    },
+                    "artifact_outcomes": {
+                        "drafts_generated": summary["cvs_generated"],
+                        "pdfs_rendered": sum(1 for record in cv_generation_debug_records
+                            if record.get("pdf_status") in {"accepted", "generated"}),
+                        "pdfs_failed": sum(1 for record in cv_generation_debug_records
+                            if record.get("pdf_status") == "failed"),
                     },
                     "retry_counts": {
                         "total_retry_count": total_retry_count,
@@ -8276,6 +8285,7 @@ def run_pipeline(
                     f"attempted={generation_quality.get('total_attempted')}, "
                     f"accepted={generation_quality.get('accepted')}, "
                     f"review_required={generation_quality.get('review_required')}, "
+                    f"not_validated={generation_quality.get('not_validated')}, "
                     f"failed={int(generation_quality.get('validation_failed') or 0) + int(generation_quality.get('generation_failed') or 0) + int(generation_quality.get('persistence_failed') or 0)}, "
                     f"retries={total_retry_count}"
                 ),

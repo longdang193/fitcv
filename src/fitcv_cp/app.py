@@ -2454,11 +2454,29 @@ def _build_hitl_review_queue(run: PipelineRun) -> dict[str, Any]:
         )
     queue_items.sort(key=lambda item: (not item["pending"], item["job_title"].lower(), item["job_url"]))
     pending_count = sum(1 for item in queue_items if item["pending"])
+    verified_accepted_versions = {
+        str(event.get("artifact_id"))
+        for event in (payload.get("accepted_artifact_events") or [])
+        if isinstance(event, dict) and event.get("artifact_id")
+        and event.get("render_proof_status") == "verified"
+        and event.get("artifact_pdf_sha256") and event.get("artifact_pdf_byte_length")
+        and event.get("page_fit_status") == "pass"
+        and persisted_cv_version_ids.get(str(event.get("job_url") or "")) == event.get("artifact_id")
+    }
     return {
         "queue_items": queue_items,
         "pending_count": pending_count,
         "total_review_required": len(queue_items),
         "actions_count": len(actions),
+        "accepted_cv_total": len(verified_accepted_versions),
+        # Do not expose an unverifiable draft to human content-approval actions.
+        "technical_validation_pending": [
+            {"run_job_id": record.get("run_job_id"), "job_url": record.get("job_url"),
+             "job_title": record.get("job_title"), "cv_version_id": record.get("cv_version_id"),
+             "termination_reason": record.get("termination_reason"),
+             "retry_required": True}
+            for record in records if isinstance(record, dict) and record.get("status") == "not_validated"
+        ],
     }
 
 
@@ -2474,7 +2492,8 @@ def _build_hitl_closure_summary(run: PipelineRun, queue: dict[str, Any] | None =
     pending_total = int(queue_payload.get("pending_count") or 0)
     review_required_total = int(queue_payload.get("total_review_required") or 0)
     all_terminal = bool(queue_items) and pending_total == 0
-    accepted_cv_total = int(run.cvs_generated or 0)
+    accepted_cv_total = int(queue_payload.get("accepted_cv_total") or 0)
+    technical_validation_pending_count = len(queue_payload.get("technical_validation_pending") or [])
     requires_no_accepted_ack = all_terminal and accepted_cv_total <= 0
     closure_mode = "incomplete"
     if all_terminal:
@@ -2487,6 +2506,7 @@ def _build_hitl_closure_summary(run: PipelineRun, queue: dict[str, Any] | None =
         "resolution_totals": resolution_totals,
         "all_terminal": all_terminal,
         "accepted_cv_total": accepted_cv_total,
+        "technical_validation_pending_count": technical_validation_pending_count,
         "requires_no_accepted_ack": requires_no_accepted_ack,
         "closure_mode": closure_mode,
     }
@@ -2664,9 +2684,11 @@ def _build_hitl_review_audit_payload(run: PipelineRun) -> dict[str, Any]:
             "closure_mode": closure_summary.get("closure_mode"),
             "resolution_totals": closure_summary.get("resolution_totals"),
             "accepted_cv_total": closure_summary.get("accepted_cv_total"),
+            "technical_validation_pending_count": closure_summary.get("technical_validation_pending_count"),
             "requires_no_accepted_ack": closure_summary.get("requires_no_accepted_ack"),
         },
         "queue_items": queue_items,
+        "technical_validation_pending": list(queue.get("technical_validation_pending") or []),
         "actions": actions,
     }
 
@@ -2827,7 +2849,7 @@ def _build_markdown_quality_summary(run: PipelineRun) -> dict[str, Any]:
             "blocking_reasons_sample": [],
         }
     records = [item for item in list(payload.get("cv_generation_debug_records") or []) if isinstance(item, dict)]
-    attempted_statuses = {"accepted", "review_required", "pdf_failed", "validation_failed", "generation_failed", "persistence_failed"}
+    attempted_statuses = {"accepted", "review_required", "not_validated", "pdf_failed", "validation_failed", "generation_failed", "persistence_failed"}
     attempted_records = [record for record in records if str(record.get("status") or "").strip() in attempted_statuses]
     review_required_records = [
         record for record in attempted_records
@@ -2899,6 +2921,19 @@ def _results_export_rows_with_hitl_audit(run: PipelineRun) -> list[dict[str, Any
         for item in list(payload.get("debug_records") or payload.get("cv_generation_debug_records") or [])
         if isinstance(item, dict) and str(item.get("job_url") or "").strip()
     }
+    debug_records_by_run_job = {
+        str(item.get("run_job_id") or "").strip(): item
+        for item in list(payload.get("debug_records") or payload.get("cv_generation_debug_records") or [])
+        if isinstance(item, dict) and str(item.get("run_job_id") or "").strip()
+    }
+    accepted_events = {
+        str(event.get("artifact_id")): event
+        for event in (payload.get("accepted_artifact_events") or [])
+        if isinstance(event, dict) and event.get("artifact_id")
+        and event.get("render_proof_status") == "verified"
+        and event.get("artifact_pdf_sha256") and event.get("artifact_pdf_byte_length")
+        and event.get("page_fit_status") == "pass"
+    }
     enriched_rows: list[dict[str, Any]] = []
     for row in rows:
         row_copy = dict(row)
@@ -2910,15 +2945,27 @@ def _results_export_rows_with_hitl_audit(run: PipelineRun) -> list[dict[str, Any
         latest_action = latest_action_by_review_item_id.get(review_item_id) if review_item_id else None
         if latest_action is None and job_url:
             latest_action = latest_action_by_job.get(job_url)
-        debug_record = debug_records_by_id.get(review_item_id) if review_item_id else None
+        debug_record = debug_records_by_run_job.get(str(row_copy.get("run_job_id") or ""))
+        if debug_record is None and review_item_id:
+            debug_record = debug_records_by_id.get(review_item_id)
         if debug_record is None and job_url:
             debug_record = debug_records_by_job.get(job_url)
+        # A persisted draft/version is not an accepted PDF. Only the exact
+        # version's verified acceptance event establishes this claim.
+        cv = row_copy.get("cv") if isinstance(row_copy.get("cv"), dict) else {}
+        version_id = str(cv.get("version_id") or "")
+        event = accepted_events.get(version_id)
+        row_copy["generated_draft_present"] = bool(str((debug_record or {}).get("markdown_full") or
+            (debug_record or {}).get("markdown_final") or "").strip())
+        row_copy["accepted_cv_artifact_present"] = bool(
+            event and str(event.get("job_url") or "") == job_url
+            and (not event.get("run_job_id") or event.get("run_job_id") == row_copy.get("run_job_id"))
+        )
+        row_copy["validator_retry_required"] = (debug_record or {}).get("status") == "not_validated"
         if review_item is not None:
             row_copy["hitl_review_required"] = True
             row_copy["hitl_review_reason"] = str(review_item.get("reason") or "").strip() or None
             row_copy["hitl_review_pending"] = bool(review_item.get("pending"))
-            row_copy["generated_draft_present"] = bool(str((debug_record or {}).get("markdown_final") or "").strip())
-            row_copy["accepted_cv_artifact_present"] = bool(row_copy.get("cv"))
             row_copy["hitl_review_category"] = (
                 "markdown_quality"
                 if "markdown quality" in str(review_item.get("reason") or "").strip().lower()
@@ -6285,6 +6332,7 @@ def _timeline_stage_summary_message(
             "Review required",
             [
                 ("review-required items pending operator action", payload.get("review_required_total")),
+                ("technical validation pending", payload.get("technical_validation_pending")),
                 ("auto-accepted", payload.get("auto_accepted")),
             ],
         )
@@ -6485,6 +6533,7 @@ def _timeline_stage_summary_message(
     if event.stage in {"pipeline_complete", "pipeline_compute_complete"}:
         accepted = outputs.get("accepted")
         review_required = outputs.get("review_required")
+        not_validated = outputs.get("not_validated")
         validation_failed = outputs.get("validation_failed")
         generation_failed = outputs.get("generation_failed")
         persistence_failed = outputs.get("persistence_failed")
@@ -6494,6 +6543,8 @@ def _timeline_stage_summary_message(
             accepted = payload_output.get("quality_summary", {}).get("acceptance_review_failure", {}).get("accepted")
         if review_required is None:
             review_required = payload_output.get("quality_summary", {}).get("acceptance_review_failure", {}).get("review_required")
+        if not_validated is None:
+            not_validated = payload_output.get("quality_summary", {}).get("acceptance_review_failure", {}).get("not_validated")
         if validation_failed is None:
             validation_failed = payload_output.get("quality_summary", {}).get("acceptance_review_failure", {}).get("validation_failed")
         if generation_failed is None:
@@ -6511,6 +6562,8 @@ def _timeline_stage_summary_message(
             details.append(f"{accepted} accepted")
         if review_required is not None:
             details.append(f"{review_required} review required")
+        if not_validated is not None:
+            details.append(f"{not_validated} not validated")
         if validation_failed is not None:
             details.append(f"{validation_failed} validation failed")
         if generation_failed is not None:
