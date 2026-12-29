@@ -708,7 +708,14 @@ def test_markdown_native_renderer_records_content_proof(
     assert result["expected_text_status"] == expected
     assert result["record_visibility_status"] == expected
     assert result["prose_visibility_status"] == "not_applicable"
-    assert result["render_status"] == "pass"
+    assert result["renderer_status"] == "rendered"
+    assert result["render_status"] == expected
+    if expected == "fail":
+        assert result["diagnostic_code"] == "pdf_expected_text_missing"
+        assert result["expected_text_errors"] == ["expected Markdown text is missing from rendered PDF: sql"]
+    else:
+        assert result.get("diagnostic_code") != "pdf_expected_text_missing"
+        assert not result["expected_text_errors"]
 
 def test_native_renderer_requests_a4_geometry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("fitcv.cv_generator.shutil.which", lambda tool: f"/fake/{tool}")
