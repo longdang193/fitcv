@@ -2982,13 +2982,16 @@ def _adapt_cv_workflow_result(
         # Runtime manifests use final_corrections; older callers used corrections.
         corrections = workflow_result.get("final_corrections", workflow_result.get("corrections"))
         raw_reason = str(workflow_result.get("reason") or "")
-        allowed_check_errors = {"markdown_empty", "invalid_frontmatter", "missing_document_title", "unresolved_placeholder"}
+        allowed_check_errors = {"markdown_empty", "invalid_frontmatter", "missing_document_title", "unresolved_placeholder",
+                                "mycvs_title_must_be_first_line", "mycvs_multiple_document_titles", "mycvs_no_content_sections",
+                                "mycvs_invalid_section_order_or_duplicate", "mycvs_unexpected_markup", "mycvs_summary_empty"}
         review_diagnostics = {
             "verdict": verdict if verdict in {"PASS", "REVISE", "REVIEW_REQUIRED"} else "UNKNOWN",
             "reason_code": (
                 raw_reason if raw_reason in {reason.value for reason in ReviewRequiredReasonCode}
                 else "budget_exhausted" if termination_reason == "budget_exhausted"
                 else "validator_review_required" if termination_reason == "validator_review_required"
+                else "quality_gate_failed" if checks and not verdict
                 else "manual_review_other"
             ),
             "termination_reason": termination_reason,
@@ -2997,6 +3000,7 @@ def _adapt_cv_workflow_result(
             "check_error_codes": [
                 str(item) for item in checks if isinstance(item, str) and (
                     item in allowed_check_errors
+                    or re.fullmatch(r"mycvs_summary_over_50_words:[0-9]{1,7}", item)
                     or item.startswith("missing_required_section:")
                     and re.fullmatch(r"missing_required_section:[A-Za-z0-9_. -]{1,64}", item)
                 )

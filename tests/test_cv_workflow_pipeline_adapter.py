@@ -162,3 +162,17 @@ def test_workflow_adapter_requires_checksum_bound_template_validation():
     changed = _adapt_cv_workflow_result({**result, "cv_markdown": markdown + "Changed."}, fit_classification="strong")
     assert changed["status"] == "not_validated"
     assert changed["termination_reason"] == "validator_draft_checksum_mismatch"
+
+
+
+def test_unchanged_invalid_template_retains_actionable_check_reason():
+    adapted = _adapt_cv_workflow_result({"outcome": "review_required", "verdict": "",
+        "cv_markdown": "# CV\n## Summary\n" + "word " * 51,
+        "check_errors": ["mycvs_summary_over_50_words:51", "private explanation", "mycvs_summary_over_50_words:private"],
+        "termination_reason": "revision_no_change", "revision_count": 2, "revision_budget": 3,
+        "pdf_status": "failed"}, fit_classification="strong")
+    diag = adapted["review_diagnostics"]
+    assert diag["reason_code"] == "quality_gate_failed"
+    assert diag["check_error_codes"] == ["mycvs_summary_over_50_words:51"]
+    assert diag["termination_reason"] == "revision_no_change"
+    assert adapted["status"] == "review_required"

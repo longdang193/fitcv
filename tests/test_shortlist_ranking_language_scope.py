@@ -277,3 +277,18 @@ def test_soft_wrapped_left_negation_and_bare_optional_section_do_not_delegate():
     job.update(description_cleaned=source, mandatory_clauses=[_clause("German B2", source)])
     _attach_factor(job)
     assert _coverage(job)["ranking_only_language"]
+
+
+@pytest.mark.parametrize("factor_quote,clause_quote", [("Fluency in English.", "Fluency in English"), ("Fluency in English", "Fluency in English.")])
+def test_exact_language_witness_with_optional_terminal_period(factor_quote, clause_quote):
+    # Live December 29 Edwards Lifesciences posting: both quotes refer to
+    # the exact same source occurrence and the same frozen language factor.
+    source = "What you'll need (Required):\nFluency in English.\nWhat else we look for (Preferred):\nMarketing."
+    job = _attach_factor({"job_url": "https://example.test/jobs/portfolio", "description_cleaned": source,
+        "required_skills": ["Python"], "language_requirements": [_language("English", "unspecified", factor_quote)],
+        "mandatory_clauses": [_clause(clause_quote, source, wording="Fluency in English")]},
+        capabilities=[{"language": "English", "level": "c1"}])
+    coverage = _coverage(job)
+    assert coverage["required"]["total"] == 1
+    assert len(coverage["ranking_only_language"][0]["occurrences"]) == 2
+    assert coverage["ranking_only_language"][0]["truth"] == "met"

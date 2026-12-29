@@ -51,6 +51,20 @@ def exact_description_quotes(
     return tuple(sorted(set(result)))
 
 
+def _same_language_witnesses(left: tuple[str, ...], right: tuple[str, ...], source: str) -> bool:
+    """Both sets already have unique, exact source anchors.
+
+    One extractor may include the final sentence period and another omit it.
+    Compare the underlying source intervals, permitting only that boundary
+    difference; never normalize away a qualifier, negation, or question mark.
+    """
+    def intervals(quotes):
+        return sorted((source.index(quote), len(quote) - int(quote.endswith(".") and not quote.endswith("..")))
+                      for quote in quotes)
+
+    return left == right or intervals(left) == intervals(right)
+
+
 # Source spans can be literally correct but clip a negation, certificate,
 # adjacent required skill, or an alternative. Inspect the containing clause,
 # not the whole job description or an arbitrary window of characters.
@@ -241,7 +255,7 @@ def project_ranking_language_scope(job: Mapping[str, Any], states: Sequence[dict
                     and not clause.get("compound_child") and quotes):
                     candidates = [
                         (key, detail) for key, detail in links
-                        if key[1] == modality and key[4] == quotes
+                        if key[1] == modality and _same_language_witnesses(key[4], quotes, source)
                         and language_only_requirement_wording(wording, key[0])
                         and all(language_only_requirement_wording(quote, key[0]) for quote in quotes)
                         and _qualifiers_match(qualifiers, key, wording)

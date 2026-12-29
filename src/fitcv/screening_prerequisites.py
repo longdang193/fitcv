@@ -285,6 +285,16 @@ def _source_proves_shared_doctoral_status(
         value = _text(child.get("value"))
         if _UNIVERSITY.search(value) and not _PHD_ENROLMENT.search(value):
             return False
+    # A model may quote the shared doctoral field requirement and represent
+    # the immediately following year condition as a separate occurrence.
+    # Widen only the scope check, not the original verified source anchor;
+    # require the complete literal year suffix, never a new applicant path.
+    tail = source[parent_end:].split("\n", 1)[0]
+    if re.fullmatch(r",\s*in\s+(?:your|the)\s+(?:third|3rd)\s+year\s+or\s+later[.!]?", _text(tail), re.I):
+        scope_end = parent_end + len(tail)
+        if re.match(r"\s*(?:is\s+)?not\s+(?:required|mandatory|necessary)\b", source[scope_end:], re.I):
+            return False
+        return _shared_doctoral_requirement_scope(source, parent_start, scope_end)
     return _shared_doctoral_requirement_scope(source, *anchor)
 
 

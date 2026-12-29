@@ -551,3 +551,22 @@ def test_exact_copy_quota_does_not_merge_conflicting_requisition_or_location(fie
     jobs = _mirror_pair()
     jobs[0][field] = value
     assert len(normalize_batch_with_exclusions(jobs)[0]) == 2
+
+
+@pytest.mark.parametrize("suffix,conflict", [
+    (", in your third year or later", True),
+    (", in the third year or later.", True),
+    (", in your third year or later or a master's student", False),
+    (", in your third year or later (optional)", False),
+    (", in your third year or later\nis not required", False),
+    (", in your third year or later\n(or a master's student)", False),
+    (", in your third year or later\nPreferred qualifications: Python", True),
+])
+def test_fresh_live_phd_parent_quote_omits_year_suffix(suffix, conflict):
+    source = "WE’D LOVE TO MEET YOU IF YOU ARE\n\n" + _PHD_SCOPE_TEST_QUOTE + suffix
+    job = _production_phd_scope_job(source)
+    # The verified parent includes the field OR, not the adjacent year condition.
+    result = _screen(job)
+    assert bool(result["rejected"]) is conflict
+    if conflict:
+        assert result["rejected"][0]["reasons"] == ["objective_credential_conflict"]

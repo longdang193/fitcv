@@ -251,6 +251,10 @@ def test_structural_alias_keeps_same_text_in_distinct_categories_or_source_spans
 def test_unqualified_enrollment_variants_and_truncated_scope_use_literal_source():
     cases = [
         ("Currently enrolled in a degree program", "laufendes Studium", "laufendes Studium, z. B. BWL oder Informatik", "S"),
+        ("Immatrikulation an einer Hochschule", "Immatrikuliert an einer Hochschule", "Immatrikuliert an einer Hochschule, gern Wirtschaft, Wirtschaftsinformatik oder Ähnliches", "S"),
+        ("Immatrikulation an einer Hochschule", "Immatrikuliert an einer Hochschule", "Immatrikuliert an einer Hochschule, gern Wirtschaft, noch zwei Semester", "U"),
+        ("Immatrikulation an einer Hochschule", "Immatrikuliert an einer Hochschule", "Immatrikuliert an einer Hochschule, gern Wirtschaft, mindestens 2 Semester", "U"),
+        ("Immatrikulation an einer Hochschule", "Immatrikuliert an einer Hochschule", "Immatrikuliert an einer Hochschule, gern Wirtschaft, Vollzeit zwingend", "U"),
         ("Immatrikulierte*r Student*in", "Du bist immatrikulierte*r Student*in", "Du bist immatrikulierte*r Student*in", "S"),
         ("Currently enrolled at a university or college", "Du bist aktuell an einer Hochschule oder Universität immatrikuliert", "Du bist aktuell an einer Hochschule oder Universität immatrikuliert, idealerweise in BWL", "S"),
         ("Currently enrolled university student", "Currently enrolled university student", "Currently enrolled university student (Business; law is an advantage).", "U"),
