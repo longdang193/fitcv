@@ -1,0 +1,140 @@
+from pathlib import Path
+from collections import OrderedDict
+from copy import deepcopy
+
+import yaml
+
+from fitcv import evidence
+from fitcv.contracts import build_requirement_occurrences
+from fitcv.pipeline_stage_runner import _execute_requirement_aware_shortlist_stage
+from fitcv.pipeline_stage_artifacts import build_shortlist_stage_block
+from fitcv.shortlist_selection import build_coverage_summary, select_requirement_aware_jobs, validate_evidence_manifest
+
+
+def _clause(occurrence_id, value, **kw):
+    return {"clause_id": "source-" + occurrence_id, "occurrence_id": occurrence_id,
+            "value": value, "required": True, "source_grounding": "verified",
+            "clause_type": "required_skill", **kw}
+
+
+def _job(url, title, clauses, entities=(), **kw):
+    return {"job_url": url, "title": title, "mandatory_clauses": clauses,
+            "required_skill_entities": list(entities), **kw}
+
+
+def _run(profile, jobs, **config):
+    state = {}
+    admitted, *_ = _execute_requirement_aware_shortlist_stage(
+        run_id="audit-regression", state=state, profile=profile, passed_jobs=jobs,
+        config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"},
+                "evidence_retrieval": {"semantic_alignment": {"enabled": False}}, **config},
+        reporter=None, pipeline_store=object(), persist=False,
+    )
+    return admitted, state
+
+
+def _profile():
+    return yaml.safe_load(Path("data/candidate_profile.v2.sample.yaml").read_text(encoding="utf-8"))
+
+
+def test_source_grounded_and_leaves_resolve_same_exact_tool_proof():
+    profile = _profile()
+    root = _clause("skill-1", "Practical foundations in Python and SQL", compound_operator="AND", child_occurrence_ids=["skill-1a", "skill-1b"])
+    leaves = [_clause("skill-1a", "Practical foundations in Python", compound_child=True),
+              _clause("skill-1b", "Practical foundations in SQL", compound_child=True)]
+    job = _job("mb-energy", "Data Engineering internship", [root, *leaves], [{"raw_text": "Python", "canonical": "python"}, {"raw_text": "SQL", "canonical": "sql"}])
+    admitted, state = _run(profile, [job])
+    by_id = {row["occurrence_id"]: row for row in admitted[0]["coverage"]["states"]}
+    assert by_id["skill-1"]["state"] == "S"
+    assert state["shortlist_admission_manifest"]["counts"]["raw_retrieved"] == 0
+    assert by_id["skill-1"]["evidence_ids"]
+    incomplete_job = deepcopy(job)
+    incomplete_job["job_url"] = "missing-tool"
+    incomplete_job["mandatory_clauses"][0]["value"] = "Practical foundations in Python and Kubernetes"
+    incomplete_job["mandatory_clauses"][2]["value"] = "Practical foundations in Kubernetes"
+    incomplete_job["required_skill_entities"][1] = {"raw_text": "Kubernetes", "canonical": "kubernetes"}
+    incomplete, _ = _run(profile, [incomplete_job])
+    by_id = {row["occurrence_id"]: row for row in incomplete[0]["coverage"]["states"]}
+    assert by_id["skill-1"]["state"] != "S"
+
+
+def test_german_initial_data_experience_is_one_typed_occurrence():
+    profile = _profile()
+    # Synthetic direct evidence avoids inferring experience from a title.
+    profile["_projected_evidence_pool"] = [{"evidence_id": "direct", "skills": ["data analysis"],
+        "source_section": "experiences", "text": "Performed data analysis on sales records", "scoring_context": "Performed data analysis on sales records"}]
+    phrase = "Erste Erfahrung mit Datenanalyse"
+    job = _job("enpal", "Automation & Data Analytics intern", [_clause("skill-analysis", phrase)], [{"raw_text": phrase, "canonical": phrase}])
+    assert len(build_requirement_occurrences(job)) == 1
+    admitted, _ = _run(profile, [job])
+    states = admitted[0]["coverage"]["states"]
+    assert [(r["occurrence_id"], r["state"]) for r in states] == [("skill-analysis", "S")]
+    # A flat ambiguous compound may not be satisfied by its single extracted token.
+    ambiguous = _job("compound", "Analytics intern", [_clause("skill-ambiguous", "Python and Kubernetes")], [{"raw_text": "Python and Kubernetes", "canonical": "python"}])
+    assert evidence.build_required_skill_descriptors(ambiguous)[0]["canonical_skill"] != "python"
+
+
+def test_projected_and_responsibility_references_carry_real_content_hashes():
+    profile = _profile()
+    projection = evidence.build_evidence_projection(profile)
+    item = next(i for i in projection["items"] if i["evidence_id"] == "ev_exp_reporting_automation")
+    assert item["content_hash"] == evidence._stable_json_fingerprint({k: v for k, v in item.items() if k not in {"score", "content_hash", "projection_version"}})
+    changed = deepcopy(profile)
+    changed["experiences"][0]["evidence"][0]["text"] += " Additional context."
+    replacement = next(i for i in evidence.build_evidence_projection(changed)["items"] if i["evidence_id"] == item["evidence_id"])
+    assert replacement["content_hash"] != item["content_hash"]
+    job = _job("proof", "Analytics", [_clause("sql-leaf", "SQL")], responsibilities=["Automated recurring sales reports"])
+    admitted, _ = _run(profile, [job])
+    manifest = admitted[0]["clause_coverage"]["evidence_manifest"]
+    assert manifest["integrity_complete"] and manifest["references"]
+    validate_evidence_manifest(manifest, admitted[0]["stage5_evidence"])
+    assert any(r["content_hash"] == item["content_hash"] for r in manifest["references"])
+    assert any(row.get("evidence_role") == "responsibility" and row.get("content_hash") for row in admitted[0]["stage5_evidence"])
+
+
+def test_bilingual_profile_relevance_and_training_track_are_not_hard_gates():
+    coverage = build_coverage_summary([{"category": "duties", "state": "U", "source_wording": "Unassessed task"}])
+    jobs = [{"job_url": "school", "title": "2027 Dualer Student Data Science (B. Sc.)", "job_family": "data_science", "coverage": coverage},
+            {"job_url": "analytics", "title": "Praktikant KI und Datenanalyse", "description": "Datenanalyse mit Excel und PowerPoint", "coverage": coverage},
+            {"job_url": "cashier", "title": "Kassiererin", "coverage": coverage}]
+    profile = {"education": [{"degree": "Bachelor's Degree"}], "search_preferences": {"target_role": "data analyst", "role_families": ["analytics", "data_science"], "seniority_target": "junior"}}
+    result = select_requirement_aware_jobs(jobs, capacity=2, candidate_profile_terms=["data analysis", "agentic ai", "microsoft excel", "microsoft powerpoint"], candidate_profile=profile)
+    rows = {r["job_url"]: r for r in result["rows"]}
+    assert rows["analytics"]["shortlist_fallback_signals"]["raw_matched_skills"] == ["data analysis", "microsoft excel", "microsoft powerpoint"]
+    assert rows["school"]["shortlist_fallback_signals"]["training_track_penalty"] > 0
+    assert rows["analytics"]["admission_rank"] < rows["cashier"]["admission_rank"]
+    assert rows["school"]["admitted"]  # soft relevance, never a hard rejection
+
+
+def test_proof_only_admission_does_not_claim_vector_hits():
+    admitted = {"job_url": "admitted", "title": "Analytics"}
+    excluded = {"job_url": "excluded", "title": "Retail"}
+    diagnostics = {"shortlist_strategy": "core_pareto_evidence_v1", "semantic_evidence_embedding_counts": {"candidate": {"fresh": 2, "reused": 3}}}
+    def build(**kwargs): return kwargs
+    b = build_shortlist_stage_block(shortlist_reached=True, passed_jobs=[admitted, excluded],
+        raw_shortlist=[admitted], raw_shortlist_urls={"admitted"}, shortlist=[admitted], audit_rows=[],
+        shortlist_diagnostics=diagnostics, shortlist_embedding_reuse_counts={"embedding_total_jobs": 2},
+        candidate_summary="", shortlist_candidate_query_components={}, shortlist_candidate_query_debug={},
+        shortlist_quality_metrics={}, vector_top_n=50, stage_block_not_reached_builder=lambda _: {},
+        stage_block_builder=build, sample_rows_builder=lambda rows, fn: [fn(r) for r in rows], sample_strings_builder=list,
+        job_sample_builder=dict, shortlist_row_sample_builder=dict, extract_job_url=lambda x: x["job_url"],
+        extract_job_title=lambda x: x["title"], shortlist_admission_manifest={"strategy": "core_pareto_evidence_v1"})
+    assert b["output_counts"]["raw_vector_hits"] == 0
+    assert not b["production_retrieval_rows"]
+    assert b["output_counts"]["scoring_shortlist_jobs"] == 1
+    assert b["decision_summary"]["semantic_evidence_embedding_counts"] == diagnostics["semantic_evidence_embedding_counts"]
+    assert b["dropped_or_changed_sample"][0]["change_type"] == "not_admitted"
+
+
+def test_query_vectors_reused_without_repeated_embedding_cache_lookup(monkeypatch):
+    calls = []
+    def cached(text, **kw):
+        calls.append((kw["cache_namespace"], text))
+        return [1.0, 0.0]
+    monkeypatch.setattr(evidence, "_embed_text_cached", cached)
+    state = evidence._semantic_runtime_state()
+    state["_semantic_query_vectors"] = OrderedDict()
+    for _ in range(10):
+        assert evidence._semantic_similarity(job_texts=["SQL"], item_text="proof", config={}, model_name="mock", runtime_state=state) == 1.0
+    assert calls.count(("job", "SQL")) == 1
+    assert state["job_embedding_reused_count"] == 9

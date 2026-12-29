@@ -218,7 +218,7 @@ def _shortlist_assessment_policy(config: Mapping[str, Any]) -> tuple[dict[str, A
     else:
         policy_fingerprint = compile_semantic_policy(settings)["policy_fingerprint"]
     return {
-        "assessment_version": "per_evidence_v11",
+        "assessment_version": "per_evidence_v12",
         "strategy": resolve_retrieval_strategy(settings),
         "top_k": 3,
         "experience_evidence_mode": resolve_experience_evidence_mode(settings),
@@ -652,6 +652,8 @@ def _execute_requirement_aware_shortlist_stage(
         verified_responsibilities = responsibility_support.get("canonical")
         if not isinstance(verified_responsibilities, Mapping):
             verified_responsibilities = responsibility_support.get("pool") or {}
+        canonical_refs = {str(item.get("evidence_id") or ""): item for item in evidence_projection.get("items") or []
+                          if isinstance(item, Mapping) and item.get("evidence_id")}
         for requirement_id, evidence_ids in verified_responsibilities.items():
             normalized_requirement_id = str(requirement_id or "").strip()
             if not normalized_requirement_id or (
@@ -671,6 +673,9 @@ def _execute_requirement_aware_shortlist_stage(
                         "evidence_role": "responsibility",
                         "reviewed": True,
                         "provenance_grade": 2,
+                        **{key: canonical_refs.get(str(evidence_id), {}).get(key)
+                           for key in ("content_hash", "evidence_revision", "projection_version")
+                           if canonical_refs.get(str(evidence_id), {}).get(key) not in (None, "")},
                     }
                 )
         return rows
@@ -960,6 +965,11 @@ def _execute_requirement_aware_shortlist_stage(
         "historical_coverage_by_job": historical_coverage_by_job,
         "reassessment_callback_supported": reassess_fn is not None,
         "assessment_scope": "job_and_occurrence",
+        "job_vector_retrieval_performed": False,
+        "semantic_evidence_embedding_counts": {
+            side: {kind: int(semantic_runtime_state.get(f"{side}_embedding_{kind}_count") or 0)
+                   for kind in ("fresh", "reused")} for side in ("candidate", "job")
+        },
     }
     raise_if_cancelled()
     persist_ledger = getattr(pipeline_store, "store_shortlist_admission_ledger", None)
@@ -980,7 +990,9 @@ def _execute_requirement_aware_shortlist_stage(
         "historical_coverage_by_job": historical_coverage_by_job,
         "reassessment_callback_supported": reassess_fn is not None,
         "degraded_selection": decision["degraded_selection"],
-        "counts": {"eligible": len(rows), "admitted": len(admitted), "not_admitted": len(rows) - len(admitted)},
+        "counts": {"eligible": len(rows), "raw_retrieved": 0, "admitted": len(admitted), "not_admitted": len(rows) - len(admitted), "not_returned": 0},
+        "job_vector_retrieval_performed": False,
+        "semantic_evidence_embedding_counts": diagnostics["semantic_evidence_embedding_counts"],
         "rows": ledger_rows,
     }
     if reporter is not None:

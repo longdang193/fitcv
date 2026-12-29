@@ -5643,6 +5643,7 @@ def run_pipeline(
                     config,
                 )
                 state["shortlist_admission_manifest"] = {
+                    **((state.get("shortlist_admission_manifest") or {}) if requirement_aware_admission else {}),
                     "contract_version": "shortlist_admission_manifest_v2" if requirement_aware_admission else "shortlist_admission_manifest_v1",
                     "strategy": shortlist_diagnostics.get("shortlist_strategy") or "legacy_retrieval_v1",
                     "eligibility_policy": shortlist_diagnostics.get("eligibility_policy") or "legacy_production_v1",
@@ -5651,12 +5652,12 @@ def run_pipeline(
                     "assessment_fingerprint": shortlist_diagnostics.get("assessment_fingerprint"),
                     "counts": {
                         "eligible": len(passed_jobs),
-                        "raw_retrieved": len(raw_shortlist_urls),
+                        "raw_retrieved": 0 if requirement_aware_admission else len(raw_shortlist_urls),
                         "admitted": len(shortlist_urls),
                         "not_admitted": sum(
                             1 for row in admission_rows if row["shortlist_status"] == "not_admitted"
                         ) if requirement_aware_admission else 0,
-                        "not_returned": sum(
+                        "not_returned": 0 if requirement_aware_admission else sum(
                             1 for row in admission_rows if row["shortlist_status"] != "shortlist_admitted"
                         ),
                     },

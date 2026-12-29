@@ -493,12 +493,21 @@ def build_shortlist_stage_block(
 ) -> dict[str, Any]:
     if not shortlist_reached:
         return stage_block_not_reached_builder("shortlist")
+    requirement_aware = (
+        (shortlist_admission_manifest or {}).get("strategy") == "core_pareto_evidence_v1"
+        or shortlist_diagnostics.get("shortlist_strategy") == "core_pareto_evidence_v1"
+    )
+    # The requirement-aware path historically names admitted rows
+    # `raw_shortlist`, but no job-vector search was performed. Keep admission
+    # and semantic evidence retrieval diagnostics distinct.
+    retrieval_rows = [] if requirement_aware else raw_shortlist
+    retrieval_urls = set() if requirement_aware else raw_shortlist_urls
     dropped_rows: list[dict[str, Any]] = [
         *[
             {
                 **job,
-                "change_type": "not_returned_in_raw_hits",
-                "shortlist_outcome": "not_returned_in_raw_hits",
+                "change_type": "not_admitted" if requirement_aware else "not_returned_in_raw_hits",
+                "shortlist_outcome": "not_admitted" if requirement_aware else "not_returned_in_raw_hits",
                 "raw_hit_present": False,
                 "retrieval_anomaly_present": False,
             }
@@ -526,13 +535,13 @@ def build_shortlist_stage_block(
         status="completed",
         input_counts={"passed_jobs": len(passed_jobs)},
         output_counts={
-            "raw_vector_rows": len(raw_shortlist),
-            "raw_vector_unique_jobs": len(raw_shortlist_urls),
-            "raw_vector_hits": len(raw_shortlist_urls),
+            "raw_vector_rows": len(retrieval_rows),
+            "raw_vector_unique_jobs": len(retrieval_urls),
+            "raw_vector_hits": len(retrieval_urls),
             "scoring_shortlist_jobs": len(shortlist),
             "audit_rows": len(audit_rows),
             "retrieval_anomalies": int(shortlist_diagnostics.get("raw_hit_anomaly_total") or 0),
-            **shortlist_embedding_reuse_counts,
+            **({key: 0 for key in shortlist_embedding_reuse_counts} if requirement_aware else shortlist_embedding_reuse_counts),
         },
         decision_summary={
             "candidate_query_text": candidate_summary,
@@ -541,8 +550,11 @@ def build_shortlist_stage_block(
             "quality_metrics": shortlist_quality_metrics,
             "retrieval_diagnostics": retrieval_diagnostics,
             "vector_search_top_n": vector_top_n,
-            "jobs_not_returned_in_raw_hits": len([job for job in passed_jobs if extract_job_url(job) not in raw_shortlist_urls]),
-            **shortlist_embedding_reuse_counts,
+            "jobs_not_returned_in_raw_hits": 0 if requirement_aware else len([job for job in passed_jobs if extract_job_url(job) not in retrieval_urls]),
+            **({"job_vector_retrieval_performed": False} if requirement_aware else {}),
+            **({key: 0 for key in shortlist_embedding_reuse_counts} if requirement_aware else shortlist_embedding_reuse_counts),
+            **({"semantic_evidence_embedding_counts": shortlist_diagnostics.get("semantic_evidence_embedding_counts") or {},
+                "degraded_selection": shortlist_diagnostics.get("degraded_selection") or {}} if requirement_aware else {}),
             "raw_shortlist_anomaly_urls": sample_strings_builder(
                 list(shortlist_diagnostics.get("raw_hit_anomaly_sample") or [])
             ),
@@ -585,7 +597,7 @@ def build_shortlist_stage_block(
         ),
         settings_refs=["pipeline.vector_search_top_n"],
     )
-    block["production_retrieval_rows"] = [dict(row) for row in raw_shortlist]
+    block["production_retrieval_rows"] = [dict(row) for row in retrieval_rows]
     block["production_shortlist"] = [
         sample
         for row in shortlist

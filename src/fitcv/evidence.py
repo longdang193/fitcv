@@ -629,6 +629,48 @@ def _descriptor_requirement_ref(descriptor: dict[str, Any]) -> str:
     )
 
 
+# These expressions identify an introductory capability requirement, not a
+# proficiency, years-of-experience or professional-context waiver. Preserve
+# the original wording and its parsed qualifiers; never split an unverified
+# conjunction or treat a phrase's individually mentioned tools as full proof.
+_INTRODUCTORY_SKILL_PREFIX = re.compile(
+    r"^(?:practical foundations in|basic understanding of|basic knowledge of|"
+    r"initial experience (?:with|in)|first experience (?:with|in)|"
+    r"erste erfahrung(?:en)? (?:mit|in(?: der| dem)?)|kenntnisse in|"
+    r"grundverständnis von)\s+", re.IGNORECASE,
+)
+_TYPED_SKILL_ALIASES = {
+    "datenanalyse": "data analysis",
+    "künstliche intelligenz": "artificial intelligence",
+    "cloud services": "cloud computing",
+    "version control tools such as git": "version control",
+}
+_BASIC_CONCEPT_EXAMPLES = {
+    # A directly demonstrated use of the named example proves elementary
+    # understanding of this concept, not arbitrary tools or advanced DevOps.
+    "basic understanding of version control tools such as git": ("git",),
+    "basic understanding of cloud services": ("azure machine learning", "google bigquery"),
+}
+
+
+def _typed_skill_canonical(requirement: str, canonical: str, config: dict[str, Any] | None) -> str:
+    normalized = _normalize_optional_text(requirement).casefold().strip(" .;:")
+    concept = _INTRODUCTORY_SKILL_PREFIX.sub("", normalized).strip()
+    # Explicit compound leaves have already been separated by the source
+    # contract. A remaining unparsed compound must not become one skill.
+    if re.search(r"\b(?:and|or|und|oder)\b|[,/;]", concept):
+        return canonicalize_skill(concept, config)
+    chosen = _TYPED_SKILL_ALIASES.get(concept)
+    if chosen is None and concept != normalized:
+        # If the entity already provides a specific canonical name, retain
+        # it. Otherwise take only the exact residual capability name.
+        original = _normalize_optional_text(canonical).casefold()
+        chosen = canonical if original and original not in {normalized, _strip_requirement_qualifiers(normalized)} else concept
+    if chosen is None:
+        chosen = _TYPED_SKILL_ALIASES.get(_normalize_optional_text(canonical).casefold(), canonical)
+    return canonicalize_skill(chosen or requirement, config)
+
+
 def build_required_skill_descriptors(
     job_context: dict[str, Any],
     config: dict[str, Any] | None = None,
@@ -684,7 +726,7 @@ def build_required_skill_descriptors(
 
     prepared: list[tuple[str, str, dict[str, Any], str]] = []
     for original, canonical, source_requirement_id in pairs:
-        canonical_skill = canonicalize_skill(canonical or original, config)
+        canonical_skill = _typed_skill_canonical(original, canonical or original, config)
         if not canonical_skill:
             continue
         requirement = original or canonical_skill
@@ -701,14 +743,21 @@ def build_required_skill_descriptors(
         if (
             not isinstance(leaf, dict)
             or leaf.get("source_grounding") != "verified"
-            or not leaf.get("compound_child")
+            or leaf.get("required") is False
             or leaf.get("compound_operator")
             or leaf.get("clause_type") not in {"required_skill", "technical"}
         ):
             continue
         requirement = str(leaf.get("value") or "").strip()
         occurrence_id = str(leaf.get("occurrence_id") or "").strip()
-        canonical = canonicalize_skill(_strip_requirement_qualifiers(requirement) or requirement, config)
+        # Reuse an exact source entity's canonical concept when available.
+        # The authoritative leaf still receives its own occurrence reference.
+        aliases = {skill for wording, skill, _, _ in prepared
+                   if _normalize_optional_text(wording).casefold().rstrip(" .;:")
+                   == _normalize_optional_text(requirement).casefold().rstrip(" .;:")}
+        canonical = _typed_skill_canonical(
+            requirement, next(iter(aliases)) if len(aliases) == 1 else _strip_requirement_qualifiers(requirement), config,
+        )
         if canonical and occurrence_id:
             qualifiers = _parse_requirement_qualifiers(requirement)
             if isinstance(leaf.get("qualifiers"), dict):
@@ -759,6 +808,9 @@ def build_required_skill_descriptors(
             "requirement_type": "required_skill",
             "requirement_priority": "must_have",
         }
+        examples = _BASIC_CONCEPT_EXAMPLES.get(_normalize_optional_text(requirement).casefold().rstrip(" .;:"), ())
+        if examples:
+            descriptor["support_skill_alternatives"] = [canonicalize_skill(value, config) for value in examples]
         if group["source_requirement_id"]:
             descriptor["source_requirement_id"] = str(group["source_requirement_id"])
         if qualifiers:
@@ -1623,14 +1675,18 @@ def _semantic_similarity(
     for job_text in job_texts:
         if not job_text:
             continue
-        job_vector = _embed_text_cached(
-            job_text,
-            config=config,
-            model_name=model_name,
-            runtime_state=runtime_state,
-            cache_namespace="job",
-            immutable=True,
-        )
+        query_cache = runtime_state.get("_semantic_query_vectors")
+        query_key = (model_name, " ".join(str(job_text).split()).strip())
+        job_vector = query_cache.get(query_key) if query_cache is not None else None
+        if job_vector is not None:
+            _increment_semantic_count(runtime_state, "job_embedding_reused_count")
+        else:
+            job_vector = _embed_text_cached(
+                job_text, config=config, model_name=model_name, runtime_state=runtime_state,
+                cache_namespace="job", immutable=True,
+            )
+            if job_vector and query_cache is not None:
+                _remember_lru(query_cache, query_key, job_vector, _SEMANTIC_RUNTIME_EMBEDDING_CACHE_MAX)
         if not job_vector:
             return None
         score = _cosine_similarity(item_vector, job_vector, norms=runtime_state.get("_embedding_norms"))
@@ -1828,6 +1884,13 @@ def project_candidate_evidence(profile: dict[str, Any]) -> list[dict[str, Any]]:
                 }
             residual_item["support_fragments"] = []
             projected.append(residual_item)
+    for item in projected:
+        # Bind references to the actual canonical projected record, including
+        # text, source locations, evidence fragments and supported skill links.
+        # A transient scoring field is not part of proof identity. No synthetic
+        # revision is invented for evidence without one.
+        item["content_hash"] = _stable_json_fingerprint({key: value for key, value in item.items() if key != "score"})
+        item["projection_version"] = "evidence_projection_v1"
     return projected
 
 
@@ -3755,8 +3818,9 @@ def _assess_requirement_support(
     config: dict[str, Any] | None,
 ) -> dict[str, Any]:
     canonical_skill = str(descriptor.get("canonical_skill") or "")
+    accepted_skills = {canonical_skill, *descriptor.get("support_skill_alternatives", ())}
     canonical_match = any(
-        canonicalize_skill(str(skill), config) == canonical_skill
+        canonicalize_skill(str(skill), config) in accepted_skills
         for skill in list(item.get("skills") or [])
         if str(skill).strip()
     )
@@ -3791,14 +3855,17 @@ def _assess_requirement_support(
         if not fragments:
             return assessment
     else:
-        fragments = [{"text": _evidence_text(item), "skills": [canonical_skill]}]
+        # Use the actually attested concept/example when checking negation.
+        attested = [canonicalize_skill(str(skill), config) for skill in item.get("skills") or []]
+        fragments = [{"text": _evidence_text(item), "skills": [skill]}
+                     for skill in dict.fromkeys(attested) if skill in accepted_skills]
 
     fragment_assessments: list[dict[str, Any]] = []
     for fragment in fragments:
         text = _normalize_optional_text(fragment.get("text"))
         supporting: list[str] = []
         contradicting: list[str] = []
-        if not qualifiers and _is_negated_term(text, canonical_skill):
+        if not qualifiers and any(_is_negated_term(text, skill) for skill in fragment.get("skills") or [canonical_skill]):
             contradicting.append("skill")
         duration = qualifiers.get("duration")
         if isinstance(duration, dict):
@@ -4522,6 +4589,7 @@ def retrieve_evidence_bundle(
     runtime_state = _semantic_job_runtime_state(run_state)
     runtime_state["_embedding_requests"] = OrderedDict()
     runtime_state["_embedding_norms"] = OrderedDict()
+    runtime_state["_semantic_query_vectors"] = OrderedDict()
 
     def _build_channel_pools() -> dict[str, list[dict[str, Any]]]:
         return {

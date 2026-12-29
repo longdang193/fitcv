@@ -19,7 +19,7 @@ from fitcv.contracts import (
 COVERAGE_STATES = frozenset({"S", "P", "E", "U"})
 ADMISSION_CAPACITY = 50
 DEFAULT_MAX_ASSESSMENT_ATTEMPTS = 2
-SHORTLIST_POLICY_VERSION = "shortlist_policy_v4"
+SHORTLIST_POLICY_VERSION = "shortlist_policy_v5"
 SUPPORT_TIER_LABELS = {
     0: "positive_support",
     1: "unresolved",
@@ -1722,6 +1722,39 @@ def _stamp_extraction_confidence(
     )
 
 
+# Conservative bilingual relevance aliases. These are not requirement proof;
+# they only align the fallback's weak lexical signal to the profile vocabulary.
+_FALLBACK_SKILL_ALIASES = {
+    "datenanalyse": "data analysis", "datenmodellierung": "data modeling",
+    "datenqualität": "data quality", "datenvisualisierung": "data visualization",
+    "berichtswesen": "reporting", "prozessoptimierung": "process improvement",
+    "prozessautomatisierung": "workflow automation",
+    "workflow-automatisierung": "workflow automation",
+    "excel": "microsoft excel", "powerpoint": "microsoft powerpoint",
+}
+_FALLBACK_TITLE_ALIASES = (
+    (r"\bkünstliche[rn]? intelligenz\b|\bki\b", "ai"),
+    (r"\bdatenanaly(?:se|tik)\b", "data analysis"),
+    (r"\bdatenwissenschaft(?:en)?\b", "data science"),
+    (r"\bdatenvisualisierung\b", "data visualization"),
+    (r"\bautomatisierung\b", "automation"),
+    (r"\bstrategie\b", "strategy"),
+    (r"\bprozessoptimierung\b", "process improvement"),
+)
+_TRAINING_TRACK_TITLE = re.compile(
+    r"\b(?:abiturientenprogramm|fos[- ]praktik\w*|dualer?\s+student\w*|"
+    r"duales studium|berufsbegleitende\w*[: ]+r?\s*student\w*|"
+    r"werde fachinformatiker\w*|ausbildung zum|ausbildung zur)\b", re.IGNORECASE,
+)
+
+
+def _fallback_title_text(title: str) -> str:
+    normalized = title.casefold()
+    for pattern, replacement in _FALLBACK_TITLE_ALIASES:
+        normalized = re.sub(pattern, replacement, normalized)
+    return normalized
+
+
 def _shortlist_fallback_context(
     profile: Mapping[str, Any], terms: Iterable[str], config: Mapping[str, Any],
 ) -> dict[str, Any]:
@@ -1756,7 +1789,10 @@ def _shortlist_fallback_context(
     concrete_terms = {str(value).strip().casefold() for value in terms if str(value).strip()}
     supported = {resolve_semantic_value(value, "skill", policy) for value in concrete_terms}
     aliases = dict((policy.get("maps") or {}).get("skill") or {})
-    lexical_terms = concrete_terms | supported | {str(alias) for alias, target in aliases.items() if target in supported}
+    bilingual = {alias: resolve_semantic_value(skill, "skill", policy)
+                 for alias, skill in _FALLBACK_SKILL_ALIASES.items()
+                 if resolve_semantic_value(skill, "skill", policy) in supported}
+    lexical_terms = concrete_terms | supported | {str(alias) for alias, target in aliases.items() if target in supported} | set(bilingual)
     # Title words appearing in several independent profile skills or the
     # declared role preferences provide a weak relevance signal, never proof.
     tokens = Counter(token for value in concrete_terms for token in set(re.findall(r"[^\W_]+", value)))
@@ -1768,6 +1804,13 @@ def _shortlist_fallback_context(
         "policy": policy, "role": role, "target_families": target_families,
         "related_families": related_families, "historical_families": historical_families,
         "pattern": _raw_profile_pattern(lexical_terms, limit=512), "title_tokens": title_tokens,
+        "bilingual_skill_aliases": bilingual,
+        # A school-leaver or new-degree training track is lower relevance to
+        # an already tertiary-educated candidate targeting a junior job. This
+        # is deliberately a soft signal, never an eligibility gate.
+        "prioritize_junior_work": bool(target_families) and str(preferences.get("seniority_target") or "").casefold() == "junior"
+        and any(re.search(r"\b(?:bachelor|master|phd|doctorate)\b", str(row.get("degree") or ""), re.IGNORECASE)
+                for row in profile.get("education") or [] if isinstance(row, Mapping)),
         "config": dict(config),
     }
 
@@ -1781,19 +1824,21 @@ def _shortlist_fallback_signals(row: Mapping[str, Any], context: Mapping[str, An
     family = context["role"](explicit or infer_role_family(title, config=context["config"]))
     # Prefer the declared family, but retain an independently inferred title
     # family (e.g. "business analytics") when enrichment used a custom label.
-    title_family = context["role"](infer_role_family(title, config=context["config"]))
+    normalized_title = _fallback_title_text(title)
+    title_family = context["role"](infer_role_family(normalized_title, config=context["config"]))
     inferred_family = context["role"](infer_role_family(str(explicit or "").replace("_", " "), config=context["config"]))
     families = {family, title_family, inferred_family} - {""}
     role_fit = 1.0 if families & context["target_families"] else (
         0.75 if families & context["related_families"] else 0.55 if families & context["historical_families"] else 0.0
     )
-    title_hits = sorted(set(re.findall(r"[^\W_]+", title.casefold())) & context["title_tokens"])
+    title_hits = sorted(set(re.findall(r"[^\W_]+", normalized_title)) & context["title_tokens"])
     family_hits = sorted(set(re.findall(r"[^\W_]+", family)) & context["title_tokens"])
     pattern = context["pattern"]
     def lexical_matches(value: str) -> set[str]:
         if pattern is None:
             return set()
-        return {resolve_semantic_value(" ".join(match.group().split()), "skill", context["policy"]) for match in pattern.finditer(value.casefold())}
+        normalized = [" ".join(match.group().split()) for match in pattern.finditer(value.casefold())]
+        return {context["bilingual_skill_aliases"].get(term) or resolve_semantic_value(term, "skill", context["policy"]) for term in normalized}
     coverage = row.get("coverage") or row.get("coverage_summary") or {}
     core = [state for state in coverage.get("states") or [] if isinstance(state, Mapping) and not state.get("compound_child") and state.get("category") in {"required", "duties"}]
     scope_hits = lexical_matches(" ".join(str(state.get("source_wording") or "") for state in core))
@@ -1805,7 +1850,7 @@ def _shortlist_fallback_signals(row: Mapping[str, Any], context: Mapping[str, An
     # adjacent role even without a configured alias. Require corroboration by
     # title AND candidate skills, not merely a generic shared family word.
     if not role_fit and (scope_hits or raw_hits):
-        title_words = set(re.findall(r"[^\W_]+", title.casefold()))
+        title_words = set(re.findall(r"[^\W_]+", normalized_title))
         if any(
             family.endswith("_" + target) and set(target.split("_")) <= title_words
             for target in context["target_families"]
@@ -1818,18 +1863,23 @@ def _shortlist_fallback_signals(row: Mapping[str, Any], context: Mapping[str, An
     family_signal = 0.8 if len(family_hits) >= 2 else 0.0
     title_signal = max(min(1.0, len(title_hits) / 3), family_signal)
     role_or_title = max(role_fit, 0.7 * title_signal)
+    training_track_penalty = 0.28 if context.get("prioritize_junior_work") and (
+        _TRAINING_TRACK_TITLE.search(title) or re.search(r"\b(?:duales studium|berufsausbildung)\b", str(row.get("contract_type") or ""), re.IGNORECASE)
+    ) else 0.0
     score = (
         0.40 * role_or_title + 0.12 * title_signal
         + 0.20 * min(1.0, len(scope_hits) / 4)
         + 0.10 * min(1.0, len(raw_hits) / 6)
         + 0.15 * min(1.0, positive / 4) + 0.03 * preferred_positive
         - 0.15 * min(2, int(coverage.get("confirmed_critical_gaps") or 0))
+        - training_track_penalty
     )
     return {
         "score": round(score, 6), "role_fit": role_fit, "job_family": family, "title_family": title_family,
         "title_terms": title_hits, "family_terms": family_hits, "inferred_family": inferred_family,
         "scoped_matched_skills": sorted(scope_hits), "raw_matched_skills": sorted(raw_hits),
         "observed_core_support_weight": positive,
+        "training_track_penalty": training_track_penalty,
     }
 
 

@@ -681,7 +681,9 @@ def test_rule_filter_stage_builds_context_once_and_preserves_full_payload() -> N
         config: dict,
         *,
         candidate_fit_context: dict,
+        candidate_profile: dict,
     ) -> dict:
+        assert candidate_profile == profile
         captured_contexts.append(candidate_fit_context)
         return {
             "passed": [jobs[0]["job_url"]],

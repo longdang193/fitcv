@@ -618,8 +618,15 @@ def _same_alias_witness(span: Mapping[str, Any], witness: Mapping[str, Any]) -> 
     return bool(quote and quote == witness_quote)
 
 
-def suppressed_mandatory_clause_aliases(clauses: Any) -> dict[str, list[_MandatoryClauseAlias]]:
-    """Index exact spellings of grouped or unverified clauses, with their provenance."""
+def suppressed_mandatory_clause_aliases(
+    clauses: Any, *, include_verified_skill_leaves: bool = False,
+) -> dict[str, list[_MandatoryClauseAlias]]:
+    """Index duplicate aliases, preserving source and compound boundaries.
+
+    Coverage can opt into verified standalone skill leaves because its typed
+    assessor resolves those exact occurrence IDs; other consumers keep the
+    established suppression policy.
+    """
     if not isinstance(clauses, list):
         return {}
     rows = [row for row in clauses if isinstance(row, Mapping)]
@@ -639,6 +646,10 @@ def suppressed_mandatory_clause_aliases(clauses: Any) -> dict[str, list[_Mandato
             or row.get("compound_operator")
             or row.get("compound_child")
             or str(row.get("occurrence_id") or row.get("clause_id") or "") in linked
+            or (include_verified_skill_leaves
+                and row.get("source_grounding") == "verified"
+                and row.get("clause_type") in {"required_skill", "technical"}
+                and bool(row.get("occurrence_id")))
         ):
             keys = {
                 mandatory_clause_alias_key(value)
@@ -735,6 +746,9 @@ def build_requirement_occurrences(
         )
 
     suppressed_aliases = suppressed_mandatory_clause_aliases(job.get("mandatory_clauses"))
+    skill_aliases = suppressed_mandatory_clause_aliases(
+        job.get("mandatory_clauses"), include_verified_skill_leaves=True,
+    )
 
     def add_values(values: Any, category: str, default_source: str) -> None:
         if not isinstance(values, list):
@@ -747,7 +761,10 @@ def build_requirement_occurrences(
                     continue
             elif default_source in {"required_skill", "education", "qualification", "certification", "technical",
                                     "other_requirement", "language"}:
-                if is_suppressed_mandatory_alias(value, suppressed_aliases, language=default_source == "language"):
+                if is_suppressed_mandatory_alias(
+                    value, skill_aliases if default_source in {"required_skill", "technical"} else suppressed_aliases,
+                    language=default_source == "language",
+                ):
                     continue
             if isinstance(value, Mapping):
                 item = dict(value)
