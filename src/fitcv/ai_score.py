@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from fitcv.requirement_source_blocks import source_blocks, unquoted_candidate_block_ids
 from fitcv.config import (
     DEFAULT_RANKING_REQUEST_MAX_CHARS,
     get_prompt_replacement,
@@ -1173,7 +1174,7 @@ def build_ranking_job_input(
             if bounded_span:
                 record["source_span"] = bounded_span
             if isinstance(raw, dict):
-                for key in ("occurrence_id", "compound_operator", "child_occurrence_ids", "compound_child", "qualifiers"):
+                for key in ("occurrence_id", "compound_operator", "child_occurrence_ids", "compound_child", "qualifiers", "scope_kind", "skill_text"):
                     if raw.get(key):
                         record[key] = raw[key]
             records.append(record)
@@ -1479,12 +1480,35 @@ def build_ranking_job_input(
             if _bounded_text(job.get(key), RANKING_TERM_MAX_CHARS)
         },
     }
-    if job.get("shortlist_extraction_confidence") == "uncertain":
+    # Reuse the existing bounded ranking review channel. Missing candidate-zone
+    # source blocks are NOT asserted to be mandatory requirements, and never
+    # gate screening. Ranking receives the actual source words as review data.
+    raw_clauses = [row for row in job.get("mandatory_clauses") or [] if isinstance(row, dict)]
+    fresh_source = any(row.get("scope_kind") or any(span.get("source_block_id") for span in row.get("source_spans", [])
+                                                   if isinstance(span, dict)) for row in raw_clauses)
+    review_source = str(job.get("description_cleaned") or job.get("description") or raw_jd_text)
+    if fresh_source or any(str(w).startswith("coverage_warning:unquoted_candidate_blocks:")
+                           for w in job.get("enrichment_diagnostics") or []):
+        block_ids = unquoted_candidate_block_ids(review_source, raw_clauses)
+    else:
+        block_ids = []
+    if job.get("shortlist_extraction_confidence") == "uncertain" or block_ids:
+        reasons = bounded(job.get("shortlist_uncertainty_reasons"), limit=4)
+        source_clauses = _bounded_values(job.get("shortlist_unverified_source_clauses"), limit=2, item_chars=220)
+        if block_ids:
+            reasons = ["unquoted_candidate_source_blocks", *reasons][:4]
+            blocks = source_blocks(review_source)
+            # Do not cut a clause in the middle and detach its qualifiers.
+            reviewed_texts = [review_source[blocks[block_id].start:blocks[block_id].end].strip()
+                              for block_id in block_ids if blocks[block_id].end - blocks[block_id].start <= 350]
+            source_clauses = list(dict.fromkeys([*reviewed_texts, *source_clauses]))[:4]
         requirements["extraction_uncertainty"] = {
             "status": "incomplete_or_unverified",
-            "reasons": bounded(job.get("shortlist_uncertainty_reasons"), limit=4),
+            "reasons": reasons,
+            **({"unquoted_candidate_block_count": len(block_ids),
+                "source_review_note": "Unverified source context only; assess its modality and scope. Do not treat every line as mandatory or language as an eligibility gate."}
+               if block_ids else {}),
         }
-        source_clauses = _bounded_values(job.get("shortlist_unverified_source_clauses"), limit=2, item_chars=220)
         if source_clauses:
             requirements["unverified_source_clauses"] = source_clauses
     if is_enrichment_fallback and not fallback_unusable:

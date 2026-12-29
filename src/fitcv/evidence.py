@@ -752,6 +752,11 @@ def build_required_skill_descriptors(
             or leaf.get("required") is False
             or leaf.get("compound_operator")
             or leaf.get("clause_type") not in {"required_skill", "technical"}
+            # Newly extracted source-anchored standalone facts are matched by
+            # StructuralSkillProof against the complete clause and exact skill
+            # anchor. Keep the ordinary path for legacy and compound leaves.
+            or leaf.get("scope_kind") in {"job_condition", "application_instruction"}
+            or (leaf.get("skill_text") and not leaf.get("compound_child"))
         ):
             continue
         requirement = str(leaf.get("value") or "").strip()

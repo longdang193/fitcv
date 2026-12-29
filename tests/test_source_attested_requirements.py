@@ -1,0 +1,245 @@
+"""Source-block extraction and typed proof through actual production entry points."""
+import json
+from pathlib import Path
+
+import pytest
+import yaml
+
+from fitcv.contracts import build_requirement_occurrences
+from fitcv.enrich import build_extraction_prompt, merge_scraped_and_enriched, parse_extraction_response
+from fitcv.pipeline_stage_runner import _execute_requirement_aware_shortlist_stage
+from fitcv.requirement_source_blocks import render_source_blocks, source_blocks
+from fitcv.shortlist_selection import validate_evidence_manifest
+
+
+def clause(oid, text, block="B1", *, kind="qualification", skill=None, scope="candidate", **kw):
+    return {"occurrence_id": oid, "value": text, "source_text": text, "source_block_id": block,
+            "clause_type": kind, "scope_kind": scope,
+            **({"skill_text": skill} if skill else {}), **kw}
+
+
+def job(source, clauses, **fields):
+    result = parse_extraction_response(json.dumps({"mandatory_clauses": clauses, **fields}), {})
+    assert not result["errors"]
+    return merge_scraped_and_enriched(
+        {"job_url": "https://example.test/jobs/123", "title": "Analytics internship", "description": source},
+        result["parsed"], {},
+    )
+
+
+def run(j):
+    profile = yaml.safe_load(Path("data/candidate_profile.v2.sample.yaml").read_text(encoding="utf-8"))
+    state = {}
+    admitted, *_ = _execute_requirement_aware_shortlist_stage(
+        run_id="typed-source", state=state, profile=profile, passed_jobs=[j],
+        config={"pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"},
+                "evidence_retrieval": {"semantic_alignment": {"enabled": False}}},
+        reporter=None, pipeline_store=object(), persist=False,
+    )
+    assert admitted
+    return admitted[0]
+
+
+def test_prompt_lines_are_not_source_text_and_crlf_offsets_stay_exact():
+    source = "Requirements:\r\n\r\nPython\r\nSQL"
+    assert render_source_blocks(source) == "[B1] Requirements:\r\n\r\n[B2] Python\r\n[B3] SQL"
+    assert [source[b.start:b.end] for b in source_blocks(source).values()] == ["Requirements:", "Python", "SQL"]
+    assert "[B2] Python" not in build_extraction_prompt(source, {})
+    config = {"prompts": {"enrich": {"extraction": {"prompt_id": "enrich.extraction.source_attested.v2"}}}}
+    assert "[B2] Python" in build_extraction_prompt(source, {}, config)
+    row = job(source, [clause("sql", "SQL", "B3", kind="required_skill", skill="SQL")])
+    span = row["mandatory_clauses"][0]["source_spans"][0]
+    assert span["start"] == source.index("SQL") and source[span["start"]:span["end"]] == "SQL"
+    assert span["source_block_id"] == "B3"
+
+
+def test_repeated_quote_is_disambiguated_by_source_block_not_first_hit():
+    source = "Preferred:\nPython\nRequirements:\nPython"
+    row = job(source, [clause("required", "Python", "B4", kind="required_skill", skill="Python")])
+    assert row["mandatory_clauses"][0]["source_spans"][0]["start"] == source.rindex("Python")
+    ambiguous = job(source, [clause("ambiguous", "Python", "B99", kind="required_skill", skill="Python")])
+    assert ambiguous["mandatory_clauses"][0]["source_grounding"] == "unverified"
+
+
+def test_wrong_block_recovers_unique_literal_only():
+    source = "Requirements:\nPython\nSQL"
+    row = job(source, [clause("sql", "SQL", "B2", kind="required_skill", skill="SQL")])
+    assert row["mandatory_clauses"][0]["source_grounding"] == "verified"
+    assert row["mandatory_clauses"][0]["source_spans"][0]["source_block_id"] == "B3"
+    bad = job(source, [clause("sql", "R", "B2", kind="required_skill", skill="R")])
+    assert bad["mandatory_clauses"][0]["source_grounding"] == "unverified"
+
+
+def test_actual_alternative_with_full_constituents_retains_group_and_shared_scope():
+    source = "Du hast einen Bachelor-Abschluss mit Top-Noten oder befindest dich aktuell im Gap Year oder im Master-Studium."
+    rows = [
+        clause("group", source, kind="education", compound_operator="OR", child_occurrence_ids=["degree", "gap", "master"]),
+        clause("degree", "einen Bachelor-Abschluss mit Top-Noten", kind="education"),
+        clause("gap", "befindest dich aktuell im Gap Year", kind="employment_constraint"),
+        clause("master", "im Master-Studium", kind="education"),
+    ]
+    j = job(source, rows)
+    assert all(c["source_grounding"] == "verified" for c in j["mandatory_clauses"])
+    assert len(build_requirement_occurrences(j)) == 4
+    assert "Top-Noten" in j["mandatory_clauses"][1]["value"]
+
+
+@pytest.mark.parametrize("source,block", [
+    ("No Python or SQL required", "B1"),
+    ("Python or SQL and Kubernetes", "B1"),
+    ("Preferred skills:\nPython or SQL", "B2"),
+    ("Python or SQL\nis not required", "B1"),
+])
+def test_fresh_group_cannot_attest_truncated_or_optional_scope(source, block):
+    j = job(source, [
+        clause("group", "Python or SQL", block, compound_operator="OR", child_occurrence_ids=["py", "sql"]),
+        clause("py", "Python", block, kind="required_skill", skill="Python"),
+        clause("sql", "SQL", block, kind="required_skill", skill="SQL"),
+    ])
+    assert all(c["source_grounding"] == "unverified" for c in j["mandatory_clauses"])
+
+
+@pytest.mark.parametrize("operator,connector,expected", [("AND", "and", "P"), ("OR", "or", "S")])
+def test_grounded_groups_preserve_existing_and_or_candidate_proof(operator, connector, expected):
+    source = f"Python {connector} Kubernetes"
+    j = job(source, [
+        clause("group", source, compound_operator=operator, child_occurrence_ids=["py", "kube"]),
+        clause("py", "Python", kind="required_skill", skill="Python"),
+        clause("kube", "Kubernetes", kind="required_skill", skill="Kubernetes"),
+    ])
+    result = run(j)
+    assert next(s for s in result["coverage"]["states"] if s["occurrence_id"] == "group")["state"] == expected
+
+
+def test_literal_skill_hint_reuses_typed_candidate_fact_without_proving_qualifier():
+    quote = "Practical experience developing reproducible pipelines with Python"
+    j = job(quote, [clause("py", quote, kind="required_skill", skill="Python")],
+            required_skills=[quote], required_skill_entities=[{"raw_text": quote, "canonical": "python", "confidence": 0.99}])
+    result = run(j)
+    required = [s for s in result["coverage"]["states"] if s["category"] == "required"]
+    assert len(required) == 1
+    assert required[0]["occurrence_id"] == "py" and required[0]["state"] == "P"
+    assert required[0]["evidence_ids"]
+    validate_evidence_manifest(result["clause_coverage"]["evidence_manifest"], result["stage5_evidence"])
+
+
+@pytest.mark.parametrize("source,quote,skill", [
+    ("No Python required", "Python", "Python"),
+    ("Python or SQL and Kubernetes", "Python", "Python"),
+    ("Python and Kubernetes", "Python and Kubernetes", "Python"),
+    ("Experience with Tableau", "Experience with Tableau", "Python"),
+    ("Preferred skills:\nPython", "Python", "Python"),
+    ("Interest in Python", "Interest in Python", "Python"),
+])
+def test_malformed_or_scoped_skill_hint_does_not_create_any_positive_proof(source, quote, skill):
+    block = "B2" if "\n" in source else "B1"
+    result = run(job(source, [clause("py", quote, block, kind="required_skill", skill=skill)]))
+    assert not any(s["state"] in {"S", "P"} for s in result["coverage"]["states"] if s["category"] == "required")
+
+
+def test_job_condition_is_delegated_but_availability_is_not_proven():
+    quote = "Arbeitsort: Vor Ort"
+    result = run(job(quote, [clause("term", quote, kind="employment_constraint", scope="job_condition")]))
+    assert result["coverage"]["required"]["total"] == 0
+    assert result["coverage"]["job_conditions"][0]["candidate_availability"] == "unknown"
+
+
+def test_candidate_availability_cannot_be_delegated_by_provider_scope_label():
+    source = "Start ab Februar 2027, du musst sechs Monate verfuegbar sein"
+    result = run(job(source, [clause("term", "Start ab Februar 2027", kind="employment_constraint", scope="job_condition")]))
+    assert result["coverage"]["required"]["unknown"] == 1
+    assert not result["coverage"].get("job_conditions")
+
+
+def test_unquoted_candidate_lines_are_advisory_not_new_requirements():
+    source = "Dein Profil\nPython\nErste Auslandserfahrungen gesammelt\nArbeitsumfeld & Benefits\nFlexible hours"
+    j = job(source, [clause("py", "Python", "B2", kind="required_skill", skill="Python")])
+    assert j["enrichment_diagnostics"] == ["coverage_warning:unquoted_candidate_blocks:B3"]
+    assert {r.occurrence_id for r in build_requirement_occurrences(j)} == {"py"}
+
+
+@pytest.mark.parametrize("quote", ["We use Python in our stack", "Experience selling Python courses"])
+def test_skill_mention_or_unrelated_action_does_not_establish_skill_proof(quote):
+    result = run(job(quote, [clause("py", quote, kind="required_skill", skill="Python")]))
+    assert result["coverage"]["required"]["unknown"] == 1
+
+
+@pytest.mark.parametrize("quote,value", [
+    ("Startdatum: fruehestens ab 15.03.2027", "Startdatum fruehestens ab 15.03.2027"),
+    ("Dauer: 6 Monate", "Dauer 6 Monate"),
+    ("Arbeitszeit: Vollzeit", "Arbeitszeit Vollzeit"),
+])
+def test_role_labels_preserve_separate_availability(quote, value):
+    quote = quote.replace("fruehestens", "frühestens")
+    value = value.replace("fruehestens", "frühestens")
+    c = clause("term", quote, kind="employment_constraint", scope="job_condition")
+    c["value"] = value
+    j = run(job(quote, [c]))
+    assert j["coverage"]["required"]["total"] == 0
+    assert j["coverage"]["job_conditions"][0]["candidate_availability"] == "unknown"
+
+
+def test_skill_hint_does_not_remove_existing_suite_component_partial_support():
+    quote = "Sicherer Umgang mit MS Office, insbesondere Excel und PowerPoint"
+    from fitcv.shortlist_structural_proof import StructuralSkillProof
+
+    j = job(quote, [clause("office", quote, kind="required_skill", skill="MS Office")])
+    item = {"evidence_id": "excel-fixture", "content_hash": "fixture",
+            "source_refs": [{"document_id": "fixture"}], "skills": ["Microsoft Excel"],
+            "text": "Built reporting dashboards using Microsoft Excel"}
+    candidates = list(StructuralSkillProof([item], {}).candidates(j))
+    assert len(candidates) == 1
+    assessment = candidates[0]["requirement_assessments"]["office"]
+    assert assessment["canonical_match"] and not assessment["qualified_support"]
+
+
+def test_unquoted_candidate_line_is_visible_to_existing_ranking_review_channel():
+    from fitcv.ai_score import build_ranking_job_input
+
+    source = "Qualifikationen\nPython\nErste Auslandserfahrungen gesammelt\nZusätzliche Informationen\nFlexible hours"
+    j = job(source, [clause("py", "Python", "B2", kind="required_skill", skill="Python")])
+    data = json.loads(build_ranking_job_input(j, {})["job_requirements"])
+    assert data["unverified_source_clauses"] == ["Erste Auslandserfahrungen gesammelt"]
+    assert data["extraction_uncertainty"]["unquoted_candidate_block_count"] == 1
+    assert data["mandatory_clauses"][0]["scope_kind"] == "candidate"
+    assert all(c["value"] != "Erste Auslandserfahrungen gesammelt" for c in data["mandatory_clauses"])
+
+
+def test_experimental_prompt_is_opt_in_and_cache_contracts_are_distinct():
+    from fitcv.enrich import get_enrich_prompt_provenance, build_enrich_contract_fingerprint
+
+    config = {"prompts": {"enrich": {"extraction": {"prompt_id": "enrich.extraction.source_attested.v2"}}}}
+    baseline = get_enrich_prompt_provenance({})
+    pilot = get_enrich_prompt_provenance(config)
+    assert baseline["prompt_id"] == "enrich.extraction.v1"
+    assert pilot["prompt_id"] == "enrich.extraction.source_attested.v2"
+    assert baseline["effective_prompt_sha256"] != pilot["effective_prompt_sha256"]
+    assert build_enrich_contract_fingerprint({})["fingerprint"] != build_enrich_contract_fingerprint(config)["fingerprint"]
+
+def test_missing_provider_occurrence_id_is_derived_from_exact_source_and_routes_proof():
+    source = "Qualifikationen:\nCurrently enrolled university student"
+    c = clause("unused", "Currently enrolled university student", "B2", kind="education")
+    c.pop("occurrence_id")
+    j = job(source, [c], education=["Currently enrolled university student"])
+    record = j["mandatory_clauses"][0]
+    assert record["occurrence_id"].startswith("req-source:")
+    assert job(source, [c])["mandatory_clauses"][0]["occurrence_id"] == record["occurrence_id"]
+    assert len(build_requirement_occurrences(j)) == 1
+    assert run(j)["coverage"]["required"]["supported"] == 1
+
+
+def test_missing_id_on_job_label_is_derived_and_candidate_availability_stays_unknown():
+    c = clause("unused", "Startdatum: ab sofort", kind="employment_constraint", scope="job_condition")
+    c.pop("occurrence_id")
+    result = run(job("Startdatum: ab sofort", [c]))
+    assert result["coverage"]["required"]["total"] == 0
+    assert result["coverage"]["job_conditions"][0]["candidate_availability"] == "unknown"
+
+
+def test_repeated_fresh_identical_wording_in_distinct_blocks_has_distinct_generated_ids():
+    source = "Python\nPython"
+    a, b = clause("unused", "Python", "B1", kind="required_skill", skill="Python"), clause("unused", "Python", "B2", kind="required_skill", skill="Python")
+    a.pop("occurrence_id")
+    b.pop("occurrence_id")
+    rows = job(source, [a,b])["mandatory_clauses"]
+    assert rows[0]["occurrence_id"] != rows[1]["occurrence_id"]
