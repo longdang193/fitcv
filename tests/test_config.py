@@ -2160,7 +2160,7 @@ def test_apply_runtime_synonym_overlay_recompiles_semantic_policy() -> None:
         uploaded_at="2026-07-17T00:00:00Z",
     )
 
-    assert updated["semantic_policy"]["maps"]["skill"] == {
+    assert {key: updated["semantic_policy"]["maps"]["skill"][key] for key in ("gcp", "k8s")} == {
         "gcp": "google cloud",
         "k8s": "kubernetes",
     }

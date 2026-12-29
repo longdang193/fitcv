@@ -105,9 +105,39 @@ def semantic_policy_content_fingerprint(policy: Mapping[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+# Stable, unambiguous product aliases and direct bilingual skill names. They
+# are exact terms, not interpretation of prose or provider-proposed translations.
+_BUILTIN_EXACT_SKILL_ALIASES = {
+    "excel": "microsoft excel", "ms excel": "microsoft excel", "ms-excel": "microsoft excel",
+    "ms-office (excel)": "microsoft excel", "ms office (excel)": "microsoft excel",
+    "powerpoint": "microsoft powerpoint", "ms powerpoint": "microsoft powerpoint", "ms-powerpoint": "microsoft powerpoint",
+    "ms office": "microsoft office", "ms-office": "microsoft office",
+    "ms word": "microsoft word", "ms-word": "microsoft word", "ms outlook": "microsoft outlook",
+    "data analysis skills": "data analysis", "datenanalyse": "data analysis",
+    "datenmodellierung": "data modeling", "datenqualit\u00e4t": "data quality",
+    "datenvisualisierung": "data visualization", "berichtswesen": "reporting",
+    "performance-auswertungen": "performance analysis",
+}
+
+
+def _compile_skill_map(configured: object) -> dict[str, str]:
+    # Validate explicit policy first and preserve every explicit alias,
+    # including identity maps and reversed canonical choices.
+    effective = _compile_map(configured, "skill")
+    for alias, target in sorted(_BUILTIN_EXACT_SKILL_ALIASES.items()):
+        if alias in effective:
+            continue
+        resolved = target
+        while resolved in effective and effective[resolved] != resolved:
+            resolved = effective[resolved]
+        if resolved != alias:  # an explicit reverse choice must not become a cycle
+            effective[alias] = target
+    return _compile_map(effective, "skill")
+
+
 def compile_semantic_policy(config: Mapping[str, object]) -> dict[str, Any]:
     maps = {
-        "skill": _compile_map(config.get("skill_synonyms"), "skill"),
+        "skill": _compile_skill_map(config.get("skill_synonyms")),
         "domain": _compile_map(config.get("domain_alias_map"), "domain"),
         "role_family": _compile_map(config.get("role_family_alias_map"), "role_family"),
     }
