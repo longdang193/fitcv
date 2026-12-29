@@ -6,6 +6,7 @@ computed from the same unmodified description later used for character offsets.
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 from collections.abc import Iterator
 from dataclasses import dataclass
 
@@ -144,6 +145,86 @@ _OTHER_HEADING = re.compile(
 )
 
 
+# Only explicitly recognized headings establish a noncandidate zone. An inline
+# heading has a colon; a new unrecognized heading resets scope to unknown.
+# Retain a clear candidate requirement even if it is placed under the wrong
+# heading, or follows independent employer context on the same line.
+_CANDIDATE_CUE = re.compile(
+    r"\b(?:(?:candidates?|applicants?|you|du|sie|bewerber(?:innen)?)\s+(?:must|need to|are required to|musst|m\u00fcssen|ben\u00f6tigst|ben\u00f6tigen)"
+    r"|must have|must know|required(?: skills?| knowledge| experience)?|erforderlich|vorausgesetzt|zwingend)\b", re.I,
+)
+_CLAUSE_BREAK = re.compile(r";|(?<=[.!?])\s+")
+_UNKNOWN_INLINE_HEADING = re.compile(r"[^\W\d_]+(?:[ /&-]+[^\W\d_]+){0,5}", re.UNICODE)
+_OPEN_CANDIDATE_CUE = re.compile(r"(?:must have|must know|required|erforderlich|vorausgesetzt)\s*$", re.I)
+
+
+def _is_candidate_heading(heading: str) -> bool:
+    return bool(_CANDIDATE_HEADING.fullmatch(heading) or _REQUIRED_HEADING.fullmatch(heading + ":"))
+
+
+def _block_zone(text: str, current: str) -> tuple[str, bool]:
+    """Return zone and heading-only flag; recognize inline and bare headings."""
+    content = strip_source_bullet(text).strip("*").strip()
+    heading, separator, body = content.partition(":")
+    heading = heading.strip().strip("*").strip()
+    if _is_candidate_heading(heading):
+        return "candidate", not body.strip("* ")
+    if _OTHER_HEADING.fullmatch(heading) or optional_source_heading(heading):
+        return "other", not body.strip("* ")
+    if separator and not _DISCOURSE_PREFIX.fullmatch(heading + ":") and (not body.strip("* ") or _UNKNOWN_INLINE_HEADING.fullmatch(heading)):
+        return "unknown", not body.strip("* ")
+    return current, False
+
+
+def noncandidate_source_spans(source: str, blocks: dict[str, SourceBlock]):
+    """Build a cheap per-description classifier for exact citation offsets.
+
+    Return true only if every intersected source line is in an explicitly
+    noncandidate section and no local affirmative candidate cue exists. A
+    provider block ID never establishes zone; the verified offsets do.
+    """
+    zone = "unknown"
+    lines = []
+    for block in blocks.values():
+        zone, heading_only = _block_zone(source[block.start:block.end], zone)
+        lines.append((block, zone, heading_only))
+    starts = [block.start for block, _, _ in lines]
+
+    def noncandidate(start: int, end: int) -> bool:
+        first = bisect_right(starts, start) - 1
+        if first < 0:
+            return False
+        for index in range(first, len(lines)):
+            block, scope, heading_only = lines[index]
+            if block.start >= end:
+                break
+            if scope != "other" or heading_only or start >= block.end:
+                return False
+            left, right = max(start, block.start), min(end, block.end)
+            line = source[block.start:block.end]
+            # Bound candidate cues to the same proposition, not a later
+            # semicolon-separated requirement in employer context.
+            local_start, local_end = 0, len(line)
+            for boundary in _CLAUSE_BREAK.finditer(line):
+                if boundary.end() <= left - block.start:
+                    local_start = boundary.end()
+                elif boundary.start() >= right - block.start:
+                    local_end = boundary.start()
+                    break
+            proposition = line[local_start:local_end]
+            prefix, separator, _ = proposition.partition(":")
+            if (_CANDIDATE_CUE.search(proposition)
+                    or (separator and _is_candidate_heading(prefix.strip()))):
+                return False
+            if index > 0 and left == block.start:
+                previous = lines[index - 1][0]
+                if _OPEN_CANDIDATE_CUE.search(source[previous.start:previous.end]):
+                    return False
+        return True
+
+    return noncandidate
+
+
 _DISCOURSE_PREFIX = re.compile(r"(?:last but not least|lastly|finally|zu guter letzt|nicht zuletzt)\s*:", re.I)
 _MATERIAL_TEXT = re.compile(r"[\w+#]")
 
@@ -157,7 +238,7 @@ def _incomplete_block(source: str, block: SourceBlock, ranges: list[tuple[int, i
             gap = source[cursor:left]
             if cursor == block.start:
                 gap = strip_source_bullet(gap)
-                if _DISCOURSE_PREFIX.fullmatch(gap) or _REQUIRED_HEADING.fullmatch(gap):
+                if _DISCOURSE_PREFIX.fullmatch(gap) or (gap.endswith(":") and _is_candidate_heading(gap[:-1].strip())):
                     gap = ""
             if _MATERIAL_TEXT.search(gap):
                 return True
@@ -199,12 +280,18 @@ def unquoted_candidate_block_ids(source: str, clauses: list[dict], *, require_co
     for block in source_blocks(source).values():
         text = strip_source_bullet(source[block.start:block.end]).strip()
         heading = text.rstrip(":").strip()
-        if _CANDIDATE_HEADING.fullmatch(heading):
-            active = True
-            continue
-        if _OTHER_HEADING.fullmatch(heading) or optional_source_heading(heading):
-            active = False
-            continue
+        if require_complete:
+            zone, heading_only = _block_zone(text, "candidate" if active else "unknown")
+            active = zone == "candidate"
+            if heading_only:
+                continue
+        else:
+            if _CANDIDATE_HEADING.fullmatch(heading):
+                active = True
+                continue
+            if _OTHER_HEADING.fullmatch(heading) or optional_source_heading(heading):
+                active = False
+                continue
         if not active or not text or text.endswith(":"):
             continue
         while at < len(ranges) and ranges[at][1] <= block.start:
@@ -217,7 +304,7 @@ def unquoted_candidate_block_ids(source: str, clauses: list[dict], *, require_co
 
 # Explicit, persisted opt-in mode. Legacy enrichment remains compatible.
 SOURCE_ATTESTED_SKILL_MODE = "source_attested_projection_v1"
-SOURCE_ATTESTED_SCOPE_REVISION = "scope_v3"
+SOURCE_ATTESTED_SCOPE_REVISION = "scope_v4"
 
 
 def source_attested_skill_mode(job) -> bool:

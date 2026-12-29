@@ -32,7 +32,7 @@ from typing import Iterator, Any, Callable, Mapping, NotRequired, TypedDict
 from pydantic import BaseModel as _BaseModel, Field as _Field, ValidationError as _ValidationError
 from fitcv.requirement_source_blocks import (
     complete_group_scope, quote_matches, render_source_blocks, source_blocks, unique_match, unquoted_candidate_block_ids,
-    SOURCE_ATTESTED_SKILL_MODE, source_attested_skill_mode, project_required_skill_entities,
+    SOURCE_ATTESTED_SKILL_MODE, source_attested_skill_mode, project_required_skill_entities, noncandidate_source_spans,
 )
 from fitcv.config import (
     get_enrich_extraction_model,
@@ -1807,6 +1807,7 @@ def _attach_mandatory_clause_spans(
     source = str(description or "")
     child_ids = {str(child) for clause in clauses for child in clause.get("child_occurrence_ids") or []}
     blocks = source_blocks(source)
+    noncandidate = noncandidate_source_spans(source, blocks) if source_attested else None
     attached: list[dict[str, Any]] = []
     supplied_span_ids: set[int] = set()
     for clause in clauses:
@@ -1886,6 +1887,15 @@ def _attach_mandatory_clause_spans(
                 supplied_span_ids.add(id(attached_span))
         record["source_spans"] = spans
         record["source_grounding"] = "verified" if any(span["start"] is not None for span in spans) else "unverified"
+        if (noncandidate is not None and record.get("required") is True
+                and record.get("clause_type") in {"required_skill", "technical", "qualification", "mandatory"}
+                and record.get("scope_kind") not in {"job_condition", "application_instruction"}
+                and spans and all(type(span.get("start")) is int and type(span.get("end")) is int
+                                  and noncandidate(span["start"], span["end"]) for span in spans)):
+            # Explicit employer/optional section context is relevance, not a
+            # candidate requirement. Retain the source citation for auditing.
+            record["required"] = False
+            record["qualifiers"] = {**(record.get("qualifiers") or {}), "source_modality": "noncandidate_context"}
         attached.append(record)
     _validate_grounded_clause_graph(attached, source, supplied_span_ids, source_attested=source_attested)
     for record in attached:
