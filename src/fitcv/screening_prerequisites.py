@@ -28,6 +28,39 @@ _PHD_FIELD_ALTERNATIVE = re.compile(
     r"(?:,?\s+in\s+(?:your|the)\s+(?:third|3rd)\s+year\s+or\s+later)?[.!]?", re.I
 )
 _YEAR_ALTERNATIVE = re.compile(r"\bor\s+later\b|\boder\s+später\b", re.I)
+# This exception can turn an OR from ambiguous into a hard exclusion. Only
+# grant it where the cited enrolment phrase has a compatible requirement
+# scope, not merely because the extractor labels a literal quote required.
+_PHD_REQUIREMENT_PREFIX = re.compile(
+    r"(?:(?:you\s+)?(?:are|must\s+be|need\s+to\s+be)|"
+    r"applicants?\s+must\s+be|candidates?\s+must\s+be|"
+    r"we\s+require|currently|(?:mandatory|required|essential|minimum)"
+    r"(?:\s+(?:qualifications?|requirements?|education))?\s*:?)", re.I
+)
+_OPTIONAL_EDUCATION_HEADING = re.compile(
+    r"(?:preferred|optional|desirable|nice\s+to\s+have|ideally|idealerweise|"
+    r"wünschenswert|von\s+vorteil)"
+    r"(?:\s+(?:qualifications?|requirements?|skills?|experience|education|"
+    r"criteria|background|kenntnisse|erfahrung|voraussetzungen))*\s*:?", re.I
+)
+_REQUIRED_EDUCATION_HEADING = re.compile(
+    r"(?:(?:required|mandatory|essential|minimum)(?:\s+"
+    r"(?:qualifications?|requirements?|skills?|experience|education|criteria|background))*|"
+    r"qualifications?|requirements?|your\s+profile|who\s+you\s+are|"
+    r"what\s+you\s+bring|what\s+you\s+need|"
+    r"we(?:'|’)d\s+love\s+to\s+meet\s+you\s+if\s+you\s+are)\s*:?", re.I
+)
+_NON_DOCTORAL_PATH = re.compile(
+    r"\b(?:master|bachelor)(?:['’]s)?\s+(?:degrees?|students?|candidates?|graduates?|programmes?|programs?|in)\b|"
+    r"\b(?:master|bachelor)stud\w*\b|\b(?:[mb]\.\s*(?:sc|a)\.?)\b|"
+    r"\b(?:equivalent|comparable|relevant)\s+(?:(?:industry|professional|work|research)\s+)?experience\b", re.I
+)
+_ALTERNATIVE_ELIGIBILITY = re.compile(
+    r"\b(?:alternatives?|alternatively|instead|consider(?:ed|s)?|welcome(?:d)?|"
+    r"accept(?:ed|able|s)?|eligible|(?:may|can)\s+(?:also\s+)?apply|open\s+to|"
+    r"alternativ|willkommen|können\s+sich\s+bewerben)\b", re.I
+)
+
 _MANDATORY_INTERNSHIP = re.compile(r"\bmandatory internship\b|\bcompulsory internship\b|\bpflichtpraktik(?:um(?:s)?|a|ant(?:in|:in|\*in)?)\b", re.I)
 _MANDATORY_INTERNSHIP_PROOF = re.compile(
     r"\b(?:prescribed|required|proof|confirmation|regulations|must|curricul\w*|"
@@ -118,9 +151,91 @@ def _credential_evidence(profile: Mapping[str, Any], pattern: re.Pattern[str], *
     return allow_certifications and any(pattern.search(_text(entry.get("name") or entry.get("title"))) for entry in _rows(profile, "certifications"))
 
 
+def _source_anchor_bounds(
+    source: str, span: Mapping[str, Any], quote: str, *, unique_fallback: bool = False,
+) -> tuple[int, int] | None:
+    """Bind the quotation to its actual witnessed occurrence.
+
+    Older rows may omit offsets. A unique literal occurrence is adequate for
+    the narrow doctoral exception, but ambiguous or invalid supplied offsets
+    must never select a different occurrence of the same words.
+    """
+    start, end = span.get("start"), span.get("end")
+    if type(start) is int and type(end) is int:
+        if 0 <= start < end <= len(source) and _text(source[start:end]).casefold() == quote.casefold():
+            return start, end
+        return None
+    if start is not None or end is not None or not unique_fallback:
+        return None
+    pattern = r"\s+".join(re.escape(part) for part in quote.split())
+    matches = re.finditer(r"(?<!\w)" + pattern + r"(?!\w)", source, re.I)
+    match = next(matches, None)
+    if match is None or next(matches, None) is not None:
+        return None
+    return match.span()
+
+
+def _shared_doctoral_requirement_scope(source: str, start: int, end: int) -> bool:
+    """Reject optional, negative, truncated, or otherwise unclear modality.
+
+    Keep the surrounding line structure to distinguish qualification headings
+    from individual bullets. Only permit a complete qualification line or a
+    narrow explicit requirement prefix; a literal phrase within a larger
+    narrative is not independent proof of mandatory status.
+    """
+    before = source[:start]
+    after = source[end:]
+    boundary = r"[\s,;.:()\[\]{}–—-]*"
+    if re.search(r"(?:\b(?:or|oder|alternatively)\b|/)" + boundary + r"$", before[-100:], re.I) or re.match(
+        boundary + r"(?:or\b|oder\b|alternatively\b|/)", after[:100], re.I
+    ):
+        return False
+
+    line_prefix = before.rsplit("\n", 1)[-1]
+    # A previous sentence can precede the cited requirement on the same line.
+    # Do not split off internal punctuation or negation within its own clause.
+    prefix = re.split(r"(?<=[.!?])\s+", line_prefix)[-1]
+    prefix = _text(prefix).lstrip("•*-–— ").strip()
+    if prefix and not _PHD_REQUIREMENT_PREFIX.fullmatch(prefix):
+        return False
+
+    # A parenthetical qualification or any unfinished same-sentence text may
+    # change the modality or introduce a missing alternative. A punctuation
+    # boundary is safe to inspect separately in the wider source below.
+    suffix = _text(after.split("\n", 1)[0])
+    if suffix:
+        if source[end-1:end] not in ".!?" and not re.match(r"^[.!?](?:\s|$)", suffix):
+            return False
+        # A qualifier can follow even a captured terminal punctuation mark.
+        if re.match(boundary + r"(?:preferred|optional|desirable|not\s+(?:required|mandatory|necessary))\b", suffix, re.I):
+            return False
+    elif re.match(r"\s*[\[(]\s*(?:preferred|optional|desirable|not\s+(?:required|mandatory|necessary))\b", after, re.I):
+        # Also recognize a wrapped parenthetical on its own continuation line.
+        return False
+
+    # Recognize the nearest explicit qualification heading, even when other
+    # bullets intervene. An explicit mandatory prefix on this line overrides
+    # an earlier heading, but an unqualified bullet under Preferred does not.
+    if not prefix:
+        for line in reversed(before.splitlines()[:-1] if line_prefix else before.splitlines()):
+            heading = _text(line).strip("•*-–— ")
+            if _OPTIONAL_EDUCATION_HEADING.fullmatch(heading):
+                return False
+            if _REQUIRED_EDUCATION_HEADING.fullmatch(heading):
+                break
+
+    # The model can omit a separate, source-explicit alternative applicant
+    # path. Inspect sentences/lines, not raw token proximity: mentioning a
+    # degree or experience in unrelated narrative is not enough.
+    for segment in re.split(r"\n|(?<=[.!?])\s+", source):
+        if _NON_DOCTORAL_PATH.search(segment) and _ALTERNATIVE_ELIGIBILITY.search(segment):
+            return False
+    return True
+
+
 def _source_proves_shared_doctoral_status(
     quote: str, row: Mapping[str, Any], children: Mapping[str, Mapping[str, Any]],
-    source: str, quote_start: int,
+    source: str, anchor: tuple[int, int] | None,
 ) -> bool:
     """An OR can vary the academic field while keeping PhD enrolment mandatory.
 
@@ -130,7 +245,7 @@ def _source_proves_shared_doctoral_status(
     leave the OR ambiguous.
     """
     without_year = _YEAR_ALTERNATIVE.sub("", quote)
-    if not _PHD_FIELD_ALTERNATIVE.fullmatch(quote) or _AMBIGUOUS_ALT.search(without_year):
+    if anchor is None or not _PHD_FIELD_ALTERNATIVE.fullmatch(quote) or _AMBIGUOUS_ALT.search(without_year):
         return False
     # A single complete parent anchor is necessary: another parent span may
     # express an alternative not captured by the direct child anchors.
@@ -140,35 +255,33 @@ def _source_proves_shared_doctoral_status(
     child_ids = row.get("child_occurrence_ids")
     if not isinstance(child_ids, list) or len(set(map(str, child_ids))) < 2:
         return False
-    parent_quote = quote.casefold()
+    parent_start, parent_end = anchor
+    parent_source = source[parent_start:parent_end]
     for child_id in child_ids:
         child = children.get(str(child_id))
         if not child or child.get("source_grounding") != "verified" or child.get("required") is not True:
             return False
         spans = child.get("source_spans")
-        if not isinstance(spans, list) or not spans or not all(
-            isinstance(span, Mapping) and span.get("source_field") == "description"
-            and _text(span.get("text")) and _text(span.get("text")).casefold() in parent_quote
-            for span in spans
-        ):
+        if not isinstance(spans, list) or not spans:
             return False
+        for span in spans:
+            if not isinstance(span, Mapping) or span.get("source_field") != "description":
+                return False
+            child_quote = _text(span.get("text"))
+            if not child_quote:
+                return False
+            if span.get("start") is not None or span.get("end") is not None:
+                child_anchor = _source_anchor_bounds(source, span, child_quote)
+                if child_anchor is None or not parent_start <= child_anchor[0] < child_anchor[1] <= parent_end:
+                    return False
+            elif _source_anchor_bounds(parent_source, span, child_quote, unique_fallback=True) is None:
+                return False
         # A conflicting explicit alternative in the parsed meaning must not be
         # silently ignored, even when its source anchor was too narrowly split.
         value = _text(child.get("value"))
         if _UNIVERSITY.search(value) and not _PHD_ENROLMENT.search(value):
             return False
-    # Guard truncated quotations when a disjunction continues immediately
-    # before or after the captured parent.
-    quote_end = quote_start + len(parent_quote)
-    before, after = source[max(0, quote_start-45):quote_start], source[quote_end:quote_end+45]
-    # An opening/closing delimiter can separate the alternative from the
-    # stored quote (for example, "(or a master's student)").
-    boundary = r"[\s,;.:()\[\]–—-]*"
-    if re.search(r"(?:\b(?:or|oder|alternatively)\b|/)" + boundary + r"$", before) or re.match(
-        boundary + r"(?:or\b|oder\b|alternatively\b|/)", after
-    ):
-        return False
-    return True
+    return _shared_doctoral_requirement_scope(source, *anchor)
 
 
 def _source_quotes(job: Mapping[str, Any]) -> list[tuple[str, bool, bool, bool]]:
@@ -177,7 +290,8 @@ def _source_quotes(job: Mapping[str, Any]) -> list[tuple[str, bool, bool, bool]]
     Re-check literal source presence even for verified metadata. Unverified
     extraction spans which can be independently located permit review only.
     """
-    source = _text(job.get("description_cleaned") or job.get("description")).casefold()
+    raw_source = str(job.get("description_cleaned") or job.get("description") or "")
+    source = _text(raw_source).casefold()
     rows = job.get("mandatory_clauses")
     if not source or not isinstance(rows, list):
         return []
@@ -205,17 +319,26 @@ def _source_quotes(job: Mapping[str, Any]) -> list[tuple[str, bool, bool, bool]]
             quote = _text(span.get("text"))
             if not quote or quote.casefold() not in source or _OPTIONAL.search(quote):
                 continue
-            # A preferred/optional qualifier immediately preceding an extracted
-            # quote must not turn into a source-proven requirement.
-            idx = source.find(quote.casefold())
-            if re.search(r"(?:ideally|preferred|optional|desirable|idealerweise|wünschenswert|von vorteil)\s*[:–-]?\s*$", source[max(0, idx-40):idx], re.I):
-                continue
-            end = idx + len(quote.casefold())
-            if re.match(r"\s*(?:is|are)?\s*(?:not required|not necessary|not a requirement|nicht erforderlich|nicht notwendig|kein muss|optional|preferred|wünschenswert)", source[end:end+45], re.I):
-                continue
+            # Prefer verified offsets when available; the first occurrence of
+            # identical words may be under a different qualification heading.
             is_or = row.get("compound_operator") == "OR"
+            anchor = _source_anchor_bounds(
+                raw_source, span, quote, unique_fallback=is_or and bool(_PHD_FIELD_ALTERNATIVE.fullmatch(quote))
+            )
+            if anchor is not None:
+                start, end = anchor
+                before = _text(raw_source[max(0, start-200):start]).casefold()[-40:]
+                after = _text(raw_source[end:end+200]).casefold()[:45]
+            else:
+                idx = source.find(quote.casefold())
+                end = idx + len(quote.casefold())
+                before, after = source[max(0, idx-40):idx], source[end:end+45]
+            if re.search(r"(?:ideally|preferred|optional|desirable|idealerweise|wünschenswert|von vorteil)\s*[:–-]?\s*$", before, re.I):
+                continue
+            if re.match(r"\s*(?:is|are)?\s*(?:not required|not necessary|not a requirement|nicht erforderlich|nicht notwendig|kein muss|optional|preferred|wünschenswert)", after, re.I):
+                continue
             shared_phd = is_or and _source_proves_shared_doctoral_status(
-                quote, row, children, source, idx
+                quote, row, children, raw_source, anchor
             )
             result.append((quote, row.get("source_grounding") == "verified", is_or, shared_phd))
     return result

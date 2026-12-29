@@ -383,6 +383,102 @@ def test_doctoral_or_does_not_invent_proof_for_other_or_incomplete_alternatives(
         assert not marks
 
 
+_PHD_SCOPE_TEST_QUOTE = "a PhD student in Statistics or a related field"
+
+
+def _production_phd_scope_job(description, *, occurrence="first"):
+    from fitcv.enrich import merge_scraped_and_enriched
+
+    quote = _PHD_SCOPE_TEST_QUOTE
+    start = description.index(quote) if occurrence == "first" else description.rindex(quote)
+
+    def clause(value, text, occurrence_id, **kwargs):
+        left = description.index(text, start)
+        record = _clause(text, kind="education", occurrence_id=occurrence_id, value=value, **kwargs)
+        record["source_spans"][0].update(start=left, end=left + len(text))
+        return record
+
+    job = merge_scraped_and_enriched(
+        _job("Statistics internship", description=description),
+        {"seniority": "entry", "mandatory_clauses": [
+            clause(quote, quote, "parent", compound_operator="OR", child_occurrence_ids=["field", "related"]),
+            clause("PhD student in Statistics", "in Statistics", "field"),
+            clause("PhD student in a related field", "a related field", "related"),
+        ]},
+    )
+    # Exercise the actual enrichment graph verifier, rather than fabricating
+    # verified metadata on an otherwise impossible source geometry.
+    assert len(job["mandatory_clauses"]) == 3
+    assert all(clause["source_grounding"] == "verified" and clause["required"] is True
+               for clause in job["mandatory_clauses"])
+    assert job["mandatory_clauses"][0]["source_spans"][0]["start"] == start
+    return job
+
+
+@pytest.mark.parametrize("description", [
+    "You do not need to be {q}.",
+    "It is not necessary to be {q}.",
+    "Preferred qualifications: {q}.",
+    "Preferred qualifications\n- Familiarity with Python\n- {q}\n- SQL",
+    "You are {q} (preferred but not required).",
+    "You are {q} (optional).",
+    "You are {q}\n(optional).",
+    "You are {q}. We also consider master's students.",
+    "You are {q}. Applicants with equivalent professional experience may apply.",
+    "You are {q}. Applicants with a master's degree can also apply.",
+    "You are {q} or a master's student.",
+    "You are {q} (or a master's student).",
+    "Our last intern was {q}.",
+])
+def test_shared_phd_scope_does_not_exclude_on_optional_or_alternative_source(description):
+    job = _production_phd_scope_job(description.format(q=_PHD_SCOPE_TEST_QUOTE))
+    assert _screen(job)["passed"]
+    assert assess_objective_prerequisites(job, _profile()) == []
+
+
+@pytest.mark.parametrize("description", [
+    "You are {q}.",
+    "Applicants must be {q}.",
+    "Applicants must be {q}. Candidates must also hold a master's degree.",
+    "Applicants must be {q}. Python or equivalent research experience is required.",
+    "REQUIRED QUALIFICATIONS\n- {q}\n- Research experience\n\nPREFERRED\n- Familiarity with Python",
+    "Preferred qualifications\n- Python\n\nREQUIRED QUALIFICATIONS\n- {q}",
+])
+def test_shared_phd_scope_retains_actual_mandatory_requirement(description):
+    job = _production_phd_scope_job(description.format(q=_PHD_SCOPE_TEST_QUOTE))
+    assert _screen(job)["rejected"][0]["reasons"] == ["objective_credential_conflict"]
+
+
+def test_repeated_phd_quote_uses_verified_occurrence_not_first_text_match():
+    q = _PHD_SCOPE_TEST_QUOTE
+    optional_second = _production_phd_scope_job(
+        f"Our last intern was {q}. Optional: {q}.", occurrence="last"
+    )
+    assert _screen(optional_second)["passed"]
+    mandatory_second = _production_phd_scope_job(
+        f"Optional: {q}. Mandatory: {q}.", occurrence="last"
+    )
+    assert _screen(mandatory_second)["rejected"][0]["reasons"] == ["objective_credential_conflict"]
+
+
+def test_repeated_phd_quote_without_offsets_cannot_establish_shared_proof():
+    q = _PHD_SCOPE_TEST_QUOTE
+    job = _production_phd_scope_job(f"You are {q}. Optional: {q}.")
+    for clause in job["mandatory_clauses"]:
+        for span in clause["source_spans"]:
+            span.pop("start")
+            span.pop("end")
+    assert _screen(job)["passed"]
+
+
+def test_shared_phd_invalid_supplied_offset_cannot_fall_back_to_another_occurrence():
+    q = _PHD_SCOPE_TEST_QUOTE
+    job = _production_phd_scope_job(f"You are {q}.")
+    parent = job["mandatory_clauses"][0]["source_spans"][0]
+    parent["start"] += 1
+    assert _screen(job)["passed"]
+
+
 def test_fos_school_placement_requires_school_stage_and_title_only_is_review():
     job = _source_job("FOS-Praktikant (m/w/d) – Marketing", "Praxisplatz für Dein FOS-Jahrespraktikum", kind="employment_constraint")
     assert _screen(job)["rejected"][0]["reasons"] == ["objective_credential_conflict"]
