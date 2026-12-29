@@ -76,9 +76,26 @@ def multiple_languages_mentioned(text: str) -> bool:
 def _coordinated_language_quote(text: str, language: str) -> bool:
     lang = _language_expression(language)
     connector = r"\s*-?\s*(?:(?:and|or|und|oder|sowie|and\s*/\s*or|und\s*/\s*oder)\s+|&\s*)"
-    return any(re.search(rf"{lang}{connector}{other}|{other}{connector}{lang}", text, re.I)
-               for name in _mentioned_languages(text) if name != canonical_language_name(language).casefold()
-               for other in [_language_expression(name)])
+    # A singular predicate belongs to its own language, not the preceding
+    # pair's modifier (e.g. Fluent English & German is optional).
+    individual_modality = (
+        r"\s+(?:is|ist|wäre)\s+(?:not\s+|nicht\s+)?"
+        r"(?:optional|required|mandatory|preferred|a\s+plus|an\s+advantage|"
+        r"erforderlich|notwendig|zwingend|wünschenswert|von\s+vorteil)\b"
+    )
+    return any(
+        re.search(rf"{lang}{connector}{other}|{other}{connector}{lang}", text, re.I)
+        and not re.search(rf"(?:{lang}|{other}){individual_modality}", text, re.I)
+        for name in _mentioned_languages(text) if name != canonical_language_name(language).casefold()
+        for other in [_language_expression(name)]
+    )
+
+
+def _adjacent_qualifiers(quote: str, language_expression: str, patterns: Sequence[tuple[str, str]]) -> list[str]:
+    return [name for name, pattern in patterns if re.search(
+        rf"(?:{pattern})[\s\-]*(?:in\s+)?{language_expression}|{language_expression}[\s\-:,()]*(?:{pattern})",
+        quote, re.I,
+    )]
 
 
 def explicit_language_level(evidence: Any, language: str, level: str) -> bool:
@@ -94,7 +111,10 @@ def explicit_language_level(evidence: Any, language: str, level: str) -> bool:
         if len(_mentioned_languages(quote)) <= 1:
             return True
         levels = {x.casefold() for x in re.findall(r"(?<!\w)[ABC][12](?!\w)", quote, re.I)}
-        if len(levels) == 1 and _coordinated_language_quote(quote, language):
+        # A separate adjacent qualitative requirement cannot acquire the
+        # peer's explicit CEFR level merely through a conjunction.
+        if (len(levels) == 1 and _coordinated_language_quote(quote, language)
+                and not _adjacent_qualifiers(quote, lang, _QUALITATIVE_PATTERNS)):
             return True
     return False
 
@@ -232,16 +252,18 @@ def qualitative_language_level(evidence: Any, language: str) -> str:
             continue
         matches = [(name, pattern) for name, pattern in _QUALITATIVE_PATTERNS if re.search(pattern, quote, re.I)]
         # Prefer specific phrases over their contained generic fallback (very good/good).
-        direct = [name for name, pattern in matches if re.search(
-            rf"(?:{pattern})[\s\-]*(?:in\s+)?{lang}|{lang}[\s\-:,()]*(?:{pattern})", quote, re.I
-        )]
+        direct = _adjacent_qualifiers(quote, lang, matches)
         if direct:
             levels.extend(direct)
         elif matches:
             strongest = matches[0][0]
             # Shared modifier on e.g. 'Fließende Deutsch- und Englischkenntnisse',
             # but not 'Fluent English; German is a plus'.
-            shared = len(_mentioned_languages(quote)) <= 1 or _coordinated_language_quote(quote, language)
+            # A directly attached CEFR level scopes this member separately.
+            # Do not import the peer's qualitative modifier into that fact.
+            shared = len(_mentioned_languages(quote)) <= 1 or (
+                _coordinated_language_quote(quote, language) and not _direct_cefr_spans(quote, language)
+            )
             if shared and (len(matches) == 1 or (strongest == "very_good" and all(n in {"very_good", "good"} for n, _ in matches))):
                 levels.append(strongest)
     return max(levels, key=lambda value: _QUALITATIVE_RANK[value], default="unspecified")

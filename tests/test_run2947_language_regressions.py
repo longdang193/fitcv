@@ -163,3 +163,72 @@ def test_ampersand_expands_exact_clipped_source_quote_on_enrichment():
     english = merged["language_requirements"][0]
     assert english["evidence"][0]["text"] == quote
     assert english["qualitative_level"] == "good"
+
+@pytest.mark.parametrize(
+    ("quote", "basic", "advanced"),
+    [
+        ("Basic English & German C1 required", "English", "German"),
+        ("Basic German & English C1 (mandatory)", "German", "English"),
+        ("Basic English and German C1 required", "English", "German"),
+        ("Good English & German C1 required", "English", "German"),
+    ],
+)
+def test_distinct_qualifications_do_not_share_peer_cefr(quote, basic, advanced):
+    assert not explicit_language_level(quote, basic, "c1")
+    assert explicit_language_level(quote, advanced, "c1")
+    assert qualitative_language_level(quote, advanced) == "unspecified"
+    ctx = build_candidate_fit_context(
+        {"languages": [{"name": "English", "level": "B1"}, {"name": "German", "level": "B1"}]},
+        valid_work_modes=[],
+    )
+    result = evaluate_language_fit(
+        [_requirement(basic, quote), _requirement(advanced, quote)], ctx,
+        POLICY["factors"]["language_fit"]["normalization"],
+    )
+    assert result["evidence"]["required_group_count"] == 2
+    assert result["evidence"]["required_language_gap_fraction"] == .5
+
+
+@pytest.mark.parametrize(
+    ("quote", "fluent", "independent"),
+    [
+        ("Fluent English & German is optional", "English", "German"),
+        ("Fluent German & English is optional", "German", "English"),
+        ("Fluent English and German is optional", "English", "German"),
+    ],
+)
+def test_singular_modality_prevents_inheriting_peer_qualifier(quote, fluent, independent):
+    assert qualitative_language_level(quote, fluent) == "fluent"
+    assert qualitative_language_level(quote, independent) == "unspecified"
+
+
+def test_explicit_shared_coordination_remains_valid():
+    for quote in ("German & English at C1 level", "German and English at C1 level"):
+        assert explicit_language_level(quote, "German", "c1")
+        assert explicit_language_level(quote, "English", "c1")
+    assert qualitative_language_level("Fluent English & German required", "German") == "fluent"
+    assert qualitative_language_level("Fluent English and German are required", "German") == "fluent"
+
+def test_optional_peer_does_not_inherit_required_language_gap():
+    quote = "Fluent English & German is optional"
+    german = {**_requirement("German", quote), "requirement_type": "preferred"}
+    ctx = build_candidate_fit_context(PROFILE, valid_work_modes=[])
+    result = evaluate_language_fit(
+        [_requirement("English", quote), german], ctx, POLICY["factors"]["language_fit"]["normalization"]
+    )
+    assert result["evidence"]["required_group_count"] == 1
+    assert result["evidence"]["required_language_gap_fraction"] == 0.
+    by_language = {row["language"]: row for row in result["evidence"]["requirements"]}
+    assert by_language["German"]["truth"] == "met"
+    assert by_language["German"]["qualitative_level"] == "unspecified"
+
+
+def test_bliro_shared_qualification_retains_same_saved_language_gap():
+    quote = "Very good German and English (C1 or above)."
+    ctx = build_candidate_fit_context(PROFILE, valid_work_modes=[])
+    result = evaluate_language_fit(
+        [_requirement("English", quote, "c1"), _requirement("German", quote, "c1")],
+        ctx, POLICY["factors"]["language_fit"]["normalization"],
+    )
+    assert result["evidence"]["required_group_count"] == 2
+    assert result["evidence"]["required_language_gap_fraction"] == .5
