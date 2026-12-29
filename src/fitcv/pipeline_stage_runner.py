@@ -198,12 +198,14 @@ def _stage5_evidence_payload(
         dict(state)
         for state in states
         if isinstance(state, Mapping)
+        and state.get("category") != "ranking_only_language"
         and (str(state.get("state") or "") == "E" or state.get("contradiction") or state.get("qualifier_failure"))
     ]
     unknowns = [
         dict(state)
         for state in states
-        if isinstance(state, Mapping) and str(state.get("state") or "") == "U"
+        if isinstance(state, Mapping) and state.get("category") != "ranking_only_language"
+        and str(state.get("state") or "") == "U"
     ]
     projected_coverage = dict(coverage)
     projected_coverage["evidence_manifest"] = build_evidence_manifest(evidence)
@@ -219,7 +221,7 @@ def _shortlist_assessment_policy(config: Mapping[str, Any]) -> tuple[dict[str, A
     else:
         policy_fingerprint = compile_semantic_policy(settings)["policy_fingerprint"]
     return {
-        "assessment_version": "per_evidence_v14",
+        "assessment_version": "per_evidence_v15",
         "strategy": resolve_retrieval_strategy(settings),
         "top_k": 3,
         "experience_evidence_mode": resolve_experience_evidence_mode(settings),

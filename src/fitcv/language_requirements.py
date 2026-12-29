@@ -353,3 +353,33 @@ def is_language_skill_fragment(value: str, language_requirements: Sequence[Mappi
         ):
             return True
     return False
+
+
+# Only remove known language/proficiency grammar. Residual content words
+# (e.g. Python, localization, customer support) are deliberately not accepted.
+_LANGUAGE_SCOPE_WORDS = frozenset("""
+    a an the you your have has possess demonstrate command of in on at as
+    with and und sowie also speak speaking written spoken oral writing reading
+    read write fluency language languages skills skill knowledge ability
+    required requirement mandatory proficiency level minimum least
+    du deine deinen deiner dein dich sie ihre ihren ihrer ihr
+    sprichst sprechen beherrschst beherrschen verfügst verfügen über
+    kenntnisse kenntnissen sprachkenntnisse sprachkenntnissen
+    gute sehr auf niveau mindestens erforderlich vorausgesetzt
+    wort schrift mündlich schriftlich und sowie in mit
+""".split())
+
+
+def language_only_requirement_wording(text: str, language: str) -> bool:
+    """Identify unambiguous single-language proficiency wording, not mixed skills."""
+    if not language_mentioned(text, language) or multiple_languages_mentioned(text):
+        return False
+    # Keep alternatives and explicit exclusions outside this narrow adapter.
+    if re.search(r"\b(?:or|oder|not|no|without|kein\w*|nicht|ohne)\b", text, re.I):
+        return False
+    remainder = re.sub(_language_expression(language), " ", text, flags=re.I)
+    for _, pattern in _QUALITATIVE_PATTERNS:
+        remainder = re.sub(pattern, " ", remainder, flags=re.I)
+    remainder = re.sub(_CEFR_TOKEN, " ", remainder, flags=re.I)
+    words = set(re.findall(r"[^\W_]+", remainder.casefold()))
+    return words <= _LANGUAGE_SCOPE_WORDS

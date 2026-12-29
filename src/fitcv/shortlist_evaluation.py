@@ -66,7 +66,7 @@ def _occurrence_metrics(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     for row in rows:
         coverage = row.get("coverage") or row.get("coverage_summary") or {}
         for state in coverage.get("states") or []:
-            if not isinstance(state, Mapping):
+            if not isinstance(state, Mapping) or state.get("category") == "ranking_only_language":
                 continue
             expected = _label_state(
                 state.get("oracle_state") or state.get("expected_state") or state.get("gold_state")
