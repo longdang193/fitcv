@@ -6746,9 +6746,11 @@ def test_execute_manual_cv_generation_distinguishes_lifecycle_vs_artifact_persis
     assert mock_event_fail.call_args_list[-1].args[0].stage == "cv_manual_generation_failed"
 
 
+@pytest.mark.parametrize("with_required_source", [False, True])
 def test_execute_manual_cv_generation_unranked_preserves_artifacts_and_handles_pdf_failure(
     monkeypatch,
     tmp_path: Path,
+    with_required_source: bool,
 ) -> None:
     from fitcv.cv_generator import build_markdown_render_proof_identity
     from fitcv.evidence import build_evidence_projection
@@ -6824,6 +6826,12 @@ def test_execute_manual_cv_generation_unranked_preserves_artifacts_and_handles_p
         "description": "Support AI strategy research and analytics workflows with Python.",
         "required_skills": ["Python", "AI Strategy"],
     }
+    clearance_note = "Work authorization is not established by the supplied profile."
+    if with_required_source:
+        quote = "Applicants must be legally entitled to work in Germany."
+        unranked_snapshot["description"] += " " + quote
+        unranked_snapshot["mandatory_clauses"] = [{"required": True, "source_grounding": "verified",
+            "clause_type": "employment_constraint", "source_spans": [{"source_field": "description", "text": quote}]}]
     top_snapshot = {
         "job_url": "https://example.com/top-1",
         "canonical_job_identity": "fp-top-1",
@@ -6892,6 +6900,7 @@ def test_execute_manual_cv_generation_unranked_preserves_artifacts_and_handles_p
             "check_errors": [],
             "pdf_status": "accepted",
             "input_fingerprint": "wf-fp-1",
+            "application_requirements": ["No degree grade is recorded. Do not invent one."] + ([clearance_note] if with_required_source else []),
             "render_acceptance": {
                 "render_status": "pass",
                 "renderer_status": "rendered",
@@ -6933,6 +6942,12 @@ def test_execute_manual_cv_generation_unranked_preserves_artifacts_and_handles_p
         assert v1["generation_status"] == "generated"
         assert v1["pdf_status"] == "generated"
         assert v1["fit_classification"] is None
+        assert v1["submission_clearance"] == ("blocked" if with_required_source else "eligible")
+        assert v1["quality_warnings"]["application_requirements"] == ([clearance_note] if with_required_source else [])
+        assert v1["quality_warnings"]["application_informational_warnings"] == [
+            "No degree grade is recorded. Do not invent one.",
+        ]
+        assert v1["quality_warnings"]["application_requirement_assessments"][0]["classification"] == "informational"
         assert v1["manual_selection"]["selected"] is True
         assert v1["manual_selection"]["unranked"] is True
         assert v1["manual_selection"]["ai_score"] is None
@@ -6954,6 +6969,7 @@ def test_execute_manual_cv_generation_unranked_preserves_artifacts_and_handles_p
                 "check_errors": [],
                 "pdf_status": "failed",
                 "input_fingerprint": "wf-fp-2",
+                "application_requirements": [clearance_note] if with_required_source else [],
                 "render_acceptance": {"render_status": "failed", "artifact_pdf_path": str(pdf_path)},
             }
 
@@ -6983,11 +6999,26 @@ def test_execute_manual_cv_generation_unranked_preserves_artifacts_and_handles_p
         assert v2["generation_status"] == "generated"
         assert v2["pdf_status"] == "failed"
         assert v2["pdf_error_code"] is not None
-        assert v2["submission_clearance"] == "eligible"
+        assert v2["submission_clearance"] == ("blocked" if with_required_source else "eligible")
         assert len(versions_after) == 2
         assert sqlite_store.get_cv_download("cv-unranked-pdffail")["content"].decode("utf-8") == (
             "# Candidate Example\n## Summary\nCanonical Markdown preserved\n"
         )
+
+        # A real PDF retry must preserve the application's original hold, even
+        # when the existing CV is content-valid and now has verified PDF bytes.
+        recovered_md = v2["cv_markdown"]
+        recovered_sha = hashlib.sha256(recovered_md.encode()).hexdigest()
+        renderer_identity = build_markdown_render_proof_identity(recovered_md, effective_config)
+        render_proof = {**renderer_identity, "render_status": "pass", "renderer_status": "rendered",
+            "page_count": 1, "page_fit_status": "pass", "artifact_checksum": hashlib.sha256(pdf_bytes).hexdigest(),
+            "content_sha256": recovered_sha, "native_page_geometry": "A4",
+            "page_geometry": {"pages": 1, "width": 595.28, "height": 841.89, "rotation": 0}}
+        recovered = sqlite_store.attach_cv_pdf_retry("cv-unranked-pdffail", content_checksum=recovered_sha,
+            pdf_content=pdf_bytes, render_acceptance=render_proof, renderer_identity=renderer_identity)
+        assert recovered["pdf_status"] == "generated"
+        assert recovered["submission_clearance"] == ("blocked" if with_required_source else "eligible")
+        assert (clearance_note in recovered["quality_warnings"].get("application_requirements", [])) is with_required_source
 
         # A real SQLite PDF constraint failure must roll back only the PDF-bearing
         # attempt; the worker retries and persists the canonical Markdown row.
@@ -7021,7 +7052,7 @@ def test_execute_manual_cv_generation_unranked_preserves_artifacts_and_handles_p
         assert v3["generation_status"] == "generated"
         assert v3["pdf_status"] == "failed"
         assert v3["pdf_error_code"] == "pdf_persistence_failed"
-        assert v3["submission_clearance"] == "eligible"
+        assert v3["submission_clearance"] == ("blocked" if with_required_source else "eligible")
         assert v3["cv_markdown"] == "# Candidate Example\n## Projects\nStrategy Analytics Engine\n"
         assert sqlite_store.get_cv_download("cv-unranked-pdfpersistfail")["content"].decode("utf-8") == v3["cv_markdown"]
         assert len(versions_after_pdf_persistence_failure) == 3
