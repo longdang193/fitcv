@@ -3,7 +3,7 @@ from unittest.mock import MagicMock
 from fastapi.testclient import TestClient
 
 
-def test_run_events_exposes_gemini_shortlist_progress_while_first_job_is_blocked(monkeypatch, tmp_path) -> None:
+def test_run_events_exposes_deterministic_shortlist_progress_while_first_job_is_blocked(monkeypatch, tmp_path) -> None:
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
@@ -22,38 +22,29 @@ def test_run_events_exposes_gemini_shortlist_progress_while_first_job_is_blocked
     run_id = "run-shortlist-progress"
     monkeypatch.setattr("fitcv_cp.app.sqlite_store_module.run_exists", lambda _run_id: True)
     monkeypatch.setattr(shortlist_progress, "HEARTBEAT_SECONDS", 0.02)
-    provider_entered = Event()
-    release_provider = Event()
-    waiting_event_persisted = Event()
+    assessment_entered = Event()
+    release_assessment = Event()
+    heartbeat_persisted = Event()
 
     class TestReporter(PipelineReporter):
         def emit(self, stage, level, message, payload=None):
             super().emit(stage, level, message, payload)
-            if stage == "shortlist_progress" and (payload or {}).get("waiting_on_embedding"):
-                waiting_event_persisted.set()
-
-    def fake_gemini(_text, config, *, model_name):
-        provider_entered.set()
-        assert release_provider.wait(timeout=5)
-        return {
-            "backend_id": "google_gemini",
-            "contract_fingerprint": evidence.build_embedding_contract_fingerprint(
-                config, configured_model=model_name
-            )["fingerprint"],
-            "embedding": [0.2] * 768,
-        }
+            if stage == "shortlist_progress" and (payload or {}).get("processed_jobs") == 0:
+                heartbeat_persisted.set()
 
     def retrieve(_profile, _job, _top_k, *, config, runtime_state, **_kwargs):
-        evidence._embed_text_cached(
-            "PRIVATE_RETRIEVAL_TEXT", config=config, model_name="gemini-embedding-001",
-            runtime_state=evidence._semantic_job_runtime_state(runtime_state), cache_namespace="job",
-        )
+        assessment_entered.set()
+        assert release_assessment.wait(timeout=5)
         return {
             "assessment_candidates": [],
-            "semantic_alignment": {"requested_enabled": True, "lexical_fallback_channels": ["domain_alignment"]},
+            "semantic_alignment": {"requested_enabled": True, "enabled": False,
+                                   "execution_mode": "shortlist_proof",
+                                   "disabled_reason": "semantic_relevance_deferred_to_cv",
+                                   "lexical_fallback_channels": [], "refreshable_degradation": False},
         }
 
-    monkeypatch.setattr(evidence, "generate_embedding_with_metadata", fake_gemini)
+    provider = MagicMock(side_effect=AssertionError("proof stage cannot request embeddings"))
+    monkeypatch.setattr(evidence, "generate_embedding_with_metadata", provider)
     monkeypatch.setattr(pipeline_stage_runner, "retrieve_evidence_bundle", retrieve)
     config = {
         "pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"},
@@ -73,24 +64,27 @@ def test_run_events_exposes_gemini_shortlist_progress_while_first_job_is_blocked
             raw_shortlist_anomaly_urls=MagicMock(),
         )
         try:
-            assert provider_entered.wait(timeout=3)
-            assert waiting_event_persisted.wait(timeout=3)
+            assert assessment_entered.wait(timeout=3)
+            assert heartbeat_persisted.wait(timeout=3)
             assert not future.done()
             response = TestClient(app).get(f"/runs/{run_id}/events")
             assert response.status_code == 200
             live = response.json()["data"]
             assert any(row["operation"] == "shortlist_started" for row in live)
-            heartbeat = next(row for row in live if row["operation"] == "shortlist_progress" and row["payload"]["waiting_on_embedding"])
-            assert "waiting on Gemini" in heartbeat["message"]
+            heartbeat = next(row for row in live if row["operation"] == "shortlist_progress" and row["payload"]["processed_jobs"] == 0)
+            assert not heartbeat["payload"]["waiting_on_embedding"]
+            assert heartbeat["payload"]["embedding_backend"] == "lexical"
+            assert "Gemini" not in heartbeat["message"]
             assert heartbeat["payload"]["processed_jobs"] == 0
             assert heartbeat["payload"]["total_jobs"] == 2
         finally:
-            release_provider.set()
+            release_assessment.set()
         future.result(timeout=5)
 
     events = TestClient(app).get(f"/runs/{run_id}/events").json()["data"]
     final = next(row for row in events if row["operation"] == "shortlist_progress" and row["payload"]["phase"] == "final_snapshot")
     assert final["payload"]["processed_jobs"] == 2
-    assert (final["payload"]["fresh_embeddings"], final["payload"]["reused_embeddings"]) == (1, 1)
-    assert sum(row["operation"] == "shortlist_lexical_fallback" for row in events) == 1
+    assert (final["payload"]["fresh_embeddings"], final["payload"]["reused_embeddings"]) == (0, 0)
+    assert sum(row["operation"] == "shortlist_lexical_fallback" for row in events) == 0
+    provider.assert_not_called()
     assert "PRIVATE_RETRIEVAL_TEXT" not in repr(events)

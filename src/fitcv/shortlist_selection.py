@@ -9,6 +9,8 @@ from collections import Counter, defaultdict
 from typing import Any, Callable, Iterable, Iterator, Mapping
 
 from fitcv.contracts import (
+    SHORTLIST_PROOF_RETRIEVAL_MODE,
+    SHORTLIST_SEMANTIC_DEFERRED_REASON,
     SHORTLIST_REQUIREMENT_CONTRACT_VERSION,
     RequirementOccurrence,
     build_coverage_fingerprints,
@@ -1900,8 +1902,15 @@ def _degraded_shortlist_selection(rows: list[dict[str, Any]]) -> dict[str, Any]:
     high_unknown_count = 0
     for row in rows:
         provenance = row.get("semantic_retrieval_provenance") or {}
-        if isinstance(provenance, Mapping) and provenance.get("requested_enabled") and (not provenance.get("enabled") or provenance.get("lexical_fallback_channels")):
-            semantic_fallback_count += 1
+        if isinstance(provenance, Mapping) and provenance.get("requested_enabled"):
+            intentionally_deferred = (
+                provenance.get("execution_mode") == SHORTLIST_PROOF_RETRIEVAL_MODE
+                and provenance.get("disabled_reason") == SHORTLIST_SEMANTIC_DEFERRED_REASON
+                and not provenance.get("refreshable_degradation")
+                and not provenance.get("lexical_fallback_channels")
+            )
+            if not intentionally_deferred and (not provenance.get("enabled") or provenance.get("lexical_fallback_channels")):
+                semantic_fallback_count += 1
         coverage = row.get("coverage") or row.get("coverage_summary") or {}
         core_metrics = [coverage.get(category) or {} for category in ("required", "duties")]
         total = sum(int(metric.get("total") or 0) for metric in core_metrics)

@@ -64,6 +64,8 @@ from fitcv.contracts import (
     REQUIRED_SKILL_SUPPORT_CHANNEL,
     RESPONSIBILITY_ALIGNMENT_CHANNEL,
     ROLE_ALIGNMENT_CHANNEL,
+    SHORTLIST_PROOF_RETRIEVAL_MODE,
+    SHORTLIST_SEMANTIC_DEFERRED_REASON,
     build_requirement_occurrences,
 )
 from fitcv.embeddings import (
@@ -4085,10 +4087,13 @@ def _assess_requirement_support(
         assessment["qualified_support"] = False
         if assessment["qualifier_status"] == "supported":
             assessment["qualifier_status"] = "unverified"
-    if descriptor.get("shared_source_scope_unverified") and assessment["qualified_support"]:
-        assessment["qualified_support"] = False
-        assessment["qualifier_status"] = "unverified"
+    if descriptor.get("shared_source_scope_unverified"):
+        # A skill mention under an unmodeled shared requirement cannot attest
+        # that requirement, even when the candidate knows the bare skill.
         assessment["shared_source_scope_unverified"] = True
+        if assessment["qualified_support"]:
+            assessment["qualified_support"] = False
+            assessment["qualifier_status"] = "unverified"
     assessment["professional_evidence_required"] = professional_evidence_required
     assessment["experience_gap_reasons"] = policy["gap_reasons"] if professional_evidence_required else []
     return assessment
@@ -4690,6 +4695,35 @@ def _build_retrieve_evidence_bundle_payload(
     }
 
 
+def _shortlist_assessment_candidates(
+    merged_pool: list[dict[str, Any]], canonical_items: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Retain every attested finding regardless of the retrieval pool cap."""
+    merged_ids = {str(item.get("evidence_id") or "") for item in merged_pool}
+    candidates = [dict(item) for item in merged_pool]
+    for item in canonical_items:
+        evidence_id = str(item.get("evidence_id") or "")
+        if not evidence_id or evidence_id in merged_ids:
+            continue
+        assessments = {
+            key: value for key, value in (item.get("requirement_assessments") or {}).items()
+            if isinstance(value, Mapping) and (
+                value.get("qualified_support") or value.get("canonical_match")
+                or value.get("attributable_support") or value.get("partial_capability")
+                or value.get("qualifier_status") == "contradicted"
+                or (value.get("reviewed") is True and (
+                    value.get("no_support") is True
+                    or value.get("qualifier_status") in {"unsupported", "no_support", "absent"}
+                ))
+            )
+        }
+        if assessments or item.get("responsibility_requirement_ids"):
+            # Items outside the relevance pool contribute only real findings;
+            # an unrelated descriptor is not new relevance evidence.
+            candidates.append({**item, "requirement_assessments": assessments})
+    return candidates
+
+
 def retrieve_evidence_bundle(
     profile: dict[str, Any],
     job_context: dict[str, Any] | list[str],
@@ -4707,6 +4741,7 @@ def retrieve_evidence_bundle(
         dict(job_context) if isinstance(job_context, dict) else {"required_skills": list(job_context)},
         config,
     )
+    shortlist_proof = isinstance(job_context, dict) and bool((config or {}).get("_shortlist_assessment"))
     resolved_projection = evidence_projection or build_evidence_projection(profile)
     base_items = copy.deepcopy(list(resolved_projection.get("items") or []))
     source_profile_schema_version = str(profile.get("schema_version") or "candidate-profile.v1")
@@ -4717,7 +4752,7 @@ def retrieve_evidence_bundle(
         config,
     )
     responsibility_entities = list(coerced_job_context.get("responsibility_entities") or [])
-    if isinstance(job_context, dict) and (config or {}).get("_shortlist_assessment"):
+    if shortlist_proof:
         # Shortlist coverage is keyed by the exact occurrence contract, not the
         # often-absent enrichment responsibility entity list. This covers plain
         # strings and explicit duty occurrences without changing stored jobs.
@@ -4733,12 +4768,19 @@ def retrieve_evidence_bundle(
         responsibility_entities,
         config,
     )
-    canonical_items = copy.deepcopy(base_items)
+    canonical_items = base_items if shortlist_proof else copy.deepcopy(base_items)
     selection_policy = _cv_analysis_policy_settings(config)
     semantic_settings = _semantic_alignment_settings(config)
     semantic_requested = bool(semantic_settings["enabled"])
     semantic_disabled_reason = None
-    if semantic_requested and get_embedding_backend(config or {}) not in SEMANTIC_EMBEDDING_BACKENDS:
+    if shortlist_proof:
+        # Stage 5 measures attested proof, not similarity. Lexical relevance
+        # keeps its bounded context pool; configured embeddings remain active
+        # in downstream CV retrieval and are not changed in the user's config.
+        semantic_settings["enabled"] = False
+        if semantic_requested:
+            semantic_disabled_reason = SHORTLIST_SEMANTIC_DEFERRED_REASON
+    elif semantic_requested and get_embedding_backend(config or {}) not in SEMANTIC_EMBEDDING_BACKENDS:
         semantic_settings["enabled"] = False
         semantic_disabled_reason = "non_semantic_embedding_backend"
     run_state = runtime_state if runtime_state is not None else _semantic_runtime_state()
@@ -4839,6 +4881,28 @@ def retrieve_evidence_bundle(
         seen_requirement_candidate_ids.add(evidence_id)
     if requirement_candidates:
         channel_pools["requirement_support"] = requirement_candidates
+    if shortlist_proof:
+        # Selection, proof recovery into a CV word budget, and responsibility
+        # reassessment of the selected subset are downstream concerns. For the
+        # shortlist keep the exact annotation and bounded lexical context.
+        merged_pool = _merge_channel_pools(channel_pools)
+        return {
+            "assessment_candidates": _shortlist_assessment_candidates(merged_pool, canonical_items),
+            "requirement_support": {"responsibility": {"canonical": canonical_responsibility_support}},
+            "semantic_alignment": {
+                "execution_mode": SHORTLIST_PROOF_RETRIEVAL_MODE,
+                "requested_enabled": semantic_requested,
+                "enabled": False,
+                "disabled_reason": semantic_disabled_reason,
+                "refreshable_degradation": False,
+                "lexical_fallback_channels": [],
+                "embedding_counts": _semantic_embedding_counts(runtime_state),
+                "embedding_backend": (
+                    build_embedding_backend_metadata(config or {}, configured_model=str(semantic_settings["model"]))
+                    if semantic_requested else {"backend_id": "disabled", "configured_model": str(semantic_settings["model"])}
+                ),
+            },
+        }
     selection_engine = _EvidenceSelectionEngine(
         job_context=coerced_job_context,
         policy=selection_policy,

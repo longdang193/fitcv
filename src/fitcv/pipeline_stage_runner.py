@@ -68,6 +68,7 @@ from fitcv.ranking_contract import (
     ranking_score_result_counts,
 )
 from fitcv.contracts import (
+    SHORTLIST_PROOF_RETRIEVAL_MODE,
     build_coverage_fingerprints,
     build_stage_6_to_7_handoff,
     validate_coverage_fingerprints,
@@ -254,7 +255,8 @@ def _shortlist_assessment_policy(config: Mapping[str, Any]) -> tuple[dict[str, A
     else:
         policy_fingerprint = compile_semantic_policy(settings)["policy_fingerprint"]
     return {
-        "assessment_version": "per_evidence_v21",
+        "assessment_version": "per_evidence_v22",
+        "execution_mode": SHORTLIST_PROOF_RETRIEVAL_MODE,
         "strategy": resolve_retrieval_strategy(settings),
         "top_k": 3,
         "experience_evidence_mode": resolve_experience_evidence_mode(settings),
@@ -315,6 +317,7 @@ def _semantic_retrieval_provenance(bundle: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "requested_enabled": bool(alignment.get("requested_enabled")),
         "enabled": bool(alignment.get("enabled")),
+        **({"execution_mode": alignment["execution_mode"]} if alignment.get("execution_mode") else {}),
         "disabled_reason": alignment.get("disabled_reason"),
         **({"embedding_failure_reason": alignment["embedding_failure_reason"]}
            if alignment.get("embedding_failure_reason") else {}),
@@ -427,8 +430,9 @@ def _classify_assessment_exception(exc: Exception) -> tuple[bool, bool, str]:
 def requirement_shortlist_progress(
     reporter: Any | None, config: dict[str, Any], jobs: list[dict[str, Any]]
 ) -> ShortlistProgress:
-    backend = get_embedding_backend(config) if _semantic_alignment_settings(config)["enabled"] else "lexical"
-    return ShortlistProgress(reporter, len(jobs), backend)
+    # Requirement-aware assessment performs no remote relevance retrieval;
+    # vector-only legacy strategies still report their actual embedding backend.
+    return ShortlistProgress(reporter, len(jobs), "lexical")
 
 
 def run_tracked_vector_shortlist(
@@ -568,7 +572,7 @@ def _execute_requirement_aware_shortlist_stage(
                     continue
                 qualifier_status = str(assessment.get("qualifier_status") or "").strip().casefold()
                 qualified_support = bool(assessment.get("qualified_support"))
-                attributable_partial = bool(
+                attributable_partial = not assessment.get("shared_source_scope_unverified") and bool(
                     assessment.get("canonical_match")
                     or assessment.get("attributable_support")
                     or assessment.get("partial_capability")
@@ -1206,6 +1210,7 @@ def _execute_requirement_aware_shortlist_stage(
         "evidence_projection_fingerprint": str(evidence_projection.get("fingerprint") or ""),
         "requirement_contract_version": decision["requirement_contract_version"],
         "retrieval_strategy": resolve_retrieval_strategy(config),
+        "execution_mode": SHORTLIST_PROOF_RETRIEVAL_MODE,
         "eligibility_policy": support_policy,
         "eligibility_policy_version": SHORTLIST_ELIGIBILITY_POLICY_VERSION,
         "policy_version": decision["policy_version"],

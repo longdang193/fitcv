@@ -1808,7 +1808,7 @@ def test_real_shortlist_assesses_plain_duty_and_optional_skill_separately():
 
 
 
-def test_degraded_shortlist_with_missing_credential_mock_uses_relevance(monkeypatch):
+def test_shortlist_defers_semantic_relevance_without_treating_missing_credential_as_failure(monkeypatch):
     from fitcv import evidence as evidence_module
     from unittest.mock import Mock
     # No credential access or actual Gemini client/request in this test.
@@ -1829,10 +1829,15 @@ def test_degraded_shortlist_with_missing_credential_mock_uses_relevance(monkeypa
         reporter=None, pipeline_store=object(), persist=False,
     )
     assert [row["job_url"] for row in admitted] == ["z-analytics"]
-    assert 0 < provider.call_count <= 1
+    assert provider.call_count == 0
     diag = state["shortlist_diagnostics"]["degraded_selection"]
-    assert diag["fallback_used"] and diag["semantic_fallback_jobs"] == 2
+    assert diag["fallback_used"] and diag["semantic_fallback_jobs"] == 0
+    assert diag["reasons"] == ["majority_core_coverage_unresolved"]
     ledger = state["shortlist_admission_manifest"]["rows"]
     assert ledger[0]["admission_reason"] == "within_degraded_relevance_cutoff"
     assert ledger[0]["coverage"]["shortlist_fallback_signals"]["role_fit"] == 1.0
-    assert all(row["coverage"]["coverage_fingerprints"]["components"]["retrieval_policy"]["observed_semantic_provenance"]["embedding_failure_reason"] == "embedding_credential_missing" for row in ledger)
+    provenance = [row["coverage"]["coverage_fingerprints"]["components"]["retrieval_policy"]["observed_semantic_provenance"] for row in ledger]
+    assert all(p["requested_enabled"] and not p["enabled"] and p["execution_mode"] == "shortlist_proof"
+               and p["disabled_reason"] == "semantic_relevance_deferred_to_cv"
+               and not p["lexical_fallback_channels"] and not p["refreshable_degradation"]
+               and "embedding_failure_reason" not in p for p in provenance)

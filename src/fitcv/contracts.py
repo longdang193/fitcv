@@ -517,6 +517,8 @@ DEFAULT_APPLICATION_STATUSES: tuple[str, ...] = (
 
 
 SHORTLIST_REQUIREMENT_CONTRACT_VERSION = "requirement_occurrence_v1"
+SHORTLIST_PROOF_RETRIEVAL_MODE = "shortlist_proof"
+SHORTLIST_SEMANTIC_DEFERRED_REASON = "semantic_relevance_deferred_to_cv"
 SHORTLIST_DECISION_ENVELOPE_VERSION = "shortlist_decision_envelope_v1"
 
 

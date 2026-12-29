@@ -4407,3 +4407,93 @@ def test_missing_gemini_credential_reports_precise_fallback_on_every_affected_jo
     assert reporter.emit.call_args.args[3]["embedding_failure_reason"] == "embedding_credential_missing"
     assert "credentials are not configured" in reporter.emit.call_args.args[2]
     assert run_state["semantic_backend_failure_count"] == 1
+
+
+def test_shortlist_proof_retains_attested_findings_outside_relevance_pool(monkeypatch):
+    from fitcv.pipeline_stage_runner import _execute_requirement_aware_shortlist_stage
+
+    profile = _cached_evidence_profile(
+        _cached_evidence_item("ev-in-pool", ["Java"], "Java project"),
+        _cached_evidence_item("ev-full", ["Python"], "Built Python workflow"),
+        _cached_evidence_item("ev-negative", ["SQL"], "No SQL experience"),
+        _cached_evidence_item("ev-partial", ["MLOps"], "Built an MLOps workflow"),
+    )
+    source = "Grundkenntnisse in Docker, IT-Infrastrukturen und MLOps"
+    options = ["Docker", "IT-Infrastrukturen", "MLOps"]
+
+    def clause(oid, wording, quote, **extra):
+        at = source.index(quote)
+        return {"clause_id": oid, "occurrence_id": oid, "clause_type": "required_skill",
+                "value": wording, "required": True, "source_grounding": "verified",
+                "source_spans": [{"source_field": "description", "text": quote, "start": at, "end": at+len(quote)}],
+                **extra}
+
+    job = {"job_url": "proof-first", "description_cleaned": source,
+           "required_skills": ["Python", "SQL"],
+           "mandatory_clauses": [
+               clause("skill-4", source, source, compound_operator="AND",
+                      child_occurrence_ids=["skill-4a", "skill-4b", "skill-4c"]),
+               *(clause("skill-4"+suffix, "Grundkenntnisse in "+option, option, compound_child=True)
+                 for suffix, option in zip("abc", options, strict=True)),
+           ]}
+    config = {"evidence_retrieval": {"semantic_alignment": {
+        "enabled": True, "embedding_backend": "google_gemini", "model": "gemini-embedding-001",
+    }}, "pipeline": {"shortlist_strategy": "core_pareto_evidence_v1"}}
+
+    def select_only_distractor(*, items, channel, semantic_settings, **_kwargs):
+        assert not semantic_settings["enabled"]
+        return [{**item, "channel": channel, "channel_score": 1.0, "channel_subscore": {"combined": 1.0}}
+                for item in items if item.get("evidence_id") == "ev-in-pool"]
+
+    monkeypatch.setattr(evidence_module, "_select_channel_candidates", select_only_distractor)
+    with patch.object(evidence_module, "generate_embedding_with_metadata", side_effect=AssertionError("no provider")) as provider:
+        state = {}
+        admitted, *_ = _execute_requirement_aware_shortlist_stage(
+            run_id="proof-first", state=state, profile=profile, passed_jobs=[job], config=config,
+            reporter=None, pipeline_store=object(), persist=False,
+        )
+        provider.assert_not_called()
+    states = admitted[0]["coverage"]["states"]
+    assert next(row for row in states if row["occurrence_id"] == "skill-4")["state"] == "P"
+    findings = admitted[0]["stage5_evidence"]
+    assert any(row["evidence_id"] == "ev-full" and row["support_status"] == "supported" for row in findings)
+    assert any(row["evidence_id"] == "ev-negative" and row["contradiction"] for row in findings)
+    assert any(row["evidence_id"] == "ev-partial" and row["occurrence_id"] == "skill-4c"
+               and row["support_status"] == "partial" for row in findings)
+    assert state["shortlist_diagnostics"]["degraded_selection"]["semantic_fallback_jobs"] == 0
+    assert config["evidence_retrieval"]["semantic_alignment"]["enabled"] is True
+
+
+def test_shortlist_semantic_deferral_preserves_downstream_embedding_setting():
+    profile = _cached_evidence_profile(_cached_evidence_item("ev-sql", ["SQL"], "Built SQL reports"))
+    config = {"evidence_retrieval": {"semantic_alignment": {
+        "enabled": True, "embedding_backend": "google_gemini", "model": "gemini-embedding-001",
+    }}}
+    job = {"job_url": "proof-first-cv", "required_skills": ["SQL"]}
+    result = {"embedding": [0.2] * 768, "backend_id": "google_gemini",
+              "contract_fingerprint": evidence_module.build_embedding_contract_fingerprint(config)["fingerprint"]}
+    with patch.object(evidence_module, "generate_embedding_with_metadata", return_value=result) as provider:
+        proof = retrieve_evidence_bundle(profile, job, 3, config={**config, "_shortlist_assessment": True})
+        assert proof["semantic_alignment"]["execution_mode"] == "shortlist_proof"
+        assert proof["semantic_alignment"]["requested_enabled"] is True
+        assert proof["semantic_alignment"]["enabled"] is False
+        provider.assert_not_called()
+        downstream = retrieve_evidence_bundle(profile, job, 3, config=config)
+        assert provider.call_count > 0
+        assert downstream["semantic_alignment"]["enabled"] is True
+        assert downstream["selected_evidence"]
+
+
+def test_shortlist_candidate_expansion_retains_reviewed_no_support_not_in_pool():
+    candidates = evidence_module._shortlist_assessment_candidates([], [
+        {"evidence_id": "reviewed-negative", "requirement_assessments": {
+            "required-a": {"reviewed": True, "no_support": True},
+            "unrelated-b": {"qualifier_status": "unverified"},
+        }},
+        {"evidence_id": "irrelevant", "requirement_assessments": {
+            "required-a": {"canonical_match": False, "qualifier_status": "unverified"},
+        }},
+    ])
+    assert candidates == [{"evidence_id": "reviewed-negative", "requirement_assessments": {
+        "required-a": {"reviewed": True, "no_support": True},
+    }}]
