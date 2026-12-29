@@ -1,4 +1,4 @@
-"""Regression for source210 in saved live run 2681f956: Deutsch B2/C1."""
+"""Regressions for source-attested language levels and compound requirements."""
 
 import copy
 from pathlib import Path
@@ -42,7 +42,7 @@ def factors(requirements, german="B1", english="C1"):
     return fit, profile, policy
 
 
-def test_exact_live_source210_replays_ranking_entrypoint() -> None:
+def test_attested_range_replays_ranking_entrypoint() -> None:
     quote = "Deutsch B2/C1"
     before = requirement(quote)
     merged = merge_scraped_and_enriched(
@@ -55,7 +55,7 @@ def test_exact_live_source210_replays_ranking_entrypoint() -> None:
     assert after[0]["evidence"][0]["text"] == quote
     # Fresh and already-canonical persisted requirements both yield the fix.
     for requirements in ([before], after):
-        # Actual source210 also contained an unverified OR parent over levels
+        # A model may also emit an unverified OR parent over levels
         # of German itself. It is not a mixed language/credential alternative.
         clauses = [
             {"occurrence_id": "lang-1", "value": "Deutschkenntnisse auf B2- oder C1-Niveau",
@@ -75,10 +75,10 @@ def test_exact_live_source210_replays_ranking_entrypoint() -> None:
                       RANKING, eligibility_policy=policy, eligibility_policy_fingerprint="fixture"),
                   "valid_location_types": []}
         ranked = build_ranking_features(
-            [{"job_url": "https://example.test/rv", "run_job_id": "source210",
+            [{"job_url": "https://example.test/rv", "run_job_id": "fixture-range",
               "title": "Werkstudent (m/w/d)", "raw_job_fingerprint": "fixture",
               "language_requirements": requirements, **screened}],
-            [{"run_job_id": "source210", "ai_score": .62, "score_status": "valid"}],
+            [{"run_job_id": "fixture-range", "ai_score": .62, "score_status": "valid"}],
             profile, config,
         )[0]
         assert ranked["baseline_fit"] == pytest.approx(.52)
