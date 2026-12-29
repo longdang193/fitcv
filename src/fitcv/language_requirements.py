@@ -36,7 +36,9 @@ def canonical_language_name(value: Any) -> str:
 def _language_expression(language: str) -> str:
     aliases = _ALIASES.get(canonical_language_name(language).casefold(), (language,))
     alternatives = "|".join(re.escape(alias) for alias in sorted(aliases, key=len, reverse=True))
-    return rf"(?<!\w)(?:{alternatives})(?:kenntnis(?:se[n]?)?|sprachkenntnis(?:se[n]?)?|sprachig\w*|e[rnms]?|er)?(?!\w)"
+    # Accept the exact common transposition in German-language postings
+    # (Kenntinsse). Do not fuzzy-match arbitrary words or change source text.
+    return rf"(?<!\w)(?:{alternatives})(?:kenntnis(?:se[n]?)?|kenntinsse|sprachkenntnis(?:se[n]?)?|sprachig\w*|e[rnms]?|er)?(?!\w)"
 
 
 def _wording(evidence: Any) -> list[str]:
@@ -73,7 +75,7 @@ def multiple_languages_mentioned(text: str) -> bool:
 
 def _coordinated_language_quote(text: str, language: str) -> bool:
     lang = _language_expression(language)
-    connector = r"\s*-?\s*(?:and|or|und|oder|sowie|and\s*/\s*or|und\s*/\s*oder)\s+"
+    connector = r"\s*-?\s*(?:(?:and|or|und|oder|sowie|and\s*/\s*or|und\s*/\s*oder)\s+|&\s*)"
     return any(re.search(rf"{lang}{connector}{other}|{other}{connector}{lang}", text, re.I)
                for name in _mentioned_languages(text) if name != canonical_language_name(language).casefold()
                for other in [_language_expression(name)])
@@ -87,7 +89,7 @@ def explicit_language_level(evidence: Any, language: str, level: str) -> bool:
         if not (re.search(lang, quote, re.I) and re.search(explicit, quote, re.I)):
             continue
         # Adjacent attestation, e.g. German B2, English at C1 level, Deutschkenntnisse auf C1-Niveau.
-        if re.search(rf"{lang}\s*[:(-]?\s*(?:(?:auf|at|mindestens|at\s+least|minimum|level|Niveau)\s+)*{explicit}|{explicit}\s*[- ]?(?:Niveau|level)?\s*(?:in\s+)?{lang}", quote, re.I):
+        if re.search(rf"{lang}\s*[:(-]?\s*(?:(?:auf|at|mindestens|mind\.|at\s+least|minimum|level|Niveau)\s+)*{explicit}|{explicit}\s*[- ]?(?:Niveau|level)?\s*(?:in\s+)?{lang}", quote, re.I):
             return True
         if len(_mentioned_languages(quote)) <= 1:
             return True
@@ -106,7 +108,7 @@ _CEFR_RANGE = (
     rf"|\bbetween\s+{_CEFR_TOKEN}\s+and\s+{_CEFR_TOKEN}|\bzwischen\s+{_CEFR_TOKEN}\s+und\s+{_CEFR_TOKEN})"
 )
 _CEFR_SEQUENCE = rf"(?:{_CEFR_RANGE}|{_CEFR_TOKEN})"
-_CEFR_PREFIX = r"\s*[:(\-]?\s*(?:(?:auf|at|mindestens|at\s+least|minimum|level|Niveau)\s+)*"
+_CEFR_PREFIX = r"\s*[:(\-]?\s*(?:(?:auf|at|mindestens|mind\.|at\s+least|minimum|level|Niveau)\s+)*"
 _CEFR_SUFFIX = r"\s*\)?\s*[- ]?(?:Niveau|level)?\s*(?:in\s+)?"
 _CEFR_ORDER = ("a1", "a2", "b1", "b2", "c1", "c2")
 
@@ -390,6 +392,7 @@ def language_only_requirement_wording(text: str, language: str, *, allow_coordin
         remainder = re.sub(_language_expression(name), " ", remainder, flags=re.I)
     for _, pattern in _QUALITATIVE_PATTERNS:
         remainder = re.sub(pattern, " ", remainder, flags=re.I)
+    remainder = re.sub(r"\bmind\.\s*(?=[ABC][12]\b)", "mindestens ", remainder, flags=re.I)
     remainder = re.sub(_CEFR_TOKEN, " ", remainder, flags=re.I)
     words = set(re.findall(r"[^\W_]+", remainder.casefold()))
-    return words <= (_LANGUAGE_SCOPE_WORDS | {"hast", "hat", "verf\u00fcgen", "verf\u00fcgst", "zudem", "full", "working"} if allow_coordinated else _LANGUAGE_SCOPE_WORDS)
+    return words <= (_LANGUAGE_SCOPE_WORDS | {"hast", "hat", "verf\u00fcgen", "verf\u00fcgst", "zudem", "full", "working", "both"} if allow_coordinated else _LANGUAGE_SCOPE_WORDS)

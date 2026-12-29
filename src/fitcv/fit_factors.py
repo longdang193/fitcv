@@ -28,7 +28,7 @@ from typing import Any, Callable, Literal, TypedDict, cast
 from fitcv.contracts import is_suppressed_mandatory_alias, suppressed_mandatory_clause_aliases
 from fitcv.language_requirements import (
     attested_cefr_range_is_preferred, attested_cefr_range_minimum, canonical_language_name, explicit_language_level,
-    has_language_alternative, language_alternative_group, qualitative_language_level,
+    has_language_alternative, language_alternative_group, language_only_requirement_wording, qualitative_language_level,
 )
 
 FactorId = Literal["location_fit", "language_fit"]
@@ -42,7 +42,7 @@ ELIGIBILITY_POLICY_VERSION = "eligibility-v1"
 ACTUAL_LOCATION_EXTRACTION_VERSION = "actual-location-extraction-v1"
 LANGUAGE_REQUIREMENT_EXTRACTION_VERSION = "language-requirement-extraction-v2"
 LOCATION_FIT_EVALUATOR_VERSION = "location-fit-evaluator-v1"
-LANGUAGE_FIT_EVALUATOR_VERSION = "language-fit-evaluator-v4"
+LANGUAGE_FIT_EVALUATOR_VERSION = "language-fit-evaluator-v5"
 LOCATION_FIT_NORMALIZER_VERSION = "location-fit-normalizer-v1"
 LANGUAGE_FIT_NORMALIZER_VERSION = "language-fit-normalizer-v1"
 
@@ -613,6 +613,81 @@ def _group_language_truths(requirements: list[Any], context: CandidateFitContext
     return outcomes
 
 
+def _offset_language_witness(span: Any) -> tuple[int, int, str] | None:
+    """A description witness with verified absolute character coordinates."""
+    if not isinstance(span, dict) or span.get("source_field") != "description":
+        return None
+    start, end, quote = span.get("start"), span.get("end"), span.get("text")
+    if (type(start) is int and type(end) is int and isinstance(quote, str)
+            and 0 <= start < end and len(quote) == end - start):
+        return start, end, quote
+    return None
+
+
+def _attested_and_language_member(
+    requirement: dict[str, Any], parent: dict[str, Any], child: dict[str, Any],
+) -> bool:
+    """Link an already retained fact to its contained AND child.
+
+    Alias suppression may omit one sibling because the typed language name
+    differs from the quote (e.g. German vs. "fließend Deutsch"). Recover only
+    a homogeneous, source-verified AND: the retained fact and the exact child
+    must share the same bounded parent witness and its proficiency scope.
+    """
+    language = canonical_language_name(requirement.get("language"))
+    if not language or (requirement.get("occurrence_id")
+                        and requirement["occurrence_id"] != child.get("occurrence_id")):
+        return False
+    if requirement.get("qualifiers") and requirement["qualifiers"] != child.get("qualifiers"):
+        return False
+    parent_spans = parent.get("source_spans") or []
+    if not isinstance(parent_spans, list) or len(parent_spans) != 1:
+        return False
+    parent_witness = _offset_language_witness(parent_spans[0])
+    if parent_witness is None:
+        return False
+    base, limit, text = parent_witness
+    if not language_only_requirement_wording(text, language, allow_coordinated=True):
+        return False
+    contained = []
+    for span in child.get("source_spans") or []:
+        witness = _offset_language_witness(span)
+        if witness is None:
+            return False
+        start, end, quote = witness
+        if not (base <= start < end <= limit and text[start - base:end - base] == quote
+                and language_only_requirement_wording(quote, language)):
+            return False
+        contained.append((start, end))
+    if not contained:
+        return False
+    evidence = requirement.get("evidence")
+    if not isinstance(evidence, list) or not evidence:
+        return False
+    for span in evidence:
+        if not isinstance(span, dict) or span.get("source_field") != "description":
+            return False
+        quote = span.get("text")
+        if not isinstance(quote, str) or not quote:
+            return False
+        offset = text.find(quote)
+        if offset < 0 or offset != text.rfind(quote):
+            return False
+        start, end = base + offset, base + offset + len(quote)
+        if ((span.get("start") is not None or span.get("end") is not None)
+                and _offset_language_witness(span) != (start, end, quote)):
+            return False
+        if not any(start <= left < right <= end for left, right in contained):
+            return False
+        if not language_only_requirement_wording(quote, language, allow_coordinated=True):
+            return False
+    # Don't infer the same requirement merely from a language name when an
+    # omitted level or modifier would alter the scope of the retained fact.
+    return (_verified_expected_language_level(requirement, language)
+            == _verified_expected_language_level({"evidence": [text]}, language)
+            and qualitative_language_level(evidence, language) == qualitative_language_level(text, language))
+
+
 def ranking_language_alias_projection(
     requirements: list[dict[str, Any]], clauses: list[dict[str, Any]]
 ) -> tuple[list[dict[str, Any]], int]:
@@ -656,18 +731,26 @@ def ranking_language_alias_projection(
             or child.get("compound_operator") or child.get("child_occurrence_ids") for child in child_rows
         ):
             continue
-        members: set[int] = set()
+        matched_children: dict[int, dict[str, Any]] = {}
         for child in child_rows:
             child_aliases = {key: [alias for alias in values if alias.clause is child]
                              for key, values in aliases.items()}
-            matches = [index for index in suppressed if is_suppressed_mandatory_alias(
-                requirements[index], child_aliases, language=True
-            )]
-            if len(matches) != 1 or matches[0] in members:
+            matches = [index for index, requirement in enumerate(requirements)
+                       if (index in suppressed and is_suppressed_mandatory_alias(
+                           requirement, child_aliases, language=True
+                       )) or (index not in suppressed and operator == "AND"
+                              and _attested_and_language_member(requirement, parent, child))]
+            if len(matches) != 1 or matches[0] in matched_children:
                 break
-            members.add(matches[0])
+            matched_children[matches[0]] = child
+        members = set(matched_children)
         if len(members) != len(child_rows):
             continue
+        if members - suppressed and any(
+            not _attested_and_language_member(requirements[index], parent, matched_children[index])
+            for index in members & suppressed
+        ):
+            continue  # mixed recovery proves every sibling is within the same source scope
         if len({canonical_language_name(requirements[i].get("language")) for i in members}) != len(members):
             continue
         if any(requirements[i].get("extraction_status") != "complete"
@@ -684,7 +767,7 @@ def ranking_language_alias_projection(
             continue  # only source-attested language alternatives count once
         if operator == "AND" and overlapping_alternatives:
             continue  # conflicting flat grouping; leave it indeterminate
-        restored.update(members)
+        restored.update(members & suppressed)
     retained = [row for index, row in enumerate(requirements) if index not in suppressed or index in restored]
     return retained, len(suppressed - restored)
 
